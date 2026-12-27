@@ -4,8 +4,7 @@
 use chronolog_wasm_compiler::ir::{ConvOp, FloatBinOp, FloatUnOp};
 
 use crate::{
-    Alu, Block, Cc, Class, End, Fun, I,
-    K, LOW, R, Reg, Sh, V, cut,
+    Alu, Block, Cc, Class, End, Fun, I, K, LOW, R, Reg, Sh, V, cut,
     program::floats::{product, sum},
 };
 

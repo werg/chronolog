@@ -1,45 +1,14 @@
-import { bytesToHex, concatBytes, setOwn, sha256Sync, utf8 } from '@chronolog/canonical'
+import { concatBytes, decodeUtf8, hexToBytes, PROCESS_RULES, RUN_ENDS, runArgs, runEnvironment, runFuel, runLimits, runOutcome, setOwn, utf8, type RunField } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import type { ChronologProgramLimits } from '@chronolog/records'
-import { WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
+import { parseCasRef, type ChronologProgramLimits } from '@chronolog/records'
+import type { WasiProcV3Descriptor, WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASI_PACKAGE_NAME_RE } from './wasi-ext.js'
-import { WASM_RULES_VERSION } from './wasm-rules.js'
 
 /**
- * Statements for `wasi-proc-v3` process proofs (`proofs/wasi`, docs/WASI_PROCESS_PROOFS.md).
- *
- * A receipt proves that the metered module named by `module` ran from `preState` on `input`,
- * observed exactly the read set whose digest is `reads` (drive entries and listings, log and
- * SQL answers, account lookups) and produced the runtime output whose digest is `outputs`, using
- * `fuel.used` of `fuel.limit`. Child processes (`posix_spawn` with pipes, `chronolog_proc.spawn`)
- * run inside the same proof. Both proving engines commit this exact journal; this module
- * recomputes it from an ordinary `executeWasiProcV3` run. A run with a salt commits a sealed journal
- * instead (`wasi-process-sealed.ts`).
+ * How a `wasi-proc-v3` run is stated (docs/RUN_STATEMENT.md, docs/WASI_PROCESS_PROOFS.md): the bytes of its 16 fields, from an ordinary `executeWasiProcV3` run, and the
+ * way back from open fields to what the runtime returns. `proofs/system/core/src/statement.rs` has the same for the guests. Child processes run inside the same run.
  */
-export const WASI_PROCESS_JOURNAL_FORMAT = 'chronolog-wasi-process-run/v3' as const
-/** The provable host profile: drive, `/tmp`, devices, pipes, children, staged writes and recorded reads. */
-export const WASI_PROCESS_IO_PROFILE = 'posix/v1' as const
-
 export type WasiProcessOutcome = 'exit' | 'fuel_exhausted' | 'stack_exhausted' | 'trapped' | 'module_rejected' | 'deadlock'
-
-export interface WasiProcessStatement {
-  readonly format: typeof WASI_PROCESS_JOURNAL_FORMAT
-  readonly profile: typeof WASI_PROC_V3_PROFILE
-  readonly io: typeof WASI_PROCESS_IO_PROFILE
-  /** `cas:sha256-…` blob DAG root of the executed module bytes (`wasiProcessProofModule`). */
-  readonly module: string
-  /** Normative Wasm execution rules identifier (`docs/WASM_RULES.md`). */
-  readonly rules: typeof WASM_RULES_VERSION
-  readonly maxMemoryBytes: number
-  readonly preState: string
-  readonly input: string
-  readonly reads: string
-  readonly postState: string
-  readonly outputs: string
-  readonly outcome: WasiProcessOutcome
-  readonly exitCode: number | null
-  readonly fuel: { readonly limit: number; readonly used: number }
-}
 
 /** A package program a child may run: `resolveProgram(package, bin)`'s module and tool environment. */
 export interface WasiProcessExecutable {
@@ -70,7 +39,7 @@ export interface WasiProcessInvocation {
   readonly intentId: string
   readonly maxFuel: number
   readonly maxMemoryBytes: number
-  /** Zero for a public run. Any other 32 bytes make the journal a sealed one; whoever knows them can open all of it. */
+  /** Zero for a public run. Any other 32 bytes hide all fields; whoever knows them can open all of them. */
   readonly salt: Uint8Array
   readonly packageInodes: boolean
   readonly queriesLog: boolean
@@ -97,18 +66,6 @@ export function stableJson(value: JsonValue): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`
   const keys = Object.keys(value).sort()
   return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson((value as Record<string, JsonValue>)[k]!)}`).join(',')}}`
-}
-
-export function domainHashBytes(domain: string, ...parts: Uint8Array[]): Uint8Array {
-  const name = utf8(domain)
-  const prefix = new Uint8Array(4 + name.length + 1)
-  new DataView(prefix.buffer).setUint32(0, name.length, false)
-  prefix.set(name, 4)
-  return sha256Sync(concatBytes(prefix, ...parts))
-}
-
-export function domainHash(domain: string, ...parts: Uint8Array[]): string {
-  return bytesToHex(domainHashBytes(domain, ...parts))
 }
 
 const PKG_NAME_RE = WASI_PACKAGE_NAME_RE
@@ -166,57 +123,77 @@ export function wasiProcessEnvList(inv: Pick<WasiProcessInvocation, 'cwd' | 'env
     .map(([k, v]) => `${k}=${v}`)
 }
 
-/** The programs a run may start, as statements name them. */
-export function executablesDoc(inv: Pick<WasiProcessInvocation, 'executables'>): JsonValue {
-  return [...inv.executables]
+/** A proof that a run took: by which image, and the SHA-256 of its journal. */
+export interface GivenProof { readonly image: Uint8Array; readonly journalSha256: Uint8Array }
+
+/** `grants`: stable JSON of what is not as it is without, empty if nothing is. */
+function grants(inv: WasiProcessInvocation): Uint8Array {
+  // A program of no package that the run has can't be started
+  const packages = new Set(Object.values(inv.packages))
+  const executables = inv.executables.filter(e => packages.has(e.package))
     .sort((a, b) => jsCompare(a.package, b.package) || jsCompare(a.bin, b.bin))
     .map(e => {
-      // Limits enter the pre-state only when a package sets them: other runs commit what they did.
       const limits = limitsDoc(e.limits)
       return { bin: e.bin, env: { ...e.env }, ...(limits === undefined ? {} : { limits: { ...limits } }), module: e.module, package: e.package }
     })
-}
-
-export function wasiProcessPreStateDigest(inv: WasiProcessInvocation): string {
   const programLimits = limitsDoc(inv.programLimits)
-  const doc = stableJson({
-    args: [...inv.args], cwd: inv.cwd, env: wasiProcessEnvList(inv), executables: executablesDoc(inv), intentId: inv.intentId, io: WASI_PROCESS_IO_PROFILE,
-    maxFuel: inv.maxFuel, maxMemoryBytes: inv.maxMemoryBytes, packageInodes: inv.packageInodes, packages: { ...inv.packages },
+  return some({
+    ...(executables.length === 0 ? {} : { executables }),
+    ...(packages.size === 0 ? {} : { packages: { ...inv.packages } }),
+    ...(inv.packageInodes ? { packageInodes: true } : {}),
     ...(inv.processes === undefined ? {} : { processes: inv.processes }),
     ...(programLimits === undefined ? {} : { programLimits: { ...programLimits } }),
-    queriesLog: inv.queriesLog, timeMs: inv.timeMs, writes: [...new Set(inv.writes)].sort(jsCompare),
+    ...(inv.queriesLog ? { queriesLog: true } : {}),
+    ...(inv.writes.length === 0 ? {} : { writes: [...new Set(inv.writes)].sort(jsCompare) }),
   })
-  return domainHash('chronolog-wasi-pre-state/v2', inv.salt, utf8(doc))
+}
+const some = (doc: Record<string, JsonValue>): Uint8Array => Object.keys(doc).length === 0 ? new Uint8Array() : utf8(stableJson(doc))
+
+type QuestionField = 'program' | 'rules' | 'args' | 'input' | 'environment' | 'grants' | 'limits' | 'place'
+/** The fields of the question: whoever adopts an answer makes them from what they asked themselves. */
+export function wasiProcessQuestion(module: string, inv: WasiProcessInvocation, place: Uint8Array): Record<QuestionField, Uint8Array> {
+  const variables = { PWD: inv.cwd, ...inv.env }
+  let args: Uint8Array, environment: Uint8Array
+  try {
+    args = runArgs(inv.args)
+    environment = runEnvironment(inv.timeMs, inv.intentId, inv.cwd, variables)
+  } catch (error) { throw new Error('WASI_PROCESS_NOT_PROVABLE:unstated', { cause: error }) }
+  return { program: hexToBytes(parseCasRef(module)), rules: utf8(PROCESS_RULES), args, input: inv.stdin, environment, grants: grants(inv), limits: runLimits(inv.maxFuel, inv.maxMemoryBytes), place }
 }
 
-export function wasiProcessInputDigest(inv: Pick<WasiProcessInvocation, 'salt' | 'stdin'>): string {
-  return domainHash('chronolog-wasi-input/v1', inv.salt, inv.stdin)
-}
-
-/** Digest of the observed read set (`{entries, dirs, log, pure, users?}`), salted like the inputs. */
-export function wasiProcessReadsDigest(salt: Uint8Array, reads: WasiProcV3Reads): string {
-  return domainHash('chronolog-wasi-reads/v1', salt, utf8(stableJson(readsJson(reads))))
-}
-
-export function readsJson(reads: WasiProcV3Reads): JsonValue {
+/** All fields of a run. One that did not exit has no streams and no effects. */
+export function wasiProcessFields(run: {
+  readonly module: string
+  readonly invocation: WasiProcessInvocation
+  readonly place?: Uint8Array
+  readonly reads: WasiProcV3Reads
+  readonly output: JsonValue
+  readonly fuelUsed: number
+  readonly given?: readonly GivenProof[]
+}): Readonly<Record<RunField, Uint8Array>> {
+  const { outcome, exitCode } = outcomeOf(run.output)
+  const out = outcome === 'exit' && isRecord(run.output) ? run.output as Record<string, JsonValue> : {}
+  const signal = typeof out.signal === 'number' ? out.signal : 0, usage = isRecord(out.usage) ? out.usage.wasmOps : 0
+  const stream = (value: JsonValue | undefined): Uint8Array => utf8(typeof value === 'string' ? value : '')
   return {
-    entries: reads.entries, dirs: reads.dirs, log: reads.log as unknown as JsonValue, pure: reads.pure,
-    ...(reads.users === undefined || Object.keys(reads.users).length === 0 ? {} : { users: reads.users }),
+    ...wasiProcessQuestion(run.module, run.invocation, run.place ?? new Uint8Array()),
+    outcome: runOutcome(signal === 0 ? outcome : 'signal', exitCode ?? 0, signal),
+    stdout: stream(out.stdout),
+    stderr: stream(out.stderr),
+    effects: some({
+      ...(Array.isArray(out.commands) && out.commands.length > 0 ? { commands: out.commands } : {}),
+      ...(typeof out.cwd === 'string' ? { cwd: out.cwd } : {}),
+      ...(isRecord(out.writes) && Object.keys(out.writes).length > 0 ? { writes: out.writes } : {}),
+    }),
+    reads: run.reads.pure ? new Uint8Array() : utf8(stableJson({
+      entries: run.reads.entries, dirs: run.reads.dirs, log: run.reads.log as unknown as JsonValue,
+      ...(run.reads.users === undefined || Object.keys(run.reads.users).length === 0 ? {} : { users: run.reads.users }),
+      ...(run.reads.mountedDrive === undefined ? {} : { mountedDrive: run.reads.mountedDrive }),
+    })),
+    state: new Uint8Array(),
+    fuel: runFuel(run.fuelUsed, typeof usage === 'number' ? usage : 0),
+    given: concatBytes(...(run.given ?? []).flatMap(g => [g.image, g.journalSha256])),
   }
-}
-
-/** Digest of the runtime output JSON (`{exitCode, stdout, …}` or `{rejected}`). */
-export function wasiProcessOutputsDigest(output: JsonValue): string {
-  return domainHash('chronolog-wasi-outputs/v1', utf8(stableJson(output)))
-}
-
-/** Digest of the durable effects a replica applies: staged drive commands and topic writes. */
-export function wasiProcessPostStateDigest(output: JsonValue): string {
-  const o = isRecord(output) ? output : {}
-  return domainHash('chronolog-wasi-post-state/v1', utf8(stableJson({
-    commands: (Array.isArray(o.commands) ? o.commands : []) as JsonValue,
-    writes: (isRecord(o.writes) ? o.writes : {}) as JsonValue,
-  })))
 }
 
 export function outcomeOf(output: JsonValue): { readonly outcome: WasiProcessOutcome; readonly exitCode: number | null } {
@@ -229,50 +206,36 @@ export function outcomeOf(output: JsonValue): { readonly outcome: WasiProcessOut
   throw new Error('WASI_PROCESS_OUTPUT_INVALID')
 }
 
-function journalText(s: Omit<WasiProcessStatement, 'format' | 'profile' | 'io'>): string {
-  return `{"format":"${WASI_PROCESS_JOURNAL_FORMAT}","profile":"${WASI_PROC_V3_PROFILE}","io":"${WASI_PROCESS_IO_PROFILE}",` +
-    `"module":"${s.module}","rules":"${s.rules}","maxMemoryBytes":${s.maxMemoryBytes},` +
-    `"preState":"${s.preState}","input":"${s.input}","reads":"${s.reads}","postState":"${s.postState}","outputs":"${s.outputs}",` +
-    `"outcome":"${s.outcome}","exitCode":${s.exitCode === null ? 'null' : s.exitCode},` +
-    `"fuel":{"limit":${s.fuel.limit},"used":${s.fuel.used}}}`
+export type OpenFields = Readonly<Partial<Record<RunField, Uint8Array>>>
+const shown = (open: OpenFields, field: RunField): Uint8Array => {
+  const bytes = open[field]
+  if (bytes === undefined) throw new Error(`WASI_PROCESS_FIELD_CLOSED:${field}`)
+  return bytes
 }
+const u64At = (bytes: Uint8Array, at: number): number => Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.length).getBigUint64(at, true))
+const record = (bytes: Uint8Array): Record<string, JsonValue> => bytes.length === 0 ? {} : JSON.parse(decodeUtf8(bytes)) as Record<string, JsonValue>
 
-/** The exact journal bytes (as text) both guests commit for this run. */
-export function wasiProcessJournal(input: {
-  readonly module: string
-  readonly rules?: typeof WASM_RULES_VERSION
-  readonly invocation: WasiProcessInvocation
-  readonly reads: WasiProcV3Reads
-  readonly output: JsonValue
-  readonly fuelUsed: number
-}): string {
-  const { outcome, exitCode } = outcomeOf(input.output)
-  return journalText({
-    module: input.module, rules: input.rules ?? WASM_RULES_VERSION, maxMemoryBytes: input.invocation.maxMemoryBytes,
-    preState: wasiProcessPreStateDigest(input.invocation), input: wasiProcessInputDigest(input.invocation),
-    reads: wasiProcessReadsDigest(input.invocation.salt, input.reads),
-    postState: wasiProcessPostStateDigest(input.output), outputs: wasiProcessOutputsDigest(input.output),
-    outcome, exitCode, fuel: { limit: input.invocation.maxFuel, used: input.fuelUsed },
-  })
+/** What a run took, from its open `fuel`. */
+export function wasiProcessFuel(open: OpenFields): { readonly used: number; readonly instructions: number } {
+  const fuel = shown(open, 'fuel')
+  return { used: u64At(fuel, 0), instructions: u64At(fuel, 8) }
+}
+/** The runtime's output of a run whose answer is open, as the run itself returned it. */
+export function wasiProcessOutput(open: OpenFields): JsonValue {
+  const outcome = shown(open, 'outcome'), end = RUN_ENDS[outcome[0]!]!
+  if (end !== 'exit' && end !== 'signal') return { rejected: `wasi:${end}` }
+  const effects = record(shown(open, 'effects'))
+  return {
+    exitCode: new DataView(outcome.buffer, outcome.byteOffset, outcome.length).getInt32(1, true), ...(end === 'signal' ? { signal: outcome[5]! } : {}),
+    stdout: decodeUtf8(shown(open, 'stdout')), stderr: decodeUtf8(shown(open, 'stderr')), ...(effects.cwd === undefined ? {} : { cwd: effects.cwd }),
+    commands: effects.commands ?? [], writes: effects.writes ?? {},
+    usage: { wasmOps: wasiProcessFuel(open).instructions, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 },
+  }
+}
+/** The read set of a run whose `reads` is open. */
+export function wasiProcessReads(open: OpenFields): WasiProcV3Reads {
+  const bytes = shown(open, 'reads')
+  return bytes.length === 0 ? { entries: {}, dirs: {}, log: [], pure: true } : { ...record(bytes), pure: false } as unknown as WasiProcV3Reads
 }
 
 export const HEX64 = /^[0-9a-f]{64}$/u
-
-/** Parse and strictly re-serialize a journal; any deviation from the canonical text rejects. */
-export function parseWasiProcessJournal(bytes: Uint8Array | string): WasiProcessStatement {
-  const text = typeof bytes === 'string' ? bytes : new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  const raw = JSON.parse(text) as Record<string, unknown>
-  const fuel = raw.fuel as Record<string, unknown> | undefined
-  const ok = raw.format === WASI_PROCESS_JOURNAL_FORMAT && raw.profile === WASI_PROC_V3_PROFILE && raw.io === WASI_PROCESS_IO_PROFILE &&
-    typeof raw.module === 'string' && CAS_REF_RE.test(raw.module) &&
-    raw.rules === WASM_RULES_VERSION &&
-    Number.isSafeInteger(raw.maxMemoryBytes) &&
-    ['preState', 'input', 'reads', 'postState', 'outputs'].every(k => typeof raw[k] === 'string' && HEX64.test(raw[k])) &&
-    ['exit', 'fuel_exhausted', 'stack_exhausted', 'trapped', 'module_rejected', 'deadlock'].includes(raw.outcome as string) &&
-    (raw.outcome === 'exit' ? Number.isSafeInteger(raw.exitCode) : raw.exitCode === null) &&
-    isRecord(fuel) && Number.isSafeInteger(fuel.limit) && Number.isSafeInteger(fuel.used)
-  if (!ok) throw new Error('WASI_PROCESS_JOURNAL_INVALID')
-  const statement = raw as unknown as WasiProcessStatement
-  if (journalText(statement) !== text) throw new Error('WASI_PROCESS_JOURNAL_NOT_CANONICAL')
-  return statement
-}

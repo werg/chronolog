@@ -5,8 +5,8 @@
 //! root, single bits that follow from others) are words like any other, and a constraint says for each what it has to be. Nothing here costs more than a committed word, and a product as much as forty
 //! of them, so shifts are chosen from eight at a time and small sums share a word.
 
-pub use crate::machine::floats::{product, sum};
 use crate::chip::{Chip, Lin};
+pub use crate::machine::floats::{product, sum};
 
 /// One bit: a sum of bits of committed words, and 1 if it is the other way.
 #[derive(Clone, Default)]
@@ -203,9 +203,11 @@ impl Finds {
     fn digit(&mut self, v: u64) {
         self.num(v, 3);
         let [a, b, c] = [v & 1 == 1, v & 2 != 0, v & 4 != 0];
-        [a && b, a && c, b && c, a && b && c].into_iter().for_each(|v| {
-            self.bit(v);
-        });
+        [a && b, a && c, b && c, a && b && c]
+            .into_iter()
+            .for_each(|v| {
+                self.bit(v);
+            });
     }
 }
 
@@ -286,7 +288,13 @@ fn fraction(x: &Lin, up: isize) -> Lin {
 }
 
 /// `sum == a + b`, where all are committed or shifted once, and nothing is carried out: `a` and `b` moved down by as many bits as asked.
-fn assert_sum(c: &mut Chip, sum: &Lin, a: impl Fn(usize) -> Lin, b: impl Fn(usize) -> Lin, out: &Lin) {
+fn assert_sum(
+    c: &mut Chip,
+    sum: &Lin,
+    a: impl Fn(usize) -> Lin,
+    b: impl Fn(usize) -> Lin,
+    out: &Lin,
+) {
     let into = |n: usize| &(&sum.shr(n) ^ &a(n)) ^ &b(n);
     let (here, up) = (into(0), &into(1) ^ out);
     c.assert_and(&(&a(0) ^ &here), &(&b(0) ^ &here), &(&up ^ &here));
@@ -317,7 +325,13 @@ impl Out {
         let special = self.special.mask();
         let narrow = self.narrow.mask();
         let wide = &(&(&special ^ &zero) ^ &narrow) ^ u64::MAX;
-        let args = vec![special.clone(), inf.clone(), narrow.clone(), wide.clone(), z.clone()];
+        let args = vec![
+            special.clone(),
+            inf.clone(),
+            narrow.clone(),
+            wide.clone(),
+            z.clone(),
+        ];
         let out = c.found(args, |x| {
             (x[0] & x[1]) | (x[2] & x[4] >> 29) | (x[3] & x[4])
         });
@@ -333,13 +347,7 @@ impl Out {
 
 /// `n`, which has its first bit at 62 (or an exponent of 0), rounded and put together with its exponent less one: the first bit is what makes it one more. `up` is added to half of the last place less
 /// one: whether the last place is odd, but for what isn't in `n`.
-fn round(
-    c: &mut Chip,
-    n: &Lin,
-    up: &Bit,
-    to_f32: &Lin,
-    exponent: &Num,
-) -> Lin {
+fn round(c: &mut Chip, n: &Lin, up: &Bit, to_f32: &Lin, exponent: &Num) -> Lin {
     // Half of the last place, less one: 9 ones, or 38 for an f32
     let half = |d: usize| &Lin::constant(below(9) >> d) ^ &to_f32.sar(28).shr(26 + d);
     let t = c.found(vec![n.clone(), half(0), up.at(0)], |x| x[0] + x[1] + x[2]);
@@ -353,7 +361,9 @@ fn round(
 }
 
 fn number(bits: &[(Bit, u64)], n: usize) -> Num {
-    let all = bits.iter().map(|(b, k)| (0..n).map(|i| b.when(k >> i & 1 == 1)).collect());
+    let all = bits
+        .iter()
+        .map(|(b, k)| (0..n).map(|i| b.when(k >> i & 1 == 1)).collect());
     all.fold(constant(0, n), |x, y: Num| xor(&x, &y))
 }
 fn ones(x: &Lin, n: usize, from: usize) -> Num {
@@ -403,7 +413,9 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
 
     // The larger one first; of two that are as large, the one without a sign, so that nothing is +0
     let key = |x: &Operand| &(&x.word().shl(1) ^ &x.sign().at(0)) ^ 1;
-    let order = c.add_carries(&key(&a), &(&key(&b) ^ u64::MAX), &Lin::constant(1)).1;
+    let order = c
+        .add_carries(&key(&a), &(&key(&b) ^ u64::MAX), &Lin::constant(1))
+        .1;
     let less = !&bit(&order, 63);
     let t = c.and(&less.mask(), &(&a.word() ^ &b.word()));
     let e = |x: &Operand| -> Num {
@@ -419,7 +431,12 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
     let top = number(&[(ONE, 1), (of_f32.clone(), 1792)], 12);
     let normal = |e: &Num, from| Add::new(from, e.clone(), constant(2047, 12), ZERO);
     let last = |e: &Num, from| Add::new(from, e.clone(), top.clone(), ZERO);
-    let (n1, n2, m1, m2) = (normal(&e1, 0), normal(&e2, 12), last(&e1, 24), last(&e2, 36));
+    let (n1, n2, m1, m2) = (
+        normal(&e1, 0),
+        normal(&e2, 12),
+        last(&e1, 24),
+        last(&e2, 36),
+    );
     let least = |e: &Num, normal: &Bit| -> Num {
         let first = &e[0] ^ &!normal;
         [first].into_iter().chain(e[1..].iter().cloned()).collect()
@@ -461,12 +478,15 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
     bits.and(&differ, &m2, &no_sum);
 
     // The smaller one, moved down: nothing is lost by the first digit. The lowest bit says whether something was
-    let first = |v: usize| {
-        &small(&|x| fraction(x, 9 - v as isize)) ^ &n2.at(61 - v)
-    };
-    let y = c.found(vec![first(0), place(&right[0].bits.clone(), 0)], |x| x[0] >> x[1]);
+    let first = |v: usize| &small(&|x| fraction(x, 9 - v as isize)) ^ &n2.at(61 - v);
+    let y = c.found(vec![first(0), place(&right[0].bits.clone(), 0)], |x| {
+        x[0] >> x[1]
+    });
     right[0].choose(c, &y, first);
-    let low = place(&(0..57).map(|p| right[1].table(|v| p <= 8 * v)).collect(), 0);
+    let low = place(
+        &(0..57).map(|p| right[1].table(|v| p <= 8 * v)).collect(),
+        0,
+    );
     let y2 = c.found(vec![y.clone(), place(&right[1].bits.clone(), 0)], |x| {
         x[0] >> (8 * x[1]) & !1
     });
@@ -490,9 +510,13 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
     // Moved up until its first bit is at 62, or the exponent is the least
     let zero = found.bit();
     c.assert_and(&zero.mask(), &s, &none);
-    let y = c.found(vec![s.clone(), place(&up[1].bits.clone(), 0)], |x| x[0] << (8 * x[1]));
+    let y = c.found(vec![s.clone(), place(&up[1].bits.clone(), 0)], |x| {
+        x[0] << (8 * x[1])
+    });
     up[1].choose(c, &y, |v| s.shl(8 * v));
-    let n = c.found(vec![y.clone(), place(&up[0].bits.clone(), 0)], |x| x[0] << x[1]);
+    let n = c.found(vec![y.clone(), place(&up[0].bits.clone(), 0)], |x| {
+        x[0] << x[1]
+    });
     up[0].choose(c, &n, |v| y.shl(v));
     let gone: Num = (0..8)
         .map(|p| up[0].table(|v| 7 - p <= v))
@@ -511,12 +535,19 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
     let z = round(c, &n, &(&bit(&n, 10) ^ &change), k, &e);
 
     // Infinite from here on; and a fraction, or two infinities that differ, are no number
-    let limit = number(&[(ONE, 0x801), (to_f32.clone(), 0x700), (promote, 0x380)], 12);
+    let limit = number(
+        &[(ONE, 0x801), (to_f32.clone(), 0x700), (promote, 0x380)],
+        12,
+    );
     let over = Add::new(0, ones(&z, 12, 52), limit, ZERO);
     let some = |x: &Lin| x.shl(12);
     let w3 = c.sums(&[0, 12], |_| {
         let [a, b, _] = sums(&[&over]);
-        [&a ^ &big(&some), &b ^ &Lin::constant(u64::MAX << 12), no_sum.at(12)]
+        [
+            &a ^ &big(&some),
+            &b ^ &Lin::constant(u64::MAX << 12),
+            no_sum.at(12),
+        ]
     });
     let (special, nan) = (found.bit(), found.bit());
     bits.or(&m1, &over.carry(&w3), &special);
@@ -566,7 +597,10 @@ pub fn find_sum(a: u64, b: u64, k: u64) -> u64 {
     let (m1, m2) = (e(x) >= last, e(y) >= last);
     let d = e(x).max(1) - e(y).max(1);
     let first = |x: u64, there: bool| ((e(x) != 0 && there) as u64) << 52 | x & FRACTION;
-    let (f, g) = (first(x, !(alone && less)) << 9, first(y, !alone || less) << 9);
+    let (f, g) = (
+        first(x, !(alone && less)) << 9,
+        first(y, !alone || less) << 9,
+    );
     let differ = (x ^ y) >> 63 == 1;
     let minus = differ && !m1;
     let by = d.min(63);
@@ -578,7 +612,8 @@ pub fn find_sum(a: u64, b: u64, k: u64) -> u64 {
     } else {
         f + kept | lost as u64
     };
-    let moved = e(x).max(1) + if on(sum::PROMOTE) { 896 } else { 0 } - if on(sum::NARROW) { 896 } else { 0 };
+    let moved = e(x).max(1) + if on(sum::PROMOTE) { 896 } else { 0 }
+        - if on(sum::NARROW) { 896 } else { 0 };
     let up = if s == 0 {
         0
     } else {
@@ -588,7 +623,9 @@ pub fn find_sum(a: u64, b: u64, k: u64) -> u64 {
     let exponent = if s == 0 { 0 } else { moved - up };
 
     let mut found = Finds::default();
-    [by & 7, by >> 3, up & 7, up >> 3].into_iter().for_each(|v| found.digit(v));
+    [by & 7, by >> 3, up & 7, up >> 3]
+        .into_iter()
+        .for_each(|v| found.digit(v));
     found.bit(alone && less);
     found.bit(minus);
     let no_sum = found.bit(differ && m2);
@@ -596,7 +633,7 @@ pub fn find_sum(a: u64, b: u64, k: u64) -> u64 {
     found.num(exponent, 12);
     let narrow = on(sum::TO_F32);
     found.bit(narrow && (n >> 10 ^ n >> 39) & 1 == 1);
-    let z = rounded(n, narrow, |even| even) .wrapping_add(exponent << 52);
+    let z = rounded(n, narrow, |even| even).wrapping_add(exponent << 52);
     let limit = match () {
         _ if narrow => 255,
         _ if on(sum::PROMOTE) => 1151,
@@ -679,10 +716,10 @@ pub fn product(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &[Lin; 3]) -> Lin
     // Whether they are normal, whether they are infinite or no numbers, and the exponent of the first
     let last = number(&[(ONE, 1), (to_f32.clone(), 1792)], 12);
     let (ea, eb) = (a.exponent(), b.exponent());
-    let [n1, n2] = [(&ea, 0), (&eb, 12)]
-        .map(|(e, from)| Add::new(from, e.clone(), constant(2047, 12), ZERO));
-    let [m1, m2] = [(&ea, 24), (&eb, 36)]
-        .map(|(e, from)| Add::new(from, e.clone(), last.clone(), ZERO));
+    let [n1, n2] =
+        [(&ea, 0), (&eb, 12)].map(|(e, from)| Add::new(from, e.clone(), constant(2047, 12), ZERO));
+    let [m1, m2] =
+        [(&ea, 24), (&eb, 36)].map(|(e, from)| Add::new(from, e.clone(), last.clone(), ZERO));
     let least = |e: &Num, normal: Bit| -> Num {
         let mut out = wider(e, 16);
         out[0] = &out[0] ^ &!&normal;
@@ -700,8 +737,16 @@ pub fn product(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &[Lin; 3]) -> Lin
     let (n1, n2, max_a, max_b) = (n1.top(&w1), n2.top(&w1), m1.top(&w1), m2.top(&w1));
 
     // The exponent less one of the result, if nothing is moved for its first bit. Of a root, twice that
-    let second = Add::new(0, least(&eb, n2.clone()), less(&up_b, constant(0x3ff, 10)), ONE);
-    let bias = number(&[(root.clone(), 127), (flag(product::WIDE_ROOT), 0x380)], 16);
+    let second = Add::new(
+        0,
+        least(&eb, n2.clone()),
+        less(&up_b, constant(0x3ff, 10)),
+        ONE,
+    );
+    let bias = number(
+        &[(root.clone(), 127), (flag(product::WIDE_ROOT), 0x380)],
+        16,
+    );
     let third = Add::new(16, q1, xor(&other, &bias), mul.clone());
     let fourth = |w: &Lin| Add::new(32, third.sum(w), wider(&down_by, 16), ZERO);
     let w2 = c.sums(&[0, 16, 32, 48], |w| sums(&[&second, &third, &fourth(w)]));
@@ -714,7 +759,9 @@ pub fn product(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &[Lin; 3]) -> Lin
     let swap = and(&mut bits, &mut found, &div, &(&max_b ^ &zero_b));
     let (many, none_of) = (&max_b ^ &swap, &zero_b ^ &swap);
     let all52 = Lin::constant(u64::MAX << 12);
-    let w4 = c.sums(&[0, 12], |_| [fraction_of(&b, 12), all52.clone(), none.clone()]);
+    let w4 = c.sums(&[0, 12], |_| {
+        [fraction_of(&b, 12), all52.clone(), none.clone()]
+    });
     // The other one comes with what is found out at the end, but says something only about `a`
     let some_a = found.bit();
     let na = and(&mut bits, &mut found, &max_a, &some_a);
@@ -785,10 +832,7 @@ pub fn product(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &[Lin; 3]) -> Lin
         .map(|p| down[1].table(|v| p < 8 * v))
         .chain((0..8).map(|p| down[0].table(|v| p < v)))
         .collect();
-    let lost = c.and(
-        &(&n0.shl(8).shr(8) ^ &whole.shl(56)),
-        &place(&gone, 0),
-    );
+    let lost = c.and(&(&n0.shl(8).shr(8) ^ &whole.shl(56)), &place(&gone, 0));
     let lost = bit(&c.add_carries(&lost, &ones64, &none).1, 63);
     for e in &e {
         bits.and(&!&bit(&n, 62), e, &ZERO);
@@ -802,7 +846,12 @@ pub fn product(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &[Lin; 3]) -> Lin
     bits.equal_if(&below_all, &down_by, &constant(63, 6));
 
     // To even. What was lost makes it more than a half, and a quotient's rest less
-    let change = and(&mut bits, &mut found, &to_f32, &(&bit(&n, 10) ^ &bit(&n, 39)));
+    let change = and(
+        &mut bits,
+        &mut found,
+        &to_f32,
+        &(&bit(&n, 10) ^ &bit(&n, 39)),
+    );
     let even = and(&mut bits, &mut found, &(&bit(&n, 10) ^ &change), &!&inexact);
     let more = and(&mut bits, &mut found, &mul, &inexact);
     let up = or(&mut bits, &mut found, &lost, &(&even ^ &more));
@@ -854,12 +903,24 @@ pub fn find_product(a: u64, b: u64, k: u64) -> [u64; 3] {
     let part = |x: u64| ((e(x) != 0) as u64) << 52 | x & FRACTION;
     let (f, g) = (part(a), part(b));
     let (zero_a, zero_b) = (f == 0, g == 0);
-    let up_a = if zero_a { 1 } else { f.leading_zeros() as u64 - 10 };
-    let up_b = if zero_b { 0 } else { g.leading_zeros() as u64 - 11 };
+    let up_a = if zero_a {
+        1
+    } else {
+        f.leading_zeros() as u64 - 10
+    };
+    let up_b = if zero_b {
+        0
+    } else {
+        g.leading_zeros() as u64 - 11
+    };
     let (x, y) = (f << (10 + up_a), g << (11 + up_b));
     let last = if narrow { 255 } else { 2047 };
     let (max_a, max_b) = (e(a) >= last, e(b) >= last);
-    let (many, none_of) = if div { (zero_b, max_b) } else { (max_b, zero_b) };
+    let (many, none_of) = if div {
+        (zero_b, max_b)
+    } else {
+        (max_b, zero_b)
+    };
     let known = max_a || max_b || zero_a || zero_b;
 
     let low = |v: u64| v & 0xffff;
@@ -953,8 +1014,20 @@ pub fn find_product(a: u64, b: u64, k: u64) -> [u64; 3] {
 pub fn sum_of(a: u64, b: u64, k: u64) -> u64 {
     let single = |x: u64| f32::from_bits(x as u32);
     let double = f64::from_bits;
-    let to_f64 = |x: f64| if x.is_nan() { 0x7ff8 << 48 } else { x.to_bits() };
-    let to_f32 = |x: f32| if x.is_nan() { 0x7fc0_0000 } else { x.to_bits() as u64 };
+    let to_f64 = |x: f64| {
+        if x.is_nan() {
+            0x7ff8 << 48
+        } else {
+            x.to_bits()
+        }
+    };
+    let to_f32 = |x: f32| {
+        if x.is_nan() {
+            0x7fc0_0000
+        } else {
+            x.to_bits() as u64
+        }
+    };
     match k & !sum::SUB {
         sum::TO_F64 => to_f64(single(a) as f64),
         sum::DOWN => to_f32(double(a) as f32),
@@ -966,7 +1039,11 @@ pub fn sum_of(a: u64, b: u64, k: u64) -> u64 {
             let rest = (a - (all - more)) + (b - more);
             let mut bits = all.to_bits();
             if rest != 0.0 && rest.is_finite() && bits & 1 == 0 {
-                bits = if (rest > 0.0) == (all > 0.0) { bits + 1 } else { bits - 1 };
+                bits = if (rest > 0.0) == (all > 0.0) {
+                    bits + 1
+                } else {
+                    bits - 1
+                };
             }
             to_f32(double(bits) as f32)
         }
@@ -978,17 +1055,23 @@ pub fn sum_of(a: u64, b: u64, k: u64) -> u64 {
 }
 /// And the product, the quotient or the root.
 pub fn product_of(a: u64, b: u64, k: u64) -> u64 {
-    macro_rules! of { ($a:expr, $b:expr, $nan:expr) => {{
-        let (a, b) = ($a, $b);
-        let v = match () {
-            _ if k & product::MUL != 0 => a * b,
-            _ if k & product::DIV != 0 => a / b,
-            _ => a.sqrt(),
-        };
-        if v.is_nan() { $nan } else { v.to_bits() as u64 }
-    }}; }
+    macro_rules! of {
+        ($a:expr, $b:expr, $nan:expr) => {{
+            let (a, b) = ($a, $b);
+            let v = match () {
+                _ if k & product::MUL != 0 => a * b,
+                _ if k & product::DIV != 0 => a / b,
+                _ => a.sqrt(),
+            };
+            if v.is_nan() { $nan } else { v.to_bits() as u64 }
+        }};
+    }
     if k & product::F32 != 0 {
-        of!(f32::from_bits(a as u32), f32::from_bits(b as u32), 0x7fc0_0000)
+        of!(
+            f32::from_bits(a as u32),
+            f32::from_bits(b as u32),
+            0x7fc0_0000
+        )
     } else {
         of!(f64::from_bits(a), f64::from_bits(b), 0x7ff8 << 48)
     }

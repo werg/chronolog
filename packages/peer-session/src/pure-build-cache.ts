@@ -1,28 +1,19 @@
-import { isSigningPublicKeyHex, signClaim, verifyClaim, type SigningPrivateKey } from '@chronolog/protocol'
 import { decodeCasNode, decodeDerivationNode, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 
 export interface PureBuildPin {
   readonly pure: true
   readonly drvRef: string
-  /** Expected by an independent lockfile or a previous local evaluation. */
+  /** What it gives: from a lockfile, a previous local evaluation, or a claim in a log that this device trusts. */
   readonly outputRef: string
-  readonly runtime: string
-}
-
-export interface PureBuildCacheOptions {
-  readonly mirror: CasMirrorClient
-  readonly trustedSigners: ReadonlySet<string>
-  readonly threshold: number
 }
 
 const MAX_NODES = 16_384
 const MAX_BYTES = 64 * 1024 * 1024
 const LIMITS = { maxNodes: MAX_NODES, maxBytes: MAX_BYTES }
-const CACHE = 'chronolog-pure-build/v1'
 
 async function checkPublic(cas: ContentAddressedStore, pin: PureBuildPin) {
-  if (pin.pure !== true || !pin.runtime) throw new Error('PURE_BUILD_REQUIRED')
+  if (pin.pure !== true) throw new Error('PURE_BUILD_REQUIRED')
   const node = await cas.get(parseCasRef(pin.drvRef), 'public')
   if (!node) throw new Error('PUBLIC_DERIVATION_REQUIRED')
   const drv = decodeDerivationNode(node.bytes, node.links)
@@ -58,25 +49,15 @@ async function closure(root: string, fetchNodes: (hash: string) => Promise<reado
 }
 
 /**
- * Share public, pinned build results across logs without placing external
- * claims into the execution memo. The pin supplies integrity and the distinct
- * ML-DSA signers supply provenance. Neither replaces local execution in a fold.
+ * Shares public build results across logs. The pin names the output, so the bytes are the ones it means or they aren't taken, whoever
+ * serves them. It says nothing to a fold, which runs the build or goes by its log's claims.
  */
-export function createPureBuildCache({ mirror, trustedSigners, threshold }: PureBuildCacheOptions) {
-  const signers = new Set(trustedSigners)
-  if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > signers.size ||
-      ![...signers].every(isSigningPublicKeyHex)) throw new Error('BUILD_QUORUM_INVALID')
+export function createPureBuildCache({ mirror }: { readonly mirror: CasMirrorClient }) {
   return {
-    async publish(cas: ContentAddressedStore, pin: PureBuildPin, signer: string, key: SigningPrivateKey) {
-      const snapshot = { ...pin }
-      const hash = await checkPublic(cas, snapshot)
-      if (!signers.has(signer)) throw new Error('BUILD_SIGNER_UNTRUSTED')
+    async publish(cas: ContentAddressedStore, pin: PureBuildPin): Promise<void> {
+      const hash = await checkPublic(cas, { ...pin })
       // Inspect the entire closure before any upload, including private-only or missing children.
       const nodes = await closure(hash, root => cas.collectSubgraph([root], { ...LIMITS, allowedPartition: 'public' }))
-      const claim = await signClaim({
-        kind: 'build', drvRef: snapshot.drvRef, outputRef: snapshot.outputRef,
-        runtime: snapshot.runtime, context: { format: CACHE, pure: true },
-      }, signer, key)
       let batch: MirrorCasNode[] = [], size = 0
       const flush = async () => {
         if (!await mirror.pushSubgraph(batch[0]!.hash, batch)) throw new Error('BUILD_UPLOAD_REFUSED')
@@ -89,28 +70,11 @@ export function createPureBuildCache({ mirror, trustedSigners, threshold }: Pure
         size += node.bytes.length
       }
       await flush()
-      if (!await mirror.publishDerivationAttestation(claim)) throw new Error('BUILD_CLAIM_REFUSED')
-      return claim
     },
     async restore(cas: ContentAddressedStore, pin: PureBuildPin): Promise<boolean> {
-      const snapshot = { ...pin }
-      const hash = await checkPublic(cas, snapshot)
+      const hash = await checkPublic(cas, { ...pin })
       try {
-        const { attestations } = await mirror.fetchDerivationAttestations(snapshot.drvRef)
-        const matching = new Set<string>(), conflicting = new Set<string>()
-        for (const claim of attestations) {
-          if (!signers.has(claim.signer) || !verifyClaim(claim, 'build')) continue
-          const { drvRef, outputRef, runtime, context } = claim.payload
-          if (drvRef !== snapshot.drvRef || runtime !== snapshot.runtime ||
-              !context || typeof context !== 'object' || Array.isArray(context) ||
-              !('format' in context) || context.format !== CACHE || !('pure' in context) || context.pure !== true) continue
-          if (outputRef === snapshot.outputRef) matching.add(claim.signer)
-          else conflicting.add(claim.signer)
-        }
-        for (const signer of conflicting) matching.delete(signer)
-        if (matching.size < threshold) return false
-        const nodes = await closure(hash, root => mirror.fetchSubgraph(root, LIMITS))
-        await cas.putManyVerified(nodes)
+        await cas.putManyVerified(await closure(hash, root => mirror.fetchSubgraph(root, LIMITS)))
         return true
       } catch {
         // A failed mirror, corrupt bundle or missing link is a miss. The caller can rebuild.

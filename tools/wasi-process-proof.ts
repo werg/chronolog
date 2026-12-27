@@ -7,9 +7,11 @@
  *   node --import tsx tools/wasi-process-proof.ts folded <proofs-dir> <out.json>
  *       the witness of a `private-history` run that checks the receipt of `private-balance-jet`, so that its proof has that one in it
  *   node --import tsx tools/wasi-process-proof.ts witness <program.wasm> <run.json> <out.json>
- *       the witness of a program's run (`{ inputs, maxFuel, maxMemoryBytes }`), of the module this runtime makes of it
+ *       the witness of a program's run (`{ inputs, maxFuel, maxMemoryBytes }`), of the module this runtime makes of it, and in `<out.json>.run` what the run is said to be
  *   node --import tsx tools/wasi-process-proof.ts certify <input.json> <prove-dir> <bundle.json>
- *       certificate and `zk verify` bundle from `chronolog-wasi-prover prove` output
+ *       certificate and `zk verify` bundle from `witness` and the output of `chronolog-wasi-prover prove` or `wasi-sp1-prover prove`
+ *   node --import tsx tools/wasi-process-proof.ts sp1-inputs <out-dir> [<proved notes>]
+ *       the witnesses of the SP1 receipts that are of no shared case, and those of the runs that check another receipt once `notes` is proved (`proofs/wasi/scripts/sp1-receipts.sh`)
  *   node --import tsx tools/wasi-process-proof.ts jet-differential <prover> <work-dir> [case...]
  *       execute every proven case in the zkVM (at nice 15), on the reference image and on a jet built for
  *       its module: each commits the runtime's journal, or the jet refuses what only the reference image proves
@@ -24,16 +26,22 @@ import { Buffer } from 'node:buffer'
 import process from 'node:process'
 import console from 'node:console'
 import binaryen from 'binaryen'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, type ChronologProgramLimits } from '@chronolog/records'
+import { bytesToBase64, bytesToHex, concatBytes } from '@chronolog/canonical'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { DESCRIPTOR_PASSING } from '../packages/materializer/src/wasi-descriptor-passing-fixture.js'
 import { FIXTURES, generateCases, runScenario, type Case, type Scenario } from '../packages/materializer/src/wasi-process-proof-fixture.js'
-import { putWasiProcessProof, runWasiProcessForProof, wasiProcessProofBundle, type WasiProcessJetBuild, type WasiProcessProofInput, type WasiProcessSp1Build } from '../packages/materializer/src/wasi-process-proof.js'
+import { putShownWasiProcessProof, runWasiProcessForProof, showWasiProcessRun, wasiProcessProofBundle, type WasiProcessEngine, type WasiProcessProofInput } from '../packages/materializer/src/wasi-process-proof.js'
 import { createSp1ProverClient } from '../packages/materializer/src/sp1-prover-client.js'
-import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Reads } from '../packages/materializer/src/wasi-proc-v3.js'
+import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../packages/materializer/src/wasi-proc-v3.js'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from '../packages/materializer/src/wasi-process-proof-artifact.js'
 import { foldedCase } from '../packages/peer-session/src/folded-fixture.js'
 import { lowerWasmThreads } from '../packages/materializer/src/wasm-threads-lowering.js'
 import type { JsonValue } from '@chronolog/protocol'
+
+/** What the provers say of a proof, without what is no part of its certificate. */
+const engineOf = (proof: WasiProcessEngine): WasiProcessEngine => proof.engine === 'reference' ? { profile: proof.profile, engine: proof.engine, image: proof.image }
+  : proof.engine === 'jet' ? { profile: proof.profile, engine: proof.engine, image: proof.image, jet: proof.jet }
+    : { profile: proof.profile, engine: proof.engine, image: proof.image, sp1: proof.sp1 }
 
 if (process.argv[2] === 'fixtures') {
   const path = resolve(FIXTURES, 'cases.json'), threads = binaryen.parseText(await readFile(resolve(FIXTURES, 'threads.wat'), 'utf8'))
@@ -58,17 +66,40 @@ if (process.argv[2] === 'fixtures') {
   console.log(`${next.length} cases written to ${relative(process.cwd(), path)}`)
 } else if (process.argv[2] === 'run' && process.argv[3] !== undefined) {
   const run = await runScenario(JSON.parse(await readFile(process.argv[3], 'utf8')) as Scenario)
-  console.log(JSON.stringify({ journal: run.journal, output: run.output, input: run.input }))
+  console.log(JSON.stringify({ journal: bytesToHex(run.journal), output: run.output, input: run.input }))
 } else if (process.argv[2] === 'input' && process.argv[4] !== undefined) {
   const cases = JSON.parse(await readFile(resolve(FIXTURES, 'cases.json'), 'utf8')) as Case[]
-  const input = structuredClone(cases.find(c => c.name === process.argv[3])?.input) as Record<string, unknown> & { module: string; referenceHex: string; executables: { module: string }[] }
+  const input = structuredClone(cases.find(c => c.name === process.argv[3])?.input) as Record<string, unknown> & { module: string; byHex: string; executables: { module: string }[] }
   if (input === undefined) throw new Error(`no proven case ${process.argv[3]}`)
   const abs = (m: string) => (m.startsWith('base64:') ? m : resolve(FIXTURES, m))
   input.module = abs(input.module)
   // The fixtures' own journals name no image that exists
-  if (/[^0]/u.test(input.referenceHex)) input.referenceHex = WASI_PROCESS_REFERENCE_IMAGE_ID
+  if (/[^0]/u.test(input.byHex)) input.byHex = WASI_PROCESS_REFERENCE_IMAGE_ID
   for (const e of input.executables) e.module = abs(e.module)
   await writeFile(process.argv[4], JSON.stringify(input))
+} else if (process.argv[2] === 'sp1-inputs' && process.argv[3] !== undefined) {
+  const [out, notes] = process.argv.slice(3) as [string, string?], bytes = async (path: string) => new Uint8Array(await readFile(path))
+  const lengths = (...parts: readonly Uint8Array[]) => { const n = new DataView(new ArrayBuffer(4 * parts.length)); parts.forEach((part, i) => { n.setUint32(4 * i, part.length, true) }); return new Uint8Array(n.buffer) }
+  const wanted: { readonly name: string; readonly limits: { readonly maxFuel: number; readonly maxMemoryBytes: number }; readonly stdin?: Uint8Array }[] = notes === undefined ? [
+    { name: 'cxx-exceptions', limits: { maxFuel: 100_000_000, maxMemoryBytes: 16 * 1024 * 1024 } },
+  ] : await (async () => {
+    const receipt = await bytes(resolve(notes, 'receipt.bin')), journal = await bytes(resolve(notes, 'journal.bin')), key = await bytes(resolve(notes, 'vk.bin'))
+    return [
+      { name: 'zk-verify-smoke', limits: { maxFuel: 100_000_000, maxMemoryBytes: 2 * 1024 * 1024 }, stdin: concatBytes(lengths(receipt, journal), key, receipt, journal) },
+    ]
+  })()
+  await mkdir(out, { recursive: true })
+  for (const { name, limits, stdin } of wanted) {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const module = name === 'cxx-exceptions' ? resolve(FIXTURES, '../../../packages/materializer/src/fixtures/cxx-exceptions/main.wasm') : resolve(FIXTURES, `sp1-ext/${name}.wasm`)
+    const run = await runWasiProcessForProof({
+      cas, partition: 'public', allowSp1HostImports: true, context: {},
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, await bytes(module), 'public')).hash), ...limits },
+      inputs: { args: [name === 'cxx-exceptions' ? 'cxx' : name], stdinBase64: bytesToBase64(stdin ?? new Uint8Array()), cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) },
+    })
+    await writeFile(resolve(out, `${name}.json`), JSON.stringify(run.input))
+    console.log(name, bytesToHex(run.journal), JSON.stringify(run.output).slice(0, 200))
+  }
 } else if (process.argv[2] === 'folded' && process.argv[4] !== undefined) {
   const [proofs, out] = process.argv.slice(3) as [string, string]
   await writeFile(out, JSON.stringify((await foldedCase(resolve(proofs, 'private-balance-jet'))).run.input))
@@ -80,70 +111,24 @@ if (process.argv[2] === 'fixtures') {
   const run = await runWasiProcessForProof({
     cas, partition: 'public', context: {}, inputs, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref, ...limits },
   })
-  // The prover takes modules as they run. What was lowered to one is for the certificate to say.
-  const lowerings = run.invocation.executables.map(e => (e.lowering === undefined ? {} : { lowering: e.lowering }))
-  await writeFile(out, JSON.stringify({ ...run.input, executables: run.input.executables.map((e, i) => ({ ...e, ...lowerings[i] })) }))
+  await writeFile(out, JSON.stringify(run.input))
+  await writeFile(`${out}.run`, showWasiProcessRun(run))
   console.log(JSON.stringify(run.output))
 } else if (process.argv[2] === 'certify' && process.argv[5] !== undefined) {
   const [inputPath, dir, out] = process.argv.slice(3) as [string, string, string]
-  const input = JSON.parse(await readFile(inputPath, 'utf8')) as {
-    executables: { package: string; bin: string; module: string; env: Record<string, string>; limits?: ChronologProgramLimits; lowering?: string }[]
-  }
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const ref = async (m: string) => {
-    const bytes = m.startsWith('base64:') ? Buffer.from(m.slice(7), 'base64') : await readFile(resolve(dirname(inputPath), m))
-    return casRef((await putBlobDag(cas, new Uint8Array(bytes), 'public')).hash)
-  }
-  const executables = await Promise.all(input.executables.map(async e => ({
-    package: e.package, bin: e.bin, module: await ref(e.module), ...(e.lowering === undefined ? {} : { lowering: e.lowering }), env: e.env, ...(e.limits === undefined ? {} : { limits: e.limits }),
-  })))
-  const proof = JSON.parse(await readFile(resolve(dir, 'proof.json'), 'utf8')) as
-    | { profile?: 'risc0-wasi/v1'; engine: 'reference' | 'jet'; image: string; jet?: WasiProcessJetBuild }
-    | { profile: 'sp1-rv64-wasi/v1'; engine: 'reference'; image: string }
-    | { profile: 'sp1-rv64-wasi/v1'; engine: 'aot'; image: string; sp1: WasiProcessSp1Build }
-  const certificate = proof.profile === 'sp1-rv64-wasi/v1'
-    ? proof.engine === 'reference'
-      ? await putWasiProcessProof(cas, {
-          profile: 'sp1-rv64-wasi/v1', engine: 'reference', image: proof.image,
-          receipt: new Uint8Array(await readFile(resolve(dir, 'receipt.bin'))),
-          journal: await readFile(resolve(dir, 'journal.json'), 'utf8'), executables,
-          output: JSON.parse(await readFile(resolve(dir, 'output.json'), 'utf8')) as JsonValue,
-          reads: JSON.parse(await readFile(resolve(dir, 'reads.json'), 'utf8')) as WasiProcV3Reads,
-        })
-      : await putWasiProcessProof(cas, {
-          profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: proof.image, sp1: proof.sp1,
-          receipt: new Uint8Array(await readFile(resolve(dir, 'receipt.bin'))),
-          journal: await readFile(resolve(dir, 'journal.json'), 'utf8'), executables,
-          output: JSON.parse(await readFile(resolve(dir, 'output.json'), 'utf8')) as JsonValue,
-          reads: JSON.parse(await readFile(resolve(dir, 'reads.json'), 'utf8')) as WasiProcV3Reads,
-        })
-    : await putWasiProcessProof(cas, {
-        engine: proof.engine, image: proof.image, receipt: new Uint8Array(await readFile(resolve(dir, 'receipt.bin'))),
-        journal: await readFile(resolve(dir, 'journal.json'), 'utf8'), executables,
-        output: JSON.parse(await readFile(resolve(dir, 'output.json'), 'utf8')) as JsonValue,
-        reads: JSON.parse(await readFile(resolve(dir, 'reads.json'), 'utf8')) as WasiProcV3Reads,
-        ...(proof.jet === undefined ? {} : { jet: proof.jet }),
-      })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), bytes = async (path: string) => new Uint8Array(await readFile(path))
+  const certificate = await putShownWasiProcessProof(cas, {
+    ...engineOf(JSON.parse(await readFile(resolve(dir, 'proof.json'), 'utf8')) as WasiProcessEngine),
+    receipt: await bytes(resolve(dir, 'receipt.bin')), journal: await bytes(resolve(dir, 'journal.bin')), shown: await bytes(`${inputPath}.run`),
+  })
   await writeFile(out, `${JSON.stringify(await wasiProcessProofBundle(cas, certificate))}\n`)
   console.log(JSON.stringify(certificate))
 } else if (process.argv[2] === 'sp1-prove' && process.argv[5] !== undefined) {
   const [url, inputPath, out] = process.argv.slice(3) as [string, string, string]
-  const input = JSON.parse(await readFile(inputPath, 'utf8')) as Omit<WasiProcessProofInput, 'executables'> & {
-    readonly executables: readonly { readonly package: string; readonly bin: string; readonly module: string; readonly env: Readonly<Record<string, string>>; readonly limits?: ChronologProgramLimits; readonly lowering?: string }[]
-  }
-  const client = createSp1ProverClient(url)
-  const proved = await client.prove(input)
+  const proved = await createSp1ProverClient(url).prove(JSON.parse(await readFile(inputPath, 'utf8')) as WasiProcessProofInput)
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const ref = async (m: string) => {
-    const bytes = m.startsWith('base64:') ? Buffer.from(m.slice(7), 'base64') : await readFile(resolve(dirname(inputPath), m))
-    return casRef((await putBlobDag(cas, new Uint8Array(bytes), 'public')).hash)
-  }
-  const executables = await Promise.all(input.executables.map(async e => ({
-    package: e.package, bin: e.bin, module: await ref(e.module), ...(e.lowering === undefined ? {} : { lowering: e.lowering }), env: e.env, ...(e.limits === undefined ? {} : { limits: e.limits }),
-  })))
-  const certificate = await putWasiProcessProof(cas, {
-    profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: proved.vkHex, sp1: proved.proof.sp1,
-    receipt: proved.receipt, journal: proved.journal, executables,
+  const certificate = await putShownWasiProcessProof(cas, {
+    ...engineOf(proved.proof), receipt: proved.receipt, journal: proved.journal, shown: new Uint8Array(await readFile(`${inputPath}.run`)),
   })
   await writeFile(out, `${JSON.stringify(await wasiProcessProofBundle(cas, certificate))}\n`)
   console.log(JSON.stringify(certificate))
@@ -193,7 +178,8 @@ if (process.argv[2] === 'fixtures') {
     }
     const dir = jets.get(key)
     if (dir === null || dir === undefined) {
-      if (!c.journal!.includes('"outcome":"module_rejected"') && !c.journal!.includes('"outcome":"trapped"')) failures.push(`${c.name}: no jet for an accepted module`)
+      const { rejected } = (await runScenario(c.scenario)).output as { rejected?: string }
+      if (rejected === undefined || !['wasi:module_rejected', 'wasi:trapped'].includes(rejected)) failures.push(`${c.name}: no jet for an accepted module`)
       unbuilt.push(c.name)
       continue
     }

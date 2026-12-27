@@ -11,7 +11,7 @@ resolver = "3"
 members = ["probe", "costs"]
 
 [dev-dependencies]
-chronolog-wasm-compiler = { path = "../../wasi/compiler" }
+chronolog-wasm-compiler = { path = "../../system/compiler" }
 rand = "0.10.1"
 
 [profile.dev]

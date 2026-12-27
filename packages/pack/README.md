@@ -27,6 +27,6 @@ Add `"types": ["@chronolog/pack/reducer-env"]` to your `tsconfig.json` (or `/// 
 - **Linter (`linter.ts`):** `lintDeterminism` and `detectRequiredBuiltins`.
 - **Tarballs (`tarball.ts`):** `parseCanonicalTarball`, `ingestTarballToCas`, `createDeterministicTar`.
 - **Lockfile (`lockfile.ts`):** `createLockfile`, `formatLockfile`, `parseLockfile` for `chronolog.lock.json`.
-- **`RegistryClient(session)`:** `publish`, `attestBuild`, `attestAudit`, `search`, `resolve`, `resolveByHash`, `installInto` on a log with a `packages` topic. Use `await RegistryClient.bind(app)` once to install the standard program. Each `installInto(target, { name, topic })` binds one topic. Pass `trustedAuditors` with `requireAudit` and `trustedBuilders` with `minBuildAttestations`. Only signatures from those keys count toward the requested approvals.
+- **`RegistryClient(session)`:** `publish`, `attestBuild`, `attestAudit`, `search`, `resolve`, `resolveByHash`, `installInto` on a log with a `packages` topic. Use `await RegistryClient.bind(app)` once to install the standard program. Each `installInto(target, { name, topic })` binds one topic. Pass `trustedAuditors` with `requireAudit` and `trustedBuilders` with `minBuildAttestations`. Both take keys or their ids, and only what those members wrote counts.
 
 See [Building on Chronolog (External DX)](../../docs/EXTERNAL_DX.md) and [CAS, packages and derivations](../../docs/PACKAGES_AND_DERIVATIONS.md).

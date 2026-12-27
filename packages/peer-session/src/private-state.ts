@@ -2,7 +2,7 @@
  * The owner's side of a state that the log knows only as commitments (docs/PRIVATE_STATE.md): the input for a program that is proved, and what its proof has to be
  * for and to open. `chronolog/private-state` keeps the log's side.
  */
-import { bytesToHex, commitNote, commitState, concatBytes, hexToBytes, noteMark, noteOwner, notePath, principalOf, privateStateArgs, privateStatePurpose, type Sha256Hex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, commitNote, commitState, concatBytes, hexToBytes, noteMark, noteOwner, notePath, principalOf, privateStateArgs, privateStatePlace, type Sha256Hex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 
 const sha256: Sha256Hex = bytes => bytesToHex(sha256Sync(bytes))
@@ -21,11 +21,11 @@ export const privateNoteMark = (secret: string, place: number): string => noteMa
 
 /** What a run for `chronolog/private-state` is started with, and the fields that its proof opens. */
 export function privateStateRun(at: { readonly log: string; readonly topic: string; readonly author: string; readonly says?: JsonValue }): {
-  readonly purpose: Uint8Array; readonly args: readonly string[]; readonly opens: readonly ['args', 'limits', 'module', 'outcome', 'stdout']
+  readonly place: Uint8Array; readonly args: readonly string[]; readonly opens: readonly ['program', 'args', 'limits', 'outcome', 'stdout']
 } {
   return {
-    purpose: sha256Sync(utf8(privateStatePurpose(at.log, at.topic))), args: privateStateArgs(principalOf(at.author), canonicalJson(at.says ?? null)),
-    opens: ['args', 'limits', 'module', 'outcome', 'stdout'],
+    place: sha256Sync(utf8(privateStatePlace(at.log, at.topic))), args: privateStateArgs(principalOf(at.author), canonicalJson(at.says ?? null)),
+    opens: ['program', 'args', 'limits', 'outcome', 'stdout'],
   }
 }
 

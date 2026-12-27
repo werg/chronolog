@@ -156,6 +156,8 @@ export interface WasiProcV3Reads {
   readonly log: readonly { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
   /** Digests of only the named, UID or wildcard account lookups made by the guest. */
   readonly users?: Readonly<Record<string, string>>
+  /** Whether a drive was there, where the run went by that alone: it moved a directory in `/mnt`, or a step of it could have. Paths don't show it: none there may be on an empty drive too. */
+  readonly mountedDrive?: boolean
   readonly pure: boolean
 }
 
@@ -1339,6 +1341,8 @@ export class DemandVfs {
   readonly tmpNodes = new Map<string, OverlayNode>()
   readonly readEntries = new Map<string, string | null>()
   readonly readDirs = new Map<string, string>()
+  /** `WasiProcV3Reads.mountedDrive` */
+  readMounted: boolean | undefined
   readonly #committed = new Map<string, VfsEntry | null>()
   #listed: { readonly path: string; readonly items: Listing } | undefined
   #nextIno = 1_000_000
@@ -1801,6 +1805,7 @@ export class DemandVfs {
     if (from.sub === to.sub) return ERRNO_SUCCESS
     const dst = this.stat(toRaw)
     if (st.kind === 'dir') {
+      if (from.ns === 'mnt') this.readMounted = this.#treeRoot !== null
       if (from.ns === 'mnt' && this.#treeRoot === null) return ERRNO_NOSYS
       if (dst !== null && dst.kind !== 'dir') return ERRNO_NOTDIR
       if (to.sub.startsWith(from.sub + '/')) return ERRNO_INVAL
@@ -2017,6 +2022,8 @@ export async function validateWasiProcV3Reads(
   if (drive !== undefined) {
     if (r.entries !== undefined || r.dirs !== undefined || r.trees !== undefined || drive !== wasiDriveRoot(context)) return false
   } else if (!isRecord(r.entries) || !isRecord(r.dirs) || (r.trees !== undefined && !isRecord(r.trees))) return false
+
+  if (r.mountedDrive !== undefined && r.mountedDrive !== (wasiDriveRoot(context) !== null)) return false
 
   if (r.users !== undefined) {
     if (!isRecord(r.users)) return false
@@ -2237,9 +2244,9 @@ export interface WasiProcV3Observer {
  */
 function readsSoFar(vfs: DemandVfs, shared: SharedProcState): WasiProcV3Reads {
   const snap = vfs.snapshotReads()
-  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
+  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0 && vfs.readMounted === undefined
   return { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
-    ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }) }
+    ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }), ...(vfs.readMounted === undefined ? {} : { mountedDrive: vfs.readMounted }) }
 }
 
 /** The most a stored read set holds: what any device reads of one, in bytes and values. */

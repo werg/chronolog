@@ -264,11 +264,14 @@ mod tests {
     fn verifies_real_fixture_raw_and_cgz1_and_refuses_tampered() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/proofs-sp1/notes");
-        let raw = std::fs::read(dir.join("receipt.bin")).expect("notes receipt.bin");
+        // The fixture is kept compressed
+        let kept = std::fs::read(dir.join("receipt.bin")).expect("notes receipt.bin");
+        let raw = inflate_cgz1(&kept).expect("a CGZ1 receipt");
         let journal = std::fs::read(dir.join("journal.bin")).expect("notes journal.bin");
         let vk_vec = std::fs::read(dir.join("vk.bin")).expect("notes vk.bin");
         let vk: [u8; 32] = vk_vec.try_into().unwrap();
 
+        assert!(verify_image(&kept, &journal, &vk));
         assert!(verify_image(&raw, &journal, &vk));
 
         let cgz = cgz1_compress(&raw);

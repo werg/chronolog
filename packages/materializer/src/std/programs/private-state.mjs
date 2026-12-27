@@ -2,7 +2,7 @@ import { canonicalJson, sha256 } from 'chronolog:crypto';
 import { read, size } from 'chronolog:blob';
 import { derive } from 'chronolog:derive';
 import { createEmpty, get, mutate, range } from 'chronolog:prolly';
-import { addNote, NO_NOTES, openSealedJournal, PRIVATE_STATE_FORMAT, privateStateArgs, privateStatePurpose } from '../../../../canonical/src/private-state.ts';
+import { addNote, NO_NOTES, PRIVATE_STATE_FORMAT, privateStateArgs, privateStatePlace, seeRun } from '../../../../canonical/src/private-state.ts';
 
 /**
  * A state that the log knows only as commitments (docs/PRIVATE_STATE.md). A sealed run of a public program shows that it was changed by the program's rules.
@@ -29,27 +29,32 @@ const textOf = bytes => {
 };
 
 /** What a sealed proof opens, after every device has checked its receipt. */
-function proven(bundle, purpose, checker, image) {
+function proven(bundle, place, checker, image) {
   const run = derive({
     fn: checker,
-    inputs: { args: ['zk', 'verify', '-', '--json', '--purpose', purpose, ...(image === undefined ? [] : ['--jet-image', image])], stdin: bundle, timeMs: 0, intentId: 'private-state' },
+    inputs: { args: ['zk', 'verify', '-', '--json', '--place', place, ...(image === undefined ? [] : ['--jet-image', image])], stdin: bundle, timeMs: 0, intentId: 'private-state' },
     context: {},
   });
   return run.rejected || run.exitCode !== 0 ? no('proof', String(run.rejected ?? run.stderr).slice(0, 200)) : { ok: true, ...JSON.parse(run.stdout ?? '') };
 }
+const same = (a, b) => a !== undefined && canonicalJson(a) === canonicalJson(b);
+const ENDED = { code: 0, end: 'exit', signal: 0 };
 /** What a run said, if it is by the topic's program, for this author and these words, and ended well. */
 function saidIn(opened, program, author, says, axioms) {
-  const has = (field, value) => opened[field] === value;
-  if (!has('module', JSON.stringify(program))) return no('program', 'the run is by another program, or does not say by which');
-  if (!has('args', JSON.stringify(privateStateArgs(author, canonicalJson(says), axioms === undefined ? undefined : canonicalJson(axioms))))) return no('args', 'the run is by somebody else, or for other words');
-  if (!has('outcome', '{"exitCode":0,"outcome":"exit"}') || typeof opened.stdout !== 'string') return no('refused', 'the program refused, or the run does not show what it said');
+  if (opened.program !== program) return no('program', 'the run is by another program, or does not say by which');
+  if (!same(opened.args, privateStateArgs(author, canonicalJson(says), axioms === undefined ? undefined : canonicalJson(axioms)))) return no('args', 'the run is by somebody else, or for other words');
+  if (!same(opened.outcome, ENDED) || typeof opened.stdout !== 'string') return no('refused', 'the program refused, or the run does not show what it said');
   const said = JSON.parse(opened.stdout);
   return said.format === PRIVATE_STATE_FORMAT ? { ok: true, said } : no('program', 'the program keeps no private state');
 }
-const purposeOf = tx => sha256(privateStatePurpose(tx.logId, tx.updates[tx.updateIndex].topic));
-function bundleOf(ref) {
+const placeOf = tx => sha256(privateStatePlace(tx.logId, tx.updates[tx.updateIndex].topic));
+function bytesOf(ref) {
   const bytes = typeof ref === 'string' ? size(ref) : null;
-  return bytes === null || bytes > MOST_PROOF_BYTES ? null : textOf(read(ref, 0, bytes));
+  return bytes === null || bytes > MOST_PROOF_BYTES ? null : read(ref, 0, bytes);
+}
+function bundleOf(ref) {
+  const bytes = bytesOf(ref);
+  return bytes === null ? null : textOf(bytes);
 }
 
 /** What the program said in the run that `proof` names, or a refusal. The proof has to be for this topic, by this author, and for these public words. */
@@ -59,7 +64,7 @@ export function sealedRun(tx, ctx, { proof, says = null }) {
   if (hidden && (!HASH.test(code) || !Array.isArray(axioms))) return no('config', 'a hidden program has its `code` and its `axioms`');
   const bundle = bundleOf(proof);
   if (bundle === null) return no('proof', 'the command names no proof, or one that is too large');
-  const shown = proven(bundle, purposeOf(tx), checker, image);
+  const shown = proven(bundle, placeOf(tx), checker, image);
   if (!shown.ok) return shown;
   const { ok, said, ...why } = saidIn(shown.opened, program, tx.author, says, axioms);
   return ok && hidden && said.code !== code ? no('code', 'the run is by another hidden program than the topic\'s') : { ok, said, ...why };
@@ -83,12 +88,11 @@ function keep(state, tx, ctx, { law: at, proof }) {
   if (!Number.isSafeInteger(at) || law === undefined) return no('input', '`law` is the place of a law in the config');
   const said = bundleOf(proof);
   if (said === null) return no('proof', 'the command names no proof, or one that is too large');
-  const shown = proven(said, purposeOf(tx), checker, keeper.image);
+  const shown = proven(said, placeOf(tx), checker, keeper.image);
   if (!shown.ok) return shown;
-  const has = (field, value) => shown.opened[field] === value;
-  if (!has('module', JSON.stringify(keeper.program))) return no('program', 'the run is by another program, or does not say by which');
-  if (!has('args', JSON.stringify(['kept-code', lawText(law)]))) return no('args', 'the run is about another law');
-  if (!has('outcome', '{"exitCode":0,"outcome":"exit"}') || typeof shown.opened.stdout !== 'string') return no('refused', 'the program refused, or the run does not show what it said');
+  if (shown.opened.program !== keeper.program) return no('program', 'the run is by another program, or does not say by which');
+  if (!same(shown.opened.args, ['kept-code', lawText(law)])) return no('args', 'the run is about another law');
+  if (!same(shown.opened.outcome, ENDED) || typeof shown.opened.stdout !== 'string') return no('refused', 'the program refused, or the run does not show what it said');
   const { format, codes } = JSON.parse(shown.opened.stdout);
   if (format !== 'chronolog-kept-code/v1' || !codes.includes(code)) return no('code', 'another hidden program than the topic\'s was shown to keep the law');
   return { ok: true, state: { ...state, kept: [...new Set([...state?.kept ?? [], lawId(ctx.config, law)])].sort() } };
@@ -103,18 +107,14 @@ function vouching(ctx) {
 }
 /** A run waits for the members' word. Each author has one that waits; another takes its place, and nobody has vouched for that one yet. */
 function ask(state, tx, { program }, { run, says = null }) {
-  const bundle = bundleOf(run);
-  let shown = null, id;
-  try {
-    const { journal, openings } = JSON.parse(bundle ?? '');
-    shown = openSealedJournal(sha256, journal, openings);
-    id = sha256(journal);
-  } catch { /* it is no sealed run */ }
-  if (!shown || shown.purpose !== purposeOf(tx)) return no('run', 'there is no such run, it is for something else, or it does not open what it says');
+  const bytes = bytesOf(run);
+  let shown = null;
+  try { shown = bytes === null ? null : seeRun(sha256, bytes); } catch { /* it has texts that are none */ }
+  if (!shown || shown.place !== placeOf(tx)) return no('run', 'there is no such run, it is for something else, or it does not open what it says');
   const { ok, said, ...why } = saidIn(shown.opened, program, tx.author, says);
-  return ok ? { ok, state: { ...state, waits: { ...state?.waits, [tx.author]: { run: id, does: tx.intent, said, vouched: [] } } }, result: { run: id } } : { ok, ...why };
+  return ok ? { ok, state: { ...state, waits: { ...state?.waits, [tx.author]: { run: shown.run, does: tx.intent, said, vouched: [] } } }, result: { run: shown.run } } : { ok, ...why };
 }
-/** A member ran it too, and the same journal came out. The command is signed by them, as every command is: nothing else is. */
+/** A member ran it too, and it had the same name. The command is signed by them, as every command is: nothing else is. */
 function vouch(state, tx, { members, needs }, { author, run }) {
   if (!members.includes(tx.author)) return no('not_allowed', 'only a member vouches for a run');
   const { [author]: waits, ...others } = state?.waits ?? {};
@@ -186,10 +186,10 @@ export default {
   },
   describe: () => ({
     commands: [
-      { name: 'advance', description: 'Move the state on by a proven run. `proof`: a sealed proof as a blob (`run`, a sealed run without a proof, where members vouch). `says`: the public words it was made for.', input: { type: 'object' } },
+      { name: 'advance', description: 'Move the state on by a proven run. `proof`: a sealed proof as a blob (`run`, the hidden run itself as its owner hands it over, where members vouch). `says`: the public words it was made for.', input: { type: 'object' } },
       { name: 'spend', description: 'Spend notes and make others by a proven run. Nobody sees which were spent.', input: { type: 'object' } },
       { name: 'keep', description: 'Show that the topic\'s hidden program was proved to keep a law. `law`: its place in the config. `proof`: of the run of `kept-code`.', input: { type: 'object', required: ['law', 'proof'] } },
-      { name: 'vouch', description: 'Where the topic goes by its members: say that you ran it too. `author`: whose run waits. `run`: SHA-256 of the journal that came out for you.', input: { type: 'object', required: ['author', 'run'] } },
+      { name: 'vouch', description: 'Where the topic goes by its members: say that you ran it too. `author`: whose run waits. `run`: the name of the run that came out for you.', input: { type: 'object', required: ['author', 'run'] } },
       { name: 'add', description: 'Put in notes without a proof.', input: { type: 'object', required: ['notes'] } },
     ],
   }),

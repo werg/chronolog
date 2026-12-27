@@ -1,6 +1,6 @@
 {
   "name": "chronolog",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -54,7 +54,7 @@
     "bench:finality": "tsx bench/finality-pace.bench.ts",
     "bench:agreements": "node --expose-gc --import tsx bench/vote-agreements.bench.ts",
     "test:pq-platforms": "node tools/test-post-quantum-platforms.ts",
-    "test:protocols": "node tools/protocol-cargo.ts test --locked --manifest-path protocols/Cargo.toml && node tools/protocol-cargo.ts test --locked --manifest-path proofs/wasi/Cargo.toml -p chronolog-wasi-proof-core && node tools/protocol-cargo.ts test --locked --release --manifest-path rust/core/Cargo.toml",
+    "test:protocols": "node tools/protocol-cargo.ts test --locked --manifest-path protocols/Cargo.toml && node tools/protocol-cargo.ts test --locked --release --manifest-path proofs/system/Cargo.toml --features chronolog-wasi-proof-core/reference && node tools/protocol-cargo.ts test --locked --release --manifest-path rust/core/Cargo.toml",
     "export:lean": "node tools/export-core-proof.ts",
     "verify:lean-export": "node tools/export-core-proof.ts --check",
     "std:generate": "node tools/compile-std-programs.ts",

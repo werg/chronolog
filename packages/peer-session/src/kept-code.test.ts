@@ -1,13 +1,12 @@
 /** Laws that hidden programs were proved to keep (docs/HIDDEN_CODE.md). A small program stands in for the checker of proofs: it takes a proof that begins with `y`. */
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
-import { hexToBytes, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, type RunField, runKey, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
-import { openWasiProcessFields, readWasiProcessOpenings } from '../../materializer/src/wasi-process-proof.js'
 import { fileTerm, KEPT_CODE_READS, keptCodeArgs, keptCodeInput, type KeptLaw, lawCheckerArgs, readKeptCode } from './kept-code.js'
 import { checkPrivateHistory } from './private-history.js'
-import { ANN, BEN, CHECKER, checkSealed, h, LOG, topicOf } from './private-state-fixture.js'
+import { ANN, BEN, CHECKER, checkSealed, h, LOG, openedOf, topicOf } from './private-state-fixture.js'
 import { privateCode, type PrivateCodeValues } from './run-axioms.js'
 import { KEPT_CODE_REF, RUN_AXIOMS_REF } from './sealed-programs.generated.js'
 import { standInReceipt } from './sealed-stand-in.js'
@@ -19,11 +18,16 @@ const linked = JSON.parse(readFileSync(new URL('../../../rust/core/kept-code/tes
 }
 const [echo, long] = ['echo', 'a long one'].map(name => linked.cases.find(c => c.name === name && c.shell === 1)!).map(c => ({ program: hexToBytes(c.program), whole: hexToBytes(c.linked!) }))
 const shell = hexToBytes(linked.shells[1]!), codeKey = h(0xc0de)
-const checks = (yes: string) => binaryen.parseText(`(module
+const TAKEN = new Uint8Array(32).fill(9), escaped = (bytes: Uint8Array) => bytesToHex(bytes).replace(/../gu, '\\$&')
+/** With `takes` it also takes another proof. */
+const checks = (yes: string, takes = false) => binaryen.parseText(`(module
+  ${takes ? '(import "chronolog_proc" "zk_verify" (func $holds (param i32 i32 i32 i32 i32) (result i32)))' : ''}
   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (memory (export "memory") 1)
+  ${takes ? `(data (i32.const 61000) "${escaped(standInReceipt(TAKEN))}") (data (i32.const 62000) "${escaped(TAKEN)}")` : ''}
   (func (export "_start")
+    ${takes ? `(drop (call $holds (i32.const 61000) (i32.const ${standInReceipt(TAKEN).length}) (i32.const 62000) (i32.const ${TAKEN.length}) (i32.const 0)))` : ''}
     (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 100)) (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
     (call $exit (i32.ne (i32.load8_u (i32.const 64)) (i32.const ${yes.charCodeAt(0)})))))`).emitBinary()
 
@@ -31,18 +35,18 @@ const checks = (yes: string) => binaryen.parseText(`(module
 async function lawful() {
   const t = await topicOf('kept-code', {})
   const law: KeptLaw = { checker: await t.put(checks('y')), statement: '"Kept.program" : "Wasm.Promise.FileKeeps" "Fund.Passes" ({file})', shell: await t.put(shell) }
-  const check = async (program: Uint8Array, proof = 'yes', o: { module?: string; args?: readonly string[] } = {}) => {
+  const check = async (program: Uint8Array, proof = 'yes', o: { module?: string; args?: readonly string[]; reads?: readonly RunField[] } = {}) => {
     const run = await t.prove(utf8(proof), { module: o.module ?? law.checker, args: o.args ?? lawCheckerArgs(law, program), opens: [] })
-    return { journal: run.journal, openings: openWasiProcessFields(run.salt, run.values, KEPT_CODE_READS), receipt: standInReceipt(run.journal) }
+    return run.read(o.reads ?? KEPT_CODE_READS)
   }
   /** A run by the hidden program itself, as a log would have it. */
   const runs = async (whole: Uint8Array) => {
     const run = await t.prove(utf8('hello'), { module: await t.put(whole), args: ['x'], opens: [] })
-    return { ...run, key: openWasiProcessFields(run.salt, run.values, ['module'])[0]!.key, module: (JSON.parse(run.journal) as { sealed: { module: string } }).sealed.module }
+    return { ...run, key: runKey(run.salt, 'program'), program: bytesToHex(run.run.stated.leaves[0]!) }
   }
   const says = async (input: Parameters<typeof keptCodeInput>[0], args = keptCodeArgs(law)) => {
     const said = await t.prove(keptCodeInput(input), { args, opens: [] })
-    return { why: said.why, fuel: said.fuel, opened: readWasiProcessOpenings(JSON.parse(said.journal) as never, openWasiProcessFields(said.salt, said.values, ['args', 'module', 'outcome', 'stdout'])) }
+    return { why: said.why, fuel: said.fuel, opened: openedOf(said.read(['program', 'args', 'outcome', 'stdout']).shown) }
   }
   return { t, law, check, runs, says }
 }
@@ -53,21 +57,21 @@ describe('a hidden program that was proved to keep a law', () => {
     for (const { program, whole } of [echo!, long!]) {
       const run = await check(program), own = await runs(whole), code = privateCode(codeKey, own.values)
       expect(new TextDecoder().decode(own.values.stdout)).toBe('hello')
-      const said = await says({ run, program, shell, moduleKeys: [own.key], codes: [{ codeKey, values: own.values }] })
+      const said = await says({ run, program, shell, programKeys: [own.key], codes: [{ codeKey, values: own.values }] })
       expect(said.why).toBe(null)
       expect(said.fuel).toBeLessThan(40_000_000)
-      for (const of of [own.module, code]) readKeptCode(said.opened, { law, of })
+      for (const of of [own.program, code]) readKeptCode(said.opened, { law, of })
       const no = (wants: Partial<Parameters<typeof readKeptCode>[1]>) => () => readKeptCode(said.opened, { law, of: code, ...wants })
       expect(no({ of: h(1) })).toThrow('KEPT_CODE_OTHER')
       expect(no({ law: { ...law, shell: null } })).toThrow('KEPT_CODE_LAW')
       expect(no({ law: { ...law, image: h(1) } })).toThrow('KEPT_CODE_LAW')
-      expect(() => readKeptCode({ ...said.opened, module: utf8(JSON.stringify(law.checker)) }, { law, of: code })).toThrow('KEPT_CODE_PROGRAM')
+      expect(() => readKeptCode({ ...said.opened, program: hexToBytes(law.checker.slice(-64)) }, { law, of: code })).toThrow('KEPT_CODE_PROGRAM')
     }
   }, 60_000)
 
   it('is none if the checker refused it, or looked at another program, or was another checker', async () => {
     const { t, law, check, runs, says } = await lawful(), { program, whole } = echo!, own = await runs(whole), why = async (run: Awaited<ReturnType<typeof check>>, o = {}, args?: readonly string[]) =>
-      (await says({ run, program, shell, moduleKeys: [own.key], ...o }, args)).why
+      (await says({ run, program, shell, programKeys: [own.key], ...o }, args)).why
     const good = await check(program)
     expect(await why(await check(program, 'no'))).toBe('kept-code:refused')
     expect(await why(await check(long!.program))).toBe('kept-code:asked')
@@ -75,12 +79,15 @@ describe('a hidden program that was proved to keep a law', () => {
     expect(await why(await check(program, 'yes', { args: [...lawCheckerArgs(law, program), '--kernel'] }))).toBe('kept-code:asked')
     expect(await why(await check(program, 'no', { module: await t.put(checks('n')) }))).toBe('kept-code:checker')
     // A run whose environment or files stay hidden, or aren't the ones that it had
-    for (const field of KEPT_CODE_READS) expect(await why({ ...good, openings: good.openings.filter(o => o.field !== field) })).toMatch(/^kept-code:(checker|asked|refused)$/)
-    expect(await why({ ...good, openings: good.openings.map(o => (o.field === 'reads' ? { ...o, valueBase64: btoa('{}') } : o)) })).toBe('kept-code:run')
+    for (const field of KEPT_CODE_READS) expect(await why(await check(program, 'yes', { reads: KEPT_CODE_READS.filter(f => f !== field) }))).toMatch(/^kept-code:(checker|asked|refused)$/)
+    expect(await why({ ...good, shown: good.shown.with(-1, good.shown.at(-1)! ^ 1) })).toBe('kept-code:run')
+    // The law's own checker, given another proof as well: what the checker made of it nobody here knows
+    const taking = { ...law, checker: await t.put(checks('y', true)) }, took = await check(program, 'yes', { module: taking.checker, reads: [...KEPT_CODE_READS, 'given'] })
+    expect(await why(took, {}, keptCodeArgs(taking))).toBe('kept-code:checker')
     // Another shell, or a program that isn't the one behind the commitment
     expect(await why(good, { shell: shell.slice(1) })).toBe('kept-code:shell')
     expect(await why(good, { codes: [{ codeKey, values: (await runs(long!.whole)).values }] })).toBe('kept-code:module')
-    expect(await why(good, { moduleKeys: [] })).toBe('kept-code:input')
+    expect(await why(good, { programKeys: [] })).toBe('kept-code:input')
     // A law that asks nothing about the program, or that isn't written as a law is
     expect(await why(good, {}, keptCodeArgs({ ...law, statement: 'anything' }))).toBe('kept-code:law')
     expect(await why(good, {}, ['kept-code', `${keptCodeArgs(law)[1]!} `])).toBe('kept-code:law')
@@ -95,8 +102,8 @@ describe('a hidden program that was proved to keep a law', () => {
     /** The proof for a law, by a program that is looked at. */
     const proofs = async (of: KeptLaw, codes = [{ codeKey, values }], at?: string) => {
       const run = await t.prove(utf8('yes'), { module: of.checker, args: lawCheckerArgs(of, program), opens: [], ...(at === undefined ? {} : { at }) })
-      const input = keptCodeInput({ run: { journal: run.journal, openings: openWasiProcessFields(run.salt, run.values, KEPT_CODE_READS), receipt: standInReceipt(run.journal) }, program, shell, moduleKeys: [own.key], codes })
-      const said = await t.prove(input, { module: KEPT_CODE_REF, args: keptCodeArgs(of), opens: ['args', 'module', 'outcome', 'stdout', 'limits'], ...(at === undefined ? {} : { at }) })
+      const input = keptCodeInput({ run: run.read(KEPT_CODE_READS), program, shell, programKeys: [own.key], codes })
+      const said = await t.prove(input, { module: KEPT_CODE_REF, args: keptCodeArgs(of), opens: ['program', 'args', 'outcome', 'stdout', 'limits'], ...(at === undefined ? {} : { at }) })
       return { sends: { proof: said.proof }, seen: said.sealed, checked: run.proof }
     }
     const one = await proofs(law), two = await proofs(other)

@@ -69,40 +69,51 @@ export function notePath(sha256: Sha256Hex, notes: readonly string[], place: num
 }
 
 /** What a proof for a topic is made for: it is worth nothing in another one. The text is hashed. */
-export const privateStatePurpose = (log: string, topic: string): string => JSON.stringify(['chronolog/private-state/v1', log, topic])
+export const privateStatePlace = (log: string, topic: string): string => JSON.stringify(['chronolog/private-state/v1', log, topic])
 /** The arguments of the run. `author`: the id of their key. Its proof opens them, so nobody else can hand it in, and it counts for these public words only. `says`: canonical JSON.
  * `axioms`, canonical JSON too, if the topic's program is hidden and `run-axioms` answers for its runs. */
 export const privateStateArgs = (author: string, says: string, axioms?: string): readonly string[] => ['private-state', author, says, ...(axioms === undefined ? [] : [axioms])]
 
-const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-function fromBase64(text: string): Uint8Array {
-  const digits = text.replace(/=+$/u, ''), out = new Uint8Array(Math.floor((digits.length * 3) / 4))
-  let held = 0, bits = 0, at = 0
-  for (const digit of digits) {
-    held = ((held << 6) | BASE64.indexOf(digit)) & 0xffff
-    bits += 6
-    if (bits >= 8) out[at++] = (held >> (bits -= 8)) & 255
-  }
-  return out
+/** Texts with a zero after each. Sandboxes have no TextDecoder. This throws at what isn't UTF-8. */
+const textOf = (bytes: Uint8Array): string => decodeURIComponent(Array.from(bytes, b => `%${b.toString(16).padStart(2, '0')}`).join(''))
+const ENDS = ['exit', 'signal', 'trapped', 'fuel_exhausted', 'stack_exhausted', 'module_rejected', 'deadlock']
+/** What a program sees of a run that its owner hands it, in the form of `zk verify --json`. */
+export interface SeenRun {
+  readonly run: string
+  readonly place: string
+  readonly opened: { readonly program?: string; readonly args?: readonly string[]; readonly outcome?: { readonly end: string; readonly code: number; readonly signal: number }; readonly stdout?: string }
 }
-/**
- * What the owner of a sealed run opens of it, for a program: `readWasiProcessOpenings` without its imports, for values that are text. Null: it is no sealed journal, or something
- * in the openings isn't what it commits.
- */
-export function openSealedJournal(sha256: Sha256Hex, journal: string, openings: readonly { readonly field: string; readonly key: string; readonly valueBase64: string }[]): { readonly purpose: string; readonly opened: Readonly<Record<string, string>> } | null {
-  const said = JSON.parse(journal) as { readonly format: string; readonly purpose: string; readonly sealed: Readonly<Record<string, string>> }, opened: Record<string, string> = {}
-  // The one way to write it, so no field stands in it twice
-  if (JSON.stringify(said) !== journal || said.format !== 'chronolog-wasi-process-sealed/v1') return null
-  const domain = 'chronolog-wasi-seal/v1', head = Uint8Array.from([0, 0, 0, domain.length, ...[...domain].map(c => c.charCodeAt(0)), 0])
-  for (const { field, key, valueBase64 } of openings) {
-    const value = fromBase64(valueBase64), all = new Uint8Array(head.length + 32 + value.length)
-    if (!/^[0-9a-f]{64}$/u.test(key) || !Object.hasOwn(said.sealed, field) || Object.hasOwn(opened, field)) return null
-    all.set(head)
-    all.set(bytesOf(key), head.length)
-    all.set(value, head.length + 32)
-    if (sha256(all) !== said.sealed[field]) return null
-    // Sandboxes have no TextDecoder. This throws at what isn't UTF-8
-    opened[field] = decodeURIComponent(Array.from(value, b => `%${b.toString(16).padStart(2, '0')}`).join(''))
+/** `takeRun` without its imports, for a program that goes by what a run was asked and what it said. Null: it has another form, something in it isn't of this run, or `place` is closed. */
+export function seeRun(sha256: Sha256Hex, bytes: Uint8Array): SeenRun | null {
+  const number = (at: number): number => (bytes[at]! | (bytes[at + 1]! << 8) | (bytes[at + 2]! << 16)) + bytes[at + 3]! * 2 ** 24
+  const hex = (of: Uint8Array): string => Array.from(of, b => b.toString(16).padStart(2, '0')).join('')
+  const join = (...parts: readonly Uint8Array[]): Uint8Array => {
+    const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0))
+    parts.reduce((at, part) => { out.set(part, at); return at + part.length }, 0)
+    return out
   }
-  return { purpose: said.purpose, opened }
+  if (bytes.length < 516) return null
+  const form = Uint8Array.from('chronolog/run/v1', c => c.charCodeAt(0)), open = new Map<number, Uint8Array>(), none = new Uint8Array(4)
+  let at = 516, from = 0
+  for (let n = number(512); n > 0; n--) {
+    if (bytes.length < at + 40) return null
+    const field = number(at), length = number(at + 36), end = at + 40 + length
+    if (field > 15 || field < from || end > bytes.length) return null
+    const value = bytes.subarray(at + 40, end)
+    if (sha256(join(bytes.subarray(at + 4, at + 36), form, place4(field), none, place4(length), none, value)) !== hex(bytes.subarray(32 * field, 32 * field + 32))) return null
+    open.set(field, value)
+    at = end
+    from = field + 1
+  }
+  const [program, args, place, outcome, stdout] = [0, 2, 7, 8, 9].map(field => open.get(field))
+  if (at !== bytes.length || place === undefined) return null
+  const half = (of: number): Uint8Array => bytesOf(sha256(bytes.subarray(256 * of, 256 * of + 256)))
+  return {
+    run: sha256(join(half(0), half(1))), place: hex(place),
+    opened: {
+      ...(program === undefined ? {} : { program: `cas:sha256-${hex(program)}` }), ...(args === undefined ? {} : { args: textOf(args).split('\0').slice(0, -1) }),
+      ...(outcome === undefined ? {} : { outcome: { end: ENDS[outcome[0]!] ?? '', code: outcome[1]! | (outcome[2]! << 8) | (outcome[3]! << 16) | (outcome[4]! << 24), signal: outcome[5]! } }),
+      ...(stdout === undefined ? {} : { stdout: textOf(stdout) }),
+    },
+  }
 }

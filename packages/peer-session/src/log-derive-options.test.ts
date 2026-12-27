@@ -7,7 +7,7 @@ const sp1Prover = { url: 'http://127.0.0.1:7199', bearerToken: 'secret', allowSp
 /** One of each: a new option doesn't compile without a value here. */
 const all: { readonly [name in keyof Options]-?: NonNullable<Options[name]> } = {
   policy: { mode: 'trust', trustedSigners: signers, threshold: 1 }, attest: 'own',
-  processProofs: { trustedJetImages: images, vkAttestations: [], trustedVkSigners: vkSigners, vkThreshold: 1, compileProofs: [], trustedVkBindings: vkBindings },
+  processProofs: { trustedJetImages: images, vkWords: [], trustedVkSigners: vkSigners, vkThreshold: 1, compileProofs: [], trustedVkBindings: vkBindings },
   verify,
   deferUnclaimedMs: 5, claimAnySize: true, runLane: { run: () => Promise.reject(new Error('not called')), close: () => undefined },
   sp1Prover,

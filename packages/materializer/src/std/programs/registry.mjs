@@ -1,11 +1,9 @@
 import { componentProgram } from 'chronolog/reducer';
 import { nameContent } from './shared/content-map.mjs';
 import { withDb } from './shared/sqlite-db.mjs';
-import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
+import { canonicalJson, sha256 } from 'chronolog:crypto';
 
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
-const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/;
-const SIGNATURE_HEX = /^[0-9a-f]{6618}$/;
 
 function isWriter(ctx, actor) {
   return ctx.can('writer', actor);
@@ -46,7 +44,6 @@ function ensureSchema(db) {
       verdict TEXT,
       runtime TEXT,
       signer TEXT NOT NULL,
-      signature TEXT NOT NULL,
       notes TEXT,
       created_at INTEGER NOT NULL
     );
@@ -128,48 +125,24 @@ export const packageRegistryComponent = {
       }
 
       if (action === 'attest') {
-        const att = input.attestation;
-        if (!att || typeof att !== 'object' || !att.payload || typeof att.payload !== 'object') {
-          return { ok: false, code: 'invalid_attestation' };
-        }
-        if (att.payload.format !== 'chronolog-attestation/v1') return { ok: false, code: 'invalid_attestation_format' };
-        if (typeof att.signer !== 'string' || !SIGNING_KEY_HEX.test(att.signer) || typeof att.signature !== 'string' || !SIGNATURE_HEX.test(att.signature)) {
-          return { ok: false, code: 'invalid_attestation_signature' };
-        }
-        const msg = 'chronolog/attestation/v1:' + canonicalJson(att.payload);
-        if (!verifyMLDSA65(att.signer, msg, att.signature)) {
-          return { ok: false, code: 'attestation_signature_failed' };
-        }
-        const kind = att.payload.kind;
-        let targetRef;
-        let drvRef;
-        let verdict = null;
-        let runtime = null;
-        let notes = null;
-        if (kind === 'build') {
-          targetRef = typeof att.payload.outputRef === 'string' ? att.payload.outputRef : '';
-          drvRef = typeof att.payload.drvRef === 'string' ? att.payload.drvRef : null;
-          runtime = typeof att.payload.runtime === 'string' ? att.payload.runtime : null;
-        } else if (kind === 'audit') {
-          targetRef = typeof att.payload.outputRef === 'string' ? att.payload.outputRef : '';
-          drvRef = typeof att.payload.drvRef === 'string' ? att.payload.drvRef : null;
-          verdict = typeof att.payload.verdict === 'string' ? att.payload.verdict : null;
-          notes = typeof att.payload.notes === 'string' ? att.payload.notes : null;
-        } else {
-          return { ok: false, code: 'unknown_attestation_kind' };
-        }
-        if (!CAS_REF.test(targetRef)) return { ok: false, code: 'invalid_attestation_target' };
-        const id = sha256(att.signer + ':' + msg);
+        const { kind, outputRef, drvRef = null, runtime = null, verdict = null, notes = null } = input;
+        const text = (value, most) => typeof value === 'string' && value.length > 0 && value.length <= most;
+        if (typeof outputRef !== 'string' || !CAS_REF.test(outputRef) || (drvRef !== null && (typeof drvRef !== 'string' || !CAS_REF.test(drvRef))) ||
+            (runtime !== null && !text(runtime, 256)) || (notes !== null && !text(notes, 4096))) return { ok: false, code: 'invalid_attestation' };
+        const complete = kind === 'build' ? drvRef !== null && runtime !== null && verdict === null : kind === 'audit' && (verdict === 'approved' || verdict === 'revoked');
+        if (!complete) return { ok: false, code: 'invalid_attestation' };
+        // The command's author says it. The same words of two people are two, and of one person one
+        const id = sha256(canonicalJson([tx.author, kind, outputRef, drvRef, runtime, verdict, notes]));
         const isNew = db.query('SELECT 1 FROM attestations WHERE id = ?', [id]).rows.length === 0;
         db.exec(
-          'INSERT OR IGNORE INTO attestations(id, kind, target_ref, drv_ref, verdict, runtime, signer, signature, notes, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [id, kind, targetRef, drvRef, verdict, runtime, att.signer, att.signature, notes, tx.authorTimestampMs],
+          'INSERT OR IGNORE INTO attestations(id, kind, target_ref, drv_ref, verdict, runtime, signer, notes, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [id, kind, outputRef, drvRef, verdict, runtime, tx.author, notes, tx.authorTimestampMs],
           { mode: 'admin' },
         );
         return {
           ok: true,
-          state: next(db, 'attestations', isNew ? [targetRef, drvRef] : []),
-          events: [{ topic: 'registry.attested', payload: { kind, targetRef, signer: att.signer } }],
+          state: next(db, 'attestations', isNew ? [outputRef, drvRef] : []),
+          events: [{ topic: 'registry.attested', payload: { kind, outputRef, signer: tx.author } }],
         };
       }
 
@@ -246,7 +219,7 @@ export const packageRegistryComponent = {
         const res = db.query(sql, version ? [name, version] : [name]);
         if (res.rows.length === 0) return null;
         const r = res.rows[0];
-        const att = db.query('SELECT kind, verdict, signer, signature, drv_ref, runtime, notes FROM attestations WHERE target_ref = ? ORDER BY created_at ASC', [r[2]]);
+        const att = db.query('SELECT kind, verdict, signer, drv_ref, runtime, notes FROM attestations WHERE target_ref = ? ORDER BY created_at ASC', [r[2]]);
         return {
           name: r[0],
           version: r[1],
@@ -258,7 +231,7 @@ export const packageRegistryComponent = {
           publisher: r[7],
           publishedAt: r[8],
           revoked: Boolean(r[9]),
-          attestations: att.rows.map(a => ({ kind: a[0], verdict: a[1], signer: a[2], signature: a[3], drvRef: a[4], runtime: a[5], notes: a[6] })),
+          attestations: att.rows.map(a => ({ kind: a[0], verdict: a[1], signer: a[2], drvRef: a[3], runtime: a[4], notes: a[5] })),
         };
       }
 
@@ -289,8 +262,8 @@ export const packageRegistryComponent = {
 
       if (q === 'attestations') {
         const targetRef = typeof req.targetRef === 'string' ? req.targetRef : '';
-        const res = db.query('SELECT id, kind, target_ref, drv_ref, verdict, runtime, signer, signature, notes, created_at FROM attestations WHERE target_ref = ? ORDER BY created_at ASC', [targetRef]);
-        return res.rows.map(a => ({ id: a[0], kind: a[1], targetRef: a[2], drvRef: a[3], verdict: a[4], runtime: a[5], signer: a[6], signature: a[7], notes: a[8], createdAt: a[9] }));
+        const res = db.query('SELECT id, kind, target_ref, drv_ref, verdict, runtime, signer, notes, created_at FROM attestations WHERE target_ref = ? ORDER BY created_at ASC', [targetRef]);
+        return res.rows.map(a => ({ id: a[0], kind: a[1], targetRef: a[2], drvRef: a[3], verdict: a[4], runtime: a[5], signer: a[6], notes: a[7], createdAt: a[8] }));
       }
 
       const limit = typeof req.limit === 'number' && req.limit > 0 ? Math.min(200, Math.floor(req.limit)) : 50;
@@ -302,12 +275,12 @@ export const packageRegistryComponent = {
     const text = { type: 'string' };
     const ref = { type: 'string', pattern: '^cas:sha256-[0-9a-f]{64}$' };
     const object = (properties, required = []) => ({ type: 'object', properties, required });
-    const attestation = object({ payload: { ...object({}), additionalProperties: true }, signer: text, signature: text }, ['payload', 'signer', 'signature']);
     return {
       commands: [
         { name: 'publish', description: 'Publish a content-addressed package release and its provenance.',
           input: object({ name: text, version: text, pkgRef: ref, drvRef: ref, runtime: text, description: text, builtins: { type: 'array', items: text }, describeSchema: true }, ['name', 'version', 'pkgRef']) },
-        { name: 'attest', description: 'Record a signed ML-DSA-65 build or audit attestation.', input: object({ attestation }, ['attestation']) },
+        { name: 'attest', description: 'Say that a recipe gave you this package (`build`), or what you think of the package (`audit`). It counts as yours.',
+          input: object({ kind: { type: 'string', enum: ['build', 'audit'] }, outputRef: ref, drvRef: ref, runtime: text, verdict: { type: 'string', enum: ['approved', 'revoked'] }, notes: text }, ['kind', 'outputRef']) },
         { name: 'revoke', description: 'Revoke a published package version.', input: object({ name: text, version: text }, ['name', 'version']) },
         { name: 'applyFrom', description: 'What another topic of this domain sends (`applies`): only the fold hands it over', input: object({ commands: { type: 'array', items: true } }, ['commands']) },
       ],
@@ -317,7 +290,7 @@ export const packageRegistryComponent = {
           input: object({ name: text, after: text, limit: { type: 'integer', minimum: 1, maximum: 100 } }, ['name']) },
         { name: 'resolve', description: 'Resolve a package name/version to its CAS root and attestations.', input: object({ name: text, version: text }, ['name']) },
         { name: 'resolveByHash', description: 'Look up package provenance by its CAS root.', input: object({ pkgRef: ref }, ['pkgRef']) },
-        { name: 'attestations', description: 'List verified attestations for a CAS root.', input: object({ targetRef: ref }, ['targetRef']) },
+        { name: 'attestations', description: 'List what was said of a package, and by whom.', input: object({ targetRef: ref }, ['targetRef']) },
         { name: 'list', description: 'List published packages.', input: object({ limit: { type: 'integer', minimum: 1, maximum: 200 } }) },
       ],
     };

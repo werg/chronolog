@@ -161,7 +161,7 @@ export type DerivationInput = DerivationPublicInput | DerivationSaltedInput
 /**
  * `chronolog-drv/v2`: one model for every derivation (reducer packages, page publications,
  * state and control snapshots, notary checkpoints): a pinned function applied to inputs and
- * parameters. Claims (`chronolog-attestation/v1`) bind a node's hash to its output.
+ * parameters. Whoever claims that a node has an output says so by a command in a log.
  */
 export interface ChronologDerivationNode {
   readonly format: 'chronolog-drv/v2'

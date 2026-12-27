@@ -197,10 +197,7 @@ fn beside_whole(rng: &mut StdRng) -> (u64, u64) {
     let m = [23, 52][rng.random_range(0..2)];
     let whole = 1 << 63 | one(rng, 63, m);
     let e: u64 = rng.random_range(870..1155);
-    (
-        whole >> rng.random_range(0..40),
-        e << 52 | one(rng, 52, 23),
-    )
+    (whole >> rng.random_range(0..40), e << 52 | one(rng, 52, 23))
 }
 
 /// Random operands: any bits, near each other, few bits set, small whole numbers, and what lies beside the borders of rounding.

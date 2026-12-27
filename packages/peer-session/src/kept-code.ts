@@ -3,9 +3,11 @@
  * every program. Its checker reads the program and the proof in a sealed run of its own. `kept-code` is public too: it checks the proof of that run in another sealed run, and says
  * by which commitment others know the program that passed. That is the one proof that anybody else needs.
  */
-import { bytesToHex, concatBytes, decodeUtf8, hexToBytes } from '@chronolog/canonical'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { bytesToHex, concatBytes, hexToBytes } from '@chronolog/canonical'
+import { canonicalJson } from '@chronolog/protocol'
+import type { OpenFields } from '../../materializer/src/wasi-process-proof.js'
 import { number, type PrivateCodeValues, privateCodeBytes, type RunToRead, runToRead, value } from './run-axioms.js'
+import { saidBy } from './said-by.js'
 import { KEPT_CODE_REF } from './sealed-programs.generated.js'
 
 export interface KeptLaw {
@@ -20,7 +22,7 @@ export interface KeptLaw {
 }
 
 /** What `kept-code` has to see of the checker's run. Its proof shows none of it. */
-export const KEPT_CODE_READS = ['args', 'environment', 'module', 'outcome', 'reads'] as const
+export const KEPT_CODE_READS = ['program', 'args', 'environment', 'grants', 'outcome', 'reads', 'given'] as const
 
 /** The bytes as a `Wasm.File.File`, 256 of them in each number. */
 export function fileTerm(bytes: Uint8Array): string {
@@ -31,7 +33,7 @@ export function fileTerm(bytes: Uint8Array): string {
   }
   return `${pieces.join('(')}"std.List.Defs.[]"${')'.repeat(Math.max(pieces.length - 1, 0))}`
 }
-/** The arguments of the checker's run. The proof is its input. Nothing else may be given to it: no variables, no files. */
+/** The arguments of the checker's run. The proof is its input. Nothing else may be given to it: no variables, no files, no other proofs. */
 export const lawCheckerArgs = (law: KeptLaw, program: Uint8Array): readonly string[] =>
   ['antt-core', '--proves', law.statement.replace('{file}', () => fileTerm(program)), 'submission.a']
 
@@ -45,27 +47,22 @@ export const keptCodeInput = (of: {
   /** The program as it was proved, without the shell. */
   readonly program: Uint8Array
   readonly shell?: Uint8Array
-  /** Runs of the whole module: the key of `module` of each (`openWasiProcessFields`). */
-  readonly moduleKeys?: readonly string[]
+  /** Runs of the whole module: the key of `program` of each (`runKey`). */
+  readonly programKeys?: readonly Uint8Array[]
   /** Hidden programs of topics: what `privateCode` was given. */
   readonly codes?: readonly { readonly codeKey: string; readonly values: PrivateCodeValues }[]
 }): Uint8Array => concatBytes(
   runToRead(of.run), value(of.program), ...(of.shell === undefined ? [] : [value(of.shell)]),
-  number(of.moduleKeys?.length ?? 0), ...(of.moduleKeys ?? []).map(hexToBytes),
+  number(of.programKeys?.length ?? 0), ...(of.programKeys ?? []),
   number(of.codes?.length ?? 0), ...(of.codes ?? []).flatMap(c => [hexToBytes(c.codeKey), privateCodeBytes(c.values)]),
 )
 
 /**
- * Whether the hidden program `of` was proved to keep `law`. `of`: `sealed.module` in the journal of a run by it, or `config.code` of a topic.
- * `opened`: what the proof of `kept-code` opens. Whoever asks has verified it. Throws if it is about another law or program.
+ * Whether the hidden program `of` was proved to keep `law`. `of`: the leaf of `program` of a run by it, in hex, or `config.code` of a topic.
+ * `open`: what the proof of `kept-code` opens. Whoever asks has verified it. Throws if it is about another law or program.
  */
-export function readKeptCode(opened: { readonly args?: Uint8Array; readonly module?: Uint8Array; readonly outcome?: Uint8Array; readonly stdout?: Uint8Array }, wants: { readonly law: KeptLaw; readonly of: string }): void {
-  const { args, module, outcome, stdout } = opened
-  if (args === undefined || module === undefined || outcome === undefined || stdout === undefined) throw new Error('KEPT_CODE_HIDDEN')
-  if (decodeUtf8(module) !== JSON.stringify(KEPT_CODE_REF)) throw new Error('KEPT_CODE_PROGRAM')
-  if (decodeUtf8(args) !== JSON.stringify(keptCodeArgs(wants.law))) throw new Error('KEPT_CODE_LAW')
-  if (decodeUtf8(outcome) !== '{"exitCode":0,"outcome":"exit"}') throw new Error('KEPT_CODE_REFUSED')
-  const said = JSON.parse(decodeUtf8(stdout)) as { readonly format: string; readonly modules: readonly string[]; readonly codes: readonly string[] } & JsonValue
+export function readKeptCode(open: OpenFields, wants: { readonly law: KeptLaw; readonly of: string }): void {
+  const said = saidBy(open, { program: [KEPT_CODE_REF], args: keptCodeArgs(wants.law) }, why => { throw new Error(`KEPT_CODE_${why === 'ASKED' ? 'LAW' : why}`) }) as { readonly format: string; readonly programs: readonly string[]; readonly codes: readonly string[] }
   if (said.format !== 'chronolog-kept-code/v1') throw new Error('KEPT_CODE_PROGRAM')
-  if (![...said.modules, ...said.codes].includes(wants.of)) throw new Error('KEPT_CODE_OTHER')
+  if (![...said.programs, ...said.codes].includes(wants.of)) throw new Error('KEPT_CODE_OTHER')
 }

@@ -1408,10 +1408,6 @@ function logContentMirror(request: (hashes: readonly string[]) => ReturnType<Log
     },
     pushNode: unsupported,
     pushSubgraph: unsupported,
-    fetchDerivationAttestations: () => Promise.resolve({ attestations: [] }),
-    publishDerivationAttestation: unsupported,
-    fetchAuditAttestations: () => Promise.resolve([]),
-    publishAuditAttestation: unsupported,
   }
 }
 

@@ -1,5 +1,5 @@
-import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
-import { KEY_ID, WHOLE_KEY, idList, idOf } from './shared/key-id.mjs';
+import { canonicalJson, sha256 } from 'chronolog:crypto';
+import { KEY_ID, idList } from './shared/key-id.mjs';
 
 /**
  * `chronolog/builders`: derivation governance for a log (`$builders`).
@@ -9,25 +9,24 @@ import { KEY_ID, WHOLE_KEY, idList, idOf } from './shared/key-id.mjs';
  *   `sanctions: { onRefuted, onFalseChallenge }` (`'distrust' | 'revoke-role'`),
  *   `maxOpenChallenges` (per challenger). Administrators change it (`configure`, the default action; `addBuilder` /
  *   `removeBuilder` with an `id`). Everybody is named by the id of their key.
- * - Claims (`chronolog-attestation/v1`) bind a derivation to its output. A writer who re-derived
- *   a claim and got another output posts `challenge`. Eligible verifiers (builders, auditors,
- *   verifiers, administrators; never the claim's signer or the challenger; never a distrusted one)
- *   re-derive outside consensus and their signed claims on the same derivation are relayed with
- *   `attest`. The first output `quorum` distinct verifiers agree on resolves the challenge: every
- *   party whose output differs is sanctioned (the claim's signer, a false challenger, a dissenting
- *   verifier). No single key, administrators included, can resolve a challenge alone.
+ * - `claim` is its author's word that a derivation has an output. Nothing is signed besides the command. One that is wrong can be
+ *   challenged for as long as it stands: its author can't take it back, and only their claims of over 30 days ago make room for new ones.
+ * - A writer who re-derived a claim and got another output posts `challenge`. Eligible verifiers (builders, auditors,
+ *   verifiers, administrators; never the claim's author or the challenger; never a distrusted one) re-derive
+ *   outside consensus, and each says with `vote` what they got. The first output `quorum` of them agree on
+ *   resolves the challenge: every party whose output differs is sanctioned (the claim's author, a false
+ *   challenger, a dissenting verifier). No single key, administrators included, can resolve a challenge alone.
  * - `distrusted` signers are ignored for every later claim on the log, by this module (builds,
  *   publications, challenges, votes) and by clients (snapshots, checkpoints, claims).
  */
 
-const SIGNATURE_HEX = /^[0-9a-f]{6618}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
-const CLAIM_FORMAT = 'chronolog-attestation/v1';
 const DERIVATION_KINDS = ['build', 'publication'];
-const CLAIM_KEYS = ['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context'];
 const SANCTIONS = ['distrust', 'revoke-role'];
 const MAX_RESOLVED = 256;
 const MAX_VOTES = 64;
+const MAX_CLAIMS_EACH = 256;
+const CLAIM_STANDS_MS = 30 * 24 * 3600 * 1000;
 const MAX_DISTRUSTED = 4096;
 const MAX_ROUNDS = 8;
 const MAX_FAULTS = 256;
@@ -37,31 +36,32 @@ function isAdmin(ctx, actor) {
   return ctx.can('administrator', actor);
 }
 
-function claimMessage(p) {
-  if (!p || typeof p !== 'object' || Array.isArray(p) || p.format !== CLAIM_FORMAT) return null;
-  if (Object.keys(p).some(k => !CLAIM_KEYS.includes(k))) return null;
-  if (typeof p.outputRef !== 'string' || !CAS_REF.test(p.outputRef)) return null;
-  if (p.drvRef !== undefined && (typeof p.drvRef !== 'string' || !CAS_REF.test(p.drvRef))) return null;
-  if (p.kind === 'audit') {
-    if (p.verdict !== 'approved' && p.verdict !== 'revoked') return null;
-  } else if (!DERIVATION_KINDS.includes(p.kind) || typeof p.drvRef !== 'string' || typeof p.runtime !== 'string' || p.verdict !== undefined) {
-    return null;
+const own = (of, key) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(of, key);
+const isRuntime = v => typeof v === 'string' && v.length > 0 && v.length <= 256;
+
+/** What `author` says, by a name of its own: the same words of two people are two claims. */
+const claimIdOf = ({ signer, kind, drvRef, outputRef, runtime }) => sha256('chronolog/claim/v2:' + canonicalJson([signer, kind, drvRef, outputRef, runtime]));
+
+function claim(cur, input, tx, ctx) {
+  if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
+  if (isDistrusted(cur, tx.author)) return { ok: false, code: 'signer_distrusted' };
+  const { kind, drvRef, outputRef, runtime } = input;
+  if (!DERIVATION_KINDS.includes(kind) || typeof drvRef !== 'string' || !CAS_REF.test(drvRef) || typeof outputRef !== 'string' || !CAS_REF.test(outputRef) || !isRuntime(runtime)) {
+    return { ok: false, code: 'invalid_claim' };
   }
-  return 'chronolog/attestation/v1:' + canonicalJson(p);
-}
-
-/** The claim's message when its signature verifies, else null. */
-function verifiedClaim(att) {
-  if (!att || typeof att !== 'object') return null;
-  if (typeof att.signer !== 'string' || !WHOLE_KEY.test(att.signer)) return null;
-  if (typeof att.signature !== 'string' || !SIGNATURE_HEX.test(att.signature)) return null;
-  const msg = claimMessage(att.payload);
-  if (msg === null || !verifyMLDSA65(att.signer, msg, att.signature)) return null;
-  return msg;
-}
-
-function claimIdOf(att, msg) {
-  return sha256('chronolog/claim-id/v1:' + att.signer + ':' + msg);
+  const said = { signer: tx.author, kind, drvRef, outputRef, runtime };
+  const id = claimIdOf(said);
+  if (own(cur.claims, id)) return { ok: true, state: cur };
+  // Not before any other claim here: who dates one back can't have it make room the sooner
+  const atMs = Object.values(cur.claims).reduce((at, c) => Math.max(at, c.atMs), tx.authorTimestampMs);
+  const claims = { ...cur.claims, [id]: { ...said, atMs, opId: tx.opId } };
+  const mine = Object.keys(claims).filter(k => claims[k].signer === tx.author);
+  if (mine.length > MAX_CLAIMS_EACH) {
+    const oldest = mine.sort((a, b) => claims[a].atMs - claims[b].atMs || (a < b ? -1 : 1))[0];
+    if (atMs - claims[oldest].atMs < CLAIM_STANDS_MS) return { ok: false, code: 'claim_limit' };
+    delete claims[oldest];
+  }
+  return { ok: true, state: { ...cur, claims }, events: [{ topic: '$builders.claimed', payload: { claim: id, ...said } }] };
 }
 
 function normalize(state) {
@@ -81,6 +81,7 @@ function normalize(state) {
       onFalseChallenge: SANCTIONS.includes(sanctions.onFalseChallenge) ? sanctions.onFalseChallenge : 'distrust',
     },
     maxOpenChallenges: Number.isSafeInteger(s.maxOpenChallenges) && s.maxOpenChallenges >= 1 ? s.maxOpenChallenges : 8,
+    claims: s.claims && typeof s.claims === 'object' && !Array.isArray(s.claims) ? s.claims : {},
     challenges: s.challenges && typeof s.challenges === 'object' && !Array.isArray(s.challenges) ? s.challenges : {},
     distrusted: s.distrusted && typeof s.distrusted === 'object' && !Array.isArray(s.distrusted) ? s.distrusted : {},
     faults: s.faults && typeof s.faults === 'object' && !Array.isArray(s.faults) ? s.faults : {},
@@ -213,26 +214,23 @@ function tryResolve(next, events, id, tx) {
   }
 }
 
+/** Its author derived a claim again and got something else. */
 function challenge(cur, input, tx, ctx) {
   if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
   if (isDistrusted(cur, tx.author)) return { ok: false, code: 'challenger_distrusted' };
-  if (input.challenger !== undefined && input.challenger !== tx.author) return { ok: false, code: 'challenger_mismatch' };
-  const claim = input.claim;
-  const msg = verifiedClaim(claim);
-  if (msg === null || claim.payload.kind === 'audit') return { ok: false, code: 'invalid_claim' };
-  if (input.drvRef !== claim.payload.drvRef || input.claimedOutput !== claim.payload.outputRef) return { ok: false, code: 'challenge_claim_mismatch' };
-  if (typeof input.recomputedOutput !== 'string' || !CAS_REF.test(input.recomputedOutput) || input.recomputedOutput === claim.payload.outputRef) {
+  const id = input.claim;
+  if (!own(cur.claims, id)) return { ok: false, code: 'claim_not_found' };
+  const said = cur.claims[id];
+  if (typeof input.recomputedOutput !== 'string' || !CAS_REF.test(input.recomputedOutput) || input.recomputedOutput === said.outputRef) {
     return { ok: false, code: 'invalid_recomputed_output' };
   }
-  const signer = idOf(claim.signer);
-  if (signer === tx.author) return { ok: false, code: 'self_challenge' };
-  const id = claimIdOf(claim, msg);
-  if (Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_exists' };
+  if (said.signer === tx.author) return { ok: false, code: 'self_challenge' };
+  if (own(cur.challenges, id)) return { ok: false, code: 'challenge_exists' };
   const open = Object.values(cur.challenges).filter(c => c.status === 'open' && c.challenger === tx.author).length;
   if (open >= cur.maxOpenChallenges) return { ok: false, code: 'challenge_limit' };
   const entry = {
-    id, kind: claim.payload.kind, drvRef: claim.payload.drvRef, signer, challenger: tx.author,
-    claimedOutput: claim.payload.outputRef, recomputedOutput: input.recomputedOutput,
+    id, kind: said.kind, drvRef: said.drvRef, signer: said.signer, challenger: tx.author,
+    claimedOutput: said.outputRef, recomputedOutput: input.recomputedOutput,
     status: 'open', openedAtMs: tx.authorTimestampMs, opId: tx.opId, votes: {}, runtimes: [], evidence: [], rounds: [],
   };
   const next = { ...cur, challenges: { ...cur.challenges, [id]: entry } };
@@ -242,52 +240,47 @@ function challenge(cur, input, tx, ctx) {
   };
 }
 
-function attest(cur, input, tx, ctx) {
+/** Why `tx.author` can't say what the derivation of `c` gives, or null. */
+function cannotVote(cur, c, input, tx, ctx) {
+  if (typeof input.outputRef !== 'string' || !CAS_REF.test(input.outputRef) || !isRuntime(input.runtime)) return { ok: false, code: 'invalid_vote' };
+  if (tx.author === c.signer || tx.author === c.challenger) return { ok: false, code: 'party_cannot_verify' };
+  return eligibleVerifier(cur, ctx, tx.author) ? null : { ok: false, code: 'verifier_not_eligible' };
+}
+
+/** What a verifier got who derived it again. Each votes once in a round. */
+function vote(cur, input, tx, ctx) {
   if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
   const id = input.challenge;
-  if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
+  if (!own(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
   const c = cur.challenges[id];
   if (c.status !== 'open') return { ok: false, code: 'challenge_resolved' };
-  const claims = Array.isArray(input.claims) ? input.claims : [];
-  if (claims.length === 0 || claims.length > MAX_VOTES) return { ok: false, code: 'invalid_claims' };
-  const votes = { ...c.votes };
-  const runtimes = Array.isArray(c.runtimes) ? c.runtimes.slice() : [];
-  let added = 0;
-  for (const claim of claims) {
-    if (verifiedClaim(claim) === null || claim.payload.kind === 'audit' || claim.payload.drvRef !== c.drvRef) return { ok: false, code: 'invalid_claim' };
-    const pk = idOf(claim.signer);
-    if (pk === c.signer || pk === c.challenger) return { ok: false, code: 'party_cannot_verify' };
-    if (!eligibleVerifier(cur, ctx, pk)) return { ok: false, code: 'verifier_not_eligible' };
-    if (Object.prototype.hasOwnProperty.call(votes, pk)) continue;
-    if (Object.keys(votes).length >= MAX_VOTES) return { ok: false, code: 'vote_limit' };
-    votes[pk] = claim.payload.outputRef;
-    if (!runtimes.includes(claim.payload.runtime)) runtimes.push(claim.payload.runtime);
-    added++;
-  }
-  if (added === 0) return { ok: false, code: 'no_new_votes' };
-  const next = { ...cur, challenges: { ...cur.challenges, [id]: { ...c, votes, runtimes: runtimes.sort() } } };
-  const events = [{ topic: '$builders.attested', payload: { challenge: id, votes: Object.keys(votes).length } }];
+  const no = cannotVote(cur, c, input, tx, ctx);
+  if (no !== null) return no;
+  if (own(c.votes, tx.author)) return { ok: false, code: 'voted_already' };
+  if (Object.keys(c.votes).length >= MAX_VOTES) return { ok: false, code: 'vote_limit' };
+  const votes = { ...c.votes, [tx.author]: input.outputRef };
+  const runtimes = [...new Set([...(Array.isArray(c.runtimes) ? c.runtimes : []), input.runtime])].sort();
+  const next = { ...cur, challenges: { ...cur.challenges, [id]: { ...c, votes, runtimes } } };
+  const events = [{ topic: '$builders.voted', payload: { challenge: id, votes: Object.keys(votes).length } }];
   tryResolve(next, events, id, tx);
   return { ok: true, state: next, events };
 }
 
 /**
- * Reopen a settled (or faulted) verdict with something new: verifier claims from signers who have
- * not voted on it before, a verifier runtime or version not used before, or evidence not cited
- * before. An identical re-challenge is rejected. The new round needs its own quorum; when it
+ * Reopen a settled (or faulted) verdict with something new: the vote of a verifier who has not voted
+ * on it before or with a runtime not used before, or evidence not cited before. An identical
+ * re-challenge is rejected. The new round needs its own quorum; when it
  * settles, the previous round's sanctions are lifted and the new ones applied.
  */
 function reopen(cur, input, tx, ctx) {
   if (!ctx.can('writer', tx.author)) return { ok: false, code: 'writer_required' };
   const id = input.challenge;
-  if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
+  if (!own(cur.challenges, id)) return { ok: false, code: 'challenge_not_found' };
   const c = cur.challenges[id];
   if (c.status === 'open') return { ok: false, code: 'challenge_open' };
   const rounds = Array.isArray(c.rounds) ? c.rounds : [];
   if (rounds.length >= MAX_ROUNDS) return { ok: false, code: 'reopen_limit' };
   if (input.evidence !== undefined && (typeof input.evidence !== 'string' || !CAS_REF.test(input.evidence))) return { ok: false, code: 'invalid_evidence' };
-  const claims = Array.isArray(input.claims) ? input.claims : [];
-  if (claims.length > MAX_VOTES) return { ok: false, code: 'invalid_claims' };
   const seenSigners = new Set(Object.keys(c.votes));
   const seenRuntimes = new Set(Array.isArray(c.runtimes) ? c.runtimes : []);
   for (const r of rounds) { for (const k of Object.keys(r.votes)) seenSigners.add(k); for (const rt of r.runtimes) seenRuntimes.add(rt); }
@@ -295,20 +288,17 @@ function reopen(cur, input, tx, ctx) {
   const votes = {};
   const runtimes = [];
   let fresh = input.evidence !== undefined && !seenEvidence.has(input.evidence);
-  for (const claim of claims) {
-    if (verifiedClaim(claim) === null || claim.payload.kind === 'audit' || claim.payload.drvRef !== c.drvRef) return { ok: false, code: 'invalid_claim' };
-    const pk = idOf(claim.signer);
-    if (pk === c.signer || pk === c.challenger) return { ok: false, code: 'party_cannot_verify' };
-    if (!eligibleVerifier(cur, ctx, pk)) return { ok: false, code: 'verifier_not_eligible' };
-    if (Object.prototype.hasOwnProperty.call(votes, pk)) continue;
-    votes[pk] = claim.payload.outputRef;
-    if (!runtimes.includes(claim.payload.runtime)) runtimes.push(claim.payload.runtime);
-    if (!seenSigners.has(pk) || !seenRuntimes.has(claim.payload.runtime)) fresh = true;
+  if (input.outputRef !== undefined) {
+    const no = cannotVote(cur, c, input, tx, ctx);
+    if (no !== null) return no;
+    votes[tx.author] = input.outputRef;
+    runtimes.push(input.runtime);
+    if (!seenSigners.has(tx.author) || !seenRuntimes.has(input.runtime)) fresh = true;
   }
   if (!fresh) return { ok: false, code: 'reopen_not_new' };
   const round = { votes: c.votes, runtimes: Array.isArray(c.runtimes) ? c.runtimes : [], status: c.status, resolvedOutput: c.resolvedOutput === undefined ? null : c.resolvedOutput, sanctioned: Array.isArray(c.sanctioned) ? c.sanctioned : [], closedAtMs: tx.authorTimestampMs };
   const reopened = {
-    ...c, status: 'open', votes, runtimes: runtimes.sort(), rounds: rounds.concat([round]),
+    ...c, status: 'open', votes, runtimes, rounds: rounds.concat([round]),
     evidence: input.evidence === undefined ? (Array.isArray(c.evidence) ? c.evidence : []) : (Array.isArray(c.evidence) ? c.evidence : []).concat([input.evidence]),
     sanctioned: [], reopenedAtMs: tx.authorTimestampMs,
   };
@@ -366,8 +356,9 @@ export const attestedBuilders = {
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_builders_input' };
     const action = input.action === undefined ? 'configure' : input.action;
+    if (action === 'claim') return claim(cur, input, tx, ctx);
     if (action === 'challenge') return challenge(cur, input, tx, ctx);
-    if (action === 'attest') return attest(cur, input, tx, ctx);
+    if (action === 'vote') return vote(cur, input, tx, ctx);
     if (action === 'reopen') return reopen(cur, input, tx, ctx);
     if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
     if (action === 'fault') return fault(cur, input, tx);
@@ -401,9 +392,8 @@ export const attestedBuilders = {
         if (typeof input.signer === 'string') return isDistrusted(cur, input.signer);
         return Object.keys(cur.distrusted).sort();
       }
-      if (input.kind === 'challenge' && typeof input.id === 'string') {
-        return Object.prototype.hasOwnProperty.call(cur.challenges, input.id) ? cur.challenges[input.id] : null;
-      }
+      if (input.kind === 'claim') return own(cur.claims, input.id) ? cur.claims[input.id] : null;
+      if (input.kind === 'challenge') return own(cur.challenges, input.id) ? cur.challenges[input.id] : null;
       if (input.kind === 'faults') return cur.faults;
       if (input.kind === 'openChallenges') {
         return Object.keys(cur.challenges).filter(k => cur.challenges[k].status === 'open').sort();

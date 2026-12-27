@@ -6,19 +6,11 @@ import {
   putPackageDag,
   putTreeDag,
 } from '@chronolog/records'
-import { signClaim } from '@chronolog/protocol'
-import { openApplicationDevice } from './device.js'
 import {
   createBytesStoreCasMirrorStore,
   createCasMirrorClient,
   createCasMirrorHandler,
 } from './mirror.js'
-
-async function makeDevice() {
-  const store = new MemoryBytesStore()
-  const device = await openApplicationDevice({ store, create: true })
-  return { store, device, wrapKey: device.wrapKey }
-}
 
 async function startMirrorServer(handler: (req: Request) => Promise<Response>) {
   const server = createServer((req, res) => {
@@ -53,7 +45,7 @@ async function startMirrorServer(handler: (req: Request) => Promise<Response>) {
 }
 
 describe('Reusable WinterCG CAS Mirror, & Authenticated Provenance', () => {
-  it('serves single nodes (304 + Range), CBOR subgraphs, chronolog-tree/v1 files, and verified attestations', async () => {
+  it('serves single nodes (304 + Range), CBOR subgraphs, and chronolog-tree/v1 files', async () => {
     const mirrorStore = createBytesStoreCasMirrorStore(new MemoryBytesStore())
     const handler = createCasMirrorHandler({
       store: mirrorStore,
@@ -122,22 +114,6 @@ describe('Reusable WinterCG CAS Mirror, & Authenticated Provenance', () => {
         headers: { 'If-None-Match': htmlRes.headers.get('ETag')! },
       })
       expect(html304.status).toBe(304)
-
-      // 3. Verified audit attestation PUT/GET (forged signature rejected)
-      const auditor = await makeDevice()
-      const audit = await signClaim(
-        { kind: 'audit', outputRef: pkg.ref, verdict: 'approved', notes: 'clean' },
-        auditor.device.identity.publicKey,
-        auditor.device.identity.privateKey,
-      )
-      expect(await client.publishAuditAttestation(audit)).toBe(true)
-      const audits = await client.fetchAuditAttestations(pkg.ref)
-      expect(audits).toHaveLength(1)
-      expect(audits[0]!.payload.verdict).toBe('approved')
-
-      // Forged signature must be rejected by mirror
-      const forged = { ...audit, signature: '00'.repeat(3309) }
-      expect(await client.publishAuditAttestation(forged)).toBe(false)
     } finally {
       await srv.close()
     }

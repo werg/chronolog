@@ -36,10 +36,7 @@ async function pipelineBundle(forged = false): Promise<string> {
   const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
   const receipt = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/proofs/pipeline/receipt.bin', import.meta.url)))
   if (forged) receipt[receipt.length - 9]! ^= 1
-  const certificate = await putWasiProcessProof(st.cas, {
-    engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt, journal: run.journal,
-    executables: run.invocation.executables, output: run.output, reads: run.observed,
-  })
+  const certificate = await putWasiProcessProof(st.cas, { profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt, run })
   return JSON.stringify(await wasiProcessProofBundle(st.cas, certificate))
 }
 
@@ -83,7 +80,7 @@ describe('verifying a process proof inside a reducer', () => {
       chunk.reachable = true
       await vi.waitFor(async () => { expect(await writer.query('os', 'shell', null)).toMatchObject({ exitCode: 0 }) }, { timeout: 60_000, interval: 200 })
       const verdict = await writer.query('os', 'shell', null) as { stdout: string }
-      expect(verdict.stdout).toMatch(/^verified \{"format":"chronolog-wasi-process-run\/v3"/u)
+      expect(verdict.stdout).toMatch(/^verified [0-9a-f]{64}\n/u)
 
       const refused = await writer.authorCommand({ domain: 'os', topic: 'forged', command: 'verify', input: { treeRoot: bad } })
       expect(refused.provisionalOutcome?.status).toBe('accepted')

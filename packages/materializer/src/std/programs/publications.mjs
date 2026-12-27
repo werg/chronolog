@@ -1,10 +1,8 @@
-import { SIGNATURE_HEX as SIGNATURE } from '../../../../protocol/src/standard-constants.ts';
-import { KEY_ID, WHOLE_KEY, idOf } from './shared/key-id.mjs';
+import { KEY_ID } from './shared/key-id.mjs';
 import { derivationVerifiable } from './shared/drv-node.mjs';
 import { branchAdmissionOf, branchWriteAllowed, evaluateBranchRead, resolveBranchForPrincipal } from '../../../../protocol/src/branch-policy.ts';
 
 const branchOwn = (obj, key) => obj !== null && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
-import { verifyMLDSA65, canonicalJson } from 'chronolog:crypto';
 const HEX32 = /^[0-9a-f]{64}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -19,42 +17,29 @@ const MAX_HISTORY_DEFAULT = 128;
 const MAX_HISTORY_BRANCH = 32;
 const CONTENT_REF_KEYS = new Set(['profile', 'applicationId', 'id', 'epoch', 'bytes', 'mediaType', 'group', 'releaseKey']);
 
+/** Who builds and checks for this log. Null: it names nobody. */
 function buildersPolicy(ctx) {
   const b = ctx.topic('$builders');
-  return b && typeof b === 'object' && !Array.isArray(b) ? b : {};
+  return b && typeof b === 'object' && !Array.isArray(b) ? b : null;
 }
 
-
-
-
 /**
- * A release built from source names its derivation (source commit tree -> published tree) and
- * carries the publication claim: a chronolog-attestation/v1 `publication` claim binding
- * derivation -> treeRoot, signed by the publisher or a `$builders` builder. Anyone who re-derives
- * can challenge it in `$builders`.
+ * A release built from source names its derivation (source commit tree -> published tree). Where the log has `$builders`, it also
+ * names a claim that stands there (`claim`), by the publisher or a builder: that this derivation has this tree. So anyone who
+ * derives it again and gets another tree can challenge it. Elsewhere the publisher's command is the word for it, and the log takes no other.
  */
 function checkProvenance(input, tx, builders) {
-  if (input.derivation === undefined) return null;
+  if (input.derivation === undefined) return input.claim === undefined ? null : { ok: false, code: 'invalid_publication_derivation' };
   if (typeof input.derivation !== 'string' || !CAS_REF.test(input.derivation) || typeof input.treeRoot !== 'string') {
     return { ok: false, code: 'invalid_publication_derivation' };
   }
-  const c = input.claim;
-  if (!c || typeof c !== 'object' || !c.payload || typeof c.payload !== 'object') return { ok: false, code: 'publication_claim_required' };
-  const p = c.payload;
-  if (p.format !== 'chronolog-attestation/v1' || p.kind !== 'publication' || p.drvRef !== input.derivation || p.outputRef !== input.treeRoot ||
-      typeof p.runtime !== 'string' || Object.keys(p).some(k => !['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'context'].includes(k))) {
-    return { ok: false, code: 'publication_claim_mismatch' };
-  }
-  if (typeof c.signer !== 'string' || !WHOLE_KEY.test(c.signer) || typeof c.signature !== 'string' || !SIGNATURE.test(c.signature) ||
-      !verifyMLDSA65(c.signer, 'chronolog/attestation/v1:' + canonicalJson(p), c.signature)) {
-    return { ok: false, code: 'publication_claim_signature' };
-  }
-  const listed = Array.isArray(builders.builders) ? builders.builders : [];
-  const signer = idOf(c.signer);
-  if (signer !== tx.author && !listed.includes(signer)) return { ok: false, code: 'publication_claim_signer' };
-  if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, signer)) {
-    return { ok: false, code: 'publication_claim_signer_distrusted' };
-  }
+  if (builders === null) return input.claim === undefined ? null : { ok: false, code: 'publication_claim_not_found' };
+  if (typeof input.claim !== 'string') return { ok: false, code: 'publication_claim_required' };
+  const said = branchOwn(builders.claims, input.claim);
+  if (said === undefined) return { ok: false, code: 'publication_claim_not_found' };
+  if (said.kind !== 'publication' || said.drvRef !== input.derivation || said.outputRef !== input.treeRoot) return { ok: false, code: 'publication_claim_mismatch' };
+  if (said.signer !== tx.author && !(Array.isArray(builders.builders) && builders.builders.includes(said.signer))) return { ok: false, code: 'publication_claim_signer' };
+  if (branchOwn(builders.distrusted, said.signer) !== undefined) return { ok: false, code: 'publication_claim_signer_distrusted' };
   return null;
 }
 
@@ -182,7 +167,7 @@ function guarded(cur, input) {
 export const signedReleases = {
   reduce(state, tx, ctx) {
     const builders = buildersPolicy(ctx);
-    if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, tx.author)) {
+    if (branchOwn(builders?.distrusted, tx.author) !== undefined) {
       return { ok: false, code: 'publisher_distrusted' };
     }
     const cur = state ?? EMPTY;
@@ -305,7 +290,7 @@ export const signedReleases = {
         entry: target.entry,
         files: target.files,
         ...(typeof target.treeRoot === 'string' ? { treeRoot: target.treeRoot } : {}),
-        ...(typeof target.derivation === 'string' ? { derivation: target.derivation, claim: target.claim } : {}),
+        ...(typeof target.derivation === 'string' ? { derivation: target.derivation, ...(typeof target.claim === 'string' ? { claim: target.claim } : {}) } : {}),
         rollbackOf: target.revision,
       };
       const history = hist.concat([release]).slice(-maxHistory);
@@ -331,8 +316,7 @@ export const signedReleases = {
     }
     const provenance = checkProvenance(input, tx, builders);
     if (provenance !== null) return provenance;
-    const rv = builders.requireVerifiable && typeof builders.requireVerifiable === 'object' ? builders.requireVerifiable : {};
-    if (rv.publications === true) {
+    if (branchOwn(builders?.requireVerifiable, 'publications') === true) {
       if (input.derivation === undefined) return { ok: false, code: 'publication_derivation_required' };
       if (!derivationVerifiable(input.derivation)) return { ok: false, code: 'publication_derivation_not_verifiable' };
     }
@@ -374,7 +358,7 @@ export const signedReleases = {
       entry: input.entry,
       files,
       treeRoot: input.treeRoot,
-      ...(typeof input.derivation === 'string' ? { derivation: input.derivation, claim: input.claim } : {}),
+      ...(typeof input.derivation === 'string' ? { derivation: input.derivation, ...(input.claim === undefined ? {} : { claim: input.claim }) } : {}),
     };
     const history = (Array.isArray(branchEntry.history) ? branchEntry.history : []).concat([release]).slice(-maxHistory);
     const branches = { ...cur.branches, [branch]: { ...branchEntry, revision, current: release, history } };

@@ -53,14 +53,27 @@ const fn op(name: &'static str, k: u64, wide: bool, reference: fn(u64, u64) -> u
         reference,
     }
 }
-macro_rules! f32s { ($f:path) => { |a, b| $f(a as u32, b as u32) as u64 }; }
+macro_rules! f32s {
+    ($f:path) => {
+        |a, b| $f(a as u32, b as u32) as u64
+    };
+}
 const SUMS: [Op; 7] = [
     op("f64.add", sum::F64, true, softfloat::f64_add),
     op("f64.sub", sum::F64 | sum::SUB, true, softfloat::f64_sub),
     op("f32.add", sum::F32, false, f32s!(softfloat::f32_add)),
-    op("f32.sub", sum::F32 | sum::SUB, false, f32s!(softfloat::f32_sub)),
-    op("f64.promote", sum::TO_F64, false, |a, _| softfloat::f64_promote_f32(a as u32)),
-    op("f32.demote", sum::DOWN, true, |a, _| softfloat::f32_demote_f64(a) as u64),
+    op(
+        "f32.sub",
+        sum::F32 | sum::SUB,
+        false,
+        f32s!(softfloat::f32_sub),
+    ),
+    op("f64.promote", sum::TO_F64, false, |a, _| {
+        softfloat::f64_promote_f32(a as u32)
+    }),
+    op("f32.demote", sum::DOWN, true, |a, _| {
+        softfloat::f32_demote_f64(a) as u64
+    }),
     // Of whole numbers, whose sum isn't between 0 and 1. Two f64 have an exact sum in 128 bits then
     op("sum of f64 to f32", sum::F64_TO_F32, true, |a, b| {
         let whole = f64::from_bits(a) as i128 + f64::from_bits(b) as i128;
@@ -72,24 +85,79 @@ fn products_of() -> [Op; 6] {
     let k = product::flags;
     [
         op("f64.mul", k(product::MUL, false), true, softfloat::f64_mul),
-        op("f32.mul", k(product::MUL, true), false, f32s!(softfloat::f32_mul)),
+        op(
+            "f32.mul",
+            k(product::MUL, true),
+            false,
+            f32s!(softfloat::f32_mul),
+        ),
         op("f64.div", k(product::DIV, false), true, softfloat::f64_div),
-        op("f32.div", k(product::DIV, true), false, f32s!(softfloat::f32_div)),
-        op("f64.sqrt", k(product::SQRT, false), true, |a, _| softfloat::f64_sqrt(a)),
-        op("f32.sqrt", k(product::SQRT, true), false, |a, _| softfloat::f32_sqrt(a as u32) as u64),
+        op(
+            "f32.div",
+            k(product::DIV, true),
+            false,
+            f32s!(softfloat::f32_div),
+        ),
+        op("f64.sqrt", k(product::SQRT, false), true, |a, _| {
+            softfloat::f64_sqrt(a)
+        }),
+        op("f32.sqrt", k(product::SQRT, true), false, |a, _| {
+            softfloat::f32_sqrt(a as u32) as u64
+        }),
     ]
 }
 
 /// Zeros, subnormal numbers, infinities, NaNs with payloads and what lies at the borders of rounding, with both signs.
 fn awkward(wide: bool) -> Vec<u64> {
-    let (m, sign, last) = if wide { (52, 1u64 << 63, 2047u64) } else { (23, 1 << 31, 255) };
+    let (m, sign, last) = if wide {
+        (52, 1u64 << 63, 2047u64)
+    } else {
+        (23, 1 << 31, 255)
+    };
     let (bias, one) = (last / 2, 1u64 << m);
-    let mut exponents = vec![0, 1, 2, 3, bias - 1, bias, bias + 1, bias + 2, bias + 29, bias + 30, bias + 31, bias + 63, bias + m - 1, bias + m, bias + m + 1, bias + m + 2, last - 2, last - 1, last];
+    let mut exponents = vec![
+        0,
+        1,
+        2,
+        3,
+        bias - 1,
+        bias,
+        bias + 1,
+        bias + 2,
+        bias + 29,
+        bias + 30,
+        bias + 31,
+        bias + 63,
+        bias + m - 1,
+        bias + m,
+        bias + m + 1,
+        bias + m + 2,
+        last - 2,
+        last - 1,
+        last,
+    ];
     if wide {
         exponents.extend([873, 874, 895, 896, 897, 898, 1150, 1151]);
     }
-    let fractions = [0, 1, 2, 3, one / 2 - 1, one / 2, one / 2 + 1, one - 2, one - 1, one / 4 * 3, 1 << (m / 2), (1 << (m / 2)) - 1];
-    exponents.iter().flat_map(|e| fractions.map(|f| e << m | f)).flat_map(|v| [v, v | sign]).collect()
+    let fractions = [
+        0,
+        1,
+        2,
+        3,
+        one / 2 - 1,
+        one / 2,
+        one / 2 + 1,
+        one - 2,
+        one - 1,
+        one / 4 * 3,
+        1 << (m / 2),
+        (1 << (m / 2)) - 1,
+    ];
+    exponents
+        .iter()
+        .flat_map(|e| fractions.map(|f| e << m | f))
+        .flat_map(|v| [v, v | sign])
+        .collect()
 }
 /// Any bits, and exponents that lie close to each other.
 fn random(r: &mut StdRng, wide: bool) -> [u64; 2] {
@@ -131,12 +199,17 @@ fn seed() -> u64 {
 }
 
 fn pairs(op: &Op, r: &mut StdRng, n: usize) -> Vec<[u64; 2]> {
-    let one = matches!(op.name, "f64.promote" | "f32.demote" | "f32.sqrt" | "f64.sqrt");
+    let one = matches!(
+        op.name,
+        "f64.promote" | "f32.demote" | "f32.sqrt" | "f64.sqrt"
+    );
     let all = awkward(op.wide);
     let mut out: Vec<[u64; 2]> = if one {
         all.iter().map(|a| [*a, *a]).collect()
     } else {
-        all.iter().flat_map(|a| all.iter().map(|b| [*a, *b])).collect()
+        all.iter()
+            .flat_map(|a| all.iter().map(|b| [*a, *b]))
+            .collect()
     };
     for i in 0..n {
         out.push(match i % 3 {
@@ -172,13 +245,23 @@ fn agrees(chip: &Chip, op: &Op, all: &[[u64; 2]], row: fn(u64, u64, u64) -> Vec<
         let log = part.len().next_power_of_two().ilog2() as usize;
         let columns = chip.fill(&rows, log);
         if let Err(e) = chip.check(&columns) {
-            let row: usize = e.split(' ').skip_while(|w| *w != "row").nth(1).unwrap().parse().unwrap();
+            let row: usize = e
+                .split(' ')
+                .skip_while(|w| *w != "row")
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
             panic!("{}: {e}: {:x?}", op.name, part.get(row));
         }
         let said = &chip.flushes[0].words[out];
         for (i, [a, b]) in part.iter().enumerate() {
             let (got, want) = (columns.eval(said, i), (op.reference)(*a, *b));
-            assert_eq!(got, want, "{} of {a:#x} and {b:#x}: {got:#x} and not {want:#x}", op.name);
+            assert_eq!(
+                got, want,
+                "{} of {a:#x} and {b:#x}: {got:#x} and not {want:#x}",
+                op.name
+            );
         }
     }
 }
@@ -278,7 +361,14 @@ const OF_PRODUCTS: &Choices = &[
 ];
 
 /// Someone who changes one thing that the prover finds, and then whatever else makes fewer constraints break, until none does or nothing helps. Whoever gets that far has to say the same as the reference.
-fn cheat(chip: &Chip, op: &Op, [a, b]: [u64; 2], row: fn(u64, u64, u64) -> Vec<u64>, all: &Choices, r: &mut StdRng) -> bool {
+fn cheat(
+    chip: &Chip,
+    op: &Op,
+    [a, b]: [u64; 2],
+    row: fn(u64, u64, u64) -> Vec<u64>,
+    all: &Choices,
+    r: &mut StdRng,
+) -> bool {
     let honest = row(a, b, op.k);
     let mut own = honest.clone();
     let (_, from, len) = all[r.random_range(0..all.len())];
@@ -289,15 +379,25 @@ fn cheat(chip: &Chip, op: &Op, [a, b]: [u64; 2], row: fn(u64, u64, u64) -> Vec<u
             let word = &mut own[4 + from / 64];
             let mask = (u64::MAX >> (64 - len)) << (from % 64);
             let by = r.random_range(1..4u64) << (from % 64);
-            let to = if r.random() { word.wrapping_add(by) } else { word.wrapping_sub(by) };
+            let to = if r.random() {
+                word.wrapping_add(by)
+            } else {
+                word.wrapping_sub(by)
+            };
             *word = *word & !mask | to & mask;
         }
-        1 => (from..from + len).for_each(|i| if r.random() { flip(&mut own, i) }),
+        1 => (from..from + len).for_each(|i| {
+            if r.random() {
+                flip(&mut own, i)
+            }
+        }),
         _ => flip(&mut own, from + r.random_range(0..len)),
     }
     let said = &chip.flushes[0].words[3];
     let bits = 64 * (honest.len() - 4);
-    let free: Vec<usize> = (0..bits).filter(|i| !(from..from + len).contains(i)).collect();
+    let free: Vec<usize> = (0..bits)
+        .filter(|i| !(from..from + len).contains(i))
+        .collect();
     let log = (free.len() + 1).next_power_of_two().ilog2() as usize;
     let mut before = u32::MAX;
     loop {
@@ -312,7 +412,13 @@ fn cheat(chip: &Chip, op: &Op, [a, b]: [u64; 2], row: fn(u64, u64, u64) -> Vec<u
         let best = (0..=free.len()).min_by_key(|i| broken(*i)).unwrap();
         if broken(best) == 0 {
             let (got, want) = (columns.eval(said, best), (op.reference)(a, b));
-            assert_eq!(got, want, "{} of {a:#x} and {b:#x} by {:x?}", op.name, &rows[best * own.len()..][..own.len()]);
+            assert_eq!(
+                got,
+                want,
+                "{} of {a:#x} and {b:#x} by {:x?}",
+                op.name,
+                &rows[best * own.len()..][..own.len()]
+            );
             return own[4..] != honest[4..] || best > 0;
         }
         if broken(best) >= before {
@@ -333,7 +439,10 @@ fn nobody_cheats(chip: &Chip, ops: &[Op], row: fn(u64, u64, u64) -> Vec<u64>, al
             let pair = of[r.random_range(0..of.len())];
             around += cheat(chip, op, pair, row, all, &mut r) as usize;
         }
-        println!("{}: of {n} changes {around} were made good, and said the same", op.name);
+        println!(
+            "{}: of {n} changes {around} were made good, and said the same",
+            op.name
+        );
     }
 }
 #[test]
@@ -381,7 +490,11 @@ fn every_word_is_bound() {
 /// A proof of these rows, whatever they are, for what they say.
 fn holds(tables: &[Vec<u64>; 2], change: impl Fn(&mut [Columns]), hiding: bool) -> bool {
     let chips = [sums(), products()];
-    let mut columns: Vec<_> = chips.iter().zip(tables).map(|(c, rows)| c.fill(rows, 3)).collect();
+    let mut columns: Vec<_> = chips
+        .iter()
+        .zip(tables)
+        .map(|(c, rows)| c.fill(rows, 3))
+        .collect();
     change(&mut columns);
     let mut pull = vec![];
     for (c, t) in chips.iter().zip(&columns) {

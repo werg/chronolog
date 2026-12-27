@@ -75,7 +75,7 @@ jobs:
             exec_line=$(out/chronolog-wasi-prover execute "$request" "${jet[@]}" | tail -n 1)
             echo "${exec_line:0:900}"
             reused=0
-            if [[ "$FORCE_REPROVE" != "1" && -f "$dir/receipt.bin" && -f "$dir/proof.json" && -f "$dir/journal.json" ]]; then
+            if [[ "$FORCE_REPROVE" != "1" && -f "$dir/receipt.bin" && -f "$dir/proof.json" && -f "$dir/journal.bin" ]]; then
               expected_ok=0
               if [[ "$name" == *-jet ]]; then
                 cur_img=$(jq -er .imageId "out/jets/$name/jet.json" 2>/dev/null || echo "")
@@ -87,9 +87,8 @@ jobs:
                   expected_ok=1
                 fi
               fi
-              if [[ "$expected_ok" == "1" ]] && out/chronolog-wasi-prover verify "$dir/receipt.bin" "$dir/journal.json" "${jet[@]}" >/dev/null 2>&1; then
-                exec_journal="${exec_line#ok }"
-                if [[ "$exec_journal" == "$(tr -d '\r\n' < "$dir/journal.json")" ]]; then
+              if [[ "$expected_ok" == "1" ]] && out/chronolog-wasi-prover verify "$dir/receipt.bin" "$dir/journal.bin" "${jet[@]}" >/dev/null 2>&1; then
+                if [[ "$(jq -er .journal <<< "$exec_line")" == "$(od -An -v -tx1 "$dir/journal.bin" | tr -d ' \n')" ]]; then
                   echo "Reusing verified unchanged receipt: $name"
                   cp -a "$dir" "out/reused/$name"
                   reused=1
@@ -158,9 +157,9 @@ jobs:
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"
           chmod +x out/chronolog-wasi-prover
           jet=(); [[ "$NAME" == *-jet ]] && jet=(--jet "out/jets/$NAME")
-          # What is proved here is public, also the programs of the sealed runs, so a jet may prove those too
+          # What is proved here is public, also the programs of the hidden runs, so a jet may prove those too
           out/chronolog-wasi-prover prove "out/$NAME.json" "receipt/$NAME" --po2 19 --public-program "${jet[@]}"
-          out/chronolog-wasi-prover verify "receipt/$NAME/receipt.bin" "receipt/$NAME/journal.json" "${jet[@]}"
+          out/chronolog-wasi-prover verify "receipt/$NAME/receipt.bin" "receipt/$NAME/journal.bin" "${jet[@]}"
       - uses: actions/upload-artifact@v7
         with:
           name: receipt-${{ matrix.receipt }}
@@ -203,7 +202,7 @@ jobs:
           out/chronolog-wasi-prover jet-build packages/peer-session/wasm/private-history.wasm 4194304 out/jets/folded
           out/chronolog-wasi-prover execute out/folded.json --jet out/jets/folded | cut -c1-900
           out/chronolog-wasi-prover prove out/folded.json folded/private-history-jet --po2 19 --public-program --jet out/jets/folded
-          out/chronolog-wasi-prover verify folded/private-history-jet/receipt.bin folded/private-history-jet/journal.json --jet out/jets/folded
+          out/chronolog-wasi-prover verify folded/private-history-jet/receipt.bin folded/private-history-jet/journal.bin --jet out/jets/folded
       - uses: actions/upload-artifact@v7
         with:
           name: folded

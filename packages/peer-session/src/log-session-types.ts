@@ -1009,8 +1009,8 @@ export interface LogSessionOptions {
        * Opt-in background SP1 prover worker (`wasi-sp1-prover serve`). When configured, every
        * locally executed public-domain `wasi-proc-v3` derivation is proved asynchronously in a
        * deduplicated concurrency-1 background queue and published on-log via
-       * `wasiProcessProofClaimNote` (plus `wasiSp1VkClaimNote` if this device can attest and has
-       * not attested the build yet).
+       * `wasiProcessProofClaimNote` (plus `wasiSp1VkNote` if this device's word counts and it
+       * has not given it on the build yet).
        */
       readonly sp1Prover?: {
         readonly url: string

@@ -106,18 +106,75 @@ fn takes_f32(op: &str) -> bool {
 }
 
 const SAFE: [&str; 52] = [
-    "f32.abs", "f32.neg", "f32.ceil", "f32.floor", "f32.trunc", "f32.nearest", "f32.sqrt", "f32.add", "f32.sub", "f32.mul", "f32.div",
-    "f32.min", "f32.max", "f32.copysign", "f32.eq", "f32.ne", "f32.lt", "f32.gt", "f32.le", "f32.ge", "f64.abs", "f64.neg", "f64.ceil",
-    "f64.floor", "f64.trunc", "f64.nearest", "f64.sqrt", "f64.add", "f64.sub", "f64.mul", "f64.div", "f64.min", "f64.max", "f64.copysign",
-    "f64.eq", "f64.ne", "f64.lt", "f64.gt", "f64.le", "f64.ge", "f32.demote_f64", "f64.promote_f32", "f32.convert_i32_s",
-    "f32.convert_i32_u", "f32.convert_i64_s", "f32.convert_i64_u", "f64.convert_i32_s", "f64.convert_i32_u", "f64.convert_i64_s",
-    "f64.convert_i64_u", "i32.trunc_sat_f32_s", "i32.trunc_sat_f32_u",
+    "f32.abs",
+    "f32.neg",
+    "f32.ceil",
+    "f32.floor",
+    "f32.trunc",
+    "f32.nearest",
+    "f32.sqrt",
+    "f32.add",
+    "f32.sub",
+    "f32.mul",
+    "f32.div",
+    "f32.min",
+    "f32.max",
+    "f32.copysign",
+    "f32.eq",
+    "f32.ne",
+    "f32.lt",
+    "f32.gt",
+    "f32.le",
+    "f32.ge",
+    "f64.abs",
+    "f64.neg",
+    "f64.ceil",
+    "f64.floor",
+    "f64.trunc",
+    "f64.nearest",
+    "f64.sqrt",
+    "f64.add",
+    "f64.sub",
+    "f64.mul",
+    "f64.div",
+    "f64.min",
+    "f64.max",
+    "f64.copysign",
+    "f64.eq",
+    "f64.ne",
+    "f64.lt",
+    "f64.gt",
+    "f64.le",
+    "f64.ge",
+    "f32.demote_f64",
+    "f64.promote_f32",
+    "f32.convert_i32_s",
+    "f32.convert_i32_u",
+    "f32.convert_i64_s",
+    "f32.convert_i64_u",
+    "f64.convert_i32_s",
+    "f64.convert_i32_u",
+    "f64.convert_i64_s",
+    "f64.convert_i64_u",
+    "i32.trunc_sat_f32_s",
+    "i32.trunc_sat_f32_u",
 ];
 const MORE: [&str; 6] = [
-    "i32.trunc_sat_f64_s", "i32.trunc_sat_f64_u", "i64.trunc_sat_f32_s", "i64.trunc_sat_f32_u", "i64.trunc_sat_f64_s", "i64.trunc_sat_f64_u",
+    "i32.trunc_sat_f64_s",
+    "i32.trunc_sat_f64_u",
+    "i64.trunc_sat_f32_s",
+    "i64.trunc_sat_f32_u",
+    "i64.trunc_sat_f64_s",
+    "i64.trunc_sat_f64_u",
 ];
 const TRAPS: [&str; 8] = [
-    "i32.trunc_f32_s", "i32.trunc_f32_u", "i32.trunc_f64_s", "i32.trunc_f64_u", "i64.trunc_f32_s", "i64.trunc_f32_u", "i64.trunc_f64_s",
+    "i32.trunc_f32_s",
+    "i32.trunc_f32_u",
+    "i32.trunc_f64_s",
+    "i32.trunc_f64_u",
+    "i64.trunc_f32_s",
+    "i64.trunc_f32_u",
+    "i64.trunc_f64_s",
     "i64.trunc_f64_u",
 ];
 
@@ -126,17 +183,41 @@ fn awkward(wide: bool) -> Vec<u64> {
     let (m, bias) = if wide { (52, 1023u64) } else { (23, 127) };
     let one = 1u64 << m;
     let near = [0, 1, 2, m - 1, m, m + 1, 31, 32, 62, 63, 64];
-    let mut exponents: Vec<u64> = near.iter().flat_map(|e| [bias + e, bias.saturating_sub(*e)]).collect();
+    let mut exponents: Vec<u64> = near
+        .iter()
+        .flat_map(|e| [bias + e, bias.saturating_sub(*e)])
+        .collect();
     exponents.extend([0, 1, 2, m + 2, 2 * bias, 2 * bias + 1]);
     if wide {
         // Where an f32 begins and ends
         exponents.extend([-150i64, -149, -127, -126, 127, 128].map(|e| (1023 + e) as u64));
     }
     let fractions = [0, 1, one / 2 - 1, one / 2, one / 2 + 1, one - 1, one / 3];
-    let mut all: Vec<u64> = exponents.iter().flat_map(|e| fractions.map(|f| e << m | f)).collect();
+    let mut all: Vec<u64> = exponents
+        .iter()
+        .flat_map(|e| fractions.map(|f| e << m | f))
+        .collect();
     // Whole numbers with a half, and next to the last ones there are
-    let whole = [0.5, 1.5, 2.5, 2147483647.0, 2147483647.5, 2147483648.0, 2147483648.5, 2147483649.0, 4294967295.0, 4294967295.5, 9.3e18];
-    all.extend(whole.map(|v: f64| if wide { v.to_bits() } else { (v as f32).to_bits() as u64 }));
+    let whole = [
+        0.5,
+        1.5,
+        2.5,
+        2147483647.0,
+        2147483647.5,
+        2147483648.0,
+        2147483648.5,
+        2147483649.0,
+        4294967295.0,
+        4294967295.5,
+        9.3e18,
+    ];
+    all.extend(whole.map(|v: f64| {
+        if wide {
+            v.to_bits()
+        } else {
+            (v as f32).to_bits() as u64
+        }
+    }));
     let sign = if wide { 1 << 63 } else { 1 << 31 };
     all.extend(all.clone().iter().map(|v| v | sign));
     all.sort_unstable();
@@ -148,10 +229,20 @@ fn below(r: &mut StdRng, n: u64) -> u64 {
 }
 /// Any bits, neighbours, whole numbers of any length, and sums with what lies beside half of the last place by one bit at any place.
 fn random(r: &mut StdRng, wide: bool) -> [u64; 2] {
-    let (m, bias, all) = if wide { (52, 1023, u64::MAX) } else { (23, 127, 0xffff_ffff) };
+    let (m, bias, all) = if wide {
+        (52, 1023, u64::MAX)
+    } else {
+        (23, 127, 0xffff_ffff)
+    };
     let (a, b): (u64, u64) = (r.random(), r.random());
     let by = r.random_range(0..64);
-    let float = |v: u64| if wide { ((v as i64 >> by) as f64).to_bits() } else { ((v as i64 >> by) as f32).to_bits() as u64 };
+    let float = |v: u64| {
+        if wide {
+            ((v as i64 >> by) as f64).to_bits()
+        } else {
+            ((v as i64 >> by) as f32).to_bits() as u64
+        }
+    };
     let pair = match r.random_range(0..6) {
         0 => [a, b],
         1 => [a, a ^ b >> by],
@@ -161,8 +252,12 @@ fn random(r: &mut StdRng, wide: bool) -> [u64; 2] {
         _ => {
             let e = r.random_range(2 * m + 3..2 * bias - 1);
             let down = r.random_range(1..=m);
-            let small = [(e - m - 1) << m | 1 << (m - down), (e - m - 1 - down) << m][r.random_range(0..2)];
-            [e << m | below(r, m), small | (a & 1) << if wide { 63 } else { 31 }]
+            let small =
+                [(e - m - 1) << m | 1 << (m - down), (e - m - 1 - down) << m][r.random_range(0..2)];
+            [
+                e << m | below(r, m),
+                small | (a & 1) << if wide { 63 } else { 31 },
+            ]
         }
     };
     pair.map(|v| v & all)
@@ -173,7 +268,11 @@ fn seed() -> u64 {
     seed
 }
 fn bytes(pairs: &[[u64; 2]]) -> Vec<u8> {
-    pairs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
+    pairs
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
 }
 
 fn agrees(op: &str, pairs: &[[u64; 2]], prove: bool) -> Run {
@@ -184,15 +283,29 @@ fn agrees(op: &str, pairs: &[[u64; 2]], prove: bool) -> Run {
     let run = run.unwrap_or_else(|e| panic!("{op}: {e:?}, and the reference: {output:.200}"));
     let out = lower::output(&run.shown, 0);
     let out = String::from_utf8(out).unwrap();
-    let theirs = output.split("\"stdout\":\"").nth(1).unwrap().split('"').next().unwrap();
+    let theirs = output
+        .split("\"stdout\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
     assert_eq!(out.len(), 16 * pairs.len(), "{op}: {output:.200}");
-    for ((x, y), p) in out.as_bytes().chunks(16).zip(theirs.as_bytes().chunks(16)).zip(pairs) {
+    for ((x, y), p) in out
+        .as_bytes()
+        .chunks(16)
+        .zip(theirs.as_bytes().chunks(16))
+        .zip(pairs)
+    {
         assert_eq!(x, y, "{op} of {:#x} and {:#x}", p[0], p[1]);
     }
     let value = |key| run.shown.values.iter().find(|(k, _)| *k == key).unwrap().1;
     assert_eq!(run.shown.fuel + value(lower::SHOWN_FUEL), fuel, "{op}");
     if prove {
-        let used = chips().into_iter().zip(&run.logs).filter(|(_, log)| log.is_some());
+        let used = chips()
+            .into_iter()
+            .zip(&run.logs)
+            .filter(|(_, log)| log.is_some());
         for ((c, _), t) in used.zip(run.columns()) {
             c.check(&t).unwrap_or_else(|e| panic!("{op}: {e}"));
         }
@@ -209,12 +322,19 @@ fn every(ops: &[&str]) {
         let wide = !takes_f32(op);
         let all = awkward(wide);
         let mut pairs: Vec<[u64; 2]> = all.iter().map(|a| [*a, 0]).collect();
-        pairs.extend((0..n).map(|_| [all[r.random_range(0..all.len())], all[r.random_range(0..all.len())]]));
+        pairs.extend((0..n).map(|_| {
+            [
+                all[r.random_range(0..all.len())],
+                all[r.random_range(0..all.len())],
+            ]
+        }));
         pairs.extend((0..n).map(|_| random(&mut r, wide)));
         for part in pairs.chunks(4000) {
             agrees(op, part, false);
         }
-        let few: Vec<_> = (0..60).map(|_| pairs[r.random_range(0..pairs.len())]).collect();
+        let few: Vec<_> = (0..60)
+            .map(|_| pairs[r.random_range(0..pairs.len())])
+            .collect();
         agrees(op, &few, true);
     }
 }
@@ -253,7 +373,11 @@ fn conversions_that_trap() {
             }
             if ends { fine.push(pair) } else { traps += 1 }
         }
-        assert!(traps > 20 && fine.len() > 100, "{op}: {traps} {}", fine.len());
+        assert!(
+            traps > 20 && fine.len() > 100,
+            "{op}: {traps} {}",
+            fine.len()
+        );
         agrees(op, &fine, false);
         agrees(&saturates, &fine, false);
         agrees(op, &fine[..40], true);
@@ -278,7 +402,10 @@ fn a_longer_calculation() {
     let output = reference(&wasm, &stdin).0;
     let run = program.run(&lower::input(&[], &stdin), 1 << 24).unwrap();
     let out = String::from_utf8(lower::output(&run.shown, 0)).unwrap();
-    assert!(output.contains(&format!("\"stdout\":\"{out}\"")), "{out} {output}");
+    assert!(
+        output.contains(&format!("\"stdout\":\"{out}\"")),
+        "{out} {output}"
+    );
     assert_eq!(holds(&program, &run), [true; 2]);
 }
 
@@ -289,7 +416,11 @@ const FOUND: usize = HEAD + 5;
 
 /// One line, whose row whoever proves it may write as they like.
 fn cheats(op: &str, pair: [u64; 2], lies: &[(&str, &dyn Fn(&mut [u64]))]) {
-    let class = if op.contains("add") || op.contains("sub") || op.contains("mote") { "float sum" } else { "float product" };
+    let class = if op.contains("add") || op.contains("sub") || op.contains("mote") {
+        "float sum"
+    } else {
+        "float product"
+    };
     let (_, program) = lowered(&pairwise(&applied(op)));
     let stdin = bytes(&[pair]);
     let mut run = program.run(&lower::input(&[], &stdin), 1 << 20).unwrap();
@@ -309,65 +440,95 @@ fn nothing_else_has_a_proof() {
     let s = |v: f32| v.to_bits() as u64;
     // Half of the last place, to the even one; and what was found says it goes up instead
     let tie = [f(1.0), f(2f64.powi(-53))];
-    cheats("f64.add", tie, &[
-        ("a tie to the odd one", &|r| r[FOUND] ^= 1 << 44),
-        ("moved by one place less", &|r| r[FOUND] = r[FOUND].wrapping_sub(1)),
-        ("another exponent", &|r| r[FOUND] ^= 1 << 32),
-        ("the other sign", &|r| r[FOUND] ^= 1 << 49),
-        ("an infinity", &|r| r[FOUND] ^= 1 << 45),
-        ("a difference instead", &|r| {
-            r[K] ^= sum::SUB;
-            r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
-        }),
-        ("rounded to an f32", &|r| {
-            r[K] = sum::F64_TO_F32;
-            r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
-        }),
-        ("of f32", &|r| {
-            r[K] = sum::F32;
-            r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
-        }),
-        ("another operand", &|r| {
-            r[K + 3] = f64::to_bits(2f64.powi(-52));
-            r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
-        }),
-    ]);
-    cheats("f64.add", [0x7ff0_0000_0000_0123, f(1.0)], &[
-        ("a NaN that keeps its payload", &|r| r[FOUND] ^= 1 << 46),
-        ("a NaN with a sign", &|r| r[FOUND] ^= 1 << 49),
-    ]);
-    cheats("f32.sub", [s(1.5), s(1.25)], &[
-        ("an f64", &|r| r[K] ^= sum::TO_F32),
-        ("not moved up", &|r| r[FOUND] ^= 7 << 14),
-        ("high bits", &|r| r[K + 1] ^= 1 << 40),
-    ]);
-    cheats("f64.mul", [f(0.1), f(0.3)], &[
-        ("another rounding", &|r| r[FOUND + 1] ^= 1 << 15),
-        ("a quotient", &|r| {
-            r[K] = product::flags(product::DIV, false);
-            let found = float::find_product(r[K + 1], r[K + 3], r[K]);
-            r[FOUND..FOUND + 3].copy_from_slice(&found);
-        }),
-        ("an f32", &|r| {
-            r[K] = product::flags(product::MUL, true);
-            let found = float::find_product(r[K + 1], r[K + 3], r[K]);
-            r[FOUND..FOUND + 3].copy_from_slice(&found);
-        }),
-    ]);
-    cheats("f64.div", [f(1.0), f(3.0)], &[
-        ("a quotient one more", &|r| r[FOUND + 2] += 1),
-        ("a quotient one less", &|r| r[FOUND + 2] -= 1),
-        ("a quotient a last place more", &|r| r[FOUND + 2] += 1 << 11),
-    ]);
-    cheats("f64.sqrt", [f(2.0), 0], &[
-        ("a root one more", &|r| r[FOUND + 2] += 1),
-        ("a root one less", &|r| r[FOUND + 2] -= 1),
-        ("a root a last place more", &|r| r[FOUND + 2] += 1 << 11),
-    ]);
-    cheats("f32.div", [s(0.0), s(0.0)], &[
-        ("a number, though it is none", &|r| r[FOUND + 1] = 0),
-        ("a NaN with a sign", &|r| r[FOUND + 1] ^= 1 << 23),
-    ]);
+    cheats(
+        "f64.add",
+        tie,
+        &[
+            ("a tie to the odd one", &|r| r[FOUND] ^= 1 << 44),
+            ("moved by one place less", &|r| {
+                r[FOUND] = r[FOUND].wrapping_sub(1)
+            }),
+            ("another exponent", &|r| r[FOUND] ^= 1 << 32),
+            ("the other sign", &|r| r[FOUND] ^= 1 << 49),
+            ("an infinity", &|r| r[FOUND] ^= 1 << 45),
+            ("a difference instead", &|r| {
+                r[K] ^= sum::SUB;
+                r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
+            }),
+            ("rounded to an f32", &|r| {
+                r[K] = sum::F64_TO_F32;
+                r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
+            }),
+            ("of f32", &|r| {
+                r[K] = sum::F32;
+                r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
+            }),
+            ("another operand", &|r| {
+                r[K + 3] = f64::to_bits(2f64.powi(-52));
+                r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
+            }),
+        ],
+    );
+    cheats(
+        "f64.add",
+        [0x7ff0_0000_0000_0123, f(1.0)],
+        &[
+            ("a NaN that keeps its payload", &|r| r[FOUND] ^= 1 << 46),
+            ("a NaN with a sign", &|r| r[FOUND] ^= 1 << 49),
+        ],
+    );
+    cheats(
+        "f32.sub",
+        [s(1.5), s(1.25)],
+        &[
+            ("an f64", &|r| r[K] ^= sum::TO_F32),
+            ("not moved up", &|r| r[FOUND] ^= 7 << 14),
+            ("high bits", &|r| r[K + 1] ^= 1 << 40),
+        ],
+    );
+    cheats(
+        "f64.mul",
+        [f(0.1), f(0.3)],
+        &[
+            ("another rounding", &|r| r[FOUND + 1] ^= 1 << 15),
+            ("a quotient", &|r| {
+                r[K] = product::flags(product::DIV, false);
+                let found = float::find_product(r[K + 1], r[K + 3], r[K]);
+                r[FOUND..FOUND + 3].copy_from_slice(&found);
+            }),
+            ("an f32", &|r| {
+                r[K] = product::flags(product::MUL, true);
+                let found = float::find_product(r[K + 1], r[K + 3], r[K]);
+                r[FOUND..FOUND + 3].copy_from_slice(&found);
+            }),
+        ],
+    );
+    cheats(
+        "f64.div",
+        [f(1.0), f(3.0)],
+        &[
+            ("a quotient one more", &|r| r[FOUND + 2] += 1),
+            ("a quotient one less", &|r| r[FOUND + 2] -= 1),
+            ("a quotient a last place more", &|r| r[FOUND + 2] += 1 << 11),
+        ],
+    );
+    cheats(
+        "f64.sqrt",
+        [f(2.0), 0],
+        &[
+            ("a root one more", &|r| r[FOUND + 2] += 1),
+            ("a root one less", &|r| r[FOUND + 2] -= 1),
+            ("a root a last place more", &|r| r[FOUND + 2] += 1 << 11),
+        ],
+    );
+    cheats(
+        "f32.div",
+        [s(0.0), s(0.0)],
+        &[
+            ("a number, though it is none", &|r| r[FOUND + 1] = 0),
+            ("a NaN with a sign", &|r| r[FOUND + 1] ^= 1 << 23),
+        ],
+    );
 }
 
 /// How many rows an instruction takes, beside those around it.
@@ -376,7 +537,10 @@ fn what_an_instruction_takes() {
     let steps = |body: &str, pair: [u64; 2]| {
         let (_, program) = lowered(&pairwise(body));
         let stdin = bytes(&[pair]);
-        program.run(&lower::input(&[], &stdin), 1 << 20).unwrap().steps as i64
+        program
+            .run(&lower::input(&[], &stdin), 1 << 20)
+            .unwrap()
+            .steps as i64
     };
     for op in SAFE.iter().chain(&MORE).chain(&TRAPS) {
         let name = op.split_once('.').unwrap().1;
@@ -387,7 +551,10 @@ fn what_an_instruction_takes() {
         };
         let body = applied(op);
         // As much as i64.xor, which is one row, or two for an i32 before and after it
-        println!("{op}: {}", steps(&body, pair) - steps("(i64.xor (local.get $a) (local.get $b))", pair) + 1);
+        println!(
+            "{op}: {}",
+            steps(&body, pair) - steps("(i64.xor (local.get $a) (local.get $b))", pair) + 1
+        );
     }
     assert_eq!(Class::ALL.len(), 28);
 }
@@ -409,12 +576,21 @@ fn a_hidden_program_with_floats() {
     for v in [-77.9f64, f64::NAN] {
         let of = question([v.to_bits(), 0]);
         let proof = stated::prove(&program, Some(&secret), &of, 1 << 24, 1 << 25, rng()).unwrap();
-        let (_, name, _) = stated::run(&stated::program(&wasm).unwrap(), None, &of, 1 << 24).unwrap();
+        let (_, name, _) =
+            stated::run(&stated::program(&wasm).unwrap(), None, &of, 1 << 24).unwrap();
         assert_eq!(proof.run, name);
         stated::verify_hidden(&known_by, &proof).unwrap();
     }
-    let body = SAFE.iter().chain(&MORE).chain(&TRAPS).map(|op| format!("(local.set $a {})", applied(op)));
-    let wasm = wat::parse_str(pairwise(&format!("{} (local.get $a)", body.collect::<String>()))).unwrap();
+    let body = SAFE
+        .iter()
+        .chain(&MORE)
+        .chain(&TRAPS)
+        .map(|op| format!("(local.set $a {})", applied(op)));
+    let wasm = wat::parse_str(pairwise(&format!(
+        "{} (local.get $a)",
+        body.collect::<String>()
+    )))
+    .unwrap();
     let (program, secret) = stated::hide(&wasm, [7; 32]).unwrap();
     let (_, _, translated) = stated::run_translation(&wasm, &secret, 1 << 30).unwrap();
     assert_eq!(Some(translated), stated::commitment(&program, &secret));
