@@ -1079,6 +1079,9 @@ Python's path finder does on an import). All of them come in one request, each a
 requests already in flight, so an idle prefetch of one is joined rather than repeated
 (`MissingContentNodesError`, `FoldInterruptedError.nodes`). A run that stats N packages restarts
 once, not N times, and fetches none of their files. A file below `/lib` loads its library's tree.
+A package can say what its programs read of the library when they start: its file `start-files` names those, a line each
+(`START_FILES`). A run that lacks one of them loads those together and nothing else, and the whole library only at the first
+file that is not among them. The list is advice: a wrong one costs time, and no run answers anything else for it.
 Any other file, the program among them, loads alone: a command that reads nothing of its library
 fetches none of it. Which nodes are fetched never changes what
 a run reads: `wasi-package-faults.test.ts` (peer-session) checks that a cold replica gets the

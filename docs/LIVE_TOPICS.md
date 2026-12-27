@@ -28,7 +28,7 @@ There is one program and one state. The reducer takes part with a single command
   opens next goes on from there, if the log is still where these inputs began. It leaves the record to whoever took it over meanwhile, and keeps it again itself only when nobody does.
 - **Nothing runs idle.** No tick is due, no input came: then nothing is computed, saved or sent. Time slept through alone is skipped.
 
-With a `worker` the program and its saves are in another thread, and a step is one message there and one back.
+With a `worker` the program and its saves are in another thread, and a step is one message there and one back. The content it reads comes from the page's store, and what is not there from the log's host and peers.
 
 A reducer that declares its commands (`defineReducer`) is driven with `named: true`.
 

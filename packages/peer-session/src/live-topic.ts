@@ -30,6 +30,7 @@
  * Nothing here gives anybody a right. A frame counts only if it came over a link, from who holds a seat in the log's state and may
  * write to the topic now. What isn't in the log counts for nothing there: whoever sees the log say something else goes on from that.
  */
+import type { ContentAddressedStore } from '@chronolog/records'
 import type { LogApplicationSession } from './log-application.js'
 import type { ModuleProgram } from './log-programs.js'
 import { boundReduce, reducerProgram, type LiveProgram } from './live-topic-program.js'
@@ -107,6 +108,18 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
     await engine.hydrateTopics([topic])
     return engine.getTopicState(topic)
   }
+  /** What a run in a worker reads: what is here, and the rest from whoever has it. So nobody has to bring all of a program's files before it opens. */
+  const content: Pick<ContentAddressedStore, 'getStoredMany'> = {
+    async getStoredMany(asked) {
+      const got = await app.cas.getStoredMany(asked), lacking = asked.filter((_, i) => got[i] === null)
+      if (lacking.length === 0) return got
+      // (What nobody gives is missing, and the program says so)
+      await session.fetchForTopic(topic, [...new Set(lacking.map(({ hash }) => hash))]).catch(() => undefined)
+      const came = await app.cas.getStoredMany(lacking)
+      let at = 0
+      return got.map(node => node ?? came[at++] ?? null)
+    },
+  }
   const stop = new AbortController()
   const fault = (cause: unknown): void => { if (!stop.signal.aborted) onFault?.(cause instanceof Error ? cause : new Error(String(cause))) }
 
@@ -131,7 +144,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
   if (worker !== undefined) {
     const named = own as { readonly name: string; readonly args?: unknown } | undefined
     const source = named === undefined ? { binding: session.bindings().find(b => b.domain === domain && b.topics.includes(topic)) ?? bound().binding, logId: session.logId, at } : { program: named.name, args: named.args }
-    ;({ run, view } = await connectLiveRun(worker, source, runOptions, known, app.cas, spent, kept))
+    ;({ run, view } = await connectLiveRun(worker, source, runOptions, known, content, spent, kept))
   } else {
     const here = await LiveRun.open(own as LiveProgram | undefined ?? reducerProgram(boundReduce(bound, at, spent)), runOptions, known, kept)
     run = here

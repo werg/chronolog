@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { LogApplicationSession } from './log-application.js'
@@ -541,6 +541,24 @@ describe('a live run on a log', () => {
     await expect(openLiveTopic(a, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'other' } })).rejects.toThrow('LIVE_PROGRAM_UNKNOWN:other')
     lives.push(await openLiveTopic(a, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'game', args: hash } }))
     expect([got, asks]).toEqual([big, 1])
+    port1.close(); port2.close()
+  }, 55_000)
+
+  it('a program in a worker gets what this device lacks from the host, all it asks for at once in one question', async () => {
+    const { apps } = await gamePage(2), [a, b] = apps as [LogApplicationSession, LogApplicationSession]
+    await accepted(a, { sit: 0 })
+    await b.sync()
+    const files = Array.from({ length: 40 }, (_, i) => utf8(`file ${i}`)), hashes = await Promise.all(files.map(file => a.cas.put(file, [], 'public')))
+    await a.session.publishContent([await a.cas.put(utf8('all of them'), hashes, 'public')])
+    const here = await b.cas.put(utf8('here already'), [], 'public'), nowhere = 'ab'.repeat(32)
+    const { port1, port2 } = new MessageChannel(), questions = vi.spyOn(b.session, 'fetchForTopic')
+    let got: (string | null)[] = []
+    serveLiveTopic(port2, { game: async (_, cas) => { got = (await cas.getMany([here, ...hashes], 'public')).map(node => node && new TextDecoder().decode(node.bytes)); got.push(await cas.get(nowhere, 'public') === null ? null : 'found'); return new Machine() } })
+    lives.push(await openLiveTopic(b, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'game' } }))
+    expect(got).toEqual(['here already', ...files.map(file => new TextDecoder().decode(file)), null])
+    expect(questions.mock.calls.map(([, nodes]) => nodes.length)).toEqual([40, 1])
+    expect((await b.cas.getMany(hashes, 'public')).every(node => node !== null)).toBe(true)
+    questions.mockRestore()
     port1.close(); port2.close()
   }, 55_000)
 })

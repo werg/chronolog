@@ -1058,6 +1058,12 @@ export class LogSession {
     await this.#fetchContentInto(cas, hashes, { isPublic, ...('tree' in missing ? {} : { links: false }), ...(signal === undefined ? {} : { signal }) })
   }
 
+  /** Brings single nodes that a live run of `topic` lacks here (`openLiveTopic`), by the rules for a step of the log. */
+  async fetchForTopic(topic: string, nodes: readonly string[]): Promise<void> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas !== undefined) await this.#fetchForRun(cas, this.domainOf(topic), { nodes })
+  }
+
   /** Index an entry's execution claims (kept until the derivation module loads). */
   #ingestClaims(domain: string, entry: LogEntry): void {
     ingestClaims(this.#derivationAccess, domain, entry)
