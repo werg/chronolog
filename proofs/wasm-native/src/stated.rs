@@ -602,10 +602,19 @@ pub fn verify(program: &Program, proof: &Proof) -> Result<(), Error> {
 
 /// Whether the program of this translation has a run with this name. The translation holds for every run, so its check is one of its own ([`verify_translation`]), done once.
 pub fn verify_hidden(known_by: &Commitment, proof: &Proof) -> Result<(), Error> {
-    if proof.program.as_ref() != Some(known_by) {
+    verify_hidden_by(&hidden(), known_by, proof)
+}
+
+/// The same by [`hidden`], or by that without pinned lines, if the proof was made so.
+pub fn verify_hidden_by(
+    hidden: &Program,
+    known_by: &Commitment,
+    proof: &Proof,
+) -> Result<(), Error> {
+    if !hidden.hidden || proof.program.as_ref() != Some(known_by) {
         return Err("a proof about another program".into());
     }
-    holds(&hidden(), &[proof.run, *known_by].concat(), &proof.shards)
+    holds(hidden, &[proof.run, *known_by].concat(), &proof.shards)
 }
 
 /// The boundary of a hidden program's run, as a fold has it: all is the same for every run, but the words of what it shows, which are the outer statement's (the name, then the commitment).

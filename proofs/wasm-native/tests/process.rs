@@ -370,6 +370,9 @@ fn a_child_begins_as_its_parent_was() {
     let changed = |change: &dyn Fn(&mut Vec<u64>)| {
         let mut run = honest.clone();
         change(run.rows_of("bear"));
+        // Room for one more
+        let bear = chips().iter().position(|c| c.name == "bear").unwrap();
+        run.logs[bear] = run.logs[bear].map(|log| log + 1);
         run
     };
     let end = 4 * width;

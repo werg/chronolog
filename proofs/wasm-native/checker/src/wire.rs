@@ -8,8 +8,18 @@ pub const FORMAT: &[u8] = b"wasm-native/v1\0";
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 const NONE: u8 = u8::MAX;
 
-pub fn write(shards: &Shards) -> Vec<u8> {
+/// Which module of ours a proof is made with: the one that only names a run, or the system, which answers whatever a program calls (`stated::process`). A proof says so itself. That decides nothing about
+/// what it shows: either way the run is one of the program that the checker was given, and has the name that it was given.
+/// The checker doesn't take the second kind yet: its check needs too much memory as WebAssembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum With {
+    Names = 0,
+    System = 1,
+}
+
+pub fn write(with: With, shards: &Shards) -> Vec<u8> {
     let mut out = FORMAT.to_vec();
+    out.push(with as u8);
     match &shards.sizes {
         Sizes::Class(class) => out.extend([0, *class as u8]),
         Sizes::Each(all) => {
@@ -26,13 +36,18 @@ pub fn write(shards: &Shards) -> Vec<u8> {
 }
 
 /// None unless these are all the bytes of a proof, written as [`write`] does.
-pub fn read(bytes: &[u8]) -> Option<Shards> {
+pub fn read(bytes: &[u8]) -> Option<(With, Shards)> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
     let mut rest = bytes.strip_prefix(FORMAT)?;
-    let [kind, n] = *take(&mut rest, 2)? else {
+    let [with, kind, n] = *take(&mut rest, 3)? else {
         return None;
+    };
+    let with = match with {
+        0 => With::Names,
+        1 => With::System,
+        _ => return None,
     };
     let sizes = match kind {
         0 => Sizes::Class(n as usize),
@@ -48,7 +63,7 @@ pub fn read(bytes: &[u8]) -> Option<Shards> {
         let len = number(&mut rest)?;
         proofs.push(take(&mut rest, len)?.to_vec());
     }
-    rest.is_empty().then_some(Shards { sizes, proofs })
+    rest.is_empty().then_some((with, Shards { sizes, proofs }))
 }
 
 fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {

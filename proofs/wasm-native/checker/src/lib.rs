@@ -5,7 +5,12 @@
 
 pub mod wire;
 
-use chronolog_wasm_native::stated::{self, Commitment, Proof};
+use chronolog_wasm_native::{
+    Error,
+    machine::Program,
+    stated::{self, Commitment, Proof},
+};
+use wire::With;
 
 /// The largest module that is taken.
 pub const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
@@ -16,10 +21,25 @@ pub enum By<'a> {
     Hidden(Commitment),
 }
 
+/// What is proved and checked of a module that all may know.
+///
+/// The lines aren't pinned. A commitment to them takes as much room as the run's own tables, and a checker, which keeps nothing from one check to the next, would make it each time.
+pub fn program(module: &[u8]) -> Result<Program, Error> {
+    stated::program(module).map(unpinned)
+}
+/// Of a hidden program, too, the lines that all may know are only those that close a run.
+pub fn unpinned(program: Program) -> Program {
+    let pinned = false;
+    Program { pinned, ..program }
+}
+
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
-    let (Ok(run), Some(shards)) = (run.try_into(), wire::read(proof)) else {
+    let (Ok(run), Some((with, shards))) = (run.try_into(), wire::read(proof)) else {
         return false;
     };
+    if with == With::System {
+        return false;
+    }
     match by {
         By::Module(module) => {
             if module.len() > MAX_MODULE_BYTES {
@@ -30,7 +50,7 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
                 program: None,
                 shards,
             };
-            stated::program(module).is_ok_and(|p| stated::verify(&p, &proof).is_ok())
+            program(module).is_ok_and(|p| stated::verify(&p, &proof).is_ok())
         }
         By::Hidden(program) => {
             let proof = Proof {
@@ -38,7 +58,7 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
                 program: Some(program),
                 shards,
             };
-            stated::verify_hidden(&program, &proof).is_ok()
+            stated::verify_hidden_by(&unpinned(stated::hidden()), &program, &proof).is_ok()
         }
     }
 }
