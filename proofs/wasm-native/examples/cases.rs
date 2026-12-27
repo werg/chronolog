@@ -1,10 +1,13 @@
 //! The shared cases (`proofs/system/cases.json`) as processes: which have a run with the name that they should have, and with PROVE set which have a proof. `cases [part of a name | =name]..`, all without one.
 //!
+//! With REQUESTS=folder it takes the requests in there instead (`<name>.json`, as `request::read` has them), and the name that a run should have is the one that the compiled reference gives it.
+//!
 //! PART=i/n takes every n-th case from the i-th on, for several machines or processes.
 
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
 use chronolog_wasi_proof_core::request;
+use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
     machine::{Runs, chips},
@@ -18,11 +21,29 @@ fn main() {
     let (part, parts) = part.split_once('/').unwrap();
     let (part, parts): (usize, usize) = (part.parse().unwrap(), parts.parse().unwrap());
     let words = std::env::var("LOG_WORDS").map_or(24, |n| n.parse().unwrap());
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
-    let cases: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("../../system/cases.json")).unwrap()).unwrap();
+    let (dir, cases) = match std::env::var_os("REQUESTS") {
+        None => {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
+            let cases = std::fs::read(dir.join("../../system/cases.json")).unwrap();
+            let cases: Vec<serde_json::Value> = serde_json::from_slice(&cases).unwrap();
+            (dir, cases)
+        }
+        Some(dir) => {
+            let files = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path());
+            let mut files: Vec<_> = files
+                .filter(|f| f.extension().is_some_and(|e| e == "json"))
+                .collect();
+            files.sort();
+            let case = |f: &std::path::PathBuf| {
+                let input: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
+                serde_json::json!({ "name": f.file_stem().unwrap().to_str(), "input": input })
+            };
+            (dir.into(), files.iter().map(case).collect())
+        }
+    };
     let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for case in cases.as_array().unwrap().iter().skip(part).step_by(parts) {
+    for case in cases.iter().skip(part).step_by(parts) {
         let name = case["name"].as_str().unwrap();
         let wanted = |f: &String| f.strip_prefix('=').map_or(name.contains(f), |f| f == name);
         if !case["input"].is_object() || !(filters.is_empty() || filters.iter().any(wanted)) {
@@ -52,14 +73,24 @@ fn one(
     let start = Instant::now();
     let program = stated::process(&module, &others).map_err(|e| e.to_string())?;
     let lowered = start.elapsed();
-    let journal = case["journal"].as_str().unwrap();
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let journal = match case["journal"].as_str() {
+        Some(journal) => journal.into(),
+        None => {
+            let theirs = exec::run(read()?.0, &module)
+                .map_err(|e| format!("not in the reference: {e:?}"))?;
+            println!(
+                "{name}: {:?}, fuel {}",
+                theirs.result.outcome, theirs.result.fuel_used
+            );
+            hex(&theirs.stated.names.run)
+        }
+    };
     let start = Instant::now();
-    let (run, said) =
-        stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
+    let (steps, said) =
+        stated::look_at_process(&program, &module, of, 1 << 29).map_err(|e| e.to_string())?;
     let mut out = format!(
-        "{} steps, lowered in {lowered:.2?}, ran in {:.2?}",
-        run.steps,
+        "{steps} steps, lowered in {lowered:.2?}, ran in {:.2?}",
         start.elapsed()
     );
     if hex(&said) != journal[..64] {
@@ -87,9 +118,12 @@ fn one(
             println!("  {} left", left.len());
         }
         // Every row by itself, unless that would take too much memory
-        if run.steps > 1 << 20 {
+        if steps > 1 << 20 {
             return Ok(out);
         }
+        let of = read()?.0;
+        let (run, _) =
+            stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
         let used = chips()
             .into_iter()
             .zip(&run.logs)
@@ -100,7 +134,10 @@ fn one(
         }
         return Ok(out);
     }
-    drop(run);
+    // A proof has all rows of a run at once
+    if steps > 1 << 25 {
+        return Err("RIGHT, AND TOO LONG TO PROVE HERE".into());
+    }
     let start = Instant::now();
     let proof = stated::prove_process(&program, &module, read()?.0, 1 << 28, words, rand::rng())
         .map_err(|e| e.to_string())?;

@@ -1480,22 +1480,24 @@ impl Runs for Program {
 
 pub trait Passes {
     /// Runs the program where those cells are read for others too, and says which cells would have to be.
-    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Plan, lie: Option<Lie>) -> Result<(Run, Plan), Stop>;
+    /// Without a plan it keeps no rows: the run says what it shows and how many steps it takes, and has no proof.
+    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Option<Plan>, lie: Option<Lie>) -> Result<(Run, Plan), Stop>;
     /// Runs it, and once more if anything in it began as something else was.
     fn passes(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, lie: Option<Lie>) -> Result<Run, Stop> {
-        let (run, plan) = self.pass(input, max_steps, max_fuel, vec![], lie)?;
+        let (run, plan) = self.pass(input, max_steps, max_fuel, Some(vec![]), lie)?;
         if plan.is_empty() {
             return Ok(run);
         }
         drop(run);
-        Ok(self.pass(input, max_steps, max_fuel, plan, lie)?.0)
+        Ok(self.pass(input, max_steps, max_fuel, Some(plan), lie)?.0)
     }
 }
 impl Passes for Program {
-    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Plan, lie: Option<Lie>) -> Result<(Run, Plan), Stop> {
+    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Option<Plan>, lie: Option<Lie>) -> Result<(Run, Plan), Stop> {
         let units = self.units();
         let mut rows: Vec<Vec<u64>> = vec![vec![]; N_CHIPS];
-        let mut m = Machine::new(plan, lie);
+        let quiet = plan.is_none();
+        let mut m = Machine::new(plan.unwrap_or_default(), lie);
         // What isn't there at first or isn't zero, and where it is said
         let mut image: Vec<(u64, u64)> = units.iter().flat_map(|u| u.cells()).collect();
         image.extend(self.facts.iter().chain(input));
@@ -1536,6 +1538,14 @@ impl Passes for Program {
         let mut stopped = false;
         let mut before = 0;
         loop {
+            if quiet && steps & 0xffff == 0 {
+                for (class, rows) in rows.iter_mut().enumerate() {
+                    // The numbers of births are those of its rows
+                    if class != Class::Bear as usize {
+                        rows.clear();
+                    }
+                }
+            }
             if now < std::mem::replace(&mut before, now) {
                 return Err(Stop::Trap("more fuel than there is room for".into()));
             }
@@ -1955,6 +1965,10 @@ impl Passes for Program {
         }
         let mut seen = vec![0; m.births.len()];
         let wanted = m.wanted();
+        if quiet {
+            let logs = vec![None; N_CHIPS];
+            return Ok((Run { shown, steps, fuel: now >> FUEL_BIT, rows, logs }, wanted));
+        }
         for (at, which, when) in std::mem::take(&mut m.begun) {
             let Birth { from, to, .. } = m.births[which];
             let (c, there) = (*m.cell(at), at ^ to ^ from);

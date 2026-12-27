@@ -85,6 +85,17 @@ fn holds(program: &Program, run: &Run, hiding: bool) -> bool {
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     system.verify(&[], &boundary, &proof).is_ok()
 }
+/// Whether the verifier that everybody uses takes a proof of these rows, open and hiding. `None`: the prover gets none out of them.
+fn accepted(program: &Program, run: &Run) -> [Option<bool>; 2] {
+    let program = Program { pinned: true, ..program.clone() };
+    let name = lower::output(&run.shown, 0).try_into().unwrap();
+    [true, false].map(|open| {
+        let make = || stated::prove_run(&program, run, open, 1 << 24, rng());
+        let shards = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok()?.ok()?;
+        let proof = stated::Proof { run: name, program: None, shards };
+        Some(stated::verify(&program, &proof).is_ok())
+    })
+}
 fn change(program: &Program, change: impl Fn(&mut Unit)) -> Program {
     let mut other = program.clone();
     change(other.guest.as_mut().unwrap());
@@ -309,9 +320,14 @@ fn a_child_begins_as_its_parent_was() {
     assert!(sound(&program, &honest));
     let name = |run: &Run| lower::output(&run.shown, 0);
     assert_eq!(name(&honest), theirs.stated.names.run);
-    for hiding in [false, true] {
-        assert!(holds(&program, &honest, hiding));
-    }
+    assert_eq!(accepted(&program, &honest), [Some(true); 2]);
+    let refused = |run: &Run, what: &str| {
+        let got = accepted(&program, run);
+        println!("{what}: {got:?}");
+        assert!(got.iter().all(|a| *a != Some(true)), "{what}");
+        // An open proof is always made, and it is the verifier that refuses it
+        assert_eq!(got[0], Some(false), "{what}");
+    };
     // The cell that both write, in the child's memory
     let region = |number: u64| REGIONS[3].0 ^ number << REGIONS[3].1;
     let cell = region(2) ^ 64 / 8;
@@ -331,8 +347,7 @@ fn a_child_begins_as_its_parent_was() {
         let run = program.passes(&asked, MOST, u64::MAX, Some(lie)).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
         assert_eq!(left(&run), [stops].into(), "{lie:?}");
-        let wrong = std::panic::AssertUnwindSafe(|| holds(&program, &run, true));
-        assert!(!std::panic::catch_unwind(wrong).unwrap_or(false), "{lie:?}");
+        refused(&run, &format!("{lie:?}"));
     }
     // The columns of a row: whether it says something, and these
     const WIDTH: usize = 10;
@@ -354,6 +369,7 @@ fn a_child_begins_as_its_parent_was() {
         ("a cell that nobody has begun", changed(&|r| drop(r.drain(at..at + WIDTH)))),
     ] {
         assert!(!sound(&program, &run), "{what}");
+        refused(&run, what);
     }
     // Twice, with the count of lookups to go with it
     let mut run = honest.clone();
@@ -370,6 +386,7 @@ fn a_child_begins_as_its_parent_was() {
     assert_eq!(line[width - 1], n);
     line[width - 1] += 1;
     assert!(!sound(&program, &run));
+    refused(&run, "a cell that is begun twice");
 }
 
 /// Calls go as deep as the rules let them. From the last frame of all a call of the system has no proof, since it takes a frame itself here. One frame less and one more are as in the reference.

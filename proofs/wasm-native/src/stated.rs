@@ -21,7 +21,7 @@ use crate::{
     chip::Chip,
     record::Num,
     lower::{self, At, Role},
-    machine::{self, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, NOWHERE, Program, Run, Runs, START, Space, TICK, Unit, chips, steps},
+    machine::{self, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, NOWHERE, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, log_committed, time},
     wide::{Pinned, Root},
@@ -212,17 +212,34 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
 pub fn run_process(
     program: &Program,
     module: &[u8],
-    mut of: Invocation,
+    of: Invocation,
     max_steps: u64,
+) -> Result<(Run, Digest), Error> {
+    name_of(module, of, |asked| program.run(asked, max_steps))
+}
+
+/// The same run without its rows, which a long one has too many of: how many steps it takes, and its name.
+pub fn look_at_process(
+    program: &Program,
+    module: &[u8],
+    of: Invocation,
+    max_steps: u64,
+) -> Result<(u64, Digest), Error> {
+    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None)?.0);
+    name_of(module, of, run).map(|(run, name)| (run.steps, name))
+}
+
+fn name_of(
+    module: &[u8],
+    mut of: Invocation,
+    run: impl FnOnce(&[(u64, u64)]) -> Result<Run, Stop>,
 ) -> Result<(Run, Digest), Error> {
     // The system knows modules by their hashes
     for e in &mut of.executables {
         e.module = blob_dag_hash(&e.module).to_vec();
     }
     let asked = lower::request(&of.encode(&blob_dag_hash(module)));
-    let run = program
-        .run(&asked, max_steps)
-        .map_err(|e| format!("no proof: {e:?}"))?;
+    let run = run(&asked).map_err(|e| format!("no proof: {e:?}"))?;
     let name = lower::output(&run.shown, 0);
     let name = name.try_into().map_err(|_| "a run without a name")?;
     Ok((run, name))
@@ -462,8 +479,8 @@ pub fn run(
     Ok((run, name, known_by))
 }
 
-/// `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
-fn prove_run(
+/// Proves these rows, whatever they are: [`verify`] says whether they are a run. `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
+pub fn prove_run(
     program: &Program,
     run: &Run,
     open: bool,
