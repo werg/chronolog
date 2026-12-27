@@ -136,7 +136,7 @@ const FUNCTIONS = `
  * A program whose `_start` is `body`, in which 'text' stands for its address and its length. `$num` prints a number, `$show` what a read of a
  * descriptor gives, `$until` all that it gives up to a character, `$open` answers a descriptor or an errno below 0.
  */
-export function program(body: string, extra = ''): Uint8Array {
+export function program(body: string, extra = '', imports = ''): Uint8Array {
   const data: string[] = []
   let at = 8192
   const texts = (code: string): string => code.replace(/'([^']*)'/gu, (_, chars: string) => {
@@ -146,7 +146,7 @@ export function program(body: string, extra = ''): Uint8Array {
     return `(i32.const ${from}) (i32.const ${chars.length})`
   })
   const main = texts(body), functions = texts(FUNCTIONS)
-  return wat(`(module ${CALLS} (memory (export "memory") 2) ${data.join('\n')} ${extra} ${functions}
+  return wat(`(module ${CALLS} ${imports} (memory (export "memory") 2) ${data.join('\n')} ${extra} ${functions}
     (func (export "_start") (local $pid i32) (local $m i32) (local $s i32) (local $n i32) ${main}))`)
 }
 

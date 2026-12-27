@@ -22,7 +22,7 @@ A run may also trap, run out of fuel, or have too many calls in each other. Its 
 
 **Runs with files** have proofs ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)) that no device checks yet: a check takes about 200 MB as WebAssembly, and a Worker has 128. Such a proof is refused by name (`WASI_PROCESS_PROOF_WITH_FILES`).
 
-What has no proof yet is refused, and never proved differently: instructions that change a table, and, without that system, every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
+What has no proof yet is refused, and never proved differently: `table.get` and `table.set`, programs of more than 16.7 million lines (of ours only clang and llvm, with 22.6 and 19.4 million), and, without the system, every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
 ## Checking one
 
@@ -91,6 +91,7 @@ What programs with private state need and don't have yet:
 - `tests/slots.rs`: random functions with many locals, deep stacks, calls, branches, loops and vectors end as by the reference, with shared slots and without; functions too large to do without them have a proof. In builds with debug assertions a second, independent check follows every value from where it is written to where it is read.
 - `src/sizes.rs`: every class commits to just as much as it says, and has room for the rows. In `tests/stated.rs`, proofs of two runs that did different things have the same sizes and lengths.
 - `src/wide.rs`: what was committed opens. Another array, other leaves, another point, other weights or another value don't.
+- `examples/begins` proves the longest run of a real program that has a proof, which is mostly all of it, and compares its name with the reference. `lower/examples/refused` lists what a module has that is refused.
 - `examples/count` proves nothing by itself and says how many rows, words and tuples of each kind a run and its translation have, and how much of them is padding. With `PROVE=1` and `WASM_NATIVE_TIMES=1` it gives the time of each phase and the memory. Counts don't depend on what else the computer does.
 - `tests/cheats.rs`, `tests/bus.rs`: rows that a prover could make up, open and hiding.
 
