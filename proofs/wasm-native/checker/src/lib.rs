@@ -48,7 +48,7 @@ fn shards_hold(shards: Shards, run: [u8; 32], by: By) -> bool {
     };
     match by {
         // Of our own modules there are only constants here, so all that is lowered is the caller's
-        By::Module(module) => stated::rooted(Beside::Nothing, module)
+        By::Module(module) => stated::rooted(Beside::Nothing, module, false)
             .is_ok_and(|root| stated::verify_by(&stated::checked_by(Beside::Nothing, &[root]), &proof).is_ok()),
         By::Hidden(program) => stated::verify_hidden(&program, &proof).is_ok(),
     }

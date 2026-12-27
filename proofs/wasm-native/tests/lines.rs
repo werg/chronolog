@@ -160,7 +160,7 @@ fn a_check_goes_by_roots_alone() {
     let mut roots = vec![];
     for (beside, program) in programs {
         let Ok(program) = program else { continue };
-        let own = stated::rooted(beside, &module).unwrap();
+        let own = stated::rooted(beside, &module, false).unwrap();
         assert_eq!(stated::checked_by(beside, &[own]), stated::checked(&program).unwrap(), "{beside:?}");
         roots.push(own.root);
     }
@@ -192,6 +192,11 @@ fn a_module_has_the_same_tables_in_every_place() {
     let [one, other, both] = [of(&[&a]), of(&[&b]), of(&[&a, &b])];
     assert_eq!(both.len(), 4);
     assert!([&one, &other].iter().all(|all| all[..2] == both[..2]));
+    let by_itself = |module: &[u8]| stated::rooted(Beside::System, module, false).unwrap().root;
+    let program = stated::process(&main, &[&a, &b]).unwrap();
+    let all = stated::in_order(&main, &[&a, &b]);
+    let roots: Vec<_> = [&main[..]].into_iter().chain(all.iter().map(|(m, _)| *m)).map(by_itself).collect();
+    assert_eq!(stated::checked(&program).unwrap().roots[1..], roots);
     // One of the two has another number now
     assert!(both[2..].contains(&one[2]) && both[2..].contains(&other[2]));
     assert_ne!(one[2], other[2]);

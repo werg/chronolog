@@ -5,7 +5,7 @@ use crate::{
     Error,
     bus::Boundary,
     known::{self, Cell, Module, Of, Span},
-    lower::program::{FACTS_CELLS, LINKED, LINKED_ROOM, MOST_MODULES, OWNER_ROOM, SYSTEM_MEMORY, WHERE_CELLS, memory_of, tables_of},
+    lower::program::{FACTS_CELLS, LINKED, LINKED_ROOM, MEMORY_ROOM, MOST_MODULES, SYSTEM_MEMORY, WHERE_CELLS, memory_of, tables_of},
     machine::{
         ALONE, FIRST_GLOBAL, GLOBALS, GUEST_GLOBALS, GUEST_LINES, GUEST_ROOM, GUEST_STACK, MEMORY, MEMORY_MASK, NUMBERS, OWNER, OWNER_MASK, PLACE, Program, REGION, REGIONS, SLOTS, START, Shown,
         Space, Unit, WINDOW, tag,
@@ -119,11 +119,11 @@ pub fn parts(program: &Program) -> Vec<(u64, Parts)> {
     }
     all
 }
-/// The module that a run begins with, by itself.
-pub fn first(unit: Option<&Unit>, facts: &[(u64, u64)], system: bool) -> Parts {
-    let own = |at: u64| !system || (at - Space::Facts.first_cell()) / FACTS_CELLS == 1;
+/// The module in place `n`, by itself.
+pub fn one(unit: Option<&Unit>, n: u64, facts: &[(u64, u64)], system: bool) -> Parts {
+    let own = |at: u64| !system || (at - Space::Facts.first_cell()) / FACTS_CELLS == n;
     let facts = facts.iter().copied().filter(|(at, _)| own(*at));
-    Parts::of(unit, 1, facts, system.then_some(Of::Facts))
+    Parts::of(unit, n, facts, system.then_some(Of::Facts))
 }
 /// How many modules a run knows besides what closes it.
 fn places(program: &Program) -> u64 {
@@ -239,7 +239,7 @@ impl Outline {
             // Its slots end where no slot can be, at the next owner's
             let (from, _) = GUEST_STACK;
             span(SLOTS + (n << OWNER) + from, (1 << PLACE) - from, false);
-            for (whose, room) in [(n << OWNER, OWNER_ROOM), (n << MEMORY, GUEST_ROOM as u64)] {
+            for (whose, room) in [(n << OWNER, GUEST_ROOM as u64), (n << MEMORY, MEMORY_ROOM)] {
                 span(GLOBALS + whose + GUEST_GLOBALS as u64, room, false);
             }
         }

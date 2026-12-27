@@ -184,7 +184,7 @@ struct Module<'a> {
 struct Beside {
     /// It forks, starts another program and waits. A program with several tables or with references can't stop in a call, so it has one or the other.
     stops: bool,
-    /// The function in each entry of each table at the beginning. None of them is written to: such a program has no proof beside the system.
+    /// The function in each entry of each table at the beginning.
     tables: Vec<Vec<Option<usize>>>,
 }
 impl Module<'_> {
@@ -281,6 +281,18 @@ impl Module<'_> {
         let at = if self.chance(60) { at + 1 } else { at };
         format!("(call_indirect {from} (type $f{which}) {args} (i32.const {at}))")
     }
+    /// Puts something else into an entry of a table, and gives an i32. Only a later function of the same type, so that all of it still ends soon, or nothing.
+    fn set_entry(&mut self) -> String {
+        let t = self.below(self.beside.as_ref().unwrap().tables.len());
+        let at = self.below(self.beside.as_ref().unwrap().tables[t].len());
+        let was = self.beside.as_ref().unwrap().tables[t][at];
+        let same = |a: &Fun, b: &Fun| a.takes == b.takes && a.gives == b.gives;
+        let fits = |f: &usize| was.is_none_or(|was| *f >= was && same(&self.funs[*f], &self.funs[was]));
+        let all: Vec<usize> = (0..self.funs.len()).filter(fits).collect();
+        let what = if self.chance(20) { "(ref.null func)".into() } else { format!("(ref.func $f{})", all[self.below(all.len())]) };
+        let past = if self.chance(80) { 100 } else { 0 };
+        format!("(table.set {t} (i32.const {}) {what}) (i32.const 4)", at + past)
+    }
     /// A call of the system, or something else that only a program beside it has, and an i32.
     fn asks(&mut self, depth: usize) -> String {
         let stops = self.beside.as_ref().unwrap().stops;
@@ -290,7 +302,7 @@ impl Module<'_> {
         let to = |e: &str, wild: bool| if wild { e.to_string() } else { small(e, 127) };
         let wild = self.chance(40);
         let (p, q) = (to(&a, wild), to(&b, false));
-        match self.below(if stops { 22 } else { 20 }) {
+        match self.below(if stops { 22 } else { 23 }) {
             0 => format!("(call $sizes {p} {q})"),
             1 => format!("(call $args {p} {q})"),
             2 => format!("(call $environ_sizes {p} {q})"),
@@ -318,6 +330,7 @@ impl Module<'_> {
                 let at = if self.chance(60) { most } else { self.below(most) };
                 format!("(ref.is_null (table.get {t} (i32.const {at})))")
             }
+            20.. => self.set_entry(),
             17 | 18 => format!("(memory.init $later {q} {} {}) (i32.const 2)", small(&a, 15), small(&c, 15)),
             _ if self.chance(3) => "(data.drop $later) (i32.const 3)".into(),
             _ => "(ref.is_null (global.get $which))".into(),
