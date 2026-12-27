@@ -279,7 +279,7 @@ Proofs that aren't folded go by the same roots, which are open there: `src/modul
   its own size that is free, in the order of the certificate: the program, then libraries, then other programs. So whoever checks finds the same places. A place that is left has the root of an empty module, which is a constant
   (`own.roots`). A run with more modules is refused, and the message says which places there are.
 - **More places are one more set**, that is one more circuit for the modules' proof and nine for the last fold. A library has to be in one of the first 31 places, and the order takes care of that.
-- **Sizes:** two shards of 2^23 words, or 1 to 128 shards of 2^25, for each set. In the first fold a shard's check costs as much as a shard of 2^24 words, whatever its class, so a few large shards cost less than many small
+- **Sizes:** two shards of 2^23 words, or 1 to 256 shards of 2^25, for each set (some 200 million steps of a program such as Python; `print(1+1)` has 88 million and takes 128). In the first fold a shard's check costs as much as a shard of 2^24 words, whatever its class, so a few large shards cost less than many small
   ones. Each table lies at a place of its own size, so tables that fit by the sum of their words can still take twice the room: a test asks the layout itself.
 - **What shows** is the size, and with it which set a run has: that it has CPython in it, for one. An open run names its modules anyway. A run that hides them has to be told by a way that always takes the same set.
 

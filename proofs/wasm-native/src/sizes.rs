@@ -63,7 +63,7 @@ const ROWS: [(&str, usize, usize, usize, usize); 50] = [
     ("load", 16, 16, 15, 17),
     ("store", 16, 15, 16, 16),
     ("put", 15, 15, 15, 14),
-    ("get", 13, 13, 13, 12),
+    ("get", 13, 14, 13, 12),
     ("call", 13, 13, 15, 12),
     ("call indirect", 12, 12, 13, 8),
     ("return", 13, 13, 13, 12),

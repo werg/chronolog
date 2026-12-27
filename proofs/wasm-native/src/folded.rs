@@ -200,17 +200,18 @@ const TRANSLATIONS: [Size; 5] = [size(25, 4), size(25, 8), size(25, 16), size(25
 
 /// For each set of places the first size with room for a run is the one that costs least to prove. A shard's check in the first fold takes as much as a shard of 2^24 words itself, whatever its class, so more than two small
 /// shards cost more than a quarter as many large ones.
-const PROCESSES: [Size; 27] = {
-    let of = [(23, 2), (25, 1), (25, 2), (25, 4), (25, 8), (25, 16), (25, 32), (25, 64), (25, 128)];
-    let mut all = [beside(23, 2, SETS[0]); 27];
+const PROCESSES: [Size; SETS.len() * LONG.len()] = {
+    let mut all = [beside(23, 2, SETS[0]); SETS.len() * LONG.len()];
     let mut i = 0;
-    while i < 27 {
-        let (class, shards) = of[i % 9];
-        all[i] = beside(class, shards, SETS[i / 9]);
+    while i < all.len() {
+        let (class, shards) = LONG[i % LONG.len()];
+        all[i] = beside(class, shards, SETS[i / LONG.len()]);
         i += 1;
     }
     all
 };
+/// Class and shards. The largest has room for some 200 million steps of a program such as Python, and twice as many shards would have more than the time has.
+const LONG: [(usize, usize); 10] = [(23, 2), (25, 1), (25, 2), (25, 4), (25, 8), (25, 16), (25, 32), (25, 64), (25, 128), (25, 256)];
 
 /// The proof, and which of [`What::sizes`] it has.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -642,7 +643,7 @@ mod tests {
             let of = Apart::new(size.class, size.shards, size.modules, INNER).unwrap();
             let words = [&of.pair.shards, &of.pair.modules].map(|of| of.committed_words().ilog2() as usize);
             println!("{size:?}: {words:?}, {}", of.pair.shards.soundness);
-            if words != [size.class, [22, 24, 26][i / 9]] {
+            if words != [size.class, [22, 24, 26][i / LONG.len()]] {
                 wrong.push(size);
             }
         }
