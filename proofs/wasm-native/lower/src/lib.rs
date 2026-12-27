@@ -2538,11 +2538,9 @@ pub fn beside(m: &CompiledModule, number: u64) -> Result<Unit, String> {
     build(m, None, Role::Run, BRIDGE, number, None)
 }
 
-/// The same for a library. Its memory is what it has in its data segments, for the linker.
+/// The same for a library. Its memory is what it has in its data segments, for the linker. Its lines are the same in every place, also where they have no number for its globals ([`MODULES`]): the linker takes none
+/// from there.
 pub fn library(lib: &CompiledLibrary, number: u64) -> Result<Unit, String> {
-    if number >= MODULES {
-        return Err("a library with too high a number".into());
-    }
     build(&lib.module, Some(lib), Role::Library, BRIDGE, number, None)
 }
 

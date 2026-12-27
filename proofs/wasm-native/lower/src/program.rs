@@ -40,7 +40,7 @@ pub const PROGRAM: u64 = 1 << 58;
 /// Where a line's module stands beside the frame's word, for whom a mask picks from both ([`Class::Put`], [`Class::Get`]), and where among a memory's globals those of a module begin that isn't its program. All threads of a process share them.
 pub const MODULE: u32 = 59;
 pub const MODULE_GLOBALS: u32 = 20;
-/// Numbers of libraries are smaller.
+/// Numbers of libraries that a run loads are smaller. Whoever proves gives the places and a module's root says nothing of them, so the linker sees to it (`Linkable::file` in `seal/system`).
 pub const MODULES: u64 = 32;
 pub const MODULE_MASK: u64 = (MODULES - 1) << MODULE;
 /// Globals that a memory can have: its own, and those of its libraries.

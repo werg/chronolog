@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use chronolog_wasi_proof_core::request;
+use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_native::{
     bus::leftovers,
     chip::{Chip, Columns},
@@ -201,6 +201,29 @@ fn a_module_has_the_same_tables_in_every_place() {
     // One of the two has another number now
     assert!(both[2..].contains(&one[2]) && both[2..].contains(&other[2]));
     assert_ne!(one[2], other[2]);
+}
+
+/// Each module has an array of its own, so a short run has a proof however many it knows.
+#[test]
+fn a_short_run_can_know_many_modules() {
+    let module = |n: u32| wat::parse_str(format!(r#"(module (memory (export "memory") 1) (func (export "_start") (drop (i32.const {n}))))"#)).unwrap();
+    let main = module(0);
+    let others: Vec<_> = (1..=33).map(module).collect();
+    let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
+    let of = Invocation {
+        args: vec!["prog".into()],
+        intent_id: "42".repeat(32),
+        max_fuel: 20_000_000,
+        max_memory_bytes: 1 << 24,
+        processes: Some("posix-processes-v1".into()),
+        ..Default::default()
+    };
+    let program = stated::process(&main, &others).unwrap();
+    let (run, name) = stated::run_process(&program, &main, of, 1 << 22).unwrap();
+    for open in [true, false] {
+        let shards = stated::prove_run(&program, &run, open, 1 << 24, rng()).unwrap();
+        stated::verify(&program, &stated::Proof { run: name, program: None, shards }).unwrap();
+    }
 }
 
 /// With the tables of its modules a run is even just as it is with everything on the bus itself.

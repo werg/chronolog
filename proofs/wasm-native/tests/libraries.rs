@@ -436,6 +436,82 @@ fn modules_that_should_not_be_there_change_nothing() {
     }
 }
 
+/// Whoever proves says in which order the modules stand, and a module has one root for all places. A line has five bits for the number of its library, so one in place 34 would have its globals where the one in place 2 has them.
+#[test]
+fn libraries_in_far_places_dont_share_their_globals() {
+    const FAR: u64 = 34;
+    let lib = |first: u32| library(16, 0, "", &format!(r#"
+        (global $own (mut i32) (i32.const {first}))
+        (func (export "f") (param i32) (result i32) (global.set $own (i32.add (global.get $own) (local.get 0))) (global.get $own))"#));
+    let (one, two) = (lib(100), lib(7));
+    let load = |at: u32| format!("(call $dlopen (i32.const {at}) (i32.const 2))");
+    let body = format!("(local.set $a {}) (drop {}) (call $exit (call_indirect (type $one) (i32.const 1) (call $dlsym (local.get $a) (i32.const 128))))", load(64), load(96));
+    let module = main(&body);
+    let unused = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start")))"#).unwrap();
+    let of = || {
+        let mut of = asked(&[("one.so", &one), ("two.so", &two)]);
+        of.executables.push(Executable { module: unused.clone(), ..Default::default() });
+        of
+    };
+    let theirs = reference::run(of(), &module).unwrap();
+    assert!(matches!(theirs.result.outcome, Outcome::Exit(101)), "{}", theirs.result.outcome.name());
+    let near = program(&module, &of());
+    let asked = lower::request(&of().encode(&blob_dag_hash(&module)));
+    assert_eq!(lower::output(&near.run(&asked, MOST).unwrap().shown, 0)[..], theirs.stated.names.run[..]);
+
+    // Places 1 to 4 are the program's, the libraries' and that of the one that nobody starts, which now has all from 3 to 33
+    let base = Space::Facts.first_cell();
+    let room = lower::program::FACTS_CELLS;
+    let in_place = |far: &mut Program, from: u64, to: u64| {
+        let mut unit = near.others[from as usize - 2].clone();
+        let (was, is) = (unit.first_cell(), lower::who(to));
+        unit.who = is;
+        let moved = was ^ unit.first_cell();
+        unit.image.iter_mut().for_each(|(at, _)| *at ^= moved);
+        far.others.push(unit);
+        far.facts.extend(near.facts.iter().filter(|(at, _)| (at - base) / room == from).map(|(at, v)| (at + (to - from) * room, *v)));
+    };
+    let mut far = near.clone();
+    far.others.truncate(1);
+    far.facts.retain(|(at, _)| (at - base) / room <= 2);
+    far.facts.iter_mut().find(|(at, _)| *at == base).unwrap().1 = FAR;
+    (3..FAR).for_each(|to| in_place(&mut far, 4, to));
+    in_place(&mut far, 3, FAR);
+
+    // A checker that has nothing but the roots takes them for the same
+    let others = stated::in_order(&module, &[&one, &two, &unused]);
+    assert_eq!(others.len(), 3);
+    let root = |(m, exceptions): (&[u8], bool)| stated::rooted(Beside::System, m, exceptions).unwrap();
+    let [first, second, third] = [others[0], others[1], others[2]].map(root);
+    let mut roots = vec![root((&module, false)), first];
+    roots.extend((3..FAR).map(|_| third));
+    roots.push(second);
+    let by = stated::checked_by(Beside::System, &roots);
+    assert_eq!(stated::checked(&far).unwrap(), by);
+
+    match far.run(&asked, MOST) {
+        Err(e) => assert!(format!("{e:?}").contains("too high a place"), "{e:?}"),
+        Ok(run) => {
+            let name: [u8; 32] = lower::output(&run.shown, 0).try_into().unwrap();
+            let is_theirs = name == theirs.stated.names.run;
+            println!("a run, and its name is the reference's: {is_theirs}");
+            if !is_theirs && sound(&far, &run) {
+                let shards = stated::prove_run(&far, &run, true, 1 << 24, rng()).unwrap();
+                let proof = stated::Proof { run: name, program: None, shards };
+                panic!("a proof of a run that there isn't, and what a checker says of it: {:?}", stated::verify_by(&by, &proof));
+            }
+        }
+    }
+
+    // One that no run loads may stand there, and has its own root there, too
+    let many: Vec<Vec<u8>> = (0..31).map(lib).collect();
+    let many: Vec<&[u8]> = many.iter().map(|m| &m[..]).collect();
+    let all = [(&module[..], false)].into_iter().chain(stated::in_order(&module, &many));
+    let roots: Vec<_> = all.map(root).collect();
+    assert_eq!(roots.len(), 32);
+    assert_eq!(stated::checked(&stated::process(&module, &many).unwrap()).unwrap(), stated::checked_by(Beside::System, &roots));
+}
+
 /// Nobody but the lines that all agree on says which module goes on.
 #[test]
 fn modules_call_each_other_only_by_their_entries() {

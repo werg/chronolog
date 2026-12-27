@@ -122,6 +122,10 @@ pub(super) fn of_program(m: &CompiledModule, own: &[u64], upper: &[u64]) -> (Vec
 /// The same for a library, whose globals begin as nothing. Before them come the functions of others that it calls.
 pub(super) fn of_library(m: &CompiledModule, uppers: usize) -> Result<Vec<Far>, String> {
     let all = 0..m.globals.len() + uppers;
+    // Behind them come those of the next module
+    if m.imports.len() + all.len() > 1 << MODULE_GLOBALS {
+        return Err("a library with too many globals".into());
+    }
     let place = |i: usize| {
         let own = Far::Module((m.imports.len() + i) as u32);
         let Some((module, name)) = m.imported_globals.get(i) else { return Ok(own) };

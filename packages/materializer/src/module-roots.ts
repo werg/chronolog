@@ -6,7 +6,7 @@ import { concatBytes, hexToBytes } from '@chronolog/canonical'
 import { type ContentAddressedStore, parseCasRef } from '@chronolog/records'
 import { MODULE_ROOT_BYTES, type RunBeside } from './receipt-runtime.js'
 import { readProofBlob } from './proof-blobs.js'
-import { FuelMeter } from './wasm-sandbox.js'
+import type { FuelMeter } from './wasm-sandbox.js'
 import { WASI_PROCESS_VERIFIER_MEMORY, wasiProcessReceiptVerifier, WASM_NATIVE_MAX_MODULE_BYTES } from './wasi-process-verifier.js'
 
 /** One module of a run. `exceptions`: of a library, that it is there for programs with exceptions. */
