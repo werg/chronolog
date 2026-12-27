@@ -412,6 +412,26 @@ fn branches_tables_and_calls() {
     agree(&wat(items, &body, (n + 3) * 8), &[], &[], true);
 }
 
+/// A table whose functions take more or less of the stack, called by one that goes on using its own slots, also from within each other.
+#[test]
+fn a_table_of_large_and_small_frames() {
+    let items = format!(
+        r#"
+  (type $f (func (param i32 i64) (result i64)))
+  (table 4 funcref) (elem (i32.const 0) $small $large $again)
+  (func $small (type $f) (i64.add (i64.extend_i32_u (local.get 0)) (local.get 1)))
+  (func $large (type $f) (local {}) (local.set 900 (local.get 1)) (i64.sub (local.get 900) (i64.extend_i32_u (local.get 0))))
+  (func $again (type $f) (local {})
+    (if (result i64) (local.get 0)
+      (then (i64.mul (local.get 1) (call_indirect (type $f) (i32.sub (local.get 0) (i32.const 1)) (i64.add (local.get 1) (i64.const 3)) (i32.const 2))))
+      (else (call_indirect (type $f) (i32.const 5) (local.get 1) (i32.const 1)))))"#,
+        "i64 ".repeat(1000),
+        "i64 ".repeat(300)
+    );
+    let calls: String = (0..3).map(|i| format!("(call $put (i64.xor (i64.const 77) (call_indirect (type $f) (i32.const 6) (i64.const 1000) (i32.const {i}))))")).collect();
+    agree(&wat(&items, &calls, 24), &[], &[], true);
+}
+
 /// Whatever the reference ends in another way than with an exit code has no proof here.
 #[test]
 fn a_trap_has_no_proof() {

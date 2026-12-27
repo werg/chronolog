@@ -54,10 +54,11 @@ On a laptop (i7-1360P, 6 to 8 threads) that was busy with other work, 2026-12-27
 | `filter-count` | 5,035 | open | 0.18 s | 20 ms | 584 KB |
 | | | hiding | 0.35 s | 37 ms | 803 KB |
 | | | hiding, with the sealed journal | 2.4 s | 0.30 s | 1.05 MB |
+| `private-balance` | 31,674 | hiding, with the sealed journal | 2.1 s | 0.20 s | 1.05 MB |
 | `private-notes` (spends a private note) | 590,983 | open | 1.5 s | 20 ms | 833 KB |
 | | | hiding | 3.3 s | 82 ms | 1.09 MB |
 | | | hiding, with the sealed journal | 4.1 s | 0.35 s | 1.10 MB |
 
-RISC Zero took 50 minutes for its proof of `filter-count`, on another machine and with other limits: its verifier doesn't need the program, and its proof is folded into 225 KB.
+RISC Zero's fastest way, a guest translated ahead of time for one program, makes the same sealed journals of `private-notes` in 23 minutes and of `private-balance` in 8, on GitHub's runners and with starting up included. Its verifier doesn't need the program, and its proof is folded into 225 KB, which is part of what that time buys.
 
 The journal costs about 2 s whatever the program, most of it for the 45,000 lines of the module that makes it.

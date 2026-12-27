@@ -860,7 +860,7 @@ impl Lower<'_> {
                 let trap = g.trap("a call to another type");
                 g.check(Cc::Eq, kind, K(self.types[type_idx as usize]), trap);
                 // The arguments go where all frames of a table's functions are: as far as their weight says
-                let step = self.table_step(table)?;
+                let step = self.table_step(table);
                 for i in 0..argc {
                     g.i(I::Put(R(arg_base + i), Far::Frame(step, i)));
                 }
@@ -1121,7 +1121,8 @@ impl Lower<'_> {
     }
 
     /// How deep the functions of a table lie. One number for all of them for now, since the arguments are placed before it is known which one is called.
-    fn table_step(&self, table: u32) -> Result<u64, String> {
+    /// How much deeper the frames of a table's functions are, or else where all of its functions take their arguments: in the next frame ([`Out::bridge`]).
+    fn table_step(&self, table: u32) -> u64 {
         let mut steps: Vec<u64> = self
             .m
             .elements
@@ -1134,9 +1135,8 @@ impl Lower<'_> {
         steps.sort_unstable();
         steps.dedup();
         match steps[..] {
-            [] => Ok(FRAME),
-            [one] => Ok(one),
-            _ => Err("a table with functions of different weights".into()),
+            [one] => one,
+            _ => FRAME,
         }
     }
 }
@@ -1423,6 +1423,10 @@ struct Out {
     fuel: u64,
 }
 
+/// The slot that a bridge uses in its caller's frame.
+const BRIDGE: Reg = RETURN - 1;
+const SLOTS: u64 = 1 << 60;
+
 /// Where a line goes on. Blocks and functions get their places at the end.
 const UNPLACED: u32 = 1 << 31;
 
@@ -1552,6 +1556,26 @@ impl Out {
         Ok(())
     }
 
+    /// A way into a function that is `step` away, for a caller that knows it only to be in the next frame: takes the arguments there and brings the results back.
+    fn bridge(&mut self, entry: u32, step: u64, params: Reg, results: Reg) -> u32 {
+        let at = self.lines.len() as u32;
+        let frame = |by: u64, r: Reg| [SLOTS + by + r as u64, u64::MAX, 0];
+        for i in 0..params {
+            self.put(Class::Put, i, 0, 0, frame(step - FRAME, i));
+        }
+        let back = self.lines.len() as u64 + 1;
+        self.put(Class::Call, 0, 0, 0, [back, step - FRAME, 0]);
+        self.lines.last_mut().unwrap().next = entry;
+        // The function goes back by all of its step, so this is the caller's frame, and only one slot of it is free
+        for i in 0..results {
+            self.put(Class::Get, 0, BRIDGE, 0, frame(step, i));
+            self.put(Class::Put, BRIDGE, 0, 0, frame(FRAME, i));
+        }
+        self.put(Class::Get, 0, BRIDGE, 0, frame(FRAME, RETURN));
+        self.put(Class::Ret, BRIDGE, 0, 0, [0; 3]);
+        at
+    }
+
     /// After the last line. A call goes on there when it comes back.
     fn go_on(&mut self, to: u32) {
         let last = self.lines.last_mut().unwrap();
@@ -1609,7 +1633,7 @@ impl Out {
 
     fn line(&mut self, i: I, spare: Reg, calls: &mut Vec<(usize, usize)>, steps: &[u64]) {
         let far = |f: Far| match f {
-            Far::Frame(step, r) => [(1 << 60) + step + r as u64, u64::MAX, 0],
+            Far::Frame(step, r) => [SLOTS + step + r as u64, u64::MAX, 0],
             Far::Global(g) => [(2 << 60) + g as u64, 0, 0],
         };
         match i {
@@ -1780,7 +1804,7 @@ fn pack(f: &mut Fun) -> Result<Reg, String> {
             }
         });
     }
-    if next + 4 >= RETURN {
+    if next + 4 >= BRIDGE {
         Err(format!("a function with {next} slots"))
     } else {
         Ok(next)
@@ -1919,19 +1943,6 @@ fn link(
     for (line, f) in calls {
         out.lines[line].next = entries[f];
     }
-    if out.lines.len() + out.missing.len() >= NOWHERE as usize {
-        return Err("a program with too many lines".into());
-    }
-    if closing.is_some() {
-        // Closing costs nothing
-        out.lines[own_from..].iter_mut().for_each(|i| i.fuel = 0);
-        let n = out.lines.len() as u64;
-        out.lines
-            .iter_mut()
-            .filter(|i| i.class == Class::Settle)
-            .for_each(|i| i.c[0] = n);
-    }
-
     let mut globals = vec![];
     let mut image: std::collections::BTreeMap<u64, u64> = Default::default();
     let mut put = |at: u64, byte: u8| {
@@ -1940,6 +1951,7 @@ fn link(
         *cell = *cell & !(0xff << shift) | (byte as u64) << shift;
     };
     let mut table_lens = vec![];
+    let mut bridges = HashMap::new();
     for l in &lowers {
         let pages = l.m.memory.as_ref().map_or(0, |m| m.initial_pages);
         globals.extend([pages as u64, 0, 0, 0, 0, 0]);
@@ -1971,7 +1983,16 @@ fn link(
             for (i, f) in e.items.iter().enumerate() {
                 let Some(f) = f else { continue };
                 let kind = l.types[l.m.func_type_indices[*f as usize] as usize];
-                let entry = entries[l.callee(*f)] as u64 | kind << 24 | l.step(*f) << 40;
+                let (entry, step) = (entries[l.callee(*f)], l.step(*f));
+                let entry = if step == l.table_step(t) {
+                    entry
+                } else {
+                    let t = &l.m.types[l.m.func_type_indices[*f as usize] as usize];
+                    *bridges.entry((entry, step)).or_insert_with(|| {
+                        out.bridge(entry, step, t.params.len() as Reg, t.results.len() as Reg)
+                    })
+                };
+                let entry = entry as u64 | kind << 24 | l.table_step(t) << 40;
                 entry
                     .to_le_bytes()
                     .into_iter()
@@ -1992,6 +2013,19 @@ fn link(
             .enumerate()
             .for_each(|(i, b)| put(Space::Facts.base() + FACT + i as u64, *b));
     }
+    if out.lines.len() + out.missing.len() >= NOWHERE as usize {
+        return Err("a program with too many lines".into());
+    }
+    if closing.is_some() {
+        // Closing costs nothing
+        out.lines[own_from..].iter_mut().for_each(|i| i.fuel = 0);
+        let n = out.lines.len() as u64;
+        out.lines
+            .iter_mut()
+            .filter(|i| i.class == Class::Settle)
+            .for_each(|i| i.c[0] = n);
+    }
+
     let memory = m.memory.as_ref();
     // The deepest frame of the rules. A call of the system has one of its own there, so at that depth it has no proof. No frame is between the two stacks
     let entry_frame = if closing.is_some() {
