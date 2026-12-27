@@ -1277,6 +1277,9 @@ impl Machine {
     /// The region that begins at `to` is the one at `from`, as it was before the first step or as it is now.
     fn bear(&mut self, from: u64, to: u64, at: u64, counted: usize) -> Result<(), Stop> {
         let [old, new] = [from, to].map(|at| at >> REGION);
+        if at == 0 {
+            return Err(Stop::Trap("a region that begins before all times".into()));
+        }
         if self.regions.contains_key(&new) || self.birth_of.contains_key(&new) {
             return Err(Stop::Trap("a region that begins twice".into()));
         }

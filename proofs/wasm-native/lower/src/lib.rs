@@ -2772,7 +2772,7 @@ fn system_import(name: &str, place: Place) -> Option<Fun> {
             f = Fun::new(4, 4, FRAME, place);
             let (now, at) = (f.reg(), f.reg());
             f.i(I::Time(now));
-            f.i(I::Select(at, R(2), R(2), R(now)));
+            f.i(I::Select(at, R(2), R(now), R(2)));
             for (first, bit) in REGIONS {
                 let [from, to] = [0, 1].map(|r| {
                     let number = f.shift(Sh::Shl, true, R(r), K(bit as u64));
