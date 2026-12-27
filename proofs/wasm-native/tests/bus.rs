@@ -2,7 +2,7 @@
 
 use chronolog_wasm_native::{
     bus::Boundary,
-    chip::{Chip, Columns, Lin},
+    chip::{Chip, Columns, Lin, field, halves},
     system::System,
 };
 use rand::rng;
@@ -177,5 +177,155 @@ fn changed(hiding: bool) {
         let mut other = proof.clone();
         other[0][at] ^= 1;
         assert!(system.verify(&[1], &boundary, &other).is_err(), "byte {at}");
+    }
+}
+
+/// `x -> x * k` in GF(2^128), over two words.
+fn turn() -> Chip {
+    let mut c = Chip::new("turn");
+    let [on, n, lo, hi, k0, k1] = std::array::from_fn(|_| c.input());
+    c.assert_zero(&on.shr(1));
+    let next = c.add_carries(&n, &Lin::default(), &on).0;
+    let [a, b] = c.mul_field(&[lo.clone(), hi.clone()], &[k0, k1]);
+    c.flush(false, STATE, &on, vec![n, lo, hi]);
+    c.flush(true, STATE, &on, vec![next, a, b]);
+    c
+}
+
+#[test]
+fn products_in_the_field() {
+    // Zeros, ones, single bits at the ends of the words, and what the reduction meets first
+    let odd = [0, 1, 2, 1 << 63, 1 << 64, 1 << 127, 3 << 126, u128::MAX, 0x87, 0x87 << 57];
+    let mut x = field(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
+    let mut rows = vec![];
+    let begin = halves(x);
+    for k in odd.into_iter().filter(|k| *k != 0).cycle().take(20) {
+        let ([lo, hi], [k0, k1]) = (halves(x), [k as u64, (k >> 64) as u64]);
+        rows.push([1, rows.len() as u64, lo, hi, k0, k1]);
+        x = x * field(k0, k1);
+    }
+    let chip = turn();
+    let columns = fill(&chip, &rows, 5);
+    chip.check(&columns).unwrap();
+    let end = halves(x);
+    let at = |n: usize, x: [u64; 2]| (STATE, vec![n as u64, x[0], x[1]]);
+    let boundary = |end: [u64; 2]| Boundary {
+        push: vec![at(0, begin)],
+        pull: vec![at(rows.len(), end)],
+    };
+    for hiding in [false, true] {
+        let system = System::new(vec![(turn(), 5)], 1, hiding, 1);
+        let proof = system.prove(&[], &boundary(end), |_| vec![columns.clone()], rng());
+        system.verify(&[], &boundary(end), &proof).unwrap();
+        assert!(system.verify(&[], &boundary([end[0] ^ 1, end[1]]), &proof).is_err());
+    }
+    // Each half of a wrong product: the bus is content with it, so only the product stops it
+    let system = System::new(vec![(turn(), 5)], 1, false, 1);
+    for (word, bit) in [(7, 0), (7, 63), (8, 0), (8, 63)] {
+        let mut wrong = columns.clone();
+        let last = rows.len() - 1;
+        wrong.words[(word << 5) + last] ^= 1 << bit;
+        assert!(chip.check(&wrong).is_err());
+        let mut end = end;
+        end[word - 7] ^= 1 << bit;
+        let proof = system.prove(&[], &boundary(end), |_| vec![wrong.clone()], rng());
+        assert!(system.verify(&[], &boundary(end), &proof).is_err());
+    }
+}
+
+/// Rows of `x * k + c` where each row's `k` and `c`, and which one it is, are pinned. `more` more pinned words, which lie at the end of a wider place.
+fn pinned_step(more: usize) -> Chip {
+    let mut c = Chip::new("pinned step");
+    let x = c.input();
+    let [on, n, k, add] = std::array::from_fn(|_| c.pinned());
+    (0..more).for_each(|_| drop(c.pinned()));
+    let (low, _) = c.mul(&x, &k);
+    let sum = c.add(&low, &add);
+    let next = c.add_carries(&n, &Lin::default(), &on).0;
+    c.flush(false, STATE, &on, vec![n, x]);
+    c.flush(true, STATE, &on, vec![next, sum]);
+    c.finish()
+}
+
+#[test]
+fn pinned_columns() {
+    // With one lane, with several, and with another table that has none
+    for (more, log, beside) in [(0, 6, false), (13, 6, true), (3, 12, true)] {
+        let chip = pinned_step(more);
+        let steps = 40u64;
+        let pins = |change: u64| -> Vec<u64> {
+            let row = |n: u64| {
+                let k = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ if n == 7 { change } else { 0 };
+                [vec![1, n, k, !n], vec![n; more]].concat()
+            };
+            (0..steps).flat_map(row).collect()
+        };
+        let run = |pins: &[u64]| {
+            let (mut x, mut inputs) = (5u64, vec![]);
+            for row in pins.chunks(4 + more) {
+                inputs.push(x);
+                x = x.wrapping_mul(row[2]).wrapping_add(row[3]);
+            }
+            (inputs, x)
+        };
+        let (inputs, end) = run(&pins(0));
+        let boundary = |end: u64| Boundary {
+            push: vec![(STATE, vec![0, 5])],
+            pull: vec![(STATE, vec![steps, end])],
+        };
+        let system = |hiding: bool, shards: usize| {
+            let mut chips = vec![(pinned_step(more), log)];
+            if beside {
+                chips.insert(0, (product(), 9));
+            }
+            System::new(chips, 1, hiding, shards)
+        };
+        let tables = |pins: &[u64], inputs: &[u64]| {
+            let columns = chip.fill_pinned(pins, inputs, log);
+            let mut all = vec![columns];
+            if beside {
+                all.insert(0, product().fill(&[], 9));
+            }
+            all
+        };
+        let all = |pins: Vec<u64>| if beside { vec![vec![], pins] } else { vec![pins] };
+        chip.check(&tables(&pins(0), &inputs)[beside as usize]).unwrap();
+        for hiding in [false, true] {
+            let pinned = system(hiding, 1).pin(&all(pins(0)));
+            let system = system(hiding, 1).with_root(pinned.root);
+            let honest = tables(&pins(0), &inputs);
+            let prove = |tables: &[Columns], end| {
+                let tables = |_| tables.to_vec();
+                system.prove_pinned(Some(&pinned), &[], &boundary(end), tables, rng())
+            };
+            let proof = prove(&honest, end);
+            system.verify(&[], &boundary(end), &proof).unwrap();
+            assert!(system.verify(&[], &boundary(end ^ 1), &proof).is_err());
+            if hiding {
+                continue;
+            }
+            // Rows with another constant, which are right in themselves, against the root of the right ones
+            let (inputs, other) = run(&pins(2));
+            let wrong = tables(&pins(2), &inputs);
+            assert!(system.verify(&[], &boundary(other), &prove(&wrong, other)).is_err());
+            // And with their own root, which isn't the one that the verifier has
+            let own = self::System::new(
+                if beside {
+                    vec![(product(), 9), (pinned_step(more), log)]
+                } else {
+                    vec![(pinned_step(more), log)]
+                },
+                1,
+                false,
+                1,
+            );
+            let forged = own.pin(&all(pins(2)));
+            assert_ne!(forged.root, pinned.root);
+            let own = own.with_root(forged.root);
+            let proof =
+                own.prove_pinned(Some(&forged), &[], &boundary(other), |_| wrong.clone(), rng());
+            own.verify(&[], &boundary(other), &proof).unwrap();
+            assert!(system.verify(&[], &boundary(other), &proof).is_err());
+        }
     }
 }
