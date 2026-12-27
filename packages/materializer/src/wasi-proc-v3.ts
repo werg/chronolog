@@ -56,7 +56,7 @@ import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, Dyna
 import { chronologCalls } from './wasi-chronolog-calls.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, openingRights, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
@@ -2230,10 +2230,14 @@ export interface WasiProcV3Observer {
     readonly ref: string; readonly bin: string; readonly wasmHash: string; readonly bytes: Uint8Array; readonly toolEnv: Readonly<Record<string, string>>
     readonly limits?: ChronologProgramLimits
   }) => void
+  /** A package or reference that a child was to be started from, and that holds no program. */
+  readonly noProgram?: (ref: string) => void
   /** Optional import wrapper (used by process-proof capture to guard unprovable imports on scheduled runs too). */
   readonly wrapImports?: (imports: WebAssembly.Imports, isRoot: boolean) => WebAssembly.Imports
   /** A proof that the run checked itself (`chronolog_proc.zk_verify`), and what it was told: 1 that it holds. */
   readonly proofChecked?: (proof: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
+  /** The store that the run's files are read from, those of its packages and of the drive, in place of the run's own. */
+  readonly filesFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
   /** Remaining fuel of the run right before conclusion (used by process-proof capture). */
   readonly fuelRemaining?: (remaining: number) => void
 }
@@ -2904,9 +2908,8 @@ function buildProcessHost(
         : entry.kind === 'preopen' || entry.kind === 'dir' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE
       view.setUint8(p, ft)
       view.setUint16(p + 2, entry.append ? 1 : 0, true)
-      const rights = descriptorRights(entry)
-      view.setBigUint64(p + 8, rights, true)
-      view.setBigUint64(p + 16, rights, true)
+      view.setBigUint64(p + 8, descriptorRights(entry), true)
+      view.setBigUint64(p + 16, openingRights(fds, fd), true)
       return ERRNO_SUCCESS
     },
     fd_fdstat_set_flags: (fd: number, flags: number) => {
@@ -4406,7 +4409,10 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           ...(exec.limits?.maxFuel === undefined ? {} : { maxFuel: exec.limits.maxFuel }),
         }
       } catch (error) {
-        if (error instanceof NotAProgramError && programs.size < MAX_COMPILED_CACHE) programs.set(key, error)
+        if (error instanceof NotAProgramError) {
+          options.observer?.noProgram?.(ref)
+          if (programs.size < MAX_COMPILED_CACHE) programs.set(key, error)
+        }
         throw error
       }
       if (posix || programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
@@ -4483,7 +4489,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         ])
         const time = new RunTime(() => fuel.used)
         const vfs = new DemandVfs({
-          cas,
+          cas: options.observer?.filesFrom?.(cas) ?? cas,
           partition: readPart,
           treeRoot,
           packages: effectivePackages,

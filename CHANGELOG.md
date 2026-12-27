@@ -12,6 +12,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   browsers and Workers (`@chronolog/peer-session/wasm-native-checker-metered.wasm`), and a page loads it with the first such proof. It covers programs without files, floating point or other programs. **The construction is ours and nobody outside has reviewed it**; it is in use so that it can be, and
   the page says what a reviewer needs. The verdict's `hiding` is `own-claim`. A proof about a hidden program is taken only if `trustedJetImages` names its commitment. `verifyWasiProcessReceipt` takes a `module`.
 - **A certificate of a process's run opens `rules`**, and a run by other rules than this device's is refused (`WASI_PROCESS_RULES_MISMATCH`). A certificate of a hidden run made before that shows no rules, and has to be put again from the run (`putWasiProcessProof`).
+- **A file on descriptor 3 says nothing about the files that a program opens.** A C library asks descriptor 3, the root directory to it, what it may do with a file that it opens. A child that was given a write-only log there could read no other file. `fd_fdstat_get` now passes on every right there.
+- **Breaking: proofs of runs by the rules before are not taken any more.** What a run does has changed with that, so its rules have another name: `wasi-proc-v3.1 chronolog-wasm-rules/v3`. Whatever reads somebody else's run compares it: the check of a certificate (`WASI_PROCESS_RULES_MISMATCH`), the answers to derivations,
+  `chronolog/private-state` (release 6, `private-state:rules`), `checkPrivateHistory` (`PRIVATE_HISTORY_RUN_RULES`), `readRunAxioms`, `readKeptCode`, `readBoundCode`, `readPrivateHistory`, `readRootFollows` (`…_RULES`), and the programs `run-axioms`, `kept-code`, `private-history` and `root-follows`,
+  which have new refs. The guests of RISC Zero and SP1 go by the rules before and stay as they are, so they prove nothing that is taken. **Until there are Wasm-native proofs of such runs these have none:** a program that reads files or starts others, a proof inside of a proof, and with it private histories,
+  `run-axioms`, `kept-code` and private topics that go by such proofs. `zk verify` checks the receipts of the earlier guests only, and says by which rules a run went (`--json`: `opened.rules`).
 
 ### On-log modules
 

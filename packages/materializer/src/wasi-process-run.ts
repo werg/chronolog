@@ -5,7 +5,7 @@ import { bytesToBase64, bytesToHex, compileAsyncFirst, decodeUtf8, hexToBytes, i
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { getProllyEntrySync } from '@chronolog/prolly/sync'
-import { CasContentInvalidError, casRef, computeBlobDagHash, parseCasRef, readMerklePageGraph, type CasPartition, type ChronologProgramLimits } from '@chronolog/records'
+import { casRef, computeBlobDagHash, parseCasRef, type CasNode, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
@@ -156,9 +156,7 @@ const EMPTY_READS: WasiProcV3Reads = { entries: {}, dirs: {}, log: [], pure: tru
 function entryWitness(raw: Uint8Array): JsonValue {
   const e = JSON.parse(decodeUtf8(raw)) as VfsEntry & Record<string, unknown>
   if (!isRecord(e) || !['file', 'dir', 'symlink'].includes(e.kind)) throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
-  // The proof core knows only the operation's time
-  if (e.mtimeNs !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
-  if (typeof e.ref === 'string' && !e.pageRoot) throw new Error('WASI_PROCESS_NOT_PROVABLE:file_by_reference')
+  if (e.mtimeNs !== undefined && typeof e.mtimeNs !== 'string') throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
   const out: Record<string, JsonValue> = { kind: e.kind }
   for (const k of ['ino', 'version', 'mode', 'size', 'pageSize', 'updatedAtMs'] as const) {
     const v = e[k]
@@ -166,7 +164,7 @@ function entryWitness(raw: Uint8Array): JsonValue {
     if (!Number.isSafeInteger(v)) throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
     out[k] = v
   }
-  for (const k of ['pageRoot', 'target'] as const) {
+  for (const k of ['pageRoot', ...(e.pageRoot ? [] : ['ref'] as const), 'target', 'mtimeNs'] as const) {
     const v = e[k]
     if (v === undefined || v === null) continue
     if (typeof v !== 'string') throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
@@ -193,6 +191,28 @@ function proofModule(bytes: Uint8Array, wasmHash: string): WebAssembly.Module {
   const own = bytes.slice()
   if (compileAsyncFirst(own)) throw new PendingWasmCompileError(async () => { await PROOF_MODULES.compile(wasmHash, () => own) }, () => { PROOF_MODULES.compileSync(wasmHash, () => own) })
   return PROOF_MODULES.compileSync(wasmHash, () => own)
+}
+
+/** `cas` as the run's files are read from it, which notes in `seen` each node that it gives. */
+function noting(cas: ContentAddressedStore, seen: Map<string, CasNode>): ContentAddressedStore {
+  const calls = new Map<PropertyKey, unknown>()
+  return new Proxy(cas, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key, target)
+      if (typeof value !== 'function') return value
+      let call = calls.get(key)
+      if (call === undefined) {
+        const own = (...args: unknown[]): unknown => Reflect.apply(value, target, args)
+        call = key !== 'getSync' && key !== 'getSyncView' ? own : (hash: string, ...rest: unknown[]) => {
+          const node = own(hash, ...rest) as CasNode | null
+          if (node !== null) seen.set(hash, node)
+          return node
+        }
+        calls.set(key, call)
+      }
+      return call
+    },
+  })
 }
 
 export async function runWasiProcessForProof(
@@ -227,6 +247,7 @@ export async function runWasiProcessForProof(
     ref: string; bin: string; wasmHash: string; bytes: Uint8Array; toolEnv: Readonly<Record<string, string>>; limits?: ChronologProgramLimits
   }>()
   let observed: WasiProcV3Reads = EMPTY_READS
+  const opened = new Map<string, CasNode>()
   const answers = new Map<string, JsonValue>()
   const queryTopic: ProcTopicQueryFn | undefined = options.queryTopic === undefined ? undefined : async (topic, query) => {
     const ans = await options.queryTopic!(topic, query)
@@ -263,10 +284,16 @@ export async function runWasiProcessForProof(
     captured.active = 0
     captured.violations.length = 0
     captured.proofs.clear()
+    opened.clear()
     return executeWasiProcV3({
       ...options, ...(queryTopic === undefined ? {} : { queryTopic }), jetRegistry: registry,
       observer: {
         reads: reads => { observed = reads },
+        filesFrom: files => noting(files, opened),
+        noProgram: ref => {
+          const hash = parseCasRef(ref), node = cas.getSyncView(hash, partition)
+          if (node !== null) opened.set(hash, node)
+        },
         program: p => { programs.set(`${p.ref}\0${p.bin}`, p) },
         wrapImports: (imports, isRoot) => {
           if (isRoot) captured.violations.length = 0
@@ -342,26 +369,31 @@ export async function runWasiProcessForProof(
   const fields = wasiProcessFields({ module: moduleRef, invocation, place, reads: observed, output: result.output, fuelUsed, given })
   const stated = stateRun(invocation.salt, fields)
 
-  // The witness: committed entries, listings and page files the run opened, answers and accounts.
+  // The witness: committed entries and listings, answers and accounts, and of the packages and files only the nodes that the run opened.
   const treeRoot = wasiDriveRoot(context)
   const onMissing = (hash: string): never => { throw new Error(`WASI_PROCESS_WITNESS_MISSING:${hash}`) }
   const entries: Record<string, JsonValue> = {}
   const dirs: Record<string, readonly string[]> = {}
-  const nodes = new Map<string, { bytesBase64: string; links: readonly string[] }>()
+  const contents = Object.values(invocation.packages)
   if ([...Object.values(observed.entries), ...Object.values(observed.dirs)].includes(INVALID_READ)) throw new Error('WASI_PROCESS_NOT_PROVABLE:broken_drive')
   if (treeRoot !== null) {
     for (const path of Object.keys(observed.entries).sort(jsCompare)) {
       const raw = getProllyEntrySync(cas, treeRoot, utf8(path), { partition, onMissingCas: onMissing })
       entries[path] = raw === null ? null : entryWitness(raw)
       const e = entries[path]
-      if (isRecord(e) && e.kind === 'file' && typeof e.pageRoot === 'string' && e.pageRoot !== '' && typeof e.size === 'number' && e.size > 0) {
-        const graph = await readMerklePageGraph(cas, parseCasRef(e.pageRoot), partition, { maxBytes: 512 * 1024 * 1024 }).catch((error: unknown) => {
-          throw error instanceof CasContentInvalidError ? new Error('WASI_PROCESS_NOT_PROVABLE:broken_file', { cause: error }) : error
-        })
-        for (const n of graph.nodes) nodes.set(n.hash, { bytesBase64: bytesToBase64(n.bytes), links: n.links })
+      if (isRecord(e) && e.kind === 'file' && typeof e.size === 'number' && e.size > 0) {
+        const root = e.pageRoot || e.ref
+        if (typeof root === 'string') contents.push(root)
       }
     }
     for (const dir of Object.keys(observed.dirs).sort(jsCompare)) dirs[dir] = getCommittedVfsChildren(cas, treeRoot, dir, partition, onMissing)
+  }
+  const nodes = new Map<string, { bytesBase64: string; links: readonly string[] }>()
+  for (const from = contents.map(ref => parseCasRef(ref)); from.length > 0;) {
+    const hash = from.pop()!, node = nodes.has(hash) ? undefined : opened.get(hash)
+    if (node === undefined) continue
+    nodes.set(hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links })
+    from.push(...node.links)
   }
   const lookup = wasiProcUsers(context)
   const users = Object.keys(observed.users ?? {}).sort(jsCompare).map(key => ({ key, value: lookup(key) ?? null }))

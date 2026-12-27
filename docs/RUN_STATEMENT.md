@@ -13,7 +13,7 @@ A run has 16 fields. Each becomes a leaf. The first eight are the question, the 
 | | Field | Its bytes |
 | --- | --- | --- |
 | 0 | `program` | the module's hash, 32 bytes |
-| 1 | `rules` | the interpreter and the version of its rules, as text: `wasi-proc-v3 chronolog-wasm-rules/v3` for a process |
+| 1 | `rules` | the interpreter and the version of its rules, as text: `wasi-proc-v3.1 chronolog-wasm-rules/v3` for a process. Whoever changes what a run does gives them another name, and whoever reads a run compares it (`PROCESS_RULES`) |
 | 2 | `args` | each argument and a zero after it, as the program gets them |
 | 3 | `input` | standard input as it is |
 | 4 | `environment` | the time in milliseconds (8 bytes, lowest first), the id that random numbers come from, the folder, and each variable as `name=value`; a zero after each text. Variables are in the order of their names' bytes |

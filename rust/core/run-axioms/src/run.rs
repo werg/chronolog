@@ -2,7 +2,7 @@
 //! proof of this program they stay hidden, the other proof is a part of it, and it says of the run what it is made for.
 use crate::{json::Json, view};
 use alloc::{string::String, vec::Vec};
-use chronolog_run_statement::{args, journal, outcome, End, Field, OpenRun};
+use chronolog_run_statement::{args, journal, outcome, End, Field, OpenRun, PROCESS_RULES};
 use chronolog_sealed_guest::state::{commit, Hash, Reader};
 use sha2::{Digest, Sha256};
 
@@ -22,10 +22,12 @@ pub struct SealedRun<'a> {
     receipt: &'a [u8],
 }
 impl<'a> SealedRun<'a> {
-    /// The run as its owner hands it over, the image by which it could take others, and the receipt. None if a field isn't of this run. Whether there was such a run at all,
-    /// `proven` says.
+    /// The run as its owner hands it over, the image by which it could take others, and the receipt. None if a field isn't of this run, or if it went by other
+    /// rules than those of today, or doesn't say by which. Whether there was such a run at all, `proven` says.
     pub fn read(r: &mut Reader<'a>) -> Option<Self> {
-        Some(SealedRun { run: OpenRun::read(sha256, r.value()?)?, by: r.hash()?, receipt: r.value()? })
+        let run = OpenRun::read(sha256, r.value()?)?;
+        (run.field(Field::Rules)? == PROCESS_RULES.as_bytes()).then_some(())?;
+        Some(SealedRun { run, by: r.hash()?, receipt: r.value()? })
     }
     pub fn name(&self) -> Hash {
         self.run.names.run

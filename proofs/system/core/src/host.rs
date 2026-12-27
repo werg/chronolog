@@ -1847,12 +1847,14 @@ impl Process {
                 let mut rights = ALL_RIGHTS;
                 if e.kind == FdKind::File && !e.writable { rights &= !RIGHT_FD_WRITE; }
                 if e.kind == FdKind::File && e.write_only { rights &= !RIGHT_FD_READ; }
+                let root = self.is_root(sh, s(0));
                 let p = u64::from(u(1));
                 let mem = inst.memory();
                 set_u8(mem, p, ft)?;
                 set_u16(mem, p + 2, append)?;
                 set_u64(mem, p + 8, rights)?;
-                set_u64(mem, p + 16, rights)?;
+                // What a libc opens from the root has every right, whatever lies on its number
+                set_u64(mem, p + 16, if root { ALL_RIGHTS } else { rights })?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_fdstat_set_flags") => {
