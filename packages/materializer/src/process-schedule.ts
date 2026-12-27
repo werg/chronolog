@@ -66,11 +66,26 @@ export interface OutsideWait {
 
 export type Wait =
   | { readonly kind: 'pipe'; readonly ends: readonly PipeEnd[]; readonly room: number; readonly outside?: OutsideWait }
-  | { readonly kind: 'child'; readonly pid: number }
+  /** A child, or any (-1), or any of the process group `group`: until it ends, or has `news` of these kinds. */
+  | { readonly kind: 'child'; readonly pid: number; readonly group?: number; readonly news?: number }
   /** The word at this address of the process's memory, or at this place of shared memory (a string), until another thread wakes those that wait there. */
   | { readonly kind: 'futex'; readonly at: number | string; readonly outside?: OutsideWait }
 
 export interface ProcessEnd { readonly exitCode: number; readonly signal: number | null }
+
+/** The options of `waitpid` that ask for what happens to a child before its end. */
+export const NEWS_STOPPED = 2
+export const NEWS_CONTINUED = 8
+/** That a child was stopped by a signal, or goes on. */
+export type ProcessNews = { readonly stopped: number } | { readonly continued: true }
+export const SIGCONT = 18
+export const SIGSTOP = 19
+/** Ctrl-Z, and what a process group in the background gets that reads from its terminal or sets it. */
+export const SIGTSTP = 20
+export const SIGTTIN = 21
+export const SIGTTOU = 22
+/** Whether that signal stops a process that does not take it itself. */
+export const isStop = (signal: number): boolean => signal >= SIGSTOP && signal <= SIGTTOU
 
 interface Thread {
   readonly tid: number
@@ -92,6 +107,12 @@ interface Scheduled {
   /** Its session and process group, each named by the process that began it. A child is in its parent's. */
   session: number
   group: number
+  /** The signal that stopped it, or 0. None of its threads runs until it is continued. */
+  stopped: number
+  /** Of a stopped one: the signal that ends it once it is continued, or 0. */
+  ending: number
+  /** What its parent has not been told (`NEWS_STOPPED`, `NEWS_CONTINUED`), or 0. */
+  news: number
   /** The pipe ends it holds, as often as it has descriptors for them. */
   readonly ends: Map<string, { readonly at: PipeEnd; count: number }>
 }
@@ -119,8 +140,6 @@ export type SchedulePick =
 export interface ProcessScheduleState {
   readonly nextPid: number
   readonly nextPipe: number
-  /** The process group at the terminal, where it is not the first process's. */
-  readonly terminal?: number
   /** The thread that a step stopped within its turn, and what it used of that. It is the next. */
   readonly cut?: { readonly pid: number; readonly used: number }
   /** The threads that are ready, the next first. */
@@ -140,6 +159,9 @@ export interface ProcessScheduleState {
     /** Its process group and session, where they are not the first process's. */
     readonly group?: number
     readonly session?: number
+    readonly stopped?: number
+    readonly ending?: number
+    readonly news?: number
     /** Its first thread has ended, and others go on. */
     readonly left?: true
     /** Its threads but the first, whose wait is the process's. */
@@ -160,7 +182,6 @@ const outsideOf = (wait: Wait | null): OutsideWait | undefined => wait === null 
 export class ProcessSchedule {
   #nextPid = 2
   #nextPipe = 1
-  #terminal = 1
   #cut: { readonly pid: number; readonly used: number } | null = null
   #running: Thread | null = null
   #memory = 0
@@ -172,6 +193,8 @@ export class ProcessSchedule {
   readonly #pipes = new Map<number, Pipe>()
   /** How many processes have ended. */
   #ends = 0
+  /** How many are stopped. While none is, nothing below looks at who is. */
+  #halted = 0
   /** Whose wait a signal ended: the call that waited answers `AGAIN`, whatever there is to deliver by then. */
   readonly #interrupted = new Set<number>()
   /**
@@ -187,7 +210,7 @@ export class ProcessSchedule {
   }
 
   #process(p: Pick<Scheduled, 'pid' | 'parent' | 'memory' | 'session' | 'group'>, end: ProcessEnd | null = null): Scheduled {
-    const made: Scheduled = { ...p, end, threads: new Map(), ends: new Map() }
+    const made: Scheduled = { ...p, end, stopped: 0, ending: 0, news: 0, threads: new Map(), ends: new Map() }
     this.#procs.set(p.pid, made)
     return made
   }
@@ -209,7 +232,7 @@ export class ProcessSchedule {
       need(pipe > 0 && pipe < state.nextPipe && !s.#pipes.has(pipe))
       s.#pipes.set(pipe, { chunks: bytes.byteLength === 0 ? [] : [bytes], length: bytes.byteLength, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
     }
-    for (const { pid, parent, wait, end, memory, endedAt, interrupted, group = 1, session = 1, left, threads = [], ends } of state.processes) {
+    for (const { pid, parent, wait, end, memory, endedAt, interrupted, group = 1, session = 1, stopped = 0, ending = 0, news = 0, left, threads = [], ends } of state.processes) {
       need(pid > 0 && pid < state.nextPid && !s.#procs.has(pid) && memory >= 0)
       const p = s.#process({ pid, parent, memory: end !== null ? 0 : memory, session, group }, end)
       if (endedAt !== undefined) {
@@ -217,6 +240,10 @@ export class ProcessSchedule {
         p.endedAt = endedAt
         s.#ends = Math.max(s.#ends, endedAt)
       }
+      need((stopped === 0 || isStop(stopped)) && (ending === 0 || (stopped !== 0 && ending > 0 && ending <= 64)) && (news === 0 || parent !== 0 && news === (stopped !== 0 ? NEWS_STOPPED : NEWS_CONTINUED)))
+      need(end === null || (stopped === 0 && news === 0))
+      Object.assign(p, { stopped, ending, news })
+      if (stopped !== 0) s.#halted++
       need(left === undefined || (threads.length > 0 && wait === null && interrupted === undefined))
       if (end !== null) { need(ends.length === 0 && threads.length === 0 && wait === null && interrupted === undefined && !ready.has(pid)); continue }
       for (const t of [...left === true ? [] : [{ tid: pid, wait, interrupted }], ...threads]) {
@@ -237,7 +264,6 @@ export class ProcessSchedule {
     for (const { read, write } of s.#pipes.values()) need(read.size + write.size > 0)
     need(state.cut === undefined || (state.ready[0] === state.cut.pid && state.cut.used >= 0))
     s.#ready.push(...state.ready)
-    s.#terminal = state.terminal ?? 1
     s.#cut = state.cut ?? null
     s.#nextPid = state.nextPid
     s.#nextPipe = state.nextPipe
@@ -252,9 +278,10 @@ export class ProcessSchedule {
     return {
       nextPid: this.#nextPid, nextPipe: this.#nextPipe, ready: [...this.#ready],
       ...([...this.#procs.values()].some(p => p.threads.size > 1) ? { waiting: [...this.#waiting] } : {}),
-      ...(this.#terminal === 1 ? {} : { terminal: this.#terminal }), ...(this.#cut === null ? {} : { cut: this.#cut }),
-      processes: [...this.#procs.values()].sort((a, b) => a.pid - b.pid).map(({ pid, parent, threads, end, memory, endedAt, group, session, ends }) => ({
+      ...(this.#cut === null ? {} : { cut: this.#cut }),
+      processes: [...this.#procs.values()].sort((a, b) => a.pid - b.pid).map(({ pid, parent, threads, end, memory, endedAt, group, session, stopped, ending, news, ends }) => ({
         pid, parent, wait: threads.get(pid)?.wait ?? null, end, memory: end !== null ? 0 : memory, ...(endedAt === undefined ? {} : { endedAt }), ...interrupted(pid), ...(group === 1 ? {} : { group }), ...(session === 1 ? {} : { session }),
+        ...(stopped === 0 ? {} : { stopped }), ...(ending === 0 ? {} : { ending }), ...(news === 0 ? {} : { news }),
         ...(end !== null || threads.has(pid) ? {} : { left: true as const }),
         ...(threads.size < 2 && (end !== null || threads.has(pid)) ? {} : { threads: [...threads.values()].filter(t => t.tid !== pid).sort((a, b) => a.tid - b.tid).map(({ tid, wait }) => ({ tid, wait, ...interrupted(tid) })) }),
         ends: [...ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1)).map(({ at, count }) => ({ at, count })),
@@ -274,7 +301,9 @@ export class ProcessSchedule {
   /** The memories of the processes that live. */
   get memory(): number { return this.#memory }
   /** The processes of the threads that are ready to run, the next first. */
-  get ready(): readonly number[] { return this.#ready.map(tid => this.#threads.get(tid)!.of.pid) }
+  get ready(): readonly number[] { return this.#ready.filter(this.#may).map(tid => this.#threads.get(tid)!.of.pid) }
+  /** Whether that thread's process is not stopped. */
+  readonly #may = (tid: number): boolean => this.#halted === 0 || this.#threads.get(tid)!.of.stopped === 0
   /** How many processes there is a record of. */
   get size(): number { return this.#procs.size }
 
@@ -306,7 +335,7 @@ export class ProcessSchedule {
   next(below: ReadonlySet<number> = NOBODY, time?: RunTime): SchedulePick {
     const run = (thread: Thread): SchedulePick => ({ kind: 'run', pid: thread.of.pid, tid: thread.tid })
     if (this.#running !== null) return run(this.#running)
-    const may = (tid: number): boolean => !below.has(tid)
+    const may = (tid: number): boolean => !below.has(tid) && this.#may(tid)
     // Those whose time has come go on; where nobody can, the clock is set to the one that is due first
     const sleepers = this.#sleepers(), now = time?.now ?? 0
     for (const [tid, timer] of sleepers) if (timer.due <= now) this.#elapse(tid, timer)
@@ -324,9 +353,9 @@ export class ProcessSchedule {
       return run(thread)
     }
     const { end } = this.#procs.get(1)!
-    if (this.#ready.length > 0) return { kind: 'deadlock' }
+    if (this.#ready.some(this.#may)) return { kind: 'deadlock' }
     // Those that the first process leaves behind go on in a session of their own, or as long as what they wait for comes by itself
-    for (const { pid, outside } of this.outside()) if (end === null || outside.until !== undefined || outside.http !== undefined || this.#procs.get(pid)!.session !== 1) return { kind: 'idle' }
+    for (const { pid, tid, outside } of this.outside()) if (this.#may(tid) && (end === null || outside.until !== undefined || outside.http !== undefined || this.#procs.get(pid)!.session !== 1)) return { kind: 'idle' }
     return end === null ? { kind: 'deadlock' } : { kind: 'done', ...end }
   }
 
@@ -479,9 +508,15 @@ export class ProcessSchedule {
     return youngest === 1 ? null : youngest
   }
 
-  /** `pid` ended: its pipe ends close, and its parent may go on. */
-  end(pid: number, end: ProcessEnd): void {
+  /**
+   * `pid` ended: its pipe ends close, and its parent may go on. Answers the process groups with stopped processes that nobody is
+   * left to continue (`orphaned`): they are to be hung up.
+   */
+  end(pid: number, end: ProcessEnd): readonly number[] {
     const p = this.#one(pid)
+    const watched = this.#halted === 0 ? [] : [...new Set([p.group, ...[...this.#procs.values()].filter(c => c.parent === pid && c.end === null).map(c => c.group)])].filter(group => !this.orphaned(group))
+    if (p.stopped !== 0) this.#halted--
+    p.stopped = p.ending = p.news = 0
     if (this.#running?.of === p) this.#running = null
     for (const tid of [...p.threads.keys()]) this.#forget(tid)
     p.end = end
@@ -492,12 +527,51 @@ export class ProcessSchedule {
     // Nobody waits for the children it leaves
     for (const child of this.#procs.values()) {
       if (child.parent !== pid) continue
-      child.parent = 0
+      child.parent = child.news = 0
       if (child.end !== null) this.#procs.delete(child.pid)
     }
     const parent = this.#procs.get(p.parent)
     if (parent === undefined) { if (pid !== 1) this.#procs.delete(pid) }
-    else this.#wake([...parent.threads.values()].filter(({ wait }) => wait?.kind === 'child' && (wait.pid === pid || wait.pid === -1)))
+    else this.#tell(p)
+    return watched.filter(group => this.orphaned(group) && this.members(group).some(at => this.#procs.get(at)!.stopped !== 0)).sort(byPid)
+  }
+  /** The parent of `p` goes on if it waits for what has happened to it. */
+  #tell(p: Scheduled): void {
+    this.#wake([...this.#procs.get(p.parent)?.threads.values() ?? []].filter(({ wait }) =>
+      wait?.kind === 'child' && (wait.pid === p.pid || wait.pid === -1 && (wait.group ?? p.group) === p.group) && (p.end !== null || ((wait.news ?? 0) & p.news) !== 0)))
+  }
+
+  /** `signal` stops `pid`: none of its threads is picked any more. The one that runs goes on until it leaves its turn. Whether it was not stopped yet. */
+  stop(pid: number, signal: number): boolean {
+    const p = this.#one(pid)
+    if (p.stopped !== 0) return false
+    p.stopped = signal
+    p.news = p.parent === 0 ? 0 : NEWS_STOPPED
+    this.#halted++
+    this.#tell(p)
+    return true
+  }
+  /** `pid` goes on where it was; who waits to read or write asks again, since a terminal may have another foreground by now. Answers the signal that ends it now, or 0; null where it was not stopped. */
+  continue(pid: number): number | null {
+    const p = this.#one(pid), { ending } = p
+    if (p.stopped === 0) return null
+    p.stopped = p.ending = 0
+    p.news = p.parent === 0 ? 0 : NEWS_CONTINUED
+    this.#halted--
+    this.#wake([...p.threads.values()].filter(({ wait }) => wait?.kind === 'pipe'))
+    this.#tell(p)
+    return ending
+  }
+  /** The signal that stopped `pid`, or 0. */
+  stoppedBy(pid: number): number { return this.#halted === 0 ? 0 : this.#procs.get(pid)?.stopped ?? 0 }
+  /** `signal` ends the stopped `pid` once it is continued. Of several the lowest does. */
+  endsLater(pid: number, signal: number): void { const p = this.#one(pid); p.ending = p.ending === 0 ? signal : Math.min(p.ending, signal) }
+  /** Whether no process of `group` has a parent in another group of its session, so that nobody is there who would continue it. */
+  orphaned(group: number): boolean {
+    return !this.members(group).some(pid => {
+      const { parent, session } = this.#procs.get(pid)!, from = this.#procs.get(parent)
+      return from !== undefined && from.end === null && from.session === session && from.group !== group
+    })
   }
 
   /** `child` never ran, since its program is none: nobody hears of it. */
@@ -519,14 +593,14 @@ export class ProcessSchedule {
   setpgid(pid: number, target: number, group: number): 'ESRCH' | 'EPERM' | null {
     const { session } = this.#one(pid), p = this.#procs.get(target)
     if (p === undefined || p.end !== null || (target !== pid && p.parent !== pid)) return 'ESRCH'
-    if (p.session !== session || p.session === target || (group !== target && !this.#within(session, group))) return 'EPERM'
+    if (p.session !== session || p.session === target || (group !== target && !this.within(session, group))) return 'EPERM'
     p.group = group
     return null
   }
   /** Whether the process group `group` has a process that lives in `session`. */
-  #within(session: number, group: number): boolean { return this.members(group).some(at => this.#procs.get(at)!.session === session) }
+  within(session: number, group: number): boolean { return this.members(group).some(at => this.#procs.get(at)!.session === session) }
   /** Whether `pid` may start a child in the process group `group` (`startsIn`). */
-  mayStartIn(pid: number, group: number): boolean { return group === 0 || group === -1 || this.#within(this.#one(pid).session, group) }
+  mayStartIn(pid: number, group: number): boolean { return group === 0 || group === -1 || this.within(this.#one(pid).session, group) }
   /** `child` has just started: into the process group `group`, or one of its own (0), or a session of its own (-1). */
   startsIn(child: number, group: number): void {
     const p = this.#one(child)
@@ -552,16 +626,6 @@ export class ProcessSchedule {
   /** Those that live of a process group, by PID. */
   members(group: number): number[] { return [...this.#procs.values()].filter(p => p.end === null && p.group === group).map(p => p.pid).sort(byPid) }
 
-  /** The process group at the terminal, which gets its signals. */
-  get terminal(): number { return this.#terminal }
-  /** `pid` puts a process group of its session at the terminal, which is that of the first session. */
-  setTerminal(pid: number, group: number): 'ENOTTY' | 'EPERM' | null {
-    if (this.#one(pid).session !== 1) return 'ENOTTY'
-    if (!this.#within(1, group)) return 'EPERM'
-    this.#terminal = group
-    return null
-  }
-
   /** The children of `pid` that live or that it has not asked about. */
   childrenOf(pid: number): number {
     let n = 0
@@ -569,35 +633,39 @@ export class ProcessSchedule {
     return n
   }
 
-  /** How child `child` ended, which can be asked once. `null` while it lives; `wait`: then the process waits for it. */
-  reap(pid: number, child: number, wait: boolean): ProcessEnd | 'ECHILD' | null {
+  /**
+   * How child `child` ended, or its `news` of the kinds asked for: either can be asked once. `null` while there is neither; `wait`: then
+   * the process waits for it. -1: any child, or any of the process group `about.group`, none of which has anything to tell (`firstToTell`).
+   */
+  reap(pid: number, child: number, wait: boolean, about: { readonly group?: number; readonly news?: number } = {}): ProcessEnd | ProcessNews | 'ECHILD' | null {
     this.#one(pid)
-    const c = this.#procs.get(child)
-    if (child === -1) {
-      if (wait) this.#block(pid, { kind: 'child', pid: -1 })
-      return null
+    const c = this.#procs.get(child), news = c === undefined ? 0 : c.news & (about.news ?? 0)
+    if (child !== -1 && (c === undefined || c.parent !== pid)) return 'ECHILD'
+    if (c !== undefined && c.end !== null) {
+      this.#procs.delete(child)
+      return c.end
     }
-    if (c === undefined || c.parent !== pid) return 'ECHILD'
-    if (c.end === null) {
-      if (wait) this.#block(pid, { kind: 'child', pid: child })
-      return null
+    if (news !== 0) {
+      c!.news = 0
+      return news === NEWS_STOPPED ? { stopped: c!.stopped } : { continued: true }
     }
-    this.#procs.delete(child)
-    return c.end
+    if (wait) this.#block(pid, { kind: 'child', pid: child, ...about })
+    return null
   }
 
   /**
-   * What `reap` of any child of `pid` is about: of those that have ended the one that did first, -1 while it has children and
-   * all live (which `reap` waits for), and `null` without any.
+   * What `reap` of any child of `pid`, or of any in a process group, is about: of those that have ended the one that did first, else the
+   * first by PID with `news`, -1 while none has either (which `reap` waits for), and `null` where there is no such child.
    */
-  firstEnded(pid: number): number | null {
-    let first: Scheduled | undefined, any = false
+  firstToTell(pid: number, { group, news = 0 }: { readonly group?: number; readonly news?: number } = {}): number | null {
+    let first: Scheduled | undefined, told = Infinity, any = false
     for (const c of this.#procs.values()) {
-      if (c.parent !== pid) continue
+      if (c.parent !== pid || (group !== undefined && c.group !== group)) continue
       any = true
       if (c.endedAt !== undefined && (first === undefined || c.endedAt < first.endedAt!)) first = c
+      if ((c.news & news) !== 0) told = Math.min(told, c.pid)
     }
-    return first?.pid ?? (any ? -1 : null)
+    return first?.pid ?? (told !== Infinity ? told : any ? -1 : null)
   }
 
   /** A new pipe, both ends of which `pid` holds. */
@@ -684,6 +752,20 @@ export class ProcessSchedule {
     this.#changed(pipe)
   }
 
+  /** What a pipe holds, as it lies there. */
+  chunks(pipe: number): readonly Uint8Array[] { return this.#pipes.get(pipe)?.chunks ?? [] }
+  /** Nobody gets what the pipe holds any more. */
+  empty(pipe: number): void {
+    const at = this.#pipes.get(pipe)
+    if (at === undefined || at.length === 0) return
+    at.chunks.length = at.length = 0
+    this.#changed(pipe)
+  }
+  /** Those that wait to read the pipe look again: it has no new bytes, but its terminal another mode, or the end of a file. */
+  stir(pipe: number): void {
+    this.#wake([...this.#threads.values()].filter(({ wait }) => wait?.kind === 'pipe' && wait.ends.some(at => at.pipe === pipe && at.end === 'read')))
+  }
+
   /** Waits until `bytes` go into the pipe at once, or nobody can read them any more. */
   waitForRoom(pid: number, pipe: number, bytes: number): void { this.#block(pid, { kind: 'pipe', ends: [{ pipe, end: 'write' }], room: bytes }) }
 
@@ -743,7 +825,7 @@ export class ProcessSchedule {
   awake(pid: number): void { this.#timers.delete(this.#asks(pid)) }
 
   /** Whether another could run after a turn: one is ready, or waits until a time. */
-  get contended(): boolean { return this.#ready.length > 0 || this.#sleepers().length > 0 }
+  get contended(): boolean { return this.#ready.some(this.#may) || this.#sleepers().some(([tid]) => this.#may(tid)) }
 
   /** The threads that wait until a time, the first due first, then by their IDs. */
   #sleepers(): [number, { readonly due: number; elapsed: boolean }][] {

@@ -17,7 +17,7 @@ import {
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError, programErrorText, WasmContinuationPagesMissingError } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import {
-  openPausing, PAUSE_ABSENT, PAUSE_FRAMES, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_MOST_FRAME_BYTES, PAUSE_SLICE, pauseDeep,
+  LEAVES, openPausing, PAUSE_ABSENT, PAUSE_FRAMES, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_MOST_FRAME_BYTES, PAUSE_SLICE, pauseDeep,
 } from './wasm-pausing.js'
 import { exportsToLibraries } from './process-libraries.js'
 import { StoppableCalls, StoppableInstances, StoppableProgram } from './wasm-stoppable-calls.js'
@@ -1499,7 +1499,7 @@ export async function runContinuationParts(
     const readyNow = compiledReady.get(unguardedKeyOf(program.moduleHash))
     if (readyNow !== undefined) {
       midStepPromotePending = true
-      if (sliceGlobal !== undefined) sliceGlobal.value = 2n ** 63n - 1n
+      if (sliceGlobal !== undefined) sliceGlobal.value = LEAVES
     } else {
       void wantUnguarded(program)
     }
@@ -1668,7 +1668,7 @@ export async function runContinuationParts(
   const sideOf = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   try {
     sliceGlobal = globalExport(instance, PAUSE_SLICE)
-    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
+    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = LEAVES }, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
     if (promotedFromWarm !== undefined) {
       // Zero-copy promotion from a fully-resident guarded warm instance to the unguarded variant:
       // the unguarded module imported `promotedFromWarm.memory` directly, so zero bytes are copied.
@@ -1816,7 +1816,7 @@ export async function runContinuationParts(
               calls = new StoppableCalls(modules)
               restoreGlobals(instance, program.globals, liveGlobals)
               globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
-              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
+              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = LEAVES }, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
               sliceGlobal.value = stepSliceMark
               from = modules.frames.unpackFrames(result.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
               perfCount('wasm-continuation.mid-step-promote')

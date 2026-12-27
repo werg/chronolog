@@ -1,12 +1,13 @@
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
-import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
+import { postOutput, readTtyRecord, Terminal, TOSTOP, TTY_RECORD_BYTES, writeTtyRecord, type StoredTerminal, type TerminalInput } from './wasi-tty.js'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
 import { MAX_MAPS, SharedMaps, type SharedContent, type SharedMap } from './wasi-shared-maps.js'
-import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, type OutsideWait, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
+import { SIGNALS_NOT_CAUGHT, SIGHUP, SIGWINCH, type JobSignals } from './process-signals.js'
+import { NEWS_CONTINUED, NEWS_STOPPED, PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, SIGCONT, SIGTTIN, SIGTTOU, type OutsideWait, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AFNOSUPPORT = 5, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, SRCH = 71
-const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
+const FAULT = 21, INTR = 27, INVAL = 28, IO = 29, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
 const NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, OPNOTSUPP = 58, DESTADDRREQ = 17, NOTTY = 59, NXIO = 60, PERM = 63, PIPE = 64
 const MAX_FDS = 1024
 /** Room to close, move and open every descriptor. */
@@ -25,7 +26,7 @@ const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
 const UNIX = 1, INET = 2, STREAM = 1, DGRAM = 2
 const RECV_PEEK = 1, DONT_WAIT = 2
 const SHUT_READ = 1, SHUT_WRITE = 2
-const FILETYPE_UNKNOWN = 0, FILETYPE_SOCKET_DGRAM = 5, FILETYPE_SOCKET_STREAM = 6
+const FILETYPE_UNKNOWN = 0, FILETYPE_CHARACTER_DEVICE = 2, FILETYPE_SOCKET_DGRAM = 5, FILETYPE_SOCKET_STREAM = 6
 const RIGHTS_FD_READ = 2n, RIGHTS_FD_WRITE = 64n, RIGHTS_POLL = 1n << 27n
 const FDFLAGS_NONBLOCK = 4
 const MAX_CWD_BYTES = 4096
@@ -126,6 +127,9 @@ interface Endpoint<F = unknown> {
   /** The descriptors on their way to it, the first ones first, and how much has been read since there were any. */
   passed?: PassedWith<F>[]
   taken?: number
+  /** The pseudo-terminal it is a side of, by its number, and whether that is the master's. It reads from one of its pipes and writes to the other. */
+  pty?: number
+  master?: true
   /** The path of the FIFO it is of, empty once that is removed. */
   fifo?: string
   /**
@@ -135,13 +139,31 @@ interface Endpoint<F = unknown> {
   alone?: number
 }
 
-/** The pipe ends and sockets of a job, as a checkpoint keeps them. */
+/** The two pipes of a pseudo-terminal: from its master to who reads the terminal, and back. */
+interface PtyPipes {
+  readonly input: number
+  readonly output: number
+  /** Nobody has opened its slave yet, so the end that it writes to is kept: the master waits for it. */
+  unopened?: true
+}
+interface Pty extends PtyPipes { readonly terminal: Terminal }
+interface StoredPty extends PtyPipes, StoredTerminal { readonly n: number; readonly cols: number; readonly rows: number; readonly gone?: true }
+
+/** The device files of terminals: `/dev/ptmx`, the directory of the slaves and each of those. */
+const PTMX = '/dev/ptmx', PTS = '/dev/pts'
+const TTY_INO = 30, PTMX_INO = 31, PTS_DIR_INO = 32, PTS_INO = 2 ** 31
+const NO_PTY = 0xffff_ffff
+/** What `path` or a descriptor for a terminal is shown as. */
+export interface TerminalNode { readonly name: string; readonly kind: 'device' | 'dir'; readonly ino: number }
+
+/** The pipe ends, sockets and pseudo-terminals of a job, as a checkpoint keeps them. */
 export interface StoredEndpoints {
   readonly nextId: number
   /** The port that is given next, where one has been. */
   readonly nextPort?: number
   /** The open files on their way are named by number. */
   readonly endpoints: readonly Endpoint<number>[]
+  readonly ptys?: readonly StoredPty[]
 }
 
 /** What one process has of them, and its memory mappings. */
@@ -165,6 +187,12 @@ const placeOf = ({ domain, type }: Pick<Endpoint, 'domain' | 'type'>, address: s
 export class LocalNetwork {
   readonly locks = new FileLocks()
   readonly endpoints = new Map<number, Endpoint>()
+  /** The pseudo-terminals, by their numbers. */
+  readonly ptys = new Map<number, Pty>()
+  /** The terminal that a long-running job is at. */
+  outside: Terminal | undefined
+  /** The terminals whose masters have been closed, about whom nobody has heard yet (`JobSignals`). */
+  readonly hungUp: Terminal[] = []
   nextId = 1
   nextPort = FIRST_PORT
   /** Those that have an address of their own, by it. */
@@ -176,11 +204,13 @@ export class LocalNetwork {
   snapshot<F>(save: (file: F) => number): StoredEndpoints {
     return { nextId: this.nextId, ...(this.nextPort === FIRST_PORT ? {} : { nextPort: this.nextPort }),
       endpoints: [...this.endpoints.values()].map(({ passed, taken = 0, ...ep }) => ({ ...ep, pending: [...ep.pending],
-        ...(passed === undefined ? {} : { passed: passed.map(({ at, end, fds }) => ({ at: at - taken, end: end - taken, fds: fds.map(fd => 'handle' in fd ? fd : { file: save(fd.file as F) }) })) }) })) }
+        ...(passed === undefined ? {} : { passed: passed.map(({ at, end, fds }) => ({ at: at - taken, end: end - taken, fds: fds.map(fd => 'handle' in fd ? fd : { file: save(fd.file as F) }) })) }) })),
+      ...(this.ptys.size === 0 ? {} : { ptys: [...this.ptys].sort(([a], [b]) => a - b).map(([n, { terminal, ...pipes }]) =>
+        ({ n, ...pipes, cols: terminal.cols, rows: terminal.rows, ...(terminal.gone ? { gone: true as const } : {}), ...terminal.snapshot() })) }) }
   }
 
   /** A file that `load` does not have is one that a narrowed fork may not use: who receives it gets one descriptor less. */
-  restore(state: StoredEndpoints, load: (id: number) => unknown): void {
+  restore(state: StoredEndpoints, load: (id: number) => unknown, schedule: ProcessSchedule): void {
     if (state.endpoints.length > MAX_JOB_ENDPOINTS || state.endpoints.some(ep => ep.pending.length > MAX_BACKLOG)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     this.nextId = state.nextId
     this.nextPort = state.nextPort ?? FIRST_PORT
@@ -197,6 +227,12 @@ export class LocalNetwork {
       this.endpoints.set(ep.id, ep)
       if (ep.bound === true) this.#bound.set(placeOf(ep, ep.address!), ep.id)
     }
+    for (const { n, input, output, unopened, cols, rows, gone, ...stored } of state.ptys ?? []) {
+      const terminal = new Terminal(typedInto(schedule, input), cols, rows, stored)
+      terminal.gone = gone === true
+      this.ptys.set(n, { input, output, terminal, ...(unopened === undefined ? {} : { unopened }) })
+    }
+    if ([...this.endpoints.values()].some(ep => ep.pty !== undefined && !this.ptys.has(ep.pty))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     if (this.underWay > MAX_PASSED) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     for (const fd of this.passing()) if ('handle' in fd && !this.endpoints.has(fd.handle)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
   }
@@ -230,6 +266,38 @@ export class LocalNetwork {
     ep.bound = true
     this.#bound.set(placeOf(ep, own), ep.id)
     return true
+  }
+
+  /** A new pseudo-terminal, both of whose pipes `pid` holds: the lowest number that is free. */
+  pty(schedule: ProcessSchedule, pid: number): readonly [number, Pty] {
+    let n = 0
+    while (this.ptys.has(n)) n++
+    const input = schedule.pipe(pid), output = schedule.pipe(pid)
+    const pty: Pty = { input, output, unopened: true, terminal: new Terminal(typedInto(schedule, input), 0, 0, { group: 0, session: 0 }) }
+    this.ptys.set(n, pty)
+    return [n, pty]
+  }
+  *terminals(): Generator<Terminal> {
+    if (this.outside !== undefined) yield this.outside
+    for (const { terminal } of this.ptys.values()) yield terminal
+  }
+  /** The terminal of a session. */
+  terminalOf(session: number): Terminal | undefined {
+    for (const terminal of this.terminals()) if (terminal.session === session) return terminal
+    return undefined
+  }
+  /** What is at `path`, for a process of `session`, where that is of terminals. */
+  terminalAt(path: string, session: number): TerminalNode | undefined {
+    if (path === PTMX) return { name: 'ptmx', kind: 'device', ino: PTMX_INO }
+    if (path === PTS) return { name: 'pts', kind: 'dir', ino: PTS_DIR_INO }
+    if (path === '/dev/tty') return this.terminalOf(session) === undefined ? undefined : { name: 'tty', kind: 'device', ino: TTY_INO }
+    const name = /^\/dev\/pts\/(0|[1-9][0-9]{0,3})$/u.exec(path)?.[1]
+    return name !== undefined && this.ptys.get(Number(name))?.terminal.gone === false ? { name, kind: 'device', ino: PTS_INO + Number(name) } : undefined
+  }
+  /** Those that `/dev`, or `/dev/pts`, has of terminals, by their names. */
+  terminalsIn(directory: string, session: number): TerminalNode[] {
+    const names = directory === '/dev' ? ['ptmx', 'pts', 'tty'] : [...this.ptys.keys()].map(String).sort()
+    return names.flatMap(name => this.terminalAt(`${directory}/${name}`, session) ?? [])
   }
 
   /** Those of the FIFO at `path`. */
@@ -300,6 +368,7 @@ export class LocalNetwork {
       this.endpoints.delete(id)
       if (ep.bound === true) this.#bound.delete(placeOf(ep, ep.address!))
       ends.push(...aloneEnds(ep))
+      if (ep.pty !== undefined) ends.push(...this.leaves(ep.pty, ep.master === true))
       for (const queued of ep.pending) less.push({ id: queued, kept: true })
       for (const { fds } of ep.passed ?? []) {
         this.underWay -= fds.length
@@ -308,7 +377,22 @@ export class LocalNetwork {
     }
     return ends
   }
+
+  /** The last descriptor of a side of a pseudo-terminal is closed: the ends that nobody keeps any more. */
+  private leaves(n: number, master: boolean): PipeEnd[] {
+    const { input, output, unopened, terminal } = this.ptys.get(n)!
+    if (![...this.endpoints.values()].some(ep => ep.pty === n)) this.ptys.delete(n)
+    if (!master) return []
+    this.hungUp.push(terminal)
+    return [{ pipe: input, end: 'read' }, ...unopened === true ? [{ pipe: output, end: 'write' as const }] : []]
+  }
 }
+
+/** The pipe `input` of a pseudo-terminal as its line discipline has it. */
+const typedInto = (schedule: ProcessSchedule, input: number): TerminalInput => ({
+  get length() { return schedule.state(input).length },
+  chunks: () => schedule.chunks(input), put: bytes => { schedule.put(input, bytes) }, clear: () => { schedule.empty(input) }, changed: () => { schedule.stir(input) },
+})
 
 /** Whether a poll asks of a pipe's end what the other end is for. All it can hear is that nobody has that any more. */
 const turned = ({ kind }: Endpoint, write: boolean): boolean => kind === (write ? 'read' : 'write')
@@ -335,7 +419,7 @@ export class ExtDescriptors<F extends FileDescription> {
   readonly maps = new Map<number, SharedMap<F>>()
   /** What the write to a pipe that waits has put in (`WasiExt.pipeTransfer`), of each thread in one. */
   readonly sent = new Map<number, number>()
-  constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, readonly ppid = 0,
+  constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, public ppid = 0,
     /** The first number a new descriptor may have: 0 as POSIX has it, 4 in the other runs. */
     readonly first = 4) {}
 
@@ -422,15 +506,6 @@ export interface ExtSpawnOptions {
   readonly group?: number
 }
 
-/** The terminal behind one open description: the host owns its size, mode and pending input. */
-export interface ExtTerminal {
-  readonly cols: number
-  readonly rows: number
-  readonly termios: Termios
-  /** Store a mode set by the guest. `flush` discards unread input (TCSAFLUSH). */
-  set(termios: Termios, flush: boolean): void
-}
-
 /** How the processes of a job share one host (`runJob`): each stops where it has to wait, and the schedule says who goes on. */
 export interface ExtScheduler<F extends FileDescription> {
   readonly schedule: ProcessSchedule
@@ -449,8 +524,10 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly started?: () => number | { readonly pid: number } | undefined
   /** The process may wait for what is outside the job, so its host says how a poll waits. */
   readonly outside?: true
-  /** `kill` of a process or a process group of the job (`ProcessSchedule.targets`): an errno. A process that ends itself does not return. */
-  readonly kill?: (pid: number, signal: number) => number
+  /** The signals between the processes of the job. Without them there is no `proc_kill`, nor any terminal. */
+  readonly signals?: JobSignals
+  /** This run cannot do that: a proof of it could not either. */
+  readonly halts?: (what: string) => void
   /** The signals that the process takes itself (bit n-1 for signal n): a `kill` queues them for `sig_next`. */
   readonly catches?: (signals: bigint) => void
   /** The run's time, by which a time limit passes. Not of a host that waits `outside`. */
@@ -469,20 +546,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly tables: () => Iterable<ExtDescriptors<F>>
 }
 
-/** The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux. */
-export const SIGXCPU = 24
-/** The signals that end a process whose program trapped, and one whose call stack ran out. */
-export const SIGILL = 4, SIGSEGV = 11, SIGKILL = 9
-/** The signal of a process whose shared memory has no room in its file. */
-export const SIGBUS = 7
 /** The path of shared memory that no file is for, which nothing opens. */
 export const SHARED_MEMORY_PATH = '/tmp/(shared memory)'
-/** The signals that end nothing by default: SIGCHLD, SIGCONT, SIGURG, SIGWINCH and the stop signals. */
-export const SIGCHLD = 17
-export const SIGNALS_NOT_ENDING: ReadonlySet<number> = new Set([17, 18, 19, 20, 21, 22, 23, 28])
-/** SIGKILL and SIGSTOP, which no process takes itself. */
-export const SIGNALS_NOT_CAUGHT = 1n << 8n | 1n << 18n
-
 interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
   /** A view of the same memory for words (by default one over `memory().buffer`). */
@@ -494,7 +559,7 @@ interface ExtHost<F extends FileDescription> {
   readonly anonymous?: (size: number) => F | number
   readonly flush?: (file: F) => void
   /** The terminal an open description refers to, if any. Without it every descriptor answers ENOTTY. */
-  readonly terminal?: (file: F) => ExtTerminal | undefined
+  readonly terminal?: (file: F) => Terminal | undefined
   /** Remove and return the oldest pending catchable signal, or 0. */
   readonly nextSignal?: () => number
   /** The job this process is one of. */
@@ -604,6 +669,7 @@ export class WasiExt<F extends FileDescription> {
   /** `transfer` for what has a pipe each way. `fds` go with it. What came with what was read goes to `came`; nobody gets it otherwise. */
   private stream(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, flags: number, fds: readonly Passed<unknown>[] = [], came?: (fds: readonly Passed<unknown>[]) => void): number {
     const pipe = write ? ep.writes : ep.reads
+    if (ep.pty !== undefined) return this.throughTerminal(ep, fd, vectors, total, out, write)
     if (ep.alone !== undefined) {
       // One that was opened without waiting for the other side waits here to write, and has nothing to read
       if (write) { const rc = this.met(ep, !this.table.nonblock.has(fd)); if (rc !== 0) return rc }
@@ -625,6 +691,100 @@ export class WasiExt<F extends FileDescription> {
     // `sock_shutdown` has closed it
     if (write) return PIPE
     this.put(out, 0)
+    return 0
+  }
+
+  /** `transfer` for a side of a pseudo-terminal. */
+  private throughTerminal(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean): number {
+    const { schedule, stop } = this.host.scheduler, { pid } = this.table, { terminal, output } = this.net.ptys.get(ep.pty!)!, wait = !this.table.nonblock.has(fd)
+    if (ep.master === true) {
+      if (write) return this.settle(this.answered(this.pipeTransfer(ep.writes!, vectors, total, out, true, wait, false, undefined, { grows: 1, put: bytes => { this.typed(terminal, output, bytes) } })))
+      const { length, writers } = schedule.state(ep.reads!)
+      if (length > 0 || writers) return this.pipeTransfer(ep.reads!, vectors, total, out, false, wait)
+      // Nobody has the slave open any more
+      schedule.interrupted(pid)
+      return IO
+    }
+    const refused = write && !terminal.has(TOSTOP) ? 0 : this.inForeground(terminal, write ? SIGTTOU : SIGTTIN)
+    if (refused !== 0) return this.stopped(refused)
+    if (write) return this.answered(this.pipeTransfer(ep.writes!, vectors, total, out, true, wait, false, undefined, { grows: terminal.grows, put: bytes => { schedule.put(output, postOutput(terminal.termios, bytes)) } }))
+    if (wait && schedule.interrupted(pid)) return AGAIN
+    const { count, eof } = terminal.readable()
+    if (count === 0 && !eof && total > 0 && !terminal.gone && terminal.waits) {
+      if (!wait || this.signalled()) return AGAIN
+      schedule.waitFor(pid, [{ pipe: ep.reads!, end: 'read' }])
+      return stop('again')
+    }
+    if (eof && total > 0) terminal.took(null)
+    const rc = this.pipeTransfer(ep.reads!, vectors, Math.min(total, count), out, false, false)
+    if (rc === 0) terminal.took(Math.min(total, count))
+    return rc
+  }
+  /** A terminal whose other side is closed fails, and sends no SIGPIPE. */
+  private answered(rc: number): number { return rc === PIPE ? IO : rc }
+  /** What the master writes is typed at the terminal. An echo for which there is no room is lost. */
+  private typed(terminal: Terminal, output: number, bytes: Uint8Array): void {
+    const { schedule, signals } = this.host.scheduler, { echo, signals: raised } = terminal.arrive(bytes)
+    if (schedule.state(output).room >= echo.length) schedule.put(output, echo)
+    for (const signal of raised) signals!.group(terminal.group, signal)
+  }
+
+  /**
+   * 0 where the process may do what only the foreground of its terminal does. In the background its process group gets `signal`, which stops it:
+   * then `INTR`, and once it is continued it makes the call again. `IO` where it does not take that signal, or nobody could continue it.
+   */
+  inForeground(terminal: Terminal, signal: number): number {
+    const { schedule, signals } = this.host.scheduler, { pid } = this.table, { session, group } = schedule.placeOf(pid)!
+    if (terminal.session !== session || terminal.group === group) return 0
+    if (signals!.takes(pid, signal)) return signal === SIGTTIN ? IO : 0
+    if (schedule.orphaned(group)) return IO
+    signals!.group(group, signal)
+    return INTR
+  }
+  /** The answer of a read or write that `inForeground` refused. One that is stopped there makes the call again. */
+  stopped(refused: number): number { return refused === INTR ? this.halt() : refused }
+  /**
+   * Whether an earlier call of this turn has stopped the process, which has found no place to leave its turn since. The calls at which it can
+   * are such places too, so that none of them does anything before it goes on.
+   */
+  get halted(): boolean { return this.host.scheduler.schedule.stoppedBy(this.table.pid) !== 0 }
+  halt(): number {
+    const { schedule, stop } = this.host.scheduler
+    schedule.pass(this.table.pid)
+    return stop('again')
+  }
+  /** `answer`, that of a call that may have sent signals, if the process that made it still lives. */
+  settle(answer: number): number { return this.host.scheduler.signals?.settle(this.table.pid, answer) ?? answer }
+  private isMaster(fd: number): boolean { return this.endpoint(fd)?.master === true }
+
+  /**
+   * Opens `/dev/ptmx`, which makes a pseudo-terminal, or a terminal by its name as `fd`; undefined where none has that name. It does not
+   * become the terminal of the process's session by that (`tty_control`).
+   */
+  openTerminal(path: string, fd: number, reads: boolean, writes: boolean, nonblock: boolean): number | undefined {
+    const { schedule, signals, halts } = this.host.scheduler, { pid } = this.table, { ptys } = this.net
+    if (signals === undefined) return undefined
+    const node = this.net.terminalAt(path, this.session()), own = path === '/dev/tty' ? this.net.terminalOf(this.session()) : undefined
+    if (node?.kind !== 'device') return undefined
+    const n = path === PTMX ? null : own === undefined ? node.ino - PTS_INO : [...ptys].find(([, { terminal }]) => terminal === own)?.[0]
+    // The one that the job is at is its host's
+    if (n === undefined) return undefined
+    halts?.('a pseudo-terminal')
+    if (this.endpoints.size >= MAX_JOB_ENDPOINTS) return MFILE
+    const [pty, { input, output, unopened }] = n === null ? this.net.pty(schedule, pid) : [n, ptys.get(n)!] as const
+    const ep = this.net.create(reads === writes ? 'both' : reads ? 'read' : 'write', n === null ? { pty, master: true, reads: output, writes: input } : { pty, reads: input, writes: output })
+    this.table.handles.set(fd, ep.id)
+    if (nonblock) this.table.nonblock.add(fd)
+    if (n === null) {
+      // The master goes on writing while nobody has the slave open, and waits for who opens it first
+      for (const end of [{ pipe: input, end: 'read' }, { pipe: output, end: 'write' }] as const) { schedule.keep(end); schedule.close(pid, end) }
+      return 0
+    }
+    for (const end of endsOf(ep)) schedule.open(pid, end)
+    if (unopened === true) {
+      delete ptys.get(n)!.unopened
+      schedule.leave({ pipe: output, end: 'write' })
+    }
     return 0
   }
 
@@ -743,7 +903,10 @@ export class WasiExt<F extends FileDescription> {
     if (!ep) return this.table.files.has(fd) ? POLLIN | POLLOUT : POLLNVAL
     const state = (pipe: number) => this.host.scheduler.schedule.state(pipe)
     let mask = 0
-    if (ep.reads !== undefined) mask |= (state(ep.reads).length > 0 ? POLLIN : 0) | (state(ep.reads).writers ? 0 : POLLHUP)
+    if (ep.pty !== undefined && ep.master !== true) {
+      const { count, eof } = this.net.ptys.get(ep.pty)!.terminal.readable()
+      mask |= (count > 0 || eof ? POLLIN : 0) | (state(ep.reads!).writers ? 0 : POLLHUP)
+    } else if (ep.reads !== undefined) mask |= (state(ep.reads).length > 0 ? POLLIN : 0) | (state(ep.reads).writers ? 0 : POLLHUP)
     if (ep.kind === 'socket' && ep.type === DGRAM) {
       const peer = this.connected(ep)
       return mask | (peer === undefined || state(peer.reads!).room >= PROCESS_PIPE_ATOMIC ? POLLOUT : 0)
@@ -878,7 +1041,8 @@ export class WasiExt<F extends FileDescription> {
 
   /**
    * Preview 1 `fdstat` for a pipe or socket descriptor: pipes have no Preview 1 type, and both
-   * kinds never block (an empty read or a full write answers EAGAIN). Returns BADF otherwise.
+   * kinds never block (an empty read or a full write answers EAGAIN). A terminal is a character
+   * device that cannot seek or tell, which is how a libc knows it. Returns BADF otherwise.
    */
   fdstat(fd: number, ptr: number): number {
     const ep = this.endpoint(fd)
@@ -886,7 +1050,7 @@ export class WasiExt<F extends FileDescription> {
     if (!this.valid(ptr, 24)) return FAULT
     const view = this.view(), p = ptr >>> 0
     this.host.memory().fill(0, p, p + 24)
-    view.setUint8(p, ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
+    view.setUint8(p, ep.pty !== undefined ? FILETYPE_CHARACTER_DEVICE : ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
     view.setUint16(p + 2, this.table.nonblock.has(fd) ? FDFLAGS_NONBLOCK : 0, true)
     const rights = RIGHTS_POLL | (ep.kind !== 'write' ? RIGHTS_FD_READ : 0n) | (ep.kind !== 'read' ? RIGHTS_FD_WRITE : 0n)
     view.setBigUint64(p + 8, rights, true)
@@ -903,6 +1067,11 @@ export class WasiExt<F extends FileDescription> {
     return 0
   }
 
+  /** The bytes that wait in a pipe of `ep`, of the input of a terminal those that a read may have. */
+  private waiting(ep: Endpoint, pipe: number | undefined): number {
+    return ep.pty !== undefined && ep.master !== true && pipe === ep.reads ? this.net.ptys.get(ep.pty)!.terminal.readable().count : this.host.scheduler.schedule.state(pipe ?? 0).length
+  }
+
   /** Preview 1 `filestat` for a pipe or socket: its type and the bytes queued for reading. */
   filestat(fd: number, ptr: number, extended = false): number {
     const ep = this.endpoint(fd)
@@ -910,10 +1079,10 @@ export class WasiExt<F extends FileDescription> {
     if (!this.valid(ptr, 64)) return FAULT
     const view = this.view(), p = ptr >>> 0
     this.host.memory().fill(0, p, p + 64)
-    view.setBigUint64(p + 8, BigInt(ep.id), true)
-    view.setUint8(p + 16, ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
+    view.setBigUint64(p + 8, BigInt(ep.pty === undefined ? ep.id : ep.master === true ? PTMX_INO : PTS_INO + ep.pty), true)
+    view.setUint8(p + 16, ep.pty !== undefined ? FILETYPE_CHARACTER_DEVICE : ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
     view.setBigUint64(p + 24, 1n, true)
-    view.setBigUint64(p + 32, BigInt(this.host.scheduler.schedule.state((ep.kind === 'write' ? ep.writes : ep.reads) ?? 0).length), true)
+    view.setBigUint64(p + 32, BigInt(this.waiting(ep, ep.kind === 'write' ? ep.writes : ep.reads)), true)
     if (extended) writePosixMode(view, p, { kind: 'device' })
     return 0
   }
@@ -958,6 +1127,7 @@ export class WasiExt<F extends FileDescription> {
     return !schedule.contended || time!.now >= due
   }
 
+  private session(): number { return this.host.scheduler.schedule.placeOf(this.table.pid)!.session }
   private signalled(): boolean { return this.host.scheduler.signalled?.() === true }
 
   /** The pipe ends that a poll asks about. */
@@ -973,8 +1143,12 @@ export class WasiExt<F extends FileDescription> {
     })
   }
 
-  /** `transfer` for a pipe of the schedule. One that has to wait stops here, and makes the call again. */
-  private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean, keep = false, begins?: (size: number) => void): number {
+  /**
+   * `transfer` for a pipe of the schedule. One that has to wait stops here, and makes the call again. `through`: how the bytes go in, which
+   * become so many times as many at most.
+   */
+  private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean, keep = false, begins?: (size: number) => void,
+    through?: { readonly grows: number; readonly put: (bytes: Uint8Array) => void }): number {
     const { schedule, capacity, stop } = this.host.scheduler, { pid, sent } = this.table, thread = schedule.thread ?? pid
     let size = 0
     if (wait && schedule.interrupted(pid)) {
@@ -990,8 +1164,9 @@ export class WasiExt<F extends FileDescription> {
     const waits = wait && !this.signalled()
     if (write) {
       // A write that waits goes in as room comes, and answers with all of it, as on Linux
+      const grows = through?.grows ?? 1
       for (size = sent.get(thread) ?? 0; ;) {
-        const room = schedule.mayWrite(pid, pipe, total - size, waits, capacity)
+        const free = schedule.mayWrite(pid, pipe, (total - size) * grows, waits, capacity), room = free === 'EPIPE' ? free : Math.floor(free / grows)
         if (room === 'EPIPE') { if (size === 0) return PIPE; else break }
         if (room < Math.min(total - size, 1)) {
           // One that a signal ends has written what has gone in
@@ -1000,7 +1175,9 @@ export class WasiExt<F extends FileDescription> {
           return stop('again')
         }
         if (size === 0 && room > 0) begins?.(room)
-        schedule.put(pipe, gather(vectors, size, room))
+        const bytes = gather(vectors, size, room)
+        if (through === undefined) schedule.put(pipe, bytes)
+        else through.put(bytes)
         size += room
         if (!wait || size === total) break
       }
@@ -1052,7 +1229,7 @@ export class WasiExt<F extends FileDescription> {
         if (turned(ep, write)) {
           if (mask & (POLLERR | POLLHUP)) events.push({ userdata, error: PIPE, type, nbytes: 0n, hangup: true })
         } else if (mask & (write ? POLLOUT | POLLERR : POLLIN | POLLHUP)) {
-          const pipe = this.host.scheduler.schedule.state((write ? ep.writes : ep.reads) ?? 0), nbytes = BigInt(write ? pipe.room : pipe.length)
+          const nbytes = BigInt(write ? this.host.scheduler.schedule.state(ep.writes ?? 0).room : this.waiting(ep, ep.reads))
           events.push({ userdata, error: mask & POLLERR ? PIPE : 0, type, nbytes, hangup: (mask & (POLLHUP | POLLERR)) !== 0 })
         }
         continue
@@ -1083,11 +1260,16 @@ export class WasiExt<F extends FileDescription> {
     return { rc: 0 }
   }
 
-  private terminal(fd: number) {
-    const file = this.table.files.get(fd)
-    if (!file) return this.table.handles.has(fd) ? NOTTY : BADF
-    return this.host.terminal?.(file) ?? NOTTY
+  /** The terminal behind `fd`, on either side of it, or an errno. */
+  private terminal(fd: number): Terminal | number {
+    const file = this.table.files.get(fd), ep = this.endpoint(fd)
+    if (file !== undefined) return this.host.terminal?.(file) ?? NOTTY
+    if (ep === undefined) return BADF
+    const terminal = ep.pty === undefined ? undefined : this.net.ptys.get(ep.pty)!.terminal
+    return terminal === undefined ? NOTTY : terminal.gone ? IO : terminal
   }
+  /** The same for a call by which the process that makes it changes it, if it is its own: only the foreground may (`INTR`: made again). */
+  private changing(fd: number, terminal: Terminal): number { return this.isMaster(fd) ? 0 : this.inForeground(terminal, SIGTTOU) }
 
   readonly imports = {
     pipe: (ptr: number) => {
@@ -1104,6 +1286,7 @@ export class WasiExt<F extends FileDescription> {
     },
     /** Waits until somebody has had the other side of the FIFO `fd` open, as `open` does. */
     fifo_opened: (fd: number) => {
+      if (this.halted) return this.halt()
       this.host.charge()
       const ep = this.endpoint(fd)
       return ep === undefined ? BADF : this.met(ep, true)
@@ -1113,26 +1296,29 @@ export class WasiExt<F extends FileDescription> {
       const old = this.table.files.get(to)
       const rc = this.table.dup2(from, to)
       if (!rc && old && from !== to) this.host.flush?.(old)
-      return rc
+      return this.settle(rc)
     },
     posix_spawn: (path: number, n: number, argv: number, len: number, actions: number, count: number, out: number) =>
       this.spawn(path, n, argv, len, actions, count, out),
     proc_exec: (path: number, n: number, argv: number, len: number, actions: number, count: number) =>
       this.spawn(path, n, argv, len, actions, count, null),
     waitpid: (pid: number, out: number, options: number) => {
+      if (this.halted) return this.halt()
       this.host.charge()
-      if (options & ~1) return INVAL
-      // Any child (-1) answers with its status and then its PID
-      const any = pid === -1
+      if (options & ~(1 | NEWS_STOPPED | NEWS_CONTINUED)) return INVAL
+      // Any child (-1) and any of a process group (0: the caller's; -group) answer with the status and then the PID
+      const any = pid <= 0
       if (!this.valid(out, any ? 8 : 4)) return FAULT
-      const { scheduler } = this.host, { schedule } = scheduler, me = this.table.pid
+      const { scheduler } = this.host, { schedule } = scheduler, me = this.table.pid, news = options & (NEWS_STOPPED | NEWS_CONTINUED)
+      if (news !== 0 || any && pid !== -1) scheduler.halts?.('waitpid')
       if (!(options & 1) && schedule.interrupted(me)) return AGAIN
-      const wait = !(options & 1) && !this.signalled(), child = any ? schedule.firstEnded(me) : pid
+      const about = { ...(any && pid !== -1 ? { group: pid === 0 ? schedule.placeOf(me)!.group : -pid } : {}), ...(news === 0 ? {} : { news }) }
+      const wait = !(options & 1) && !this.signalled(), child = any ? schedule.firstToTell(me, about) : pid
       if (child === null) return CHILD
-      const ended = schedule.reap(me, child, wait)
-      if (ended === 'ECHILD') return CHILD
-      if (ended === null) return wait ? scheduler.stop('again') : AGAIN
-      this.put(out, ended.signal !== null ? ended.signal & 0x7f : (ended.exitCode & 255) << 8)
+      const told = schedule.reap(me, child, wait, about)
+      if (told === 'ECHILD') return CHILD
+      if (told === null) return wait ? scheduler.stop('again') : AGAIN
+      this.put(out, 'stopped' in told ? told.stopped << 8 | 0x7f : 'continued' in told ? 0xffff : told.signal !== null ? told.signal & 0x7f : (told.exitCode & 255) << 8)
       if (any) this.put((out >>> 0) + 4, child)
       return 0
     },
@@ -1155,6 +1341,7 @@ export class WasiExt<F extends FileDescription> {
      * negative. The program has compared the word, and no other thread has run since. Also 0 where a signal ended the wait.
      */
     futex_wait: (at: number, nanoseconds: bigint) => {
+      if (this.halted) return this.halt()
       this.host.charge()
       const { schedule, stop, time, until } = this.host.scheduler, { pid } = this.table, timer = schedule.timer(pid), word = this.shared.word(at >>> 0)
       if (schedule.interrupted(pid) || this.signalled()) { schedule.awake(pid); until?.(null); return 0 }
@@ -1217,9 +1404,9 @@ export class WasiExt<F extends FileDescription> {
       if (typeof term === 'number') return term
       if (action < 0 || action > 2) return INVAL
       if (!this.valid(ptr, TTY_RECORD_BYTES)) return FAULT
-      const next: Termios = readTtyRecord(this.view(), ptr)
-      term.set(next, action === 2)
-      return 0
+      const refused = this.changing(fd, term)
+      if (refused === 0) term.set(readTtyRecord(this.view(), ptr), action === 2)
+      return this.settle(refused)
     },
     /** Take the oldest pending catchable signal number (0 when none). */
     sig_next: (out: number) => {
@@ -1230,7 +1417,7 @@ export class WasiExt<F extends FileDescription> {
     },
     proc_kill: (pid: number, signal: number) => {
       this.host.charge()
-      return this.host.scheduler.kill?.(pid, signal) ?? NOSYS
+      return this.host.scheduler.signals?.kill(this.table.pid, pid, signal) ?? NOSYS
     },
     /** The mask's halves: signals 1-32 and 33-64. */
     fd_lock: (fd: number, op: number) => {
@@ -1281,23 +1468,71 @@ export class WasiExt<F extends FileDescription> {
       const target = pid || this.table.pid, refused = this.host.scheduler.schedule.setpgid(this.table.pid, target, group || target)
       return refused === null ? 0 : refused === 'ESRCH' ? SRCH : PERM
     },
-    /** The process group at the terminal, which only those of its session are told. */
+    /** The process group in the foreground of the terminal, which only those of its session and its master are told. 0: none. */
     tty_group: (fd: number, out: number) => {
-      this.host.charge()
-      const term = this.terminal(fd), { schedule } = this.host.scheduler
-      if (typeof term === 'number') return term
-      if (!this.valid(out, 4)) return FAULT
-      if (schedule.placeOf(this.table.pid)!.session !== 1) return NOTTY
-      this.put(out, schedule.terminal)
-      return 0
-    },
-    tty_set_group: (fd: number, group: number) => {
       this.host.charge()
       const term = this.terminal(fd)
       if (typeof term === 'number') return term
+      if (!this.valid(out, 4)) return FAULT
+      if (!this.isMaster(fd) && this.session() !== term.session) return NOTTY
+      this.put(out, term.group)
+      return 0
+    },
+    /** Puts a process group of its session in the foreground of its terminal. */
+    tty_set_group: (fd: number, group: number) => {
+      this.host.charge()
+      const term = this.terminal(fd), session = this.session()
+      if (typeof term === 'number') return term
       if (group <= 0) return INVAL
-      const refused = this.host.scheduler.schedule.setTerminal(this.table.pid, group)
-      return refused === null ? 0 : refused === 'ENOTTY' ? NOTTY : PERM
+      if (session !== term.session) return NOTTY
+      if (!this.host.scheduler.schedule.within(session, group)) return PERM
+      const refused = this.changing(fd, term)
+      if (refused === 0) term.group = group
+      return this.settle(refused)
+    },
+    /** Which terminal `fd` is of: the number of a pseudo-terminal, or the highest for the one that the job is at; and 1 for its master. */
+    tty_info: (fd: number, out: number) => {
+      this.host.charge()
+      const term = this.terminal(fd)
+      if (typeof term === 'number') return term
+      if (!this.valid(out, 8)) return FAULT
+      this.put(out, this.endpoint(fd)?.pty ?? NO_PTY)
+      this.put((out >>> 0) + 4, this.isMaster(fd) ? 1 : 0)
+      return 0
+    },
+    /** Sets the size of a pseudo-terminal, from either side: its foreground hears of another one (SIGWINCH). */
+    tty_size_set: (fd: number, cols: number, rows: number) => {
+      this.host.charge()
+      const term = this.terminal(fd)
+      if (typeof term === 'number') return term
+      if (this.endpoint(fd) === undefined) return PERM
+      if (cols < 0 || cols > 0xffff || rows < 0 || rows > 0xffff) return INVAL
+      if (term.resize(cols, rows)) this.host.scheduler.signals!.group(term.group, SIGWINCH)
+      return this.settle(0)
+    },
+    /**
+     * Who leads a session without a terminal takes this one for it, if that is nobody's (`take` 1), or gives up the one that it has (0): then
+     * the foreground is hung up.
+     */
+    tty_control: (fd: number, take: number) => {
+      this.host.charge()
+      const term = this.terminal(fd), session = this.session(), { pid } = this.table, { schedule, signals } = this.host.scheduler
+      if (typeof term === 'number') return term
+      if (take !== 0 && take !== 1) return INVAL
+      if (take === 0) {
+        if (term.session !== session) return NOTTY
+        if (session !== pid) return PERM
+        const { group } = term
+        term.leave()
+        for (const signal of [SIGHUP, SIGCONT]) signals!.group(group, signal)
+        return this.settle(0)
+      }
+      if (session !== pid || (term.session !== 0 && term.session !== session)) return PERM
+      if (term.session === 0) {
+        if (this.net.terminalOf(session) !== undefined) return PERM
+        term.take(session, schedule.placeOf(pid)!.group)
+      }
+      return 0
     },
     sock_open: (domain: number, type: number, out: number) => {
       this.host.charge()
@@ -1379,6 +1614,7 @@ export class WasiExt<F extends FileDescription> {
       return 0
     },
     sock_accept: (fd: number, out: number) => {
+      if (this.halted) return this.halt()
       const ep = this.socket(fd)
       if (typeof ep === 'number') return ep
       if (ep.type !== STREAM) return OPNOTSUPP
@@ -1434,6 +1670,7 @@ export class WasiExt<F extends FileDescription> {
   }
 
   private send(fd: number, ptr: number, len: number, flags: number, addressPtr: number, addressLen: number, fdsPtr: number, fdsCount: number, out: number): number {
+    if (this.halted) return this.halt()
     const ep = this.socket(fd)
     if (typeof ep === 'number') return ep
     if (flags & ~DONT_WAIT || fdsCount < 0 || fdsCount > MAX_SCM_RIGHTS) return INVAL
@@ -1455,6 +1692,7 @@ export class WasiExt<F extends FileDescription> {
   }
 
   private receive(fd: number, ptr: number, len: number, flags: number, addressPtr: number, cap: number, fdsPtr: number, fdsCap: number, out: number, counts: boolean): number {
+    if (this.halted) return this.halt()
     const ep = this.socket(fd)
     if (typeof ep === 'number') return ep
     if (flags & ~(RECV_PEEK | DONT_WAIT) || fdsCap < 0 || fdsCap > MAX_SCM_RIGHTS) return INVAL
@@ -1476,7 +1714,7 @@ export class WasiExt<F extends FileDescription> {
       this.put((out >>> 0) + 8, this.view().getUint32(out >>> 0, true))
     }
     if (counts) this.put((out >>> 0) + 12, received)
-    return 0
+    return this.settle(0)
   }
 
   /** Gives the process descriptors for `fds`, as many as there is room for, and says how many. */

@@ -1,7 +1,10 @@
+import { base64ToBytes, bytesToBase64 } from '@chronolog/canonical'
+
 /**
- * Terminal mode and line discipline for `wasi_ext.tty_get` / `tty_set` (`chronolog-tty/v1`).
+ * Terminals: their mode and line discipline (`wasi_ext.tty_get` / `tty_set`, `chronolog-tty/v1`), and what a job's terminal and
+ * every pseudo-terminal keeps (`Terminal`).
  *
- * The host owns a process's terminal: its size comes from the terminal (`proc-tree` `resize`), its
+ * The host owns a process's terminal: its size comes from the terminal (`proc-tree` `resize`, or a pseudo-terminal's master), its
  * mode from the guest. Input is processed when it arrives, with the mode in force at that time, like
  * a Unix tty: canonical mode collects editable lines, echo writes to the terminal's output, and ISIG
  * characters raise signals. Flag and control-character numbers are the Linux/musl values, so the
@@ -24,7 +27,7 @@ export const NCCS = 32
 export const ISTRIP = 0x20, INLCR = 0x40, IGNCR = 0x80, ICRNL = 0x100, IXON = 0x400
 export const OPOST = 0x1, ONLCR = 0x4, OCRNL = 0x8
 export const ISIG = 0x1, ICANON = 0x2, ECHO = 0x8, ECHOE = 0x10, ECHOK = 0x20, ECHONL = 0x40
-export const NOFLSH = 0x80, ECHOCTL = 0x200, ECHOKE = 0x800, IEXTEN = 0x8000
+export const NOFLSH = 0x80, TOSTOP = 0x100, ECHOCTL = 0x200, ECHOKE = 0x800, IEXTEN = 0x8000
 export const VINTR = 0, VQUIT = 1, VERASE = 2, VKILL = 3, VEOF = 4, VTIME = 5, VMIN = 6
 export const VSTART = 8, VSTOP = 9, VSUSP = 10, VEOL = 11, VWERASE = 14, VEOL2 = 16
 const B38400 = 0xf, CS8 = 0x30, CREAD = 0x80
@@ -192,4 +195,141 @@ export function discipline(t: Termios, pending: Uint8Array, input: Uint8Array): 
     echoChar(c)
   }
   return { readable: Uint8Array.from(readable), eofs, breaks, line: Uint8Array.from(line), echo: postOutput(t, Uint8Array.from(echo)), signals, flush }
+}
+
+/** Where what has been typed at a terminal waits until it is read. */
+export interface TerminalInput {
+  readonly length: number
+  readonly chunks: () => Iterable<Uint8Array>
+  readonly put: (bytes: Uint8Array) => void
+  readonly clear: () => void
+  /** Who waits for input looks again: something else than its bytes has changed. */
+  readonly changed: () => void
+}
+
+/** A terminal in a checkpoint, without its input. */
+export interface StoredTerminal {
+  readonly termios: Termios
+  /** The unfinished canonical line. */
+  readonly lineBase64: string
+  readonly eofs: readonly number[]
+  readonly breaks: readonly number[]
+  /** Where they are not 1. */
+  readonly group?: number
+  readonly session?: number
+}
+
+const NOTHING = new Uint8Array(0)
+
+/** A terminal of a job: the one that the job itself is at, or a pseudo-terminal. */
+export class Terminal {
+  #termios: Termios
+  #line: Uint8Array
+  /** Where in the input an end of file lies, and where one ended a line, counted from the next byte that is read. */
+  #eofs: number[]
+  #breaks: number[]
+  /** The process group in its foreground, which takes its signals. 0: none. */
+  group: number
+  /** The session whose terminal it is, 0: of none. */
+  session: number
+  /** Its master is closed. */
+  gone = false
+
+  constructor(readonly input: TerminalInput, public cols: number, public rows: number, stored: Partial<StoredTerminal> = {}) {
+    const { termios = cookedTermios(), lineBase64 = '', eofs = [], breaks = [], group = 1, session = 1 } = stored
+    if (!validTermios(termios)) throw new Error('WASI_TERMINAL_INVALID')
+    this.#termios = termios
+    this.#line = base64ToBytes(lineBase64)
+    this.#eofs = [...eofs]
+    this.#breaks = [...breaks]
+    this.group = group
+    this.session = session
+  }
+
+  snapshot(): StoredTerminal {
+    return { termios: this.#termios, lineBase64: bytesToBase64(this.#line), eofs: [...this.#eofs], breaks: [...this.#breaks],
+      ...(this.group === 1 ? {} : { group: this.group }), ...(this.session === 1 ? {} : { session: this.session }) }
+  }
+
+  get termios(): Termios { return this.#termios }
+  has(lflag: number): boolean { return (this.#termios.lflag & lflag) !== 0 }
+  /** Whether a read that finds nothing waits: not in raw mode with `VMIN` 0. */
+  get waits(): boolean { return this.has(ICANON) || this.#termios.cc[VMIN] !== 0 }
+
+  /** What was typed goes through the line discipline: into the input what can be read now. Answers what is echoed, and the signals for the foreground. */
+  arrive(bytes: Uint8Array): Pick<DisciplineResult, 'echo' | 'signals'> {
+    const { readable, eofs, breaks, line, echo, signals, flush } = discipline(this.#termios, this.#line, bytes)
+    if (flush) this.#clear()
+    const { length } = this.input
+    this.#line = line
+    this.#eofs.push(...eofs.map(at => at + length))
+    this.#breaks.push(...breaks.map(at => at + length))
+    if (readable.length > 0) this.input.put(readable)
+    if (eofs.length > 0) this.input.changed()
+    return { echo, signals }
+  }
+
+  /** How much a read may have now: one line in canonical mode, or the end of the file. */
+  readable(): { readonly count: number; readonly eof: boolean } {
+    const [end] = this.#eofs, limit = end ?? this.input.length
+    if (end === 0) return { count: 0, eof: true }
+    if (!this.has(ICANON)) return { count: limit, eof: false }
+    const { cc } = this.#termios, cut = this.#breaks.find(at => at <= limit), most = cut ?? limit
+    let at = 0
+    for (const chunk of this.input.chunks()) for (const c of chunk) {
+      if (at >= most) break
+      at++
+      if (c === 10 || (cc[VEOL] !== 0 && c === cc[VEOL]) || (cc[VEOL2] !== 0 && c === cc[VEOL2])) return { count: at, eof: false }
+    }
+    return { count: cut ?? end ?? 0, eof: false }
+  }
+  /** So many bytes were read, or for `null` the end of the file. */
+  took(count: number | null): void {
+    if (count === null) this.#eofs = this.#eofs.filter(at => at !== 0)
+    else if (count > 0) {
+      this.#eofs = this.#eofs.map(at => at - count)
+      this.#breaks = this.#breaks.map(at => at - count).filter(at => at > 0)
+    }
+  }
+
+  /** Sets the mode. `flush` discards what was not read (TCSAFLUSH). */
+  set(next: Termios, flush: boolean): void {
+    // Leaving canonical mode makes the unfinished line readable
+    if (this.has(ICANON) && (next.lflag & ICANON) === 0 && this.#line.length > 0) {
+      this.input.put(this.#line)
+      this.#line = NOTHING
+    }
+    this.#termios = next
+    if (flush) { this.#clear(); this.#line = NOTHING }
+    this.input.changed()
+  }
+
+  /** Its size. Whether that is another than before. */
+  resize(cols: number, rows: number): boolean {
+    const changes = cols !== this.cols || rows !== this.rows
+    this.cols = cols
+    this.rows = rows
+    return changes
+  }
+
+  /** The most bytes that one byte becomes on its way out (`postOutput`). */
+  get grows(): number { return (this.#termios.oflag & (OPOST | ONLCR)) === (OPOST | ONLCR) ? 2 : 1 }
+
+  /** It is the terminal of `session` from here on, with `group` in the foreground. */
+  take(session: number, group: number): void { this.session = session; this.group = group }
+  /** Its session is no more, or has left it. */
+  leave(): void { this.session = this.group = 0 }
+  /** Its master is closed: nothing comes from it any more. */
+  hangUp(): void {
+    this.gone = true
+    this.#clear()
+    this.#line = NOTHING
+    this.leave()
+  }
+
+  #clear(): void {
+    this.input.clear()
+    this.#eofs = []
+    this.#breaks = []
+  }
 }

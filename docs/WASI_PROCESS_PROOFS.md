@@ -493,6 +493,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   there (`may_run_whole` in `admission.rs`): with passive segments, reference values, several tables or very large functions.
 - **Threads on the compiled engines.** Only the reference engine runs a program that calls `wasi_ext.thread_start`
   ([THREADS.md](THREADS.md)).
+- **Terminals and stopped processes.** A run that opens or lists a terminal (`/dev/ptmx`, `/dev/pts`, and `/dev` in a run with `processes`), in which a
+  signal stops a process or drops one that is queued, or that calls `waitpid` with 2, 8 or a process group.
 - **Times that a program set.** A run that reads a drive entry with one (`drive_entry`).
 - **With `processes`:** `chronolog_proc.spawn` (how deep such jobs nest depends on the frames of each on the host's stack), a start
   of a program that cannot start, a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. The

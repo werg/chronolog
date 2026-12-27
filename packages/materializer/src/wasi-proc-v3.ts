@@ -42,7 +42,8 @@ import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-u
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
 } from './wasi-held.js'
-import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, SIGBUS, SIGCHLD, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, SIGNALS_NOT_ENDING, WasiExt, type ExtScheduler } from './wasi-ext.js'
+import { posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
+import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU } from './process-signals.js'
 import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
@@ -68,7 +69,7 @@ import { AwayLostError, changedIn, comesHomeAt, madeAtHome, type AwayMessage, ty
 import { compileForkBuild, exactForkBuild, openForkBuild } from './wasm-fork-build.js'
 import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, randomBlocks, randomBytes, readDevice, STDIO_DEVICE_FDS } from './wasi-devices.js'
 import { exportsToLibraries, librariesOf, linkStoppable, restoreLibraries, type OpenLibrary } from './process-libraries.js'
-import { CALL_STOPS, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
+import { CALL_STOPS, LEAVES, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
 import { canPause, pausable, type PausedReads, pausingImports } from './wasm-paused-reads.js'
 import { type Ended, readGlobals, StoppableCalls, StoppableInstances, writeGlobals, type StoppableProgram } from './wasm-stoppable-calls.js'
 import {
@@ -231,7 +232,6 @@ const MAX_PURE_MEMO_BYTES = 16 * 1024 * 1024
 const MAX_COMPILED_CACHE = 256
 
 const ERRNO_SUCCESS = 0
-const ERRNO_SRCH = 71
 const ERRNO_PERM = 63
 const ERRNO_ACCES = 2
 const ERRNO_AGAIN = 6
@@ -2478,7 +2478,7 @@ interface ProcessState {
   lastOut: Uint8Array
   /** The signals it takes itself (`sig_catch`), and those queued for its `sig_next`, the oldest first. */
   caught: bigint
-  readonly pending: number[]
+  pending: number[]
 }
 
 /** Where a process has to let others go on. */
@@ -2494,6 +2494,9 @@ interface ProcessTurn {
   fork: { readonly pidOut: number; readonly pid?: number; readonly errno?: number } | null
   /** Lets the others go on, if any can: whether the process stops for them. */
   readonly pass: () => boolean
+  /** A call has stopped the process (SIGSTOP): it leaves the call, and its turn where it may stop next. `leave`: now. */
+  leaves: boolean
+  readonly leave: () => void
   /** How many calls of the host's are under way that run code of the program's (a library's constructors): it cannot stop there. More than none always, of a program that cannot stop. */
   inside: number
 }
@@ -2715,10 +2718,16 @@ function buildProcessHost(
     chargeOps(WASI_PROC_V3_PROCESS_START_FUEL)
     syncFuelToWasm()
   }
+  /** What is at `full` where that is of terminals, of which only jobs with signals have any. The proof guest shows none. */
+  const terminalAt = (full: string) => {
+    const { schedule, signals, halts } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.terminalAt(full, schedule.placeOf(table.pid)!.session)
+    if (node !== undefined) halts?.(full)
+    return node === undefined ? null : { ...node, size: 0, mode: node.kind === 'dir' ? 0o755 : 0o666, updatedAtMs: 0, readOnly: false }
+  }
   const ext = new WasiExt(table, {
     memory: u8, dataView: dv, charge: chargeHost,
     scheduler: turn.scheduler, ...(posixProcesses ? { spawnLimits: POSIX_SPAWN_LIMITS } : {}),
-    nextSignal: () => procState.pending.shift() ?? 0,
+    nextSignal: () => turn.leaves ? 0 : procState.pending.shift() ?? 0,
     write(file, offset, bytes) {
       return changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
     },
@@ -2728,6 +2737,14 @@ function buildProcessHost(
       return { kind: 'file', path: SHARED_MEMORY_PATH, writable: true, append: false, offset: 0, data: new Uint8Array(0), content, detached: true }
     },
   })
+
+  /** What the directory at `path` has. */
+  const directory = (path: string): ReturnType<DemandVfs['readdir']> => {
+    const { schedule, signals, halts } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
+    if (signals === undefined || items === null || (path !== '/dev' && path !== '/dev/pts')) return items
+    halts?.(path)
+    return [...items, ...table.net.terminalsIn(path, schedule.placeOf(table.pid)!.session)].sort((a, b) => (a.name < b.name ? -1 : 1))
+  }
 
   const fdStat = (fd: number, outPtr: number, extended = false) => {
     chargeHost()
@@ -2747,7 +2764,7 @@ function buildProcessHost(
       dv().setBigUint64((outPtr >>> 0) + 32, BigInt(fdSize(entry)), true)
       return ERRNO_SUCCESS
     }
-    const st = shared.vfs.stat(entry.path)
+    const st = terminalAt(entry.path) ?? shared.vfs.stat(entry.path)
     if (st === null) return ERRNO_NOENT
     if (extended) writePosixMode(dv(), outPtr, st)
     writeFilestat(outPtr, st)
@@ -2759,7 +2776,7 @@ function buildProcessHost(
     if (typeof full === 'number') return full
     const own = posixProcesses ? namedDescriptor(full) : undefined
     if (own !== undefined) return fds.has(own) || table.handles.has(own) ? fdStat(own, outPtr, extended) : ERRNO_NOENT
-    const st = shared.vfs.stat(full)
+    const st = terminalAt(full) ?? shared.vfs.stat(full)
     if (st === null) return ERRNO_NOENT
     if (extended) writePosixMode(dv(), outPtr, st)
     writeFilestat(outPtr, st)
@@ -2914,6 +2931,7 @@ function buildProcessHost(
       return errno
     },
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
+      if (ext.halted) return ext.halt()
       if (table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false)
       const entry = fds.get(fd)
       if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file' && entry.kind !== 'device')) return entry?.kind === 'dir' ? ERRNO_ISDIR : ERRNO_BADF
@@ -2950,6 +2968,7 @@ function buildProcessHost(
       } finally { entry.offset = saved }
     },
     fd_write: (fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) => {
+      if (ext.halted) return ext.halt()
       if (table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nwrittenPtr, true)
       const entry = fds.get(fd)
       if (entry === undefined || !entry.writable) return ERRNO_BADF
@@ -3013,7 +3032,7 @@ function buildProcessHost(
       const entry = fds.get(fd)
       if (entry === undefined || (entry.kind !== 'dir' && entry.kind !== 'preopen')) return ERRNO_BADF
       if (cookie < 0n) return ERRNO_INVAL
-      const items = entry.packageDir ?? shared.vfs.readdir(entry.path)
+      const items = entry.packageDir ?? directory(entry.path)
       if (items === null) return ERRNO_NOENT
       if (entry.path === '/pkg' || entry.path.startsWith('/pkg/')) entry.packageDir = items
       const startIdx = Number(cookie)
@@ -3052,7 +3071,7 @@ function buildProcessHost(
       chargeHost()
       const flushRc = flushControl(fds.get(fd))
       const closeRc = table.close(fd)
-      return flushRc !== ERRNO_SUCCESS ? flushRc : closeRc
+      return ext.settle(flushRc !== ERRNO_SUCCESS ? flushRc : closeRc)
     },
     fd_sync: (fd: number) => syncFd(fd),
     fd_datasync: (fd: number) => syncFd(fd),
@@ -3077,6 +3096,20 @@ function buildProcessHost(
       }
       const creat = (oflags & 1) !== 0
       const wantDir = (oflags & 2) !== 0
+      const terminal = terminalAt(full)
+      if (terminal !== null) {
+        if (creat && (oflags & 4) !== 0) return ERRNO_EXIST
+        if (terminal.kind === 'dir') {
+          if (creat || (oflags & 8) !== 0) return ERRNO_ISDIR
+          fds.set(fd, { kind: 'dir', path: full, writable: false, append: false, offset: 0, data: new Uint8Array(0) })
+        } else {
+          const rc = wantDir ? ERRNO_NOTDIR : ext.openTerminal(full, fd, opensToRead(rightsBase), opensToWrite(rightsBase), (fdflags & 4) !== 0) ?? ERRNO_NOENT
+          if (rc !== ERRNO_SUCCESS) return rc
+        }
+        procState.nextFd = fd + 1
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return ERRNO_SUCCESS
+      }
       const excl = (oflags & 4) !== 0
       const trunc = (oflags & 8) !== 0
       const append = (fdflags & 1) !== 0
@@ -3230,6 +3263,7 @@ function buildProcessHost(
     // A run-to-completion process can observe no later event. When nothing is ready the earliest
     // timeout elapses at once; with no timeout the wait could never end (EDEADLK).
     poll_oneoff: (inPtr: number, outPtr: number, count: number, neventsPtr: number) => {
+      if (ext.halted) return ext.halt()
       const ready = (fd: number) => {
         const entry = fds.get(fd)
         if (entry === undefined) return ERRNO_BADF
@@ -3494,6 +3528,7 @@ function buildProcessHost(
   }
   /** The process has a whole turn from here on. */
   const beginTurn = (): void => {
+    turn.leaves = false
     const left = Number(runtime.fuelGlobal!.value as bigint)
     turn.over = left > PROCESS_TURN_FUEL ? BigInt(left - PROCESS_TURN_FUEL) : -1n
     runtime.sliceGlobal!.value = turn.over
@@ -3502,8 +3537,11 @@ function buildProcessHost(
   const poll = (): number => {
     if (turn.inside > 0) return 0
     if (turn.stop === null) {
-      if ((runtime.fuelGlobal!.value as bigint) > turn.over) return 0
-      if (!turn.pass()) { beginTurn(); return 0 }
+      if (turn.leaves) turn.leave()
+      else {
+        if ((runtime.fuelGlobal!.value as bigint) > turn.over) return 0
+        if (!turn.pass()) { beginTurn(); return 0 }
+      }
       turn.stop = 'over'
     }
     runtime.calls!.stopping = true
@@ -3535,8 +3573,8 @@ function buildProcessHost(
   }
 }
 
-/** Why a run of a program that cannot stop has no proof, which `call` found out. */
-const notProvable = (call: string): Error => new Error(`WASI_PROCESS_NOT_PROVABLE:${call} of a program that cannot stop`)
+/** Why a run has no proof, which `call` found out: in one of a program that cannot stop, or with what the proof guest does not have. */
+const notProvable = (call: string): Error => new Error(`WASI_PROCESS_NOT_PROVABLE:${call}`)
 
 /** The export that a thread is in, and what it is called with. */
 interface ThreadEntry { readonly name: '_start' | 'wasi_thread_start'; readonly args: readonly number[] }
@@ -3597,6 +3635,9 @@ class EndedProcessError extends Error {}
 const stackFull = (shared: SharedProcState): boolean =>
   shared.stacked.reduce((units, frames) => units + HOST_FRAME_UNITS + frames(), HOST_FRAME_UNITS) > MAX_STACKED_UNITS
 
+/** The calls beside those by which a process may be stopped. */
+const STOPPING_CALLS: Readonly<Record<string, readonly string[]>> = { wasi_snapshot_preview1: ['fd_close'], wasi_ext: ['dup2', 'proc_kill', 'tty_set', 'tty_set_group', 'tty_size_set', 'tty_control'] }
+
 /** The calls at which a process may have to let others go on. */
 const WAITING_CALLS: Readonly<Record<string, readonly string[]>> = {
   wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds', 'fifo_opened'],
@@ -3612,7 +3653,7 @@ function* runJob(
   shared: SharedProcState, program: ResolvedProgram, launch: ProcessLaunch & { readonly stdin: Uint8Array }, level: number, caller: FuelBudget, maxFuel: number | undefined,
 ): Generator<JobWait, JobEnd> {
   const posixProcesses = shared.descriptor.processes === WASI_PROC_V3_PROCESSES_V1
-  const schedule = new ProcessSchedule(), procs = new Map<number, JobProcess>()
+  const schedule = new ProcessSchedule(), procs = new Map<number, JobProcess>(), net = new LocalNetwork()
   const output = new CapturedOutput(MAX_STDIO_BYTES)
   /** Those that have an instance. */
   const live = new Set<JobProcess>()
@@ -3621,7 +3662,22 @@ function* runJob(
   let done: ProcessEnd | null = null
 
   /** The proof guest stops every program where it waits: a job where one goes on instead has another order there. */
-  const unprovable = (call: string): void => { if (shared.exactTraps) throw notProvable(call) }
+  const unprovable = (call: string): void => { if (shared.exactTraps) throw notProvable(`${call} of a program that cannot stop`) }
+  const halts = shared.exactTraps ? (what: string): never => { throw notProvable(what) } : undefined
+  const signals = !posixProcesses ? undefined : new JobSignals(schedule, {
+    of: pid => procs.get(pid)!.state,
+    ends: (pid, signal) => { finish(procs.get(pid)!, { exitCode: 0, signal }) },
+    leaves(pid, signal) {
+      procs.get(pid)!.host.syncFuelFromWasm()
+      throw new WasiSignalled(signal)
+    },
+    stops(pid) {
+      const { turn, host: { runtime } } = procs.get(pid)!
+      turn.leaves = true
+      if (turn.inside === 0) runtime.sliceGlobal!.value = LEAVES
+    },
+    ...(halts === undefined ? {} : { halts: () => { halts('a stopped process') } }),
+  }, () => net.terminals(), net.hungUp)
 
   /** `from`: what a `fork` copies. `was`: the state of the program that this one takes the place of. */
   const make = (pid: number, resolved: ResolvedProgram, given: ProcessLaunch, budget: FuelBudget, table: ExtDescriptors<OpenFd>, from?: JobProcess, was?: ProcessState): JobProcess => {
@@ -3685,6 +3741,11 @@ function* runJob(
         schedule.pass(pid)
         return true
       },
+      leaves: false,
+      leave() {
+        turn.leaves = false
+        schedule.pass(pid)
+      },
     }
     if (own.mod.stoppable !== undefined) Object.assign(turn.scheduler, {
       startThread(arg: number): number {
@@ -3698,21 +3759,7 @@ function* runJob(
     })
     if (posixProcesses) Object.assign(turn.scheduler, {
       catches: (signals: bigint) => { state.caught = signals },
-      kill: (target: number, signal: number): number => {
-        if (signal < 0 || signal > 64) return ERRNO_INVAL
-        const targets = schedule.targets(pid, target)
-        if (targets === null) return ERRNO_SRCH
-        for (const at of signal === 0 ? [] : targets) {
-          const other = procs.get(at)!
-          if (queued(other, signal) || SIGNALS_NOT_ENDING.has(signal)) continue
-          if (other !== proc) finish(other, { exitCode: 0, signal })
-          else {
-            host.syncFuelFromWasm()
-            throw new WasiSignalled(signal)
-          }
-        }
-        return 0
-      },
+      signals, ...(halts === undefined ? {} : { halts }),
     })
     const host = buildProcessHost(shared, own, given, level, budget, state, turn)
     if (own.mod.stoppable === undefined || own.mod.dynamic) letOthersRun(host.imports, turn, () => { others(proc) })
@@ -3734,29 +3781,20 @@ function* runJob(
     proc.live = proc.frames = proc.image = proc.away = proc.asked = null
     table.schedule = schedule
     procs.set(pid, make(pid, its, launch, budget, table, undefined, proc.state))
-  }
-
-  /** Whether `proc` takes `signal` itself, which then waits for its `sig_next`. */
-  const queued = ({ pid, state: { caught, pending } }: JobProcess, signal: number): boolean => {
-    if ((caught >> BigInt(signal - 1) & 1n) === 0n) return false
-    if (!pending.includes(signal)) pending.push(signal)
-    // Its wait ends: the call is made again, and answers `AGAIN` if it has nothing to deliver
-    schedule.interrupt(pid)
-    return true
+    signals?.hangUps()
   }
 
   /** `proc` ended. */
   const finish = (proc: JobProcess, end: ProcessEnd): void => {
     if (!schedule.live(proc.pid)) return
-    const parent = procs.get(schedule.parentOf(proc.pid))
-    schedule.end(proc.pid, end)
-    // After its end: a parent that waited for it has it, and no signal in place of it
-    if (parent !== undefined) queued(parent, SIGCHLD)
+    const parent = schedule.parentOf(proc.pid), { session } = schedule.placeOf(proc.pid)!, orphans = schedule.end(proc.pid, end)
+    signals?.child(proc.pid, parent)
     proc.state.table.closeHandles()
     procs.delete(proc.pid)
     live.delete(proc)
     proc.away?.end()
     proc.live = proc.frames = proc.image = proc.away = proc.asked = null
+    signals?.ended(proc.pid, session, orphans)
   }
 
   /** A program may export no memory, or another thing by that name: it has none that a call could use. */
@@ -3993,8 +4031,9 @@ function* runJob(
         if ((fuel.value as bigint) < 0n) throw new WebAssembly.RuntimeError('fuel')
         if (said.t === 'cut') {
           // With less than a turn left there is no such place
-          const ends = turn.over >= 0n && turn.pass()
-          if (said.waits) away.answer(undefined, [], { before: 0n, turn: false, after: 0n })
+          const ends = turn.leaves || turn.over >= 0n && turn.pass()
+          if (turn.leaves) turn.leave()
+          if (said.waits) away.answer(undefined, [], { before: 0n, turn: false, after: 0n, leaves: false })
           proc.callsAway = 0
           if (ends) return over()
           if (turn.over >= 0n) host.beginTurn()
@@ -4027,7 +4066,7 @@ function* runJob(
       const answer = imports[module]![name] as ((...args: (number | bigint)[]) => number | bigint | undefined) | undefined, result = answer === undefined ? ERRNO_NOSYS : answer(...args)
       const charged = before - (fuel.value as bigint), how = turn.stop as ProcessTurn['stop']
       if (how === 'again') { proc.asked = { call: asked.call, cost: cost + charged }; return over() }
-      away.answer(result, changedIn(sent, new Uint8Array(memory.buffer)), how === null ? { before: cost, turn: waited, after: charged } : { before: cost + charged, turn: true, after: 0n })
+      away.answer(result, changedIn(sent, new Uint8Array(memory.buffer)), how === null ? { before: cost, turn: waited, after: charged, leaves: turn.leaves } : { before: cost + charged, turn: true, after: 0n, leaves: false })
       if (how !== null) return over()
     }
   }
@@ -4062,7 +4101,7 @@ function* runJob(
       host.syncFuelFromWasm()
       return 0
     }
-    if (within) runtime.sliceGlobal!.value = turn.over
+    if (within) runtime.sliceGlobal!.value = turn.leaves ? LEAVES : turn.over
     else host.beginTurn()
     turn.stop = null
     const from = frames === null ? { entry: start, args: proc.entry.args } : instances.frames.unpackFrames(frames, proc.entry.name)?.bytes
@@ -4178,6 +4217,9 @@ function* runJob(
       const proc = procs.get(next.pid)!
       if (proc === until) return
       yield* turn(proc, next.tid)
+      // What ended while it ran, but in no call of its own, may have hung it up
+      const signal = signals?.owes(proc.pid) ?? 0
+      if (signal !== 0 && schedule.live(proc.pid)) finish(procs.get(proc.pid)!, { exitCode: 0, signal })
       // Neither waits for an answer, so what it computes next it may compute while others have their turns
       if ((proc.turn.stop === 'over' || proc.turn.stop === 'yields') && proc.away === null && schedule.live(proc.pid)) yield* sendAway(proc)
     }
@@ -4210,7 +4252,7 @@ function* runJob(
     [1, { kind: 'stdout', path: '/dev/stdout', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [2, { kind: 'stderr', path: '/dev/stderr', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [3, root()],
-  ]), undefined, 1, 0, posixProcesses ? 0 : undefined)
+  ]), net, 1, 0, posixProcesses ? 0 : undefined)
   first.schedule = schedule
   procs.set(1, make(1, program, launch, within(caller, maxFuel), first))
   shared.jobs.push((visit, file) => {
@@ -4220,7 +4262,7 @@ function* runJob(
   })
   shared.opened.push(function* () {
     for (const { host } of procs.values()) yield* [...host.ext.table.files.values(), ...host.ext.mappedFiles()]
-    yield* first.net.passingFiles<OpenFd>()
+    yield* net.passingFiles<OpenFd>()
   })
   try {
     yield* go()
@@ -4250,7 +4292,7 @@ function finishNow<T>(job: Generator<JobWait, T>): T {
 
 /** Has the calls that a program makes where it cannot stop make way (`others`) where another process has to go on first. */
 function letOthersRun(imports: WebAssembly.Imports, turn: ProcessTurn, others: () => void): void {
-  for (const [module, names] of Object.entries(WAITING_CALLS)) for (const name of names) {
+  for (const [module, names] of [...Object.entries(WAITING_CALLS), ...Object.entries(STOPPING_CALLS)]) for (const name of names) {
     const calls = imports[module] as Record<string, (...args: unknown[]) => unknown>, call = calls[name]!
     calls[name] = (...args) => {
       if (turn.inside === 0) return call(...args)
@@ -4258,8 +4300,12 @@ function letOthersRun(imports: WebAssembly.Imports, turn: ProcessTurn, others: (
       if (name === 'waitpid' && ((args[2] as number) & 1) !== 0 && turn.pass()) others()
       for (;;) {
         const answer = call(...args), how = turn.stop
-        if (how === null) return answer
+        if (how === null) {
+          if (turn.leaves) { turn.leave(); others() }
+          return answer
+        }
         turn.stop = null
+        turn.leaves = false
         others()
         if (how !== 'again') return answer
       }

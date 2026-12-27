@@ -4,14 +4,15 @@ import type { ProcessWorkers } from './process-workers.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { moduleRejection } from './wasm-compile-budget.js'
 import {
-  posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SHARED_MEMORY_PATH, SIGBUS, SIGCHLD, SIGILL, SIGKILL, SIGSEGV, SIGNALS_NOT_ENDING, SIGXCPU, WasiExt, type StoredEndpoints, type StoredWasiExt,
+  posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SHARED_MEMORY_PATH, WasiExt, type StoredEndpoints, type StoredWasiExt, type TerminalNode,
 } from './wasi-ext.js'
+import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGNALS_NOT_ENDING, SIGSEGV, SIGWINCH, SIGXCPU } from './process-signals.js'
 import {
-  DEFAULT_MAX_JOB_MEMORY_BYTES, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, workNs,
+  DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
   type OutsideWait, type PipeEnd, type ProcessEnd, type ProcessScheduleState,
 } from './process-schedule.js'
 import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, randomBlocks, randomBytes, readDevice } from './wasi-devices.js'
-import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
+import { ICANON, ECHO, postOutput, rawTermios, Terminal, TOSTOP, type StoredTerminal } from './wasi-tty.js'
 import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow,
 } from './wasm-sandbox.js'
@@ -295,13 +296,6 @@ function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): 
       : fd.builtin !== undefined || fd.directory === true || (!fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
 }
 
-interface StoredTerminal {
-  readonly termios: Termios
-  readonly lineBase64: string
-  readonly eofs: readonly number[]
-  readonly breaks: readonly number[]
-}
-
 // What the host keeps of a process, its files' content by reference. It is in the checkpoint's own
 // node while that stays within 64 KiB (`wasiState`), else a blob the node links (`wasiStateRoot`).
 const HOST_STATE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxNodes: 65_536, maxDepth: 31 }
@@ -474,7 +468,7 @@ export interface WasiProcV3QuantumOutput {
   /** How the first process ended while others of its job go on. */
   readonly leader?: { readonly exitCode: number; readonly signal?: number }
   /** The processes of a job of several. */
-  readonly processes?: readonly { readonly pid: number; readonly ppid: number; readonly name: string; readonly state: 'ready' | 'waiting'; readonly fuelUsed: string }[]
+  readonly processes?: readonly { readonly pid: number; readonly ppid: number; readonly name: string; readonly state: 'ready' | 'waiting' | 'stopped'; readonly fuelUsed: string }[]
   readonly openFds?: readonly number[]
   readonly writes?: TopicWrites
   readonly waitTimeoutMs?: number | null
@@ -1667,7 +1661,8 @@ const TMP_MANIFEST_LIMITS = { maxBytes: 1024 * 1024, maxNodes: 65_536, maxDepth:
 /** `/tmp`'s inode, as in a one-shot run; its entries count from `TMP_FIRST_INO`, apart from the drive's and the packages'. */
 const TMP_ROOT_INO = 2
 const DEV_DIR_INO = 20
-const TTY_INO = 30
+/** The directories outside the drive, the packages and `/tmp`. */
+const ROOT_DIRS: ReadonlySet<string> = new Set(['/', '/dev', '/dev/pts'])
 const TMP_FIRST_INO = 2 ** 30
 const FILE_MODE = 0o644, DIR_MODE = 0o755
 /** The mode of a file that was given none: a linked program can be run, as in a one-shot run. */
@@ -1936,8 +1931,9 @@ function buildQuantumWasiHost(init: {
   readonly commands: (name: string) => boolean
   /** The stored continuation program of the command whose program is the file `/pkg/<path>`, if it has one. */
   readonly programFile: (path: string) => string | undefined
-  /** Terminal input delivered since the checkpoint, processed by the line discipline on arrival. */
+  /** Terminal input delivered since the checkpoint, processed by the line discipline on arrival, and the signals. */
   readonly input: Uint8Array
+  readonly signals: readonly ProcInboxDelivery[]
   readonly context: JsonValue
   readonly vfs: QuantumVfs
   readonly vfsAllow: readonly string[] | undefined
@@ -2091,86 +2087,28 @@ function buildQuantumWasiHost(init: {
   const tty = init.state.tty
   let stdinNonblock = init.state.stdinNonblock === true
 
-  // The terminal's line discipline. A tty without a stored mode starts in the mode the spawner
-  // chose (`raw`), and input arrives through the mode in force when it is delivered.
-  const stored = init.state.terminal
-  let termios: Termios = stored !== undefined && validTermios(stored.termios) ? stored.termios
-    : tty?.raw === true ? rawTermios() : cookedTermios()
-  let line = base64ToBytes(stored?.lineBase64 ?? '')
-  let eofs = (stored?.eofs ?? []).map(at => at + stdinOff)
-  let breaks = (stored?.breaks ?? []).map(at => at + stdinOff)
+  const net = new LocalNetwork()
+  // The terminal that the job is at. One without a stored mode starts in the mode the spawner chose (`raw`), and input arrives
+  // through the mode in force when it is delivered. A job without a terminal has its signals by this too
+  const outside = new Terminal({
+    get length() { return stdinBuf.byteLength - stdinOff },
+    chunks: () => [stdinBuf.subarray(stdinOff)],
+    put(bytes) {
+      stdinBuf = concatBytes(stdinBuf.subarray(stdinOff), bytes)
+      stdinOff = 0
+    },
+    clear() { stdinOff = stdinBuf.byteLength },
+    changed: () => undefined,
+  }, tty?.cols ?? 0, tty?.rows ?? 0, init.state.terminal ?? (tty?.raw === true ? { termios: rawTermios() } : {}))
+  if (tty !== undefined) net.outside = outside
   // With a terminal, descriptor 2 writes to it as 1 does, in the order of the writes (CPython's
   // prompts and tracebacks go to stderr); without one, the two streams stay apart.
   const emit = (kind: 'stdout' | 'stderr', chunk: Uint8Array): void => {
-    if (tty !== undefined) chunk = postOutput(termios, chunk)
+    if (tty !== undefined) chunk = postOutput(outside.termios, chunk)
     const stream = kind === 'stdout' || tty !== undefined ? stdout : stderr
     stream.push(chunk)
   }
-  const appendInput = (bytes: Uint8Array): void => {
-    if (!bytes.length) return
-    stdinBuf = concatBytes(stdinBuf.subarray(stdinOff), bytes)
-    eofs = eofs.map(at => at - stdinOff)
-    breaks = breaks.filter(at => at > stdinOff).map(at => at - stdinOff)
-    stdinOff = 0
-  }
-  if (tty === undefined) appendInput(init.input)
-  else if (init.input.length) {
-    const result = discipline(termios, line, init.input)
-    if (result.flush) {
-      stdinBuf = new Uint8Array(0)
-      stdinOff = 0
-      eofs = []
-      breaks = []
-    }
-    const base = stdinBuf.length - stdinOff
-    appendInput(result.readable)
-    pushAll(eofs, result.eofs.map(at => at + base))
-    pushAll(breaks, result.breaks.map(at => at + base))
-    line = result.line
-    if (result.echo.length) {
-      stdout.push(result.echo)
-    }
-    // Terminal-generated signals are interrupts, ahead of queued events like proc-tree signals.
-    const queued = inbox.splice(0)
-    // The terminal's go to all of the process group it has
-    pushAll(inbox, result.signals.flatMap(signo => schedule.members(schedule.terminal).map(pid => ({ kind: 'signal' as const, signo, ...(pid === 1 ? {} : { to: pid }) }))))
-    pushAll(inbox, queued)
-  }
-  // Bytes a terminal read may return now: a canonical read ends at a line end or an EOF mark.
-  const terminalReadable = (): { readonly count: number; readonly eof: boolean } => {
-    const end = eofs.find(at => at >= stdinOff)
-    if (end === stdinOff) return { count: 0, eof: true }
-    const limit = end ?? stdinBuf.byteLength
-    if (!(termios.lflag & ICANON)) return { count: limit - stdinOff, eof: false }
-    const brk = breaks.find(at => at > stdinOff && at <= limit)
-    for (let i = stdinOff; i < (brk ?? limit); i++) {
-      const c = stdinBuf[i]!
-      if (c === 10 || (termios.cc[VEOL] !== 0 && c === termios.cc[VEOL]) || (termios.cc[VEOL2] !== 0 && c === termios.cc[VEOL2])) {
-        return { count: i + 1 - stdinOff, eof: false }
-      }
-    }
-    return { count: brk !== undefined ? brk - stdinOff : end === undefined ? 0 : limit - stdinOff, eof: false }
-  }
-  const terminal = {
-    get cols() { return tty!.cols },
-    get rows() { return tty!.rows },
-    get termios() { return termios },
-    set(next: Termios, flush: boolean) {
-      if (termios.lflag & ICANON && !(next.lflag & ICANON) && line.length) {
-        // Leaving canonical mode makes the unfinished line readable.
-        appendInput(line)
-        line = new Uint8Array(0)
-      }
-      termios = next
-      if (flush) {
-        stdinOff = stdinBuf.byteLength
-        eofs = []
-        breaks = []
-        line = new Uint8Array(0)
-      }
-    },
-  }
-  const SIGNAL_NUMBERS: Readonly<Record<string, number>> = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGUSR1: 10, SIGUSR2: 12, SIGTERM: 15, SIGWINCH: 28 }
+  const SIGNAL_NUMBERS: Readonly<Record<string, number>> = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGUSR1: 10, SIGUSR2: 12, SIGTERM: 15, SIGCONT, SIGSTOP, SIGTSTP, SIGWINCH }
   const signalOf = (d: ProcInboxDelivery): number => {
     if (d.kind !== 'signal' || (d.to ?? 1) !== me.pid) return 0
     const signo = Number.isSafeInteger(d.signo) ? d.signo! : SIGNAL_NUMBERS[d.signal ?? ''] ?? 0
@@ -2179,30 +2117,23 @@ function buildQuantumWasiHost(init: {
   const signalled = (): boolean => me.pending.length > 0 || inbox.some(d => signalOf(d) !== 0)
   /** The processes that a `kill` of this step ended, for who keeps their instances (`killed`). */
   let ended: { readonly pid: number; readonly signal: number }[] = []
-  /** Whether `proc` takes `signal` itself, which then waits for its `sig_next`. */
-  const queued = (proc: HostProcess, signal: number): boolean => {
-    if ((proc.caught >> BigInt(signal - 1) & 1n) === 0n) return false
-    if (!proc.pending.includes(signal)) proc.pending.push(signal)
-    schedule.interrupt(proc.pid)
-    return true
-  }
-  /** `proc_kill`, as in a one-shot run. */
-  const kill = (target: number, signal: number): number => {
-    if (signal < 0 || signal > 64) return 28 // EINVAL
-    const targets = schedule.targets(me.pid, target)
-    if (targets === null) return 71 // ESRCH
-    for (const pid of signal === 0 ? [] : targets) {
-      const other = processes.get(pid)!
-      if (queued(other, signal) || SIGNALS_NOT_ENDING.has(signal)) continue
-      if (other === me) throw new WasmContinuationExitSignal(128 + signal, signal)
+  /** What the processes do about signals, the same as in a one-shot run. */
+  const signals = new JobSignals(schedule, {
+    of: pid => processes.get(pid)!,
+    ends(pid, signal) {
       const self = me
       end(pid, { exitCode: 0, signal })
       me = self
       ended.push({ pid, signal })
-    }
-    return 0
-  }
+    },
+    leaves(_pid, signal) { throw new WasmContinuationExitSignal(128 + signal, signal) },
+    stops() {
+      me.yields = true
+      me.stopNext()
+    },
+  }, () => net.terminals(), net.hungUp)
   const nextSignal = (): number => {
+    if (schedule.stoppedBy(me.pid) !== 0) return 0
     schedule.interrupted(me.pid)
     let signo = me.pending.shift()
     if (signo === undefined) {
@@ -2428,7 +2359,7 @@ function buildQuantumWasiHost(init: {
   }
   // The size is the terminal's (TIOCGWINSZ via tty_get, or tty_size) and changes on resize; a
   // COLUMNS/LINES pair fixed at startup would override it in curses.
-  const ttyEnv: Record<string, string> = tty !== undefined ? { TERM: 'xterm-256color' } : {}
+  const ttyEnv: Record<string, string> = tty !== undefined ? { TERM: 'xterm-256color', COLORTERM: 'truecolor' } : {}
   // HOME is the process's own /tmp unless its environment names one: a program that keeps files
   // under ~ (IPython's profile, pip's cache) finds a writable home that never reaches the drive.
   const environment = (defaults: Readonly<Record<string, string>>, env: Readonly<Record<string, string>> = init.state.env,
@@ -2598,7 +2529,7 @@ function buildQuantumWasiHost(init: {
     entry?.kind === 'file' && entry.mode !== undefined && (entry.mode & 0o200) === 0 && init.state.env.UID !== '0'
   /** What is at `full`, to resolve a path: undefined where the step may not look, which is taken as named. */
   const kindAt = (full: string): string | null | undefined => {
-    if (full === '/' || full === '/dev') return 'dir'
+    if (ROOT_DIRS.has(full)) return 'dir'
     if (deviceInode(full) !== undefined) return 'device'
     const pkg = pkgSub(full), inTmp = tmpSub(full)
     if (pkg !== null) return init.packages.stat(pkg)?.kind ?? null
@@ -2820,7 +2751,7 @@ function buildQuantumWasiHost(init: {
     table.schedule = schedule
     return new WasiExt(table, {
       memory: u8, dataView: dv, charge, flush, nextSignal,
-      terminal: file => tty !== undefined && isStdio(file) ? terminal : undefined,
+      terminal: file => tty !== undefined && isStdio(file) ? outside : undefined,
       write(file, offset, bytes) {
         if (tmpSub(file.path) === null && !allowed(file.path)) return ERRNO_NOTCAPABLE
         const rc = changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
@@ -2837,7 +2768,7 @@ function buildQuantumWasiHost(init: {
         schedule, capacity: PROCESS_PIPE_CAPACITY, stop, outside: true,
         catches: (signals: bigint) => { me.caught = signals },
         signalled: () => me.asksSignals && signalled(),
-        kill,
+        signals,
         until(nanoseconds) {
           const since = me.pollSince ?? init.timeMs, until = nanoseconds === null ? 0 : since + Number((nanoseconds + 999_999n) / 1_000_000n)
           me.pollSince = until > init.timeMs ? since : undefined
@@ -2943,8 +2874,7 @@ function buildQuantumWasiHost(init: {
     processes.set(pid, proc)
     return proc
   }
-  const net = new LocalNetwork()
-  if (init.state.endpoints !== undefined) net.restore(init.state.endpoints, id => open.get(id))
+  if (init.state.endpoints !== undefined) net.restore(init.state.endpoints, id => open.get(id), schedule)
   for (const [fd, exclusive] of init.state.locks ?? []) {
     const holder = open.get(fd)
     if (holder !== undefined) net.locks.held.set(holder, exclusive)
@@ -2975,9 +2905,13 @@ function buildQuantumWasiHost(init: {
   }
   me = processes.get(1) ?? [...processes.values()][0]!
 
-  /** The inode of a character device: those of a one-shot run, and the terminal. */
-  const deviceInode = (path: string): number | undefined =>
-    path === '/dev/tty' && tty !== undefined ? TTY_INO : path.startsWith('/dev/') && Object.hasOwn(DEVICE_INODES, path.slice(5)) ? DEVICE_INODES[path.slice(5)] : undefined
+  const terminalAt = (path: string): TerminalNode | undefined => path.startsWith('/dev/') ? net.terminalAt(path, schedule.placeOf(me.pid)!.session) : undefined
+  /** The inode of a character device: those of a one-shot run, and the terminals. */
+  const deviceInode = (path: string): number | undefined => {
+    if (path.startsWith('/dev/') && Object.hasOwn(DEVICE_INODES, path.slice(5))) return DEVICE_INODES[path.slice(5)]
+    const terminal = terminalAt(path)
+    return terminal?.kind === 'device' ? terminal.ino : undefined
+  }
   const deviceStat = (outPtr: number, ino: number, extended: boolean): number => {
     const p = outPtr >>> 0
     u8().fill(0, p, p + 64)
@@ -3061,9 +2995,9 @@ function buildQuantumWasiHost(init: {
     }
     const sub = stripMnt(full)
     if (sub === null) {
-      if (full !== '/' && full !== '/dev') return 44
+      if (!ROOT_DIRS.has(full)) return 44
       if (extended) writePosixMode(dv(), outPtr, { kind: 'dir', readOnly: true })
-      writeFilestat(outPtr, full === '/' ? ROOT_DIR : { kind: 'dir', path: full, ino: DEV_DIR_INO })
+      writeFilestat(outPtr, full === '/' ? ROOT_DIR : { kind: 'dir', path: full, ino: terminalAt(full)?.ino ?? DEV_DIR_INO })
       return 0
     }
     if (!allowed(full)) return ERRNO_NOTCAPABLE
@@ -3173,12 +3107,15 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
+      if (me.ext.halted) return me.ext.halt()
       if (me.ext.table.handles.has(fd)) return me.ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false)
       const entry = me.ext.table.files.get(fd)
       if (entry?.kind === 'stdin') {
         // A terminal read returns at most what the discipline has made readable (one line in
         // canonical mode); an EOF mark answers 0 once. Without a tty stdin is a fixed buffer.
-        const ready = tty !== undefined ? terminalReadable() : { count: stdinBuf.byteLength - stdinOff, eof: false }
+        const refused = tty === undefined ? 0 : me.ext.inForeground(outside, SIGTTIN)
+        if (refused !== 0) return me.ext.stopped(refused)
+        const ready = tty !== undefined ? outside.readable() : { count: stdinBuf.byteLength - stdinOff, eof: false }
         const { parts, total, asked } = me.guest.pieces(iovsPtr, iovsLen, ready.eof ? 0 : ready.count, pay)
         chargeCall(total)
         for (const part of parts) {
@@ -3186,12 +3123,10 @@ function buildQuantumWasiHost(init: {
           stdinOff += part.byteLength
         }
         dv().setUint32(nreadPtr >>> 0, total, true)
-        if (ready.eof) {
-          eofs = eofs.filter(at => at !== stdinOff)
-          return 0
-        }
+        if (tty !== undefined) outside.took(ready.eof ? null : total)
+        if (ready.eof) return 0
         // Raw mode with VMIN 0 never waits. Otherwise an empty terminal read suspends the guest.
-        const waits = tty !== undefined && tty.blockingStdin !== false && (termios.lflag & ICANON || termios.cc[VMIN] !== 0)
+        const waits = tty !== undefined && tty.blockingStdin !== false && outside.waits
         if (total === 0 && asked > 0 && waits) {
           if (stdinNonblock) return 6
           // A program with events of its own goes back to them when one comes: the read says AGAIN
@@ -3240,10 +3175,15 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_write: (fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) => {
+      if (me.ext.halted) return me.ext.halt()
       if (me.ext.table.handles.has(fd)) return me.ext.transfer(fd, iovsPtr, iovsLen, nwrittenPtr, true)
       const entry = me.ext.table.files.get(fd)
       // Standard input takes writes where it is the terminal (`/dev/tty`)
       if (entry === undefined || entry.kind === 'dir' || entry.kind === 'preopen' || !entry.writable) return 8
+      if (tty !== undefined && isStdio(entry) && outside.has(TOSTOP)) {
+        const refused = me.ext.inForeground(outside, SIGTTOU)
+        if (refused !== 0) return me.ext.stopped(refused)
+      }
       const { parts, total } = me.guest.pieces(iovsPtr, iovsLen, Infinity, pay)
       if (entry.kind === 'file' && total > 0) {
         // A write there is no room for writes nothing
@@ -3273,7 +3213,7 @@ function buildQuantumWasiHost(init: {
       const entry = me.ext.table.files.get(fd)
       const flushRc = entry ? flush(entry) : 0
       const closeRc = me.ext.table.close(fd)
-      return flushRc !== 0 ? flushRc : closeRc
+      return me.ext.settle(flushRc !== 0 ? flushRc : closeRc)
     },
     fd_seek: (fd: number, delta: bigint, whence: number, outPtr: number) => {
       const entry = me.ext.table.files.get(fd)
@@ -3357,12 +3297,17 @@ function buildQuantumWasiHost(init: {
         return above === null ? 44 : above === undefined || above === 'dir' ? 31 : 54
       })
       if (typeof full === 'number') return full
-      if (full === '/dev/tty') {
-        // The controlling terminal: another read/write description of the process's terminal.
-        if (tty === undefined) return 60 // ENXIO
+      const terminal = terminalAt(full)
+      if (terminal === undefined && full === '/dev/tty') return 60 // ENXIO
+      if (terminal?.kind === 'device') {
+        if ((oflags & 2) !== 0) return 54 // ENOTDIR
+        if ((oflags & 5) === 5) return 20 // EEXIST
         const fd = me.ext.table.openSlot(me.nextFd)
         if (fd < 0) return 33
-        me.ext.table.files.set(fd, { kind: 'stdin', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
+        const rc = me.ext.openTerminal(full, fd, opensToRead(rights), opensToWrite(rights), (fdflags & 4) !== 0)
+        if (rc !== undefined && rc !== 0) return rc
+        // Another description of the terminal that the job is at
+        if (rc === undefined) me.ext.table.files.set(fd, { kind: 'stdin', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
         me.nextFd = fd + 1
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
@@ -3459,7 +3404,7 @@ function buildQuantumWasiHost(init: {
         // Outside the drive and the packages only the root directory exists, and nothing can be
         // created: a missing path is ENOENT, as a search path a program probes expects. The root
         // opens as a one-shot run opens it, as a read-only directory.
-        if (full !== '/' && full !== '/dev') return creat ? 69 : 44
+        if (!ROOT_DIRS.has(full)) return creat ? 69 : 44
         if (creat && exclusive) return 20
         if (creat || trunc) return 31 // EISDIR
         const fd = me.ext.table.openSlot(me.nextFd)
@@ -3730,7 +3675,10 @@ function buildQuantumWasiHost(init: {
         if (listed === null) return 44
         for (const item of listed) items.set(item.name, { kind: item.kind, path: item.name, ino: item.ino })
       } else if (entry.path === '/dev') {
-        for (const name of [...DEVICE_NAMES, ...tty === undefined ? [] : ['tty']].sort()) items.set(name, { kind: 'device', ino: deviceInode(`/dev/${name}`)! })
+        const plain = DEVICE_NAMES.map(name => ({ name, kind: 'device' as const, ino: DEVICE_INODES[name]! }))
+        for (const { name, ...item } of [...plain, ...net.terminalsIn('/dev', schedule.placeOf(me.pid)!.session)].sort((a, b) => a.name < b.name ? -1 : 1)) items.set(name, item)
+      } else if (entry.path === '/dev/pts') {
+        for (const { name, ...item } of net.terminalsIn(entry.path, 0)) items.set(name, item)
       } else if (sub === null) {
         items.set('dev', { kind: 'dir', ino: DEV_DIR_INO })
         items.set('mnt', { kind: 'dir', path: '/', ino: 1 })
@@ -3777,13 +3725,14 @@ function buildQuantumWasiHost(init: {
     // pipe changes or the earliest deadline passes. It asks again then, and a relative timeout counts from
     // when it first asked. Waiting for what nothing can bring would never end (EDEADLK).
     poll_oneoff: (inPtr: number, outPtr: number, count: number, neventsPtr: number) => {
+      if (me.ext.halted) return me.ext.halt()
       const ready = (fd: number, write: boolean) => {
         const entry = me.ext.table.files.get(fd)
         if (entry === undefined) return 8
         if (write || entry.kind !== 'stdin') return { nbytes: Math.max(0, fdSize(entry) - entry.offset) }
         if (tty === undefined) return { nbytes: stdinBuf.byteLength - stdinOff }
-        const state = terminalReadable()
-        return state.eof || state.count || tty.blockingStdin === false || !(termios.lflag & ICANON || termios.cc[VMIN] !== 0)
+        const state = outside.readable()
+        return state.eof || state.count || tty.blockingStdin === false || !outside.waits
           ? { nbytes: state.count } : null
       }
       const waited = me.pollSince === undefined ? 0n : BigInt(Math.max(0, init.timeMs - me.pollSince)) * 1_000_000n
@@ -4048,21 +3997,38 @@ function buildQuantumWasiHost(init: {
   const end = (pid: number, how: ProcessEnd): void => {
     me = processes.get(pid)!
     for (const file of me.ext.table.files.values()) flush(file, true)
-    const parent = processes.get(schedule.parentOf(pid))
-    schedule.end(pid, how)
-    // After its end: a parent that waited for it has it, and no signal in place of it
-    if (parent !== undefined) queued(parent, SIGCHLD)
+    const parent = schedule.parentOf(pid), { session } = schedule.placeOf(pid)!, orphans = schedule.end(pid, how)
+    signals.child(pid, parent)
     me.ext.table.closeHandles()
     processes.delete(pid)
+    // As a later step has it
+    for (const { ext: { table } } of processes.values()) if (table.ppid === pid) table.ppid = 0
     for (let i = inbox.length - 1; i >= 0; i--) if (inbox[i]!.kind === 'signal' && (inbox[i]!.to ?? 1) === pid) inbox.splice(i, 1)
+    signals.ended(pid, session, orphans)
   }
 
-  // What has come since the last step wakes those that wait for it
-  for (const { pid, tid, outside } of schedule.outside()) {
+  // What has come since the last step: the process group in the foreground of the terminal gets the signals, at the front of the
+  // inbox. The first process's does once its session has left that. Who is stopped or goes on by one is so at once, and who is stopped
+  // takes nothing from the inbox before it goes on
+  const raise = (d: ProcInboxDelivery): void => {
+    const signal = Number.isSafeInteger(d.signo) ? d.signo! : SIGNAL_NUMBERS[d.signal ?? ''] ?? 0, members = schedule.members(outside.group || 1)
+    const now = members.filter(pid => isStop(signal) || signal === SIGCONT || (signal === SIGKILL && schedule.stoppedBy(pid) !== 0))
+    inbox.unshift(...members.filter(pid => !now.includes(pid)).map(pid => pid === 1 ? d : { ...d, to: pid }))
+    for (const pid of now) if (schedule.live(pid)) signals.send(pid, signal)
+  }
+  for (const d of init.signals) raise(d)
+  if (init.input.length > 0 && tty === undefined) outside.input.put(init.input)
+  else if (init.input.length > 0) {
+    const { echo, signals: typed } = outside.arrive(init.input)
+    if (echo.length > 0) stdout.push(echo)
+    for (const signo of [...typed].reverse()) raise({ kind: 'signal', signo })
+  }
+  // It wakes those that wait for it
+  for (const { pid, tid, outside: { until, event, http, stdin } } of schedule.outside()) {
     me = processes.get(pid)!
-    if ((outside.until !== undefined && outside.until <= init.timeMs) || (outside.event === true && inbox.some(isEvent)) ||
-        (outside.http !== undefined && inbox.some(d => d.kind === 'http' && d.requestId === outside.http)) ||
-        (outside.stdin === true && (stdinOff < stdinBuf.byteLength || (tty !== undefined && terminalReadable().eof)))) schedule.wake(tid)
+    if ((until !== undefined && until <= init.timeMs) || (event === true && inbox.some(isEvent)) ||
+        (http !== undefined && inbox.some(d => d.kind === 'http' && d.requestId === http)) ||
+        (stdin === true && (stdinOff < stdinBuf.byteLength || (tty !== undefined && outside.readable().eof)))) schedule.wake(tid)
   }
   for (const proc of processes.values()) {
     me = proc
@@ -4191,6 +4157,7 @@ function buildQuantumWasiHost(init: {
       const proc = addProcess(pid, launch, table)
       Object.assign(proc, { nextFd: was.nextFd, rngCounter: was.rngCounter, pending: was.pending, replaced: true })
       me = proc
+      signals.hangUps()
     },
     replaced: (pid: number): boolean => processes.get(pid)?.replaced === true,
     /** Those that a `kill` has ended since this was asked. */
@@ -4199,12 +4166,14 @@ function buildQuantumWasiHost(init: {
       ended = []
       return gone
     },
+    /** The signal by which `pid` still has to end: it was hung up in its turn, but in no call of its own. */
+    owes: (pid: number): number => signals.owes(pid),
     /** The job ends: so do those that are left. */
-    endAll: (): void => { for (const pid of [...processes.keys()].reverse()) end(pid, { exitCode: 0, signal: SIGKILL }) },
+    endAll: (): void => { for (const pid of [...processes.keys()].reverse()) if (processes.has(pid)) end(pid, { exitCode: 0, signal: SIGKILL }) },
     requestOf: (id: string): Readonly<Record<string, JsonValue>> | undefined => requests.get(id),
     /** What the process whose turn it is used in it. */
     turnUsed: turnFuel,
-    list: () => [...processes.values()].sort((a, b) => a.pid - b.pid).map(({ pid, name }) => ({ pid, ppid: schedule.parentOf(pid), name, state: schedule.waits(pid) ? 'waiting' as const : 'ready' as const })),
+    list: () => [...processes.values()].sort((a, b) => a.pid - b.pid).map(({ pid, name }) => ({ pid, ppid: schedule.parentOf(pid), name, state: schedule.stoppedBy(pid) !== 0 ? 'stopped' as const : schedule.waits(pid) ? 'waiting' as const : 'ready' as const })),
     openFds: (): number[] => { const { files, handles } = processes.get(1)!.ext.table; return [...files.keys(), ...handles.keys()].sort((a, b) => a - b) },
     writes,
     tmp: (): ProcTmp => tmp,
@@ -4224,7 +4193,7 @@ function buildQuantumWasiHost(init: {
       const src = chronologFs?.work(saveContent)
       const { nextPid } = schedule, first = processes.get(1), asked = new Set(schedule.outside().map(({ outside }) => outside.http))
       // One process without pipes has its descriptors' own numbers there
-      const several = !alone || schedule.size > 1 || first === undefined || schedule.pipes > 0 || schedule.terminal !== 1 || schedule.placeOf(1)?.group !== 1 || schedule.threadsOf(1).length > 1 || schedule.untold || first.started !== undefined || first.replaced
+      const several = !alone || schedule.size > 1 || first === undefined || schedule.pipes > 0 || schedule.placeOf(1)?.group !== 1 || schedule.stoppedBy(1) !== 0 || schedule.threadsOf(1).length > 1 || schedule.untold || first.started !== undefined || first.replaced
       if (several) extUsed = true
       const openFds: StoredOpenFd[] = [], saved = new Map<QuantumFd, number>(), contents = new Map<PagedFile, number>()
       // A shared mapping holds an open description even after its last fd closes. It has a negative number.
@@ -4303,11 +4272,7 @@ function buildQuantumWasiHost(init: {
         ...(!several && one!.caught !== undefined ? { caught: one!.caught } : {}),
         ...(!several && one!.pending !== undefined ? { pending: one!.pending } : {}),
         ...(tty !== undefined ? { tty } : {}),
-        ...(tty !== undefined ? { terminal: {
-          termios, lineBase64: bytesToBase64(line),
-          eofs: eofs.filter(at => at >= stdinOff).map(at => at - stdinOff),
-          breaks: breaks.filter(at => at > stdinOff).map(at => at - stdinOff),
-        } } : {}),
+        ...(tty !== undefined ? { terminal: outside.snapshot() } : {}),
         ...(stdinNonblock ? { stdinNonblock: true as const } : {}),
         ...(latestFrame !== null ? { frame: latestFrame } : {}),
         ...(clockRead ? { clockMs: clockMs() } : {}),
@@ -4338,7 +4303,7 @@ function buildQuantumWasiHost(init: {
     latestFrame: () => latestFrame,
     remainingInbox: () => inbox.length,
     ttyMode: () => tty === undefined ? undefined
-      : { ...(termios.lflag & ICANON ? {} : { raw: true as const }), ...(termios.lflag & ECHO ? { echo: true as const } : {}) },
+      : { ...(outside.has(ICANON) ? {} : { raw: true as const }), ...(outside.has(ECHO) ? { echo: true as const } : {}) },
   }
 }
 
@@ -5415,11 +5380,10 @@ async function runStep(
     // Input typed before the first quantum arrives through the terminal like later deliveries.
     const extraStdin: Uint8Array[] = state !== undefined ? [] : [typeof quantum.stdinBase64 === 'string'
       ? base64ToBytes(quantum.stdinBase64) : typeof quantum.stdin === 'string' ? utf8(quantum.stdin) : NOTHING]
-    const inbox: ProcInboxDelivery[] = [...baseState.inbox]
+    const inbox: ProcInboxDelivery[] = [...baseState.inbox], signals: ProcInboxDelivery[] = []
     for (const d of deliveries) {
       if (d.kind === 'stdin' && typeof d.data === 'string') extraStdin.push(utf8(d.data))
-      // Signals are high priority interrupts at the front of the inbox. The process group at the terminal gets them
-      else if (d.kind === 'signal') inbox.unshift(...schedule.members(schedule.terminal).map(pid => pid === 1 ? d : { ...d, to: pid }))
+      else if (d.kind === 'signal') signals.push(d)
       else inbox.push(d)
     }
     const rawTty = quantum.tty
@@ -5454,7 +5418,7 @@ async function runStep(
           }
         : {}),
       state: { ...baseState, inbox, ...(tty !== undefined ? { tty } : {}) },
-      input: joinBytes(extraStdin),
+      input: joinBytes(extraStdin), signals,
       packages: new PackageMounts({ cas, partition: readPart, packages: options.packages ?? {}, pathInodes: true }),
       // `/tmp` holds at most what the process's memory may: the descriptor's cap
       tmp: tmp ?? emptyTmp(),
@@ -5543,6 +5507,8 @@ async function runStep(
     host!.end(pid, how)
     live.get(pid)?.close()
     for (const at of [live, nodes, starts, budgets]) at.delete(pid)
+    // Others that its end has hung up
+    reap()
   }
   const exhausted = (): never => { throw new RunError(new WasmContinuationFailure('WASM_CONTINUATION_FUEL_EXHAUSTED')) }
   const pay = (pid: number, took: number): void => {
@@ -5693,6 +5659,8 @@ async function runStep(
     }
   } else {
     const { schedule } = host
+    // What a signal that has come has ended
+    reap()
     for (;;) {
       const left = quantumFuel - stepUsed
       // A child that has just been started, and whoever could start none, are in the middle of their parent's call: they have a turn yet
@@ -5707,6 +5675,11 @@ async function runStep(
       if (jobLeft <= 0) exhausted()
       const own = Math.min(...[...budgetsOf(budgets.get(pid) ?? null)].map(b => b.left), alone ? Infinity : PROCESS_TURN_FUEL - taken, alone && childFuel === 0n ? Infinity : jobLeft)
       await turn(pid, tid, Math.max(1, Math.min(left, own)), alone ? 0 : taken)
+      const signal = host.owes(pid)
+      if (signal !== 0 && schedule.live(pid)) {
+        if (pid === 1) leader = { exitCode: 128 + signal, signal, value: serializeQuantumReturn(128 + signal) }
+        end(pid, { exitCode: 0, signal })
+      }
       if (stepUsed > maxFuel - (fuelPolicy === 'lifetime' ? Number(usedBefore) : 0)) exhausted()
       // One by itself has had all of the step in its turn, or has done as much as a step may
       if (alone && !asked && schedule.ready[0] === pid && single()) break
@@ -5878,7 +5851,7 @@ const MAX_LISTED_PROCESSES = 64
 
 /** What the job waits for as a whole. */
 function waitOf(schedule: ProcessSchedule, timeMs: number, requestOf: (id: string) => Readonly<Record<string, JsonValue>> | undefined): Pick<WasiProcV3QuantumOutput, 'waitReason' | 'waitTimeoutMs' | 'httpRequest'> {
-  const waits = schedule.outside().map(({ outside }) => outside), id = waits.find(({ http }) => http !== undefined)?.http
+  const waits = schedule.outside().filter(({ pid, outside }) => schedule.stoppedBy(pid) === 0 || outside.http !== undefined).map(({ outside }) => outside), id = waits.find(({ http }) => http !== undefined)?.http
   const request = id === undefined ? undefined : requestOf(id), httpRequest = request === undefined ? {} : { httpRequest: request }
   if (schedule.ready.length > 0) return { waitReason: 'quantum', waitTimeoutMs: null, ...httpRequest }
   if (id !== undefined && waits.every(({ http }) => http !== undefined)) return { waitReason: `http:${id}`, waitTimeoutMs: null, ...httpRequest }

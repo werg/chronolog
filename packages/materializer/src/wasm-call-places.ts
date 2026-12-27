@@ -36,7 +36,7 @@ const TOUCHED: Readonly<Record<string, Readonly<Record<string, Touched>>>> = {
   // Made at home
   env: Object.fromEntries(Object.keys(DYNAMIC_LINK_FUNCTIONS).map(name => [name, none])),
   wasi_ext: {
-    fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), fd_chmod: none, path_mkfifo: path(1), fifo_opened: none, pipe: at(0, 8), dup2: none, waitpid: args => [[args[1]!, args[0] === -1 ? 8 : 4]], proc_ids: at(0, 8), proc_group: at(1, 8), setpgid: none, tty_group: at(1, 4), tty_set_group: none, proc_kill: none, sig_catch: none, fd_lock: none, futex_wait: none, futex_wake: none, sig_next: at(0, 4),
+    fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), fd_chmod: none, path_mkfifo: path(1), fifo_opened: none, pipe: at(0, 8), dup2: none, waitpid: args => [[args[1]!, args[0]! > 0 ? 4 : 8]], proc_ids: at(0, 8), proc_group: at(1, 8), setpgid: none, tty_group: at(1, 4), tty_set_group: none, tty_info: at(1, 8), tty_size_set: none, tty_control: none, proc_kill: none, sig_catch: none, fd_lock: none, futex_wait: none, futex_wake: none, sig_next: at(0, 4),
     sock_accept: at(1, 4), sock_send: all(path(1), path(4), at(6, 4)), sock_recv: all(path(1), path(4), at(6, 12)),
     sock_send_fds: all(path(1), path(4), words(6), at(8, 4)), sock_recv_fds: all(path(1), path(4), words(6), at(8, 16)),
   },

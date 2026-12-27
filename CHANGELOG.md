@@ -17,6 +17,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A log shows which program it runs to anybody who has its id** (`app.showBinding(topic)`, `checkBinding` from `@chronolog/peer-session/shown`): module, imports, configuration and interpreter, since when they are the same, and whether a seal keeps them so ([SHOWN.md](docs/SHOWN.md) §8).
 - **Breaking:** a salt no longer gives a `chronolog-wasi-process-run/v3` journal with some salted digests. The witness is `CWPI4` and `chronolog-wasi-proof-input/v3` (`purposeHex`). Public runs keep their journal.
 - **What a run left on the drive, from its commands alone** (`describeWasiProcV3Writes`, with `describeWasiProcV3Reads` from `@chronolog/peer-session/kernel`): the entry at any path, by content, as a later run's read set names it. So whoever has two recorded runs can say whether one read what the other wrote, without the log.
+- **Pseudo-terminals** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#pseudo-terminals)). A program opens `/dev/ptmx` and `/dev/pts/<n>`, and has a terminal for another program: with its modes, echo, size, signals and foreground, in one-shot runs with `posix-processes-v1` and in long-running jobs, also across checkpoints. New calls: `tty_info`, `tty_size_set`, `tty_control`.
+- **Job control** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#job-control)). SIGSTOP, Ctrl-Z, SIGTTIN and SIGTTOU stop a process, SIGCONT continues it, and `waitpid` hears of both (`WUNTRACED`, `WCONTINUED`) and waits for a process group. `processes` shows `stopped`.
+- **Breaking:** only the foreground of a terminal may read and set it. A shell that takes its terminal back after a command has to block or ignore SIGTTOU for that, as on Linux. With the end of a session's leader the foreground of its terminal gets SIGHUP: what a job is to leave behind needs a process group of its own. `/dev/tty` is there only for the session that has a terminal.
+- A process with a terminal has `COLORTERM=truecolor`.
+- `proc_ids` gives a process whose parent has ended the parent 0 in the same step already, and not only from the next on.
 
 ### On-log modules
 

@@ -142,10 +142,10 @@ describe('a job in steps', () => {
     expect(await runAll(parent, 400, 'cold')).toEqual(warm)
   })
 
-  it('takes input for one process while another sleeps, and goes on with that one after the first has ended', async () => {
-    const { step } = await job(`(module ${PRELUDE} ${CALLS}
+  it('takes input for one process while another sleeps in the background, and goes on with that one after the first has ended', async () => {
+    const { step } = await job(`(module (import "wasi_ext" "setpgid" (func $setpgid (param i32 i32) (result i32))) ${PRELUDE} ${CALLS}
       (func (export "_start")
-        (if (i32.eqz (call $dofork)) (then (call $sleep (i32.const 50)) (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (call $exit (i32.const 3))))
+        (if (i32.eqz (call $dofork)) (then (drop (call $setpgid (i32.const 0) (i32.const 0))) (call $sleep (i32.const 50)) (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (call $exit (i32.const 3))))
         (call $echo) (call $echo) (call $exit (i32.const 5))))`)
     const first = await step({}, { timeMs: 1_000 })
     expect(first).toMatchObject({ status: 'suspended', waitReason: 'input', waitTimeoutMs: 50, stdout: '' })
@@ -182,9 +182,11 @@ describe('a job in steps', () => {
       (import "wasi_ext" "setpgid" (func $setpgid (param i32 i32) (result i32)))
       (import "wasi_ext" "tty_group" (func $tty (param i32 i32) (result i32)))
       (import "wasi_ext" "tty_set_group" (func $give (param i32 i32) (result i32)))
-      (import "wasi_ext" "proc_kill" (func $kill (param i32 i32) (result i32)))`
-    // As a shell does: a command in a group of its own has the terminal while it runs, and the shell has it back after
+      (import "wasi_ext" "proc_kill" (func $kill (param i32 i32) (result i32)))
+      (import "wasi_ext" "sig_catch" (func $catch (param i32 i32) (result i32)))`
+    // As a shell does: a command in a group of its own has the terminal while it runs, and the shell, which blocks SIGTTOU for that, has it back after
     const shell = await job(`(module ${imports} ${PRELUDE} ${CALLS} (func (export "_start") (local $pid i32)
+      (drop (call $catch (i32.const 0x200000) (i32.const 0)))
       (drop (call $tty (i32.const 0) (i32.const 40))) (call $num (i32.load (i32.const 40)))
       (if (i32.eqz (local.tee $pid (call $dofork))) (then (drop (call $setpgid (i32.const 0) (i32.const 0)))
         (if (i32.eqz (call $dofork)) (then (call $sleep (i32.const 60000))))
@@ -472,7 +474,8 @@ describe('signals between the processes of a job', () => {
         (if (i32.eqz (call $dofork)) (then (call $num (call $kill (i32.const 1) (i32.const 15))) (call $exit (i32.const 0))))
         (loop $on (drop (call $yield)) (br $on))))`)
     const ended = (await runAll(byChild, 400)).at(-1)!
-    expect(ended).toMatchObject({ status: 'exited', exitCode: 143, signal: 15, stdout: '00 ' })
+    // The child is hung up with the terminal's foreground, in the call by which it ends who leads the session
+    expect(ended).toMatchObject({ status: 'exited', exitCode: 143, signal: 15, stdout: '' })
     const own = await job(`(module ${PRELUDE} ${SIGNALS}
       (func (export "_start")
         ;; SIGCHLD ends nothing

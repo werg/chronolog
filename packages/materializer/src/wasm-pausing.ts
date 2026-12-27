@@ -140,6 +140,8 @@ export interface PausingOptions extends Pick<WasmInstrumentationOptions, 'allowW
 }
 /** What the host answers a call where the program may wait to have it stop there: when it goes on it asks again. No errno is negative. */
 export const CALL_STOPS = -1
+/** In `PAUSE_SLICE`: the program asks (`poll`) at the next place where it may stop, whatever fuel it has left. */
+export const LEAVES = 2n ** 63n - 1n
 
 /** What `compilePausing` makes. */
 export interface PausingProgram extends PausingCode, PausingFrames {

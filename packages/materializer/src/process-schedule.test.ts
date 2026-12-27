@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, PROCESS_WORK_PER_SECOND, ProcessSchedule, RunTime, type ProcessScheduleState } from './process-schedule.js'
+import { NEWS_CONTINUED, NEWS_STOPPED, PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, PROCESS_WORK_PER_SECOND, ProcessSchedule, RunTime, type ProcessScheduleState } from './process-schedule.js'
 
 const run = (pid: number, tid = pid) => ({ kind: 'run', pid, tid })
 const child = (s: ProcessSchedule, parent: number): number => {
@@ -217,20 +217,18 @@ describe('the schedule of a job', () => {
     }
   })
 
-  it('keeps process groups and sessions, and gives the terminal to a group of the first session', () => {
+  it('keeps process groups and sessions', () => {
     const s = new ProcessSchedule()
     s.next()
     const job = child(s, 1)
     expect(s.setpgid(job, job, job)).toBeNull()
     const part = child(s, job)
     expect([s.placeOf(part), s.members(job), s.members(1)]).toEqual([{ group: job, session: 1 }, [job, part], [1]])
-    expect(s.setTerminal(part, job)).toBeNull()
-    expect(s.terminal).toBe(job)
     expect(ProcessSchedule.restore({ ...cutAt(s, part) }).members(job)).toEqual([job, part])
-    // Nobody is in that group; a process that is not its child; one that leads a group
-    expect([s.setTerminal(part, 99), s.setpgid(part, job, part), s.setsid(job)]).toEqual(['EPERM', 'ESRCH', 'EPERM'])
+    // A process that is not its child; one that leads a group
+    expect([s.setpgid(part, job, part), s.setsid(job)]).toEqual(['ESRCH', 'EPERM'])
     expect(s.setsid(part)).toBeNull()
-    expect([s.placeOf(part), s.setTerminal(part, part), s.setpgid(1, job, part)]).toEqual([{ group: part, session: part }, 'ENOTTY', 'EPERM'])
+    expect([s.placeOf(part), s.within(1, part), s.within(part, part), s.setpgid(1, job, part)]).toEqual([{ group: part, session: part }, false, true, 'EPERM'])
   })
 
   it('starts a child in a process group, and says whom a signal is for', () => {
@@ -249,6 +247,79 @@ describe('the schedule of a job', () => {
     expect([s.targets(other, 0), s.targets(other, -1), s.targets(third, -own), s.targets(1, 99), s.targets(1, -99)]).toEqual([[third, other], [own, third], [own], null, null])
     s.end(third, exit(0))
     expect([s.targets(1, third), s.targets(1, -other), s.placeOf(third)]).toEqual([[], [other], { group: other, session: other }])
+  })
+
+  it('passes over a stopped process until it is continued, and tells its parent of both once', () => {
+    const s = new ProcessSchedule(), all = { news: NEWS_STOPPED | NEWS_CONTINUED }
+    s.next()
+    const pipe = s.pipe(1), a = child(s, 1)
+    s.read(a, pipe, 1, true)
+    s.next()
+    const b = child(s, 1)
+    // Stopped while it waits: what it waits for comes, and it stays where it is
+    expect([s.stop(a, 20), s.stop(a, 19), s.stoppedBy(a)]).toEqual([true, false, 20])
+    s.put(pipe, new Uint8Array(1))
+    s.pass(b)
+    expect([s.ready, s.contended]).toEqual([[1, b], true])
+    expect(s.next()).toEqual(run(1))
+    // Who does not ask for the news does not get it, nor does one who asks for another kind
+    expect([s.firstToTell(1), s.firstToTell(1, { news: NEWS_CONTINUED }), s.firstToTell(1, all)]).toEqual([-1, -1, a])
+    expect([s.reap(1, a, false, all), s.reap(1, a, false, all), s.firstToTell(1, all)]).toEqual([{ stopped: 20 }, null, -1])
+    const again = ProcessSchedule.restore(cutAt(s, 1))
+    for (const at of [s, again]) {
+      if (at === again) at.next()
+      expect(at.reap(1, a, true, all)).toBeNull()
+      expect(at.next()).toEqual(run(b))
+      // The first process hears of it; the one that was woken while it was stopped has kept its place before it
+      expect([at.continue(a), at.continue(a)]).toEqual([0, null])
+      expect(at.ready).toEqual([a, 1])
+      at.pass(b)
+      expect([at.next(), at.read(a, pipe, 1, true)!.length, at.pass(a), at.next(), at.reap(1, a, false, all)]).toEqual([run(a), 1, undefined, run(1), { continued: true }])
+    }
+  })
+
+  it('waits for the children of one process group, and for their news only where it asks', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    const own = child(s, 1)
+    s.startsIn(own, 0)
+    s.pass(own)
+    s.next()
+    const same = child(s, 1)
+    s.pass(same)
+    s.next()
+    expect([s.firstToTell(1, { group: own }), s.firstToTell(1, { group: 1 }), s.firstToTell(1, { group: 99 })]).toEqual([-1, -1, null])
+    expect(s.reap(1, -1, true, { group: 1, news: NEWS_STOPPED })).toBeNull()
+    const again = ProcessSchedule.restore(s.snapshot())
+    for (const at of [s, again]) {
+      at.stop(own, 19)
+      expect(at.waits(1)).toBe(true)
+      at.stop(same, 19)
+      expect([at.waits(1), at.ready]).toEqual([false, [1]])
+    }
+    // Only stopped ones are left with the first process, and nothing ends that
+    s.next()
+    expect(s.reap(1, own, true)).toBeNull()
+    expect([s.next(), s.contended]).toEqual([{ kind: 'deadlock' }, false])
+    // Its end leaves both without anybody who could continue them, and the job is over
+    again.next()
+    expect(again.orphaned(own)).toBe(false)
+    expect(again.end(1, exit(3))).toEqual([own])
+    expect([again.orphaned(1), again.next()]).toEqual([true, { kind: 'done', ...exit(3) }])
+  })
+
+  it('keeps the signal that ends a stopped process until it is continued', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    const a = child(s, 1)
+    s.stop(a, 19)
+    s.endsLater(a, 15)
+    s.endsLater(a, 2)
+    s.pass(a)
+    expect([s.next(), ProcessSchedule.restore(cutAt(s, 1)).continue(a), s.continue(a)]).toEqual([run(1), 2, 2])
+    s.stop(a, 19)
+    s.end(a, { exitCode: 0, signal: 9 })
+    expect([s.stoppedBy(a), s.reap(1, a, false, { news: NEWS_STOPPED })]).toEqual([0, { exitCode: 0, signal: 9 }])
   })
 
   it('goes on with the rest of a turn that the end of a step cut, before all others', () => {
@@ -442,6 +513,8 @@ describe('the schedule of a job', () => {
       { ...state, ready: [] }, { ...state, ready: [1, 1] }, { ...state, ready: [1, 2] }, { ...state, processes: [] },
       { ...state, processes: [{ ...first!, end: exit(0) }] }, { ...state, pipes: [] }, { ...state, nextPipe: 1 },
       { ...state, processes: [{ ...first!, ends: [] }] }, { ...state, waiting: [1] },
+      { ...state, processes: [{ ...first!, stopped: 9 }] }, { ...state, processes: [{ ...first!, ending: 15 }] },
+      { ...state, processes: [{ ...first!, news: NEWS_STOPPED }] }, { ...state, processes: [{ ...first!, stopped: 19, news: NEWS_CONTINUED }] },
       { ...state, processes: [{ ...first!, threads: [{ tid: 1, wait: null }] }] }, { ...state, nextPid: 3, processes: [{ ...first!, threads: [{ tid: 2, wait: null }] }] },
     ]) expect(() => ProcessSchedule.restore(bad)).toThrow('PROCESS_SCHEDULE_STATE_INVALID')
   })

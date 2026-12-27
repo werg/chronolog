@@ -19,7 +19,7 @@ import { placesOf, placesWithin } from './wasm-call-places.js'
 import { DYNAMIC_LINK_FUNCTIONS } from './wasm-dynamic-linking.js'
 import { canPause, pausable } from './wasm-paused-reads.js'
 import { WasmModuleRejectedError } from './wasm-reader.js'
-import { CALL_STOPS, emitPausingPart, PAUSE_MODULE, PAUSE_SLICE, type PausingPart, type PausingWork } from './wasm-pausing.js'
+import { CALL_STOPS, emitPausingPart, LEAVES, PAUSE_MODULE, PAUSE_SLICE, type PausingPart, type PausingWork } from './wasm-pausing.js'
 import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals } from './wasm-stoppable-calls.js'
 
 /** Bytes of a program's memory, and where they lie. */
@@ -47,8 +47,8 @@ type ToWorker =
   /** Functions of a program to emit, while it has no process. */
   | { readonly t: 'emit'; readonly work: PausingWork }
 
-/** The fuel a call cost. `turn`: the process waited there, and after `before` of it began a new turn. */
-export interface AwayCharge { readonly before: bigint; readonly turn: boolean; readonly after: bigint }
+/** The fuel a call cost. `turn`: the process waited there, and after `before` of it began a new turn. `leaves`: the call has stopped it, and its turn is over at the next place where it may stop. */
+export interface AwayCharge { readonly before: bigint; readonly turn: boolean; readonly after: bigint; readonly leaves: boolean }
 
 /** How many turns a worker may be ahead before it waits for the scheduler. */
 const TURNS_AHEAD = 32
@@ -325,7 +325,7 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
     const { module } = entry
     const global = (name: string): WebAssembly.Global => exports[name] as WebAssembly.Global
     const size = (): number => memory.buffer.byteLength
-    let mark = fuel, turns = 0, home = false
+    let mark = fuel, turns = 0, home = false, leaves = false
     /** The fuel used since it was last asked. */
     const used = (): bigint => {
       const now = global(WASM_FUEL_GLOBAL_EXPORT).value as bigint, spent = mark - now
@@ -334,6 +334,7 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
     }
     const beginTurn = (): void => {
       const left = global(WASM_FUEL_GLOBAL_EXPORT).value as bigint, turn = BigInt(PROCESS_TURN_FUEL)
+      leaves = false
       global(PAUSE_SLICE).value = left > turn ? left - turn : -1n
     }
     const ask = (message: FromWorker): Promise<ToWorker> => new Promise(resolve => {
@@ -347,17 +348,18 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
       turns = 0
       const bytes = new Uint8Array(memory.buffer)
       for (const [at, changed] of reply.memory) bytes.set(changed, at)
-      const { before, turn, after } = reply.charged, counter = global(WASM_FUEL_GLOBAL_EXPORT)
+      const { before, turn, after, leaves: leaving } = reply.charged, counter = global(WASM_FUEL_GLOBAL_EXPORT)
       counter.value = mark -= before
       if (turn) beginTurn()
       counter.value = mark -= after
+      if (leaving) { leaves = true; global(PAUSE_SLICE).value = LEAVES }
       return reply.result
     }
     const poll = async (): Promise<number> => {
       if (home) return -1
       const stops = (global(WASM_FUEL_GLOBAL_EXPORT).value as bigint) <= (global(PAUSE_SLICE).value as bigint)
       if (!stops) return 0
-      const waits = ++turns % TURNS_AHEAD === 0, message: AwayMessage = { t: 'cut', waits, used: used(), size: size() }
+      const waits = ++turns % TURNS_AHEAD === 0 || leaves, message: AwayMessage = { t: 'cut', waits, used: used(), size: size() }
       if (!waits) post(message)
       else if ((await ask(message)).t !== 'answer') throw new EndedError()
       beginTurn()

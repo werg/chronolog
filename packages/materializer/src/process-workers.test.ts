@@ -219,6 +219,19 @@ describe('processes in workers', () => {
     expect(there.lost).toBe(0)
   })
 
+  it('a process that computes in a worker is stopped where it would be here, by another or by itself, and goes on', async () => {
+    const calls = (pid: string, ...how: string[]) => how.map(does => does === 'wait' ? `(call $ok (call $waitpid ${pid} (i32.const 28) (i32.const 2)))` : `(call $ok (call $kill ${pid} (i32.const ${does === 'stop' ? 19 : 18})))`).join(' ')
+    const other = program({ then: calls('(i32.const 4)', 'stop', 'wait', 'goes') })
+    const itself = program({ ends: `${calls('(i32.add (local.get $i) (i32.const 1))', 'stop')} (call $work (local.get $i) (local.get $log))`, then: [2, 3, 4].map(pid => calls(`(i32.const ${pid})`, 'wait', 'goes')).join(' ') })
+    for (const [bytes, rounds] of [[other, 4], [itself, 8]] as const) {
+      const here = await run(bytes), there = await run(bytes, workers())
+      expect((here.result.output as { stderr: string }).stderr.match(/^D/gmu)).toHaveLength(rounds)
+      expect(there.result).toEqual(here.result)
+      expect(there.away).toBeGreaterThan(1)
+      expect(there.lost).toBe(0)
+    }
+  })
+
   it('a wait with a time limit runs out at the same fuel with and without workers', async () => {
     // The first sleeps 100 ms beside children that compute longer, then kills the last
     const sleep = `(memory.fill (i32.const 700) (i32.const 0) (i32.const 48)) (i32.store (i32.const 716) (i32.const 1))
