@@ -87,6 +87,20 @@ The reference refuses files over 16 MiB, and so does this.
 
 **In the open.** `grants` lists the programs that a run may start, by the hash of their bytes. The verifier has these modules, lowers all of them itself into one list of lines, and tells the system for each: its hash, its first line, its pages, and what the reference asks of it (whether its segments fit, whether it has a start, whether it can stop inside of a call, or that the rules reject it). No byte of a module is hashed inside of the proof. A program that the rules reject has no lines. The run's name then says `module_rejected`, or whatever the parent does with that.
 
+**What the system is told of a module** (`Facts` in `seal/system`, `known` in `src/stated.rs`). Cells of 8 bytes. Cell 0 has the number of places in its lower 32 bits. Place *i*, from 0 on, begins at cell (*i* + 1) · 2^20 and is the module with the number *i* + 1, whether or not it has lines. The program that the run begins with has place 0. Nothing in a place says its number, so what stands there is the same wherever the module is.
+
+| Cells | What |
+|---|---|
+| 4 | the module's hash |
+| 1 | flags: 0 the rules admit it, 1 its segments fit, 2 it has a start, 3 it can't stop inside of a call when it comes first, 4 the same as a child, 5 it exports its memory, 6 it has a memory, 7 its lines are there, 8 it exports `wasi_thread_start`, 9 it is a library |
+| 2 | pages of memory, at first and at most |
+| 3 | its first line, its first frame, and the line where a thread begins, each without the module's number |
+| 1 | the table that it shares with libraries, plus one |
+| 1 and more | imports: how many, and for each its module, its name and how many parameters it has |
+| 1 and more | how many bytes follow for the linker, and those |
+
+A text is its length in bytes and then whole cells. A module that the rules reject has zeros in the eight cells after its hash, and a library has only flag 9 there. A place of nothing but zeros is one for a module that nobody has.
+
 **Hidden.** A hidden program today is a file with one commitment, and a translation shows once that it comes from a module. Here the file has all programs of the run, and the translation compiles the whole set. A set is translated once and serves all runs that may start these programs. The commitment says nothing of how many there are.
 
 **How much a proof can hold.** The numbers of lines have room for about 15 million. The CPython of the sandbox (3.13, without the newer exceptions) is 1,025,000 lines, and the system 305,000. A proof puts all lines into a table, whether they ran or not, so for short runs of large programs the table costs more than the run. It could be shared by all runs of a program, by committing to it once. That is a matter of its own. Programs with WebAssembly's exceptions are refused by the rules of the reference itself.
