@@ -363,7 +363,9 @@ gated by `packages/verify/src/receipt-verifier-pins.test.ts`):
   recursive guest supporting both N-to-1 batch aggregation (`CHBA` -> `chronolog-wasi-process-batch/v1`,
   adopted natively by `DerivationTable` with 1 STARK check per batch) and recursive multi-quantum
   resident process chains (`CHCH` -> `chronolog-wasi-process-chain/v1`, enforcing contiguous
-  `ramRoot_0 -> … -> ramRoot_k` and `checkpointRoot_0 -> … -> checkpointRoot_k` continuity).
+  `ramRoot_0 -> … -> ramRoot_k` and `checkpointRoot_0 -> … -> checkpointRoot_k` continuity). A chain
+  names what each step was given (`inputDigests`) and how much each could take (`maxStepFuel`), since
+  the state at the end follows only from both.
 - **`wasi-sp1-compiler`** (`proofs/wasi/sp1/guest-compiler`, pinned `WASI_SP1_COMPILER_VK`):
   proof-carrying Mode B compiler guest (`CHCO` -> `chronolog-wasi-sp1-compile/v1`) running the
   `#![no_std]` Wasm → RV64IM compiler and ELF stamper inside SP1 to cryptographically attest
@@ -594,9 +596,10 @@ Measured with earlier guests, whose instruction counts were up to 13% lower.
   into `wasi-sp1-aggregator` (`chain-aot-3`: 542k–587k total insns/step vs 809k–873k in the IR
   quantum guest, ~1.9x faster on `wat/float.wasm`). `ContinuationChain.advanceFromSp1Chain` advances
   a `ContinuationChain` frontier directly from a verified `WasiProcessChainProof`. Whether the program has ended is read from the
-  last checkpoint (`endCheckpoint`), whose root the proof names. Steps count only by the pinned `WASI_SP1_QUANTUM_VK`, unless `trustedStepVks` names others.
+  last checkpoint (`endCheckpoint`), whose root the proof names. The steps have to be as large as the definition's `quantumWork`
+  and to have had the input that the caller gives (`stdin`, default: none); a definition with `inputs` has no SP1 chain. Steps count only by the pinned `WASI_SP1_QUANTUM_VK`, unless `trustedStepVks` names others.
 - **On-log plumbing & opt-in orchestration**: `DerivationClaimIndex` auto-ingests
-  `chronolog-wasi-process-proof/v3`, `chronolog-wasi-process-batch-proof/v1`,
+  `chronolog-wasi-process-proof/v3`, `chronolog-wasi-process-batch-proof/v2`,
   `chronolog-wasi-sp1-vk/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
   `chronolog-wasi-process-chain-proof/v1`; `DerivationTable` prefetches missing proof/compile blob
   DAGs and drive Prolly nodes from cold CAS; `LogSession` and `PastReads` filter words on builds
