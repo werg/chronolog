@@ -15,7 +15,8 @@
 use crate::cas::{blob_dag_hash, cas_ref};
 use crate::host::{Executable, Limits, UserAnswer};
 use crate::json::Json;
-use crate::vfs::{CasNode, DriveWitness, VfsEntry};
+use crate::content::CasNode;
+use crate::vfs::{DriveWitness, VfsEntry};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -162,10 +163,10 @@ impl Invocation {
         if entries.is_empty() { Vec::new() } else { obj(entries).canonical_string().into_bytes() }
     }
 
-    /// Wire encoding of the private guest input: `CWPI5`, then length-prefixed fields.
+    /// Wire encoding of the private guest input: `CWPI6`, then length-prefixed fields.
     pub fn encode(&self, module: &[u8]) -> Vec<u8> {
         let mut w = Wire(Vec::with_capacity(256 + module.len() + self.stdin.len()));
-        w.raw(b"CWPI5");
+        w.raw(b"CWPI6");
         w.bytes(module);
         w.strs(&self.args);
         w.pairs(&self.env);
@@ -204,8 +205,10 @@ impl Invocation {
                     }
                     w.opt_str(&e.page_root);
                     w.opt_int(e.page_size);
+                    w.opt_str(&e.blob);
                     w.opt_str(&e.target);
                     w.opt_int(e.updated_at_ms);
+                    w.opt_str(&e.mtime_ns);
                 }
             }
         }
@@ -215,7 +218,8 @@ impl Invocation {
             w.strs(names);
         }
         w.u32(self.drive.nodes.len() as u32);
-        for node in self.drive.nodes.values() {
+        for (hash, node) in self.drive.nodes.iter() {
+            w.raw(hash);
             w.bytes(&node.bytes);
             w.u32(node.links.len() as u32);
             for l in &node.links {
@@ -263,7 +267,7 @@ impl Invocation {
     /// The same of bytes that an invocation begins, with those that follow it.
     pub fn decode_first(bytes: &[u8]) -> Option<(Invocation, Vec<u8>, &[u8])> {
         let mut r = WireReader { b: bytes, p: 0 };
-        if r.take(5)? != b"CWPI5" {
+        if r.take(5)? != b"CWPI6" {
             return None;
         }
         let module = r.bytes()?.to_vec();
@@ -295,8 +299,10 @@ impl Invocation {
                     size: r.opt_int()?,
                     page_root: r.opt_str()?,
                     page_size: r.opt_int()?,
+                    blob: r.opt_str()?,
                     target: r.opt_str()?,
                     updated_at_ms: r.opt_int()?,
+                    mtime_ns: r.opt_str()?,
                 })
             } else {
                 None
@@ -308,12 +314,13 @@ impl Invocation {
             inv.drive.dirs.insert(dir, r.strs()?);
         }
         for _ in 0..r.u32()? {
+            // What the prover says: a node is hashed once the run looks at it
+            let hash = r.take(32)?.try_into().ok()?;
             let bytes = r.bytes()?.to_vec();
             let mut links = Vec::new();
             for _ in 0..r.u32()? {
                 links.push(r.take(32)?.try_into().ok()?);
             }
-            let hash = crate::cas::cas_node_hash(&bytes, &links);
             inv.drive.nodes.insert(hash, CasNode { bytes, links });
         }
         for _ in 0..r.u32()? {

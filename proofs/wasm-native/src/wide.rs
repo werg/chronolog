@@ -14,7 +14,6 @@ use std::borrow::BorrowMut;
 use binius_alloc::{Allocator, GlobalAllocator, VecLike};
 use binius_core::Word;
 use binius_field::{PackedField, Random, WideMul, field::FieldOps};
-use binius_hash::StdHashSuite;
 use binius_hash_prover::BinaryMerkleTree;
 use binius_iop::{
     basefold::{
@@ -22,7 +21,7 @@ use binius_iop::{
         verify_sumcheck_basefold,
     },
     channel::{OracleSchedule, OracleSpec},
-    fri::{FRIParams, calculate_n_test_queries},
+    fri::FRIParams,
     merkle_channel::{
         Error as MerkleError, MerkleIPVerifierChannel, TranscriptMerkleCommitment,
         VerifierMerkleTranscriptChannel,
@@ -45,22 +44,27 @@ use binius_math::{
 use binius_transcript::{ProverTranscript, VerifierTranscript, fiat_shamir::Challenger};
 use binius_utils::rand::par_rand;
 use binius_verifier::{
-    SECURITY_BITS,
-    config::{B128, StdChallenger},
+    config::B128,
 };
 use digest::Output;
 use rand::{CryptoRng, rngs::StdRng};
 use rayon::prelude::*;
 
-use crate::Error;
+use crate::{
+    Error,
+    drawn::{Drawn, Suite, n_queries},
+};
 
 /// How many lanes there are, as a power of two. Beside them is the mask.
 pub const LOG_LANES: usize = 4;
 pub const LANES: usize = 1 << LOG_LANES;
+/// A leaf: the lanes, the mask, and a salt.
+const LEAF: usize = LANES + 2;
 
-type Digest = Output<<StdHashSuite as binius_hash::HashSuite>::LeafHash>;
+type LeafHash = <Suite as binius_hash::HashSuite>::LeafHash;
+type Digest = Output<LeafHash>;
 type Tree<A> = BinaryMerkleTree<Digest, A>;
-type Hasher<A> = BinaryMerkleTreeProver<B128, StdHashSuite, A>;
+type Hasher<A> = BinaryMerkleTreeProver<B128, Suite, A>;
 
 /// Where the tables lie, and how the polynomial is opened that they come down to.
 pub struct Shape {
@@ -89,7 +93,7 @@ impl Shape {
     pub fn new(lens: Vec<usize>, pins: Vec<(usize, usize)>, log_inverse_rate: usize) -> Self {
         assert_eq!(lens.len(), pins.len());
         let (pins, begins): (Vec<usize>, Vec<usize>) = pins.into_iter().unzip();
-        let queries = calculate_n_test_queries(SECURITY_BITS, log_inverse_rate);
+        let queries = n_queries(log_inverse_rate);
         let specs = lens.iter().map(|len| OracleSpec {
             len: *len,
             is_zk: true,
@@ -98,7 +102,7 @@ impl Shape {
         // A row of the pad for each query
         let layout = layout_rounds(&schedule, queries << LOG_LANES).remove(0);
         let log_rows = layout.log_len - LOG_LANES;
-        let scheme = BinaryMerkleTreeScheme::<B128, StdHashSuite>::new();
+        let scheme = BinaryMerkleTreeScheme::<B128, Suite>::new();
         // The steps that upstream finds best for a mask beside its message are so for one codeword as well
         let like = OracleSpec {
             len: 1 << log_rows,
@@ -175,7 +179,7 @@ impl Shape {
     pub fn commit<P, A, N>(
         &self,
         tables: &[FieldSlice<'_, P>],
-        transcript: &mut ProverTranscript<StdChallenger>,
+        transcript: &mut ProverTranscript<Drawn>,
         ntt: &N,
         mut rng: impl CryptoRng,
         alloc: &A,
@@ -232,19 +236,23 @@ impl Shape {
         let mask_code = encode_interleaved(&self.fri, 0, ntt, mask.as_view(), alloc);
 
         let masks = mask_code.as_view();
+        let salts: Vec<B128> = (0..1usize << code.log_len())
+            .map(|_| B128::random(&mut rng))
+            .collect();
         let leaves = lanes
             .as_ref()
             .par_chunks(row)
             .enumerate()
-            .map(|(i, leaf)| P::iter_slice(leaf).chain([masks.get(i)]));
+            .map(|(i, leaf)| P::iter_slice(leaf).chain([masks.get(i), salts[i]]));
         let hasher = Hasher::with_allocator(*alloc);
-        let (commitment, tree) = hasher.commit_iterated(leaves, LANES + 1);
+        let (commitment, tree) = hasher.commit_iterated(leaves, LEAF);
         transcript.message().write(&commitment.root);
         Committed {
             array,
             mask,
             lanes,
             mask_code,
+            salts,
             tree,
         }
     }
@@ -301,7 +309,7 @@ impl Shape {
         C: MerkleIPVerifierChannel<B128>,
     {
         let depth = self.fri.rs_code().log_len();
-        Ok(channel.recv_merkle_commitment(LANES + 1, depth)?)
+        Ok(channel.recv_merkle_commitment(LEAF, depth)?)
     }
 
     /// That what is committed comes down to `at`. In the open.
@@ -343,12 +351,12 @@ impl Shape {
 
 /// A proof's own bytes, as what a check reads.
 pub fn hashes(
-    transcript: &mut VerifierTranscript<StdChallenger>,
+    transcript: &mut VerifierTranscript<Drawn>,
 ) -> VerifierMerkleTranscriptChannel<
-    &mut VerifierTranscript<StdChallenger>,
-    StdChallenger,
+    &mut VerifierTranscript<Drawn>,
+    Drawn,
     B128,
-    StdHashSuite,
+    Suite,
 > {
     VerifierMerkleTranscriptChannel::new(transcript)
 }
@@ -356,7 +364,7 @@ pub fn hashes(
 pub trait KnownRoots: MerkleIPVerifierChannel<B128> {
     fn known_root(&mut self, root: Root, leaf_size: usize, depth: usize) -> Self::Commitment;
 }
-impl<T, C> KnownRoots for VerifierMerkleTranscriptChannel<T, C, B128, StdHashSuite>
+impl<T, C> KnownRoots for VerifierMerkleTranscriptChannel<T, C, B128, Suite>
 where
     T: BorrowMut<VerifierTranscript<C>>,
     C: Challenger,
@@ -430,6 +438,9 @@ pub struct Committed<P: PackedField<Scalar = B128>, A: Allocator> {
     mask: FieldVec<P, A>,
     lanes: FieldVec<P, A>,
     mask_code: FieldVec<P, A>,
+    /// One random number in each leaf, hashed and never opened into anything: without it whoever guesses the tables could check the guess against the hash of a leaf beside an opened one, whose
+    /// lanes and mask follow from the guess and the codeword that is opened there.
+    salts: Vec<B128>,
     tree: Tree<A>,
 }
 
@@ -480,7 +491,7 @@ where
         shape: &Shape,
         pinned: Option<&Pinned<P>>,
         at: &At<B128>,
-        transcript: &mut ProverTranscript<StdChallenger>,
+        transcript: &mut ProverTranscript<Drawn>,
         ntt: &N,
         alloc: &A,
     ) where
@@ -544,16 +555,16 @@ pub enum Of<T, O> {
 
 /// Proves BaseFold's part, and opens the leaves of the tables where it reads the codeword that they come down to.
 struct Opening<'a, P: PackedField<Scalar = B128>, A: Allocator> {
-    transcript: &'a mut ProverTranscript<StdChallenger>,
+    transcript: &'a mut ProverTranscript<Drawn>,
     tables: &'a Committed<P, A>,
     pinned: Option<&'a Pinned<P>>,
     alloc: &'a A,
 }
 type Hashes<'t, A> = ProverMerkleTranscriptChannel<
-    &'t mut ProverTranscript<StdChallenger>,
-    StdChallenger,
+    &'t mut ProverTranscript<Drawn>,
+    Drawn,
     B128,
-    StdHashSuite,
+    Suite,
     A,
 >;
 impl<P: PackedField<Scalar = B128>, A: Allocator> Opening<'_, P, A> {
@@ -617,7 +628,8 @@ impl<P: PackedField<Scalar = B128>, A: Allocator> MerkleIPProverChannel<B128>
         for index in indices {
             let index = index.as_u64() as usize;
             let leaf = tables.lanes.chunk(LOG_LANES, index);
-            advice.write_scalar_iter(leaf.iter_scalars().chain([tables.mask_code.get(index)]));
+            let (mask, salt) = (tables.mask_code.get(index), tables.salts[index]);
+            advice.write_scalar_iter(leaf.iter_scalars().chain([mask, salt]));
             hasher.prove_opening(&tables.tree, layer, index, &mut advice);
         }
         let Some(p) = self.pinned else { return };
@@ -716,7 +728,7 @@ impl<C: MerkleIPVerifierChannel<B128>> MerkleIPVerifierChannel<B128> for Folding
                 };
                 let leaves = self.inner.recv_openings(tables, indices)?;
                 let mut together: Vec<_> = leaves
-                    .chunks(LANES + 1)
+                    .chunks(LEAF)
                     .map(|leaf| leaf[LANES].clone() + sum(&leaf[..LANES], &self.weights))
                     .collect();
                 if let Some(pinned) = pinned {
@@ -748,7 +760,8 @@ mod tests {
         multilinear::evaluate::evaluate,
         ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
     };
-    use rand::{SeedableRng, rng};
+    use binius_hash::hash_serialize;
+    use rand::{SeedableRng, rng, rngs::StdRng};
 
     use super::*;
     use crate::system::Packed;
@@ -771,7 +784,7 @@ mod tests {
         let views: Vec<_> = tables.iter().map(|t| t.as_view()).collect();
         let ntt =
             NeighborsLastMultiThread::new(GaoMateerPreExpanded::generate(shape.log_domain()), 1);
-        let mut transcript = ProverTranscript::new(StdChallenger::default());
+        let mut transcript = ProverTranscript::new(Drawn::default());
         let mut committed = shape.commit(&views, &mut transcript, &ntt, &mut rng, &&pool);
         // Each table is where the shape says
         for (i, (table, len)) in tables.iter().zip(lens).enumerate() {
@@ -798,7 +811,7 @@ mod tests {
         change(&mut committed, &mut at);
         committed.open(&shape, None, &at, &mut transcript, &ntt, &&pool);
         let mut transcript =
-            VerifierTranscript::new(StdChallenger::default(), transcript.finalize());
+            VerifierTranscript::new(Drawn::default(), transcript.finalize());
         let commitment = shape.receive(&mut hashes(&mut transcript)).unwrap();
         let opened = shape.verify(commitment, None, &at, &mut hashes(&mut transcript));
         opened.is_ok() && transcript.finalize().is_ok()
@@ -808,6 +821,31 @@ mod tests {
     fn what_was_committed_opens() {
         for lens in [&[128][..], &[5000, 300, 4096, 130], &[1 << 14; 3]] {
             assert!(opens(lens, |_, _| ()));
+        }
+    }
+
+    /// Whoever knows the tables and the mask's codeword at a leaf (from the codeword that is opened beside it) can't tell from the leaf's hash whether they are right.
+    #[test]
+    fn a_leaf_beside_an_opened_one_tells_nothing() {
+        let lens = [5000, 300];
+        let shape = Shape::new(lens.to_vec(), vec![(0, 0); 2], 1);
+        let tables: Vec<FieldBuffer<B128>> = lens
+            .iter()
+            .map(|n| FieldBuffer::from_values(&vec![B128::new(7); n.next_power_of_two()]))
+            .collect();
+        let views: Vec<_> = tables.iter().map(|t| t.as_view()).collect();
+        let ntt = NeighborsLastMultiThread::new(GaoMateerPreExpanded::generate(shape.log_domain()), 1);
+        let mut transcript = ProverTranscript::new(Drawn::default());
+        let all = shape.commit(&views, &mut transcript, &ntt, StdRng::seed_from_u64(1), &GlobalAllocator);
+        let hasher = Hasher::with_allocator(GlobalAllocator);
+        let leaves = hasher.layer(&all.tree, all.tree.log_len);
+        for i in [0, 1, 77] {
+            let lanes = all.lanes.chunk(LOG_LANES, i);
+            let known: Vec<B128> = lanes.iter_scalars().chain([all.mask_code.get(i)]).collect();
+            let guess = hash_serialize::<B128, LeafHash>(&known).unwrap();
+            assert_ne!(guess, leaves[i]);
+            let salted = [known, vec![all.salts[i]]].concat();
+            assert_eq!(hash_serialize::<B128, LeafHash>(&salted).unwrap(), leaves[i]);
         }
     }
 

@@ -1,6 +1,6 @@
 # Proofs of WebAssembly as WebAssembly (prototype)
 
-Status: a prototype in `proofs/wasm-native`. **Nothing in Chronolog accepts its proofs.** Proofs that a log takes are those of [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md).
+Status: a prototype in `proofs/wasm-native`. **Nothing in Chronolog accepts its proofs.** Proofs that a log takes are those of [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md). How several proofs become one: [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 
 Today a run is proved by an interpreter (or a translated program) that itself runs on a RISC-V machine. Every WebAssembly instruction then costs many instructions of that machine. Here the instructions of WebAssembly are what is proved. The proof uses hashes and binary fields only, so a quantum computer doesn't break it.
 
@@ -19,7 +19,7 @@ With both, a name is about a real module, though nobody but the prover knows whi
 
 A run may also trap, run out of fuel, or have too many calls in each other. Its name then says which of these it was and all that it had cost (its limit, if the fuel ran out in an instruction or a call), and has no output, as by the reference. How much of the fuel was for instructions only an exit says.
 
-What has no proof yet is refused, and never proved differently: floating point, vectors, instructions that change a table, and every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
+What has no proof yet is refused, and never proved differently: vectors, instructions that change a table, and every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
 Still missing before it can stand where the others do:
 
@@ -45,11 +45,14 @@ Still missing before it can stand where the others do:
 - **Shards.** The array of a shard, with the random rows that hide what queries see, fills a power of two. A run too large for the prover's memory is spread over several proofs of the same kind. The bus connects them all, so any row can be in any shard. First all shards are committed to, then the numbers for the products are drawn from all of these commitments, and then each is proved by itself. A shard shows only how its own two products differ, and all of these together must come out even. Random numbers that each shard sends to the next hide that. In 7 shards `private-notes` takes 0.5 GB of memory instead of 1.4, but twice as long, and 1.1 MB for each shard.
 - **Hiding.** The prover hides each number that it says under a random one, the tables are masked, and a small proof (Iron Spartan, of Binius64) shows that the check would accept what is hidden. What
   follows from the program and from what is shown is computed outside of that proof, so it doesn't grow with the program.
+- **Floating point** (`float.rs`, and `lower/src/float.rs`). Two chips: one for sums, which also changes between `f32` and `f64`, and one for products, quotients and roots. A row takes any two numbers and gives the reference's bits: rounded to the nearest and to even, subnormal numbers, infinities and the canonical NaN included. The prover brings along how far a fraction is moved, a quotient, a root and the like, and constraints leave one choice for each. All else is lines for whole numbers around these two: comparisons, `min`, `max`, roundings, and conversions from and to whole numbers. Both tables are in every hiding proof, in room that its class has anyway. Upstream's circuits for `f64.add` and `f64.mul` (Binius64 at `bd4114b`) aren't used: they give wrong bits for some subnormal numbers and for some sums whose rounding hangs on the bits in the middle of what is cut off.
 - **Fuel** is a line's cost times how often it was read, added up over the program and not over the steps.
 - **Depth** is where a frame lies: one that is too deep lies outside of the space of slots.
 - **Ends without an exit.** Most traps are branches like any other: the program compares what the trap depends on, and goes to a line that writes down how it ended. Two kinds have rows of their own, so that they cost nothing where they don't happen. An access beyond the memory has no cells and so no row of the usual kind; its own row shows that the last byte lies beyond the pages that there are. A call that is too deep has no frame; its row shows that. Both are only for lines that the lowering has marked, so that nobody can use them for our own copying loops or for calls of the system.
 - **No fuel left.** A run can be stopped anywhere, and the closing module then takes it only if it had cost more than its limit by that point. Fuel only grows, so the rules had ended it there or before, and where exactly shows in nothing that the name says. As by the reference, a trap with no fuel left is an end of the fuel.
 - **`memory.init`.** The bytes of such a segment lie behind the program's tables, and a global says how many it still has: none after `data.drop`.
+
+- **Large functions** (`lower/src/slots.rs`). A line names a slot with 12 bits. In a function with more values than that, values that live within one block share slots; all others keep one for themselves. A function that fits is lowered as if this weren't there.
 
 ## Checks
 
@@ -57,10 +60,12 @@ Still missing before it can stand where the others do:
 
 - `tests/reference.rs`: every integer instruction with awkward operands, memory at every offset and size, growth, tables, branches and calls, and two of the sealed programs give the same output, exit code and fuel as the reference interpreter, and have a proof that holds.
 - `tests/ends.rs`: traps of every kind, at the last byte that is there and at the next one, calls at the greatest depth and one deeper, and four programs with every amount of fuel from none to more than enough have the reference's names. Proofs of a trap, of the end of the fuel and of too many calls hold, also of a hidden program, and look like that of an exit. Rows of an end that didn't come don't pass, nor does fuel of instructions that is said to be of calls, or the other way round.
+- `tests/floats.rs`: every instruction of floating point, with awkward operands and with random ones, also such whose rounding hangs on a single bit at any place, gives the reference's bits; conversions trap where it does; and proofs hold for these results, of a hidden program too, and for no other result, width, rounding or NaN. `tests/float.rs` does the same with single rows, by many more operands, and has a search for ways around the constraints: it changes something that the prover brings along and then whatever else breaks fewer of them. Both print the seed of what is random (`SEED`).
 - `tests/stated.rs`: a run has the name that the other provers give it, also with refused input, with just enough fuel and in too little memory. A proof holds for its name and for no other. A list of arguments that nobody can give has no proof. Hidden programs: the translation gives the commitment that native code gives, and a line, a cell or an end that the file doesn't have breaks the proof.
+- `tests/slots.rs`: random functions with many locals, deep stacks, calls, branches and loops end as by the reference, with shared slots and without; functions too large to do without them have a proof. In builds with debug assertions a second, independent check follows every value from where it is written to where it is read.
 - `src/sizes.rs`: every class commits to just as much as it says, and has room for the rows. In `tests/stated.rs`, proofs of two runs that did different things have the same sizes and lengths.
 - `src/wide.rs`: what was committed opens. Another array, other leaves, another point, other weights or another value don't.
-- `examples/rows.rs` proves nothing and says how many rows of each kind a run and its translation have.
+- `examples/count` proves nothing by itself and says how many rows, words and tuples of each kind a run and its translation have, and how much of them is padding. With `PROVE=1` and `WASM_NATIVE_TIMES=1` it gives the time of each phase and the memory. Counts don't depend on what else the computer does.
 - `tests/cheats.rs`, `tests/bus.rs`: rows that a prover could make up, open and hiding.
 
 An independent reading of the code (2026-12-27) and our own found seven ways to prove something false, all closed: a cell with two histories, the end of a space used as a cell, random numbers that didn't depend on what is claimed, impossible lists of arguments, calls without a memory, a table's segment that reaches into the next table, and calls known only by half of their name. Each has a test, but for the last, which the compiler refuses before. A second reading the same day, of the lowering, the bus, the shards, hidden programs and the commitment, found two more, both in tables: an entry that a later segment takes back could still be called, and with more than 65,535 shapes of functions one passed for another. Nobody but us has read the wrapper that hides, the commitment, the rounds of SHA-256, shards and hidden programs.
@@ -82,6 +87,18 @@ These are from before a hidden program's file was hashed with BLAKE3. That took 
 They are also from before sizes were hidden. That makes the proof of `private-balance` take about 1.3 times as long, and that of `private-notes` about 1.9 times, because it needs the next class. Of 9 programs that we measured, 7 need no larger array than before. Loops that do one thing only need up to four times as large a one.
 
 The three tables for ends without an exit are in every proof, so that nobody sees whether they were used. They add 9 KB. In 5 runs each the median for `private-balance` went from 0.93 to 0.98 s, and for `private-notes` the difference was within the noise (3.9 and 3.8 s).
+
+Floating point: 131,072 of each in a hiding proof (`examples/float.rs`), the best of three, with 8 threads on the ARM server. Its load was 30 to 45 on 20 cores, so these are rough. Seconds are those of all cores together, less what the loop takes without them.
+
+| Instruction | Rows for each | Core seconds | Core seconds for a million |
+| --- | --- | --- | --- |
+| `i64.add`, `i64.mul` | 1 | 2.3, 4.9 | 17, 37 |
+| `f64.add`, `f32.add` | 1 | 6.6 | 51 |
+| `f64.mul`, `f64.div`, `f64.sqrt` | 1 | 9.2 to 9.7 | 70 to 74 |
+| `f64.lt` | 12 | 36 | 277 |
+| `f64.floor` | 12 | 62 | 471 |
+
+The array is a power of two: that of `f64.floor` is twice as large as that of `f64.lt`. The other instructions take 1 to 3 rows (`abs`, `neg`, `copysign`, changes of width), 4 or 7 (from whole numbers of 32 and of 64 bits), 7 (`eq`, `ne`), 9 (`nearest`) and 12 to 16 (`min`, `max`, `ceil`, `trunc`, the other comparisons, to whole numbers). For a hidden `private-balance`, which has no floating point, the two tables add 118 KB to a proof of 1.28 MB; a difference in time was within the noise (8.6 to 8.9 core seconds with them, 8.5 to 9.0 without).
 
 A translation is proved once for a program. With upstream's commitment and 3 cores of the ARM server, that of `private-balance` took 500 s (11 shards, 13.3 MB together, 12.7 GB of memory) and that of `private-notes` 628 s (14 shards, 16.9 MB, 13.1 GB). They are checked in 0.7 and 1.0 s. With our commitment and hidden sizes the laptop takes 54 s for the first (14 shards, 18.2 MB, 4.2 GB) and 60 s for the second (20 shards, 26.1 MB, 4.8 GB), and checks each in about 0.5 s.
 

@@ -1,0 +1,103 @@
+;; Looks at the paths it is told, each after a letter that says how: s what it is (kind, size, inode), t its time, l what the directory
+;; holds (each name with its kind and inode), r its content, e the last eight bytes, w whether it can be written.
+;; A line each, which begins with the errno.
+(module
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_seek" (func $seek (param i32 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_readdir" (func $readdir (param i32 i32 i32 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 3 3)
+  (func $out (param $at i32) (param $len i32)
+    (i32.store (i32.const 0) (local.get $at)) (i32.store (i32.const 4) (local.get $len))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+  (func $char (param $c i32)
+    (i32.store8 (i32.const 32) (local.get $c)) (call $out (i32.const 32) (i32.const 1)))
+  (func $num (param $n i64)
+    (local $at i32)
+    (local.set $at (i32.const 96))
+    (loop $more
+      (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+      (i32.store8 (local.get $at) (i32.add (i32.const 48) (i32.wrap_i64 (i64.rem_u (local.get $n) (i64.const 10)))))
+      (local.set $n (i64.div_u (local.get $n) (i64.const 10)))
+      (br_if $more (i64.ne (local.get $n) (i64.const 0))))
+    (call $out (local.get $at) (i32.sub (i32.const 96) (local.get $at)))
+    (call $char (i32.const 32)))
+  ;; the errno of opening the path with these rights, said; its descriptor is at 16
+  (func $opened (param $path i32) (param $len i32) (param $rights i64) (result i32)
+    (local $rc i32)
+    (local.set $rc (call $open (i32.const 3) (i32.const 1) (local.get $path) (local.get $len) (i32.const 0) (local.get $rights) (i64.const 0) (i32.const 0) (i32.const 16)))
+    (call $num (i64.extend_i32_u (local.get $rc)))
+    (local.get $rc))
+  (func $list (param $path i32) (param $len i32)
+    (local $cookie i64) (local $used i32) (local $at i32) (local $name i32)
+    (if (call $opened (local.get $path) (local.get $len) (i64.const 0x4000)) (then (return)))
+    (loop $more
+      (if (call $readdir (i32.load (i32.const 16)) (i32.const 65536) (i32.const 512) (local.get $cookie) (i32.const 20)) (then (return)))
+      (local.set $used (i32.load (i32.const 20))) (local.set $at (i32.const 0))
+      (block $cut
+        (loop $entry
+          (br_if $cut (i32.gt_u (i32.add (local.get $at) (i32.const 24)) (local.get $used)))
+          (local.set $name (i32.load (i32.add (i32.const 65552) (local.get $at))))
+          (br_if $cut (i32.gt_u (i32.add (i32.add (local.get $at) (i32.const 24)) (local.get $name)) (local.get $used)))
+          (call $out (i32.add (i32.const 65560) (local.get $at)) (local.get $name)) (call $char (i32.const 32))
+          (call $num (i64.extend_i32_u (i32.load8_u (i32.add (i32.const 65556) (local.get $at)))))
+          (call $num (i64.load (i32.add (i32.const 65544) (local.get $at))))
+          (local.set $cookie (i64.load (i32.add (i32.const 65536) (local.get $at))))
+          (local.set $at (i32.add (i32.add (local.get $at) (i32.const 24)) (local.get $name)))
+          (br $entry)))
+      (br_if $more (i32.eq (local.get $used) (i32.const 512))))
+    (drop (call $close (i32.load (i32.const 16)))))
+  (func $content (param $path i32) (param $len i32) (param $end i32)
+    (if (call $opened (local.get $path) (local.get $len) (i64.const 0x6)) (then (return)))
+    (if (local.get $end) (then (drop (call $seek (i32.load (i32.const 16)) (i64.const -8) (i32.const 2) (i32.const 40)))))
+    (block $all
+      (loop $more
+        (i32.store (i32.const 0) (i32.const 65536)) (i32.store (i32.const 4) (i32.const 4096))
+        (br_if $all (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 20)))
+        (br_if $all (i32.eqz (i32.load (i32.const 20))))
+        (call $out (i32.const 65536) (i32.load (i32.const 20)))
+        (br $more)))
+    (drop (call $close (i32.load (i32.const 16)))))
+  (func (export "_start")
+    (local $i i32) (local $at i32) (local $len i32) (local $how i32) (local $rc i32)
+    (drop (call $sizes (i32.const 24) (i32.const 28)))
+    (drop (call $args (i32.const 1024) (i32.const 4096)))
+    (local.set $i (i32.const 1))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (i32.load (i32.const 24))))
+        (local.set $at (i32.load (i32.add (i32.const 1024) (i32.mul (local.get $i) (i32.const 4)))))
+        (local.set $how (i32.load8_u (local.get $at)))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (local.set $len (i32.const 0))
+        (block $end (loop $count
+          (br_if $end (i32.eqz (i32.load8_u (i32.add (local.get $at) (local.get $len)))))
+          (local.set $len (i32.add (local.get $len) (i32.const 1)))
+          (br $count)))
+        (if (i32.eq (local.get $how) (i32.const 115)) (then
+          (local.set $rc (call $stat (i32.const 3) (i32.const 1) (local.get $at) (local.get $len) (i32.const 128)))
+          (call $num (i64.extend_i32_u (local.get $rc)))
+          (if (i32.eqz (local.get $rc)) (then
+            (call $num (i64.extend_i32_u (i32.load8_u (i32.const 144))))
+            (call $num (i64.load (i32.const 160)))
+            (call $num (i64.load (i32.const 136)))))))
+        (if (i32.eq (local.get $how) (i32.const 116)) (then
+          (local.set $rc (call $stat (i32.const 3) (i32.const 1) (local.get $at) (local.get $len) (i32.const 128)))
+          (call $num (i64.extend_i32_u (local.get $rc)))
+          (if (i32.eqz (local.get $rc)) (then (call $num (i64.load (i32.const 176)))))))
+        (if (i32.eq (local.get $how) (i32.const 108)) (then (call $list (local.get $at) (local.get $len))))
+        (if (i32.eq (local.get $how) (i32.const 114)) (then (call $content (local.get $at) (local.get $len) (i32.const 0))))
+        (if (i32.eq (local.get $how) (i32.const 101)) (then (call $content (local.get $at) (local.get $len) (i32.const 1))))
+        (if (i32.eq (local.get $how) (i32.const 119)) (then
+          (if (i32.eqz (call $opened (local.get $at) (local.get $len) (i64.const 0x40))) (then
+            (i32.store (i32.const 0) (i32.const 65536)) (i32.store (i32.const 4) (i32.const 1))
+            (call $num (i64.extend_i32_u (call $write (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 20))))
+            (drop (call $close (i32.load (i32.const 16))))))))
+        (call $char (i32.const 10))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))))

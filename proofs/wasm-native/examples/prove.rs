@@ -41,7 +41,7 @@ fn main() {
         "{} steps in {:?}, fuel {}",
         run.steps,
         start.elapsed(),
-        run.shown.fuel + more
+        more
     );
     for (o, name) in ["stdout", "stderr"].into_iter().enumerate() {
         println!(
