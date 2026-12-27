@@ -371,3 +371,32 @@ fn a_child_begins_as_its_parent_was() {
     line[width - 1] += 1;
     assert!(!sound(&program, &run));
 }
+
+/// Calls go as deep as the rules let them. From the last frame of all a call of the system has no proof, since it takes a frame itself here. One frame less and one more are as in the reference.
+#[test]
+fn calls_at_the_greatest_depth() {
+    let deep = |n: u32| {
+        wat::parse_str(format!(
+            r#"(module
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1)
+              (func $down (param i32)
+                (if (local.get 0) (then (call $down (i32.sub (local.get 0) (i32.const 1)))) (else (call $exit (i32.const 7)))))
+              (func (export "_start") (call $down (i32.const {n}))))"#
+        ))
+        .unwrap()
+    };
+    let of = || Invocation { max_fuel: 1 << 24, ..asked() };
+    let mut none = vec![];
+    for n in 65_532..=65_537 {
+        let module = deep(n);
+        let theirs = exec::run(of(), &module).unwrap();
+        match stated::run_process(&program(&module, &of()), &module, of(), MOST) {
+            Ok((_, name)) => assert_eq!(name, theirs.stated.names.run, "{n}"),
+            Err(_) => none.push((n, format!("{:?}", theirs.result.outcome))),
+        }
+    }
+    println!("no proof: {none:?}");
+    assert_eq!(none.len(), 1);
+    assert!(none[0].1.contains('7'));
+}

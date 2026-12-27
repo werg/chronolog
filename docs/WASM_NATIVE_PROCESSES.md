@@ -78,7 +78,11 @@ The reference refuses files over 16 MiB, and so does this.
 
 ## What hiding leaves open
 
-As for a run of one program, only the class of the size and the number of shards show. All processes, calls, files and programs are rows of the same tables, so their number shows only in that. That there is a system at all shows, as said above. The number of proofs that a run took could show in how it is folded; that belongs to `zk_verify` and is not part of this.
+As for a run of one program, only the class of the size and the number of shards show. All processes, calls and files are rows of the same tables, so their number shows only in that. That there is a system at all shows, as said above.
+
+**The programs that a run may start show today, also with a salt.** The verifier makes the system's facts and lines from their modules, so whoever checks a proof has to be told which they are. Hidden sets of programs close this: then a commitment stands for all of them, and says nothing of how many there are.
+
+The number of proofs that a run took could show in how it is folded; that belongs to `zk_verify` and is not part of this.
 
 ## What a cheating prover could try
 
