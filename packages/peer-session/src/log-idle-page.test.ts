@@ -42,6 +42,9 @@ function countingStore(): { readonly store: MemoryBytesStore; readonly calls: Ma
 type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
 
 /** A member's connection: every call counted (relay frames and stream upgrades too), its pushed stream held open. */
+/** The test's clock is simulated; this one isn't. */
+const realTimeout = globalThis.setTimeout
+
 function meteredHost(service: LogService, watchers: Watchers, calls: Map<string, number>, sockets: { open: number }): LogServiceApi {
   const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(name => [name, (...args: unknown[]) => {
     bump(calls, name)
@@ -132,8 +135,13 @@ describe('an idle page', () => {
       await advance(1_000)
     }
     expect(settled).toBe(true)
-    // A notice of that vote may still be on its way to a member: real work, which on a busy machine is behind the simulated clock
-    for (let i = 0; i < 10; i++) { await new Promise(resolve => { setImmediate(resolve) }); await advance(1_000) }
+    // A member whose links brought that vote before the notice's grace was over still owes the change one sync, ten minutes later
+    // (`CHANGE_SYNC_LINKED_MS`; on a busy machine often). It belongs to the change, not to the idle time: each syncs now
+    await advance(10_000)
+    let synced = false
+    const all = Promise.all(apps.map(app => app.sync())).finally(() => { synced = true })
+    while (!synced) { await new Promise(resolve => { realTimeout(resolve, 5) }); await advance(50) }
+    await all
     // The setup window did cost the closing vote (the meter sees it)
     expect(hostCalls.get('submitEntries') ?? 0).toBeGreaterThanOrEqual(1)
 

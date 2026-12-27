@@ -11,10 +11,19 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Devices take Wasm-native proofs** ([WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md#checking-one)), profile `wasm-native/v1`: `putWasiProcessProof`, `verifyWasiProcessProof`, `adoptWasiProcessProof` and derivation tables, without an option. The checker is WebAssembly without imports, the same in Node,
   browsers and Workers (`@chronolog/peer-session/wasm-native-checker-metered.wasm`), and a page loads it with the first such proof. It covers programs without files, floating point or other programs. **The construction is ours and nobody outside has reviewed it**; it is in use so that it can be, and
   the page says what a reviewer needs. The verdict's `hiding` is `own-claim`. A proof about a hidden program is taken only if `trustedJetImages` names its commitment. `verifyWasiProcessReceipt` takes a `module`.
+- **A certificate of a process's run opens `rules`**, and a run by other rules than this device's is refused (`WASI_PROCESS_RULES_MISMATCH`). A certificate of a hidden run made before that shows no rules, and has to be put again from the run (`putWasiProcessProof`).
+
+### On-log modules
+
+## [0.9.0] - 2026-12-27
+
+### Outer shell
+
 - **Breaking: whoever vouches for a build does it with an ordinary command** ([DERIVATIONS.md](docs/DERIVATIONS.md#claims)). The signed envelope `chronolog-attestation/v1` is gone, with `signClaim`, `verifyClaim`, `claimId`, the pure build cache's signers, and the mirrors' `/derivations` and `/audits`. On `$builders` a member writes `claim`, another `challenge { claim: id, recomputedOutput }`, and verifiers `vote`. A release names a claim that stands in `$builders`. A registry's `attest` is by its author. `vkAttestations` (SP1 builds) is `vkWords`.
 - **Proofs by translated programs can be relied on again.** Memory that a program expects to be zero is written as zero in SP1's guests: before, a dishonest prover could choose what it held. The compiler for SP1 no longer gets rare modules
   wrong, whose functions keep many values at once or pass vectors through calls. A stack that a program's frames don't fit in, and 4 GiB of memory in a RISC Zero jet, are refused. A run that tried to move a directory of the drive says whether there was one (`mountedDrive`). Up to 0.8.0, a device took
   such proofs only from whom it was told to trust (`trustedJetImages`, `trustedVkSigners`, `compileProofs`, `trustedStepVks`), so by default none. Whoever named somebody there should have those runs proved again. The pinned reference guests interpret the program and never had these errors.
+- **Known limit:** a process that is started with a write-only file as its descriptor 3 can't read the files it opens, since `fd_fdstat_get` gives descriptor 3 the rights of that file and C libraries go by them. Runs and proofs agree on it. The next version changes both together, under a new name of the rules.
 - **What has no proof** ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md)): a run that watches files, by any prover; and a run that calls `cas_get`, `cas_put`, `deflate_raw` or `inflate_raw`. SP1's proofs hide nothing: for a hidden run only RISC Zero's are taken.
 - **Some example proofs are still to be made with this release's guests.** Of those that come with the source, these were not made again with the present guests when it was released: RISC Zero's `pipeline-sealed`, `posix-passing-forked-jet` and `private-history-jet`, and SP1's
   `compile-notes`, `heavy-sum-sort`, `zk-verify-smoke` and `chain-aot-3`. Their tests are `todo` and name them. So there is no finished new proof yet by SP1's compiler guest, or of a translated program's steps. Executed without a proof, SP1's two guests for whole programs and RISC Zero's translated programs state the shared cases (174 can be proved) as the runtime does. 8 receipts of RISC Zero and 12 of SP1 are new and verified.
