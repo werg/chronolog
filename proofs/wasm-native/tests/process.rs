@@ -7,15 +7,16 @@ use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, CLAIMED, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, TABLES, chips},
+    machine::{ALONE, CLAIMED, Class, GLOBALS, Keep, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, TABLES, chips},
     stated,
     system::System,
 };
 use lower::program::{Border, CALL, OWNER, Unit, WINDOW};
-use rand::rng;
+use rand::{SeedableRng, rng, rngs::StdRng};
 use serde_json::Value;
 
 const MOST: u64 = 1 << 24;
+const KEPT: Keep = Keep { rows: usize::MAX, snaps: 1 };
 
 fn module(items: &str, body: &str) -> Vec<u8> {
     wat::parse_str(format!(
@@ -253,11 +254,23 @@ fn sizes_past_4_gib_are_the_runtimes() {
     let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
     for name in ["shared-from-4-gib", "far-sums", "folder-of-a-child"] {
-        let (module, of) = case(name);
-        let (_, said) = stated::run_process(&program(&module, &of), &module, of, MOST).unwrap();
-        let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["journal"].as_str().unwrap();
-        assert_eq!(said.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
+        named_by_the_runtime(&cases, name);
     }
+}
+/// The log as files, and pipes that are full.
+#[test]
+fn folders_of_the_log_are_the_runtimes() {
+    let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
+    let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
+    for name in ["log-in-the-root", "log-source", "log-source-branches", "log-site", "log-database", "log-topics", "own-pipe", "own-pipe-stops", "job-devices"] {
+        named_by_the_runtime(&cases, name);
+    }
+}
+fn named_by_the_runtime(cases: &[Value], name: &str) {
+    let (module, of) = case(name);
+    let (_, said) = stated::run_process(&program(&module, &of), &module, of, MOST).unwrap();
+    let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["journal"].as_str().unwrap();
+    assert_eq!(said.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
 }
 
 /// The limit may be as large as the rules let it be: only what was used has to fit into the time.
@@ -313,33 +326,30 @@ fn forks() -> (Vec<u8>, Invocation) {
     (module, asked())
 }
 
-/// Each process has the tables that its parent had when it began, and what one of them writes there stays with it.
+/// Every process that begins with a program has the tables that this has at first, and what one of them writes there stays with it. A program that writes to tables can't fork by the rules.
 #[test]
 fn processes_have_tables_of_their_own() {
-    // The child puts another function in the second entry, and ends with 41 by it. Its parent still has the old one there, by which 50 makes 52
-    let module = wat::parse_str(
-        r#"(module
-          (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
-          (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
-          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-          (memory (export "memory") 1) (type $i (func (param i32) (result i32)))
-          (table $t 2 funcref) (elem (table $t) (i32.const 0) func $one $two)
-          (func $one (type $i) (i32.add (local.get 0) (i32.const 1)))
-          (func $two (type $i) (i32.add (local.get 0) (i32.const 2)))
-          (func (export "_start")
-            (table.set $t (i32.const 0) (ref.func $two))
-            (if (call $fork (i32.const 0) (i32.const 16)) (then (call $exit (i32.const 99))))
-            (if (i32.eqz (i32.load (i32.const 16))) (then
-              (table.set $t (i32.const 1) (ref.func $one))
-              (call $exit (call_indirect $t (type $i) (i32.const 40) (i32.const 1)))))
-            (if (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)) (then (call $exit (i32.const 98))))
-            (call $exit (i32.add (i32.load8_u (i32.const 33)) (call_indirect $t (type $i) (i32.const 50) (i32.const 1))))))"#,
-    )
-    .unwrap();
-    let theirs = exec::run(asked(), &module).unwrap();
-    assert!(matches!(theirs.result.outcome, Outcome::Exit(93)), "{}", theirs.result.outcome.name());
-    let (_, name) = stated::run_process(&program(&module, &asked()), &module, asked(), MOST).unwrap();
+    let items = r#"(type $i (func (param i32) (result i32))) (table $t 2 funcref) (elem (table $t) (i32.const 0) func $one $two)
+        (func $one (type $i) (i32.add (local.get 0) (i32.const 1))) (func $two (type $i) (i32.add (local.get 0) (i32.const 2)))"#;
+    // It ends with 0 if the first entry was as it is in the module, and then what was put there
+    let entry = "(call_indirect $t (type $i) (i32.const 40) (i32.const 0))";
+    let body = format!("(i32.store (i32.const 0) (i32.sub {entry} (i32.const 41))) (table.set $t (i32.const 0) (ref.func $two)) (call $exit (i32.add (i32.load (i32.const 0)) (i32.sub {entry} (i32.const 42))))");
+    let child = module(items, &body);
+    // This starts it three times
+    let started = || {
+        let (tool, mut of) = case("spawn-json");
+        of.executables.iter_mut().for_each(|e| e.module = child.clone());
+        (tool, of)
+    };
+    let (tool, of) = started();
+    let program = program(&tool, &of);
+    let theirs = exec::run(started().1, &tool).unwrap();
+    let (run, name) = stated::run_process(&program, &tool, of, MOST).unwrap();
     assert_eq!(name, theirs.stated.names.run);
+    assert!(fits(&program, &run));
+    // The first of them is the program's first state itself, and at the end comes a birth of nobody
+    let bear = chips().into_iter().find(|c| c.name == "bear").unwrap();
+    assert_eq!(run.clone().rows_of("bear").len() / bear.n_inputs, REGIONS.len() * 3);
 }
 
 /// Every row by itself, and all that they say to each other.
@@ -359,6 +369,16 @@ fn a_child_begins_as_its_parent_was() {
     let asked = request_of(&module, of);
     let honest = program.run(&asked, MOST).unwrap();
     assert!(sound(&program, &honest));
+    // A long run makes the same rows again
+    let tables = |run: &Run| -> Vec<Vec<u64>> {
+        let shards = run.split(3, &mut StdRng::seed_from_u64(1)).of(&program);
+        let all = (0..3).flat_map(|i| shards.columns(i));
+        all.map(|c| c.words).collect()
+    };
+    for snaps in [512, 1] {
+        let long = program.passes(&asked, MOST, u64::MAX, None, Keep { rows: 0, snaps }).unwrap();
+        assert!(tables(&honest) == tables(&long));
+    }
     let name = |run: &Run| lower::output(&run.shown, 0);
     assert_eq!(name(&honest), theirs.stated.names.run);
     assert_eq!(accepted(&program, &honest), [Some(true); 2]);
@@ -374,7 +394,7 @@ fn a_child_begins_as_its_parent_was() {
     const CHAIN: u64 = 4;
     const BIRTH: u64 = 14;
     for (lie, stops) in [(Lie::Late(cell), BIRTH), (Lie::Fresh(cell), CHAIN)] {
-        let run = program.passes(&asked, MOST, u64::MAX, Some(lie)).unwrap();
+        let run = program.passes(&asked, MOST, u64::MAX, Some(lie), KEPT).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
         assert_eq!(uneven(&program, &run), [stops].into(), "{lie:?}");
         // Each row is right by itself, so there is a proof, and it is the verifier that refuses it
@@ -404,10 +424,11 @@ fn a_child_begins_as_its_parent_was() {
     }
     // Every birth is above the one before it, and what it says of that one is true
     let bears = honest.clone().rows_of("bear").clone();
-    let width = bears.len() / 8;
+    let width = bears.len() / (2 * REGIONS.len());
     let [at_to, at_before] = [9, width - 2];
     // One kind after the other: the child, and the end
-    assert_eq!(bears[4 * width + at_before], bears[at_to]);
+    let end = REGIONS.len() * width;
+    assert_eq!(bears[end + at_before], bears[at_to]);
     let changed = |change: &dyn Fn(&mut Vec<u64>)| {
         let mut run = honest.clone();
         change(run.rows_of("bear"));
@@ -416,7 +437,6 @@ fn a_child_begins_as_its_parent_was() {
         run.logs[bear] = run.logs[bear].map(|log| log + 1);
         run
     };
-    let end = 4 * width;
     for (what, run) in [
         ("a child is left out", changed(&|r| r[end + at_before] = r[at_before])),
         ("an end that isn't above", changed(&|r| r[end + at_before] = r[end + at_to])),
@@ -437,7 +457,7 @@ fn a_child_begins_as_its_parent_was() {
     let last = inherited.len() - WIDTH;
     inherited[last + seen] = n;
     let bear = run.rows_of("bear");
-    let width = bear.len() / 8;
+    let width = bear.len() / (2 * REGIONS.len());
     let line = bear.chunks_mut(width).find(|r| r[9] == row[to]).unwrap();
     assert_eq!(line[width - 1], n);
     line[width - 1] += 1;
@@ -490,7 +510,7 @@ fn a_turn_ends_where_it_is_over() {
     const STATE: u64 = 1;
     let mut others = 0;
     for n in 0..places {
-        let run = program.passes(&request, MOST, u64::MAX, Some(Lie::Turn(n))).unwrap();
+        let run = program.passes(&request, MOST, u64::MAX, Some(Lie::Turn(n)), KEPT).unwrap();
         assert_eq!(uneven(&program, &run), [STATE].into(), "place {n}");
         if [0, places - 1].contains(&n) {
             assert_eq!(accepted(&program, &run), [Some(false); 2], "place {n}");
@@ -589,20 +609,22 @@ fn calls_at_the_greatest_depth() {
     assert!(none[0].1.contains('7'));
 }
 
-/// A program without a proof may be one that a run could start. A run that does start it has none either.
+/// A module that the lowering refuses may be one that a run could start. The system is told that its lines aren't there, and a run that does start it has no proof.
 #[test]
 fn a_program_without_a_proof_is_not_started() {
-    let child = |body: &str| module("(table 1 funcref) (elem declare func $exit)", body);
-    let start = |child: Vec<u8>| {
-        let (tool, mut of) = case("spawn-json");
-        of.executables.iter_mut().for_each(|e| e.module = child.clone());
-        let program = program(&tool, &of);
-        (program.others.len(), program.run(&request_of(&tool, of), MOST).map(|run| run.steps))
-    };
-    let (known, run) = start(child("(call $exit (i32.const 3))"));
-    assert_eq!(known, 1);
-    run.unwrap();
-    let (known, run) = start(child("(table.set (i32.const 0) (ref.func $exit)) (call $exit (i32.const 3))"));
-    assert_eq!(known, 0);
-    assert!(run.is_err());
+    let child = module("", "(call $exit (i32.const 3))");
+    let (tool, mut of) = case("spawn-json");
+    of.executables.iter_mut().for_each(|e| e.module = child.clone());
+    let mut program = program(&tool, &of);
+    let asked = request_of(&tool, of);
+    assert_eq!(program.others.len(), 1);
+    program.run(&asked, MOST).unwrap();
+    let hash = u64::from_le_bytes(blob_dag_hash(&child)[..8].try_into().unwrap());
+    let at = program.facts.iter().find(|(_, v)| *v == hash).unwrap().0;
+    const LINES: u64 = 1 << 7;
+    let flags = program.facts.iter_mut().find(|(cell, _)| *cell == at + 4).unwrap();
+    assert!(flags.1 & LINES != 0);
+    flags.1 ^= LINES;
+    program.others.clear();
+    assert!(program.run(&asked, MOST).is_err());
 }

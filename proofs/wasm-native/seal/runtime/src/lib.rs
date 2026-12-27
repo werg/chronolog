@@ -20,6 +20,8 @@ unsafe extern "C" {
     fn put(space: u32, to: u32, from: *const u64, n: u32) -> i32;
     #[link_name = "source_push"]
     fn pages(most: u32, _: u32, _: u32, _: u32) -> i32;
+    #[link_name = "sha1"]
+    fn time(fuel: u32, _: u32, _: u32) -> i32;
     #[link_name = "topic_write"]
     fn look(memory: u32, _: u32, _: u32, _: u32) -> i32;
     #[link_name = "spawn"]
@@ -36,7 +38,31 @@ pub fn enter() {
 /// Puts words at the border.
 pub fn give(to: Border, words: &[u64]) {
     // SAFETY: it only reads the words
-    unsafe { put(Space::Border as u32, 8 * to as u32, words.as_ptr(), 8 * words.len() as u32) };
+    unsafe {
+        put(
+            Space::Border as u32,
+            8 * to as u32,
+            words.as_ptr(),
+            8 * words.len() as u32,
+        )
+    };
+}
+/// Words at the border that only slices of jobs have.
+pub fn give_at(word: u32, words: &[u64]) {
+    // SAFETY: it only reads the words
+    unsafe {
+        put(
+            Space::Border as u32,
+            8 * word,
+            words.as_ptr(),
+            8 * words.len() as u32,
+        )
+    };
+}
+/// Counts so much fuel in the machine's time.
+pub fn pay(fuel: u64) {
+    must(fuel < 1 << 31);
+    unsafe { time(fuel as u32, 0, 0) };
 }
 /// How many pages the program's memory has, and from now on it may have so many.
 pub fn room(most: u32) -> u32 {
@@ -103,7 +129,12 @@ unsafe impl GlobalAlloc for Pieces {
             }
             let at = NEXT.next_multiple_of(size.min(ALIGN));
             match at.checked_add(size) {
-                Some(to) if to as u64 <= (core::arch::wasm32::memory_size(0) as u64 * 65536).min(OWN) => NEXT = to,
+                Some(to)
+                    if to as u64
+                        <= (core::arch::wasm32::memory_size(0) as u64 * 65536).min(OWN) =>
+                {
+                    NEXT = to
+                }
                 _ => no(),
             }
             at as *mut u8
@@ -206,6 +237,12 @@ impl Message {
             at += p.len();
         }
         out
+    }
+    /// All of it, with what ends it.
+    pub fn words(&mut self) -> &mut [u64] {
+        let n = self.blocks.len() * 8;
+        // SAFETY: a block is 8 words, and they lie one after the other
+        unsafe { core::slice::from_raw_parts_mut(self.blocks.as_mut_ptr().cast(), n) }
     }
     pub fn at(&mut self, from: usize, n: usize) -> &mut [u8] {
         must(from.checked_add(n).is_some_and(|to| to <= self.len));
