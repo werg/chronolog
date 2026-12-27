@@ -8,8 +8,8 @@
 use binius_core::{
     ValueTable, Word,
     constraint_system::{
-        AndConstraint, BmulConstraint, Composition, ConstraintSystem, ImulConstraint, Shift, ShiftVariant,
-        ShiftedValueIndex, ValueIndex, ValueVecLayout, ZeroConstraint,
+        AndConstraint, BmulConstraint, Composition, ConstraintSystem, ImulConstraint, Shift,
+        ShiftVariant, ShiftedValueIndex, ValueIndex, ValueVecLayout, ZeroConstraint,
     },
 };
 use binius_verifier::config::B128;
@@ -238,10 +238,9 @@ impl Fill {
         match self {
             Fill::Input(_) => vec![],
             Fill::Copy(a) => vec![a],
-            Fill::And(a, b)
-            | Fill::Carries32(a, b)
-            | Fill::MulLow(a, b)
-            | Fill::MulHigh(a, b) => vec![a, b],
+            Fill::And(a, b) | Fill::Carries32(a, b) | Fill::MulLow(a, b) | Fill::MulHigh(a, b) => {
+                vec![a, b]
+            }
             Fill::Carries {
                 a,
                 b,
@@ -337,7 +336,11 @@ impl Chip {
         let mut flushes = std::mem::take(&mut self.flushes);
         let all = self.lins_mut();
         let all = all.chain(fills.iter_mut().flat_map(Fill::lins_mut));
-        let all = all.chain(flushes.iter_mut().flat_map(|f| f.words.iter_mut().chain([&mut f.on])));
+        let all = all.chain(
+            flushes
+                .iter_mut()
+                .flat_map(|f| f.words.iter_mut().chain([&mut f.on])),
+        );
         for t in all.flat_map(|l| &mut l.terms).filter(|t| t.word >= PINNED) {
             t.word = t.word - PINNED + at;
         }
@@ -673,22 +676,26 @@ impl Chip {
                     } => {
                         // The operands may read this very column, so nothing else holds on to it here
                         let own = unsafe { shared.0.add((w << log_rows) + first) };
-                        for _ in ranges {
+                        // A range reads only those below it, so this many times are enough, and mostly far fewer
+                        for turn in 0..=ranges.len() {
                             eval(x, &mut a[..n]);
                             eval(y, &mut b[..n]);
                             eval(carry_in, &mut c[..n]);
                             for i in 0..n {
                                 k[i] = ranges.iter().fold(0, |all, (start, end)| {
                                     let width = end - start;
-                                    let part =
-                                        |w: u64| w >> start << (64 - width) >> (64 - width);
+                                    let part = |w: u64| w >> start << (64 - width) >> (64 - width);
                                     let (x, y) = (part(a[i]), part(b[i]));
                                     let sum = x.wrapping_add(y).wrapping_add(part(c[i]) & 1);
                                     all | ((x & y) | ((x | y) & !sum)) << start
                                 });
                             }
                             // SAFETY: as for `out`, which isn't used in this arm.
-                            unsafe { std::ptr::copy_nonoverlapping(k.as_ptr(), own, n) };
+                            let before = unsafe { std::slice::from_raw_parts_mut(own, n) };
+                            if turn > 0 && before == &k[..n] {
+                                break;
+                            }
+                            before.copy_from_slice(&k[..n]);
                         }
                     }
                     Fill::Found(from, f) => {

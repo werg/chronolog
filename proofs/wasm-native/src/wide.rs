@@ -9,7 +9,7 @@
 //!
 //! A query shows one number of each lane. The last rows of the array, as many as there are queries, are random (the pad of `binius_iop::basefold::layout`), so these numbers say nothing either.
 
-use std::borrow::BorrowMut;
+use std::{borrow::BorrowMut, mem::MaybeUninit};
 
 use binius_alloc::{Allocator, GlobalAllocator, VecLike};
 use binius_core::Word;
@@ -42,12 +42,11 @@ use binius_math::{
     reed_solomon::ReedSolomonCode,
 };
 use binius_transcript::{ProverTranscript, VerifierTranscript, fiat_shamir::Challenger};
-use binius_utils::rand::par_rand;
 use binius_verifier::{
     config::B128,
 };
 use digest::Output;
-use rand::{CryptoRng, rngs::StdRng};
+use rand::{CryptoRng, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 
 use crate::{
@@ -75,6 +74,51 @@ pub struct Shape {
 }
 
 /// Where the pinned columns lie. They have an array of their own, with as many rows as that of the tables and as few lanes as hold them, so one point for the rows opens both. Nothing hides them.
+/// Elements that make a task of their own, where little is done with each.
+pub const TASK: usize = 1 << 12;
+
+/// The same number everywhere, by all threads: memory that is written for the first time costs more than what is written.
+pub fn filled<P: PackedField<Scalar = B128>, A: Allocator>(
+    alloc: &A,
+    log_len: usize,
+    with: P,
+) -> FieldVec<P, A> {
+    let n = 1 << log_len.saturating_sub(P::LOG_WIDTH);
+    let mut all = alloc.alloc::<P>(n);
+    let empty = &mut all.spare_capacity_mut()[..n];
+    let parts = empty.par_chunks_mut(TASK);
+    parts.for_each(|part| part.fill(MaybeUninit::new(with)));
+    // SAFETY: all of them were written.
+    unsafe { all.set_len(n) };
+    FieldBuffer::new(log_len, all)
+}
+
+/// `n` random things into an empty vector. Each task has a generator of its own, by a seed that `rng` gives.
+fn randoms<T: Send>(
+    to: &mut impl VecLike<T>,
+    n: usize,
+    rng: &mut impl CryptoRng,
+    of: impl Fn(&mut StdRng) -> T + Sync,
+) {
+    assert_eq!(to.len(), 0);
+    let seeds: Vec<[u8; 32]> = (0..n.div_ceil(TASK))
+        .map(|_| {
+            let mut seed = [0; 32];
+            rng.fill_bytes(&mut seed);
+            seed
+        })
+        .collect();
+    let empty = &mut to.spare_capacity_mut()[..n];
+    empty.par_chunks_mut(TASK).zip(seeds).for_each(|(part, seed)| {
+        let mut rng = StdRng::from_seed(seed);
+        part.iter_mut().for_each(|to| {
+            to.write(of(&mut rng));
+        });
+    });
+    // SAFETY: all of them were written.
+    unsafe { to.set_len(n) };
+}
+
 struct Pins {
     /// Elements of each table, 0 for one without.
     lens: Vec<usize>,
@@ -190,7 +234,7 @@ impl Shape {
         N: AdditiveNTT<Field = B128> + Sync,
     {
         assert!(P::LOG_WIDTH <= LOG_LANES);
-        let mut array = FieldBuffer::<P, _>::zeros_in(alloc, self.log_len());
+        let mut array = filled(alloc, self.log_len(), P::zero());
         for (i, (table, len)) in tables.iter().zip(&self.lens).enumerate() {
             let (log, offset) = self.place(i);
             // What is after the table's own elements are its pinned columns
@@ -199,8 +243,10 @@ impl Shape {
             let whole = len >> P::LOG_WIDTH;
             let from = offset << log;
             if from.is_multiple_of(P::WIDTH) {
-                array.as_mut()[from >> P::LOG_WIDTH..][..whole]
-                    .copy_from_slice(&table.as_ref()[..whole]);
+                let to = &mut array.as_mut()[from >> P::LOG_WIDTH..][..whole];
+                to.par_chunks_mut(TASK)
+                    .zip(table.as_ref()[..whole].par_chunks(TASK))
+                    .for_each(|(to, from)| to.copy_from_slice(from));
             }
             let done = if from.is_multiple_of(P::WIDTH) {
                 whole << P::LOG_WIDTH
@@ -213,32 +259,31 @@ impl Shape {
             array.set(i, B128::random(&mut rng));
         }
         let log_rows = self.log_rows();
-        let mask = par_rand::<StdRng, _, _>(
-            1 << (log_rows - P::LOG_WIDTH),
-            &mut rng,
-            |mut rng: StdRng| P::random(&mut rng),
-        );
         let mut masks = alloc.alloc::<P>(1 << (log_rows - P::LOG_WIDTH));
-        masks.extend_from_slice(&mask.collect::<Vec<_>>());
+        randoms(&mut masks, 1 << (log_rows - P::LOG_WIDTH), &mut rng, |rng| P::random(rng));
         let mask = FieldBuffer::new(log_rows, masks);
 
         // Backwards, so that the pad is the lowest coefficients
         let row = LANES >> P::LOG_WIDTH;
         let code = self.fri.rs_code();
-        let mut lanes = alloc.alloc::<P>(array.as_ref().len() << code.log_inv_rate());
-        lanes.resize(array.as_ref().len(), P::zero());
-        lanes
+        let n = array.as_ref().len();
+        let mut lanes = alloc.alloc::<P>(n << code.log_inv_rate());
+        lanes.spare_capacity_mut()[..n]
             .par_chunks_mut(row)
             .zip(array.as_ref().par_chunks(row).rev())
-            .for_each(|(to, from)| to.copy_from_slice(from));
+            .with_min_len(TASK / row)
+            .for_each(|(to, from)| {
+                to.write_copy_of_slice(from);
+            });
+        // SAFETY: the rows are as many as in the array, and each was written.
+        unsafe { lanes.set_len(n) };
         let lanes = FieldBuffer::new(self.log_len(), lanes);
         let lanes = code.encode_batch_in_place(ntt, lanes, LOG_LANES);
         let mask_code = encode_interleaved(&self.fri, 0, ntt, mask.as_view(), alloc);
 
         let masks = mask_code.as_view();
-        let salts: Vec<B128> = (0..1usize << code.log_len())
-            .map(|_| B128::random(&mut rng))
-            .collect();
+        let mut salts: Vec<B128> = Vec::with_capacity(1 << code.log_len());
+        randoms(&mut salts, 1 << code.log_len(), &mut rng, |rng| B128::random(rng));
         let leaves = lanes
             .as_ref()
             .par_chunks(row)

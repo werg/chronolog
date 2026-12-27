@@ -11,20 +11,20 @@
 
 use std::collections::BTreeMap;
 
-use binius_alloc::{Allocator, VecLike};
+use binius_alloc::Allocator;
 use binius_field::{Field, PackedField, WideMul, arithmetic_traits::InvertOrZero, field::FieldOps};
 use binius_ip::{MultilinearEvalClaim, channel::IPVerifierChannel, prodcheck};
 use binius_ip_prover::{
     channel::IPProverChannel,
     prodcheck::{BatchProveOutput, ProdcheckProver, batch_prove},
 };
-use binius_math::{FieldBuffer, multilinear::eq::eq_ind_partial_eval_scalars};
+use binius_math::multilinear::eq::eq_ind_partial_eval_scalars;
 use binius_verifier::config::B128;
 use rayon::prelude::*;
 
 use crate::chip::{Chip, Columns, Flush};
 
-use crate::{Error, Outcome};
+use crate::{Error, Outcome, wide::filled};
 
 /// What is on the bus and in no chip: tuples that the verifier knows.
 #[derive(Clone, Debug, Default)]
@@ -402,8 +402,8 @@ where
     let stack = Stack::new(chips);
 
     let provers_and_products = [true, false].map(|push| {
-        let mut leaves = alloc.alloc::<P>(1 << stack.log_len.saturating_sub(P::LOG_WIDTH));
-        leaves.resize(1 << stack.log_len.saturating_sub(P::LOG_WIDTH), P::one());
+        let mut all = filled(alloc, stack.log_len, P::one());
+        let leaves = all.as_mut();
         for (i, (chip, log_rows)) in chips.iter().enumerate() {
             assert!(
                 *log_rows >= P::LOG_WIDTH,
@@ -422,7 +422,7 @@ where
         let (prover, product) = ProdcheckProver::new(
             stack.log_len,
             alloc,
-            FieldBuffer::new(stack.log_len, leaves),
+            all,
         );
         (prover, product.get(0))
     });
