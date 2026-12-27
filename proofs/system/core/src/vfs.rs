@@ -13,6 +13,8 @@ use crate::cas::hex;
 use crate::content::{Content, Nodes, Stored};
 use crate::host::Stop;
 use crate::json::{js_cmp, Json};
+use crate::log::Log;
+use crate::log_files::{self, Found};
 use crate::meter::{Reader, Rejected};
 use crate::packages::{Packages, Seen};
 use crate::staging::{command, time_command, Deleted, Phase, Sealed, Written};
@@ -209,6 +211,7 @@ enum Ns {
     Tmp,
     Nix,
     Dev,
+    Log,
 }
 
 /// The errno of a path that `norm_path` refuses: it holds a zero character, or a name that is too long.
@@ -255,9 +258,6 @@ pub fn parent_of(p: &str) -> String {
         _ => String::from("/"),
     }
 }
-
-/// The roots that a run which may ask the log has besides (`CHRONOLOG_FS_ROOTS`).
-const LOG_ROOTS: &[&str] = &["db", "proc", "src", "sys", "www"];
 
 fn split(raw: &str, posix: bool) -> Option<(Ns, String)> {
     let p = norm_path(raw)?;
@@ -376,8 +376,8 @@ fn missing(what: &str, key: &str) -> Stop {
 pub struct Vfs {
     pub drive: DriveWitness,
     pub packages: Packages,
-    /// Whether the run sees the log as files (`ChronologFs`), which are not proved.
-    pub log_files: bool,
+    /// What the run asks of the log, which it sees as files too where it may ask (`log_files`).
+    pub log: Log,
     /// `posix-processes-v1` profile: `/bin`, `/usr`, `/nix`, symlinks, nanosecond mtimes, modes.
     pub posix: bool,
     pub time_ms: i64,
@@ -423,16 +423,41 @@ impl Vfs {
         self.held += 1024 + 2 * sub.len() as u64;
     }
 
-    /// `split`, which stops where the run would see the log.
-    fn place(&self, raw: &str) -> Result<Option<(Ns, String)>, Stop> {
-        let place = split(raw, self.posix);
-        if self.log_files && place.is_none() {
-            let path = norm_path(raw).unwrap_or_default();
-            if LOG_ROOTS.contains(&path[..].trim_start_matches('/').split('/').next().unwrap_or("")) {
-                return Err(Stop::Unsupported(alloc::format!("the log as files ({path})")));
+    /// `split`, with the folders that show the log where the run may ask it.
+    fn place(&self, raw: &str) -> Option<(Ns, String)> {
+        split(raw, self.posix).or_else(|| norm_path(raw).filter(|path| self.shows_log(path)).map(|path| (Ns::Log, path)))
+    }
+
+    /// Whether `path`, a normal one, is where the run sees the log as files.
+    pub fn shows_log(&self, path: &str) -> bool {
+        self.log.asks && log_files::split(path).is_some()
+    }
+    fn log_tree(&mut self) -> log_files::Tree<'_> {
+        log_files::Tree { nodes: &self.packages.nodes, time_ms: self.time_ms, log: &mut self.log }
+    }
+    /// `openChronologVirtualPath`, for a program that goes on to write with `writes`: what it opens is read alone.
+    pub(crate) fn open_log(&mut self, path: &str, oflags: i32, writes: bool) -> Result<Result<Found, u32>, Stop> {
+        let [creat, directory, exclusive, trunc] = [1, 2, 4, 8].map(|flag| oflags & flag != 0);
+        let Some(found) = self.log_tree().stat(path)? else {
+            return Ok(Err(if !creat || directory { ERRNO_NOENT } else { self.log_tree().refuse_write(path, true)? }));
+        };
+        let is_dir = found.stat.kind == NodeKind::Dir;
+        Ok(Err(if creat && exclusive {
+            ERRNO_EXIST
+        } else if directory && !is_dir {
+            ERRNO_NOTDIR
+        } else if is_dir && (creat || trunc) {
+            ERRNO_ISDIR
+        } else if trunc && found.stat.read_only {
+            ERRNO_ROFS
+        } else if !is_dir && !found.stat.read_only && (trunc || writes) {
+            return Err(Stop::Unsupported(alloc::format!("the log as files (a write to {path})")));
+        } else {
+            if let Content::Held(bytes) = &found.content {
+                self.held += bytes.len() as u64;
             }
-        }
-        Ok(place)
+            return Ok(Ok(found));
+        }))
     }
 
     /// `packages` are names with references.
@@ -443,7 +468,7 @@ impl Vfs {
         Vfs {
             drive,
             packages,
-            log_files: false,
+            log: Log::default(),
             posix: false,
             time_ms,
             passed_ns: 0,
@@ -534,7 +559,7 @@ impl Vfs {
 
     /// Set a file's or directory's modification time; without one, to now (`DemandVfs.setTime`).
     pub fn set_time(&mut self, raw: &str, mtime_ns: Option<u64>) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_NOENT) };
+        let Some((ns, sub)) = self.place(raw) else { return Ok(ERRNO_NOENT) };
         if self.stat(raw)?.is_none() {
             return Ok(ERRNO_NOENT);
         }
@@ -562,7 +587,7 @@ impl Vfs {
 
     /// Make a symbolic link in `/tmp`, `/nix`, or on the drive (`posix-processes-v1`).
     pub fn symlink(&mut self, target: &str, raw: &str) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
+        let Some((ns, sub)) = self.place(raw) else { return Ok(ERRNO_ROFS) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
@@ -706,7 +731,10 @@ impl Vfs {
 
     /// `open`: the content of a file in a package or on the committed drive, which is read where the run looks.
     pub fn open_stored(&mut self, raw: &str) -> Result<Option<Content>, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(None) };
+        let Some((ns, sub)) = self.place(raw) else { return Ok(None) };
+        if ns == Ns::Log {
+            return Ok(self.log_tree().stat(&sub)?.map(|found| found.content));
+        }
         if let Some(seen) = self.seen(ns, &sub)? {
             return Ok(if let Seen::File { content, .. } = seen { Some(content) } else { None });
         }
@@ -742,10 +770,11 @@ impl Vfs {
     }
 
     pub fn stat(&mut self, raw: &str) -> Result<Option<Stat>, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(None) };
+        let Some((ns, sub)) = self.place(raw) else { return Ok(None) };
         let dir = |ino: i64, mode: i64| Stat { kind: NodeKind::Dir, ino, size: 0, mode, updated_at_ms: 0, mtime_ns: None, target: None, read_only: true, committed: false };
         Ok(match ns {
             Ns::Root => Some(dir(1, 0o555)),
+            Ns::Log => self.log_tree().stat(&sub)?.map(|found| found.stat),
             Ns::Dev => {
                 if self.posix && matches!(sub.as_str(), "/ptmx" | "/pts") {
                     return Err(Stop::Unsupported(alloc::format!("/dev{sub}")));
@@ -815,25 +844,19 @@ impl Vfs {
     }
 
     pub fn readdir(&mut self, raw: &str) -> Result<Option<Vec<DirItem>>, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(None) };
+        let Some((ns, sub)) = self.place(raw) else { return Ok(None) };
         let item = |name: &str, kind: NodeKind, ino: i64| DirItem { name: String::from(name), kind, ino, fifo: false };
         Ok(match ns {
-            Ns::Root if self.log_files => return Err(Stop::Unsupported(String::from("the log as files (/)"))),
-            Ns::Root if self.posix => Some(alloc::vec![
-                item("bin", NodeKind::Dir, 22),
-                item("dev", NodeKind::Dir, 20),
-                item("mnt", NodeKind::Dir, 1),
-                item("nix", NodeKind::Dir, 23),
-                item("pkg", NodeKind::Dir, 3),
-                item("tmp", NodeKind::Dir, 2),
-                item("usr", NodeKind::Dir, 21),
-            ]),
-            Ns::Root => Some(alloc::vec![
-                item("dev", NodeKind::Dir, 20),
-                item("mnt", NodeKind::Dir, 1),
-                item("pkg", NodeKind::Dir, 3),
-                item("tmp", NodeKind::Dir, 2),
-            ]),
+            Ns::Root => {
+                let own: &[(&str, i64)] = if self.posix { &[("bin", 22), ("dev", 20), ("mnt", 1), ("nix", 23), ("pkg", 3), ("tmp", 2), ("usr", 21)] } else { &[("dev", 20), ("mnt", 1), ("pkg", 3), ("tmp", 2)] };
+                let mut out: Vec<DirItem> = own.iter().map(|(name, ino)| item(name, NodeKind::Dir, *ino)).collect();
+                if self.log.asks {
+                    out.extend(log_files::roots());
+                    out.sort_by(|a, b| js_cmp(&a.name, &b.name));
+                }
+                Some(out)
+            }
+            Ns::Log => self.log_tree().readdir(&sub)?,
             // Terminals are among the devices then, and none is proved
             Ns::Dev if self.posix && matches!(sub.as_str(), "/" | "/pts") => return Err(Stop::Unsupported(String::from("/dev"))),
             Ns::Dev => (sub == "/").then(|| DEVICES.iter().map(|(name, ino)| item(name, NodeKind::Device, *ino)).collect()),
@@ -899,7 +922,7 @@ impl Vfs {
     }
 
     pub fn chmod(&mut self, raw: &str, mode: i64) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_NOENT) };
+        let Some((ns, sub)) = self.place(raw) else { return Ok(ERRNO_NOENT) };
         let Some(st) = self.stat(raw)? else { return Ok(ERRNO_NOENT) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
@@ -930,7 +953,10 @@ impl Vfs {
     /// `writeFile`, keeping a reference to the writer's buffer (the overlay stores the view).
     pub fn write_file_shared(&mut self, raw: &str, bytes: Content, base: bool, set_mode: Option<i64>) -> Result<u32, Stop> {
         let mode = set_mode.unwrap_or(0o644);
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
+        let Some((ns, sub)) = self.place(raw) else { return Ok(ERRNO_ROFS) };
+        if ns == Ns::Log {
+            return self.log_tree().refuse_write(&sub, true);
+        }
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
@@ -981,7 +1007,10 @@ impl Vfs {
     }
 
     pub fn mkdir(&mut self, raw: &str, mode: i64) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
+        let Some((ns, sub)) = self.place(raw) else { return Ok(ERRNO_ROFS) };
+        if ns == Ns::Log {
+            return self.log_tree().refuse_write(&sub, false);
+        }
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
@@ -1019,7 +1048,10 @@ impl Vfs {
     }
 
     pub fn unlink(&mut self, raw: &str, require_dir: bool) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
+        let Some((ns, sub)) = self.place(raw) else { return Ok(ERRNO_ROFS) };
+        if ns == Ns::Log {
+            return self.log_tree().refuse_write(&sub, false);
+        }
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
@@ -1060,7 +1092,10 @@ impl Vfs {
     /// begins, it moves by reference (the phase's commands are sealed, then a `move` is staged). A
     /// file the current phase wrote moves with its bytes.
     pub fn rename(&mut self, from_raw: &str, to_raw: &str) -> Result<u32, Stop> {
-        let (Some((from_ns, from)), Some((to_ns, to))) = (self.place(from_raw)?, self.place(to_raw)?) else { return Ok(ERRNO_ROFS) };
+        let (Some((from_ns, from)), Some((to_ns, to))) = (self.place(from_raw), self.place(to_raw)) else { return Ok(ERRNO_ROFS) };
+        if (from_ns, to_ns) == (Ns::Log, Ns::Log) {
+            return self.log_tree().rename(&from, &to);
+        }
         let writable = |ns: Ns| matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt);
         let own = |ns: Ns| matches!(ns, Ns::Tmp | Ns::Nix);
         if from_ns != to_ns && !(own(from_ns) && own(to_ns)) {

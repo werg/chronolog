@@ -237,6 +237,8 @@ export async function runWasiProcessForProof(
   const { descriptor, inputs, cas, context } = options
   const partition: CasPartition = options.partition
   if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
+  // They choose what `/src`, `/db` and `/www` show, and a statement has no place for them
+  if (isRecord(inputs) && inputs.chronologFs !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:chronologFs')
   const hidden = options.salt !== undefined && options.salt.some(b => b !== 0), place = options.place ?? new Uint8Array()
   const reference = options.by ?? hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID)
   if (reference.length !== 32) throw new Error('WASI_PROCESS_REFERENCE_INVALID')

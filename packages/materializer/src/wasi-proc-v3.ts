@@ -4554,7 +4554,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         if (descriptor.queriesLog === true) {
           const cfsHints = isRecord(inputs.chronologFs) ? inputs.chronologFs : {}
           vfs.setChronologFs(new ChronologFs({
-            cas,
+            cas: shared.cas,
             partition: readPart,
             content,
             charge: bytes => { shared.charge(bytes) },
