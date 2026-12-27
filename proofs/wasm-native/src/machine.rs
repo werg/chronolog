@@ -1908,6 +1908,11 @@ impl Pieces for Program {
         let State { m, reads, born, bears, shown, claims, point } = state;
         let Point { mut unit, mut pc, mut frame, mut now, mut before, mut steps, mut stopped, mut ended, mut turns } = *point;
         let max_steps = steps.saturating_add(n);
+        // Whose line this is. A module without lines has a number too
+        let unit_of = |pc: u64| {
+            let at = units.iter().position(|u| u.first_line() == pc & !LINE_MASK);
+            at.ok_or_else(|| Stop::Trap("a line that there isn't".into()))
+        };
         while !ended && steps < max_steps {
             if now < std::mem::replace(&mut before, now) {
                 return Err(Stop::Trap("more fuel than there is room for".into()));
@@ -2228,10 +2233,7 @@ impl Pieces for Program {
                     row!(class, a, b);
                     (pc, frame, now) = (a[0], b[0], later);
                     // A module without lines has a number too
-                    let Some(at) = units.iter().position(|u| u.first_line() == pc & !LINE_MASK) else {
-                        return Err(Stop::Trap("a line that there isn't".into()));
-                    };
-                    unit = at;
+                    unit = unit_of(pc)?;
                     continue;
                 }
                 Class::Claim => {
@@ -2315,6 +2317,10 @@ impl Pieces for Program {
                         }
                     }
                 }
+            }
+            // A call or a return may have gone to another module
+            if module != pc & !LINE_MASK {
+                unit = unit_of(module)?;
             }
             (pc, frame, now) = (module | next as u64, next_frame, later);
         }

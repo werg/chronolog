@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use chronolog_wasi_proof_core::{
-    dylink::{SideImportKind, SideImportModule},
+    dylink::{SideExport, SideExportKind, SideImport, SideImportKind, SideImportModule, SideModule},
     meter::DL_FUNCTIONS,
 };
 use chronolog_wasm_compiler::{CompiledModule, frontend::CompiledLibrary, ir::{ConstExpr, ValType}};
@@ -169,11 +169,24 @@ pub(super) fn wanted(lib: &CompiledLibrary, codes: &[u64], places: &[Far]) -> Ve
     all
 }
 
-/// What others can have of it. `entry_of`: where a function begins that takes its arguments in the next frame.
-pub(super) fn exports(m: &CompiledModule, codes: &[u64], own_globals: &[u64], mut entry_of: impl FnMut(u32) -> Result<u64, String>) -> Result<Vec<Link>, String> {
+/// The names of a library that the runtime refuses once it has found what it wants. Nothing of it is ever used, so all that counts is which of them are functions.
+pub fn of_refused(side: &SideModule, exceptions: bool) -> Links {
+    let what = |function| if function { What::Foreign } else { What::Constant };
+    let exports = side.exports.iter().filter(|e| e.kind != SideExportKind::Other);
+    let link = |e: &SideExport| Link { name: e.name.clone(), what: what(e.kind == SideExportKind::Function), value: 0, entry: None };
+    let mut exports: Vec<Link> = exports.map(link).collect();
+    exports.sort_by(|a, b| a.name.cmp(&b.name));
+    let wanted = side.imports.iter().filter(|i| of_linker(i.module.as_str(), &i.name).is_none() || i.kind != SideImportKind::Function);
+    let want = |i: &SideImport| Wanted { module: i.module.as_str().into(), name: i.name.clone(), what: what(i.kind == SideImportKind::Function) };
+    Links { exports, exceptions, wanted: wanted.map(want).collect(), ..Links::default() }
+}
+
+/// What others can have of it. `own_globals`: what a program's globals are at first. Where the entries of a library lie only the linker knows. `entry_of`: where a function begins that takes its arguments in the next frame.
+pub(super) fn exports(m: &CompiledModule, codes: &[u64], own_globals: Option<&[u64]>, mut entry_of: impl FnMut(u32) -> Result<u64, String>) -> Result<Vec<Link>, String> {
     // A later segment takes places of an earlier one. Of several entries for a function the first one counts
     let mut table = BTreeMap::new();
     for (at, e) in m.elements.iter().filter_map(|e| Some((e.offset.as_ref()?, e))) {
+        let Some(own_globals) = own_globals else { break };
         let at = constant(at, own_globals)?;
         table.extend((at as u32..).zip(e.items.iter().copied()));
     }

@@ -9,6 +9,7 @@
 use crate::abi::{CompileStats, ImportFunc, SlotHeader, TargetArch, TrapKind, SLOT_ABI_VERSION, SLOT_MAGIC};
 use crate::ir::*;
 use crate::simd::simd_fuel_weight;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -17,7 +18,7 @@ use chronolog_wasi_proof_core::stops::Asks;
 use chronolog_wasi_proof_core::{admission, dylink};
 use chronolog_wasi_proof_core::cas::blob_dag_hash;
 use chronolog_wasi_proof_core::host::Stop;
-use chronolog_wasi_proof_core::dylink::SideModule;
+use chronolog_wasi_proof_core::dylink::{SideModule, Unloadable};
 use chronolog_wasi_proof_core::meter::{self, frame_weight, LinkingMode, Rejected, WASM_STRETCH_OVERRUN};
 use wasmparser::{
     BlockType, CompositeInnerType, ConstExpr as WpConstExpr, DataKind, ElementItems, ElementKind,
@@ -100,10 +101,12 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
 }
 
 /// Why there is no library.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum NoLibrary {
     /// `dlopen` says so, behind the file's name.
     Refused(String),
+    /// It says so too, but only once every name is found that the library wants (`dylink::Unloadable::Refused`).
+    Unbuilt(Box<SideModule>, String),
     /// The runtime may have it, or refuse it in other words: such a run has no result here.
     Unlike(String),
 }
@@ -114,12 +117,15 @@ pub struct CompiledLibrary {
     pub module: CompiledModule,
 }
 
-/// The same for a library. `exceptions`: whether the program has the global by which functions say that they threw, as `lower_side_exceptions` wants it.
+/// The same for a library. `exceptions`: whether the program has the global by which functions say that they threw, as `lower_side` wants it.
 pub fn compile_library(bytes: &[u8], max_memory_bytes: u64, exceptions: bool, target: TargetArch) -> Result<CompiledLibrary, NoLibrary> {
     let side = dylink::parse_side_module(bytes).map_err(NoLibrary::Refused)?;
     let unlike = |Rejected(why)| NoLibrary::Unlike(why.to_string());
-    let lowered = if exceptions { Some(dylink::lower_side_exceptions(&side.prepared).map_err(NoLibrary::Unlike)?) } else { None };
-    let plain = lowered.as_ref().unwrap_or(&side.prepared);
+    let plain = &match dylink::lower_side(&side.prepared, exceptions) {
+        Ok(plain) => plain,
+        Err(Unloadable::Refused(why)) => return Err(NoLibrary::Unbuilt(Box::new(side), why)),
+        Err(Unloadable::Unlike(why)) => return Err(NoLibrary::Unlike(why)),
+    };
     let metered = meter::instrument_with(plain, max_memory_bytes, LinkingMode::Side, meter::validate).map_err(unlike)?;
     let stop = |stop: Stop| NoLibrary::Unlike(format!("{stop:?}"));
     admission::check_side_limits(&metered.bytes).map_err(stop)?;

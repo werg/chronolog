@@ -4,12 +4,13 @@ import { getProllyValueNodeSync, prollyRangeNodesSync, rangeProllyKeysSync } fro
 import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
   CasContentInvalidError, casRef, computeBlobDagHash, contentListNodes, MerklePageFile, openBlobDagSync, openContentList, parseCasRef,
-  type BlobDagReader, type CasPartition, type ContentAddressedStore, type ContentList, type MerklePageSize,
+  type BlobDagReader, type CasNode, type CasPartition, type ContentAddressedStore, type ContentList, type MerklePageSize,
 } from '@chronolog/records'
 import { packageNodeOf, treeNodeOf } from './decoded-nodes.js'
 import { PagedFile, type PagedFileStore, type StagedContent, type StagedFile, type StoredContent, type StoredFile } from './paged-file.js'
 import { MissingContentNodesError, MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
 import type { FetchMissing } from './derivation-job.js'
+import { canPause } from './wasm-paused-reads.js'
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
@@ -340,7 +341,7 @@ export function listingDigest(names: readonly string[]): string {
 }
 
 /** An answer wraps a state or a result in one object (`{ value }`), and those may be as large as a value may be. */
-const TOPIC_ANSWER_LIMITS = { maxBytes: JSON_VALUE_LIMITS.maxBytes + 16, maxNodes: JSON_VALUE_LIMITS.maxNodes + 1, maxDepth: JSON_VALUE_LIMITS.maxDepth + 1 }
+export const TOPIC_ANSWER_LIMITS = { maxBytes: JSON_VALUE_LIMITS.maxBytes + 16, maxNodes: JSON_VALUE_LIMITS.maxNodes + 1, maxDepth: JSON_VALUE_LIMITS.maxDepth + 1 }
 
 /** What a read set names of a topic query's answer. */
 export function topicAnswerDigest(answer: { readonly value?: JsonValue; readonly error?: string }): string {
@@ -635,9 +636,10 @@ export async function loadWasiFault(
   if (await loadHeld(cas, error, partition, hydrated)) return true
   if (fetch === undefined) return false
   perfCount('wasi-proc-v3.fault-fetch')
-  const tree = error instanceof MissingContentTreeError ? error.treeRoot : undefined
-  await fetch(tree !== undefined ? { tree } : { nodes: error instanceof MissingContentNodesError ? error.nodes : [error.hash] }).catch(() => undefined)
-  if (tree !== undefined) hydrated.delete(tree)
+  const nodes = error instanceof MissingContentNodesError ? error.nodes : [error.hash]
+  const tree = error instanceof MissingContentTreeError || error instanceof MissingContentNodesError ? error.within : undefined
+  await fetch(tree !== undefined ? { tree } : { nodes }).catch(() => undefined)
+  if (error instanceof MissingContentTreeError) hydrated.delete(error.treeRoot)
   return loadHeld(cas, error, partition, hydrated)
 }
 
@@ -663,9 +665,19 @@ function after(all: readonly string[], root: string): readonly string[] | null {
   return at < 0 ? null : [...all.slice(at + 1), ...all.slice(0, at)]
 }
 
+/** What `node` links. A package's or a tree's links are in no order that means anything, so there its files come first, by path. */
+function linksByPath(node: CasNode): readonly string[] {
+  let files = packageNodeOf(node)?.files
+  if (files === undefined) try { files = treeNodeOf(node).entries } catch { return node.links }
+  return [...new Set([...Object.values(files).map(parseCasRef), ...node.links])]
+}
+
 /** The stops of one run that load only what it faulted on; each later one also reads ahead (`FaultReadAhead`). */
 const FAULTS_WITHOUT_READ_AHEAD = 4
 const FIRST_READ_AHEAD_BYTES = 256 * 1024
+/** What a run that goes on where it paused may have read ahead for nothing: this much, and as many times what it made use of. */
+const UNUSED_AHEAD_BYTES = 1024 * 1024
+const UNUSED_AHEAD_TIMES = 3
 
 /**
  * A run starts again for what it faulted on, so one that reads many small files one after another
@@ -673,15 +685,24 @@ const FIRST_READ_AHEAD_BYTES = 256 * 1024
  * run may read next, twice as much as the stop before: the drive's index and entries, and the
  * content of the files that follow the one it faulted on (in path order, then from the start), the
  * other libraries on its search path, or the rest of the package or tree that holds it. The number of stops grows with the logarithm of
- * what a run reads. Like every load, it changes when a run ends, never what it answers.
+ * what a run reads. A stop that only pauses the run costs it one read and none of its work, so there the read-ahead grows
+ * with what the run makes use of: a program that reads a few files here and there of a large installation (a Node program
+ * its modules) would otherwise have all of it loaded, at every step. Like every load, it changes when a run ends, never
+ * what it answers.
  */
 export class FaultReadAhead {
   #stops = 0
   #reading = false
+  #ahead = 0
+  readonly #usedBefore: number
+  /** The content that each entry of the drive names, by the entry: they are looked through at each stop. */
+  readonly #contentOf = new Map<string, string | null>()
   /** Nodes that may hold what a stop is for, and were not held themselves yet: the packages, then what the run stopped for. */
   #holders: string[]
   /** What the held ones link, by each link: a run stops hundreds of times, and there are hundreds of packages. */
-  readonly #beside = new Map<string, readonly string[]>()
+  readonly #beside = new Map<string, { readonly holder: string; readonly links: readonly string[] }>()
+  /** The library that the last stop was in. */
+  #within: string | undefined
   /** The packages' libraries, in the packages' order. */
   readonly #libraries = new Set<string>()
   readonly #ofPackages: ReadonlySet<string>
@@ -694,47 +715,63 @@ export class FaultReadAhead {
   ) {
     this.#holders = Object.values(packages).map(parseCasRef)
     this.#ofPackages = new Set(this.#holders)
+    this.#usedBefore = cas.aheadRead
   }
 
   /**
    * After a stop's own load (`loadWasiFault`): what it reads ahead, one stop's at a time. It never fails a run: what is wrong here, the
-   * run finds itself if it reads it. A run that starts again waits for it, one that goes on where it paused does not.
+   * run finds itself if it reads it. A run that starts again waits for it, one that goes on where it paused (`paused`) does not.
    */
-  async after(error: MissingDependencyError): Promise<void> {
+  async after(error: MissingDependencyError, paused = false): Promise<void> {
     const root = error instanceof MissingContentTreeError ? error.treeRoot : error.hash
     this.#holders.push(root)
     if (++this.#stops <= FAULTS_WITHOUT_READ_AHEAD || this.#reading) return
+    let bytes = FIRST_READ_AHEAD_BYTES * 2 ** Math.min(this.#stops - FAULTS_WITHOUT_READ_AHEAD - 1, 20)
+    if (paused) {
+      const used = this.cas.aheadRead - this.#usedBefore
+      bytes = Math.min(bytes, UNUSED_AHEAD_BYTES + (1 + UNUSED_AHEAD_TIMES) * used - this.#ahead)
+      if (bytes <= 0) return
+    }
     this.#reading = true
-    const bytes = FIRST_READ_AHEAD_BYTES * 2 ** Math.min(this.#stops - FAULTS_WITHOUT_READ_AHEAD - 1, 20)
     try {
       let next = this.#next(root)
       if (next === null && this.treeRoot !== null) {
-        await this.cas.readAhead([this.treeRoot], this.partition, bytes)
+        // The run has looked up the file it stopped for, so what the drive's index has around it is held
         next = after(this.#driveContents(), root)
+        if (next === null) {
+          this.#ahead += await this.cas.readAhead([this.treeRoot], this.partition, bytes)
+          next = after(this.#driveContents(), root)
+        }
       }
-      if (next !== null && next.length > 0) await this.cas.readAhead(next, this.partition, bytes)
+      if (next !== null && next.length > 0) this.#ahead += await this.cas.readAhead(next, this.partition, bytes)
     } catch { /* read when it is asked for */ } finally { this.#reading = false }
   }
 
   /** The contents beside `root` in what holds it, those after it first; null when no package and nothing the run stopped for names it. */
   #next(root: string): readonly string[] | null {
-    this.#holders = this.#holders.filter(hash => {
-      const node = this.cas.getSyncView(hash, this.partition)
-      if (node === null) return true
+    const unheld: string[] = []
+    // A package brings its library, which is looked at behind it
+    for (const holders = this.#holders; holders.length > 0;) {
+      const hash = holders.shift()!, node = this.cas.getSyncView(hash, this.partition)
+      if (node === null) { unheld.push(hash); continue }
+      if (node.links.length === 0) continue
       const lib = this.#ofPackages.has(hash) ? packageNodeOf(node)?.tool?.libRoot : undefined
-      if (lib !== undefined) this.#libraries.add(parseCasRef(lib))
-      for (const link of node.links) if (!this.#beside.has(link)) this.#beside.set(link, node.links)
-      return false
-    })
+      if (lib !== undefined && !this.#libraries.has(parseCasRef(lib))) { this.#libraries.add(parseCasRef(lib)); holders.push(parseCasRef(lib)) }
+      const beside = { holder: hash, links: linksByPath(node) }
+      for (const link of beside.links) if (!this.#beside.has(link)) this.#beside.set(link, beside)
+    }
+    this.#holders = unheld
+    // Packages, their libraries, and trees read by reference link what they hold
+    const beside = this.#beside.get(root), library = this.#libraries.has(root) ? root : beside !== undefined && this.#libraries.has(beside.holder) ? beside.holder : undefined
+    const moved = library !== undefined && library !== this.#within && (library === root || this.#within !== undefined)
+    this.#within = library
     // A search path is looked through one library after another (Python's, for a module or a
     // distribution's metadata): those the run has listed, whose index is held
-    if (this.#libraries.has(root)) {
-      const others = after([...this.#libraries].filter(lib => lib === root || this.cas.getSyncView(lib, this.partition) !== null), root)
+    if (moved) {
+      const others = after([...this.#libraries].filter(lib => lib === library || this.cas.getSyncView(lib, this.partition) !== null), library)
       if (others !== null && others.length > 0) return others
     }
-    // Packages, their libraries, and trees read by reference link what they hold
-    const holder = this.#beside.get(root)
-    return holder === undefined ? null : after(holder, root)
+    return beside === undefined ? null : after(beside.links, root)
   }
 
   /** What the drive's held index leads to, in path order: each file's content, or its entry while that is not held. */
@@ -748,11 +785,15 @@ export class FaultReadAhead {
       else if (node.kind === 'branch') for (const child of node.children) visit(child.casHash)
       else if (node.kind === 'leaf') {
         for (const { valueHash } of node.entries) {
-          const value = this.cas.getSyncView(valueHash, this.partition)
-          if (value === null) { out.push(valueHash); continue }
-          const entry = JSON.parse(decodeUtf8(value.bytes)) as VfsEntry
-          const content = entry.pageRoot ?? contentRef(entry)
-          if (content !== null && CAS_REF_RE.test(content)) out.push(parseCasRef(content))
+          let content = this.#contentOf.get(valueHash)
+          if (content === undefined) {
+            const value = this.cas.getSyncView(valueHash, this.partition)
+            if (value === null) { out.push(valueHash); continue }
+            const entry = JSON.parse(decodeUtf8(value.bytes)) as VfsEntry, ref = entry.pageRoot ?? contentRef(entry)
+            content = ref !== null && CAS_REF_RE.test(ref) ? parseCasRef(ref) : null
+            this.#contentOf.set(valueHash, content)
+          }
+          if (content !== null) out.push(content)
         }
       }
     }
@@ -1013,30 +1054,33 @@ export class PackageMounts {
   }
 
   /**
-   * The reader of the file at `rel` (blob `hash`). A file below the package's `/lib` faults in the
-   * library, which it loads whole: an import system reads many of its files. Any other file is
-   * read alone. Opening it, which a lookup does for its size, needs its blob's root node only: a
-   * fault there loads that node and the unheld roots of the files beside `near` (a path in the
-   * directory looked at), each alone. A read of its content then loads the file whole, never the
-   * rest of the package: a program that only looks at its executable (CPython resolving
-   * `sys.executable`) loads one node of it.
+   * The reader of the file at `rel` (blob `hash`), which is read alone. Opening it, which a lookup
+   * does for its size, needs its blob's root node only: a fault there loads that node and the unheld
+   * roots of the files beside `near` (a path in the directory looked at), each alone. A read of its
+   * content then loads the file whole, never the rest of the package: a program that only looks at
+   * its executable (CPython resolving `sys.executable`) loads one node of it.
+   *
+   * An import system reads many of the files below the package's `/lib`. A run that pauses for what it
+   * lacks loads those it reads and what `FaultReadAhead` reads ahead; where no run can pause, a fault
+   * loads the library whole. A device without a file of it asks the log for the library in either case.
    */
   #open(idx: PackageMount, rel: string, hash: string, near: string): BlobDagReader {
-    if (inLibTree(idx, rel)) return openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(idx.lib!))
+    const lib = inLibTree(idx, rel) ? idx.lib : undefined
+    if (lib !== undefined && !canPause()) return openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(lib))
     return openBlobDagSync(this.#cas, hash, this.#partition, missing => {
-      if (missing !== hash) throw new MissingContentTreeError(missing, hash)
-      throw new MissingContentNodesError(hash, this.#unheldBeside(idx, near))
+      if (missing !== hash) throw new MissingContentTreeError(missing, hash, lib)
+      throw new MissingContentNodesError(hash, this.#unheldBeside(idx, near), lib)
     })
   }
 
-  /** The roots of the files in the directory of `near` (outside the library) that the store does not hold. */
+  /** The roots of the files in the directory of `near` that the store does not hold (without the library's where that is loaded whole). */
   #unheldBeside(idx: PackageMount, near: string): string[] {
     const dir = parentDir(near)
     const prefix = dir === '/' ? '/' : `${dir}/`
     const out: string[] = []
     for (const [name, kind] of this.#entries(idx, dir) ?? []) {
       if (out.length >= PACKAGE_LOOKUP_FAULT_NODES) break
-      if (kind !== 'file' || inLibTree(idx, prefix + name)) continue
+      if (kind !== 'file' || (inLibTree(idx, prefix + name) && !canPause())) continue
       const hash = this.#blob(idx, prefix + name)!
       if (this.#cas.getSyncView(hash, this.#partition) === null) out.push(hash)
     }

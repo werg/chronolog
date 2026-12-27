@@ -29,6 +29,8 @@ struct Library {
     /// Of the module among those of the run, and the line that sets it up.
     number: u64,
     setup: u64,
+    /// Why the runtime refuses it after it has found all that it wants, or nothing.
+    refused: String,
     exceptions: bool,
     exports: Exports,
     memory: [u32; 2],
@@ -125,14 +127,14 @@ impl Linkable {
         match flags >> 8 {
             0 => File::Refused(facts.text()),
             1 => {
-                facts.text();
+                let refused = facts.text();
                 let exports = Exports::read(&mut facts);
                 let [setup, mem_size, mem_align, table_size, table_align] = core::array::from_fn(|_| facts.word());
                 let needed = (0..facts.word()).map(|_| facts.text()).collect();
                 let data = (0..facts.word()).map(|_| [facts.word() as u32, facts.word() as u32]).collect();
                 let wanted = (0..facts.word()).map(|_| Want { from: facts.word(), what: facts.word(), name: facts.text() }).collect();
                 let (memory, table) = ([mem_size as u32, mem_align as u32], [table_size as u32, table_align as u32]);
-                File::Library(Library { number: self.number as u64, setup, exceptions: flags >> 2 & 1 != 0, exports, memory, table, needed, data, wanted })
+                File::Library(Library { number: self.number as u64, setup, refused, exceptions: flags >> 2 & 1 != 0, exports, memory, table, needed, data, wanted })
             }
             // The runtime may have it, and nothing here says how
             _ => no(),
@@ -437,6 +439,9 @@ impl LiveInstance {
         for (i, p) in plan.iter().enumerate() {
             // Its lines are there for programs of one kind, and its globals once for each program
             must(p.of.exceptions == exceptions);
+            if !p.of.refused.is_empty() {
+                return link(format!("{}: refused ({})", p.path, p.of.refused));
+            }
             let others = self.dl().modules.iter().map(|m| m.of.number).chain(plan[..i].iter().map(|p| p.of.number));
             must(others.into_iter().all(|n| n != p.of.number));
         }

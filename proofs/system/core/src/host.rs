@@ -1787,6 +1787,10 @@ impl Process {
             return unsupported("source that is read outside of a call");
         }
         let answer = self.answer(sh, sp, inst, module, field, args);
+        if sh.vfs.log.uncounted() {
+            let used = sh.used() + sh.left().saturating_sub(inst.fuel().max(0) as u64);
+            sh.vfs.log.count(used);
+        }
         // The runtime charges for each directory of `/src` as it reads it, and where the fuel ends there it has read no more
         let units: u64 = owed(sh).into_iter().map(|bytes| host_fuel(bytes, 0)).sum();
         if units > 0 {

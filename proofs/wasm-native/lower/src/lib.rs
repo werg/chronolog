@@ -26,7 +26,7 @@ mod tables;
 mod vector;
 use chronolog_wasi_proof_core::dylink;
 use chronolog_wasm_compiler::frontend::CompiledLibrary;
-pub use linking::{Link, Links, Wanted, What};
+pub use linking::{Link, Links, Wanted, What, of_refused};
 use program::*;
 use slices::{Mark, Slices};
 
@@ -2811,7 +2811,8 @@ fn build<'m>(m: &'m CompiledModule, lib: Option<&CompiledLibrary>, role: Role, r
         globals.resize(linking::SHARED as usize, 0);
     }
     if lib.is_some() {
-        globals.clear();
+        // Of a memory that only the linker reads: how much there is
+        globals.truncate(2);
     }
     let of_memory = globals.len();
     globals.extend(own_first);
@@ -2913,7 +2914,7 @@ fn build<'m>(m: &'m CompiledModule, lib: Option<&CompiledLibrary>, role: Role, r
         }
     }
     let links = if linked.is_some() || lib.is_some() {
-        let exports = linking::exports(m, &l.types, &own, |f| Ok(entry_of(&mut out, FRAME, f)?[1]))?;
+        let exports = linking::exports(m, &l.types, lib.is_none().then_some(&own[..]), |f| Ok(entry_of(&mut out, FRAME, f)?[1]))?;
         let exceptions = match lib {
             Some(_) => m.imported_globals.iter().any(|(_, name)| name == dylink::WASM_EXCEPTION_GLOBAL),
             None => m.exports.iter().any(|e| !e.function && e.name == dylink::WASM_EXCEPTION_GLOBAL),

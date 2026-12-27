@@ -73,6 +73,10 @@ A library is one more module of the run, with lines and globals of its own. It h
 
 **Calls between modules.** An import of a library is a cell that says where the function begins, set by `setup`. Such a call and one through the table are the same line, and the word that it writes to come back by has the module's number too.
 
+**A library that the runtime refuses** has a proof of that too. What isn't a library at all is refused when the file is read. One that waits by itself (`memory.atomic.wait32`) is refused only after every name is found that it and the others want, so for such a one the facts have its names, and what the runtime says.
+
+**Atomic instructions of a library** become ordinary ones by the core's own pass (`proofs/system/core/src/side_atomics.rs`), with the bytes that the runtime makes.
+
 **A module has one number in a run.** So a run in which two processes load the same library works, since their cells differ by the process, and one that loads one file twice under two paths in one process has no proof.
 
 ## Threads
@@ -172,7 +176,7 @@ These shared cases have a name by the reference's interpreter, and its compiled 
 | `posix-early-time` | a time of a file before 1970 |
 | `package-both`, `package-form`, `package-inodes` | packages in an unusual form, and listings by their order |
 | `drive-blob-size` | a file whose size isn't what its entry says |
-| `libraries-forked`, `libraries-atomics`, `libraries-other-type` | a fork after a library was loaded, and libraries that the reference doesn't load |
+| `libraries-forked`, `libraries-other-type` | a fork after a library was loaded, and a library that wants a function of another type than there is |
 | `threads-*` (11) | threads, which the compiled form doesn't have |
 
 A proof tells the difference between "refused" and "false" as little as before: there is none in either case.

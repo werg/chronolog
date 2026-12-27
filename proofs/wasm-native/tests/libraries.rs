@@ -12,7 +12,7 @@ use chronolog_wasi_proof_core::{
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{Class, Passes, Program, Run, Runs, chips},
+    machine::{Class, Program, Run, Runs, Space, chips},
     stated,
 };
 use rand::rng;
@@ -86,16 +86,25 @@ fn case(name: &str) -> (Vec<u8>, Invocation, String) {
 
 #[test]
 fn a_library_is_called_as_by_the_reference() {
-    for name in ["libraries-called", "libraries-missing", "libraries-trapping"] {
+    let mut wrong = vec![];
+    for name in ["libraries-called", "libraries-missing", "libraries-trapping", "libraries-atomics", "libraries-atomics-all", "libraries-waits"] {
         let (module, of, theirs) = case(name);
         let program = program(&module, &of);
-        let (run, mine) = stated::run_process(&program, &module, of, MOST).unwrap();
-        println!("{name}: {} steps", run.steps);
-        assert_eq!(mine.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
-        assert!(sound(&program, &run), "{name}");
+        match stated::run_process(&program, &module, of, MOST) {
+            Err(e) => wrong.push(format!("{name}: {e}")),
+            Ok((run, mine)) => {
+                println!("{name}: {} steps", run.steps);
+                if mine.iter().map(|b| format!("{b:02x}")).collect::<String>() != theirs {
+                    wrong.push(format!("{name}: another name"));
+                } else if !sound(&program, &run) {
+                    wrong.push(format!("{name}: rows that don't fit"));
+                }
+            }
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     // The reference has no proofs of these
-    for name in ["libraries-forked", "libraries-atomics", "libraries-other-type"] {
+    for name in ["libraries-forked", "libraries-other-type"] {
         let (module, of, _) = case(name);
         assert!(stated::run_process(&program(&module, &of), &module, of, MOST).is_err(), "{name}");
     }
@@ -213,6 +222,32 @@ fn libraries_share_what_the_reference_lets_them() {
     }
 }
 
+/// The runtime refuses a library that waits by itself, but only after it has found every name that it and all the others want. Until then its own names count.
+#[test]
+fn a_library_is_refused_after_its_names_are_found() {
+    let waits = |wants: &str| library(16, 0, "", &format!(r#"
+        (import "env" "{wants}" (func (param i32) (result i32))) (global (export "cell") i32 (i32.const 8))
+        (func (export "f") (param i32) (result i32) (memory.atomic.wait32 (i32.const 0) (local.get 0) (i64.const 0)))"#));
+    let (refused, missing, two) = (waits("twice"), waits("nobody"), two());
+    // It ends with the letter by which the message goes on after the file's name
+    let body = |at: u32| format!("(if (call $dlopen (i32.const {at}) (i32.const 2)) (then (call $exit (i32.const 1)))) (call $exit (i32.load8_u offset=13 (call $dlerror)))");
+    for (what, one, at, letter) in [
+        ("by itself", &refused, 64, b'r'),
+        ("a name is missing", &missing, 64, b's'),
+        ("another one needs it", &refused, 96, b'r'),
+        ("another one needs it and a name is missing", &missing, 96, b's'),
+    ] {
+        let module = main(&body(at));
+        let of = || asked(&[("one.so", one), ("two.so", &two)]);
+        let theirs = reference::run(of(), &module).unwrap();
+        assert!(matches!(theirs.result.outcome, Outcome::Exit(code) if code == i32::from(letter)), "{what}: {}", theirs.result.outcome.name());
+        let program = program(&module, &of());
+        let (run, name) = stated::run_process(&program, &module, of(), MOST).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(name, theirs.stated.names.run, "{what}");
+        assert!(sound(&program, &run), "{what}");
+    }
+}
+
 /// Nobody but the lines that all agree on says which module goes on.
 #[test]
 fn modules_call_each_other_only_by_their_entries() {
@@ -228,16 +263,31 @@ fn modules_call_each_other_only_by_their_entries() {
     // What the library's lines are, what the linker puts into a cell of it, and where a call goes or comes back to
     let at = program.others.iter().position(|u| u.links.as_ref().is_some_and(|l| l.setup > 0)).unwrap();
     let find = |class: Class| program.others[at].lines.iter().rposition(|i| i.class == class).unwrap();
+    // A line that ran and reads a cell of the library's own: the number of its module is part of where that is
+    let own = {
+        let width = chips().iter().find(|c| c.name == "get").unwrap().n_inputs;
+        let rows = honest.clone().rows_of("get").clone();
+        let [pc, whose] = [1, 7];
+        let first = program.others[at].first_line();
+        let row = rows.chunks(width).find(|r| r[pc] & !lower::program::LINE_MASK == first && r[whose] >> lower::program::MODULE != 0);
+        (row.unwrap()[pc] - first) as usize
+    };
     let changes: [(&str, Box<dyn Fn(&mut Program)>); 5] = [
         ("another constant in the library", Box::new(|p| { let l = find(Class::Get); p.others[at].lines[l].c[0] ^= 1 })),
-        ("a cell of the program instead of its own", Box::new(|p| { let l = find(Class::Get); p.others[at].lines[l].c[1] = 0 })),
+        ("a cell of the program instead of its own", Box::new(|p| p.others[at].lines[own].c[1] &= (1 << lower::program::MODULE) - 1)),
         ("a place in the program to go back to", Box::new(|p| { let l = p.others[at].lines.iter().position(|i| i.class == Class::Ret).unwrap(); p.others[at].lines[l].c[0] ^= 4096 })),
         ("another image", Box::new(|p| p.others[at].image[0].1 ^= 1)),
-        ("other facts", Box::new(|p| p.facts.last_mut().unwrap().1 ^= 1 << 56)),
+        ("another place where a function of it begins", Box::new(|p| {
+            let begins = p.others[at].links.as_ref().unwrap().exports.iter().find(|e| e.name == "add").unwrap().value;
+            let room = |cell: u64| (cell - Space::Facts.first_cell()) / lower::program::FACTS_CELLS;
+            let number = p.others[at].first_line() >> lower::program::LINE_BITS;
+            p.facts.iter_mut().filter(|(cell, v)| room(*cell) == number && *v == begins).for_each(|f| f.1 += 1)
+        })),
     ];
     for (what, change) in &changes {
         let mut other = program.clone();
         change(&mut other);
+        assert!(other.others[at].lines != program.others[at].lines || other.others[at].image != program.others[at].image || other.facts != program.facts, "{what}");
         match other.run(&asked, MOST) {
             Ok(run) => assert!(!sound(&program, &run), "{what}"),
             Err(e) => println!("no run: {what}: {e:?}"),

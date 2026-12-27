@@ -6,7 +6,7 @@ use chronolog_wasi_proof_core::{cas::blob_dag_hash, request, statement::{Invocat
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{Lie, Passes, Program, REGIONS, Run, Runs, chips},
+    machine::{Keep, Lie, Passes, Program, REGIONS, Run, Runs, chips},
     stated,
 };
 use rand::rng;
@@ -57,14 +57,22 @@ fn threads_run_as_by_the_reference() {
     let cases = cases();
     let of_threads = cases.iter().filter(|c| c["name"].as_str().unwrap().starts_with("threads-"));
     // This one takes a billion steps
+    let mut wrong = vec![];
     for case in of_threads.filter(|c| c["name"] != "threads-long-turns") {
         let (module, of) = read(case);
         let program = program(&module, &of);
         let looked = stated::look_at_process(&program, &module, of, MOST);
-        let (steps, name) = looked.unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
-        println!("{}: {steps} steps", case["name"]);
-        assert_eq!(hex(&name), case["journal"].as_str().unwrap()[..64], "{}", case["name"]);
+        let how = match looked {
+            Ok((steps, name)) if hex(&name) == case["journal"].as_str().unwrap()[..64] => {
+                println!("{}: {steps} steps", case["name"]);
+                continue;
+            }
+            Ok(_) => "another name".to_string(),
+            Err(e) => e.to_string(),
+        };
+        wrong.push(format!("{}: {how}", case["name"]));
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The program's first thread sets a global, starts another one, and sets it again. The other one ends the run with what it finds there.
@@ -108,7 +116,7 @@ fn a_thread_begins_with_the_globals_of_the_one_that_started_it() {
     let unit = program.guest.as_ref().unwrap();
     let cell = REGIONS[1].0 ^ 2 << REGIONS[1].1 | (unit.first_global as u64 + lower::program::FIRST_GLOBAL as u64 + unit.of_memory as u64);
     for lie in [Lie::Late(cell), Lie::Fresh(cell)] {
-        let run = program.passes(&request, MOST, u64::MAX, Some(lie)).unwrap();
+        let run = program.passes(&request, MOST, u64::MAX, Some(lie), Keep { rows: usize::MAX, snaps: 1 }).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
         assert!(!fits(&program, &run), "{lie:?}");
         assert_eq!(accepted(&program, &run), [Some(false); 2], "{lie:?}");

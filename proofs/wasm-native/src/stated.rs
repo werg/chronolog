@@ -11,7 +11,7 @@ use std::{
 };
 
 use chronolog_run_statement::{Digest, limits};
-use chronolog_wasi_proof_core::{admission, cas::blob_dag_hash, content::{CasNode, Content, Nodes, Stored}, dylink, host, statement::Invocation};
+use chronolog_wasi_proof_core::{admission, cas::blob_dag_hash, content::{CasNode, Content, Nodes, Stored}, dylink::{self, SideModule}, host, statement::Invocation};
 use chronolog_wasm_compiler::{CompiledModule, TargetArch, compile_module, frontend::{NoLibrary, compile_library}};
 use rand::CryptoRng;
 use sha2::{Digest as _, Sha256};
@@ -21,7 +21,7 @@ use crate::{
     bus::{Boundary, Tuples},
     chip::Chip,
     record::Num,
-    lower::{self, Link, Role, program::{FACTS_CELLS, LINE_MASK, MEMORY_MASK, MOST_MODULES, OWNER_MASK, THREAD_START}},
+    lower::{self, Link, Links, Role, program::{FACTS_CELLS, LINE_MASK, MEMORY_MASK, MOST_MODULES, OWNER_MASK, THREAD_START}},
     machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, has_places, log_committed, time},
@@ -257,6 +257,29 @@ impl Words {
     }
 }
 
+impl Words {
+    /// `why`: what the runtime says if it refuses the library after it has found all names, or nothing.
+    fn library(&mut self, side: &SideModule, links: &Links, why: &str) {
+        self.word(LIBRARY | (links.exceptions as u64) << 2);
+        self.text(why);
+        self.exports(&links.exports);
+        self.word(links.setup as u64);
+        self.0.extend([side.dylink.mem_size, side.dylink.mem_align, side.dylink.table_size, side.dylink.table_align].map(u64::from));
+        self.word(side.dylink.needed.len() as u64);
+        side.dylink.needed.iter().for_each(|name| self.text(name));
+        self.word(side.data.len() as u64);
+        side.data.iter().for_each(|d| self.0.extend([d.offset as u64, d.bytes.len() as u64]));
+        self.word(links.wanted.len() as u64);
+        for want in &links.wanted {
+            let from = ["env", "GOT.mem", "GOT.func"].iter().position(|m| *m == want.module);
+            self.0.extend([from.expect("a library has no others") as u64, want.what.code()]);
+            self.text(&want.name);
+        }
+    }
+}
+/// What stands before the names of a module that is a library, among other bits.
+const LIBRARY: u64 = 1 << 8;
+
 /// What makes the lines of a program that runs in slices.
 type Lines<'a> = &'a dyn Fn(&CompiledModule) -> Result<Unit, String>;
 /// Where a program's lines are, and who makes them if it isn't [`lower::beside`].
@@ -340,7 +363,6 @@ fn known(module: &[u8], runs: Option<Place>, exceptions: bool, facts: &mut Words
 
 /// Says what the linker has to know of a module that is no program (`Linkable` in `seal/system`).
 fn library(module: &[u8], runs: Option<Place>, exceptions: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
-    const LIBRARY: u64 = 1 << 8;
     let number = runs.and_then(|place| match place {
         Place::Beside(number) => Some(number),
         Place::InSlices(_) => None,
@@ -354,26 +376,11 @@ fn library(module: &[u8], runs: Option<Place>, exceptions: bool, facts: &mut Wor
         }
         // Runs that load it have no proof, and others do
         Err(NoLibrary::Unlike(_)) => about.word(LIBRARY << 1),
-        Ok(lib) => match number.map(|number| (number, lower::library(&lib, number))) {
-            None | Some((_, Err(_))) => about.word(LIBRARY << 1),
-            Some((_, Ok(of))) => {
-                let links = of.links.as_ref().expect("a library is there to be linked");
-                about.word(LIBRARY | (links.exceptions as u64) << 2);
-                about.text("");
-                about.exports(&links.exports);
-                let side = &lib.side;
-                about.word(links.setup as u64);
-                about.0.extend([side.dylink.mem_size, side.dylink.mem_align, side.dylink.table_size, side.dylink.table_align].map(u64::from));
-                about.word(side.dylink.needed.len() as u64);
-                side.dylink.needed.iter().for_each(|name| about.text(name));
-                about.word(side.data.len() as u64);
-                side.data.iter().for_each(|d| about.0.extend([d.offset as u64, d.bytes.len() as u64]));
-                about.word(links.wanted.len() as u64);
-                for want in &links.wanted {
-                    let from = ["env", "GOT.mem", "GOT.func"].iter().position(|m| *m == want.module);
-                    about.0.extend([from.expect("a library has no others") as u64, want.what.code()]);
-                    about.text(&want.name);
-                }
+        Err(NoLibrary::Unbuilt(side, why)) => about.library(&side, &lower::of_refused(&side, exceptions), &why),
+        Ok(lib) => match number.map(|number| lower::library(&lib, number)) {
+            None | Some(Err(_)) => about.word(LIBRARY << 1),
+            Some(Ok(of)) => {
+                about.library(&lib.side, of.links.as_ref().expect("a library is there to be linked"), "");
                 unit = Some(of);
             }
         },
