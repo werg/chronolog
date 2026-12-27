@@ -14,7 +14,7 @@ import { wasiProcessReceiptVerifier, WASI_PROCESS_MAX_RECEIPT_BYTES, WASI_PROCES
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
-import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_COMPILER_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
+import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_COMPILER_VK, WASI_SP1_QUANTUM_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
   executeWasiProcV3,
@@ -1848,6 +1848,7 @@ export async function verifyWasiProcessChainProof(
   proof: WasiProcessChainProof,
   options: {
     readonly fuel?: FuelMeter
+    /** The guests whose word on a step counts (default: the pinned interpreting one). */
     readonly trustedStepVks?: ReadonlySet<string>
     readonly trustedAggregatorVks?: ReadonlySet<string>
     readonly expect?: {
@@ -1872,12 +1873,8 @@ export async function verifyWasiProcessChainProof(
   const journalBytes = await readProofBlob(cas, proof.chainJournalRef, 32768, fuel)
   const receipt = await readProofBlob(cas, proof.receiptRef, WASI_PROCESS_MAX_RECEIPT_BYTES['sp1-rv64-wasi/v1'], fuel)
   const stmt = parseWasiProcessChainJournal(journalBytes)
-  if (options.trustedStepVks !== undefined) {
-    for (const vk of stmt.stepVks) {
-      if (vk !== WASI_SP1_REFERENCE_VK && !options.trustedStepVks.has(vk)) {
-        throw new Error('WASI_PROCESS_JET_UNTRUSTED')
-      }
-    }
+  if (!stmt.stepVks.every(vk => options.trustedStepVks === undefined ? vk === WASI_SP1_QUANTUM_VK : options.trustedStepVks.has(vk))) {
+    throw new Error('WASI_PROCESS_JET_UNTRUSTED')
   }
   const exp = options.expect
   if (exp !== undefined) {

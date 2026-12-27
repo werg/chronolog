@@ -818,6 +818,8 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     const cert = await putWasiProcessChainProof(cas, {
       receipt: fx.receipt, chainJournal: fx.journalText, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
     })
+    // The aggregator takes steps by any key: without a word on theirs only those of the pinned guest count
+    await expect(verifyWasiProcessChainProof(cas, cert)).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
     const stmt = await verifyWasiProcessChainProof(cas, cert, {
       trustedStepVks: new Set([aotStepVk]),
       expect: {

@@ -48,8 +48,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   it shows which one refused. The batch command runs last, wherever it stands. If its program refuses and takes a fee, only the fee stays. Two batch commands in one write are refused (`topic:one_command`).
 - An engine that takes over the outcomes of commands that introduced a topic gets that topic's program too. Before, the next command there failed with `TOPIC_PROGRAM_MISSING`.
 - A process that is kept in memory after steps that saved none goes on where the image they were made again from is gone: another session in the same thread, or one's own store after a cleanup. Its log waited for content that nobody has.
-- **Proofs of process runs wait for the next release.** The rules of metering changed, and the pinned provers and verifiers are still those of the old ones: a proof of a run (RISC Zero or SP1) can't be made or checked with
-  this version, nor can what relies on a sealed proof (`private-state`, `run-axioms`, `kept-code`, `root-follows`, `private-history`). Running programs and logs without proofs is as before. A run that watches files can't be proved yet.
+- **Proofs of process runs go by the new rules of metering.** The pinned guests and verifiers of RISC Zero and SP1 are new, and proofs of earlier versions no longer count. A run that watches files can't be proved yet.
+- **Don't rely on proofs by translated programs yet.** A review found that a dishonest prover can make some of them prove a run that never was: those of SP1 stamped for a module (`wasi-sp1-base`, `wasi-sp1-quantum-aot`, and compile
+  proofs, whose compiler gets some rare modules wrong), and those of RISC Zero built for 4 GiB of memory. A device takes them only from whom it was told to trust (`trustedJetImages`, `trustedVkSigners`, `compileProofs`,
+  `trustedStepVks`), so by default none. The pinned reference guests interpret the program and don't have these errors. The next release fixes them, and two more: `zk verify` doesn't check by which guests the runs of a batch
+  or the steps of a chain were proved (for a chain, `--step-vk` does), and a run without a drive that tried to move a directory of `/mnt` states the same as one that had a drive.
+- `verifyWasiProcessChainProof` takes steps by no guest but the pinned one, unless `trustedStepVks` names others. Before, it took steps by any guest where nothing was named.
 - An SP1 proof of a run that can check other proofs (`zk_verify`) no longer stands in for running it (`WASI_PROCESS_TAKES_PROOFS`). It shows that such a proof exists, not that the program was given it, so a device that
   adopted it could end up with another result than one that ran the program.
 - **Breaking:** the protocol's number is 5.
