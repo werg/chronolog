@@ -2,7 +2,7 @@ import { perfCounters, utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { builtAgain, doing, QUICKJS_WASM, refOf, rewritten, SAYS_OTHERWISE, withSection } from './quickjs-builds.fixture.js'
+import { builtAgain, doing, QUICKJS_WASM, refOf, rewritten, SAYS_OTHERWISE, withGlobal, withSection } from './quickjs-builds.fixture.js'
 import { QUICKJS_INTERPRETER_REF } from './quickjs-interpreter-artifact.js'
 import { interpreterBody, INTERPRETER_SECTION } from './quickjs-interpreter.js'
 import { DETERMINISM_PRELUDE } from './quickjs-prelude.js'
@@ -125,6 +125,9 @@ describe('an interpreter by the hash of its body', () => {
     ['one with no memory', () => tiny(), 'interpreter_memory'],
     ['one that lacks what the bridge calls', () => tiny([2, 1, 1, 0x61, 1, 0x61, 2, 1, 0x80, 2, 0x80, 0x80, 2]), 'interpreter_export'],
     ['one whose code is broken', () => { const wasm = QUICKJS_WASM.slice(); wasm.fill(0xff, 5_000, 5_016); return of(wasm) }, 'invalid_module'],
+    ['one with a second global to write to', () => of(withGlobal(QUICKJS_WASM)), 'interpreter_state'],
+    ['one that writes to its table', () => of(doing(QUICKJS_WASM, 'Fa', [0x41, 0x00, 0xd0, 0x70, 0x26, 0x00, 0x00])), 'interpreter_state'],
+    ['one that gives up a part of its data', () => of(doing(QUICKJS_WASM, 'Fa', [0xfc, 0x09, 0x00, 0x00])), 'interpreter_state'],
     ['a prelude that throws', () => interpreterBody(QUICKJS_WASM, 'throw new Error("no")'), 'interpreter_start'],
     ['a prelude that answers with less', () => interpreterBody(QUICKJS_WASM, '[JSON, JSON.parse]'), 'interpreter_start'],
     ['a prelude that never ends', () => interpreterBody(QUICKJS_WASM, 'for (;;) {}'), 'interpreter_start'],

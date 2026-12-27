@@ -83,7 +83,7 @@ await measure('QuickJsSandbox.invoke', [
   ['invoke sql reduce (fresh db)', () => sandbox.invoke(sqlInput)],
 ])
 
-const qjs = await ownEngine().load()
+const qjs = await ownEngine().create()
 const rt = qjs.newRuntime()
 rt.setMemoryLimit(64 * 1024 * 1024)
 rt.setMaxStackSize(512 * 1024)

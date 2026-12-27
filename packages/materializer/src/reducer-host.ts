@@ -143,8 +143,6 @@ export interface WireSandboxOptions {
   readonly auditMode?: boolean
   readonly watchdogMs?: number
   readonly unmeteredWatchdogMs?: number
-  readonly vmImages?: boolean
-  readonly nestedQueryMemo?: boolean
 }
 
 /** One topic as a call sees it. */
@@ -899,8 +897,6 @@ function wireOptions(options: QuickJsSandboxOptions): WireSandboxOptions {
     ...(options.auditMode === undefined ? {} : { auditMode: options.auditMode }),
     ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
     ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),
-    ...(options.vmImages === undefined ? {} : { vmImages: options.vmImages }),
-    ...(options.nestedQueryMemo === undefined ? {} : { nestedQueryMemo: options.nestedQueryMemo }),
   }
 }
 

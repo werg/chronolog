@@ -12,24 +12,23 @@
  * Everything that makes a body no interpreter is decided here, from its bytes, so every device refuses the same ones. Only a device that
  * gets an interpreter other than its own loads this file.
  */
-import { newQuickJSWASMModuleFromVariant, newVariant, type QuickJSWASMModule } from 'quickjs-emscripten-core'
+import type { QuickJSWASMModule } from 'quickjs-emscripten-core'
 import { compileWasm, decodeUtf8, instantiateWasm, perfCount, utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { hostFaultOf } from './cas-fault-guard.js'
-import { base, ownWasm, QuickJsEngine } from './quickjs-engine.js'
+import { newInstance, ownWasm, QUICKJS_MEMORY, type QuickJsEngine } from './quickjs-engine.js'
 import { DETERMINISM_PRELUDE } from './quickjs-prelude.js'
 import { HostFaultError, isHostStackOverflow, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { instrumentWasmModule, PROCESS_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
-import { WASM_FUEL_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
+import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_STACK_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 
 /** The custom section of an interpreter's body: the bridge's name, a line break, the prelude. */
 export const INTERPRETER_SECTION = 'chronolog.interpreter'
 const BRIDGE_NAME = /^quickjs-bridge@[1-9][0-9]{0,8}$/u
 
-/** The module name that Emscripten's glue gives all imports, and the memory among them. */
-const IMPORT_MODULE = 'a'
-const MEMORY = { name: 'a', min: 256, max: 32_768 }
+/** The module name that Emscripten's glue gives all imports, and the memory's among them (`QUICKJS_MEMORY`). */
+const IMPORT_MODULE = 'a', MEMORY = 'a'
 /** `name=parameters:results`, with i for i32, j for i64 and d for f64. The names are those of the glue (`../wasm/quickjs.mjs`). */
 const IMPORTS = 'b=iiii: c=iiii:i d=i:i e=ii:i f=ii:i g=iiii:i h=iii:i i=i:i j=id:i k=i:i l=: m=ji: n=iiii: o=ijii:i p=:d q=iji:i r=: s=i: t=iiiii:i u=ii:'
 const EXPORTS = 'v=: w=i:i x=ii:i y=i:i z=ii: A=ii:i B=i:i C=:i D=:i E=ii: F=:i G=:i H=:i I=:i J=ii:i K=i:i L=:i M=i: N=i: O=ii:i P=i: Q=ii: R=ii: S=ii: '
@@ -89,7 +88,7 @@ function readInterpreter(bytes: Uint8Array): { readonly prelude: string } {
         const from = r.name(), name = r.name(), kind = r.byte()
         if (from !== IMPORT_MODULE || kind !== 0 && kind !== 2) refuse('import')
         if (kind === 0) { const type = r.u32(); functions.push(type); given.push([name, type]); continue }
-        if (name !== MEMORY.name || ++memories > 1 || r.byte() !== 1 || r.u32() !== MEMORY.min || r.u32() !== MEMORY.max) refuse('memory')
+        if (name !== MEMORY || ++memories > 1 || r.byte() !== 1 || r.u32() !== QUICKJS_MEMORY.initial || r.u32() !== QUICKJS_MEMORY.maximum) refuse('memory')
       }
     } else if (id === 3) {
       for (let n = r.u32(); n > 0; n--) functions.push(r.u32())
@@ -122,7 +121,9 @@ async function compileInterpreter(ref: string, bytes: Uint8Array): Promise<{ rea
 
 /** What an instance may still run, and how it ended, if it did (`watched`). */
 interface Watch {
-  left: WebAssembly.Global
+  readonly left: WebAssembly.Global
+  readonly stack: WebAssembly.Global
+  readonly depth: WebAssembly.Global
   ended: { readonly err: unknown; readonly stuck: boolean } | null
 }
 
@@ -131,27 +132,29 @@ export async function startInterpreter(ref: string, bytes: Uint8Array): Promise<
   const { module, prelude } = await compileInterpreter(ref, bytes)
   perfCount('programs.loads')
   const of = new WeakMap<QuickJSWASMModule, Watch>()
-  const engine = new QuickJsEngine(async () => {
+  const create = async (): Promise<QuickJSWASMModule> => {
     let watch: Watch | undefined
-    const qjs = await newQuickJSWASMModuleFromVariant(newVariant(base, { emscriptenModule: {
+    const qjs = await newInstance({ emscriptenModule: {
       instantiateWasm: (imports: WebAssembly.Imports, done: (instance: WebAssembly.Instance) => void) => {
         const instance = instantiateWasm(module, { a: still(imports['a']!, () => {
           if (watch!.ended !== null) return false
           watch!.left.value = INSTRUCTIONS_BETWEEN_POLLS
           return true
         }) })
-        watch = { left: instance.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global, ended: null }
+        watch = { left: instance.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global, stack: instance.exports[WASM_STACK_GLOBAL_EXPORT] as WebAssembly.Global, depth: instance.exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global, ended: null }
         const exports = watched(instance.exports, watch)
         done({ exports })
         return exports
       },
-    } }))
+    } })
     of.set(qjs, watch!)
     return qjs
-  }, prelude, {
+  }
+  const engine: QuickJsEngine = { create, prelude, watch: {
     begin: qjs => { of.get(qjs)!.left.value = INSTRUCTIONS_BETWEEN_POLLS },
     broke: qjs => { const { ended } = of.get(qjs)!; return ended === null ? null : ended.stuck ? 'stuck' : 'stopped' },
-  })
+    stack: qjs => { const { ended, stack, depth } = of.get(qjs)!; return ended !== null || depth.value !== 0 ? -1 : stack.value as number },
+  } }
   if (!await starts(engine)) throw new WasmModuleRejectedError('interpreter_start')
   return engine
 }
@@ -201,7 +204,7 @@ function still(imports: WebAssembly.ModuleImports, polled: () => boolean): WebAs
 /** Whether it starts and its prelude answers as the bridge needs it. The same on every device: a fresh instance, and nothing of a call. */
 async function starts(engine: QuickJsEngine): Promise<boolean> {
   try {
-    const runtime = (await engine.load()).newRuntime(), context = runtime.newContext()
+    const runtime = (await engine.create()).newRuntime(), context = runtime.newContext()
     const answer = context.evalCode(engine.prelude, '__prelude__.js')
     let ok = answer.error === undefined
     if (answer.error === undefined) for (let i = 0; i < 9; i++) ok &&= ['object', 'function'].includes(context.getProp(answer.value, i).consume(h => context.typeof(h)))

@@ -23,25 +23,38 @@ export function rewritten(wasm: Uint8Array, from: string, to: string): Uint8Arra
   out.set(utf8(to), at)
   return out
 }
-/** `wasm` where the function that it exports as `name` does what `code` says, which leaves nothing for what comes after it to do. */
+const leb = (n: number): number[] => n < 128 ? [n] : [(n & 127) | 128, ...leb(n >>> 7)]
+/** `wasm` where the function that it exports as `name` does what `code` says and nothing else. */
 export function doing(wasm: Uint8Array, name: string, code: readonly number[]): Uint8Array {
-  const r = new WasmReader(wasm), out = wasm.slice()
+  const r = new WasmReader(wasm)
   let imported = 0, index = -1
   for (r.pos = 8; !r.done;) {
-    const id = r.byte(), size = r.u32(), end = r.pos + size
+    const at = r.pos, id = r.byte(), size = r.u32(), start = r.pos, end = start + size
     if (id === 2) for (let n = r.u32(); n > 0; n--) { r.name(); r.name(); if (r.byte() === 0) { r.u32(); imported++ } else { r.byte(); r.u32(); r.u32() } }
     if (id === 7) for (let n = r.u32(); n > 0; n--) { const exported = r.name(), kind = r.byte(), at = r.u32(); if (exported === name && kind === 0) index = at }
     if (id === 10) {
       r.u32()
-      for (let at = imported; at < index; at++) r.skip(r.u32())
-      // No locals, the code, and nothing but `nop` until the end
-      const length = r.u32()
-      out.fill(0x01, r.pos, r.pos + length - 1).set([0, ...code], r.pos)
-      out[r.pos + length - 1] = 0x0b
+      for (let i = imported; i < index; i++) r.skip(r.u32())
+      const body = r.pos
+      r.skip(r.u32())
+      // No locals, the code, the end
+      const made = [...leb(code.length + 2), 0, ...code, 0x0b]
+      return new Uint8Array([...wasm.subarray(0, at), 10, ...leb(size - (r.pos - body) + made.length), ...wasm.subarray(start, body), ...made, ...wasm.subarray(r.pos)])
     }
     r.pos = end
   }
-  return out
+  throw new Error(`QUICKJS_HAS_NO:${name}`)
+}
+/** `wasm` with one more global, an i32 that its code may write. */
+export function withGlobal(wasm: Uint8Array): Uint8Array {
+  const r = new WasmReader(wasm)
+  for (r.pos = 8; !r.done;) {
+    const at = r.pos, id = r.byte(), size = r.u32(), end = r.pos + size
+    if (id !== 6) { r.pos = end; continue }
+    if (size > 120 || wasm[r.pos] !== 1) throw new Error('QUICKJS_GLOBALS')
+    return new Uint8Array([...wasm.subarray(0, at), 6, size + 5, 2, ...wasm.subarray(r.pos + 1, end), 0x7f, 1, 0x41, 0, 0x0b, ...wasm.subarray(end)])
+  }
+  throw new Error('QUICKJS_GLOBALS')
 }
 /** The one this version comes with. */
 export const OWN_BUILD = interpreterBody(QUICKJS_WASM)

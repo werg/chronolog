@@ -1,7 +1,7 @@
 /** Shared bytecode metering; production admission is the default and remains fixed. */
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { HostFaultError } from './sandbox-errors.js'
-import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
+import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_STACK_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, opFuel, simdOpInfo, VAL_V128, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
 
 export * from './wasm-reader.js'
@@ -14,6 +14,8 @@ export interface InstrumentationPolicy {
   readonly poll?: NativeWasmPollHook | undefined
   /** See `WasmInstrumentationOptions.fixedMemories`. */
   readonly fixedMemories?: boolean
+  /** Only the memory and one global keep anything from call to call (`WasmInstrumentationOptions.interpreter`). */
+  readonly keepsLittle?: boolean
 }
 
 /** A compiler-created, zero-argument import gated until instance registration. */
@@ -321,6 +323,7 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
   }
   if (op >= 0x20 && op <= 0x26) {
     if (policy.native && (op === 0x25 || op === 0x26)) throw new WasmModuleRejectedError('native_table_state')
+    if (policy.keepsLittle === true && op === 0x26) throw new WasmModuleRejectedError('interpreter_state')
     r.u32(); return -1
   }
   if (op >= 0x28 && op <= 0x3e) {
@@ -363,7 +366,10 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
       memoryIndex(r, policy)
       return sub
     }
-    if (sub === 9) { r.u32(); return sub }
+    if (sub === 9) {
+      if (policy.keepsLittle === true) throw new WasmModuleRejectedError('interpreter_state')
+      r.u32(); return sub
+    }
     if (sub === 10) {
       memoryIndex(r, policy)
       memoryIndex(r, policy)
@@ -658,7 +664,9 @@ export interface WasmInstrumentationOptions {
   /**
    * An interpreter of reducers (`quickjs-interpreter.ts`), whose imports and exports the caller has checked: it takes its memory
    * and its host functions from the bridge and has a start function, which runs before the host can set the counter. So the counter
-   * begins with this many instructions.
+   * begins with this many instructions. Its instances run one call after another, each beginning with the memory written anew. So
+   * nothing else may keep what a call left: no table or segment is changed, and the one mutable global, its stack pointer, is
+   * exported (`WASM_STACK_GLOBAL_EXPORT`) for the sandbox to look at.
    */
   readonly interpreter?: { readonly instructions: bigint }
   /** How deep calls may nest. `WASM_MAX_CALL_DEPTH`, or more for an engine that keeps the program's frames off its own stack. */
@@ -669,9 +677,12 @@ const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsy
 
 export type InstrumentWasmOptions = WasmInstrumentationOptions
 
+const policyOf = ({ forbidFloats, fixedMemories, interpreter }: InstrumentWasmOptions): InstrumentationPolicy =>
+  forbidFloats !== true && fixedMemories !== true && interpreter === undefined ? PRODUCTION_ADMISSION
+    : { native: false, ...(forbidFloats === true ? { forbidFloats } : {}), ...(fixedMemories === true ? { fixedMemories } : {}), ...(interpreter === undefined ? {} : { keepsLittle: true }) }
+
 export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): { readonly maxMemoryBytes: number } {
-  const policy: InstrumentationPolicy = options.forbidFloats !== true && options.fixedMemories !== true ? PRODUCTION_ADMISSION
-    : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}) }
+  const policy = policyOf(options)
   return rewriteWasm(bytes, options, policy, 'validate-only')
 }
 
@@ -680,8 +691,7 @@ export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOpt
  * by the outcome, the memory, or the counters, whether it returns, traps or runs out of fuel (`tightenWasmModule`).
  */
 export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}, analyse?: AnalyseBody): InstrumentedWasm {
-  const policy: InstrumentationPolicy = options.forbidFloats !== true && options.fixedMemories !== true ? PRODUCTION_ADMISSION
-    : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}) }
+  const policy = policyOf(options)
   const result = rewriteWasm(bytes, options, policy, 'rewrite', analyse)
   if (policy.forbidFloats) rewriteWasm(result.bytes, options, policy, 'validate-output')
   return { bytes: result.bytes, maxMemoryBytes: result.maxMemoryBytes }
@@ -793,6 +803,7 @@ function rewriteWasm(
   const side = options.linking === 'side'
   const funcTypes: number[] = []
   let definedGlobals = 0
+  let stackGlobal: number | null = null
   let memoryMaxBytes = 0
   let memories = 0
   /** Pages of the memories after the first (`fixedMemories`). */
@@ -958,6 +969,11 @@ function rewriteWasm(
         skipConstExpr(s, policy)
       }
       definedGlobals = n
+      if (policy.keepsLittle === true) {
+        const kept = globalTypes.flatMap(({ type, mutable }, i) => mutable === 1 ? [{ type, i }] : [])
+        if (kept.length !== 1 || kept[0]!.type !== 0x7f) throw new WasmModuleRejectedError('interpreter_state')
+        stackGlobal = kept[0]!.i
+      }
     } else if (id === 7) {
       const n = s.u32()
       for (let i = 0; i < n; i++) {
@@ -1020,6 +1036,7 @@ function rewriteWasm(
     }
     return
   }
+  if (policy.keepsLittle === true && (stackGlobal === null || exportNames.has(WASM_STACK_GLOBAL_EXPORT))) throw new WasmModuleRejectedError('interpreter_state')
   if (exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || exportNames.has(WASM_DEPTH_GLOBAL_EXPORT) || exportNames.has(WASM_GROW_REFUSED_GLOBAL_EXPORT)) throw new WasmModuleRejectedError('reserved_export')
   if ((codeBodies?.length ?? 0) !== funcTypes.length - importedFuncs) throw new WasmModuleRejectedError('function_code_mismatch')
   if (mode === 'validate-only') {
@@ -1074,6 +1091,7 @@ function rewriteWasm(
   }
   const newExportEntries = side ? [] : [
     exportEntry(WASM_FUEL_GLOBAL_EXPORT, fuelGlobal), exportEntry(WASM_DEPTH_GLOBAL_EXPORT, depthGlobal), exportEntry(WASM_GROW_REFUSED_GLOBAL_EXPORT, growGlobal),
+    ...(stackGlobal === null ? [] : [exportEntry(WASM_STACK_GLOBAL_EXPORT, stackGlobal)]),
   ]
 
   // Wrapper block types: none / single value type / a `[] -> results` type index (appended when the

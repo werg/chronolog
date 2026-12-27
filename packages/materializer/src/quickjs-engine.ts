@@ -2,7 +2,7 @@
  * The builds of QuickJS that run reducers here: the one this device came with (`ownEngine`), and those a log names that are others
  * (`loadInterpreter`). Both run the same way from there on.
  */
-import { newQuickJSWASMModuleFromVariant, newVariant, type QuickJSSyncVariant, type QuickJSWASMModule } from 'quickjs-emscripten-core'
+import { newQuickJSWASMModuleFromVariant, newVariant, type CustomizeVariantOptions, type QuickJSSyncVariant, type QuickJSWASMModule } from 'quickjs-emscripten-core'
 import { compileWasm } from '@chronolog/canonical'
 import { computeBlobDagHash, parseCasRef, readBlobDag, CasContentInvalidError, CasMissingNodeError, type ContentAddressedStore } from '@chronolog/records'
 import { QUICKJS_INTERPRETER_REF } from './quickjs-interpreter-artifact.js'
@@ -11,11 +11,21 @@ import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { WasmModuleRejectedError } from './wasm-reader.js'
 
 /** The host's side of the calls into QuickJS, which every build of the same bridge shares (`tools/pin-quickjs.ts`). */
-export const base: QuickJSSyncVariant = {
+const base: QuickJSSyncVariant = {
   type: 'sync',
   importFFI: () => import('../wasm/quickjs-ffi.mjs').then(m => m.QuickJSFFI),
   importModuleLoader: () => import('../wasm/quickjs.mjs').then(m => m.default),
 }
+
+/**
+ * The memory that every build of this bridge begins with and may grow to, in pages of 64 KiB (`quickjs/build.sh`). Each call begins by writing
+ * all of it, so its size is part of what a call costs. The glue, which other sizes are written in, gets it from here.
+ */
+export const QUICKJS_MEMORY = { initial: 256, maximum: 32_768 }
+
+/** A new instance. Only `VmImageSlot` runs programs in one. */
+export const newInstance = (options: CustomizeVariantOptions): Promise<QuickJSWASMModule> =>
+  newQuickJSWASMModuleFromVariant(newVariant(base, { wasmMemory: new WebAssembly.Memory(QUICKJS_MEMORY), ...options }))
 
 /** Where the WebAssembly of this version's own build lies. A bundled Cloudflare Worker has no such place: there the host brings it compiled. */
 const ownUrl = (): URL => new URL('../wasm/quickjs.wasm', import.meta.url)
@@ -37,7 +47,7 @@ let ownModule: Promise<WebAssembly.Module | null> | undefined
 async function startOwn(): Promise<QuickJSWASMModule> {
   const wasmModule = await (ownModule ??= ownWasm().then(bytes => bytes === null ? null : compileWasm(bytes, 'quickjs', { cacheCode: true }))
     .catch((err: unknown) => { ownModule = undefined; throw err }))
-  return newQuickJSWASMModuleFromVariant(newVariant(base, wasmModule === null ? { locateFile: () => ownUrl().href } : { wasmModule }))
+  return newInstance(wasmModule === null ? { locateFile: () => ownUrl().href } : { wasmModule })
 }
 
 /** A body that no device takes for an interpreter. */
@@ -49,28 +59,21 @@ export interface EngineWatch {
   begin(qjs: QuickJSWASMModule): void
   /** Whether a run of `qjs` ended by its own instructions, or was stopped by this device since it ran on without polling. */
   broke(qjs: QuickJSWASMModule): 'stopped' | 'stuck' | null
+  /** Its stack pointer, read from the instance itself, since what such a build says of it needn't be so; none (-1) once calls in it were lost. */
+  stack(qjs: QuickJSWASMModule): number
 }
 
-/** One build. Its instance is shared by every sandbox: each invocation gets a fresh context, and one that may be corrupted is replaced. */
-export class QuickJsEngine {
-  #current: QuickJSWASMModule | null = null
-  #loading: Promise<QuickJSWASMModule> | null = null
-  /** `create` makes a new instance; `prelude` is what each context runs first; `watch` is there for one that this device wasn't built with. */
-  constructor(readonly create: () => Promise<QuickJSWASMModule>, readonly prelude: string, readonly watch?: EngineWatch) {}
-
-  get current(): QuickJSWASMModule | null { return this.#current }
-
-  load(): Promise<QuickJSWASMModule> {
-    if (this.#current !== null) return Promise.resolve(this.#current)
-    this.#loading ??= this.create().then(qjs => this.#current = qjs).finally(() => { this.#loading = null })
-    return this.#loading
-  }
-
-  /** Its frames were unwound by the host, so its memory can't be trusted any more. */
-  retire(qjs: QuickJSWASMModule): void { if (this.#current === qjs) this.#current = null }
+/** One build. Its instances, one for each depth of queries, are shared by every sandbox (`quickjs-images.ts`). */
+export interface QuickJsEngine {
+  /** Makes a new instance. */
+  readonly create: () => Promise<QuickJSWASMModule>
+  /** What each context runs first. */
+  readonly prelude: string
+  /** There for one that this device wasn't built with. */
+  readonly watch?: EngineWatch
 }
 
-const own = new QuickJsEngine(startOwn, DETERMINISM_PRELUDE)
+const own: QuickJsEngine = { create: startOwn, prelude: DETERMINISM_PRELUDE }
 /** By compiled module, where a host brings it (a Cloudflare Worker's static import). */
 const ownBy = new WeakMap<WebAssembly.Module, QuickJsEngine>()
 
@@ -78,7 +81,7 @@ const ownBy = new WeakMap<WebAssembly.Module, QuickJsEngine>()
 export function ownEngine(wasmModule?: WebAssembly.Module): QuickJsEngine {
   if (wasmModule === undefined) return own
   let engine = ownBy.get(wasmModule)
-  if (engine === undefined) ownBy.set(wasmModule, engine = new QuickJsEngine(() => newQuickJSWASMModuleFromVariant(newVariant(base, { wasmModule })), DETERMINISM_PRELUDE))
+  if (engine === undefined) ownBy.set(wasmModule, engine = { create: () => newInstance({ wasmModule }), prelude: DETERMINISM_PRELUDE })
   return engine
 }
 
@@ -87,7 +90,7 @@ export const isOwnInterpreter = (ref: string | undefined): boolean => ref === un
 
 /** As `PROGRAM_MAX_BYTES` in `@chronolog/peer-session`, for every program that a registry names. */
 const MAX_INTERPRETER_BYTES = 16 << 20
-/** So many other builds are kept compiled, the ones used last. Each has an instance of 16 MiB or more for each depth of queries. */
+/** So many other builds are kept compiled, the ones used last. Each has an instance of 4 MiB or more for each depth of queries. */
 const MAX_KEPT = 4
 const kept = new Map<string, QuickJsEngine | InterpreterRejectedError>()
 const loading = new Map<string, Promise<QuickJsEngine | InterpreterRejectedError>>()
