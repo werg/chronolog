@@ -63,7 +63,7 @@ export async function buildForTendriller(beside: Beside = {}): Promise<Readonly<
 }
 
 /** The app by itself (`tryApp`): two people's screens on one page, on a log that is only there. Any server of files will do. */
-export async function buildTry(asked: TryAsked): Promise<Readonly<Record<string, string>>> {
+export async function buildTry(asked: TryAsked): Promise<Readonly<Record<string, string | Buffer>>> {
   const made = makeApp(asked.program, asked.module), given = asked.release, { over } = asked, name = JSON.stringify(asked.module)
   const quickJs = createRequire(import.meta.url).resolve('@chronolog/peer-session/quickjs.wasm'), css = await readFile(here('./web/style.css'), 'utf8')
   if (made.reducer === null && !over) throw new Error(`${asked.module} is over no topic of its own, so it has to be said what it is over`)
@@ -80,7 +80,8 @@ export async function buildTry(asked: TryAsked): Promise<Readonly<Record<string,
     inTab({ page: part('try-page') }, '.mjs'),
   ])
   const title = asked.title.replace(/[&<>]/gu, c => `&#${c.charCodeAt(0)};`)
-  return { 'worker.mjs': worker, ...page, 'index.html': `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>${css}
+  // A new log carries its interpreter (docs/SOVEREIGN_DOMAINS.md). The device that made it fetches that from where Chronolog has it, seen from the Worker
+  return { 'worker.mjs': worker, ...page, 'wasm/quickjs.wasm': await readFile(quickJs), 'index.html': `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>${css}
 body { margin: 0; } #a, #b { background: var(--page); min-height: 100vh; } @media (min-width: 1500px) { body { display: grid; grid-template-columns: 1fr 1fr; } #b { border-left: 1px solid var(--line); } }</style></head>
 <body${asked.approval === undefined ? '' : ` data-approval="${encodeURI(asked.approval)}"`}><div id="a" class="ui"></div><div id="b" class="ui"></div><script type="module" src="./page.mjs"></script></body></html>` }
 }
