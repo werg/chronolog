@@ -85,7 +85,7 @@ fn holds(program: &Program, run: &Run, hiding: bool) -> bool {
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     system.verify(&[], &boundary, &proof).is_ok()
 }
-/// Whether the verifier that everybody uses takes a proof of these rows, open and hiding. `None`: the prover gets none out of them.
+/// Whether the verifier that everybody uses takes a proof of these rows, open and hiding. `None`: the prover gets none out of them, as where a row by itself is wrong.
 fn accepted(program: &Program, run: &Run) -> [Option<bool>; 2] {
     let program = Program { pinned: true, ..program.clone() };
     let name = lower::output(&run.shown, 0).try_into().unwrap();
@@ -325,8 +325,6 @@ fn a_child_begins_as_its_parent_was() {
         let got = accepted(&program, run);
         println!("{what}: {got:?}");
         assert!(got.iter().all(|a| *a != Some(true)), "{what}");
-        // An open proof is always made, and it is the verifier that refuses it
-        assert_eq!(got[0], Some(false), "{what}");
     };
     // The cell that both write, in the child's memory
     let region = |number: u64| REGIONS[3].0 ^ number << REGIONS[3].1;
@@ -347,7 +345,8 @@ fn a_child_begins_as_its_parent_was() {
         let run = program.passes(&asked, MOST, u64::MAX, Some(lie)).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
         assert_eq!(left(&run), [stops].into(), "{lie:?}");
-        refused(&run, &format!("{lie:?}"));
+        // Each row is right by itself, so there is a proof, and it is the verifier that refuses it
+        assert_eq!(accepted(&program, &run), [Some(false); 2], "{lie:?}");
     }
     // The columns of a row: whether it says something, and these
     const WIDTH: usize = 10;
