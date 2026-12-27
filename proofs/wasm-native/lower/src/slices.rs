@@ -41,6 +41,8 @@ pub mod sites {
     pub const FUNCTIONS: u32 = 5;
     /// The first function by its number.
     pub const START: u32 = 6;
+    /// Between which pages of 4 KiB its memory can have something else than zeros at first: the first one, and from bit 32 on the one after the last.
+    pub const DATA: u32 = 7;
     /// Two words for each function: how much deeper its frame is, with the line from bit 32 on that puts its bridge's line in the frame of a table's functions, or 0; its first site, and from bit 32 on how
     /// many it has.
     pub const EACH: u32 = 8;
@@ -294,6 +296,7 @@ impl Lower<'_> {
         &self,
         start: u32,
         marks: &[(Mark, u32)],
+        data: (u64, u64),
     ) -> Result<Vec<(u64, u64)>, String> {
         let slices = self.slices.as_ref().ok_or("no slices")?;
         let functions = &slices.stops.functions[..self.m.funcs.len()];
@@ -309,6 +312,8 @@ impl Lower<'_> {
                 .checked_sub(imported)
                 .ok_or("a program that begins with an import")? as u64,
         );
+        let (from, to) = (data.0 >> 12, data.1.div_ceil(1 << 12));
+        add(sites::DATA, if from < to { from | to << 32 } else { 0 });
         let mut first = vec![];
         let mut next = sites::EACH + 2 * functions.len() as u32;
         for (f, of) in (0..).zip(functions) {
@@ -446,5 +451,5 @@ impl Out {
 
 /// Lowers a program whose runs can be cut into slices, where the runtime has these stops.
 pub fn unit_of_slices(m: &CompiledModule, stops: &Stops) -> Result<Unit, String> {
-    super::build(m, Role::Run, BRIDGE, Some(Slices::new(m, stops)?))
+    super::build(m, Role::Run, BRIDGE, At::default(), Some(Slices::new(m, stops)?))
 }

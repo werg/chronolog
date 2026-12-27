@@ -277,7 +277,7 @@ fn a_table_of_another_size_is_refused() {
     quiet();
     let f = fixture(PUBLIC);
     let (with, shards) = wire::read(&f.proof).unwrap();
-    let Sizes::Each(each) = &shards.sizes else {
+    let Sizes::Each(each, seconds) = &shards.sizes else {
         panic!("a public run has each table's size")
     };
     let with = |sizes: Sizes| {
@@ -297,7 +297,15 @@ fn a_table_of_another_size_is_refused() {
         for other in others {
             let mut sizes = each.clone();
             sizes[k] = other;
-            assert!(!with(Sizes::Each(sizes)), "{k} {other:?}");
+            assert!(!with(Sizes::Each(sizes, seconds.clone())), "{k} {other:?}");
+        }
+        // Another second table, or one where there is none
+        for other in [3, each[k].map_or(4, |n| n.saturating_sub(1))] {
+            let mut sizes = seconds.clone();
+            sizes.retain(|(of, _)| *of != k);
+            sizes.push((k, other));
+            sizes.sort();
+            assert!(sizes == *seconds || !with(Sizes::Each(each.clone(), sizes)), "{k} {other}");
         }
     }
     for sizes in [
@@ -306,8 +314,14 @@ fn a_table_of_another_size_is_refused() {
         [&each[..], &[None]].concat(),
         vec![Some(31); each.len()],
     ] {
-        assert!(!with(Sizes::Each(sizes)));
+        assert!(!with(Sizes::Each(sizes, seconds.clone())));
     }
+    for i in 0..seconds.len() {
+        let mut less = seconds.clone();
+        less.remove(i);
+        assert!(!with(Sizes::Each(each.clone(), less)));
+    }
+    assert!(!with(Sizes::Each(each.clone(), [&seconds[..], &[(255, 3)]].concat())));
     let f = fixture(HIDDEN_PROGRAM);
     let (with, shards) = wire::read(&f.proof).unwrap();
     let Sizes::Class(class) = shards.sizes else {

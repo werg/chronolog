@@ -332,18 +332,20 @@ pub fn main() {
     say(stated.names.run.to_vec());
 }
 
-/// The pages that were brought, and zeros everywhere else.
+/// The pages that were brought, and zeros everywhere else: only what the program itself begins with is there yet.
 fn put_pages(memory: &mut [u8], was: &Before) {
-    let mut brought = was.numbers.iter().zip(was.memory.chunks_exact(PAGE)).peekable();
-    for (number, to) in (0u32..).zip(memory.chunks_exact_mut(PAGE)) {
-        match brought.next_if(|(n, _)| **n == number) {
-            Some((_, page)) => to.copy_from_slice(page),
-            // What the program itself begins with is there
-            None if is_zero(to) => {}
-            None => to.fill(0),
+    let data = site(sites::DATA);
+    for number in low(data)..high(data) {
+        let to = &mut memory[number as usize * PAGE..][..PAGE];
+        if was.numbers.binary_search(&number).is_err() && !is_zero(to) {
+            to.fill(0);
         }
     }
-    must(brought.next().is_none());
+    // Each has one place, and the search finds it
+    must(was.numbers.is_sorted_by(|a, b| a < b));
+    for (number, page) in was.numbers.iter().zip(was.memory.chunks_exact(PAGE)) {
+        memory[*number as usize * PAGE..][..PAGE].copy_from_slice(page);
+    }
 }
 fn pay(fuel: u64) {
     runtime::pay(fuel);

@@ -8,9 +8,13 @@ use chronolog_wasi_proof_core::{
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
-    lower,
+    lower::{
+        self,
+        program::{GUEST_LINES, PROGRAM},
+    },
     machine::{
-        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, FUEL_BIT, GLOBALS, GUEST_CALLS, GUEST_STACK, Inst, LOAD_TRAPS, Program, Run, Runs, STORE_TRAPS, Space, WINDOW, chips,
+        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, FUEL_BIT, GLOBALS, GUEST_CALLS, GUEST_STACK,
+        Inst, LOAD_TRAPS, Program, Run, Runs, STORE_TRAPS, Space, WINDOW, chips,
     },
     sizes::Sizes,
     stated::{self, Question},
@@ -474,7 +478,7 @@ fn every_end_has_a_proof() {
         let known_by = stated::commitment(&program, &secret).unwrap();
         let of = Question {
             salt: [3; 32],
-            ..asked(1000)
+            ..asked(500)
         };
         let proof = stated::prove(&program, Some(&secret), &of, MOST, 1 << 25, rng()).unwrap();
         assert_eq!(proof.run, by_reference(&module, &of).0);
@@ -663,4 +667,123 @@ fn a_run_is_not_stopped_early() {
     let row = twice.rows_of("stopped").clone();
     twice.rows_of("stopped").extend(row);
     assert!(!holds(&program, &twice));
+}
+
+/// The modules that close a run and answer its calls: none of their lines can be where a run stops, traps or gets too deep, though with the mark or the frame of a program each of them could.
+#[test]
+fn our_own_modules_neither_stop_nor_trap() {
+    let all = chips();
+    let passes = |name: &str, row: &[u64]| {
+        let c = all.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(row.len(), c.n_inputs, "{name}");
+        c.check(&c.fill(row, 3)).is_ok()
+    };
+    let module = module("", "(drop (i32.load (i32.const 65532)))");
+    let program = open(&module);
+    let memory = Space::Memory.base() | 1 << WINDOW;
+    for unit in [
+        &program.first,
+        &stated::process(&module, &[]).unwrap().first,
+    ] {
+        let frame = unit.first_frame();
+        assert_eq!(frame & PROGRAM, 0);
+        let mut seen = [0; 3];
+        // Each kind of line once, as what is asked of it hangs on nothing else
+        let mut kinds = std::collections::BTreeSet::new();
+        for (line, i) in (unit.first_line as u64..).zip(&unit.lines) {
+            let stop = |frame: u64| passes("stopped", &[1, line, frame, 64]);
+            if kinds.insert((i.class as u64, i.b, i.d, 0)) {
+                assert!(!stop(frame) && stop(frame | PROGRAM));
+                seen[0] += 1;
+            }
+            let store = (i.class == Class::Store) as u64;
+            if i.class == Class::Load || i.class == Class::Store {
+                // An access that lies beyond the program's memory, whatever the line adds to it
+                let far = (memory + (1 << 32)).wrapping_sub(i.c[0]);
+                let trap = |fields: u64| {
+                    let row = [1, line, frame, 64, fields, 0, i.c[0], i.c[1], i.c[2]];
+                    passes("fault", &[&row[..], &[store, far, 1, 2, 1]].concat())
+                };
+                let mark = 1 << [LOAD_TRAPS, STORE_TRAPS][store as usize];
+                if kinds.insert((i.class as u64, i.b, i.d, 1)) {
+                    assert!(!trap(i.fields()), "{i:?}");
+                    seen[1] += trap(i.fields() | mark) as usize;
+                }
+            }
+            let calls = [Class::Call, Class::CallR].map(|c| (c == i.class) as u64);
+            if i.class == Class::Put || calls != [0, 0] {
+                let last = frame & !(GUEST_STACK.1 * 2 - 1) | GUEST_STACK.1 - FRAME;
+                let deep = |fields: u64| {
+                    let row = [1, line, last, 64, fields, 0, i.c[0], i.c[1]];
+                    passes("too deep", &[&row[..], &calls].concat())
+                };
+                if kinds.insert((i.class as u64, i.b, i.d, 2)) {
+                    assert!(!deep(i.fields()), "{i:?}");
+                    seen[2] += deep(i.fields() | 1 << CALLS_DEEPER | 1 << DEEPER.start) as usize;
+                }
+            }
+        }
+        println!(
+            "{} lines, rows that a mark would let through: {seen:?}",
+            unit.lines.len()
+        );
+        assert!(seen.iter().all(|n| *n > 0));
+    }
+    // In a whole run: a stop where the closing module is, by its own frame or by a program's
+    let run = stated::run(&program, None, &asked(1 << 20), MOST)
+        .unwrap()
+        .0;
+    let width = all.iter().find(|c| c.name == "load").unwrap().n_inputs;
+    let mut rows = run.clone();
+    let loads = rows.rows_of("load").chunks(width);
+    let state = loads.filter(|r| r[1] < GUEST_LINES as u64).last().unwrap()[1..4].to_vec();
+    assert_eq!(state[1] & PROGRAM, 0);
+    for frame in [state[1], state[1] | PROGRAM] {
+        let mut stopped = run.clone();
+        stopped
+            .rows_of("stopped")
+            .extend([1, state[0], frame, state[2]]);
+        assert!(!fits(&program, &stopped));
+        assert!(!holds(&program, &stopped));
+    }
+}
+
+/// Functions of the program and calls of the system in one table. Where a call gets too deep there, a proof is refused or says so, and never says anything else.
+#[test]
+fn calls_through_a_table_with_calls_of_the_system() {
+    let locals = |n: usize| format!("(local {})", "i64 ".repeat(n));
+    let mut refused = vec![];
+    for (what, weight) in [("light", 0), ("heavy", 700), ("heavier", 3000)] {
+        let items = format!(
+            "(table 2 funcref) (elem (i32.const 0) $f $write) (func $f (param i32) (result i32) {} (if (result i32) (local.get 0) (then (call_indirect (type $i) (i32.sub (local.get 0) (i32.const 1)) (i32.const 0))) (else (call_indirect (type $w) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 8) (i32.const 1)))))",
+            locals(weight)
+        );
+        let of = asked(1 << 23);
+        let down = |n: u32| module(&items, &format!("(drop (call $f (i32.const {n})))"));
+        ends(what, &down(9), End::Exit);
+        // The first depth that is too much by the reference
+        let (mut fits, mut not) = (9, 70_000);
+        while not - fits > 1 {
+            let mid = (fits + not) / 2;
+            match by_reference(&down(mid), &of).1 {
+                End::Exit => fits = mid,
+                End::StackExhausted => not = mid,
+                other => panic!("{other:?}"),
+            }
+        }
+        let mut say = String::new();
+        for n in fits - 3..not + 4 {
+            let module = down(n);
+            match mine(&module, &of) {
+                Ok((_, name)) => {
+                    assert_eq!(name, by_reference(&module, &of).0, "{what} {n}");
+                    say.push('+');
+                }
+                Err(_) => say.push('-'),
+            }
+        }
+        println!("{what}: {fits} is the deepest: {say}");
+        refused.push(say);
+    }
+    println!("{refused:?}");
 }

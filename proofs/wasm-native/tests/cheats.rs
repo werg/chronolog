@@ -414,3 +414,74 @@ fn shards_belong_together() {
         }
     }
 }
+
+/// Whoever answers for others may let regions begin, each one once, and says at the end that there are no more.
+#[test]
+fn a_region_is_born_once() {
+    use chronolog_wasm_native::{
+        lower::program::{LAST_NUMBERS, REGIONS},
+        machine::{Lie, Passes},
+    };
+    // These numbers begin as the last but one is, one after the other
+    let births = |numbers: &[u64]| {
+        let mut lines = vec![inst(Class::Li, 0, 3, 0, 1, [1 << 4, 0, 0])];
+        for n in numbers {
+            for (first, bit) in REGIONS {
+                let at = lines.len() as u32;
+                let [from, to] = [LAST_NUMBERS[0], *n].map(|n| first ^ n << bit);
+                lines.push(inst(Class::Li, 0, 1, 0, at + 1, [from, 0, 0]));
+                lines.push(inst(Class::Li, 0, 2, 0, at + 2, [to, 0, 0]));
+                lines.push(inst(Class::Bear, 1, 0, 2, at + 3, [3, 0, 0]));
+            }
+        }
+        let at = lines.len() as u32;
+        lines.push(inst(Class::Halt, 0, 0, 0, at + 1, [0; 3]));
+        let mut program = program(lines, 0);
+        program.first.own = true;
+        program.first.system = Some(0);
+        program
+    };
+    let end = LAST_NUMBERS[1];
+    let run = |numbers: &[u64]| {
+        let program = births(numbers);
+        let run = program.passes(&[], 1 << 10, u64::MAX, Some(Lie::Twice)).unwrap();
+        (program, run)
+    };
+    for numbers in [&[end][..], &[2, 3, 7, end]] {
+        let (program, run) = run(numbers);
+        assert!(holds(&program, &run, &run.shown), "{numbers:?}");
+    }
+    for numbers in [
+        &[2, 2, end][..],
+        &[2, 3, 2, end],
+        &[3, 2, end],
+        // One that is there at first, and nobody's
+        &[1, end],
+        &[0, end],
+        // Without an end, or with something after it
+        &[2],
+        &[end, 2],
+        &[end, end],
+    ] {
+        let (program, mut run) = run(numbers);
+        assert!(!holds(&program, &run, &run.shown), "{numbers:?}");
+        // The same with the line of births as it would have to be, whatever order they had
+        let rows = run.rows_of("bear");
+        let width = rows.len() / 4 / numbers.len();
+        for (kind, (first, bit)) in REGIONS.into_iter().enumerate() {
+            let mut of: Vec<usize> = (kind..4 * numbers.len()).step_by(4).collect();
+            of.sort_by_key(|n| rows[n * width + 9]);
+            let mut before = first ^ 1 << bit;
+            for n in of {
+                rows[n * width + width - 2] = before;
+                before = rows[n * width + 9];
+            }
+        }
+        // Then only those have a proof of whom none comes twice, and the end is there. When each was born makes no difference
+        let mut sorted = numbers.to_vec();
+        sorted.sort();
+        let once = sorted.is_sorted_by(|a, b| a < b);
+        let fine = once && sorted[0] > 1 && sorted.last() == Some(&end);
+        assert_eq!(holds(&program, &run, &run.shown), fine, "{numbers:?}, in order");
+    }
+}

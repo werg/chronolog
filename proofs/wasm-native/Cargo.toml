@@ -50,3 +50,9 @@ opt-level = 2
 
 [profile.release]
 debug = 1
+
+# To make proofs with: `cargo build --profile prover`. The arithmetic is in small functions of upstream's crates, and a proof takes three quarters of the time that it takes in `release`. But every test
+# program would take a minute more to build.
+[profile.prover]
+inherits = "release"
+lto = "thin"

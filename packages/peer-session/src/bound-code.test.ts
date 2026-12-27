@@ -1,6 +1,6 @@
 /** What `bound-code` says of a program that a log runs (docs/HIDDEN_CODE.md), by the module that is proved, in a sealed run. */
 import { readFileSync } from 'node:fs'
-import { bytesToBase64, bytesToHex, hexToBytes, PROCESS_RULES, runKey, runOutcome, stateRun, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, hexToBytes, PROCESS_RULES, runKey, runOutcome, SLICE_RULES, stateRun, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
@@ -68,10 +68,11 @@ describe('what is said of a program that stays hidden', () => {
     expect((answer as { programs: readonly string[] }).programs).toEqual([bytesToHex(ours)])
     for (const secret of [program.module, 'secret', 'notes', log]) expect(JSON.stringify(answer)).not.toContain(secret)
     // The same words by another program are worth nothing
-    const as = (module: string) => readBoundCode({ program: hexToBytes(module.slice(-64)), rules: utf8(PROCESS_RULES), outcome: runOutcome('exit'), stdout: utf8(JSON.stringify(answer)) })
+    const as = (module: string, outcome = runOutcome('exit'), rules = PROCESS_RULES) => readBoundCode({ program: hexToBytes(module.slice(-64)), rules: utf8(rules), outcome, stdout: utf8(JSON.stringify(answer)) })
     expect(as(BOUND_CODE_REF)).toEqual(answer)
     expect(() => as(program.module)).toThrow('BOUND_CODE_PROGRAM')
-    for (const outcome of SLICE_OUTCOMES) expect(() => readBoundCode({ program: hexToBytes(BOUND_CODE_REF.slice(-64)), outcome, stdout: utf8(JSON.stringify(answer)) })).toThrow('BOUND_CODE_REFUSED')
+    for (const outcome of SLICE_OUTCOMES) expect(() => as(BOUND_CODE_REF, outcome)).toThrow('BOUND_CODE_REFUSED')
+    expect(() => as(BOUND_CODE_REF, SLICE_OUTCOMES[0], SLICE_RULES)).toThrow('BOUND_CODE_RULES')
     expect(() => readBoundCode({ stdout: utf8(JSON.stringify(answer)) })).toThrow('BOUND_CODE_HIDDEN')
     expect(await says({ binding, among: null, topic: true })).toMatchObject({ topic: 'notes', unchangedSinceMs: null, programs: [] })
   }, 60_000)

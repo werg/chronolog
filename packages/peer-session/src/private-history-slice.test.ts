@@ -40,7 +40,7 @@ it('a private topic takes the step of a whole run, and not the last slice that s
     outcome: hexToBytes(slice.outcome), state: new Uint8Array(), fuel: runFuel(slice.fuel, slice.instructions),
   }
   expect(bytesToHex(stateRun(salt, honest).run)).toBe(bytesToHex(file('private-balance-last-slice', 'run.bin')))
-  await expect(check(honest, receipt)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+  await expect(check(honest, receipt)).rejects.toThrow('WASI_PROCESS_RULES_MISMATCH')
   // As a run by the usual rules with all else that the slice says, as one that exits, and as the whole run with another output
   await expect(check({ ...honest, rules: run.fields.rules }, receipt)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
   await expect(check({ ...honest, rules: run.fields.rules, outcome: runOutcome('exit') }, receipt)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
