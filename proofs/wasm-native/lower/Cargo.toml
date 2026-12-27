@@ -7,4 +7,4 @@ publish = false
 description = "From a WebAssembly module to the program that chronolog-wasm-native proves runs of. It also runs as WebAssembly, so that it can be proved itself"
 
 [dependencies]
-chronolog-wasm-compiler = { path = "../../wasi/compiler" }
+chronolog-wasm-compiler = { path = "../../system/compiler" }

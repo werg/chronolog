@@ -11,6 +11,6 @@ name = "seal"
 crate-type = ["cdylib"]
 
 [dependencies]
-chronolog-run-statement = { path = "../../../../rust/core/run-statement" }
+chronolog-run-statement = { path = "../../../system/run-statement" }
 chronolog-wasm-lower = { path = "../../lower" }
 runtime = { path = "../runtime", package = "chronolog-wasm-native-runtime" }

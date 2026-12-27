@@ -1,0 +1,29 @@
+[package]
+name = "chronolog-wasi-proof-core"
+version = "0.1.0"
+edition = "2021"
+description = "wasi-proc-v3 process statements, metering and the provable host shared by the reference and jet guests"
+
+[dependencies]
+chronolog-run-statement = { path = "../run-statement" }
+sha2 = { version = "0.10.9", default-features = false }
+sha1 = { version = "0.10.6", default-features = false }
+wasmparser = { version = "0.228.0", default-features = false, features = ["validate", "features"] }
+wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate", "portable-dispatch", "simd"], optional = true }
+
+[features]
+default = []
+# The reference engine (wasmi interpreter). The jet guest does not need it.
+reference = ["dep:wasmi"]
+
+[dev-dependencies]
+serde_json = "1"
+wat = "1"
+
+[[bin]]
+name = "run"
+required-features = ["reference"]
+
+[[test]]
+name = "cases"
+required-features = ["reference"]

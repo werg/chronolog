@@ -6,7 +6,7 @@ import { WASI_PACKAGE_NAME_RE } from './wasi-ext.js'
 
 /**
  * How a `wasi-proc-v3` run is stated (docs/RUN_STATEMENT.md, docs/WASI_PROCESS_PROOFS.md): the bytes of its 16 fields, from an ordinary `executeWasiProcV3` run, and the
- * way back from open fields to what the runtime returns. `proofs/wasi/core/src/statement.rs` has the same for the guests. Child processes run inside the same run.
+ * way back from open fields to what the runtime returns. `proofs/system/core/src/statement.rs` has the same for the guests. Child processes run inside the same run.
  */
 export type WasiProcessOutcome = 'exit' | 'fuel_exhausted' | 'stack_exhausted' | 'trapped' | 'module_rejected' | 'deadlock'
 
