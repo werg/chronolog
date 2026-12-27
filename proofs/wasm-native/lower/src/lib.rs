@@ -12,6 +12,7 @@ use chronolog_wasm_compiler::{
 };
 
 pub mod program;
+pub mod stops;
 use program::*;
 
 pub type Reg = u32;

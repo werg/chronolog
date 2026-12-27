@@ -505,6 +505,8 @@ name = "chronolog-wasm-lower"
 version = "0.1.0"
 dependencies = [
  "chronolog-wasm-compiler",
+ "wasmparser 0.228.0",
+ "wat",
 ]
 
 [[package]]
@@ -542,6 +544,13 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "wat",
+]
+
+[[package]]
+name = "chronolog-wasm-state"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.11.3",
 ]
 
 [[package]]

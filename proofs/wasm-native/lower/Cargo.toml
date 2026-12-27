@@ -8,3 +8,7 @@ description = "From a WebAssembly module to the program that chronolog-wasm-nati
 
 [dependencies]
 chronolog-wasm-compiler = { path = "../../system/compiler" }
+wasmparser = { version = "0.228.0", default-features = false, features = ["validate", "features", "simd"] }
+
+[dev-dependencies]
+wat = "1"
