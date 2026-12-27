@@ -5,7 +5,11 @@
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
 use chronolog_wasi_proof_core::request;
-use chronolog_wasm_native::{machine::chips, stated};
+use chronolog_wasm_native::{
+    bus::leftovers,
+    machine::{Runs, chips},
+    stated,
+};
 
 fn main() {
     let filters: Vec<String> = std::env::args().skip(1).collect();
@@ -62,6 +66,19 @@ fn one(
         return Err("ANOTHER NAME".into());
     }
     if !prove {
+        if std::env::var_os("LEFT").is_some() {
+            // What on the bus finds nothing that takes it. Slow
+            let shards = run.split(1, &mut rand::rng());
+            let used = chips().into_iter().zip(&shards.sizes);
+            let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
+            let columns = shards.columns(0);
+            let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
+            let left = leftovers(&used, &program.boundary(&run.shown));
+            for (tag, words, n) in left.iter().take(30) {
+                println!("  {tag} {n:+} {words:x?}");
+            }
+            println!("  {} left", left.len());
+        }
         // Every row by itself
         let used = chips()
             .into_iter()

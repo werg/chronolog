@@ -1692,13 +1692,12 @@ impl Spaces for Program {
             })
         };
         let most = 1 << 32;
-        let slots = |(from, to): (u64, u64)| (SLOTS + from, to - from);
         for s in [Space::Stdin, Space::Args, Space::Stdout, Space::Stderr] {
             span(s.first_cell(), most, false);
         }
         let first = &self.first;
-        let (at, n) = slots(first.stack);
-        span(at, n, false);
+        // From the first of all frames on, whichever this module begins with: there a program leaves where it was
+        span(SLOTS, first.stack.1, false);
         let globals = FIRST_GLOBAL as u64 + first.globals.len() as u64;
         span(GLOBALS, globals, false);
         if first.own {

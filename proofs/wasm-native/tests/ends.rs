@@ -10,8 +10,7 @@ use chronolog_wasm_native::{
     bus::leftovers,
     lower,
     machine::{
-        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, FUEL_BIT, GLOBALS, GUEST_CALLS, GUEST_STACK,
-        Inst, LOAD_TRAPS, Program, Run, Runs, STORE_TRAPS, Space, WINDOW, chips,
+        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, FUEL_BIT, GLOBALS, GUEST_CALLS, GUEST_PAGES, GUEST_STACK, Inst, LOAD_TRAPS, MEMORY, Program, Run, Runs, STORE_TRAPS, Space, WINDOW, chips,
     },
     sizes::Sizes,
     stated::{self, Question},
@@ -604,13 +603,15 @@ fn a_run_ends_only_as_the_program_does() {
     });
     assert!(!holds(&beyond, &run_of(&larger)));
     // The row of a trap with as many pages as there are, and all others as they fit to it: only its own condition isn't met
-    let mut run = run_of(&change(&within, &|u| u.memory_pages = 0));
+    let mut run = run_of(&change(&within, &|u| u.globals[0] = 0));
     assert_eq!(run.rows_of("fault").len(), 14);
-    let first = Space::Memory.first_cell() | (1 << WINDOW | 1 << (WINDOW + 1)) >> 3;
+    let pages = GLOBALS | 1 << MEMORY | GUEST_PAGES as u64;
+    run.rows_of("fault")[12] = 1;
     let cells = run.rows_of("cells");
-    let at = cells.chunks(9).position(|r| r[3] == first).unwrap();
-    cells[9 * at + 3] += 8192;
-    run.rows_of("grown cells")[3] += 8192;
+    let at = 9 * cells.chunks(9).position(|r| r[3] == pages).unwrap();
+    // It comes from the program, and nothing changes it
+    cells[at + 2] = 1;
+    cells[at + 5..at + 7].fill(1);
     assert!(fits(&within, &run));
     assert!(!holds(&within, &run));
 }
