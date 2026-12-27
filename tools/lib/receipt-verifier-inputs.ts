@@ -80,9 +80,12 @@ export function sp1GuestSources(root: string): string {
   return hash.digest('hex')
 }
 
-/** What tools/build-wasm-native-checker.ts compiles. */
+/**
+ * What tools/build-wasm-native-checker.ts makes the checker of. Of `proofs/system` that is what lets a program in, meters it and compiles it. How a run goes
+ * (`host.rs`, the drive, packages, the executor of the register code) is in the same crates, and nothing in the checker calls it: a change there leaves its bytes as they are.
+ */
 const WASM_NATIVE_CHECKER_SOURCES = [
-  'proofs/wasi/scripts/rustc-reproducible.sh', 'proofs/system/core/Cargo.toml', 'proofs/system/core/src/**', 'proofs/system/compiler/Cargo.toml', 'proofs/system/compiler/src/**',
+  'proofs/wasi/scripts/rustc-reproducible.sh', 'proofs/system/core/Cargo.toml', ...['admission', 'calls', 'cas', 'meter'].map(file => `proofs/system/core/src/${file}.rs`), 'proofs/system/compiler/Cargo.toml', ...['abi', 'frontend', 'ir', 'simd'].map(file => `proofs/system/compiler/src/${file}.rs`),
   'proofs/system/run-statement/Cargo.toml', 'proofs/system/run-statement/src/**', 'proofs/wasm-native/Cargo.toml', 'proofs/wasm-native/rust-toolchain.toml', 'proofs/wasm-native/src/**', 'proofs/wasm-native/*.wasm',
   'proofs/wasm-native/lower/Cargo.toml', 'proofs/wasm-native/lower/src/**', 'proofs/wasm-native/checker/Cargo.toml', 'proofs/wasm-native/checker/Cargo.lock', 'proofs/wasm-native/checker/src/**',
 ]
