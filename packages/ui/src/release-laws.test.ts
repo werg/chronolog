@@ -235,7 +235,8 @@ describe('Real Lean checkers: law-pinned args, program-bound proofs, and unified
       [],
       'public',
     )
-    const contractProof = (await putBlobDag(ann.cas, new TextEncoder().encode(contractMod), 'public')).hash
+    const runs = ann.session.programToBind({ module: casRef(contractMod) })
+    const contractProof = (await putBlobDag(ann.cas, new TextEncoder().encode(runs.program), 'public')).hash
     await ann.session.publishContent([contractCheckerHash, parseCasRef(checkerDesc), contractMod, contractProof]).catch(() => undefined)
 
     // Contract without its proof is REFUSED
@@ -244,14 +245,14 @@ describe('Real Lean checkers: law-pinned args, program-bound proofs, and unified
 
     // Let in the contract through the EXACT SAME showLaw call!
     const shownContract = await ann.session.showLaw({
-      program: contractMod,
+      ...runs,
       law: contractLawId,
       lawSpec: contractLaw,
       by: 'proof',
       from: contractProof,
       partition: 'public',
     })
-    expect(shownContract).toMatchObject({ program: contractMod, law: contractLawId, by: 'proof', from: contractProof, convicted: null })
+    expect(shownContract).toMatchObject({ program: runs.program, law: contractLawId, by: 'proof', from: contractProof, convicted: null })
 
     // Bind and execute the proved contract; syncing peer independently verifies BOTH the app AND the contract!
     await ann.bindTopic({ topic: 'vault', module: casRef(contractMod), laws: [contractLawId] })
@@ -260,7 +261,7 @@ describe('Real Lean checkers: law-pinned args, program-bound proofs, and unified
     await ann.sync()
     await ben.sync()
     expect(ben.session.isLawShown(releaseHash, asks.law)).toBe(true)
-    expect(ben.session.isLawShown(contractMod, contractLawId)).toBe(true)
+    expect(ben.session.isLawShown(runs.program, contractLawId)).toBe(true)
     expect(await ben.query('vault', null)).toBe(7)
   }, 100_000)
 })

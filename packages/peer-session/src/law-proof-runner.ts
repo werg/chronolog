@@ -1,203 +1,112 @@
 /**
- * Deterministic WASI proof-checker execution for `law_show` (`by: 'proof'`).
+ * Runs the check of a proof that a program keeps a law (`law_show` with `by: 'proof'`), for the author, for every device that reads the entry, and for the service of a public log.
  *
- * Reads the canonical `LawChecker` pinned by `lawSpec.checker` from CAS — NEVER takes checker
- * descriptors or arguments from the submitter — binds the proof (`from`) to `program` according
- * to `checker.binding` (`'self' | 'output' | 'program'`), and executes every pinned WASI step,
- * failing closed on missing blobs, non-zero exit codes, or binding mismatches.
- * Used by both `LogSession` (author + every syncing peer) and `LogService` (public logs).
+ * The checker and its arguments are the law's (`LawChecker`), and what is checked is this program, never what a submitter says beside it. A verdict follows from content alone, so it is the
+ * same everywhere. **What this device lacks is no verdict:** then it answers `pending`, and whoever asked waits. A fault of the device itself is thrown.
  */
-import { utf8 } from '@chronolog/canonical'
-import { casRef, parseCasRef, putBlobDag, putTreeDag, readBlobDag, type ContentAddressedStore } from '@chronolog/records'
+import { bytesToHex, sha256Sync, throwHostFault, utf8 } from '@chronolog/canonical'
+import { CasMissingNodeError, casRef, parseCasRef, putBlobDag, putTreeDag, readBlobDag, type ContentAddressedStore } from '@chronolog/records'
 import { executeWasiProcV3, readWasiProcV3Descriptor } from '@chronolog/materializer/wasi-proc-v3'
 import { isLaw, lawId, readLawChecker, type LawProofCheckInput, type LawProofCheckResult } from './laws.js'
+import { readProgram } from './named-bytes.js'
 
 export interface RunLawProofOptions {
   readonly cas: ContentAddressedStore
+  /** Where the proof lies. The law and its checker are always public. */
   readonly partition?: 'public' | 'private'
-  /** Optional hook to fetch missing public/private CAS roots before running checkers. */
+  /** Gets content that this device lacks, if anybody has it. */
   readonly fetchMissing?: (hashes: readonly string[], isPublic: boolean) => Promise<void>
 }
 
 const MAX_PROGRAM_BYTES = 16 * 1024 * 1024
+/** How many times a run may find something missing before the device gives up for now. */
+const MAX_FETCHES = 256
 
-function missingHashOf(err: unknown): string | null {
-  if (err === null || typeof err !== 'object') return null
-  const rec = err as { readonly code?: unknown; readonly hash?: unknown; readonly message?: unknown }
-  if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string') return rec.hash
-  if (typeof rec.message === 'string') {
-    const m = /MISSING_DEPENDENCY:cas\/([0-9a-f]{64})/u.exec(rec.message)
-    if (m !== null) return m[1]!
-  }
-  return null
+/** What the error says is missing here, or null: it is about something else. */
+function missingHashOf(error: unknown): string | null {
+  if (error instanceof CasMissingNodeError) return error.hash
+  if (error === null || typeof error !== 'object') return null
+  const { code, hash, message } = error as { readonly code?: unknown; readonly hash?: unknown; readonly message?: unknown }
+  if ((code === 'MISSING_DEPENDENCY' || code === 'CAS_MISSING_NODE') && typeof hash === 'string') return hash
+  return typeof message === 'string' ? /MISSING_DEPENDENCY:cas\/([0-9a-f]{64})/u.exec(message)?.[1] ?? null : null
 }
 
-/**
- * Verify a `law_show` (`by: 'proof'`) by loading `LawChecker` from `input.lawSpec.checker` and
- * running every pinned step with its law-fixed arguments. Never accepts caller-supplied args.
- */
-export async function runLawProofCheck(
-  input: LawProofCheckInput,
-  options: RunLawProofOptions,
-): Promise<Exclude<LawProofCheckResult, 'pending'>> {
-  const { cas, fetchMissing } = options
-  if (!isLaw(input.lawSpec) || lawId(input.lawSpec) !== input.law) {
-    return { ok: false, reason: 'lawSpec does not match law id' }
-  }
+export async function runLawProofCheck(input: LawProofCheckInput, { cas, partition: said = 'public', fetchMissing }: RunLawProofOptions): Promise<LawProofCheckResult> {
+  const no = (reason: string): LawProofCheckResult => ({ ok: false, reason })
+  if (!isLaw(input.lawSpec) || lawId(input.lawSpec) !== input.law) return no('lawSpec does not match law id')
 
-  // Load the law-pinned `LawChecker` (descriptors + fixed args + program binding) from public CAS
-  if (fetchMissing !== undefined) {
-    await fetchMissing([input.lawSpec.checker], true).catch(() => undefined)
+  const tried = new Set<string>()
+  /** Whether what was missing may be here now. */
+  const got = async (hash: string): Promise<boolean> => {
+    if (fetchMissing === undefined || tried.has(hash) || tried.size >= MAX_FETCHES) return false
+    tried.add(hash)
+    await fetchMissing([hash], true).catch(() => undefined)
+    if (await cas.getRaw(hash, 'any') === null) await fetchMissing([hash], false).catch(() => undefined)
+    return true
   }
-  const checker = await readLawChecker(cas, input.lawSpec.checker)
-  if (checker === null) {
-    return { ok: false, reason: `invalid or missing law checker: ${input.lawSpec.checker}` }
-  }
-
-  // Enforce `'self'` binding before running any WASI code: proof blob IS the program archive
-  if (checker.binding === 'self' && input.program !== input.proof) {
-    return { ok: false, reason: 'proof does not match program (self binding requires program === from)' }
-  }
-
-  // Ensure all step descriptor DAGs are fetched when fetchMissing is available
-  const descriptorHashes = checker.steps.map(s => parseCasRef(s.descriptor))
-  if (fetchMissing !== undefined) {
-    await fetchMissing(descriptorHashes, true).catch(() => undefined)
-  }
-
-  // Locate proof blob in the requested partition (fallback between public & private)
-  let partition: 'public' | 'private' = options.partition ?? 'public'
-  if (fetchMissing !== undefined) {
-    await fetchMissing([input.proof], partition === 'public').catch(() => undefined)
-  }
-  if (await cas.getRaw(input.proof, partition) === null) {
-    const other: 'public' | 'private' = partition === 'public' ? 'private' : 'public'
-    if (await cas.getRaw(input.proof, other) !== null) {
-      partition = other
-    } else if (fetchMissing !== undefined && partition === 'public') {
-      await fetchMissing([input.proof], false).catch(() => undefined)
-      if (await cas.getRaw(input.proof, 'private') !== null) partition = 'private'
-    }
-  }
-  if (await cas.getRaw(input.proof, partition) === null) {
-    return { ok: false, reason: `proof blob missing: ${input.proof}` }
-  }
-
-  // In `'program'` binding mode, mount the actual `program` bytes and `law` statement read-only
-  // so the checker cryptographically verifies that `proof` holds for THIS `program` and `law`.
-  let extraPackages: Record<string, string> | undefined
-  let env: Record<string, string> = {}
-  if (checker.binding === 'program') {
-    if (fetchMissing !== undefined) {
-      await fetchMissing([input.program], partition === 'public').catch(() => undefined)
-      if (partition !== 'public') await fetchMissing([input.program], true).catch(() => undefined)
-    }
-    let programBytes: Uint8Array | null
-    const triedProgram = new Set<string>()
+  /** What `read` gives, once all is here that it takes. `why`: the content is none that it can be read from, on any device. Null: this device lacks something. */
+  const whole = async <T>(read: () => Promise<T>): Promise<{ readonly is: T } | { readonly why: string } | null> => {
     for (;;) {
-      try {
-        programBytes = await readBlobDag(cas, input.program, partition, { maxBytes: MAX_PROGRAM_BYTES })
-          ?? (partition === 'private' ? await readBlobDag(cas, input.program, 'public', { maxBytes: MAX_PROGRAM_BYTES }) : null)
-        break
-      } catch (err) {
-        const miss = missingHashOf(err)
-        if (miss !== null && fetchMissing !== undefined && !triedProgram.has(miss) && triedProgram.size < 32) {
-          triedProgram.add(miss)
-          await fetchMissing([miss], partition === 'public').catch(() => undefined)
-          if (partition !== 'public') await fetchMissing([miss], true).catch(() => undefined)
-          continue
-        }
-        return { ok: false, reason: `failed to read program blob ${input.program}: ${err instanceof Error ? err.message : String(err)}` }
+      try { return { is: await read() } } catch (error) {
+        const missing = missingHashOf(error)
+        if (missing === null) { throwHostFault(error); return { why: error instanceof Error ? error.message : String(error) } }
+        if (!await got(missing)) return null
       }
     }
-    if (programBytes === null) {
-      return { ok: false, reason: `program blob missing: ${input.program}` }
+  }
+  const here = async (hash: string): Promise<boolean> => await cas.getRaw(hash, 'any') !== null || (await got(hash) && await cas.getRaw(hash, 'any') !== null)
+  const file = (hash: string) => whole(async () => {
+    const bytes = await readBlobDag(cas, hash, 'any', { maxBytes: MAX_PROGRAM_BYTES })
+    if (bytes === null) throw new CasMissingNodeError(hash, 'any')
+    return bytes
+  })
+
+  if (!await here(input.lawSpec.checker)) return 'pending'
+  const checker = await readLawChecker(cas, input.lawSpec.checker)
+  if (checker === null) return no(`invalid law checker: ${input.lawSpec.checker}`)
+  if (checker.binding === 'self' && input.program !== input.proof) return no('proof does not match program (self binding requires program === from)')
+  if ((checker.binding === 'program') !== (input.bound !== undefined)) return no(`a checker of the kind '${checker.binding}' takes ${input.bound === undefined ? 'what the program is the hash of' : 'nothing beside the proof'}`)
+  if (!await here(input.proof)) return 'pending'
+  const partition = await cas.getRaw(input.proof, said) !== null ? said : said === 'public' ? 'private' : 'public'
+
+  let packages: Record<string, string> | undefined, env: Record<string, string> = {}
+  if (input.bound !== undefined) {
+    const bound = await file(input.bound)
+    if (bound === null) return 'pending'
+    if ('why' in bound) return no(bound.why)
+    if (bytesToHex(sha256Sync(bound.is)) !== input.program) return no('this is not what the program is the hash of')
+    const program = readProgram(bound.is)
+    if (program === null) return no('this is no program of a topic')
+    const module = await file(parseCasRef(program.module)), files: Record<string, Uint8Array> = {}
+    if (module === null) return 'pending'
+    if ('why' in module) return no(module.why)
+    for (const ref of new Set(Object.values(program.imports))) {
+      const it = await file(parseCasRef(ref))
+      if (it === null) return 'pending'
+      if ('why' in it) return no(it.why)
+      files[`files/${parseCasRef(ref)}`] = it.is
     }
-    const programPkg = await putTreeDag(cas, { module: programBytes, hash: utf8(input.program) }, partition)
-    const lawFiles: Record<string, Uint8Array> = {
-      before: utf8(input.lawSpec.asks[0]),
-      after: utf8(input.lawSpec.asks[1]),
-      id: utf8(input.law),
-    }
-    if (input.lawSpec.shell !== null) lawFiles['shell'] = utf8(input.lawSpec.shell)
-    const lawPkg = await putTreeDag(cas, lawFiles, partition)
-    extraPackages = { program: programPkg.ref, law: lawPkg.ref }
-    env = {
-      CHRONOLOG_PROGRAM: input.program,
-      CHRONOLOG_LAW: input.law,
-      CHRONOLOG_PROOF: input.proof,
-      ...(input.lawSpec.shell === null ? {} : { CHRONOLOG_SHELL: input.lawSpec.shell }),
-    }
+    const { asks: [before, after], shell } = input.lawSpec
+    const [ofProgram, ofLaw] = await Promise.all([
+      putTreeDag(cas, { bound: bound.is, module: module.is, hash: utf8(input.program), ...files }, partition),
+      putTreeDag(cas, { before: utf8(before), after: utf8(after), id: utf8(input.law), ...(shell === null ? {} : { shell: utf8(shell) }) }, partition),
+    ])
+    packages = { program: ofProgram.ref, law: ofLaw.ref }
+    env = { CHRONOLOG_PROGRAM: input.program, CHRONOLOG_LAW: input.law, CHRONOLOG_PROOF: input.proof, ...(shell === null ? {} : { CHRONOLOG_SHELL: shell }) }
   }
 
   let output: string | null = null
-  for (let i = 0; i < checker.steps.length; i++) {
-    const step = checker.steps[i]!
-    const descHash = descriptorHashes[i]!
-    // Arguments come EXCLUSIVELY from the law-pinned `LawChecker`, never from the submitter.
-    const argv = [...step.args]
-    const tried = new Set<string>()
-    for (;;) {
-      let descriptor
-      try {
-        descriptor = await readWasiProcV3Descriptor(cas, step.descriptor, 'public')
-      } catch (err) {
-        const miss = missingHashOf(err)
-        if (miss !== null && fetchMissing !== undefined && !tried.has(miss) && tried.size < 32) {
-          tried.add(miss)
-          await fetchMissing([miss], true).catch(() => undefined)
-          continue
-        }
-        return { ok: false, reason: `invalid checker descriptor ${descHash}: ${err instanceof Error ? err.message : String(err)}` }
-      }
-      try {
-        const run = await executeWasiProcV3({
-          cas,
-          descriptor,
-          inputs: {
-            args: argv,
-            env,
-            stdinRef: casRef(input.proof),
-            ...(extraPackages === undefined ? {} : { packages: extraPackages }),
-          },
-          context: null,
-          partition,
-        })
-        const res = run.output as { readonly rejected?: string; readonly exitCode?: number; readonly stderr?: string; readonly stdout?: string; readonly stdoutRef?: string }
-        if (typeof res.rejected === 'string') {
-          return { ok: false, reason: res.rejected }
-        }
-        if (res.exitCode !== 0) {
-          const detail = (res.stderr ?? '').trim().slice(0, 300)
-          return { ok: false, reason: detail.length > 0 ? detail : `checker exited ${String(res.exitCode)}` }
-        }
-        if (i === 0) {
-          if (typeof res.stdoutRef === 'string') {
-            output = parseCasRef(res.stdoutRef)
-          } else if (typeof res.stdout === 'string' && res.stdout.length > 0) {
-            output = (await putBlobDag(cas, utf8(res.stdout), partition)).hash
-          }
-        }
-        break
-      } catch (err) {
-        const miss = missingHashOf(err)
-        if (miss !== null && fetchMissing !== undefined && !tried.has(miss) && tried.size < 32) {
-          tried.add(miss)
-          await fetchMissing([miss], partition === 'public').catch(() => undefined)
-          if (partition !== 'public') await fetchMissing([miss], true).catch(() => undefined)
-          continue
-        }
-        return { ok: false, reason: `checker failed: ${err instanceof Error ? err.message : String(err)}` }
-      }
-    }
+  for (const [i, step] of checker.steps.entries()) {
+    const ran = await whole(async () => (await executeWasiProcV3({
+      cas, descriptor: await readWasiProcV3Descriptor(cas, step.descriptor, 'public'), context: null, partition,
+      inputs: { args: [...step.args], env, stdinRef: casRef(input.proof), ...(packages === undefined ? {} : { packages }) },
+    })).output as { readonly rejected?: string; readonly exitCode?: number; readonly stderr?: string; readonly stdout?: string; readonly stdoutRef?: string })
+    if (ran === null) return 'pending'
+    if ('why' in ran) return no(`checker failed: ${ran.why}`)
+    const { rejected, exitCode, stderr = '', stdout = '', stdoutRef } = ran.is
+    if (typeof rejected === 'string') return no(rejected)
+    if (exitCode !== 0) return no(stderr.trim().slice(0, 300) || `checker exited ${String(exitCode)}`)
+    if (i === 0) output = typeof stdoutRef === 'string' ? parseCasRef(stdoutRef) : stdout.length > 0 ? (await putBlobDag(cas, utf8(stdout), partition)).hash : null
   }
-
-  // Enforce `'output'` binding: checker step 0 must emit the exact verified `program` bytes
-  if (checker.binding === 'output' && (output === null || output !== input.program)) {
-    return { ok: false, reason: 'checker output does not match program' }
-  }
-  if (input.output !== null && output !== input.output) {
-    return { ok: false, reason: 'checker output hash does not match declared output' }
-  }
-  return { ok: true, output }
+  return checker.binding === 'output' && output !== input.program ? no('checker output does not match program') : { ok: true, output }
 }

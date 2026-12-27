@@ -109,6 +109,9 @@ export interface BatchCommandDone {
   readonly adds: readonly (readonly [string, Uint8Array])[]
 }
 
+/** A command as its author wrote it, and what stands in the place of their signature where the program has checks of its own (`LogEntry.ownSeal`). */
+export interface BatchInput { readonly payload: Uint8Array; readonly seal?: Uint8Array }
+
 /**
  * A program over several topics at once, called with several commands (`BatchProgram` of the
  * materializer, with its binding and this device's content). It throws only what is a fault of this
@@ -118,8 +121,8 @@ export interface BatchDomainProgram {
   readonly hash: string
   /** Its commands count only where their author was asked about them (`LogEntry.approved`). */
   readonly approves?: boolean
-  /** Null for a command to which the program doesn't come to an end. Accepts raw payload bytes or `{ payload, seal }` (C4). */
-  bound(inputs: readonly (Uint8Array | { readonly payload: Uint8Array; readonly seal?: Uint8Array })[]): readonly (BatchCommandBound | null)[]
+  /** Null for a command to which the program doesn't come to an end. */
+  bound(inputs: readonly BatchInput[]): readonly (BatchCommandBound | null)[]
   /**
    * Run `commands`, in log order. `topics`: the state of every topic that one of them reads or writes; those that
    * they only add to are missing. `done` is called for each in turn, and the nodes of its states are stored by then.

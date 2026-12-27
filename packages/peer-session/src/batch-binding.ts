@@ -6,7 +6,7 @@
  * there and tries again (`FoldInterruptedError`). The program learns nothing of it.
  */
 import { bytesToHex, concatBytes, hexToBytes, isTemplate, sha256Sync, templateOf } from '@chronolog/canonical'
-import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type LogEntry, type TopicTree, type TreeState } from '@chronolog/kernel'
+import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchInput, type BatchCommandDone, type BatchDomainProgram, type LogEntry, type TopicTree, type TreeState } from '@chronolog/kernel'
 import type { StatePart } from '@chronolog/materializer'
 import type * as BatchHostModule from '@chronolog/materializer/batch-program'
 import type { BatchAbout, BatchAdopted, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchFact, BatchHeld, BatchHost, BatchLimits, BatchPlace, BatchProgram, BatchRefused, BatchResult, BatchState, BatchTopic } from '@chronolog/materializer/batch-program'
@@ -297,7 +297,7 @@ export class BatchBinding implements BatchDomainProgram {
 
   get approves(): boolean { return this.#now()?.program.about.approves === true }
 
-  bound(inputs: readonly (Uint8Array | { readonly payload: Uint8Array; readonly seal?: Uint8Array })[]): readonly (BatchCommandBound | null)[] { return this.#boundsOf(inputs).map(b => b.named) }
+  bound(inputs: readonly BatchInput[]): readonly (BatchCommandBound | null)[] { return this.#boundsOf(inputs).map(b => b.named) }
 
   /** Canonical wire metadata for authoring a C4 self-sealed entry, or `null` if invalid. */
   ownMeta(input: Uint8Array, seal: Uint8Array): OwnSealedMeta | null {
@@ -314,10 +314,10 @@ export class BatchBinding implements BatchDomainProgram {
     return ownSealedChecks(outer, entry, this.#boundsOf([{ payload: input, seal: entry.ownSeal }])[0]!, keyOf)
   }
 
-  #boundsOf(inputs: readonly (Uint8Array | { readonly payload: Uint8Array; readonly seal?: Uint8Array })[]): readonly { readonly own: BatchBound | null; readonly named: BatchBound | null }[] {
+  #boundsOf(inputs: readonly BatchInput[]): readonly { readonly own: BatchBound | null; readonly named: BatchBound | null }[] {
     const ready = this.#now()
     if (ready === null) return inputs.map(() => ({ own: null, named: null }))
-    const items = inputs.map(input => input instanceof Uint8Array ? { payload: input, seal: NOTHING } : { payload: input.payload, seal: input.seal ?? NOTHING })
+    const items = inputs.map(({ payload, seal = NOTHING }) => ({ payload, seal }))
     const names = items.map(({ payload, seal }) => seal.length === 0 ? bytesToHex(sha256Sync(payload)) : bytesToHex(sha256Sync(concatBytes(payload, seal)))), asked = names.map((name, i) => [name, i] as const).filter(([name]) => !this.#bounds.has(name))
     if (asked.length > 0) {
       const { host: { BatchFaultError }, program, context } = ready

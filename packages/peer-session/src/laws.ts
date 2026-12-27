@@ -67,8 +67,10 @@ export interface LawChecker {
    * How `from` (the proof blob) is cryptographically bound to `program`:
    * - `'self'`: `program === from` (self-contained proof+program archive, e.g. a Lean app release; step 0 stdout is `output`).
    * - `'output'`: step 0 stdout IS the verified `program` bytes (`output === program`).
-   * - `'program'`: `program` bytes are mounted read-only at `/pkg/program/module` (with `/pkg/program/hash`,
-   *   `/pkg/law/{before,after,id}` and `CHRONOLOG_PROGRAM`/`CHRONOLOG_LAW`/`CHRONOLOG_PROOF` env) and verified against `from` on stdin.
+   * - `'program'`: `program` is the hash of a program that a topic is bound to (`bindingProgramHash`), and the checker says whether `from`, on stdin, proves
+   *   the law of that. It gets all that decides what the program does: `/pkg/program/bound` is what the hash is of (`programBytes`: module, export, imports,
+   *   builtins, interpreter and config), `/pkg/program/module` the module, `/pkg/program/files/<hash>` each file it imports, `/pkg/program/hash` the hash, and
+   *   the law is in `/pkg/law/{before,after,id}`. A law that holds for every config or import has a checker that says so by not looking at them.
    */
   readonly binding: 'self' | 'output' | 'program'
 }
@@ -130,12 +132,16 @@ export interface LawProofCheckInput {
   readonly law: string
   readonly lawSpec: Law
   readonly proof: string
-  readonly output: string | null
+  /** The content that holds what `program` is the hash of, where a topic is bound to it (`LawChecker.binding`). */
+  readonly bound?: string
 }
 
 /** Deterministic outcome of verifying a `law_show` (`by: 'proof'`) on this device. */
 export type LawProofCheckResult =
+  /** Something it takes isn't here yet. That says nothing about the proof. */
   | 'pending'
+  /** Whoever asks can never open the proof, as a service that keeps a private log for others: it goes by the entry's word, and each member checks. */
+  | 'sealed'
   | { readonly ok: true; readonly output: string | null }
   | { readonly ok: false; readonly reason: string }
 
@@ -207,13 +213,14 @@ export async function readLawChecker(cas: ContentAddressedStore, checkerHash: st
   }
 }
 
-/** Deterministic cache key for a `(program, law, proof)` verification run. */
-export function lawProofKey(program: string, law: string, proof: string): string {
+/** What a run of the check is kept by: all that its verdict follows from. */
+export function lawProofKey({ program, law, proof, bound }: Pick<LawProofCheckInput, 'program' | 'law' | 'proof' | 'bound'>): string {
   return bytesToHex(sha256Sync(encodeCanonicalCbor([
-    'chronolog/law-proof-key/v2',
+    'chronolog/law-proof-key/v3',
     hexToBytes(program),
     hexToBytes(law),
     hexToBytes(proof),
+    bound === undefined ? null : hexToBytes(bound),
   ])))
 }
 

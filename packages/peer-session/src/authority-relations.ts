@@ -423,7 +423,9 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
       shell: orNull('shell', hash),
       of: must('of', one('answer', 'whole')),
     })),
+    bound: may('bound', hash),
   }, a => {
+    if (a.by !== 'proof' && a.bound !== undefined) return false
     if (a.by === 'claims') {
       return a.from !== undefined && a.marks !== undefined && a.claims !== undefined
         && a.lawSpec === undefined

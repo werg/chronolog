@@ -2,7 +2,7 @@ import { SharedMap, SharedSet } from './shared-map.js'
 import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './own-topics.js'
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
-import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
+import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type BatchInput, type TreeState } from './topic-tree.js'
 import { topicView, withEntry } from './topic-view.js'
 import { blake3Sync, bytesToHex, CanonicalError, equalBytes, hexToBytes, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
@@ -671,6 +671,8 @@ export interface AuthorityOracle {
   can(principalHex: string, action: string, resource: string, position: number): boolean
   /** Whether `program` is shown (and unconvicted) to keep `law` at `position` (`AuthorityRegisters.shown`). */
   lawShown?(program: string, law: string, position: number): { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null
+  /** Whether `topic` is held to a law at `position` that isn't shown there of the program with this hash, or of which that was convicted. Then the program doesn't answer. */
+  unshown?(topic: string, programHash: string, position: number): boolean
   isSealed(capability: string, resource: string, position: number): boolean
   /** The rule by which `domain` goes by another log under this name, as the log's authority says it. Null: it doesn't. Undefined where nothing of the authority is known yet. */
   source?(domain: string, name: string, position: number): unknown
@@ -1543,7 +1545,7 @@ export class DomainFoldEngine {
 
   /** The work that batch programs say these entries may cost at most, in fuel: 0 for one that is refused before it runs, no end where the program finds none. */
   announced(entries: readonly LogEntry[]): number[] {
-    const commands = entries.map(entry => ({ command: this.#batchCommand(entry), seal: entry.ownSeal })), asked = new Map<BatchDomainProgram, { readonly payload: Uint8Array; readonly seal?: Uint8Array }[]>()
+    const commands = entries.map(entry => ({ command: this.#batchCommand(entry), seal: entry.ownSeal })), asked = new Map<BatchDomainProgram, BatchInput[]>()
     for (const { command: c, seal } of commands) if (c?.input instanceof Uint8Array) asked.set(c.program, [...asked.get(c.program) ?? [], { payload: c.input, ...(seal === null ? {} : { seal }) }])
     const answers = new Map([...asked].map(([program, inputs]) => [program, program.bound(inputs)[Symbol.iterator]()]))
     return commands.map(({ command: c }) => {
@@ -1788,6 +1790,11 @@ export class DomainFoldEngine {
     return domain === this.domain ? null : `TOPIC_IN_DOMAIN:${topic}:${domain}`
   }
 
+  /** Why the program `hash` doesn't answer for `topic` at the place of `row`, or null: a law that the topic is held to isn't shown of it, or no longer. */
+  #unshown(row: FoldRow, topic: string, hash: string): string | null {
+    return row.authority.unshown?.(topic, hash, row.authorityPosition) === true ? `PROGRAM_NOT_SHOWN:${topic}` : null
+  }
+
   /** Why it refuses the command itself, or null. */
   #refusedBatch(row: FoldRow, batch: BatchPlan): string | null {
     const { entry } = row
@@ -1796,6 +1803,8 @@ export class DomainFoldEngine {
       if (elsewhere !== null) return elsewhere
     }
     if (batch.refused !== undefined) return batch.refused
+    const unshown = this.#unshown(row, batch.topic, batch.program.hash)
+    if (unshown !== null) return unshown
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
     const { by: authorHex } = entry
     // Without a key nobody can tell whether it signed. The log has those of all whom the entry names
@@ -2524,6 +2533,8 @@ export class DomainFoldEngine {
             const prog = progHash ? await this.#programOf(progHash, getOwn(topic)) : undefined
             // The log bound the topic to this program: a device that does not have it cannot decide
             if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${progHash ?? 'unbound'}` })
+            const unshown = this.#unshown(row, topic, prog.hash)
+            if (unshown !== null) throw new ProgramRejectedError(unshown)
             if (prog.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${topic}`)
             // Resolve `g.of` (self-source, self-introducing `[Uint8Array, domain]`, or named `source/<name>`)
             const resolveGivenSource = (of: Given['of']): { readonly scope: string; readonly domain: string } | null => {
@@ -2677,6 +2688,8 @@ export class DomainFoldEngine {
               if (targetSince !== undefined ? placeOf(row) < targetSince : targetHash === undefined) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
               const targetProg = targetHash ? await this.#programOf(targetHash, getOwn(target)) : undefined
               if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
+              const targetUnshown = this.#unshown(row, target, targetProg.hash)
+              if (targetUnshown !== null) throw new ProgramRejectedError(targetUnshown)
               if (targetProg.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${target}`)
               // A topic says whose writes it takes: the author's rights alone would let any program they run write anywhere
               const taken = targetProg.takesFrom, sender = templateOf(topic, this.domain)

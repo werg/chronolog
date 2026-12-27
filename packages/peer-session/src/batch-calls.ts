@@ -50,7 +50,7 @@ export class BatchCalls {
 
   async boundOf(domain: string, topic: string, payload: Uint8Array): Promise<BatchPayloadBound | null> {
     const { program } = await this.#at(domain, topic)
-    const [bound] = program.bound([payload])
+    const [bound] = program.bound([{ payload }])
     if (bound == null) {
       const fault = program.faultOf(payload)
       if (fault !== null) throw new Error(`BATCH_PROGRAM_FAULT: ${fault}`)

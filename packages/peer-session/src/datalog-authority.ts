@@ -1128,6 +1128,8 @@ export type AuthorityAssertion =
       readonly marks?: string
       readonly claims?: readonly LawClaim[]
       readonly lawSpec?: Law
+      /** With a proof of a program that a topic is bound to: the content that holds what `program` is the hash of (`programBytes`). */
+      readonly bound?: string
     }
   /** Permanently convict a false `shown` record for `(program, law)` by L+1 enrolled checkers. */
   | {
@@ -3922,6 +3924,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   }
   const before = fold !== undefined ? buildAuthorityState(genesis, regs, fold.liveLookup) : authorityStateOf(genesis, regs, current)
   const next = regs.clone()
+  /** One of these laws that isn't shown of the program with this hash, which goes by all that decides what it does, and not by its module alone. */
+  const unshownLaw = (programHash: string, laws: readonly string[] = []): AuthorityRejected | null => {
+    const law = laws.find(l => !isLawShown(next.shown, programHash, l))
+    return law === undefined ? null : reject('AUTHORITY_LAW_NOT_SHOWN', `program ${programHash} is not shown to keep law ${law}`)
+  }
   next.timeMs = nowMs
   next.history = bytesToHex(historyAfter(hexToBytes(regs.history), hexToBytes(entry.id)))
   const creatorKey = genesis.creator, creator = deviceSubjectOf(creatorKey)
@@ -4911,14 +4918,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (made !== null) return made
           const named = interpreterRefusal(next, interpreter, domain, nowMs + 1) ?? unknownLine(a)
           if (named !== null) return named
-          if (a.laws !== undefined && a.laws.length > 0) {
-            const modHash = a.module.startsWith('cas:sha256-') ? a.module.slice('cas:sha256-'.length) : ''
-            for (const law of a.laws) {
-              if (!isLawShown(next.shown, programHash, law) && (modHash === '' || !isLawShown(next.shown, modHash, law))) {
-                return reject('AUTHORITY_LAW_NOT_SHOWN', `program ${programHash} is not shown to keep law ${law}`)
-              }
-            }
-          }
+          const unshown = unshownLaw(programHash, a.laws)
+          if (unshown !== null) return unshown
           next.setBinding({
             topics: a.topics,
             domain,
@@ -4963,14 +4964,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (named !== null) return named
           // Existing binding laws cannot be dropped on rebind; every required law must be shown
           const mergedLaws = [...new Set([...(bound.laws ?? []), ...(a.laws ?? [])])].sort()
-          if (mergedLaws.length > 0) {
-            const modHash = a.module.startsWith('cas:sha256-') ? a.module.slice('cas:sha256-'.length) : ''
-            for (const law of mergedLaws) {
-              if (!isLawShown(next.shown, programHash, law) && (modHash === '' || !isLawShown(next.shown, modHash, law))) {
-                return reject('AUTHORITY_LAW_NOT_SHOWN', `program ${programHash} is not shown to keep law ${law}`)
-              }
-            }
-          }
+          const unshown = unshownLaw(programHash, mergedLaws)
+          if (unshown !== null) return unshown
           next.dropBinding(bound)
           next.setBinding({
             topics: a.topics,
@@ -5734,20 +5729,21 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
               law: a.law,
               lawSpec: a.lawSpec,
               proof: a.from,
-              output: a.output ?? null,
+              ...(a.bound === undefined ? {} : { bound: a.bound }),
             })
             if (verdict === 'pending') {
-              throw new FoldInterruptedError({ reason: 'missing-content', missing: [a.from, a.lawSpec.checker], detail: `LAW_PROOF_PENDING:${key}` })
+              throw new FoldInterruptedError({ reason: 'missing-content', missing: [a.from, a.lawSpec.checker, ...(a.bound === undefined ? [] : [a.bound])], detail: `LAW_PROOF_PENDING:${key}` })
             }
-            if (!verdict.ok) {
+            if (verdict !== 'sealed' && !verdict.ok) {
               return reject('AUTHORITY_LAW_PROOF_INVALID', verdict.reason)
             }
-            if (a.output !== undefined && verdict.output !== a.output) {
+            const output = verdict === 'sealed' ? a.output ?? null : verdict.output
+            if (a.output !== undefined && output !== a.output) {
               return reject('AUTHORITY_LAW_PROOF_INVALID', 'proof checker output does not match declared output')
             }
             next.shown.set(key, {
               program: a.program, law: a.law, by: 'proof', from: a.from, atMs: nowMs,
-              output: verdict.output ?? a.output ?? null, marks: null, claims: [], convicted: null,
+              output, marks: null, claims: [], convicted: null,
             })
             break
           }
@@ -5940,6 +5936,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     if (needs.length > 0) return reject('AUTHORITY_RELEASE', `an administrator has to give ${names} what the release needs: ${needs.join(', ')}`)
     const { compatibleSchemaVersions, migrationProgram, stateSchemaVersion } = release, follows = { ...stands, seq: release.seq, stateSchemaVersion }
     if (runs && stateSchemaVersion === line.stateSchemaVersion) { put({ follows }); return null }
+    const unshown = unshownLaw(programHash, bound.laws)
+    if (unshown !== null) return unshown
     const { earlier: _before, ...rest } = bound, made = { ...rest, module, exportName, imports, programHash, follows, takes: { compatibleSchemaVersions, migrationProgram }, revision: bound.revision + 1, sinceMs: nowMs }
     next.setBinding({ ...made, ...earlierBindings(bound, made, settlesSingly(next, bound.domain)) })
     return null

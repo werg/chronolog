@@ -1,5 +1,5 @@
 import { written } from '../../peer-session/src/entries.fixture.js'
-import { DomainFoldEngine, ProgramRejectedError, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, TopicTree, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
+import { DomainFoldEngine, ProgramRejectedError, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type BatchInput, type FoldedFact, type FoldRow, TopicTree, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
 import { createLogIdentity } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -91,7 +91,7 @@ class Program implements BatchDomainProgram {
     if (++this.reads === this.failAt) throw new Error('disk: read failed')
     return this.number(state)
   }
-  bound(inputs: readonly Uint8Array[]) { return inputs.map(i => { const s = decodeKernelCbor(i) as Step & { fuel?: number }; return s.do === undefined ? null : { fuel: s.fuel ?? 5, uses: usesOf(s), signers: [] } }) }
+  bound(inputs: readonly BatchInput[]) { return inputs.map(({ payload }) => { const s = decodeKernelCbor(payload) as Step & { fuel?: number }; return s.do === undefined ? null : { fuel: s.fuel ?? 5, uses: usesOf(s), signers: [] } }) }
   async run(commands: Parameters<BatchDomainProgram['run']>[0], topics: Parameters<BatchDomainProgram['run']>[1], _since: number, done: Parameters<BatchDomainProgram['run']>[3]): Promise<void> {
     this.calls++
     const now = new Map([...topics].map(([t, s]) => [t, this.#read(s)]))

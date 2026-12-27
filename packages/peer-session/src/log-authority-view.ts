@@ -630,6 +630,15 @@ export class LogAuthorityView {
     return { by: rec.by, from: rec.from, output: rec.output, atMs: rec.atMs }
   }
 
+  /** Whether a law that `topic` is held to isn't shown of the program that runs there (`AuthorityOracle.unshown`). */
+  unshown(topic: string, programHash: string, cutTimeMs: number, placeMs?: number): boolean {
+    const regs = this.atTime(cutTimeMs, placeMs).registers, name = regs.templateOf(topic)
+    const last = regs.bindingOf(topic) ?? (name === undefined ? undefined : regs.bindingOf(name))
+    // Where the next program waits for its time, the one before goes on under the laws that it had
+    const runs = last?.programHash === programHash ? last : last?.earlier?.findLast(b => b.programHash === programHash) ?? last
+    return runs?.laws?.some(law => !isLawShown(regs.shown, programHash, law)) === true
+  }
+
   /** By which rule `domain` goes by another log under this name (`AuthorityOracle.source`). */
   source(domain: string, name: string, cutTimeMs: number, placeMs?: number): Readonly<Record<string, unknown>> | null {
     return this.atTime(cutTimeMs, placeMs).registers.domainSources.get(domainSourceKey(domain, name)) ?? null

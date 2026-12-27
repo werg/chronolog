@@ -130,9 +130,9 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
 
     // lawProofKey MUST depend on program, law, AND proof
     const pA = digest('prog-a'), pB = digest('prog-b'), l1 = digest('law-1'), l2 = digest('law-2'), pr = digest('proof-1')
-    expect(lawProofKey(pA, l1, pr)).not.toBe(lawProofKey(pB, l1, pr))
-    expect(lawProofKey(pA, l1, pr)).not.toBe(lawProofKey(pA, l2, pr))
-    expect(lawProofKey(pA, l1, pr)).not.toBe(lawProofKey(pA, l1, digest('proof-2')))
+    expect(lawProofKey({ program: pA, law: l1, proof: pr })).not.toBe(lawProofKey({ program: pB, law: l1, proof: pr }))
+    expect(lawProofKey({ program: pA, law: l1, proof: pr })).not.toBe(lawProofKey({ program: pA, law: l2, proof: pr }))
+    expect(lawProofKey({ program: pA, law: l1, proof: pr })).not.toBe(lawProofKey({ program: pA, law: l1, proof: digest('proof-2') }))
 
     const c1 = createLogIdentity(), c2 = createLogIdentity()
     const policy = parseLawPolicy({ liars: 1, checkers: [c2.publicKeyHex, c1.publicKeyHex] })
@@ -196,7 +196,7 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
       relation: 'law_show', program: 'aa'.repeat(32), law: 'bb'.repeat(32), by: 'proof',
     }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
 
-    // `by: 'proof'` with missing LawChecker in CAS is rejected!
+    // A checker that isn't there is no verdict: nothing is written, and the same may be shown once it is
     const fakeLawSpec: Law = { checker: digest('missing-law-checker'), asks: ['a', 'b'], shell: null, of: 'whole' }
     await expect(sOwner.showLaw({
       program: 'aa'.repeat(32),
@@ -204,7 +204,7 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
       lawSpec: fakeLawSpec,
       by: 'proof',
       from: digest('missing-proof'),
-    })).rejects.toThrow('AUTHORITY_LAW_PROOF_INVALID')
+    })).rejects.toThrow('AUTHORITY_LAW_PROOF_MISSING')
     expect(sOwner.isLawShown('aa'.repeat(32), lawId(fakeLawSpec))).toBe(false)
 
     // ---- Real WASI 'program'-mode contract checker: proof MUST match the exact contract, args come from the law ----
@@ -231,7 +231,9 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
 
     const contractA = await ownerCas.put(utf8('export default { reduce(s) { return { ok: true, state: (s ?? 0) + 10 } }, query(s) { return s } }'), [], 'public')
     const contractB = await ownerCas.put(utf8('export default { reduce(s) { return { ok: true, state: (s ?? 0) + 99 } }, query(s) { return s } }'), [], 'public')
-    const proofForA = (await putBlobDag(ownerCas, utf8(contractA), 'public')).hash
+    // A law is shown of all that decides what a topic runs, so the proof is about that
+    const runsA = sOwner.programToBind({ module: casRef(contractA) }), runsB = sOwner.programToBind({ module: casRef(contractB) })
+    const proofForA = (await putBlobDag(ownerCas, utf8(runsA.program), 'public')).hash
     const badProof = (await putBlobDag(ownerCas, utf8('00'.repeat(32)), 'public')).hash
     await sOwner.publishContent([contractCheckerHash, contractA, contractB, proofForA, badProof])
 
@@ -241,7 +243,7 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
 
     // Bad proof is refused by showLaw (even if attacker tries passing fake submitter args via `as never`)
     await expect(sOwner.showLaw({
-      program: contractA,
+      ...runsA,
       law: contractLawId,
       lawSpec: contractLaw,
       by: 'proof',
@@ -251,25 +253,25 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
 
     // Valid proof of contractA is accepted by showLaw and verified independently on every syncing peer!
     const shownA = await sOwner.showLaw({
-      program: contractA,
+      ...runsA,
       law: contractLawId,
       lawSpec: contractLaw,
       by: 'proof',
       from: proofForA,
     })
-    expect(shownA).toMatchObject({ program: contractA, law: contractLawId, by: 'proof', from: proofForA, convicted: null })
+    expect(shownA).toMatchObject({ program: runsA.program, law: contractLawId, by: 'proof', from: proofForA, convicted: null })
     await syncAll()
-    expect(sWriter.isLawShown(contractA, contractLawId)).toBe(true)
+    expect(sWriter.isLawShown(runsA.program, contractLawId)).toBe(true)
 
     // Proof of contractA MUST BE REFUSED for contractB (both in showLaw AND in bindTopic, with zero cache leak)!
     await expect(sOwner.showLaw({
-      program: contractB,
+      ...runsB,
       law: contractLawId,
       lawSpec: contractLaw,
       by: 'proof',
       from: proofForA,
     })).rejects.toThrow('AUTHORITY_LAW_PROOF_INVALID')
-    expect(sOwner.isLawShown(contractB, contractLawId)).toBe(false)
+    expect(sOwner.isLawShown(runsB.program, contractLawId)).toBe(false)
     expect(await sOwner.bindTopic({ topic: 'contract-b', module: casRef(contractB), laws: [contractLawId] }))
       .toMatchObject({ ok: false, code: 'AUTHORITY_LAW_NOT_SHOWN' })
 
@@ -289,8 +291,8 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
 
     const modV1 = (await putBlobDag(ownerCas, utf8('export default { reduce(s) { return { ok: true, state: (s ?? 0) + 1 } }, query(s) { return s } }'), 'public')).hash
     const modV2 = (await putBlobDag(ownerCas, utf8('export default { reduce(s) { return { ok: true, state: (s ?? 0) + 2 } }, query(s) { return s } }'), 'public')).hash
-    const contractP = modV1
-    const contractQ = modV2
+    const contractP = sOwner.programToBind({ module: casRef(modV1) }).program
+    const contractQ = sOwner.programToBind({ module: casRef(modV2) }).program
 
     // Helper to let (program, law) in cleanly via L + 1 commit-reveal claims
     const showByClaims = async (program: string, law: string, proof: string, marks: string) => {
@@ -303,7 +305,7 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
     }
 
     // ---- Real enforcement: bindTopic with `laws: [lawA]` REFUSES an unshown program! ----
-    const refusedBind = await sOwner.bindTopic({ topic: 'governed', module: casRef(contractP), laws: [lawA] })
+    const refusedBind = await sOwner.bindTopic({ topic: 'governed', module: casRef(modV1), laws: [lawA] })
     expect(refusedBind).toMatchObject({ ok: false, code: 'AUTHORITY_LAW_NOT_SHOWN' })
 
     // 1. Commit-reveal letting-in rules
@@ -362,9 +364,9 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
     expect(sOwner.isLawShown(contractP, lawA)).toBe(true)
 
     // ---- Now bindTopic with `laws: [lawA]` SUCCEEDS! ----
-    expect(await sOwner.bindTopic({ topic: 'governed', module: casRef(contractP), laws: [lawA] })).toMatchObject({ ok: true })
+    expect(await sOwner.bindTopic({ topic: 'governed', module: casRef(modV1), laws: [lawA] })).toMatchObject({ ok: true })
     // Rebinding to unshown contractQ (even without re-passing `laws`) MUST BE REFUSED because existing binding laws stay!
-    expect(await sOwner.rebindTopic({ topic: 'governed', module: casRef(contractQ) })).toMatchObject({ ok: false, code: 'AUTHORITY_LAW_NOT_SHOWN' })
+    expect(await sOwner.rebindTopic({ topic: 'governed', module: casRef(modV2) })).toMatchObject({ ok: false, code: 'AUTHORITY_LAW_NOT_SHOWN' })
 
     // 2. Lemma (lawA -> lawB): shown once by L + 1 claims, then applied to contractP and contractQ without re-proving!
     const lemmaId = lemmaProgramId(lawA, lawB)
@@ -374,7 +376,7 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
     await syncAll()
 
     // Now rebinding `governed` to `contractQ` succeeds because `contractQ` is shown under `lawA`!
-    expect(await sOwner.rebindTopic({ topic: 'governed', module: casRef(contractQ) })).toMatchObject({ ok: true })
+    expect(await sOwner.rebindTopic({ topic: 'governed', module: casRef(modV2) })).toMatchObject({ ok: true })
 
     const shownPB = await sWriter.showLaw({ program: contractP, law: lawB, by: 'lemma', from: lawA })
     expect(shownPB).toMatchObject({ program: contractP, law: lawB, by: 'lemma', from: lawA, convicted: null })
@@ -400,7 +402,7 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
     expect(sOwner.isLawShown(contractP, lawB)).toBe(false)
     expect(sOwner.isLawShown(contractQ, lawB)).toBe(true)
     // Binding a new topic to convicted contractP under lawA MUST BE REFUSED!
-    expect(await sOwner.bindTopic({ topic: 'governed-2', module: casRef(contractP), laws: [lawA] })).toMatchObject({ ok: false, code: 'AUTHORITY_LAW_NOT_SHOWN' })
+    expect(await sOwner.bindTopic({ topic: 'governed-2', module: casRef(modV1), laws: [lawA] })).toMatchObject({ ok: false, code: 'AUTHORITY_LAW_NOT_SHOWN' })
 
     // Directly convicted (contractP, lawA) can NEVER be re-shown (even by L+1 claims)
     expect(await s3.commitLawCheck({ program: contractP, law: lawA, proof: digest('retry'), marks: digest('m') })).toMatchObject({

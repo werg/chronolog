@@ -103,7 +103,7 @@ import { isProposable, holdsOrder, needsMore, setsMore, setsOrder, type FoldsOnt
 import type { LogSessionTrialsAccess, SessionTrials } from './log-session-trials.js'
 import { SparedEntries } from './spared-entries.js'
 import type { FollowedLine } from './release-lines.js'
-import { bindingProgramHash } from './named-bytes.js'
+import { bindingProgramHash, programBytes } from './named-bytes.js'
 import { openEnds } from './authority-ends.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
@@ -3718,7 +3718,8 @@ export class LogSession {
           readonly lawSpec: Law
           readonly by: 'proof'
           readonly from: string
-          readonly output?: string
+          /** Where `program` is what a topic is bound to: what that is the hash of (`programToBind`). */
+          readonly bound?: Uint8Array
           readonly partition?: 'public' | 'private'
         }
       | {
@@ -3739,7 +3740,7 @@ export class LogSession {
     options?: SubmitAuthorityOptions,
   ): Promise<ShownRecord> {
     this.#assertOpen()
-    let output = params.by === 'lemma' ? undefined : params.output
+    let output = params.by === 'claims' ? params.output : undefined, bound: string | undefined
     if (params.by === 'proof') {
       const cas = this.#modulePrograms?.options.cas
       if (cas === undefined) throw Object.assign(new Error('AUTHORITY_LAW_PROOF_INVALID: CAS not available on session'), { code: 'AUTHORITY_LAW_PROOF_INVALID' })
@@ -3747,13 +3748,14 @@ export class LogSession {
         throw Object.assign(new Error('AUTHORITY_MALFORMED: by: "proof" requires from and lawSpec'), { code: 'AUTHORITY_MALFORMED' })
       }
       const { runLawProofCheck } = await import('./law-proof-runner.js')
+      bound = params.bound === undefined ? undefined : (await putBlobDag(cas, params.bound, params.partition ?? 'public')).hash
       const verdict = await runLawProofCheck(
         {
           program: params.program,
           law: params.law,
           lawSpec: params.lawSpec,
           proof: params.from,
-          output: output ?? null,
+          ...(bound === undefined ? {} : { bound }),
         },
         {
           cas,
@@ -3761,14 +3763,15 @@ export class LogSession {
           fetchMissing: (hashes, isPublic) => this.fetchContent(hashes, undefined, { isPublic }).then(() => undefined),
         },
       )
+      if (verdict === 'pending' || verdict === 'sealed') throw Object.assign(new Error('AUTHORITY_LAW_PROOF_MISSING: this device lacks part of what the check takes'), { code: 'AUTHORITY_LAW_PROOF_MISSING' })
       if (!verdict.ok) {
         throw Object.assign(new Error(`AUTHORITY_LAW_PROOF_INVALID: ${verdict.reason}`), { code: 'AUTHORITY_LAW_PROOF_INVALID', detail: verdict.reason })
       }
       if (verdict.output !== null) output = verdict.output
-      this.#lawProofCache.set(lawProofKey(params.program, params.law, params.from), verdict)
+      this.#lawProofCache.set(lawProofKey({ program: params.program, law: params.law, proof: params.from, ...(bound === undefined ? {} : { bound }) }), verdict)
       await this.#ensureLawProofCheck()
       if (params.partition !== 'private' && this.host !== null) {
-        const toPublish = [params.from, params.lawSpec.checker, ...(params.program === params.from ? [] : [params.program])]
+        const toPublish = [params.from, params.lawSpec.checker, ...(bound === undefined ? [] : [bound])]
         await this.publishContent(toPublish).catch(() => undefined)
       }
     }
@@ -3792,6 +3795,7 @@ export class LogSession {
             by: 'proof',
             from: params.from,
             lawSpec: params.lawSpec,
+            ...(bound === undefined ? {} : { bound }),
             ...(output === undefined ? {} : { output }),
           }
     const res = await this.submitAuthority([assertion], options)
@@ -5360,6 +5364,13 @@ export class LogSession {
     return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : orProposed(res, plan.assertion)
   }
 
+  /** What a topic would run that is bound like this: `program` is what a law is shown of, and `bound` what that is the hash of, for whoever proves or checks it. */
+  programToBind(params: Omit<BindTopicParams, 'topic'>): { readonly program: string; readonly bound: Uint8Array } {
+    const { module, exportName = 'default', imports = {}, builtins = {}, config, interpreter = DEFAULT_INTERPRETER } = params
+    const bound = programBytes({ module, exportName, imports, builtins, ...(config === undefined || config === null ? {} : { config }), interpreterRef: this.#resolveRegistry(interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? '' })
+    return { program: bytesToHex(sha256Sync(bound)), bound }
+  }
+
   #planRebind(params: BindTopicParams, bound: BindRegister):
     | { ok: true; submitted: false; programHash: string }
     | { assertion: BindAssertion; hashes: readonly string[]; programHash: string } {
@@ -6902,6 +6913,7 @@ export class LogSession {
         if (this.#authorityView === null) return null
         return this.#authorityView.lawShown(program, law, position, placeMs)
       },
+      unshown: (topic, programHash, position) => this.#authorityView?.unshown(topic, programHash, position, placeMs) === true,
       isSealed: (capability, resource, position) =>
         this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position, placeMs),
       ...(this.#authorityView !== null ? {
@@ -8449,14 +8461,14 @@ export class LogSession {
   /** Lazily loaded Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`), null until an entry carries a `proof: ['zk', ...]` part. */
   #zkRuntime: ZkSeatRuntime | null = null
   /** Deterministic verification cache for `law_show` (`by: 'proof'`), keyed by `lawProofKey(...)`. */
-  readonly #lawProofCache = new Map<string, Exclude<LawProofCheckResult, 'pending'>>()
+  readonly #lawProofCache = new Map<string, Exclude<LawProofCheckResult, string>>()
 
   async #ensureLawProofCheck(): Promise<void> {
     if (this.#shownCheck === null) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
     if (this.#shownCheck.lawProof === undefined) {
       this.#shownCheck = {
         ...this.#shownCheck,
-        lawProof: input => this.#lawProofCache.get(lawProofKey(input.program, input.law, input.proof)) ?? 'pending',
+        lawProof: input => this.#lawProofCache.get(lawProofKey(input)) ?? 'pending',
       }
     }
   }
@@ -8477,14 +8489,15 @@ export class LogSession {
             if (s.relation !== 'law_show') continue
             const a = readStatement(s.relation, s.value)
             if (a === null || a.relation !== 'law_show' || a.by !== 'proof' || a.from === undefined || a.lawSpec === undefined) continue
-            const cacheKey = lawProofKey(a.program, a.law, a.from)
+            const asked = { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, ...(a.bound === undefined ? {} : { bound: a.bound }) }, cacheKey = lawProofKey(asked)
             if (this.#lawProofCache.has(cacheKey)) continue
             const { runLawProofCheck } = await import('./law-proof-runner.js')
             const verdict = await runLawProofCheck(
-              { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, output: a.output ?? null },
+              asked,
               { cas, fetchMissing: (hashes, isPublic) => this.fetchContent(hashes, undefined, { isPublic }).then(() => undefined) },
             )
-            this.#lawProofCache.set(cacheKey, verdict)
+            // What is missing may be here next time
+            if (verdict !== 'pending' && verdict !== 'sealed') this.#lawProofCache.set(cacheKey, verdict)
           }
         }
       }
@@ -9037,7 +9050,7 @@ export class LogSession {
       const program = this.#modulePrograms?.get(runs.programHash, domain)
       const asked = commands.filter(c => bindsOne(runs, c.topic)), [command] = asked, beside = topics.filter(topic => !bindsOne(runs, topic)).sort()
       if (!isBatch(program) || !program.loaded) { this.#loadToRead(domain, runs); return undefined }
-      const alone = asked.length === 1 && command!.input instanceof Uint8Array ? program.bound([command!.input])[0] : null, uses = alone?.uses.some(u => u.name === command!.topic) === true ? alone.uses : []
+      const alone = asked.length === 1 && command!.input instanceof Uint8Array ? program.bound([{ payload: command!.input, ...(entry.ownSeal === null ? {} : { seal: entry.ownSeal }) }])[0] : null, uses = alone?.uses.some(u => u.name === command!.topic) === true ? alone.uses : []
       const writes = uses.filter(u => u.how === 'write'), turns = [...new Set(writes.map(u => u.turn ?? 0))].sort((a, b) => a - b).map(turn => writes.filter(u => (u.turn ?? 0) === turn).map(u => u.name))
       // What it writes for other programs comes with the last of these, and the log's rights judge that
       turns.push([...turns.pop() ?? [], ...beside])

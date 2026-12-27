@@ -610,7 +610,7 @@ export class LogService {
   /** Compiled batch programs cached for C4 self-sealed ingress verification, keyed by `${moduleHash}:${limits}`. */
   readonly #ownSealPrograms = new Map<string, Promise<BatchProgram | null>>()
   /** Verified `law_show` (`by: 'proof'`) results cached on the service, keyed by `lawProofKey(...)`. */
-  readonly #lawProofCache = new Map<string, Exclude<LawProofCheckResult, 'pending'>>()
+  readonly #lawProofCache = new Map<string, Exclude<LawProofCheckResult, string>>()
 
   constructor(options?: LogServiceOptions) {
     assertKnownOptions(options, LOG_SERVICE_OPTIONS, 'LogService')
@@ -1900,26 +1900,12 @@ export class LogService {
           if (s.relation !== 'law_show') continue
           const a = readStatement(s.relation, s.value)
           if (a === null || a.relation !== 'law_show' || a.by !== 'proof' || a.from === undefined || a.lawSpec === undefined) continue
-          const cacheKey = lawProofKey(a.program, a.law, a.from)
-          if (this.#lawProofCache.has(cacheKey)) continue
-          const hasPublicProof = await this.#cas.getRaw(a.from, 'public') !== null
-          if (hasPublicProof) {
-            const { runLawProofCheck } = await import('./law-proof-runner.js')
-            const verdict = await runLawProofCheck(
-              { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, output: a.output ?? null },
-              { cas: this.#cas, partition: 'public' },
-            )
-            this.#lawProofCache.set(cacheKey, verdict)
-          } else if (!hasPrivate) {
-            // Public log with missing proof blob: fail closed at ingress
-            this.#lawProofCache.set(cacheKey, { ok: false, reason: `proof blob missing on service: ${a.from}` })
-          } else {
-            // Private log: still reject obvious law-binding mismatches at ingress when the public LawChecker is present
-            const checker = await readLawChecker(this.#cas, a.lawSpec.checker)
-            if (checker !== null && checker.binding === 'self' && a.program !== a.from) {
-              this.#lawProofCache.set(cacheKey, { ok: false, reason: 'proof does not match program (self binding requires program === from)' })
-            }
-          }
+          const asked = { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, ...(a.bound === undefined ? {} : { bound: a.bound }) }, key = lawProofKey(asked)
+          if (this.#lawProofCache.has(key) || (hasPrivate && await this.#cas.getRaw(a.from, 'public') === null)) continue
+          const { runLawProofCheck } = await import('./law-proof-runner.js')
+          const verdict = await runLawProofCheck(asked, { cas: this.#cas, partition: 'public' })
+          // What is missing may be here next time
+          if (verdict !== 'pending' && verdict !== 'sealed') this.#lawProofCache.set(key, verdict)
         }
       }
     }
@@ -1927,12 +1913,7 @@ export class LogService {
       ...shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null),
       decides: Decides,
       ...(proving ? {
-        lawProof: input => {
-          const cached = this.#lawProofCache.get(lawProofKey(input.program, input.law, input.proof))
-          if (cached !== undefined) return cached
-          // Private log whose sealed proof blob the service cannot decrypt: group members verify in LogSession.#readyFor
-          return hasPrivate ? { ok: true, output: input.output } : { ok: false, reason: `proof blob missing on service: ${input.proof}` }
-        },
+        lawProof: input => this.#lawProofCache.get(lawProofKey(input)) ?? (hasPrivate ? 'sealed' : 'pending'),
       } : {}),
     }
   }
