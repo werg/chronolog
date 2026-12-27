@@ -82,3 +82,37 @@ with another script is another program. So the state is what one hidden program 
 
 The hidden run is proved on the reference image, since a jet's image names its program. That costs about 250 to 300 cycles for each byte of the hidden module and 25 for each unit of its fuel, so it is for small programs as yet.
 `run-axioms` itself is public and may be proved on a jet. No proof of either has been made and measured yet.
+
+## A hidden program that was proved to keep a law
+
+Axioms of runs say what a program did. A machine-checked proof says what it does **whatever it is asked**: the program's bytes keep a promise, for every input and in every state. Whoever has such a proof can let others know
+that it holds, and show neither the program nor the proof. Two runs are proved, both sealed:
+
+1. The law's checker, a public program, reads the statement about the hidden program in its arguments and the proof on its input. It ends with 0 if the proof holds. This run opens nothing.
+2. `kept-code` (`rust/core/kept-code`), public too, reads that run. It sees that the checker was the law's, that it was asked for just this law of just this program, and that it passed. It then links the program with
+   the law's shell and says which module that makes: by the commitment to `module` in the runs of it, or by the `code` of a topic.
+
+```js
+import { keptCodeArgs, keptCodeInput, lawCheckerArgs, readKeptCode } from '@chronolog/peer-session/kept-code'
+
+const law = { checker, statement: '"Kept.program" : "Wasm.Promise.FileKeeps" "Fund.Passes" ({file})', shell }   // public. `checker` and `shell` are refs of modules
+// 1. The owner proves a run of `checker` with lawCheckerArgs(law, program) and the proof as its input
+// 2. and a run of KEPT_CODE_REF with keptCodeArgs(law) on
+const stdin = keptCodeInput({ run, program, shell: shellBytes, codes: [{ codeKey, values }] })
+// The checker of both proofs
+readKeptCode(opened, { law, journal, of: topicConfig.code })     // throws unless the program behind `of` keeps the law
+```
+
+A `chronolog/private-state` topic with a hidden program (`code`, `axioms`) can ask for this itself. Its config names `laws: [{ checker, statement, shell, image? }]` and `keeper: { program: KEPT_CODE_REF, image? }`, and
+it takes no step (`private-state:law`) before `keep { law, proof, run }` has brought both proofs for each law, about the topic's own `code`. Anybody may send them. With another code or another law in the config they have to
+be brought again.
+
+- **What has to be right:** the law's checker, the statement as somebody reads it, the model of WebAssembly that it speaks of, and `link`, which gives the program the host that the model describes. Whoever has the hidden
+  program needs no trust: a false proof has no run that ends with 0.
+- **What it says is about the program, and not about the shell.** The shell reads what a log gives the program and hands on what it answers, and the law's owner writes it. A program that is to run in a log needs a shell
+  that is a WASI command. The program itself can't call WASI.
+- **What stays visible:** which law it is, and that some program was proved to keep it.
+- **It is proved once for a program,** not at each step. Afterwards a topic goes on as it did, with the same `code`.
+- The checker's run may have had nothing but its arguments and its input: no other variables, and no files.
+- The checkers are those of Chronolog Rattle, as commands (`antt/image/command.sh`). `rust/core/kept-code/src/link.rs` has to make the same bytes as `link` of `@chronolog/proof-checker`, and
+  `rust/core/kept-code/tests/linked.json` holds it to that.

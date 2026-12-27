@@ -5,6 +5,6 @@ extern crate alloc;
 pub mod axioms;
 // JSON as the proof guest reads it: what `JSON.parse` reads, with whole numbers only
 #[path = "../../../../proofs/wasi/core/src/json.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::inherent_to_string)]
 pub mod json;
 pub mod run;

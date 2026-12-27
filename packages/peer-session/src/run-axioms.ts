@@ -31,8 +31,9 @@ const FIELDS = ['args', 'context', 'effects', 'environment', 'fuel', 'input', 'l
 /** What `run-axioms` has to see of a run in a topic. Its proof shows none of it. */
 export const RUN_AXIOMS_READS = [...CODE, 'input', 'outcome', 'stdout'] as const
 
-const number = (n: number): Uint8Array => { const out = new Uint8Array(4); new DataView(out.buffer).setUint32(0, n, true); return out }
-const value = (bytes: Uint8Array): Uint8Array => concatBytes(number(bytes.length), bytes)
+/** 4 bytes, little-endian, and a value with its length before it: as the sealed programs read them. */
+export const number = (n: number): Uint8Array => { const out = new Uint8Array(4); new DataView(out.buffer).setUint32(0, n, true); return out }
+export const value = (bytes: Uint8Array): Uint8Array => concatBytes(number(bytes.length), bytes)
 const sha256: Sha256Hex = bytes => bytesToHex(sha256Sync(bytes))
 const fromBase64 = (text: string): Uint8Array => Uint8Array.from(atob(text), c => c.charCodeAt(0))
 
@@ -41,19 +42,24 @@ export interface RunToRead {
   /** Those of `RUN_AXIOMS_READS`, or what the axioms are about and `outcome`, by `openWasiProcessFields`. */
   readonly openings: readonly { readonly field: string; readonly key: string; readonly valueBase64: string }[]
 }
-/** The input of `run-axioms`. It has all that is to be hidden. `state`: 32 random bytes each, for a topic: the key of the state before, of the one after, and of the code. */
-export function runAxiomsInput(run: RunToRead, state?: { readonly key: string; readonly nextKey: string; readonly codeKey: string }): Uint8Array {
+/** A sealed run as `run-axioms` and `kept-code` read it. */
+export function runToRead(run: RunToRead): Uint8Array {
   const { rules, purpose, sealed } = JSON.parse(run.journal) as { readonly rules: string; readonly purpose: string; readonly sealed: Readonly<Record<string, string>> }
   return concatBytes(
     value(utf8(rules)), hexToBytes(purpose), ...FIELDS.map(f => hexToBytes(sealed[f]!)), number(run.openings.length),
     ...run.openings.flatMap(o => [number(FIELDS.indexOf(o.field)), hexToBytes(o.key), value(fromBase64(o.valueBase64))]),
-    ...(state === undefined ? [] : [state.key, state.nextKey, state.codeKey].map(hexToBytes)),
   )
 }
+/** The input of `run-axioms`. It has all that is to be hidden. `state`: 32 random bytes each, for a topic: the key of the state before, of the one after, and of the code. */
+export const runAxiomsInput = (run: RunToRead, state?: { readonly key: string; readonly nextKey: string; readonly codeKey: string }): Uint8Array =>
+  concatBytes(runToRead(run), ...(state === undefined ? [] : [state.key, state.nextKey, state.codeKey].map(hexToBytes)))
 
-/** `config.code` of a topic: which program it is, with everything that it is given besides its input. `values`: of any run of it (`run.sealed.values`). */
-export const privateCode = (codeKey: string, values: Readonly<Record<typeof CODE[number], Uint8Array>>): string =>
-  commitState(sha256, codeKey, concatBytes(...CODE.map(f => value(values[f]))))
+/** All that a hidden program is given besides its input, of any run of it (`run.sealed.values`). */
+export type PrivateCodeValues = Readonly<Record<typeof CODE[number], Uint8Array>>
+/** What `privateCode` commits to. */
+export const privateCodeBytes = (values: PrivateCodeValues): Uint8Array => concatBytes(...CODE.map(f => value(values[f])))
+/** `config.code` of a topic: which program it is, with everything that it is given besides its input. */
+export const privateCode = (codeKey: string, values: PrivateCodeValues): string => commitState(sha256, codeKey, privateCodeBytes(values))
 /** The state of a hidden program as a value for `privateHead`. */
 export const privateJson = (state: JsonValue): Uint8Array => utf8(canonicalJson(state))
 

@@ -7,5 +7,7 @@ export const BOUND_CODE_SIGNATURES_REF = 'cas:sha256-9c3d2a85fdce21d04c061836c19
 export const PRIVATE_BALANCE_REF = 'cas:sha256-99470c00276b8d5b08803e656fca30ea835fea2b56806424d2d9e19a0fe27133'
 /** Amounts that change hands unseen (18199 bytes). */
 export const PRIVATE_NOTES_REF = 'cas:sha256-1a82a3823b55b3fe6dfc147edb94e1f82902349fd40df0c06ee2bf8dc22aad03'
+/** That a hidden program was proved to keep a law (116853 bytes). */
+export const KEPT_CODE_REF = 'cas:sha256-9a0a196b71b7599ff2f80932f10b67ecef7b8e4929326c2a380a1db3d49f20f6'
 /** Axioms that hold of a run by a hidden program (49856 bytes). */
 export const RUN_AXIOMS_REF = 'cas:sha256-d5ce2966eec887b913fae3ac770261c9457d21eb6f1f0b0605a35e10f304ac43'

@@ -32,6 +32,24 @@ The program can be hidden as well, and be held to axioms that everybody sees: [H
 
 A program of one's own imports `sealedRun`, `advance` and `spend` from `chronolog/private-state` and decides what follows from what a run says, for example that `taken` is paid out in another topic (`applies`).
 
+## From outside of the log
+
+Whoever is given a topic's steps with their proofs can follow it without the log, its members or its program that keeps the state:
+
+```js
+import { checkPrivateHistory, verifySealedBundle } from '@chronolog/peer-session/private-history'
+
+const { now, says, unproven } = await checkPrivateHistory({ log, topic, rules, from, steps }, verifySealedBundle)
+```
+
+`rules` is the topic's config, `from` its first state, and each step has its author, public words and proofs. The answer is the commitment that these steps lead to, or an error at the first step that no proof shows. It holds for hidden
+programs and their laws too ([HIDDEN_CODE.md](HIDDEN_CODE.md)).
+
+- **The log's signers are needed for one thing: which history is the log's own.** Two histories can both be valid. The caller compares `now` with what a signed root shows for the topic ([SHOWN.md](SHOWN.md)), and `rules` with the
+  config that it binds.
+- `unproven` counts the notes that `add` put in. What they are worth is the word of whoever had the right.
+- It reads each proof, so it takes longer the more steps there are. One proof for a whole history isn't built.
+
 ## Without a proof
 
 A proof takes minutes. A topic can go by its members' word in place of it. **That is not zero knowledge**: they see the state, and enough of them together can make something false pass. The config has
