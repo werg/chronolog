@@ -79,7 +79,10 @@ fn one(
             }
             println!("  {} left", left.len());
         }
-        // Every row by itself
+        // Every row by itself, unless that would take too much memory
+        if run.steps > 1 << 20 {
+            return Ok(out);
+        }
         let used = chips()
             .into_iter()
             .zip(&run.logs)
