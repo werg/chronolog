@@ -42,6 +42,7 @@ export {
   readWasiImage,
   wasiProcV3Needs,
   wasiProcV3Packages,
+  wasiRunCommand,
   WASI_IMAGE_FORMAT,
   putWasmContinuationProgram,
   compileWasmContinuation,

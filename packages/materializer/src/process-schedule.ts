@@ -402,14 +402,14 @@ export class ProcessSchedule {
   wake(tid: number): void { const thread = this.#threads.get(tid); if (thread?.state === 'waiting') this.#wake([thread]) }
 
   /** Whom a signal is for that `pid` takes itself: its first thread if that waits, as on Linux, or the one that has waited for longest. */
-  #listener(pid: number): number | undefined {
-    if (this.#threads.get(pid)?.state === 'waiting') return pid
-    for (const tid of this.#waiting) if (this.#threads.get(tid)!.of.pid === pid) return tid
+  #listener(pid: number, may: (tid: number) => boolean = () => true): number | undefined {
+    if (this.#threads.get(pid)?.state === 'waiting' && may(pid)) return pid
+    for (const tid of this.#waiting) if (this.#threads.get(tid)!.of.pid === pid && may(tid)) return tid
     return undefined
   }
-  /** A signal is there that `pid` takes itself: a wait it is in ends. */
-  interrupt(pid: number): void {
-    const tid = this.#listener(pid)
+  /** A signal is there that `pid` takes itself: a wait it is in ends, of a thread that `may` take it. */
+  interrupt(pid: number, may?: (tid: number) => boolean): void {
+    const tid = this.#listener(pid, may)
     if (tid !== undefined) this.interruptThread(pid, tid)
   }
   /** Ends the wait that the thread `tid` of `pid` may be in. Whether there is such a thread. */
@@ -423,8 +423,8 @@ export class ProcessSchedule {
     return true
   }
   /** That thread looks again whether it has to wait. */
-  rouse(pid: number): void {
-    const tid = this.#listener(pid)
+  rouse(pid: number, may?: (tid: number) => boolean): void {
+    const tid = this.#listener(pid, may)
     if (tid !== undefined) this.wake(tid)
   }
 

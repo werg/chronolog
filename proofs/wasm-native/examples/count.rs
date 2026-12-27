@@ -61,7 +61,7 @@ fn case(name: &str) -> Result<(Vec<u8>, Question), Error> {
     let all = asked.env_list();
     let variables: Vec<_> = all.iter().filter_map(|v| v.split_once('=')).collect();
     let time = asked.time_ms as u64;
-    let environment = statement::environment(time, &asked.intent_id, &asked.cwd, &variables)
+    let environment = statement::environment(time, &asked.intent_id, &variables)
         .ok_or("variables that no run has")?;
     let of = Question {
         salt: asked.salt,

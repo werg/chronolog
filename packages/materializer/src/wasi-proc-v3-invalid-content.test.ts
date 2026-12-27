@@ -51,17 +51,18 @@ async function run({ cas }: Device, program: string, packages: Readonly<Record<s
 const put = async ({ cas }: Device, bytes: Uint8Array) => casRef(await cas.put(bytes, [], 'public'))
 const full = new Uint8Array(CHUNK).fill(0x61), ten = utf8('0123456789')
 
-it.each<[string, number, Uint8Array, number]>([
-  ['a chunk shorter than said', CHUNK + 10, utf8('01234'), 10],
-  ['a total its chunks do not make', CHUNK + 99, ten, 10],
-  ['a total no device can allocate', 2 ** 52, ten, 10],
-])('%s: no program, and a file that cannot be read', async (_, bytes, last, said) => {
+it.each<[string, number, Uint8Array, number, number]>([
+  // Only what is looked at counts: its first bytes are there, and none of a program's
+  ['a chunk shorter than said', CHUNK + 10, utf8('01234'), 10, NOEXEC],
+  ['a total its chunks do not make', CHUNK + 99, ten, 10, EIO],
+  ['a total no device can allocate', 2 ** 52, ten, 10, EIO],
+])('%s: no program, and a file that cannot be read', async (_, bytes, last, said, starts) => {
   const d = await device()
   const bad = await blob(d, bytes, [[full, CHUNK], [last, said]]), good = await blob(d, CHUNK + 10, [[full, CHUNK], [ten, 10]])
   const tree = async (ref: string) => casRef(await d.cas.put(encodeCanonicalCbor(new Map<string, string | Map<string, string>>([['entries', new Map([['f', ref]])], ['format', 'chronolog-tree/v1']])), [parseCasRef(ref)], 'public'))
   expect(await run(d, bad)).toBe('wasi:module_rejected')
   expect(await run(d, await put(d, start('/pkg/p')), { p: bad })).toBe(NOEXEC)
-  for (const [ref, readable, startable] of [[bad, EIO, EIO], [good, 0, NOEXEC]] as const) {
+  for (const [ref, readable, startable] of [[bad, EIO, starts], [good, 0, NOEXEC]] as const) {
     const drive = await d.drive({ '/f': { ref, size: CHUNK + 10 } }), packages = { t: await tree(ref) }
     expect(await run(d, await put(d, read('/mnt/f')), {}, drive)).toBe(readable)
     expect(await run(d, await put(d, start('/mnt/f')), {}, drive)).toBe(startable)

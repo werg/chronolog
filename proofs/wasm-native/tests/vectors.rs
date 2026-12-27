@@ -8,7 +8,6 @@ use rand::{Rng, SeedableRng, rng, rngs::StdRng};
 
 fn asked() -> (Question, Invocation) {
     let of = || Invocation {
-        cwd: "/".into(),
         max_fuel: 1 << 24,
         max_memory_bytes: 1 << 20,
         ..Default::default()

@@ -11,14 +11,14 @@ import { wat } from './wasi-proc-v3-test-fixture.js'
 const CALLS = `
   (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
   (import "wasi_ext" "posix_spawn" (func $posix_spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
-  (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
-  (import "wasi_ext" "dup2" (func $dup2 (param i32 i32) (result i32)))
+  (import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
+  (import "wasi_ext" "dup2" (func $dup2 (param i32 i32 i32) (result i32)))
   (import "wasi_ext" "proc_ids" (func $ids (param i32) (result i32)))
   (import "wasi_ext" "setsid" (func $setsid (param i32) (result i32)))
   (import "wasi_ext" "setpgid" (func $setpgid (param i32 i32) (result i32)))
   (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
   (import "wasi_ext" "proc_kill" (func $kill (param i32 i32) (result i32)))
-  (import "wasi_ext" "sig_catch" (func $catch (param i32 i32) (result i32)))
+  (import "wasi_ext" "sig_catch" (func $catch (param i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "sig_next" (func $next (param i32) (result i32)))
   (import "wasi_ext" "tty_get" (func $tty_get (param i32 i32) (result i32)))
   (import "wasi_ext" "tty_set" (func $tty_set (param i32 i32 i32) (result i32)))
@@ -127,7 +127,7 @@ const FUNCTIONS = `
     (if (call $setsid (i32.const 40)) (then (unreachable)))
     (local.set $fd (call $open '/dev/pts/0' (i32.const 0)))
     (if (call $tty_control (local.get $fd) (i32.const 1)) (then (unreachable)))
-    (drop (call $dup2 (local.get $fd) (i32.const 0))) (drop (call $dup2 (local.get $fd) (i32.const 1))) (drop (call $dup2 (local.get $fd) (i32.const 2)))
+    (drop (call $dup2 (local.get $fd) (i32.const 0) (i32.const 0))) (drop (call $dup2 (local.get $fd) (i32.const 1) (i32.const 0))) (drop (call $dup2 (local.get $fd) (i32.const 2) (i32.const 0)))
     (drop (call $close (local.get $fd))))
   ;; It is stopped in the write, if the call before has stopped it
   (func $quit (param $code i32) (drop (call $put (i32.const 2) (i32.const 0) (i32.const 0))) (call $exit (local.get $code)))`

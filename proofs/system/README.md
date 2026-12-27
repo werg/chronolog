@@ -5,7 +5,7 @@ What a `wasi-proc-v3` run does and how it is stated, in Rust. The Wasm-native sy
 - `run-statement`: the form and the name of a run ([RUN_STATEMENT.md](../../docs/RUN_STATEMENT.md)).
 - `core`: the system calls, the files, the schedule and the statement, with an interpreter to compare against (feature `reference`).
 - `compiler`: Wasm to the register code that the Wasm-native machine takes its lines from, and an executor of it.
-- `cases.json`: the cases that the runtime and the reference share. Their programs are in `../wasi/fixtures`.
+- `cases.json`: the cases that the runtime and the reference share. Their programs are in `../wasi/fixtures`, and in `fixtures` those that need this kernel: the older guests go on running theirs. `fixtures/process-state.txt` and `script-lines.json` are what Linux did (`guests/process-state/build.sh --linux`).
 
 ## Files of packages and of the drive
 

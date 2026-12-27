@@ -9,7 +9,7 @@
 //! The threads of a process (docs/THREADS.md) are stopped calls in one instance. Each has the globals of its own, which
 //! take their place there while it runs. A forked process repeats their turns too, as they came.
 
-use crate::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
+use crate::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGCHLD, SIGXCPU};
 use crate::admission::{constant, sections};
 use crate::meter::{encode_u32, Rejected, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH, WASM_TURN_END_GLOBAL_EXPORT, WASM_TURN_TABLE_EXPORT};
 use crate::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
@@ -990,7 +990,7 @@ impl Job {
         let parent = self.sh.schedule.parent_of(pid);
         self.sh.schedule.end(pid, end);
         if let Some(p) = parent {
-            self.sh.queue_signal(p as i32, 17); // SIGCHLD
+            self.sh.send_signal(p as i32, SIGCHLD);
         }
         if let Some(mut process) = proc.and_then(JobProcess::into_process) {
             self.sh.close_handles(process.table_mut());
@@ -1140,9 +1140,13 @@ impl Job {
             Turn::Ended => {
                 self.sh.sync_from(&mut live.inst())?;
                 self.sh.schedule.end_thread(pid);
+                let ends = self.sh.thread_ends(pid as i32, tid);
                 self.measure(pid, live.memory_bytes());
-                if self.flush_shares(pid, live, false)? {
+                if self.flush_shares(pid, live, ends.is_some())? {
                     return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+                if let Some(signal) = ends.filter(|_| self.sh.schedule.live(pid)) {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(signal) }));
                 }
             }
             Turn::KillSelf(sig) => {
@@ -1165,6 +1169,7 @@ impl Job {
                             self.sh.schedule.starts_in(child, group);
                         }
                         self.sh.belongs_to(&mut table, child as i32);
+                        self.sh.start_signals(child as i32, table.begins());
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
                         let (sink, depth) = (live.process().sink, live.process().depth());
@@ -1186,7 +1191,7 @@ impl Job {
                 }
                 self.sh.schedule.holds(pid, 0);
                 self.sh.drop_maps(pid as i32);
-                self.sh.exec_signals(pid as i32);
+                let ends = self.sh.exec_signals(pid as i32, table.begins());
                 // The new ends first: a pipe that only this process holds stays
                 for end in self.sh.pipe_ends(&table) {
                     self.sh.schedule.open(pid, end);
@@ -1200,6 +1205,10 @@ impl Job {
                 let mut was = core::mem::replace(proc, new).into_process().expect("process");
                 self.sh.close_handles(was.table_mut());
                 proc.process.as_mut().expect("process").keep(&was);
+                // One that waited for it, and that it no longer takes itself
+                if let Some(signal) = ends {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(signal) }));
+                }
             }
             Turn::Fork { pid_out } => {
                 // The copy repeats its parent's steps, and what the linker did is not among them
@@ -1207,7 +1216,7 @@ impl Job {
                     return Err(Stop::Unsupported("fork of a program with loaded libraries".to_string()));
                 }
                 if self.measure(pid, live.memory_bytes()) {
-                    self.fork(pid, live, &proc.program, proc.budget, pid_out as usize)?;
+                    self.fork(pid, tid, live, &proc.program, proc.budget, pid_out as usize)?;
                     if self.flush_shares(pid, live, false)? {
                         return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
                     }
@@ -1218,7 +1227,7 @@ impl Job {
     }
 
     /// Copies the process that stopped at its `fork`. The copy runs first.
-    fn fork(&mut self, pid: u32, live: &mut Live, program: &Rc<Program>, budget: Option<usize>, pid_out: usize) -> Result<(), Stop> {
+    fn fork(&mut self, pid: u32, by: u32, live: &mut Live, program: &Rc<Program>, budget: Option<usize>, pid_out: usize) -> Result<(), Stop> {
         let memory = live.memory_bytes();
         let pages = live.inst().memory().chunks(COPY_PAGE).filter(|page| page.iter().any(|&b| b != 0)).count();
         if self.sh.posix_processes {
@@ -1237,7 +1246,7 @@ impl Job {
         steps.push(Rc::new(Step::Answer { value: 0, writes: Vec::from([(pid_out, Vec::from([0; 4]))]), stopped: true }));
         let process = live.process().fork_clone(&mut self.sh, child as i32);
         self.sh.fork_maps(pid as i32, child as i32);
-        self.sh.fork_signals(pid as i32, child as i32);
+        self.sh.fork_signals(pid as i32, by, child as i32);
         let copy = JobProcess { repeat: Some(Repeat { steps, next: 0 }), ..JobProcess::new(program.clone(), budget, process) };
         self.procs.insert(child, copy);
         live.answer(0, Vec::from([(pid_out, child.to_le_bytes().to_vec())]));

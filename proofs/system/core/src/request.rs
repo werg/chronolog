@@ -28,7 +28,6 @@ pub fn read(text: &str, base: &Path) -> Read<(Invocation, Vec<u8>)> {
     let mut inv = Invocation {
         args: strings(&v, "args")?,
         env: pairs(&v, "env")?,
-        cwd: string(&v, "cwd")?,
         stdin: maybe(&v, "stdinBase64", string)?.map_or(Ok(Vec::new()), |s| base64(&s))?,
         time_ms: int(&v, "timeMs")?,
         intent_id: string(&v, "intentId")?,

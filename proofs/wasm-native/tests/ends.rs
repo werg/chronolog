@@ -26,7 +26,6 @@ fn hash(parts: &[&[u8]]) -> Digest {
 /// What the reference interpreter does with it.
 fn finished(module: &[u8], of: &Question) -> Finished {
     let asked = Invocation {
-        cwd: "/".into(),
         salt: of.salt,
         max_fuel: of.max_fuel,
         max_memory_bytes: of.max_memory,
@@ -49,7 +48,6 @@ fn by_reference(module: &[u8], of: &Question) -> (Digest, End, u64) {
 fn asked(max_fuel: u64) -> Question {
     // With what the reference adds to it
     let of = Invocation {
-        cwd: "/".into(),
         ..Default::default()
     };
     let all = of.env_list();

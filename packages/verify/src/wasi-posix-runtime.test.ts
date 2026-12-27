@@ -24,7 +24,7 @@ const common = `
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
-  (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+  (import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
   (import "wasi_ext" "tty_get" (func $ttyGet (param i32 i32) (result i32)))
   (import "wasi_ext" "tty_set" (func $ttySet (param i32 i32 i32) (result i32)))
   (import "wasi_ext" "sig_next" (func $sigNext (param i32) (result i32)))
@@ -65,7 +65,7 @@ const terminal = `(module ${common}
     (call $eq (i32.and (i32.load (i32.const 28)) (i32.const 0xb)) (i32.const 0xb))
     ;; Rejected: a closed descriptor, a pipe, an unknown action.
     (call $eq (call $ttyGet (i32.const 9) (i32.const 16)) (i32.const 8))
-    (call $ok (call $pipe (i32.const 608)))
+    (call $ok (call $pipe (i32.const 608) (i32.const 0)))
     (call $eq (call $ttyGet (i32.load (i32.const 608)) (i32.const 16)) (i32.const 59))
     (call $eq (call $ttySet (i32.const 0) (i32.const 3) (i32.const 16)) (i32.const 28))
     ;; /dev/tty is another description of the same terminal.
@@ -144,7 +144,7 @@ const fileCalls = `(module
     (call $out (i32.const 200) (i32.const 3))
     ;; Rejected: stdin and pipes cannot seek, a time is set or now but not both, a regular file is not a link.
     (call $eq (call $pread (i32.const 0) (i32.const 0) (i32.const 1) (i64.const 0) (i32.const 32)) (i32.const 70))
-    (call $ok (call $pipe (i32.const 16)))
+    (call $ok (call $pipe (i32.const 16) (i32.const 0)))
     (call $eq (call $pread (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i64.const 0) (i32.const 32)) (i32.const 70))
     (call $eq (call $times (i32.load (i32.const 24)) (i64.const 0) (i64.const 0) (i32.const 12)) (i32.const 28))
     (call $ok (call $times (i32.load (i32.const 24)) (i64.const 0) (i64.const 0) (i32.const 4)))
@@ -194,11 +194,11 @@ const batch = `(module
   (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_filestat_get" (func $filestat (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
-  (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+  (import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
   (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
   (memory (export "memory") 4 4)
-  (data (i32.const 1024) "A=1\\00B=two\\00") (data (i32.const 1100) "/tmp") (data (i32.const 1104) "tmp")
+  (data (i32.const 1024) "A=1\\00B=two\\00") (data (i32.const 1100) "/tmp")
   (data (i32.const 1110) "NOEQUALS\\00")
   (data (i32.const 1200) "/pkg/env") (data (i32.const 1216) "env\\00")
   (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
@@ -222,7 +222,7 @@ const batch = `(module
     (call $spawn (i32.const 1200) (i32.const 8) (i32.const 1216) (i32.const 4) (i32.const 1232) (local.get $count) (i32.const 32)))
   (func (export "_start") (local $r i32) (local $w i32) (local $n i32)
     ;; A pipe holds more than one 64 KiB socket buffer: a child's whole output fits.
-    (call $ok (call $pipe (i32.const 16)))
+    (call $ok (call $pipe (i32.const 16) (i32.const 0)))
     (local.set $r (i32.load (i32.const 16))) (local.set $w (i32.load (i32.const 20)))
     (call $iov (i32.const 4096) (i32.const 60000))
     (call $ok (call $write (local.get $w) (i32.const 0) (i32.const 1) (i32.const 8)))
@@ -242,7 +242,7 @@ const batch = `(module
     (call $sub (i32.const 0) (i32.const 3) (i32.const 0) (i32.const 0) (i64.const 5000000))
     (call $ok (call $poll (i32.const 48) (i32.const 200) (i32.const 1) (i32.const 300)))
     (call $eq (i32.wrap_i64 (i64.load (i32.const 200))) (i32.const 3))
-    (call $ok (call $pipe (i32.const 24)))
+    (call $ok (call $pipe (i32.const 24) (i32.const 0)))
     ;; Launch options: a replaced environment and a working directory, seen by the child.
     (call $action (i32.const 0) (i32.const 1) (i32.load (i32.const 28)) (i32.const 1))
     (call $action (i32.const 1) (i32.const 3) (i32.const 1024) (i32.const 10))
@@ -255,9 +255,9 @@ const batch = `(module
     (local.set $n (i32.load (i32.const 8)))
     (call $iov (i32.const 2048) (local.get $n))
     (call $ok (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
-    ;; Rejected launch options: a relative directory, an entry without '=', an unknown op.
-    (call $action (i32.const 0) (i32.const 4) (i32.const 1104) (i32.const 3))
-    (call $eq (call $spawnEnv (i32.const 1)) (i32.const 28))
+    ;; Rejected launch options: a directory that isn't there, counted from the caller's, an entry without '=', an unknown op.
+    (call $action (i32.const 0) (i32.const 4) (i32.const 1102) (i32.const 2))
+    (call $eq (call $spawnEnv (i32.const 1)) (i32.const 44))
     (call $action (i32.const 0) (i32.const 3) (i32.const 1110) (i32.const 9))
     (call $eq (call $spawnEnv (i32.const 1)) (i32.const 28))
     (call $action (i32.const 0) (i32.const 5) (i32.const 0) (i32.const 0))
@@ -282,7 +282,7 @@ describe('spawn launch options, pipes and poll_oneoff (batch)', () => {
       program: casRef(await cas.put(wasm(batch), [], 'public')),
       packages: { env: casRef(await cas.put(wasm(env), [], 'public')) }, maxMemoryBytes: 262144, maxFuel: 10_000_000 } as const
     const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { env: { OUTER: 'x' } } })
-    expect(output).toMatchObject({ exitCode: 0, stdout: 'A=1\0B=two\0PWD=/tmp\0', stderr: '' })
+    expect(output).toMatchObject({ exitCode: 0, stdout: 'A=1\0B=two\0', stderr: '' })
   })
 })
 

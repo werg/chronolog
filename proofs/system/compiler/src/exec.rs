@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
+use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGCHLD, SIGXCPU};
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
@@ -1035,7 +1035,7 @@ impl Job {
         let parent = self.sh.schedule.parent_of(pid);
         self.sh.schedule.end(pid, end);
         if let Some(p) = parent {
-            self.sh.queue_signal(p as i32, 17); // SIGCHLD
+            self.sh.send_signal(p as i32, SIGCHLD);
         }
         if let Some(mut jp) = proc {
             self.sh.close_handles(jp.process.table_mut());
@@ -1189,6 +1189,7 @@ impl Job {
                             self.sh.schedule.starts_in(child, group);
                         }
                         self.sh.belongs_to(&mut table, child as i32);
+                        self.sh.start_signals(child as i32, table.begins());
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
                         let (sink, depth) = (proc.process.sink, proc.process.depth());
@@ -1210,7 +1211,7 @@ impl Job {
                 }
                 self.sh.schedule.holds(pid, 0);
                 self.sh.drop_maps(pid as i32);
-                self.sh.exec_signals(pid as i32);
+                let ends = self.sh.exec_signals(pid as i32, table.begins());
                 // The new ends first: a pipe that only this process holds stays
                 for end in self.sh.pipe_ends(&table) {
                     self.sh.schedule.open(pid, end);
@@ -1223,6 +1224,10 @@ impl Job {
                 let mut was = core::mem::replace(proc, new).process;
                 self.sh.close_handles(was.table_mut());
                 proc.process.keep(&was);
+                // One that waited for it, and that it no longer takes itself
+                if let Some(signal) = ends {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(signal) }));
+                }
             }
             Turn::Fork { pid_out } => {
                 if self.measure(pid, live.memory().len() as u64) {
@@ -1257,7 +1262,7 @@ impl Job {
         child_live.answer_pending(0, &[(pid_out, &[0u8; 4])]);
         let child_process = parent.process.fork_clone(&mut self.sh, child as i32);
         self.sh.fork_maps(pid as i32, child as i32);
-        self.sh.fork_signals(pid as i32, child as i32);
+        self.sh.fork_signals(pid as i32, pid, child as i32);
         self.procs.insert(
             child,
             JobProcess {

@@ -844,10 +844,10 @@ function buildTopicWriteWasm(topic: string, request: string): Uint8Array<ArrayBu
 
 it('admits only exact wasi_ext signatures, unused duplicates included', () => {
   const imports = (name: string, params: number[]) => Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
-    ...section(1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, params.length, ...params, 1, 0x7f]),
+    ...section(1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, params.length, ...params, 1, 0x7f]),
     ...section(2, [2, ...str('wasi_ext'), ...str('pipe'), 0, 0, ...str('wasi_ext'), ...str(name), 0, 1])])
-  expect(WebAssembly.validate(instrumentWasmModule(imports('pipe', [0x7f]), { allowProcImports: true }).bytes)).toBe(true)
-  for (const invalid of [imports('unknown', [0x7f]), imports('pipe', [0x7e])]) {
+  expect(WebAssembly.validate(instrumentWasmModule(imports('pipe', [0x7f, 0x7f]), { allowProcImports: true }).bytes)).toBe(true)
+  for (const invalid of [imports('unknown', [0x7f]), imports('pipe', [0x7f]), imports('pipe', [0x7f, 0x7e])]) {
     expect(() => instrumentWasmModule(invalid, { allowProcImports: true })).toThrow(/wasi_ext/)
   }
 })
@@ -872,11 +872,11 @@ it('bounds pipe slots and refuses bad pointers and invalid dup2 without leaking 
   const check = (args: number[], fn: number, errno: number) => [
     ...args.flatMap(i32Const), 0x10, fn, ...i32Const(errno), 0x47, 0x04, 0x40, 0x00, 0x0b,
   ]
-  const body = [0, ...check([65532], 0, 21), ...check([1, 1024], 1, 8), ...check([4, 1], 1, 8),
-    ...Array.from({ length: 510 }, () => check([0], 0, 0)).flat(), ...check([0], 0, 33), 0x0b]
+  const body = [0, ...check([65532, 0], 0, 21), ...check([0, 1], 0, 28), ...check([1, 1024, 0], 1, 8), ...check([4, 1, 0], 1, 8),
+    ...Array.from({ length: 510 }, () => check([0, 0], 0, 0)).flat(), ...check([0, 0], 0, 33), 0x0b]
   const module = Uint8Array.from([
     0, 97, 115, 109, 1, 0, 0, 0,
-    ...section(1, [3, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+    ...section(1, [3, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
     ...section(2, [2, ...str('wasi_ext'), ...str('pipe'), 0, 0, ...str('wasi_ext'), ...str('dup2'), 0, 1]),
     ...section(3, [1, 2]), ...section(5, [1, 1, 1, 1]),
     ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 2]),

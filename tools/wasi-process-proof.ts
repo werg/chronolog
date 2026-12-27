@@ -35,6 +35,7 @@ import { createSp1ProverClient } from '../packages/materializer/src/sp1-prover-c
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../packages/materializer/src/wasi-proc-v3.js'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from '../packages/materializer/src/wasi-process-proof-artifact.js'
 import { foldedCase } from '../packages/peer-session/src/folded-fixture.js'
+import { callParams, declaredCalls } from '../packages/materializer/src/wasm-call-types.js'
 import { lowerWasmThreads } from '../packages/materializer/src/wasm-threads-lowering.js'
 import type { JsonValue } from '@chronolog/protocol'
 
@@ -43,6 +44,34 @@ const engineOf = (proof: WasiProcessEngine): WasiProcessEngine => proof.engine =
   : proof.engine === 'jet' ? { profile: proof.profile, engine: proof.engine, image: proof.image, jet: proof.jet }
     : proof.engine === 'aot' ? { profile: proof.profile, engine: proof.engine, image: proof.image, sp1: proof.sp1 }
       : { profile: proof.profile, engine: proof.engine, image: proof.image }
+
+function assembled(text: string): Uint8Array {
+  const module = binaryen.parseText(text)
+  try {
+    module.setFeatures(binaryen.Features.All)
+    if (module.validate() !== 1) throw new Error('a program of the fixtures is not valid')
+    return module.emitBinary()
+  } finally { module.dispose() }
+}
+
+/** The calls of `wasi_ext` that got arguments which were not there before, and how many they had. */
+const BEFORE: Readonly<Record<string, number>> = { pipe: 1, dup2: 2, sock_accept: 2, sig_catch: 2 }
+/** A program of the older guests' fixtures that makes the calls as they are now, with 0 for what is new. Null: it makes none that changed. */
+function withFlags(program: Uint8Array): Uint8Array | null {
+  const changed = declaredCalls(program, '_start').imports.filter(call => call.module === 'wasi_ext' && BEFORE[call.name] === call.params.length)
+  if (changed.length === 0) return null
+  const module = binaryen.readBinary(program)
+  let text = module.emitText()
+  module.dispose()
+  const calls = changed.map(({ name, params }) => {
+    const was = new RegExp(`\\(import "wasi_ext" "${name}" \\(func (\\S+) \\(param[ i32]+\\) \\(result i32\\)\\)\\)`, 'u').exec(text)
+    if (was === null) throw new Error(`${name} is not found in its text`)
+    const now = callParams('wasi_ext', name)!.length, param = (n: number) => `(param${' i32'.repeat(n)})`
+    text = text.replace(was[0], `(import "wasi_ext" "${name}" (func $now_${name} ${param(now)} (result i32)))`)
+    return `(func ${was[1]} ${param(params.length)} (result i32) (call $now_${name} ${Array.from({ length: now }, (_, i) => i < params.length ? `(local.get ${i})` : '(i32.const 0)').join(' ')}))`
+  })
+  return assembled(`${text.slice(0, text.lastIndexOf(')'))}${calls.join('\n')})`)
+}
 
 if (process.argv[2] === 'fixtures') {
   const path = CASES
@@ -63,7 +92,17 @@ if (process.argv[2] === 'fixtures') {
     await writeFile(resolve(posix, name.replace(/wat$/u, 'wasm')), !name.startsWith('library-') ? bytes
       : new Uint8Array([...bytes.subarray(0, 8), 0, about.length, ...about, ...bytes.subarray(8)]))
   }
-  for (const { file, program } of DESCRIPTOR_PASSING) await writeFile(resolve(posix, `${file}.wasm`), program())
+  // What this kernel alone runs. The programs beside the cases of the older guests stay as those take them
+  const own = resolve(CASES, '../fixtures')
+  await mkdir(resolve(own, 'posix-v1'), { recursive: true })
+  for (const { file, program } of DESCRIPTOR_PASSING) await writeFile(resolve(own, `posix-v1/${file}.wasm`), program())
+  for (const name of await readdir(FIXTURES, { recursive: true })) if (name.endsWith('.wasm') && !DESCRIPTOR_PASSING.some(({ file }) => name === `posix-v1/${file}.wasm`)) {
+    const program = withFlags(new Uint8Array(await readFile(resolve(FIXTURES, name))))
+    if (program === null) continue
+    await mkdir(dirname(resolve(own, name)), { recursive: true })
+    await writeFile(resolve(own, name), program)
+  }
+  for (const name of await readdir(own)) if (name.endsWith('.wat')) await writeFile(resolve(own, name.replace(/wat$/u, 'wasm')), assembled(await readFile(resolve(own, name), 'utf8')))
   const cases = JSON.parse(await readFile(path, 'utf8')) as Case[]
   const next = await generateCases(cases)
   await writeFile(path, `${JSON.stringify(next, null, 1)}\n`)

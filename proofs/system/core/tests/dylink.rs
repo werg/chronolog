@@ -356,7 +356,6 @@ fn reference_executes_dylink_dlopen_dlsym_call_param_counts_dlclose_dlerror() {
 
     let mut inv = Invocation {
         args: vec!["dyn-test".into()],
-        cwd: "/mnt".into(),
         time_ms: 1_765_584_000_000,
         intent_id: "0".repeat(64),
         max_fuel: 20_000_000,
@@ -407,7 +406,6 @@ fn loads(library: &str) -> Result<chronolog_wasi_proof_core::statement::Outcome,
     let manifest_hash = cas_node_hash(&manifest, &[page_hash]);
     let mut inv = Invocation {
         args: vec!["prog".into()],
-        cwd: "/tmp".into(),
         intent_id: "0".repeat(64),
         max_fuel: 20_000_000,
         max_memory_bytes: 16 * 1024 * 1024,

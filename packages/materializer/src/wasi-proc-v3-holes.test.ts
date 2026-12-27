@@ -11,7 +11,7 @@ import { clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, WA
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
 
-const GiB = 2 ** 30, MiB = 2 ** 20, FBIG = 22, NOEXEC = 45, NOSPC = 51
+const GiB = 2 ** 30, MiB = 2 ** 20, ACCES = 2, FBIG = 22, NOEXEC = 45, NOSPC = 51
 /** What a run may hold: far less than the files it makes. */
 const MEMORY = 8 * MiB
 const missing = (hash: string): never => { throw new Error(`missing:${hash}`) }
@@ -143,8 +143,8 @@ it('what is written is held to the run\'s memory, whatever the file\'s size, and
   // One unit for 32 KiB: 1 TiB is within the fuel there is, 2 TiB is not
   expect((await run(size(0, 2 ** 40))).map(output => output.exitCode)).toEqual([0, 0])
   expect((await run(size(0, 2 ** 41))).map(output => output.rejected)).toEqual(['wasi:fuel_exhausted', 'wasi:wasm_continuation_fuel_exhausted'])
-  // Started as a program it would have to be held whole
-  expect(await exits(close(0), '(call $ok (call $spawn (i32.const 1024) (i32.const 13) (i32.const 1200) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 512)))')).toEqual([NOEXEC, NOEXEC])
+  // Nobody may start it, and a run without processes knows no modes. Its first bytes say already that it is no program
+  expect(await exits(close(0), '(call $ok (call $spawn (i32.const 1024) (i32.const 13) (i32.const 1200) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 512)))')).toEqual([NOEXEC, ACCES])
 })
 
 it('the scratch directory takes a file with holes, and counts what is written in it', async () => {

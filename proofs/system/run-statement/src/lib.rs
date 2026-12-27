@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 pub type Digest = [u8; 32];
 pub const FORM: [u8; 16] = *b"chronolog/run/v1";
 /// The `rules` of a process. Whoever changes what a run does gives them another name, and proofs under the old one count no more.
-pub const PROCESS_RULES: &str = "wasi-proc-v3.1 chronolog-wasm-rules/v3";
+pub const PROCESS_RULES: &str = "wasi-proc-v3.2 chronolog-wasm-rules/v3";
 
 /// The first eight are the question, the others the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,16 +134,14 @@ fn text(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     out.push(0);
     Some(())
 }
-/// `environment`: the time, then the id that random numbers come from, the folder, and each variable, all with a zero after them. The names are in the order of their bytes, each once.
+/// `environment`: the time, then the id that random numbers come from, and each variable, all with a zero after them. The names are in the order of their bytes, each once.
 pub fn environment(
     time_ms: u64,
     id: &str,
-    folder: &str,
     variables: &[(&str, &str)],
 ) -> Option<Vec<u8>> {
     let mut out = time_ms.to_le_bytes().to_vec();
     text(&mut out, id.as_bytes())?;
-    text(&mut out, folder.as_bytes())?;
     let mut sorted = variables.to_vec();
     sorted.sort_unstable();
     if sorted.windows(2).any(|w| w[0].0 == w[1].0) || sorted.iter().any(|v| v.0.contains('=')) {

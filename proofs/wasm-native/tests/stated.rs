@@ -30,7 +30,7 @@ fn case(name: &str) -> (Vec<u8>, Question) {
         salt: asked.salt,
         args: asked.args.into_iter().map(String::into_bytes).collect(),
         input: asked.stdin,
-        environment: statement::environment(time, &asked.intent_id, &asked.cwd, &variables)
+        environment: statement::environment(time, &asked.intent_id, &variables)
             .unwrap(),
         place: b"a log, a topic".to_vec(),
         max_fuel: asked.max_fuel,
@@ -43,7 +43,7 @@ fn by_reference(module: &[u8], of: &Question) -> (Digest, u64) {
     let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
     let (time, rest) = of.environment.split_at(8);
     let mut rest = rest.split(|b| *b == 0).map(text);
-    let (intent_id, cwd) = (rest.next().unwrap(), rest.next().unwrap());
+    let intent_id = rest.next().unwrap();
     let variables = rest.filter(|v| !v.is_empty());
     let asked = Invocation {
         args: of.args.iter().map(|a| text(a)).collect(),
@@ -54,7 +54,6 @@ fn by_reference(module: &[u8], of: &Question) -> (Digest, u64) {
                     .unwrap()
             })
             .collect(),
-        cwd,
         intent_id,
         time_ms: i64::from_le_bytes(time.try_into().unwrap()),
         stdin: of.input.clone(),

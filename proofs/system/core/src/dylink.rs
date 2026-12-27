@@ -1188,7 +1188,9 @@ pub(crate) mod runtime {
                 if path.starts_with('/') {
                     candidates.push(path.to_string());
                 } else {
-                    candidates.push(format!("{}/{path}", proc.cwd()));
+                    // Nothing is found from a directory that was removed
+                    let Some(cwd) = proc.cwd(sh) else { return Ok(None) };
+                    candidates.push(format!("{}/{path}", if cwd == "/" { "" } else { cwd }));
                 }
             } else {
                 if let Some(dir) = from_dir {

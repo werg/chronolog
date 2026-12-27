@@ -6,7 +6,7 @@ use chronolog_wasi_proof_core::statement::{sha256, state, Invocation, ModuleIden
 
 fn invocation(salt: u8) -> Invocation {
     Invocation {
-        args: vec!["score".into()], cwd: "/mnt".into(), stdin: b"720".to_vec(), time_ms: 5, intent_id: "0".repeat(64), max_fuel: 1000, max_memory_bytes: 65536,
+        args: vec!["score".into()], stdin: b"720".to_vec(), time_ms: 5, intent_id: "0".repeat(64), max_fuel: 1000, max_memory_bytes: 65536,
         salt: [salt; 32], place: b"here".to_vec(), by: [6; 32], ..Default::default()
     }
 }
@@ -29,7 +29,7 @@ fn differing(a: &Stated, b: &Stated) -> Vec<Field> { FIELDS.into_iter().filter(|
 fn each_field_holds_what_the_form_says() {
     for salt in [0, 1] {
         let s = run(salt, |_, _| {});
-        let environment = environment(5, &"0".repeat(64), "/mnt", &[("PWD", "/mnt")]).unwrap();
+        let environment = environment(5, &"0".repeat(64), &[]).unwrap();
         let expected: [&[u8]; 16] = [
             &[5; 32], PROCESS_RULES.as_bytes(), &args([&b"score"[..]]).unwrap(), b"720", &environment, b"", &limits(1000, 65536), b"here",
             &[0, 3, 0, 0, 0, 0], b"yes", b"", b"", b"", b"", &limits(77, 7), b"",
@@ -83,7 +83,6 @@ fn a_run_that_no_program_can_get_is_not_stated() {
     refused(|i| i.args.push("a\0b".into()));
     refused(|i| i.env = vec![("A=B".into(), "c".into())]);
     refused(|i| i.env = vec![("A".into(), "b\0".into())]);
-    refused(|i| i.cwd = "/a\0".into());
     refused(|i| i.time_ms = -1);
 }
 
@@ -112,7 +111,7 @@ fn checks(by: [u8; 32], own_image: bool, receipt: &str, journal: &[u8]) -> Resul
     );
     let proven = |receipt: &[u8], journal: &[u8], image: &[u8; 32]| receipt == b"RECEIPT!" && journal[0] == 1 && (*image == [7; 32] || *image == [6; 32]);
     let inv = Invocation {
-        args: vec!["check".into()], cwd: "/mnt".into(), intent_id: "0".repeat(64), max_fuel: 30_000_000, max_memory_bytes: 1 << 20, by,
+        args: vec!["check".into()], intent_id: "0".repeat(64), max_fuel: 30_000_000, max_memory_bytes: 1 << 20, by,
         proven: Some(proven), ..Default::default()
     };
     chronolog_wasi_proof_core::reference::run(inv, &wat::parse_str(wat).unwrap())

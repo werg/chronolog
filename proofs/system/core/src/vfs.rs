@@ -607,31 +607,32 @@ impl Vfs {
     }
 
     /// Where `path` leads through symbolic links (`posix-processes-v1`), the last name's own only
-    /// with `follow`. Returns `Ok(Err(ERRNO_LOOP))` on a cycle.
+    /// with `follow`. An errno: a link that leads in a circle, or a file where a directory should be.
     pub fn resolve(&mut self, path: &str, follow: bool) -> Result<Result<String, u32>, Stop> {
-        if !self.posix {
-            return Ok(Ok(String::from(path)));
-        }
         const MAX_LINKS: usize = 40;
         let mut at = String::from(path);
         for _ in 0..=MAX_LINKS {
-            if matches!(split(&at, self.posix), Some((Ns::Root | Ns::Dev | Ns::Pkg | Ns::Bin | Ns::Usr, _))) {
-                return Ok(Ok(at));
-            }
             let mut link = at.clone();
             let mut st = self.stat(&link)?;
             if let Some(ref s) = st {
-                if s.kind != NodeKind::Symlink || !follow {
+                if s.kind != NodeKind::Symlink || !follow || !self.posix {
                     return Ok(Ok(at));
                 }
             }
             while st.is_none() && link != "/" {
                 link = parent_of(&link);
+                // The drive's own root is a directory: no need to read it, nor for the run to depend on it
+                if link == "/mnt" {
+                    return Ok(Ok(at));
+                }
                 st = self.stat(&link)?;
             }
-            let Some(s) = st.filter(|s| s.kind == NodeKind::Symlink) else {
-                return Ok(Ok(at));
-            };
+            let Some(s) = st else { return Ok(Ok(at)) };
+            match s.kind {
+                NodeKind::Symlink if self.posix => {}
+                NodeKind::Symlink | NodeKind::Dir => return Ok(Ok(at)),
+                _ => return Ok(Err(ERRNO_NOTDIR)),
+            }
             let target = s.target.as_deref().unwrap_or("");
             let joined = if target.starts_with('/') {
                 alloc::format!("{target}{}", &at[link.len()..])

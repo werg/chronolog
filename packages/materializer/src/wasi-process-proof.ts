@@ -10,7 +10,7 @@ import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
 import { WASM_NATIVE_CHECKER_CAS_REF } from './wasm-native-checker-artifact.js'
 import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_COMPILER_VK, WASI_SP1_QUANTUM_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
-import { fitsWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
+import { fitsWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, wasiRunCommand, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { FuelExhaustedError, FuelMeter } from './wasm-sandbox.js'
 import {
@@ -1203,7 +1203,7 @@ async function question(
   cas: ContentAddressedStore, partition: CasPartition | 'any', descriptor: WasiProcV3Descriptor, inputs: JsonValue,
 ): Promise<(run: HandedRun, open: OpenFields) => readonly WasiProcessExecutable[] | undefined> {
   if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
-  const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
+  const command = await wasiRunCommand(cas, descriptor, inputs, partition), asked = isRecord(inputs) ? { ...inputs, args: [...command.args] } : inputs
   const mounted = { ...descriptor, packages: await wasiProcV3Packages(cas, descriptor, partition) }
   const stdin = await wasiProcV3Stdin(cas, isRecord(inputs) ? inputs : {}, partition)
   // The environment and the limits of a program are its package's own, whatever a proof ran it with
@@ -1216,10 +1216,10 @@ async function question(
     const module = casRef(bytesToHex(open.program))
     let root: WasiProcessExecutable, started: WasiProcessExecutable[]
     try {
-      root = own(descriptor.program, args0, module)
+      root = own(command.ref, command.bin ?? '', module)
       started = startable(open).map(e => own(e.package, e.bin, e.module))
     } catch { return undefined }
-    const invocation = normalizeWasiProcessInvocation(mounted, inputs, stdin, { toolEnv: root.env, executables: started, ...(root.limits === undefined ? {} : { programLimits: root.limits }) })
+    const invocation = normalizeWasiProcessInvocation(mounted, asked, stdin, { toolEnv: root.env, executables: started, ...(root.limits === undefined ? {} : { programLimits: root.limits }) })
     return has(run, wasiProcessQuestion(module, invocation, new Uint8Array())) ? [root, ...started] : undefined
   }
 }

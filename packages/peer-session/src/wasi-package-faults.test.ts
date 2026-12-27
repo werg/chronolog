@@ -57,7 +57,7 @@ async function packageLog(context: { onTestFinished(fn: () => unknown): void }, 
     derive: { policy: { mode: 'execute' }, attest: false } })
   context.onTestFinished(() => writer.close())
   await writer.sync()
-  const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+  const tool = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
   const packages: Record<string, string> = {}
   const unread = new Set<string>()
   /** Each package's library tree (its root, and every node of it), by name. */

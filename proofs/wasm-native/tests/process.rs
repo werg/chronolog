@@ -31,7 +31,6 @@ fn module(items: &str, body: &str) -> Vec<u8> {
 fn asked() -> Invocation {
     Invocation {
         args: ["prog", "one"].map(String::from).to_vec(),
-        cwd: "/".into(),
         time_ms: 1_765_584_000_000,
         intent_id: "42".repeat(32),
         max_fuel: 1 << 20,

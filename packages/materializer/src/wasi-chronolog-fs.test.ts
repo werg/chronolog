@@ -207,7 +207,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     const res = await executeWasiProcV3({
       cas,
       descriptor,
-      inputs: { args: ['probe'], cwd: '/', timeMs: 1000, intentId: 'a'.repeat(64) },
+      inputs: { args: ['probe'], timeMs: 1000, intentId: 'a'.repeat(64) },
       context: {},
       partition: 'public',
       queryTopic,
@@ -227,7 +227,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     const largeRes = await executeWasiProcV3({
       cas,
       descriptor,
-      inputs: { args: ['probe'], cwd: '/', timeMs: 1001, intentId: 'b'.repeat(64) },
+      inputs: { args: ['probe'], timeMs: 1001, intentId: 'b'.repeat(64) },
       context: {},
       partition: 'public',
       queryTopic,

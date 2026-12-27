@@ -315,7 +315,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     context.onTestFinished(() => writer.close())
     await writer.sync()
     // The proof fixture's tool (`cat` of each path) over a package of 40 files.
-    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
     const files: Record<string, string> = {}
     for (let i = 0; i < 40; i++) files[`lib/m${String(i).padStart(2, '0')}.py`] = `module ${i}\n`
     const data = await putTreeDag(writer.cas, files, 'public')

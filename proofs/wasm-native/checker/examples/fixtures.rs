@@ -39,7 +39,7 @@ fn main() {
         let variables: Vec<_> = env.iter().filter_map(|v| v.split_once('=')).collect();
         let time = asked.time_ms as u64;
         let environment =
-            statement::environment(time, &asked.intent_id, &asked.cwd, &variables).expect("it");
+            statement::environment(time, &asked.intent_id, &variables).expect("it");
         let of = |salt, place| Question {
             salt,
             place,
