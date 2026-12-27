@@ -22,7 +22,7 @@ import {
   type LogEntry,
 } from '@chronolog/kernel'
 import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
-import { opensWrites, type BindRegister } from './datalog-authority.js'
+import { opensWrites, type AuthorityAssertion, type BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -35,7 +35,7 @@ import type {
   DomainRecord,
   DomainLogGenesis,
   CandidateState,
-  CandidateProgram,
+  CandidateOptions,
   CandidateSimulationOptions,
   DomainCandidate,
   LogSessionOptions,
@@ -59,6 +59,8 @@ export interface LogSessionBranchesAccess {
   readonly domainOfTopic: LogSession['domainOfTopic']
   readonly modulePrograms: ModulePrograms | null
   programFor(b: BindRegister): Promise<LogProgram>
+  /** Has a copy go on as if `a` stood at the end of the log. Why it can't, or null. */
+  carryOut(engine: DomainFoldEngine, a: AuthorityAssertion): Promise<string | null>
   queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs?: ModulePrograms | null): Promise<unknown>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
@@ -174,7 +176,7 @@ async function foldIsolated(
  * same engine and programs as the log; nothing is stored, sent or shown to the live engine. The
  * base stays as it was when the candidate opened, whatever the log does meanwhile.
  */
-export async function openCandidate(session: LogSessionBranchesAccess, domain: string, options: { readonly programs?: Readonly<Record<string, CandidateProgram>>; readonly trial?: boolean } = {}): Promise<DomainCandidate> {
+export async function openCandidate(session: LogSessionBranchesAccess, domain: string, options: CandidateOptions & { readonly trial?: boolean } = {}): Promise<DomainCandidate> {
   const spec = session.domainSpecs.get(domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   // The candidate starts from the live engine with the log's current bindings
@@ -196,6 +198,10 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)
     base.rebind(topic, program.hash)
+  }
+  for (const act of options.after ?? []) {
+    const refused = await session.carryOut(base, act)
+    if (refused !== null) throw new SessionError('CANDIDATE_BIND_REFUSED', `CANDIDATE_BIND_REFUSED: ${refused}`)
   }
   const view = (engine: DomainFoldEngine): CandidateState => ({
     topicState: topic => engine.getTopicState(topic),

@@ -104,7 +104,10 @@ describe('app.network.pause() and resume()', () => {
     }, { network: 'online', online: true, links: 1, signalStream: true }, timeoutMs)
     await connected(10_000)
 
-    await member.network.pause()
+    const pausing = member.network.pause()
+    // At once, and not when the stream's request has ended
+    expect(member.status).toMatchObject({ network: 'paused', signalStream: false })
+    await pausing
     expect(member.network.paused).toBe(true)
     expect(member.peers.list()).toEqual([])
     await settle(() => page.network.links(), [], 5_000)

@@ -48,7 +48,7 @@ describe('hidden process runs', () => {
     await expect(putWasiProcessProof(cas, { ...REFERENCE, profile: 'sp1-rv64-wasi/v1', receipt: none, run, open: ['stdout'] })).rejects.toThrow('WASI_PROCESS_PROOF_DOES_NOT_HIDE')
     // One that hides nothing has a proof by SP1 as well
     const st = await scenarioStore(count), shown = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
-    await expect(putWasiProcessProof(cas, { ...REFERENCE, profile: 'sp1-rv64-wasi/v1', receipt: none, run: shown })).resolves.toMatchObject({ profile: 'sp1-rv64-wasi/v1' })
+    await expect(putWasiProcessProof(cas, { ...REFERENCE, profile: 'sp1-rv64-wasi/v1', receipt: none, run: shown })).resolves.toMatchObject({ proof: { profile: 'sp1-rv64-wasi/v1' } })
     const proof = await putWasiProcessProof(cas, { ...REFERENCE, receipt: none, run, open: ['stdout'] })
     const refuse = (o: Parameters<typeof verifyWasiProcessProof>[2], why: string) => expect(verifyWasiProcessProof(cas, proof, o)).rejects.toThrow(why)
     await refuse({}, 'WASI_PROCESS_PLACE_MISMATCH')

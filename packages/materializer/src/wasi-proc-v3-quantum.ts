@@ -2258,7 +2258,7 @@ function buildQuantumWasiHost(init: {
     if (entry === undefined) {
       reads.pure = false
       entry = recordedRead(() => getCommittedVfsEntry(cas, treeRoot, at, partition, onMissingCas), vfsEntryDigest, digest => { reads.entries[at] = digest })
-      if (committed.size < 4096) committed.set(at, entry)
+      committed.set(at, entry)
     }
     return entry === null || at === sub ? entry : { ...entry, path: sub }
   }
@@ -2661,8 +2661,14 @@ function buildQuantumWasiHost(init: {
     ? Object.hasOwn(init.state.overlayFiles, sub) || (init.state.overlayDirs ?? []).includes(sub) || Object.hasOwn(init.state.symlinks ?? {}, sub) : lookup(sub) !== null))
   /** Every path of the drive that the step has changed, as it is called now. */
   const changedNames = new Set<string>()
+  /**
+   * The directory of the drive that was listed last, until the drive changes: a program reads a large one in many calls, and each
+   * would look up every entry again.
+   */
+  let listed: { readonly sub: string; readonly entries: readonly (readonly [string, VfsEntry])[] } | undefined
   /** Call after a change to the drive: a step that has enough of them stops at the program's next stop. */
   const pathChanged = (sub: string): void => {
+    listed = undefined
     changedNames.add(sub)
     if (changedEnough || changedPaths() < init.pathLimit) return
     changedEnough = true
@@ -2895,6 +2901,7 @@ function buildQuantumWasiHost(init: {
   }
   /** `file` is the one at `sub` on the drive, changed now. It is staged when it is flushed. */
   const written = (sub: string, file: PagedFile): void => {
+    listed = undefined
     if (!overlay.has(sub)) {
       // Written whole, it keeps its mode
       const mode = plainStat(sub)?.mode
@@ -4011,6 +4018,7 @@ function buildQuantumWasiHost(init: {
       if (cookie < 0n) return 28
       const sub = stripMnt(entry.path)
       const items = new Map<string, { readonly kind: VfsEntry['kind'] | 'device'; readonly path?: string; readonly ino?: number; readonly mode?: number }>()
+      let kept: readonly (readonly [string, VfsEntry])[] | undefined
       if (inTmp !== null) {
         if (tmpStat(inTmp)?.kind !== 'dir') return 44
         const prefix = inTmp === '/' ? '/' : inTmp + '/'
@@ -4038,15 +4046,19 @@ function buildQuantumWasiHost(init: {
         for (const { name, kind, ino } of [...dirs, ...chronologFs?.rootEntries() ?? []].sort((a, b) => a.name < b.name ? -1 : 1)) items.set(name, { kind, path: '/', ino })
       } else {
         if (stat(sub)?.kind !== 'dir') return 44
-        const prefix = sub === '/' ? '/' : sub + '/'
-        for (const name of driveNames(sub)) {
-          const path = prefix + name
-          if (!allowed(mountPath(path))) continue
-          const child = stat(path)
-          if (child !== null) items.set(name, child)
+        if (listed?.sub !== sub) {
+          const prefix = sub === '/' ? '/' : sub + '/', found: [string, VfsEntry][] = []
+          for (const name of driveNames(sub)) {
+            const path = prefix + name
+            if (!allowed(mountPath(path))) continue
+            const child = stat(path)
+            if (child !== null) found.push([name, child])
+          }
+          listed = { sub, entries: found }
         }
+        kept = listed.entries
       }
-      const entries = [...items.entries()]
+      const entries = kept ?? [...items.entries()]
       let used = 0
       const cap = bufLen >>> 0
       for (let i = Number(cookie); i < entries.length && used < cap; i++) {

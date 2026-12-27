@@ -572,7 +572,22 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     await verifyWasiProcessReceipt({ receipt: fx.receipt, journal: fx.journal, image: fx.vk }, { profile: 'sp1-rv64-wasi/v1', fuel: fuel2 })
     expect(fuel1.used).toBe(fuel2.used)
     expect(fuel1.used).toBeLessThan(ZK_VERIFY_BUDGET)
-    expect(fx.journal.length).toBe(32)
+    // The runtime says the same of the same run, its fuel too: the lines are those of `build_heavy_sum_sort_stdin` (`stamp_sp1.rs`)
+    let state = 0x9e37_79b9_7f4a_7c15n, stdin = ''
+    while (stdin.length < 32768) {
+      state = BigInt.asUintN(64, state ^ state << 13n)
+      state ^= state >> 7n
+      state = BigInt.asUintN(64, state ^ state << 17n)
+      stdin += `${(state >> 32n).toString(16).padStart(8, '0')}-${(state & 0xff_ffffn).toString(16).padStart(6, '0')}\n`
+    }
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const program = casRef((await putBlobDag(cas, new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/sum.wasm', import.meta.url))), 'public')).hash)
+    const run = await runWasiProcessForProof({
+      cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 200_000_000, maxMemoryBytes: 16 * 1024 * 1024 },
+      inputs: { args: ['sum', '--sort'], stdin, cwd: '/mnt', timeMs: 1_765_584_000_000, intentId: '5f'.repeat(32) }, context: {}, partition: 'public',
+    })
+    expect(run.output).toMatchObject({ exitCode: 0 })
+    expect(run.journal).toEqual(fx.journal)
   }, 120_000)
 
   it('createSp1ProverClient sends Bearer token on POST routes and supports proveChain', async () => {
@@ -628,6 +643,8 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     const cert = await putWasiProcessChainProof(cas, {
       receipt: fx.receipt, chainJournal: fx.journalText, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
     })
+    // The aggregator takes steps by any key: without a word on theirs only those of the pinned guest count
+    await expect(verifyWasiProcessChainProof(cas, cert)).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
     const stmt = await verifyWasiProcessChainProof(cas, cert, {
       trustedStepVks: new Set([aotStepVk]),
       expect: {
