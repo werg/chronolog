@@ -94,7 +94,7 @@ export class HostReads {
  * The sandbox-side proxy of each invocation host-read kind: the invocation field it stands in for.
  * (`topicQuery` is a job's, `JOB_READ_PROXIES`; `builtin` is asked by the worker's own runtime.)
  */
-export const HOST_READ_PROXIES: { readonly [K in 'derive']: (reads: HostReads) => Partial<ReducerInvocationInput> } = Object.freeze({
+export const HOST_READ_PROXIES: { readonly [K in 'derive' | 'lawShown']: (reads: HostReads) => Partial<ReducerInvocationInput> } = Object.freeze({
   derive: (reads: HostReads): Partial<ReducerInvocationInput> => {
     const derive: DeriveHost = {
       // Known once the session resolved it; until then the sandbox ends the attempt and resolves
@@ -109,6 +109,10 @@ export const HOST_READ_PROXIES: { readonly [K in 'derive']: (reads: HostReads) =
     }
     return { derive }
   },
+  lawShown: (reads: HostReads): Partial<ReducerInvocationInput> => ({
+    lawShown: (program: string, law: string) =>
+      reads.read({ kind: 'lawShown', payload: { program, law } }) as ReturnType<NonNullable<ReducerInvocationInput['lawShown']>>,
+  }),
 })
 
 /** The job-side proxy of each job host-read kind: the `DerivationJobEnv` field it stands in for. */

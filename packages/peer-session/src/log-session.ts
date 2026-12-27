@@ -239,7 +239,6 @@ import { type RootAnswer, checkRoot } from '@chronolog/state-tree/signers'
 import { needsLawProof, needsSources, logOf, seatOver, type AuthorityCheck } from './authority-sources.js'
 import { readStatement } from './authority-relations.js'
 import { isLawShown as lawShownIn, lawCommit, lawProofKey, shownId, type Law, type LawClaim, type LawPolicy, type LawProofCheckResult, type ShownRecord } from './laws.js'
-import { runLawProofCheck } from './law-proof-runner.js'
 import type { ShowRow, ShowRowsAccess, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { EarlyAccess, RemovalStands } from './early-word.js'
 import type { BranchBase, PastReads } from './past-reads.js'
@@ -3747,6 +3746,7 @@ export class LogSession {
       if (params.from === undefined || params.lawSpec === undefined) {
         throw Object.assign(new Error('AUTHORITY_MALFORMED: by: "proof" requires from and lawSpec'), { code: 'AUTHORITY_MALFORMED' })
       }
+      const { runLawProofCheck } = await import('./law-proof-runner.js')
       const verdict = await runLawProofCheck(
         {
           program: params.program,
@@ -8479,6 +8479,7 @@ export class LogSession {
             if (a === null || a.relation !== 'law_show' || a.by !== 'proof' || a.from === undefined || a.lawSpec === undefined) continue
             const cacheKey = lawProofKey(a.program, a.law, a.from)
             if (this.#lawProofCache.has(cacheKey)) continue
+            const { runLawProofCheck } = await import('./law-proof-runner.js')
             const verdict = await runLawProofCheck(
               { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, output: a.output ?? null },
               { cas, fetchMissing: (hashes, isPublic) => this.fetchContent(hashes, undefined, { isPublic }).then(() => undefined) },

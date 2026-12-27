@@ -167,7 +167,7 @@ export interface WireTopics {
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive' | 'authorityGrants'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive' | 'authorityGrants' | 'lawShown'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
@@ -266,6 +266,7 @@ export interface HostReadPayloads {
   readonly topicState: { readonly name: string }
   readonly topicList: Record<string, never>
   readonly grants: { readonly who?: string }
+  readonly lawShown: { readonly program: string; readonly law: string }
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string } | { readonly key: string; readonly programRef: string; readonly format: string }
   readonly missing: MissingContent
@@ -360,6 +361,12 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
     offered: (context: HostReadContext): boolean => context.input !== undefined,
     async serve({ input }: HostReadContext, { who }: HostReadPayloads['grants']): Promise<Readonly<Record<string, readonly string[]>> | readonly string[]> {
       return who === undefined ? { ...input?.authorityGrants } : getOwn(input?.authorityGrants, who) ?? []
+    },
+  },
+  lawShown: {
+    offered: (context: HostReadContext): boolean => context.input?.lawShown !== undefined,
+    async serve({ input }: HostReadContext, { program, law }: HostReadPayloads['lawShown']): Promise<unknown> {
+      return input?.lawShown?.(program, law) ?? null
     },
   },
   topicQuery: {
@@ -1046,7 +1053,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, authorityGrants, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, lawShown: _lawShown, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, authorityGrants, ...rest } = input
   if (stateTopic !== undefined) want(mirror, [stateTopic])
   const sent = topicDelta(mirror, topics, topicBindings)
   const stateRef: WireInvocation['state'] = stateTopic !== undefined && state !== null && typeof state === 'object' && mirror.topics.get(stateTopic)?.value === state

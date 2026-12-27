@@ -9,9 +9,10 @@ import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { lawId, signLawClaim } from './laws.js'
 import { createSourceReducerHost } from './test-reducer-host.js'
 
-/** Keeps what it is given; a write that names a topic also counts what that topic holds. */
+/** Keeps what it is given; a write that names a topic also counts what that topic holds and may query `ctx.lawShown`. */
 const NOTES = `
 export default {
   reduce(state, tx, ctx) {
@@ -21,7 +22,15 @@ export default {
       if (tx.payload.careful) { try { counted = ctx.topic(tx.payload.count).items.length; } catch (e) { counted = 'nothing'; } }
       else counted = ctx.topic(tx.payload.count).items.length;
     }
-    return { ok: true, state: { items: [...items, { text: tx.payload.text, counted }] } };
+    const law = tx.payload.checkLaw
+      ? ctx.lawShown(tx.payload.checkLaw.program, tx.payload.checkLaw.law)
+      : undefined;
+    return {
+      ok: true,
+      state: {
+        items: [...items, { text: tx.payload.text, counted, ...(law === undefined ? {} : { lawBy: law ? law.by : null }) }],
+      },
+    };
   },
   query(state) { return state; },
 };
@@ -63,7 +72,7 @@ async function page(onTestFinished: (done: () => unknown) => void) {
   return { host, owner, second, open, settle }
 }
 
-interface Notes { readonly items: readonly { readonly text: string; readonly counted: number | string | null }[] }
+interface Notes { readonly items: readonly { readonly text: string; readonly counted: number | string | null; readonly lawBy?: string | null }[] }
 
 describe('a topic that is loaded when a program first reads it', () => {
   for (const careful of [false, true]) it(`a write that needs it waits for the connection, the rest of the page goes on, and every device ends alike (${careful ? 'the program catches' : 'the program does not catch'})`, async context => {
@@ -137,5 +146,47 @@ describe('a topic that is loaded when a program first reads it', () => {
     const fresh = await open(owner)
     expect(fresh.session.checkpointBaseOf('/')?.throughMs).toBe(published!.throughMs)
     expect(await root(fresh)).toBe(await root(desk))
+  }, 60_000)
+
+  it('answers ctx.lawShown via worker host read alongside a topic not loaded yet', async context => {
+    const { owner, second, open, settle } = await page(done => { context.onTestFinished(async () => { await done() }) })
+    const add = async (app: LogApplicationSession, topic: string, input: Record<string, unknown>) => app.submit({ updates: [{ topic, command: 'add', input }] })
+    const root = async (app: LogApplicationSession) => {
+      const rows = app.session.getEngine().rows()
+      for (const topic of rows.states.keys()) for (const held of [rows.states.raw(topic), rows.results.get(topic)]) if (held instanceof TopicPage) await held.hydrate()
+      return stateRootOf({ label: 'public', rows: () => rows })
+    }
+
+    const desk = await open(owner)
+    // Enroll owner as checker (L = 0) and show a program under a law
+    const prog = '11'.repeat(32), proof = '22'.repeat(32), marks = '33'.repeat(32)
+    const law = lawId({ checker: '44'.repeat(32), asks: ['a(', ')'], shell: null, of: 'answer' })
+    expect((await desk.session.setLawPolicy({ liars: 0, checkers: [owner.publicKeyHex] })).ok).toBe(true)
+    expect((await desk.session.commitLawCheck({ program: prog, law, proof, marks })).ok).toBe(true)
+    const claim = signLawClaim(desk.logId, owner, { law, program: prog, proof, marks })
+    await desk.session.showLaw({ program: prog, law, by: 'claims', from: proof, marks, claims: [claim] })
+
+    for (let i = 0; i < LARGE; i++) await (await add(desk, 'large', { text: `${i} ${Array.from({ length: 2_500 }, (_, n) => String(i * 10_000 + n).padStart(8)).join('')}` })).materialized()
+    await (await add(desk, 'notes', { text: 'before-checkpoint' })).materialized()
+    await settle(desk)
+    await desk.publishCheckpoint('/')
+
+    // Open a second device from checkpoint where `large` is NOT yet loaded
+    const phone = await open(second)
+    expect(phone.session.checkpointBaseOf('/')).toBeDefined()
+
+    // Submit a write on the worker that reads BOTH the unloaded `large` topic AND `ctx.lawShown` (for both unshown and shown programs)
+    const unseenWrite = await (await add(phone, 'notes', { text: 'unshown', count: 'large', checkLaw: { program: '99'.repeat(32), law } })).materialized()
+    expect(unseenWrite.outcome).toBe('accepted')
+    const shownWrite = await (await add(phone, 'notes', { text: 'shown', count: 'large', checkLaw: { program: prog, law } })).materialized()
+    expect(shownWrite.outcome).toBe('accepted')
+
+    expect((await phone.query<Notes>('notes', null)).items).toEqual([
+      { text: 'before-checkpoint', counted: null },
+      { text: 'unshown', counted: LARGE, lawBy: null },
+      { text: 'shown', counted: LARGE, lawBy: 'claims' },
+    ])
+    await settle(desk, phone)
+    expect(await root(phone)).toBe(await root(desk))
   }, 60_000)
 })

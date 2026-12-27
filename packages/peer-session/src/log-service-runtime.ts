@@ -52,7 +52,6 @@ import * as Decides from './authority-decides.js'
 import { needsLawProof, needsSources, logOf, type AuthorityCheck } from './authority-sources.js'
 import { readStatement } from './authority-relations.js'
 import { lawProofKey, readLawChecker, type LawProofCheckResult } from './laws.js'
-import { runLawProofCheck } from './law-proof-runner.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { earlyBetween, newsBetween, type EarlyAuthority, type SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
@@ -1905,6 +1904,7 @@ export class LogService {
           if (this.#lawProofCache.has(cacheKey)) continue
           const hasPublicProof = await this.#cas.getRaw(a.from, 'public') !== null
           if (hasPublicProof) {
+            const { runLawProofCheck } = await import('./law-proof-runner.js')
             const verdict = await runLawProofCheck(
               { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, output: a.output ?? null },
               { cas: this.#cas, partition: 'public' },
