@@ -475,7 +475,7 @@ pub fn run(
 }
 
 /// `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
-pub(crate) fn prove_run(
+pub fn prove_run(
     program: &Program,
     run: &Run,
     open: bool,

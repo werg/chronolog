@@ -156,38 +156,35 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
         quantum: FULL,
         salt: [3; 32],
     };
-    let (told, next) = slices::prove(
-        &program,
-        module,
-        asked(),
-        &slice,
-        MOST_STEPS,
-        // A state is hashed at both ends, so a slice is larger than the runs above, and a shard of all words that these may have would take a few GB
-        1 << 25,
-        rng(),
-    )
-    .expect("a proof");
+    let (run, name, came, next) =
+        slices::run(&program, module, asked(), &slice, MOST_STEPS).expect("a slice");
     assert!(next.is_none());
-    stated::verify(&program, &told.proof).expect("as a slice it holds");
-    let bytes = wire::write(With::Names, &told.proof.shards);
+    // Exact sizes, though the run has a salt: whoever lies has nothing to hide, and a proof of one shard isn't refused for its length
+    let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
+    let proof = stated::Proof {
+        run: name,
+        program: None,
+        shards,
+    };
+    stated::verify(&program, &proof).expect("as a slice it holds");
+    let bytes = wire::write(With::Names, &proof.shards);
     assert!(
-        !holds(&bytes, &told.proof.run, By::Module(module)),
+        !holds(&bytes, &proof.run, By::Module(module)),
         "a slice as a run"
     );
-    let came = &told.came;
     let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("text");
     let shown = json!({
-        "from": hex(&from.name()), "quantum": told.quantum, "outcome": hex(&came.outcome),
+        "from": hex(&from.name()), "quantum": slice.quantum, "outcome": hex(&came.outcome),
         "stdout": text(&came.stdout), "stderr": text(&came.stderr), "fuel": came.fuel, "instructions": came.instructions,
     });
     assert!(
         wire::read(&bytes).is_some(),
         "refused for its length: {} shards",
-        told.proof.shards.proofs.len()
+        proof.shards.proofs.len()
     );
     std::fs::create_dir_all(dir).expect("a directory");
     std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
-    std::fs::write(dir.join("run.bin"), told.proof.run).expect("written");
+    std::fs::write(dir.join("run.bin"), proof.run).expect("written");
     std::fs::write(dir.join("slice.json"), format!("{shown:#}\n")).expect("written");
     println!(
         "private-balance last slice: {} bytes, {:?}",
