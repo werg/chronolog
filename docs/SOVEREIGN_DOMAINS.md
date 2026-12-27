@@ -511,8 +511,8 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   the interpreter name is checked. Batch programs have an interpreter of their own, which every client embeds
   (`BATCH_INTERPRETER_REF`, profile `batch-program/v1`, [Batch programs](BATCH_PROGRAMS.md)). All others are
   [interpreters of JavaScript reducers](#interpreters-of-javascript-reducers), which a log can carry.
-- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned receipt verifier
-  (`RECEIPT_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
+- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned verifier of process proofs
+  (`WASM_NATIVE_CHECKER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
   Finality verifiers (zk validity, fraud proofs) and process proofs call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
@@ -520,7 +520,7 @@ The registries are keyed by name, and each entry keeps its kind (`interpreter`, 
 the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`) and its interpreter, at the genesis position and in
 the committed registers like any other entry:
 - `anchor-quorum` (finality);
-- `risc0` (proof, `RECEIPT_VERIFIER_CAS_REF`);
+- `wasm-native` (proof, `WASM_NATIVE_CHECKER_CAS_REF`);
 - `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`);
 - `quickjs` (interpreter, the one that the genesis names itself);
 - `batch` (interpreter, `BATCH_INTERPRETER_REF`).

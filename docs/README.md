@@ -78,9 +78,9 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [Between a log and Namlu's Postgres](LOGS_AND_POSTGRES.md) (design): values, entries and permissions of a private log shown to a database one at a time, hiding who, freshness, using something once without a name, and what a log can take from Postgres.
 - [One state tree for every domain](STATE_TREE.md): maps and lists in one binary tree as the state root of ledgers and pages, what it does to checkpoints and large values, and what a page author notices.
 - [Releases on a log](SOVEREIGN_UPDATES.md): a project's source, builds, checks and releases on a log of its own, which others are shown a release of.
-- [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
+- [WASI process proofs](WASI_PROCESS_PROOFS.md): what a run is as a statement, certificates, hidden runs, and how a device takes a proof for a derivation.
 - [One statement about a run](RUN_STATEMENT.md) (begun): what there is to say about a run, one name for it, and by what one goes.
-- [Proofs of WebAssembly as WebAssembly](WASM_NATIVE_PROOFS.md): instructions proved as they are, without a RISC-V machine below, and what a reviewer needs.
+- [Proofs of WebAssembly as WebAssembly](WASM_NATIVE_PROOFS.md): Chronolog's proof system: instructions proved as they are, and what a reviewer needs. It has had no outside review yet.
 - [Wasm-native proofs of runs with files and several programs](WASM_NATIVE_PROCESSES.md): the reference's own system as a trusted module in the same proof, and how started and forked programs will get theirs.
 - [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.
 - [Consensus engines](CONSENSUS_ENGINES.md) (in progress): the Raft and Malachite cores, their drivers, durable step journal and lazily loaded WASI reactor, which certify batches for `settled-sequence` domains.

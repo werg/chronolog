@@ -8,6 +8,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: Chronolog has one proof system for processes, its own** ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md), [WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md)). It has had no outside review yet.
+  Proofs by RISC Zero and SP1 are refused as unknown, and their verifiers, guests, provers and fixtures are gone. What an application changes:
+  - `installReceiptVerifierModule(module, profile)` is `installProcessProofVerifier(module)` in `@chronolog/peer-session/proofs`. The file to serve is `wasm-native-checker-metered.wasm`;
+    `receipt-verifier-metered.wasm` and `sp1-receipt-verifier-metered.wasm` are gone, as are `RECEIPT_VERIFIER_CAS_REF` and `SP1_RECEIPT_VERIFIER_CAS_REF` (`WASM_NATIVE_CHECKER_CAS_REF`).
+  - `processProofs.trustedJetImages` is `hiddenPrograms`: what the hidden programs are known by that the device takes proofs of. The error is `WASI_PROCESS_PROGRAM_UNTRUSTED`. `processProofs` has this and `moduleRoots`, and nothing else.
+  - `putWasiProcessProof(cas, { proof, run })` needs no profile, engine or image. A verdict of `verifyWasiProcessProof` is `{ run, open }`.
+  - The session's option `sp1Prover`, the client of SP1's prover, notes about verifying keys and proofs of compilation are gone, and `advanceFromSp1Chain` of a `ContinuationChain` (`advanceFromSlices` moves it by our own proofs).
+  - A batch is a certificate with a list (`batchRef`), and no entry of its own. Its proof is checked once for all runs in it.
+  - A run whose program calls `zk_verify` on something that is no proof of ours is told 0.
+- **Breaking: the protocol's number is 8.** A log's registry names the verifier of process proofs `wasm-native`, so a genesis has other facts. `PQ_STARK_PROOF_SYSTEMS` has the names of RISC Zero and SP1 no more.
 - **Runs whose libraries share C++ exceptions or `longjmp` with other modules have proofs** ([WASI_DYNAMIC_LINKING.md](docs/WASI_DYNAMIC_LINKING.md#exceptions-across-modules)), as most of numpy, SciPy and matplotlib need it.
 - A folded run has up to 256 parts, for some 200 million steps. `print(1+1)` in Python has 88 million and takes 128.
 - **What a library's constructor does is proved as the runtime does it**: its fuel counts when nobody catches what it throws, it starts no threads, and where it asks for children while others could run, or calls deeper than 504 units, there is no proof.

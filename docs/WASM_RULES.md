@@ -1,8 +1,8 @@
 # Chronolog Wasm Execution Rules (`chronolog-wasm-rules/v3`)
 
-`chronolog-wasm-rules/v3` defines the deterministic meaning of a WebAssembly module executed in Chronolog. Any engine — the pausing compiler (`wasm-pausing.ts`), the canonical bytecode meter (`wasm-instrumentation.ts`), its form with less to do (`wasm-tight.ts`), the RISC Zero reference guest (`proofs/wasi/core`, `wasmi`), or a translated jet — is conforming if and only if it produces the exact same admission decision, observable results, memory, NaN bit patterns, fuel consumption, and outcomes defined here.
+`chronolog-wasm-rules/v3` defines the deterministic meaning of a WebAssembly module executed in Chronolog. Any engine — the pausing compiler (`wasm-pausing.ts`), the canonical bytecode meter (`wasm-instrumentation.ts`), its form with less to do (`wasm-tight.ts`), the reference in Rust (`proofs/system/core`, `wasmi`), or the lowering of the prover (`proofs/system/compiler`) — is conforming if and only if it produces the exact same admission decision, observable results, memory, NaN bit patterns, fuel consumption, and outcomes defined here.
 
-Proof journals commit `"rules": "chronolog-wasm-rules/v3"` alongside `"module": "cas:sha256-..."`. No journal or external consumer commits the hash of an engine's internal rewritten bytes.
+A proved run names these rules and its module ([RUN_STATEMENT.md](RUN_STATEMENT.md)). Nothing outside of an engine names the bytes that it rewrites a module to.
 
 ## 1. Admission and rejection
 

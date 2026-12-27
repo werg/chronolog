@@ -61,7 +61,7 @@ import { privateHistoryArgs, privateHistoryInput, readPrivateHistory } from '@ch
 
 const rules = { log, topic, from, program, code, axioms }           // public
 // Prove a run of PRIVATE_HISTORY_REF with privateHistoryArgs(rules) on
-const stdin = privateHistoryInput({ earlier, steps })               // hidden runs with their receipts, as `readableRun` makes them. `earlier`: what this gave the last time, or nothing
+const stdin = privateHistoryInput({ earlier, steps })               // hidden runs with their proofs, as `readableRun` makes them. `earlier`: what this gave the last time, or nothing
 // Whoever checks that proof
 const { now, steps, words } = readPrivateHistory(opened, rules)
 ```
@@ -71,7 +71,7 @@ const { now, steps, words } = readPrivateHistory(opened, rules)
 - **It can go on from any point,** by whoever has the last proof and its openings. The older proofs aren't needed any more.
 - **By which program the earlier parts were made** a program can't check of itself, since none knows its own hash. So each run says which one proved the parts before (`by`), and `readPrivateHistory` takes only its own.
 - Laws of a hidden program (`laws`) are proved once and not here. Histories of notes (`spend`) have no such proof yet: it would have to know every mark that was spent.
-- No real proof of it has been made yet.
+- No proof of it can be made yet: the prover has no way to fold a proof that a run took ([Runs that take other proofs](WASI_PROCESS_PROOFS.md#runs-that-take-other-proofs)). It is tested with stand-ins.
 
 ### From one root to another
 
@@ -150,5 +150,5 @@ advance(input, |state, asks| {
 - That somebody changed the state, when, and who sent the command. **The author isn't hidden.** For notes, that links a spend with its sender, though not with a note. Whoever wants neither sends it from a key made for it.
 - What the program says, `says`, and the run's limits.
 - How many notes a run spent and made. A program that always makes the same number, some of them worth nothing, hides that too.
-- The proof system hides as far as its authors claim ([Hidden runs](WASI_PROCESS_PROOFS.md#hidden-runs)). There is no written proof of that, and neither these programs nor this construction were reviewed by anybody else yet.
+- How well proofs hide is [our own claim](WASM_NATIVE_PROOFS.md#for-reviewers). Neither the proof system nor these programs were reviewed by anybody else yet.
   **Nothing of value should depend on it before that.**

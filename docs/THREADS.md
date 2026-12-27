@@ -1,7 +1,7 @@
 # Threads
 
 Status, 2026-12-25: one-shot runs and long-running jobs have it (`wasi-proc-v3-threads.test.ts`; `specs/tla/ThreadSchedule.tla` is the
-model), and proofs of one-shot runs cover it (`threads-*` in `proofs/wasi/fixtures/cases.json`). One that loads libraries has them too, but no proof yet.
+model), and proofs of one-shot runs cover it (`threads-*` in `proofs/system/cases.json`).
 The steps at the end say what comes next.
 
 A program that uses threads runs as its toolchain builds it for `wasm32-wasip1-threads`: C and C++ with pthreads, Rust with
