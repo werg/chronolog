@@ -10,6 +10,7 @@ import { packageNodeOf, treeNodeOf } from './decoded-nodes.js'
 import { PagedFile, type PagedFileStore, type StagedContent, type StagedFile, type StoredContent, type StoredFile } from './paged-file.js'
 import { MissingContentNodesError, MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
 import type { FetchMissing } from './derivation-job.js'
+import { canPause } from './wasm-paused-reads.js'
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
@@ -635,9 +636,10 @@ export async function loadWasiFault(
   if (await loadHeld(cas, error, partition, hydrated)) return true
   if (fetch === undefined) return false
   perfCount('wasi-proc-v3.fault-fetch')
-  const tree = error instanceof MissingContentTreeError ? error.treeRoot : undefined
-  await fetch(tree !== undefined ? { tree } : { nodes: error instanceof MissingContentNodesError ? error.nodes : [error.hash] }).catch(() => undefined)
-  if (tree !== undefined) hydrated.delete(tree)
+  const nodes = error instanceof MissingContentNodesError ? error.nodes : [error.hash]
+  const tree = error instanceof MissingContentTreeError || error instanceof MissingContentNodesError ? error.within : undefined
+  await fetch(tree !== undefined ? { tree } : { nodes }).catch(() => undefined)
+  if (error instanceof MissingContentTreeError) hydrated.delete(error.treeRoot)
   return loadHeld(cas, error, partition, hydrated)
 }
 
@@ -698,7 +700,9 @@ export class FaultReadAhead {
   /** Nodes that may hold what a stop is for, and were not held themselves yet: the packages, then what the run stopped for. */
   #holders: string[]
   /** What the held ones link, by each link: a run stops hundreds of times, and there are hundreds of packages. */
-  readonly #beside = new Map<string, readonly string[]>()
+  readonly #beside = new Map<string, { readonly holder: string; readonly links: readonly string[] }>()
+  /** The library that the last stop was in. */
+  #within: string | undefined
   /** The packages' libraries, in the packages' order. */
   readonly #libraries = new Set<string>()
   readonly #ofPackages: ReadonlySet<string>
@@ -745,25 +749,29 @@ export class FaultReadAhead {
 
   /** The contents beside `root` in what holds it, those after it first; null when no package and nothing the run stopped for names it. */
   #next(root: string): readonly string[] | null {
-    this.#holders = this.#holders.filter(hash => {
-      const node = this.cas.getSyncView(hash, this.partition)
-      if (node === null) return true
-      if (node.links.length === 0) return false
+    const unheld: string[] = []
+    // A package brings its library, which is looked at behind it
+    for (const holders = this.#holders; holders.length > 0;) {
+      const hash = holders.shift()!, node = this.cas.getSyncView(hash, this.partition)
+      if (node === null) { unheld.push(hash); continue }
+      if (node.links.length === 0) continue
       const lib = this.#ofPackages.has(hash) ? packageNodeOf(node)?.tool?.libRoot : undefined
-      if (lib !== undefined) this.#libraries.add(parseCasRef(lib))
-      const held = linksByPath(node)
-      for (const link of held) if (!this.#beside.has(link)) this.#beside.set(link, held)
-      return false
-    })
+      if (lib !== undefined && !this.#libraries.has(parseCasRef(lib))) { this.#libraries.add(parseCasRef(lib)); holders.push(parseCasRef(lib)) }
+      const beside = { holder: hash, links: linksByPath(node) }
+      for (const link of beside.links) if (!this.#beside.has(link)) this.#beside.set(link, beside)
+    }
+    this.#holders = unheld
+    // Packages, their libraries, and trees read by reference link what they hold
+    const beside = this.#beside.get(root), library = this.#libraries.has(root) ? root : beside !== undefined && this.#libraries.has(beside.holder) ? beside.holder : undefined
+    const moved = library !== undefined && library !== this.#within && (library === root || this.#within !== undefined)
+    this.#within = library
     // A search path is looked through one library after another (Python's, for a module or a
     // distribution's metadata): those the run has listed, whose index is held
-    if (this.#libraries.has(root)) {
-      const others = after([...this.#libraries].filter(lib => lib === root || this.cas.getSyncView(lib, this.partition) !== null), root)
+    if (moved) {
+      const others = after([...this.#libraries].filter(lib => lib === library || this.cas.getSyncView(lib, this.partition) !== null), library)
       if (others !== null && others.length > 0) return others
     }
-    // Packages, their libraries, and trees read by reference link what they hold
-    const holder = this.#beside.get(root)
-    return holder === undefined ? null : after(holder, root)
+    return beside === undefined ? null : after(beside.links, root)
   }
 
   /** What the drive's held index leads to, in path order: each file's content, or its entry while that is not held. */
@@ -1046,30 +1054,33 @@ export class PackageMounts {
   }
 
   /**
-   * The reader of the file at `rel` (blob `hash`). A file below the package's `/lib` faults in the
-   * library, which it loads whole: an import system reads many of its files. Any other file is
-   * read alone. Opening it, which a lookup does for its size, needs its blob's root node only: a
-   * fault there loads that node and the unheld roots of the files beside `near` (a path in the
-   * directory looked at), each alone. A read of its content then loads the file whole, never the
-   * rest of the package: a program that only looks at its executable (CPython resolving
-   * `sys.executable`) loads one node of it.
+   * The reader of the file at `rel` (blob `hash`), which is read alone. Opening it, which a lookup
+   * does for its size, needs its blob's root node only: a fault there loads that node and the unheld
+   * roots of the files beside `near` (a path in the directory looked at), each alone. A read of its
+   * content then loads the file whole, never the rest of the package: a program that only looks at
+   * its executable (CPython resolving `sys.executable`) loads one node of it.
+   *
+   * An import system reads many of the files below the package's `/lib`. A run that pauses for what it
+   * lacks loads those it reads and what `FaultReadAhead` reads ahead; where no run can pause, a fault
+   * loads the library whole. A device without a file of it asks the log for the library in either case.
    */
   #open(idx: PackageMount, rel: string, hash: string, near: string): BlobDagReader {
-    if (inLibTree(idx, rel)) return openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(idx.lib!))
+    const lib = inLibTree(idx, rel) ? idx.lib : undefined
+    if (lib !== undefined && !canPause()) return openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(lib))
     return openBlobDagSync(this.#cas, hash, this.#partition, missing => {
-      if (missing !== hash) throw new MissingContentTreeError(missing, hash)
-      throw new MissingContentNodesError(hash, this.#unheldBeside(idx, near))
+      if (missing !== hash) throw new MissingContentTreeError(missing, hash, lib)
+      throw new MissingContentNodesError(hash, this.#unheldBeside(idx, near), lib)
     })
   }
 
-  /** The roots of the files in the directory of `near` (outside the library) that the store does not hold. */
+  /** The roots of the files in the directory of `near` that the store does not hold (without the library's where that is loaded whole). */
   #unheldBeside(idx: PackageMount, near: string): string[] {
     const dir = parentDir(near)
     const prefix = dir === '/' ? '/' : `${dir}/`
     const out: string[] = []
     for (const [name, kind] of this.#entries(idx, dir) ?? []) {
       if (out.length >= PACKAGE_LOOKUP_FAULT_NODES) break
-      if (kind !== 'file' || inLibTree(idx, prefix + name)) continue
+      if (kind !== 'file' || (inLibTree(idx, prefix + name) && !canPause())) continue
       const hash = this.#blob(idx, prefix + name)!
       if (this.#cas.getSyncView(hash, this.#partition) === null) out.push(hash)
     }

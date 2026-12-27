@@ -5030,6 +5030,12 @@ interface StepQueries {
  */
 const stepStops = new Map<string, readonly MissingDependencyError[]>()
 const STEPS_REMEMBERED = 16
+/**
+ * The nodes that steps of a program stopped for before they ran, by the program and its packages: every step looks up again what its
+ * process has open, and holds none of it at its start.
+ */
+const openingNodes = new Map<string, Set<string>>()
+const OPENING_NODES = 4096
 
 /** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
 interface QuantumAttempts {
@@ -5059,6 +5065,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   }
   const faults = new FaultReadAhead(cas, readPart, treeRoot, options.packages ?? {})
   const stopsKey = JSON.stringify([readPart, options.programRef, treeRoot, options.quantum.checkpointRoot ?? null, options.packages ?? {}])
+  const openingKey = JSON.stringify([readPart, options.programRef, options.packages ?? {}])
   const load = async (error: MissingDependencyError, before = false): Promise<boolean> => {
     if (!await loadWasiFault(cas, error, readPart, hydrated, options.fetchMissing)) return false
     await faults.after(error, before)
@@ -5114,6 +5121,8 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     const before = stepStops.get(stopsKey) ?? []
     // What a stop reads ahead is found through the packages
     if (before.length > 0) await cas.ensureLoadedMany(Object.values(options.packages ?? {}).map(ref => parseCasRef(ref)), readPart).catch(() => undefined)
+    const opening = openingNodes.get(openingKey)
+    if (opening !== undefined) await cas.ensureLoadedMany([...opening], readPart).catch(() => undefined)
     // Asked for in one request each 128, where the first run waited for one after another
     await cas.ensureLoadedMany(before.flatMap(error => error instanceof MissingContentNodesError ? error.nodes : [error.hash]), readPart).catch(() => undefined)
     for (const error of before) {
@@ -5157,6 +5166,13 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         }
         perfCount('wasi-proc-v3.fault-restart')
         stoppedFor.push(error)
+        if (error instanceof MissingContentNodesError) {
+          const known = openingNodes.get(openingKey) ?? new Set<string>()
+          if (known.size + error.nodes.length <= OPENING_NODES) for (const node of error.nodes) known.add(node)
+          openingNodes.delete(openingKey)
+          openingNodes.set(openingKey, known)
+          if (openingNodes.size > STEPS_REMEMBERED) openingNodes.delete(openingNodes.keys().next().value!)
+        }
       }
     }
     throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
