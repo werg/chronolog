@@ -337,7 +337,7 @@ impl Folds {
     fn check(&self, digest: [B128; 2], of: &Proved, shown: Option<&[Shown]>) -> Result<Tape, Error> {
         let (out, tape) = record(|| {
             let digest = digest.map(Num::public);
-            let one = |i: usize| Ok(listed::record(&digest, self.form, shown.map(|s| &s[i]))?.root);
+            let one = |i: usize| listed::record(&digest, self.form, shown.map(|s| &s[i]));
             let known = (0..2).map(one).collect::<Result<Vec<_>, Error>>()?;
             let boundary = of.boundary.numbers(Num::public);
             let Some(fold) = &self.part else {
@@ -359,12 +359,11 @@ impl Folds {
 
 #[test]
 fn a_fold_takes_all_modules_of_a_list_and_no_others() {
-    let hash = |of: u64| [of as u8; 32];
-    let entry = |of: u64| Entry::new(hash(of), Beside::System, &module(of, 100, 3), 1);
+    let entry = |of: u64| Entry::new(Beside::System, &module(of, 100, 3), 1);
     let form = entry(1).form;
     // One is there with another rate, too, and the last one has other sizes
-    let other_rate = Entry::new(hash(1), Beside::System, &module(1, 100, 3), 2);
-    let larger = Entry::new(hash(4), Beside::System, &module(4, 1000, 3), 1);
+    let other_rate = Entry::new(Beside::System, &module(1, 100, 3), 2);
+    let larger = Entry::new(Beside::System, &module(4, 1000, 3), 1);
     assert_ne!(larger.form, form);
     let list = List::new(vec![entry(1), entry(2), other_rate, entry(3), larger]).unwrap();
     let at = |of: u64| list.find(form, &entry(of).root).unwrap();
@@ -403,12 +402,11 @@ fn a_fold_takes_all_modules_of_a_list_and_no_others() {
         };
         refused(list.digest(), &first, &show([2, 1]), "in each other's places");
         refused(list.digest(), &first, &show([1, 3]), "another one of the list");
-        for change in 0..4 {
+        for change in 0..3 {
             let mut shown = show([1, 2]);
             match change {
-                0 => shown[1].entry.module[31] ^= 1,
-                1 => shown[1].entry.root[0] ^= 1,
-                2 => shown[1].place ^= 1,
+                0 => shown[1].entry.root[0] ^= 1,
+                1 => shown[1].place ^= 1,
                 _ => shown[1].others[listed::LEVELS - 1][0] += B128::ONE,
             }
             refused(list.digest(), &first, &shown, &format!("change {change}"));

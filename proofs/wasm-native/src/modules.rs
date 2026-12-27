@@ -353,7 +353,12 @@ pub struct Rooted {
 }
 impl Rooted {
     pub fn of(parts: Parts, log_inverse_rate: usize) -> Result<Self, Error> {
-        let module = Module::new(&parts.lines, &parts.cells, &parts.spans)?;
+        let rows = known::log_rows([parts.lines.len(), parts.cells.len(), parts.spans.len()]);
+        Self::within(parts, rows, log_inverse_rate)
+    }
+    /// The same in tables of this size.
+    pub fn within(parts: Parts, log_rows: [usize; 2], log_inverse_rate: usize) -> Result<Self, Error> {
+        let module = Module::within(&parts.lines, &parts.cells, &parts.spans, log_rows)?;
         drop(parts);
         Ok(Self {
             log_rows: module.log_rows,

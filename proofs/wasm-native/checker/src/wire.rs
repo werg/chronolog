@@ -190,6 +190,7 @@ pub fn read_roots(bytes: &[u8]) -> Option<Vec<Listed>> {
             1 => Beside::Nothing,
             2 => Beside::System,
             3 => Beside::Slices,
+            4 => Beside::Folded,
             _ => return None,
         };
         let log_rows = [*lines as usize, *cells as usize];

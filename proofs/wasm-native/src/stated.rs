@@ -24,6 +24,7 @@ use crate::{
     lower::{self, Link, Links, Role, program::{FACTS_CELLS, LINE_MASK, MEMORY_MASK, MOST_MODULES, OWNER_MASK, THREAD_START}},
     machine::{self, BLIND, COMMITMENT, HIDDEN, LINES, MOST_STEPS, OPEN, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     drawn::WORK_BYTES,
+    folded,
     known::{self, LINE_BITS, Module},
     listed::Beside,
     modules::{self, Checked, Modules, Outline, Parts, Rooted, Whose},
@@ -245,15 +246,18 @@ fn in_slices(module: &[u8]) -> Result<(Unit, Facts), Error> {
 /// The root of a module, made from the module itself and nothing of what else a run knows. Whoever has it from a list ([`crate::listed`]) needs neither. `exceptions`: of a library, whether it's for programs with
 /// exceptions, as [`in_order`] says.
 pub fn rooted(beside: Beside, module: &[u8], exceptions: bool) -> Result<Rooted, Error> {
-    Rooted::of(alone(beside, module, exceptions)?, RATE)
+    match beside {
+        Beside::Folded => folded::rooted(module, exceptions),
+        _ => Rooted::of(alone(beside, module, exceptions)?, RATE),
+    }
 }
 /// The tables of a module by itself, as [`rooted`].
 pub fn alone(beside: Beside, module: &[u8], exceptions: bool) -> Result<Parts, Error> {
     // Any place but the first will do. There only a module can be that has lines, and this has to be the root of others, too
-    let n = if beside == Beside::System { 2 } else { 1 };
+    let n = if matches!(beside, Beside::System | Beside::Folded) { 2 } else { 1 };
     let (unit, facts) = match beside {
         Beside::Nothing => (Some(unit(module, Role::Guest)?), lower::facts(Some(&blob_dag_hash(module)))),
-        Beside::System => {
+        Beside::System | Beside::Folded => {
             let mut facts = Facts::of(n);
             facts.said = n as u64 - 1;
             (facts.say(module, Some(Place::Beside(n as u64)), exceptions)?, facts.cells)
@@ -1006,7 +1010,7 @@ pub fn checked(program: &Program) -> Result<Checked, Error> {
 pub fn checked_by(beside: Beside, modules: &[Rooted]) -> Checked {
     let (first, whose) = match beside {
         Beside::Nothing => (own_root("seal"), Whose::Program),
-        Beside::System => (own_root("system"), Whose::System(modules.len() as u64)),
+        Beside::System | Beside::Folded => (own_root("system"), Whose::System(modules.len() as u64)),
         Beside::Slices => (own_root("slices"), Whose::System(modules.len() as u64)),
     };
     first.with(whose, modules)

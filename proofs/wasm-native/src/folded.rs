@@ -11,17 +11,16 @@ use std::{
 };
 
 use binius_verifier::config::B128;
-use chronolog_wasi_proof_core::cas::blob_dag_hash;
 use rand::CryptoRng;
 
 use crate::{
     Error,
     batch::Batch,
     fold::{self, Checker, Fold, Form, Part},
-    known::{Module, log_rows},
+    known::log_rows,
     listed::{self, Beside, Entry, List, Shown},
     machine::{Program, Run},
-    modules::Outline,
+    modules::{Outline, Rooted},
     record::{Num, Tape, record},
     sizes::{Kind, of_class},
     stated::{self, Class},
@@ -35,8 +34,8 @@ pub enum What {
     Run,
     /// The translation of a hidden program. It says the commitment.
     Translation,
-    /// A run beside the system ([`process`]), which has whatever the reference has for one. It says the run's name, then the digest of the list that its modules are on ([`List::known_by`]). Which ones they are, and
-    /// how many, only the prover knows.
+    /// A run beside the system ([`process`]), which has whatever the reference has for one. It says the run's name, then the digest of the list that its modules are on ([`List::known_by`]). The device makes that list,
+    /// from the modules that a run is said to have.
     Process,
 }
 impl What {
@@ -91,32 +90,28 @@ impl What {
     }
 }
 
-/// A run's program, as a proof of a [`What::Process`] takes it: with the largest modules in the first places, and so many places that a size has. The run is made with it (`stated::run_process`).
-pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
-    let mut all = stated::in_order(module, others);
-    all.insert(0, (module, false));
-    // Tables grow with modules, but for a little that `size_for` sees
-    all.sort_by_key(|(module, _)| std::cmp::Reverse(module.len()));
-    let mut places: Vec<_> = all.into_iter().map(Some).collect();
-    places.resize(places.len().next_power_of_two().max(LEAST_PLACES), None);
-    stated::in_places(&places)
+/// A run's program, as a proof of a [`What::Process`] takes it: the system, and the module in the one place that there is. The run is made with it (`stated::run_process`).
+pub fn process(module: &[u8]) -> Result<Program, Error> {
+    stated::in_places(&[Some((module, false))])
 }
-/// All that a list ([`List`]) has of a module, by its hash: a root for each size of tables in which it fits. `exceptions`: see [`stated::in_order`]; a library has entries for both.
-pub fn entries(module: &[u8], exceptions: bool) -> Result<Vec<Entry>, Error> {
-    let of = stated::alone(Beside::System, module, exceptions)?;
-    let hash = blob_dag_hash(module);
-    let fits = log_rows([of.lines.len(), of.cells.len(), of.spans.len()]);
-    let sizes = TABLES.iter().filter(|size| fits.iter().zip(*size).all(|(own, room)| own <= room));
-    let one = |size: &[usize; 2]| {
-        let module = Module::within(&of.lines, &of.cells, &of.spans, *size)?;
-        Ok(Entry::new(hash, Beside::System, &module, INNER))
-    };
-    sizes.map(one).collect()
+/// A module's root for a [`What::Process`]: at the rate of the proofs that are folded, and in the smallest tables of [`TABLES`] that it fits. Whoever checks makes it from the module itself, or has it from a list that
+/// they trust. `exceptions`: see [`stated::in_order`].
+pub fn rooted(module: &[u8], exceptions: bool) -> Result<Rooted, Error> {
+    let parts = stated::alone(Beside::Folded, module, exceptions)?;
+    let rows = log_rows([parts.lines.len(), parts.cells.len(), parts.spans.len()]);
+    let tables = tables_for(rows).ok_or("a module that is larger than any that a folded proof has room for")?;
+    Rooted::within(parts, tables, INNER)
 }
-/// What a place has where there is no module. Every list has them, since a proof doesn't say how many modules there are.
-pub fn no_module() -> Result<Vec<Entry>, Error> {
-    let one = |size: &[usize; 2]| Ok(Entry::new([0; 32], Beside::System, &Module::within(&[], &[], &[], *size)?, INNER));
-    TABLES.iter().map(one).collect()
+fn tables_for(rows: [usize; 2]) -> Option<[usize; 2]> {
+    TABLES.into_iter().find(|room| rows.iter().zip(room).all(|(own, room)| own <= room))
+}
+/// The list of the modules with these roots ([`rooted`]). A run that is by it uses no others.
+pub fn list(roots: &[Rooted]) -> Result<List, Error> {
+    let one = |of: &Rooted| Entry { form: form(of.log_rows), root: of.root };
+    List::new(roots.iter().map(one).collect())
+}
+fn form(log_rows: [usize; 2]) -> listed::Form {
+    listed::Form { beside: Beside::Folded, log_rows, log_inverse_rate: INNER }
 }
 
 /// Rates of the code, as powers of a half: of the proofs that never leave the prover, of the folds between, and of the one that leaves it.
@@ -134,21 +129,19 @@ pub struct Size {
     pub modules: &'static [[usize; 2]],
 }
 impl Size {
-    /// Whether it has as many places as there are modules with tables of these sizes, and room in each.
+    /// Whether it has a place for each of these modules, with the tables that its root is of.
     fn has_places(&self, modules: &[[usize; 2]]) -> bool {
-        let fits = |(own, room): (&[usize; 2], &[usize; 2])| own.iter().zip(room).all(|(own, room)| own <= room);
-        self.modules.len() == modules.len() && modules.iter().zip(self.modules).all(fits)
+        modules.iter().map(|rows| tables_for(*rows)).eq(self.modules.iter().map(|rows| Some(*rows)))
     }
 }
 const fn size(class: usize, shards: usize) -> Size {
     Size { class, shards, modules: &[] }
 }
-/// Tables for modules, as rows of lines and of cells: for 344,000 lines and 950 KB of data that isn't zero, which most programs of the sandbox stay under, and for 1,376,000 lines and 7.6 MB.
+/// Tables for modules, as rows of lines and of cells: for 344,000 lines and 118,000 cells, which programs of up to 1 MB stay under, and for 1,376,000 and 237,000, as the shell of the sandbox with all of its commands
+/// needs them (986,000 and 53,000). CPython has 3,070,000 lines.
 const SMALL: [usize; 2] = [13, 11];
-const LARGE: [usize; 2] = [15, 14];
+const LARGE: [usize; 2] = [15, 12];
 const TABLES: [[usize; 2]; 2] = [SMALL, LARGE];
-/// A proof shows how many places there are. With at least two, it doesn't show that a run has a single module.
-const LEAST_PLACES: usize = 2;
 const fn beside(class: usize, shards: usize, modules: &'static [[usize; 2]]) -> Size {
     Size { class, shards, modules }
 }
@@ -171,39 +164,26 @@ const RUNS: [Size; 12] = [
 ];
 const TRANSLATIONS: [Size; 5] = [size(25, 4), size(25, 8), size(25, 16), size(25, 32), size(25, 64)];
 
-const TWO: &[[usize; 2]] = &[SMALL; 2];
-const FOUR: &[[usize; 2]] = &[SMALL; 4];
-/// With one that is as large as CPython.
-const LARGE_TWO: &[[usize; 2]] = &[LARGE, SMALL];
-const LARGE_FOUR: &[[usize; 2]] = &[LARGE, SMALL, SMALL, SMALL];
-/// Those of the same places and class stand together, since they share their first circuits.
-const PROCESSES: [Size; 26] = [
-    beside(23, 1, TWO),
-    beside(23, 2, TWO),
-    beside(23, 4, TWO),
-    beside(23, 8, TWO),
-    beside(23, 16, TWO),
-    beside(23, 32, TWO),
-    beside(23, 64, TWO),
-    beside(23, 1, FOUR),
-    beside(23, 2, FOUR),
-    beside(23, 4, FOUR),
-    beside(23, 8, FOUR),
-    beside(23, 16, FOUR),
-    beside(23, 32, FOUR),
-    beside(23, 64, FOUR),
-    beside(24, 8, LARGE_TWO),
-    beside(24, 16, LARGE_TWO),
-    beside(24, 32, LARGE_TWO),
-    beside(24, 64, LARGE_TWO),
-    beside(24, 128, LARGE_TWO),
-    beside(24, 256, LARGE_TWO),
-    beside(24, 8, LARGE_FOUR),
-    beside(24, 16, LARGE_FOUR),
-    beside(24, 32, LARGE_FOUR),
-    beside(24, 64, LARGE_FOUR),
-    beside(24, 128, LARGE_FOUR),
-    beside(24, 256, LARGE_FOUR),
+/// With one place for a module: each more would take 2,000 hashes in the check of every shard, and a class has no room for its tables. Those of the same class stand together, since they share their first circuits.
+const PROCESSES: [Size; 18] = [
+    beside(23, 1, &[SMALL]),
+    beside(23, 2, &[SMALL]),
+    beside(23, 4, &[SMALL]),
+    beside(23, 8, &[SMALL]),
+    beside(23, 16, &[SMALL]),
+    beside(23, 32, &[SMALL]),
+    beside(23, 64, &[SMALL]),
+    beside(23, 128, &[SMALL]),
+    beside(23, 256, &[SMALL]),
+    beside(23, 512, &[SMALL]),
+    beside(25, 1, &[LARGE]),
+    beside(25, 2, &[LARGE]),
+    beside(25, 4, &[LARGE]),
+    beside(25, 8, &[LARGE]),
+    beside(25, 16, &[LARGE]),
+    beside(25, 32, &[LARGE]),
+    beside(25, 64, &[LARGE]),
+    beside(25, 128, &[LARGE]),
 ];
 
 /// The proof, and which of [`What::sizes`] it has.
@@ -231,7 +211,7 @@ struct Circuits {
     all: Vec<(What, Pin)>,
     batch: Option<Pin>,
 }
-fn list() -> &'static Circuits {
+fn circuits() -> &'static Circuits {
     static LIST: OnceLock<Circuits> = OnceLock::new();
     LIST.get_or_init(|| read(include_bytes!("../folded.pins")).unwrap_or_default())
 }
@@ -252,17 +232,17 @@ fn read(mut rest: &[u8]) -> Option<Circuits> {
 const KINDS: [What; 3] = [What::Run, What::Translation, What::Process];
 
 pub(crate) fn pin(what: What, size: u8) -> Option<&'static Pin> {
-    let mut own = list().all.iter().filter(|(of, _)| *of == what);
+    let mut own = circuits().all.iter().filter(|(of, _)| *of == what);
     own.nth(size.into()).map(|(_, pin)| pin)
 }
 pub(crate) fn all_pins() -> Result<Vec<(What, Pin)>, Error> {
-    match &list().all[..] {
+    match &circuits().all[..] {
         [] => Err("folded.pins is of other sizes".into()),
         all => Ok(all.to_vec()),
     }
 }
 pub(crate) fn batch_pin() -> Option<&'static Pin> {
-    list().batch.as_ref()
+    circuits().batch.as_ref()
 }
 /// The list of circuits as this source has them. It takes some minutes.
 pub fn make_pins() -> Result<Vec<u8>, Error> {
@@ -419,14 +399,13 @@ impl Shards {
         });
         let mut all = vec![self.of.system.known()[0]];
         for (i, form) in self.forms().enumerate() {
-            all.push(listed::record(&digest, form, shown.map(|s| &s[i]))?.root);
+            all.push(listed::record(&digest, form, shown.map(|s| &s[i]))?);
         }
         Ok(all)
     }
     /// What the list's entries for the places have to be of.
     fn forms(&self) -> impl Iterator<Item = listed::Form> {
-        let of = |log_rows: &[usize; 2]| listed::Form { beside: Beside::System, log_rows: *log_rows, log_inverse_rate: INNER };
-        self.of.modules.iter().map(of)
+        self.of.modules.iter().map(|rows| form(*rows))
     }
 
     /// `whole` with the proofs of a run.
