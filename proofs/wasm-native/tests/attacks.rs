@@ -107,6 +107,10 @@ fn every_tag_has_one_length() {
         chronolog_wasm_native::stated::hidden(),
         chronolog_wasm_native::stated::translation(),
     ] {
+        let program = Program {
+            pinned: false,
+            ..program
+        };
         let b = program.boundary(&run.shown);
         for (tag, words) in b.push.iter().chain(&b.pull) {
             put(*tag, words.len(), "a boundary of our own modules");

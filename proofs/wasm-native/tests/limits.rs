@@ -41,7 +41,6 @@ fn every_class_is_sound_and_what_is_beyond_is_refused() {
         }
     }
     // What `stated` is asked for beyond: the largest tables, many shards, and the class above the last
-    let program = stated::hidden();
     for (sizes, shards) in [
         (Sizes::Each(vec![Some(30); chips().len()]), 1),
         (Sizes::Class(*CLASSES.end()), 1 << 16),

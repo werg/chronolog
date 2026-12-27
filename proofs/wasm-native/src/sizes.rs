@@ -31,7 +31,7 @@ pub const CLASSES: std::ops::RangeInclusive<usize> = 20..=29;
 /// The class that the lists are for. Each table has twice the rows in the next one.
 const LISTED: usize = 24;
 /// Rows as a power of two, in a run and in a translation. Of what happens once there are always the fewest.
-const ROWS: [(&str, usize, usize); 42] = [
+const ROWS: [(&str, usize, usize); 45] = [
     ("alu imm", 16, 17),
     ("alu", 16, 16),
     ("branch imm", 16, 16),
@@ -56,7 +56,10 @@ const ROWS: [(&str, usize, usize); 42] = [
     ("grow", 8, 3),
     ("sha256", 9, 5),
     ("blake3", 13, 7),
-    ("settle", ONCE, ONCE),
+    ("look", 11, 3),
+    ("pay", 8, 3),
+    ("go", 11, 3),
+    ("settle", 10, 3),
     ("halt", ONCE, ONCE),
     ("float sum", 10, 3),
     ("float product", 9, 3),
@@ -98,11 +101,12 @@ pub fn of_class(kind: Kind, class: usize, shards: usize) -> Vec<Option<usize>> {
     .collect()
 }
 
-/// The smallest class that has room for these rows, and the largest that commits to at most so many words in as many shards as it takes.
-pub fn class_for(kind: Kind, rows: &[usize], most_words: usize) -> Result<(usize, usize), Error> {
+/// The smallest class that has room for these rows, or the largest that commits to at most so many words, in as many shards as it takes. `least`: the smallest class that there can be.
+pub fn class_for(kind: Kind, rows: &[usize], least: usize, most_words: usize) -> Result<(usize, usize), Error> {
     let largest = most_words.checked_ilog2().unwrap_or(0) as usize;
     let largest = largest.min(*CLASSES.end());
-    if !CLASSES.contains(&largest) {
+    let least = least.max(*CLASSES.start());
+    if largest < least {
         return Err("less room than the smallest proof takes".into());
     }
     let shards = |class| {
@@ -111,7 +115,7 @@ pub fn class_for(kind: Kind, rows: &[usize], most_words: usize) -> Result<(usize
             .max()
             .map_or(1, |n| rounded(n.max(1)))
     };
-    let one = (*CLASSES.start()..=largest).find(|class| shards(*class) == 1);
+    let one = (least..=largest).find(|class| shards(*class) == 1);
     Ok(one.map_or_else(|| (largest, shards(largest)), |class| (class, 1)))
 }
 
@@ -170,14 +174,14 @@ mod tests {
         for n in [0, 1, 9, 100, 5000] {
             let rows = rows(n);
             for most in [20, 23, 27] {
-                let (class, shards) = class_for(Kind::Hidden, &rows, 1 << most).unwrap();
+                let (class, shards) = class_for(Kind::Hidden, &rows, 0, 1 << most).unwrap();
                 assert!(class <= most);
                 for (rows, log) in rows.iter().zip(of_class(Kind::Hidden, class, shards)) {
                     assert!(*rows <= log.map_or(0, |log| shards << log));
                 }
             }
         }
-        assert!(class_for(Kind::Known, &rows(1), (1 << 20) - 1).is_err());
+        assert!(class_for(Kind::Known, &rows(1), 0, (1 << 20) - 1).is_err());
         let to = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 21, 33, 100].map(rounded);
         assert_eq!(
             to,
