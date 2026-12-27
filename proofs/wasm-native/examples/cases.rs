@@ -113,7 +113,7 @@ fn one(
             let (run, _) =
                 stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
             // What on the bus finds nothing that takes it. Slow
-            let shards = run.split(1, &mut rand::rng());
+            let shards = run.split(1, &mut rand::rng()).of(&program);
             let used = chips().into_iter().zip(&shards.sizes);
             let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
             let columns = shards.columns(0);
@@ -131,11 +131,10 @@ fn one(
         let of = read()?.0;
         let (run, _) =
             stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
-        let used = chips()
-            .into_iter()
-            .zip(&run.logs)
-            .filter_map(|(c, log)| log.map(|_| c));
-        for (c, t) in used.zip(run.columns()) {
+        let shards = run.split(1, &mut rand::rng()).of(&program);
+        let used = chips().into_iter().zip(&shards.sizes);
+        let used: Vec<_> = used.filter_map(|(c, log)| log.map(|_| c)).collect();
+        for (c, t) in used.into_iter().zip(shards.columns(0)) {
             c.check(&t)
                 .map_err(|e| format!("a row that doesn't fit: {name} {e}"))?;
         }

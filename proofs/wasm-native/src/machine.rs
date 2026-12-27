@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use rand::CryptoRng;
 
 use crate::{
-    lower::open::Listed,
+    lower::open::{Head, Listed},
     used::{self, Opened},
     bus::Boundary,
     chip::{Chip, Columns, Lin},
@@ -2485,18 +2485,23 @@ impl Spaces for Program {
     fn listed_by(&self, state: &State) -> Result<Listed, Stop> {
         let cells = state.m.all();
         let touched: Vec<u64> = cells.iter().filter(|(_, c)| c.time > 0).map(|(at, _)| *at).collect();
-        let each = self.units().into_iter().zip(&state.reads).zip(self.files.iter());
-        let mut used: Vec<_> = each
-            .map(|((unit, reads), file)| {
+        let mut units = self.units().into_iter().zip(&state.reads).peekable();
+        // Those that nothing can begin have a file without lines, and no place
+        let mut places = vec![];
+        let mut used = vec![];
+        for (n, file) in self.files.iter().enumerate() {
+            let none = Head::len(file).and_then(|n| Head::read(&file[..n * used::CHUNK])).is_ok_and(|h| h.lines == 0);
+            used.push(vec![]);
+            if let Some((unit, reads)) = units.next_if(|_| !none) {
                 let read = |line: u64| reads[(line - unit.first_line()) as usize] > 0;
-                used::chunks_of(file, &unit.place(), read, &touched)
-            })
-            .collect();
+                used[n] = used::chunks_of(file, &unit.place(), read, &touched);
+                places.push((n, unit.place()));
+            }
+        }
         if let (Some(Lie::LeftOut(chunk)), Some(first)) = (state.m.lie, used.get_mut(1)) {
             first.retain(|u| u.chunk != chunk);
         }
-        let units = self.units().into_iter().zip(self.files.iter()).zip(&used);
-        let opened = units.map(|((unit, file), used)| Ok((Opened::of(file, used)?, unit.place())));
+        let opened = places.into_iter().map(|(n, place)| Ok((Opened::of(&self.files[n], &used[n])?, place)));
         let opened = opened.collect::<Result<Vec<_>, _>>();
         let listed = opened.and_then(|files| used::listed(&files, used.clone()));
         listed.map_err(|_| Stop::Trap("a file that isn't the program's".into()))

@@ -5,9 +5,11 @@
 //!   listed are cut out of the chain of cells, and no run can have them, whatever it says of their value.
 
 use crate::{
-    content::{self, CHUNK, Missing},
+    content::{self, Missing},
     lower::open::{Broken, Cells, Head, Kind, Lines, Listed, Place, Used},
 };
+
+pub use crate::content::CHUNK;
 
 /// Why a proof isn't taken, or nothing can be said of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

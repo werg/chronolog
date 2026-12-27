@@ -131,7 +131,7 @@ fn case(name: &str) -> (Vec<u8>, Invocation) {
 /// Each of several programs has a file of its own, and lies where the heads of those before it say.
 #[test]
 fn programs_that_start_others_name_the_files_of_all() {
-    for name in ["pipe", "limits-child-memory"] {
+    for name in ["limits-child-memory", "fuel-limits"] {
         let (module, of) = case(name);
         let again = || case(name).1;
         let others: Vec<&[u8]> = of.executables.iter().map(|e| &e.module[..]).collect();
@@ -150,6 +150,20 @@ fn programs_that_start_others_name_the_files_of_all() {
         // One less, and nobody lies where the list says
         assert_eq!(verify(&files[..1], &proof, &supplied), Err(Why::Refused), "{name}");
     }
+}
+
+/// One that nothing can begin has a file without lines, and takes no number from the others.
+#[test]
+fn a_program_without_a_beginning_has_a_file_too() {
+    let module = module("(call $exit (i32.const 7))");
+    let none = wat::parse_str("(module (memory (export \"memory\") 1) (func (export \"other\")))").unwrap();
+    let refused = b"\0asm\x01\0\0\0\x7f\x01\0".to_vec();
+    let another = wat::parse_str("(module (func (export \"_start\")))").unwrap();
+    let program = opened::process(&module, &[&none, &refused, &another]).unwrap();
+    assert_eq!((program.files.len(), program.others.len()), (5, 1));
+    let proof = opened::prove(&program, &module, asked(), MOST, WORDS, rng()).unwrap();
+    let files = &program.files[1..];
+    assert_eq!(verify(files, &proof, &supply(files, &proof)), Ok(()));
 }
 
 /// The checker has the hash of the system's file and not the file: `cargo run --release --example system_open` writes it.

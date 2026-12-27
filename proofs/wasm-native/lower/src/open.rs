@@ -107,11 +107,11 @@ fn len(v: u64) -> usize {
     (64 - v.leading_zeros() as usize).div_ceil(8)
 }
 
-/// Class, a mark for fuel and two bits for what `next` takes; two bits for each slot and a mark for constants; slots; lengths of constants and these; fuel; next.
+/// Class and two bits for what `next` takes; two bits for each slot, a mark for constants and one for fuel; slots; lengths of constants and these; fuel; next.
 fn pack(i: &Inst, line: u32, own: &core::ops::Range<u32>, to: &mut Vec<u8>) {
     let mut c = i.c;
     match i.class {
-        Class::BrI | Class::BrR => c[1] = way(line, c[1] as u32 ^ i.next, own),
+        Class::BrI | Class::BrR | Class::Due => c[1] = way(line, c[1] as u32 ^ i.next, own),
         Class::Call | Class::CallR => c[0] = way(line, c[0] as u32, own),
         Class::FSum => {
             // Zero is no other way
@@ -139,8 +139,9 @@ fn pack(i: &Inst, line: u32, own: &core::ops::Range<u32>, to: &mut Vec<u8>) {
     let slots = [i.a, i.d, i.b];
     let some = (c != [0; 3]) as u8;
     let kinds = slots.map(|s| len(s as u64) as u8);
-    to.push(i.class as u8 | ((i.fuel != 0) as u8) << 5 | wide << 6);
-    to.push(kinds[0] | kinds[1] << 2 | kinds[2] << 4 | some << 6);
+    const { assert!(Class::ALL.len() <= 1 << 6) };
+    to.push(i.class as u8 | wide << 6);
+    to.push(kinds[0] | kinds[1] << 2 | kinds[2] << 4 | some << 6 | ((i.fuel != 0) as u8) << 7);
     for (s, n) in slots.iter().zip(kinds) {
         to.extend(&s.to_le_bytes()[..n as usize]);
     }
@@ -173,7 +174,7 @@ impl<'a> Bytes<'a> {
     }
     fn line(&mut self, line: u32) -> Read<Inst> {
         let [head, kinds] = [self.number(1)?, self.number(1)?];
-        let class = *Class::ALL.get(head as usize & 31).ok_or(Broken)?;
+        let class = *Class::ALL.get(head as usize & 63).ok_or(Broken)?;
         let mut slots = [0; 3];
         for (i, s) in slots.iter_mut().enumerate() {
             *s = self.number(kinds as usize >> (2 * i) & 3)? as u32;
@@ -185,7 +186,7 @@ impl<'a> Bytes<'a> {
                 *c = self.number(n >> (4 * i) & 15)?;
             }
         }
-        let fuel = if head >> 5 & 1 == 1 {
+        let fuel = if kinds >> 7 == 1 {
             self.number(1)?
         } else {
             0
@@ -195,7 +196,7 @@ impl<'a> Bytes<'a> {
             n => led(line, self.number([0, 1, 2, 4][n as usize])?)?,
         };
         match class {
-            Class::BrI | Class::BrR => c[1] = (led(line, c[1])? ^ next) as u64,
+            Class::BrI | Class::BrR | Class::Due => c[1] = (led(line, c[1])? ^ next) as u64,
             Class::Call | Class::CallR => c[0] = led(line, c[0])? as u64,
             Class::FSum if c[1] != 0 => {
                 let other = led(line, c[1] - 1)? ^ next;
