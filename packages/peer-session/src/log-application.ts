@@ -48,6 +48,7 @@ import type { OutboxAckResult, OutboxCourierResult } from './outbox-courier.js'
 import { hasPendingOutbox } from './outbox-pending.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import type { DeviceActsDesk } from './device-acts.js'
+import type { PrivateStep, PrivateStepMade } from './private-steps.js'
 import { takenOver, type ConfirmNeeds, type TakenOver } from './device-confirm.js'
 import { askedFor, letIn, signersWaiting, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
 import type { Approver } from './log-approver.js'
@@ -1527,6 +1528,7 @@ class ChangeRefused extends Error {
 const devices = () => import(/*! @chronolog-lazy */ './device-acts.js')
 const sharedBranches = () => import(/*! @chronolog-lazy */ './shared-branch.js')
 const deviceNumbersFile = () => import(/*! @chronolog-lazy */ './device-number.js')
+const privateSteps = () => import(/*! @chronolog-lazy */ './private-steps.js')
 
 export class LogApplicationSession {
   readonly session: LogSession
@@ -2807,6 +2809,15 @@ export class LogApplicationSession {
     await writeBytesMany(this.#store, this.#operationIndexes(own.operationId, record))
     this.#publicationDue()
     return authored.factId
+  }
+
+  /**
+   * A step of a topic whose state only its owner can read (`chronolog/private-state`, docs/PRIVATE_STATE.md): runs the topic's program here, and answers once
+   * the write that shows what it says is stored. The proof is made meanwhile, on `derive.runLane` if there is one, and moves the state when it is there (`proven`).
+   */
+  async privateStep(step: PrivateStep): Promise<PrivateStepMade> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    return (await privateSteps()).privateStep(this, this.#openOptions.derive?.runLane, step)
   }
 
   /**

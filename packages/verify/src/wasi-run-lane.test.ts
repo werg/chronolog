@@ -78,6 +78,7 @@ async function fixture(context: TestContext, onStart?: () => void) {
     return { ...endpoint, terminate: () => { terminated++; return endpoint.terminate() } }
   })
   const counted: typeof node = {
+    prove: (asked, signal) => node.prove(asked, signal),
     run: (job, signal) => {
       started++
       const result = node.run(job, signal)

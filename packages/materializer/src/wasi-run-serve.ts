@@ -94,6 +94,12 @@ export function serveWasiRunWorker(port: ReducerWorkerPort, workers?: ProcessWor
   let tail = Promise.resolve()
   port.onMessage(raw => {
     const message = raw as ToRunWorker
+    if (message.t === 'prove') {
+      void import('./wasm-native-prover.js').then(({ proveWasmNative }) => proveWasmNative(message.asked)).then(
+        value => { port.postMessage({ t: 'proved', value } satisfies FromRunWorker) },
+        (error: unknown) => { port.postMessage({ t: 'proved', error: toWireError(error) } satisfies FromRunWorker) })
+      return
+    }
     if (message.t !== 'run') {
       const resolve = pending.get(message.rid)
       pending.delete(message.rid)

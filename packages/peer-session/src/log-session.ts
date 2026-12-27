@@ -1622,10 +1622,12 @@ export class LogSession {
     const tried = new Set<string>()
     for (;;) {
       try { return await work() } catch (err) {
-        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly treeRoot?: unknown; readonly nodes?: unknown } : {}
+        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly within?: unknown; readonly nodes?: unknown } : {}
+        // What is read of a larger tree comes with all of it, in one round trip
+        const within = rec.code === 'MISSING_DEPENDENCY' && typeof rec.within === 'string' ? rec.within : null
         // Nodes read alone (a run's package roots) come alone, in one round trip
         const alone = (err instanceof FoldInterruptedError ? err.nodes
-          : rec.code === 'MISSING_DEPENDENCY' && Array.isArray(rec.nodes) ? rec.nodes as readonly string[] : []).filter(h => !tried.has(`alone:${h}`))
+          : rec.code === 'MISSING_DEPENDENCY' && Array.isArray(rec.nodes) && (within === null || tried.has(within)) ? rec.nodes as readonly string[] : []).filter(h => !tried.has(`alone:${h}`))
         if (alone.length > 0 && tried.size < 4096) {
           // Under their own keys: a later read of such a package whole still fetches its tree
           for (const h of alone) tried.add(`alone:${h}`)
@@ -1633,7 +1635,7 @@ export class LogSession {
           continue
         }
         const missing = err instanceof FoldInterruptedError && err.reason === 'missing-content' ? [...err.missing, ...err.trees]
-          : rec.code === 'MISSING_DEPENDENCY' && typeof rec.hash === 'string' ? [typeof rec.treeRoot === 'string' ? rec.treeRoot : rec.hash] : []
+          : rec.code === 'MISSING_DEPENDENCY' && typeof rec.hash === 'string' ? [within ?? rec.hash] : []
         const fresh = missing.filter(h => !tried.has(h))
         if (fresh.length === 0 || tried.size >= 4096) throw err
         for (const h of fresh) tried.add(h)

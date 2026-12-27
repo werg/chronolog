@@ -4,8 +4,8 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, type RunField, stateRun, utf8 } from '@chronolog/canonical'
-import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
+import { bytesToBase64, bytesToHex, hexToBytes, PROCESS_RULES, type RunField, stateRun, utf8 } from '@chronolog/canonical'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
 import { FuelMeter } from './fuel.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
@@ -13,6 +13,9 @@ import { type Case, FIXTURES, runScenario, type Scenario, scenarioStore } from '
 import {
   adoptWasiProcessProof, putWasiProcessProof, verifyWasiProcessProof, verifyWasiProcessReceipt, type VerifyWasiProcessProofOptions, wasiProcessProofBundle, type WasiProcessProof, type WasiProcessRun,
 } from './wasi-process-proof.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { runWasiProcessForProof } from './wasi-process-run.js'
+import { proveWasmNative, wasmNativeAsk } from './wasm-native-prover.js'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { ZK_VERIFY_BUDGET } from './wasi-process-verifier.js'
 
@@ -155,4 +158,47 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     await expect(verifyWasiProcessReceipt({ receipt: receipt.slice(0, 1000), journal: run, module: program }, { profile: 'risc0-wasi/v1' })).rejects.toThrow('WASI_PROCESS_PROOF_IMAGE_INVALID')
     await expect(verifyWasiProcessReceipt({ receipt, journal: run, module: new Uint8Array(2 * 1024 * 1024 + 1) }, check)).rejects.toThrow('WASI_PROCESS_PROOF_ALLOCATION_FAILED')
   }, 120_000)
+
+  it("are made by a session's prover, which refuses a private run that is too large before it proves anything", async () => {
+    const name = 'private-notes', run = await runScenario(scenario(name)), ask = wasmNativeAsk(run, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name).module}`)))
+    await expect(proveWasmNative(ask, 2 ** 22)).rejects.toThrow('WASM_NATIVE_TOO_LARGE')
+  }, 120_000)
+
+  it('are checked by `zk` for a program inside, which gets no other answer than a device', async () => {
+    const run = await runScenario(scenario('private-balance')), place = bytesToHex(run.fields.place), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash), zk = await put(new Uint8Array(readFileSync(new URL('../assets/wasi-process-zk.wasm', import.meta.url))))
+    const ask = async (bundle: unknown, ...args: string[]): Promise<{ exitCode?: number; stdout?: string; stderr?: string }> => (await executeWasiProcV3({
+      cas, partition: 'public', context: {}, inputs: { args: ['zk', 'verify', '-', ...args], timeMs: 0, intentId: 'zk', stdin: JSON.stringify(bundle) },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: zk, maxFuel: 500_000_000, maxMemoryBytes: 64 * 1024 * 1024 },
+    })).output as object
+    const open = ['program', 'args', 'outcome', 'stdout'] as const, known = await certified('private-balance-hidden-run', run, { cas, open }), good = await wasiProcessProofBundle(cas, known.proof)
+    // The run that asked has no proof of its own yet: its name would have to say what it was told, and by which checker
+    const own = { cas, partition: 'public' as const, context: {}, inputs: { args: ['zk', 'verify', '-', '--place', place], timeMs: 0, intentId: 'zk', stdin: JSON.stringify(good) } }
+    await expect(runWasiProcessForProof({ ...own, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: zk, maxFuel: 500_000_000, maxMemoryBytes: 64 * 1024 * 1024 } }))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
+    const yes = await ask(good, '--place', place, '--json')
+    expect(yes.stderr).toBe('')
+    expect(JSON.parse(yes.stdout!)).toMatchObject({ run: bytesToHex(run.stated.run), place, opened: { program: run.module, rules: PROCESS_RULES, outcome: { code: 0, end: 'exit' } } })
+    expect((await ask(good)).stderr).toContain('pass --place')
+    expect((await ask(good, '--place', `${place}00`)).stderr).toContain('for something else')
+
+    /** The same certificate with something in it exchanged. */
+    const bundled = async (o: object, more: Record<string, string> = {}) => ({ certificate: { ...known.proof, proof: { ...known.proof.proof, ...o } }, blobs: { ...good.blobs, ...more } })
+    const { receipt } = fixture('private-balance-hidden-run'), blob = async (bytes: Uint8Array) => ({ [await put(bytes)]: bytesToBase64(bytes) })
+    for (const [what, bytes] of [['a changed byte', changed(receipt, receipt.length >> 1)], ['another run\'s', fixture('private-balance-public').receipt], ['one that ends early', receipt.slice(0, -1)], ['none', utf8('x')]] as const) {
+      const other = await blob(bytes)
+      expect(await ask(await bundled({ receiptRef: Object.keys(other)[0] }, other), '--place', place), what).toMatchObject({ exitCode: 1, stderr: 'zk: the proof does not hold\n' })
+    }
+    // The program is the one that the run names, whatever the certificate says; and its bytes are looked at
+    const notes = new Uint8Array(readFileSync(`${FIXTURES}/${scenario('private-notes').module}`))
+    expect((await ask(await bundled({ image: await put(notes) }, await blob(notes)), '--place', place)).exitCode).toBe(0)
+    expect((await ask(await bundled({}, { [run.module]: bytesToBase64(notes) }), '--place', place)).stderr).toContain('does not match its bytes')
+    const closed = await certified('private-balance-hidden-run', run, { cas, open: ['outcome'] }).catch((error: unknown) => String(error))
+    expect(closed).toContain('WASI_PROCESS_IMAGE_MISMATCH')
+
+    const secret = await certified('private-balance-hidden-program', run, { cas, open: ['outcome'] }), hidden = await wasiProcessProofBundle(cas, secret.proof), commitment = fixture('private-balance-hidden-program').program!
+    expect((await ask(hidden, '--place', place)).stderr).toContain(`pass --trust ${commitment}`)
+    expect((await ask(hidden, '--place', place, '--trust', '00'.repeat(32))).stderr).toContain('pass --trust')
+    expect((await ask(hidden, '--place', place, '--trust', commitment)).exitCode).toBe(0)
+  }, 240_000)
 })

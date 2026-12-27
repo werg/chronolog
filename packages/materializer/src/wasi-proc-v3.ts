@@ -33,6 +33,7 @@ import {
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
+import type { WasiProcessProofProfile } from './wasi-process-verifier.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
@@ -520,7 +521,6 @@ async function storePureWasiProcV3Memo(drvHash: string, result: WasiProcV3RunRes
 /** Tests: forget every compiled module (the next run compiles its modules again). */
 export function clearCompiledWasiProcV3Modules(): void {
   compiledV3Cache.clear()
-  compiledV3Bytes = 0
   ownV3Cache.clear()
   compiledSideCache.clear()
   takenV3Cache.clear()
@@ -590,12 +590,14 @@ const sizeOf = ({ bytes, pausingSource }: ProgramBytes): number => bytes.byteLen
 
 /**
  * Up to `limit` bytes of programs, the least recently used let go first; the last one stays however
- * large it is. What it holds changes how long a run takes, never what it does.
+ * large it is. Of the largest no more than half the limit counts: one that has no room beside the
+ * others (Bun's, 400 MB) would push them out, and be pushed out by the next of them, each time it is
+ * started. What it holds changes how long a run takes, never what it does.
  */
 export class ProgramCache<V extends ProgramBytes> {
   readonly #kept = new Map<string, V>()
   #bytes = 0
-  constructor(private readonly limit: number) {}
+  constructor(private readonly limit: () => number) {}
 
   get(key: string): V | undefined {
     const hit = this.#kept.get(key)
@@ -616,8 +618,11 @@ export class ProgramCache<V extends ProgramBytes> {
     this.#bytes += sizeOf(value) - (before === undefined ? 0 : sizeOf(before))
     this.#kept.delete(key)
     this.#kept.set(key, value)
+    const limit = this.limit()
     for (const [oldest, program] of this.#kept) {
-      if (this.#bytes <= this.limit || oldest === key) return
+      if (this.#bytes <= limit || oldest === key) return
+      const largest = Math.max(...[...this.#kept.values()].map(sizeOf))
+      if (this.#bytes - Math.max(0, largest - limit / 2) <= limit) return
       this.#kept.delete(oldest)
       this.#bytes -= sizeOf(program)
     }
@@ -672,29 +677,12 @@ const COMPILE_IN_PLACE_BYTES = 16 * 1024 * 1024
 // source builds, whoever vouches for what. A build a run took (its own kept one, a claimed or a
 // pinned one) is cached apart, by its stored root, so a run is given it only when its own builds
 // name it again.
-const compiledV3Cache = new Map<string, CompiledV3Module>()
-let compiledV3Bytes = 0
+const compiledV3Cache = new ProgramCache<CompiledV3Module>(() => Math.max(32 * 1024 * 1024, Math.floor(keptProgramBytes() / 2)))
 /** The programs runs built themselves: apart, so that a hundred small ones do not push out the tools. */
-const ownV3Cache = new ProgramCache<CompiledV3Module>(256 * 1024 * 1024)
+const ownV3Cache = new ProgramCache<CompiledV3Module>(() => 256 * 1024 * 1024)
 const compiledSideCache = new Map<string, OpenLibrary>()
 const takenV3Cache = new Map<string, CompiledV3Module>()
 const takenSideCache = new Map<string, OpenLibrary>()
-
-function cacheSetV3(key: string, mod: CompiledV3Module): void {
-  const prev = compiledV3Cache.get(key)
-  if (prev !== undefined) {
-    compiledV3Bytes -= sizeOf(prev)
-    compiledV3Cache.delete(key)
-  }
-  compiledV3Cache.set(key, mod)
-  compiledV3Bytes += sizeOf(mod)
-  const budget = Math.max(32 * 1024 * 1024, Math.floor(keptProgramBytes() / 2))
-  while (compiledV3Cache.size > 1 && compiledV3Bytes > budget) {
-    const oldestKey = compiledV3Cache.keys().next().value!
-    compiledV3Bytes -= sizeOf(compiledV3Cache.get(oldestKey)!)
-    compiledV3Cache.delete(oldestKey)
-  }
-}
 
 function cacheSet<V>(cache: Map<string, V>, key: string, value: V, limit = MAX_COMPILED_CACHE): void {
   if (cache.size >= limit && !cache.has(key)) cache.delete(cache.keys().next().value!)
@@ -1068,13 +1056,8 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
   const fits = (mod: CompiledV3Module | undefined): mod is CompiledV3Module => mod !== undefined &&
     (mod.dynamic || mod.runsWhole === true || (use === 'plain' ? mod.stoppable === undefined : (use === 'child' || mod.coop) === (mod.stoppable !== undefined)))
   if (own || program.held()) for (const key of use === 'child' ? [stoppingKey, plainKey] : [plainKey, stoppingKey]) {
-    const hit = own ? ownV3Cache.get(key) : compiledV3Cache.get(key)
-    if (!fits(hit)) continue
-    if (!own) {
-      compiledV3Cache.delete(key)
-      compiledV3Cache.set(key, hit)
-    }
-    return hit
+    const hit = (own ? ownV3Cache : compiledV3Cache).get(key)
+    if (fits(hit)) return hit
   }
   // A build kept beyond one run is taken instead of lowering and metering the source again.
   if (!own) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : use === 'plain' ? [ANY_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
@@ -1098,7 +1081,7 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
   if (own) ownV3Cache.set(key, mod)
   else {
     builds?.made(wasiProcV3BuildKey(source, { maxMemoryBytes, lowering }), build.bytes)
-    cacheSetV3(key, mod)
+    compiledV3Cache.set(key, mod)
   }
   return mod
 }
@@ -2263,7 +2246,7 @@ export interface WasiProcV3Observer {
   /** Optional import wrapper (used by process-proof capture to guard unprovable imports on scheduled runs too). */
   readonly wrapImports?: (imports: WebAssembly.Imports, isRoot: boolean) => WebAssembly.Imports
   /** A proof that the run checked itself (`chronolog_proc.zk_verify`), and what it was told: 1 that it holds. */
-  readonly proofChecked?: (proof: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
+  readonly proofChecked?: (proof: { readonly profile: WasiProcessProofProfile; readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
   /** The store that the run's files are read from, those of its packages and of the drive, in place of the run's own. */
   readonly filesFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
   /** Remaining fuel of the run right before conclusion (used by process-proof capture). */
@@ -4584,7 +4567,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             return loadWasiFault(cas, error, readPart, hydrated, options.fetchMissing).catch(() => false).then(loaded => {
               // Why it could not be loaded is this device's matter and never the program's: the loop meets the failure itself
               if (!loaded) throw error
-              void faults.after(error)
+              void faults.after(error, true)
               perfCount('wasi-proc-v3.fault-pause')
             })
           },

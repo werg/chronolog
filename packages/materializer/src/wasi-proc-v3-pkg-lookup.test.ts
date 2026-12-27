@@ -8,8 +8,8 @@ import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FOR
 // A lookup in a mounted package loads what the lookup needs (docs/WASI_PROCESSES.md): CPython
 // resolves `sys.executable` (a stat of /pkg/python3/bin/python3.wasm) before it imports a line of
 // its library, and that stat once loaded the whole python3 package (its 9 MB executable, its C
-// headers and its library) on a cold device. Now it loads the executable's root node, a read of the
-// library loads the library, and nothing else of the package is fetched.
+// headers and its library) on a cold device. Now it loads the executable's root node, a read of a
+// file of the library loads that file, and nothing else of the package is fetched.
 
 const BIG = CAS_BLOB_CHUNK_BYTES * 4 + 123
 
@@ -56,12 +56,13 @@ function countingStore(inner: BytesStore): { store: BytesStore; reads: Map<strin
 }
 
 describe('wasi-proc-v3: a lookup in a mounted package', () => {
-  it('stats a package file by its root node alone and reads the library whole, never the rest of the package', async () => {
+  it('stats a package file by its root node alone and reads a file of the library, never the rest of the package', async () => {
     clearPureWasiProcV3Memo()
     const backing = new MemoryBytesStore()
     const writer = new ContentAddressedStore({ store: backing, compression: 'none' })
     const big = new Uint8Array(BIG).map((_, i) => (Math.imul(i, 2654435761) >>> 24) ^ (i >>> 16))
-    const lib = await putTreeDag(writer, { 'x.py': utf8('print("hi")\n') }, 'public')
+    const lib = await putTreeDag(writer, { 'x.py': utf8('print("hi")\n'), 'data/icu.dat': big.slice(1) }, 'public')
+    const icu = lib.tree.entries['data/icu.dat']!.slice('cas:sha256-'.length), unread = await writer.reachable([icu])
     const pkg = await putPackageDag(writer, {
       runtime: 'wasi-proc-v3',
       files: { 'bin/big.wasm': big, 'include/a.h': utf8('#define A 1\n'.repeat(400)) },
@@ -88,7 +89,8 @@ describe('wasi-proc-v3: a lookup in a mounted package', () => {
     const fetched = [...reads].filter(([hash]) => packageNodes.has(hash))
     // The package's root, the executable's root, the library's index and x.py: nothing more
     expect(fetched.map(([hash]) => hash).sort()).toEqual([pkg.hash, bigRoot, lib.hash, ...[...packageNodes].filter(h =>
-      h !== pkg.hash && h !== lib.hash && !bigNodes.has(h) && h !== header)].sort())
+      h !== pkg.hash && h !== lib.hash && !bigNodes.has(h) && !unread.has(h) && h !== header)].sort())
+    expect([...unread].filter(hash => reads.has(hash))).toEqual([])
     expect(reads.has(header)).toBe(false)
     expect([...bigNodes].filter(hash => hash !== bigRoot && reads.has(hash))).toEqual([])
     expect(fetched.reduce((n, [, bytes]) => n + bytes, 0)).toBeLessThan(CAS_BLOB_CHUNK_BYTES / 4)
