@@ -3,7 +3,7 @@
 "This program, given this, did that" is said in many places: a derivation and its claim, the journal of a public process proof and that of a sealed one, the answers of programs that check other runs, and a batch program's verdict. Each has its own fields, its own encoding, and its own words for what stands behind it. This is the one statement that takes their place.
 
 Status: processes go by it everywhere. The form is in Rust (`rust/core/run-statement`) and TypeScript (`@chronolog/canonical`), and RISC Zero, SP1 and the prototype of Wasm-native proofs
-([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)) give a run the same name. So do the programs that check other runs. **The log's derivations and claims still go by an older one**; the last section says what is left. What a process
+([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)) give a run the same name. So do the programs that check other runs. Batch programs, contracts and reducers have no such name yet; the last section says what is left. What a process
 puts into each field is in [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md#the-statement).
 
 ## The form
@@ -54,5 +54,6 @@ Nothing takes the place of another by itself. Who asks for `proven` gets a proof
 1. Done: the form, and Wasm-native proofs that show it.
 2. Done: the processes' rules (`proofs/wasi/core`), the runtime's statement and both older proof systems, and the programs that check other runs (`run-axioms`, `private-history`, `root-follows`, `kept-code`,
    `bound-code`, `private-state`).
-3. The log. Done: members speak by commands alone, and the signed attestation beside the log is gone ([claims](DERIVATIONS.md#claims)). Still to do: a claim names the question and the answer of a run.
-4. Steps of batch programs, contracts and reducers: the entry is `input`, what they read is `reads`, the new root is `state`.
+3. Done: the log. Members speak by commands alone, and the signed attestation beside the log is gone ([claims](DERIVATIONS.md#claims)). A claim has no field for the run's name. Its derivation is the question,
+   its read set and output are the answer, and a proof offered for that derivation is held against these. They are roots, so whoever takes a claim can fetch what it names; a name alone would not give them that.
+4. Steps of batch programs, contracts and reducers: the entry is `input`, what they read is `reads`, the new root is `state`. This comes with the first prover of such steps. Until then nobody would check the name, and replicas compare roots.
