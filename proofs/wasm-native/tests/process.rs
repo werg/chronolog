@@ -85,6 +85,17 @@ fn holds(program: &Program, run: &Run, hiding: bool) -> bool {
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     system.verify(&[], &boundary, &proof).is_ok()
 }
+/// Whether the verifier that everybody uses takes a proof of these rows, open and hiding. `None`: the prover gets none out of them, as where a row by itself is wrong.
+fn accepted(program: &Program, run: &Run) -> [Option<bool>; 2] {
+    let program = Program { pinned: true, ..program.clone() };
+    let name = lower::output(&run.shown, 0).try_into().unwrap();
+    [true, false].map(|open| {
+        let make = || stated::prove_run(&program, run, open, 1 << 24, rng());
+        let shards = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok()?.ok()?;
+        let proof = stated::Proof { run: name, program: None, shards };
+        Some(stated::verify(&program, &proof).is_ok())
+    })
+}
 fn change(program: &Program, change: impl Fn(&mut Unit)) -> Program {
     let mut other = program.clone();
     change(other.guest.as_mut().unwrap());
@@ -309,9 +320,12 @@ fn a_child_begins_as_its_parent_was() {
     assert!(sound(&program, &honest));
     let name = |run: &Run| lower::output(&run.shown, 0);
     assert_eq!(name(&honest), theirs.stated.names.run);
-    for hiding in [false, true] {
-        assert!(holds(&program, &honest, hiding));
-    }
+    assert_eq!(accepted(&program, &honest), [Some(true); 2]);
+    let refused = |run: &Run, what: &str| {
+        let got = accepted(&program, run);
+        println!("{what}: {got:?}");
+        assert!(got.iter().all(|a| *a != Some(true)), "{what}");
+    };
     // The cell that both write, in the child's memory
     let region = |number: u64| REGIONS[3].0 ^ number << REGIONS[3].1;
     let cell = region(2) ^ 64 / 8;
@@ -322,8 +336,8 @@ fn a_child_begins_as_its_parent_was() {
         let run = program.passes(&asked, MOST, u64::MAX, Some(lie)).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
         assert_eq!(uneven(&program, &run), [stops].into(), "{lie:?}");
-        let wrong = std::panic::AssertUnwindSafe(|| holds(&program, &run, true));
-        assert!(!std::panic::catch_unwind(wrong).unwrap_or(false), "{lie:?}");
+        // Each row is right by itself, so there is a proof, and it is the verifier that refuses it
+        assert_eq!(accepted(&program, &run), [Some(false); 2], "{lie:?}");
     }
     // The columns of a row: whether it says something, and these
     const WIDTH: usize = 10;
@@ -345,6 +359,29 @@ fn a_child_begins_as_its_parent_was() {
         ("a cell that nobody has begun", changed(&|r| drop(r.drain(at..at + WIDTH)))),
     ] {
         assert!(!sound(&program, &run), "{what}");
+        refused(&run, what);
+    }
+    // Every birth is above the one before it, and what it says of that one is true
+    let bears = honest.clone().rows_of("bear").clone();
+    let width = bears.len() / 8;
+    let [at_to, at_before] = [9, width - 2];
+    // One kind after the other: the child, and the end
+    assert_eq!(bears[4 * width + at_before], bears[at_to]);
+    let changed = |change: &dyn Fn(&mut Vec<u64>)| {
+        let mut run = honest.clone();
+        change(run.rows_of("bear"));
+        run
+    };
+    let end = 4 * width;
+    for (what, run) in [
+        ("a child is left out", changed(&|r| r[end + at_before] = r[at_before])),
+        ("an end that isn't above", changed(&|r| r[end + at_before] = r[end + at_to])),
+        ("a region below those that are there", changed(&|r| r[at_to] = r[at_before])),
+        ("two that say to be the first", changed(&|r| r.extend_from_within(..width))),
+        ("a region that begins in the middle", changed(&|r| r[at_to] += 8)),
+    ] {
+        assert!(!sound(&program, &run), "{what}");
+        refused(&run, what);
     }
     // Twice, with the count of lookups to go with it
     let mut run = honest.clone();
@@ -356,11 +393,12 @@ fn a_child_begins_as_its_parent_was() {
     let last = inherited.len() - WIDTH;
     inherited[last + seen] = n;
     let bear = run.rows_of("bear");
-    let width = bear.len() / 4;
+    let width = bear.len() / 8;
     let line = bear.chunks_mut(width).find(|r| r[9] == row[to]).unwrap();
     assert_eq!(line[width - 1], n);
     line[width - 1] += 1;
     assert!(!sound(&program, &run));
+    refused(&run, "a cell that is begun twice");
 }
 
 /// What finds nobody to take it, by kind.
@@ -410,6 +448,9 @@ fn a_turn_ends_where_it_is_over() {
     for n in 0..places {
         let run = program.passes(&request, MOST, u64::MAX, Some(Lie::Turn(n))).unwrap();
         assert_eq!(uneven(&program, &run), [STATE].into(), "place {n}");
+        if [0, places - 1].contains(&n) {
+            assert_eq!(accepted(&program, &run), [Some(false); 2], "place {n}");
+        }
         others += (name(&run) != name(&honest)) as usize;
     }
     println!("{others} of them give another name");

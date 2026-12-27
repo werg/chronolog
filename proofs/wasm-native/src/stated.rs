@@ -481,8 +481,8 @@ pub fn run(
     Ok((run, name, known_by))
 }
 
-/// `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
-fn prove_run(
+/// Proves these rows, whatever they are: [`verify`] says whether they are a run. `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
+pub fn prove_run(
     program: &Program,
     run: &Run,
     open: bool,

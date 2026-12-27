@@ -102,6 +102,9 @@ pub const REGIONS: [(u64, u32); 4] = [
     (memory_of(0), WINDOW + 1 - 3),
 ];
 
+/// Nobody has the last two numbers. The very last one is the end of the line of births, and the one before is what it begins as.
+pub const LAST_NUMBERS: [u64; 2] = [NUMBERS - 2, NUMBERS - 1];
+
 /// The first cell of the memory that a frame's word names.
 pub const fn memory_of(who: u64) -> u64 {
     let number = (who & MEMORY_MASK) >> MEMORY;

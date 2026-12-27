@@ -18,7 +18,7 @@ use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{ASKED, Border, Ended, Space, CALL, FUEL_BIT, MEMORY, MOST_ARGUMENTS, NUMBERS, OWNER, OWNER_MASK};
+use chronolog_wasm_lower::program::{ASKED, Border, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, MEMORY, MOST_ARGUMENTS, OWNER, OWNER_MASK};
 use runtime::{bear, bytes, enter, give, must, no, number, room, say, see};
 
 const PAGE_SIZE: u64 = 65_536;
@@ -193,7 +193,7 @@ fn born(from: u32, first: bool) -> u32 {
         LAST += 1;
         LAST
     };
-    must((number as u64) < NUMBERS);
+    must((number as u64) < LAST_NUMBERS[0]);
     // Times before the run are as many as there are numbers, so each has one that nobody else reads at
     bear(from, number, first.then_some(number));
     number
@@ -426,5 +426,8 @@ pub extern "C" fn _start() {
     };
     // What the reference has no result for has no proof
     let Ok(finished) = finished else { no() };
+    // Births come in the order of their numbers, and this says that there are no more
+    let [from, to] = LAST_NUMBERS;
+    bear(from as u32, to as u32, None);
     say(finished.stated.names.run.to_vec());
 }
