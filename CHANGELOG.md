@@ -27,6 +27,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Programs can watch files** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#watching-files)): `watch_open`, `watch_add` and `watch_remove` are Linux's inotify, for what the job's own programs do and for what others do to the drive. A job that waits for that says in its record what it watches (`watching`) and is woken when the drive changes there. Nothing polls, and a recursive watcher costs nothing for directories in which nothing changed.
 - **What has changed on a drive since then** is a query of `chronolog/vfs`: `changed { since, paths, limit }` compares two trees by the nodes that differ. A program can do the same with `changedKeys(from, to, { start, end, limit })` of `chronolog:prolly`, whose pinned ID is another one with it.
 - A process with a terminal has `COLORTERM=truecolor`.
+- **Ctrl-V and Ctrl-R at a terminal**: the next character stands for itself (a newline too, which then ends no line), and the line is shown again. A new terminal has `VREPRINT`, `VDISCARD` and `VLNEXT` set, as on Linux.
 - `proc_ids` gives a process whose parent has ended the parent 0 in the same step already, and not only from the next on.
 - **A write goes out before its programs run**, to its peers and to the service, and always in the same way. It used to be held until its run had ended here, ran again whenever
   somebody else wrote meanwhile, and could get lost with the tab. What it came to follows in an entry of its own (docs/DERIVATIONS.md).

@@ -29,16 +29,16 @@ export const OPOST = 0x1, ONLCR = 0x4, OCRNL = 0x8
 export const ISIG = 0x1, ICANON = 0x2, ECHO = 0x8, ECHOE = 0x10, ECHOK = 0x20, ECHONL = 0x40
 export const NOFLSH = 0x80, TOSTOP = 0x100, ECHOCTL = 0x200, ECHOKE = 0x800, IEXTEN = 0x8000
 export const VINTR = 0, VQUIT = 1, VERASE = 2, VKILL = 3, VEOF = 4, VTIME = 5, VMIN = 6
-export const VSTART = 8, VSTOP = 9, VSUSP = 10, VEOL = 11, VWERASE = 14, VEOL2 = 16
+export const VSTART = 8, VSTOP = 9, VSUSP = 10, VEOL = 11, VREPRINT = 12, VDISCARD = 13, VWERASE = 14, VLNEXT = 15, VEOL2 = 16
 const B38400 = 0xf, CS8 = 0x30, CREAD = 0x80
 const SIGINT = 2, SIGQUIT = 3, SIGTSTP = 20
 const MAX_CANON = 4095
 
-/** The mode a fresh Linux tty starts in (`stty sane`). */
+/** The mode a fresh Linux tty starts in (`stty sane`). There `VDISCARD` does nothing, either. */
 export function cookedTermios(): Termios {
   const cc = new Array<number>(NCCS).fill(0)
   Object.assign(cc, { [VINTR]: 3, [VQUIT]: 0x1c, [VERASE]: 0x7f, [VKILL]: 0x15, [VEOF]: 4, [VMIN]: 1,
-    [VSTART]: 0x11, [VSTOP]: 0x13, [VSUSP]: 0x1a, [VWERASE]: 0x17 })
+    [VSTART]: 0x11, [VSTOP]: 0x13, [VSUSP]: 0x1a, [VREPRINT]: 0x12, [VDISCARD]: 0x0f, [VWERASE]: 0x17, [VLNEXT]: 0x16 })
   return { iflag: ICRNL | IXON, oflag: OPOST | ONLCR, cflag: B38400 | CS8 | CREAD,
     lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN, cc }
 }
@@ -87,6 +87,14 @@ export function postOutput(t: Termios, bytes: Uint8Array): Uint8Array {
   return Uint8Array.from(out)
 }
 
+/** What has been typed of a canonical line that is not whole. */
+export interface PendingLine {
+  readonly line: Uint8Array
+  /** Offsets of the characters in it that would end a line, had they not been typed after VLNEXT. */
+  readonly literals: readonly number[]
+  /** VLNEXT came last: the next character stands for itself. */
+  readonly next: boolean
+}
 export interface DisciplineResult {
   /** Bytes that become readable, in order. */
   readonly readable: Uint8Array
@@ -94,8 +102,9 @@ export interface DisciplineResult {
   readonly eofs: readonly number[]
   /** Offsets into `readable` where VEOF ended a line without a newline. */
   readonly breaks: readonly number[]
-  /** The unfinished canonical line. */
-  readonly line: Uint8Array
+  /** Offsets into `readable` of characters that would end a line, but stand for themselves. */
+  readonly literals: readonly number[]
+  readonly pending: PendingLine
   /** Terminal output produced by echo, after output processing. */
   readonly echo: Uint8Array
   readonly signals: readonly number[]
@@ -106,15 +115,18 @@ export interface DisciplineResult {
 const isControl = (c: number) => c < 32 || c === 127
 const enabled = (t: Termios, index: number, c: number) => t.cc[index] !== 0 && t.cc[index] === c
 
+const endsLine = (t: Termios, c: number): boolean => c === 10 || enabled(t, VEOL, c) || enabled(t, VEOL2, c)
+
 /** Apply input processing, canonical editing, echo and ISIG to newly arrived terminal input. */
-export function discipline(t: Termios, pending: Uint8Array, input: Uint8Array): DisciplineResult {
+export function discipline(t: Termios, pending: PendingLine, input: Uint8Array): DisciplineResult {
   const readable: number[] = [], eofs: number[] = [], breaks: number[] = [], echo: number[] = [], signals: number[] = []
-  let line = [...pending]
+  const literals: number[] = []
+  let line = [...pending.line], lineLiterals = [...pending.literals], { next } = pending
   let flush = false
   const canonical = (t.lflag & ICANON) !== 0
-  const echoChar = (c: number) => {
+  const echoChar = (c: number, literal = false) => {
     if (!(t.lflag & ECHO)) return
-    if (t.lflag & ECHOCTL && isControl(c) && c !== 9 && c !== 10 && c !== 13) echo.push(94, c === 127 ? 63 : c + 64)
+    if (t.lflag & ECHOCTL && isControl(c) && c !== 9 && (literal || (c !== 10 && c !== 13))) echo.push(94, c === 127 ? 63 : c + 64)
     else echo.push(c)
   }
   // Erase one character (a UTF-8 sequence) from the line and from the screen.
@@ -123,14 +135,33 @@ export function discipline(t: Termios, pending: Uint8Array, input: Uint8Array): 
     let start = line.length - 1
     while (start > 0 && (line[start]! & 0xc0) === 0x80) start--
     const removed = line.splice(start)
+    lineLiterals = lineLiterals.filter(at => at < start)
     if (visual && t.lflag & ECHO) {
       const width = t.lflag & ECHOCTL && removed.length === 1 && isControl(removed[0]!) && removed[0] !== 9 ? 2 : 1
       for (let i = 0; i < width; i++) echo.push(8, 32, 8)
     }
     return true
   }
+  const take = (c: number, literal: boolean): void => {
+    if (line.length === MAX_CANON) return
+    if (literal && endsLine(t, c)) lineLiterals.push(line.length)
+    line.push(c)
+    echoChar(c, literal)
+  }
+  /** The line, and `end` if a character ended it, can be read. */
+  const deliver = (...end: number[]): void => {
+    literals.push(...lineLiterals.map(at => at + readable.length))
+    readable.push(...line, ...end)
+    line = []
+    lineLiterals = []
+  }
   for (let c of input) {
     if (t.iflag & ISTRIP) c &= 0x7f
+    if (next) {
+      next = false
+      take(c, true)
+      continue
+    }
     if (c === 13) {
       if (t.iflag & IGNCR) continue
       if (t.iflag & ICRNL) c = 10
@@ -141,9 +172,8 @@ export function discipline(t: Termios, pending: Uint8Array, input: Uint8Array): 
         signals.push(signo)
         if (!(t.lflag & NOFLSH)) {
           line = []
-          readable.length = 0
-          eofs.length = 0
-          breaks.length = 0
+          lineLiterals = []
+          for (const kept of [readable, literals, eofs, breaks]) kept.length = 0
           flush = true
         }
         echoChar(c)
@@ -165,36 +195,44 @@ export function discipline(t: Termios, pending: Uint8Array, input: Uint8Array): 
         if (t.lflag & ECHOKE) while (eraseOne(true));
         else {
           line = []
+          lineLiterals = []
           echoChar(c)
           if (t.lflag & ECHOK) echo.push(10)
         }
         continue
       }
+      if (t.lflag & IEXTEN && enabled(t, VLNEXT, c)) {
+        next = true
+        // The next character is shown over this one
+        if (t.lflag & ECHO && t.lflag & ECHOCTL) echo.push(94, 8)
+        continue
+      }
+      if (t.lflag & IEXTEN && t.lflag & ECHO && enabled(t, VREPRINT, c)) {
+        echoChar(c)
+        echo.push(10)
+        for (const shown of line) echoChar(shown, true)
+        continue
+      }
       if (enabled(t, VEOF, c)) {
         if (!line.length) eofs.push(readable.length)
         else {
-          readable.push(...line)
+          deliver()
           breaks.push(readable.length)
         }
-        line = []
         continue
       }
-      if (c === 10 || enabled(t, VEOL, c) || enabled(t, VEOL2, c)) {
-        readable.push(...line, c)
-        line = []
+      if (endsLine(t, c)) {
+        deliver(c)
         if (t.lflag & ECHO || (c === 10 && t.lflag & ECHONL)) echo.push(c)
         continue
       }
-      if (line.length < MAX_CANON) {
-        line.push(c)
-        echoChar(c)
-      }
+      take(c, false)
       continue
     }
     readable.push(c)
     echoChar(c)
   }
-  return { readable: Uint8Array.from(readable), eofs, breaks, line: Uint8Array.from(line), echo: postOutput(t, Uint8Array.from(echo)), signals, flush }
+  return { readable: Uint8Array.from(readable), eofs, breaks, literals, pending: { line: Uint8Array.from(line), literals: lineLiterals, next }, echo: postOutput(t, Uint8Array.from(echo)), signals, flush }
 }
 
 /** Where what has been typed at a terminal waits until it is read. */
@@ -214,20 +252,25 @@ export interface StoredTerminal {
   readonly lineBase64: string
   readonly eofs: readonly number[]
   readonly breaks: readonly number[]
+  /** Those of its input and of that line, and whether VLNEXT came last (`PendingLine`): where there are any. */
+  readonly literals?: readonly number[]
+  readonly lineLiterals?: readonly number[]
+  readonly next?: true
   /** Where they are not 1. */
   readonly group?: number
   readonly session?: number
 }
 
-const NOTHING = new Uint8Array(0)
+const NOTHING: PendingLine = { line: new Uint8Array(0), literals: [], next: false }
 
 /** A terminal of a job: the one that the job itself is at, or a pseudo-terminal. */
 export class Terminal {
   #termios: Termios
-  #line: Uint8Array
+  #pending: PendingLine
   /** Where in the input an end of file lies, and where one ended a line, counted from the next byte that is read. */
   #eofs: number[]
   #breaks: number[]
+  #literals: number[]
   /** The process group in its foreground, which takes its signals. 0: none. */
   group: number
   /** The session whose terminal it is, 0: of none. */
@@ -236,18 +279,21 @@ export class Terminal {
   gone = false
 
   constructor(readonly input: TerminalInput, public cols: number, public rows: number, stored: Partial<StoredTerminal> = {}) {
-    const { termios = cookedTermios(), lineBase64 = '', eofs = [], breaks = [], group = 1, session = 1 } = stored
+    const { termios = cookedTermios(), lineBase64 = '', eofs = [], breaks = [], literals = [], lineLiterals = [], next = false, group = 1, session = 1 } = stored
     if (!validTermios(termios)) throw new Error('WASI_TERMINAL_INVALID')
     this.#termios = termios
-    this.#line = base64ToBytes(lineBase64)
+    this.#pending = { line: base64ToBytes(lineBase64), literals: lineLiterals, next }
     this.#eofs = [...eofs]
     this.#breaks = [...breaks]
+    this.#literals = [...literals]
     this.group = group
     this.session = session
   }
 
   snapshot(): StoredTerminal {
-    return { termios: this.#termios, lineBase64: bytesToBase64(this.#line), eofs: [...this.#eofs], breaks: [...this.#breaks],
+    const { line, literals, next } = this.#pending
+    return { termios: this.#termios, lineBase64: bytesToBase64(line), eofs: [...this.#eofs], breaks: [...this.#breaks],
+      ...(this.#literals.length === 0 ? {} : { literals: [...this.#literals] }), ...(literals.length === 0 ? {} : { lineLiterals: literals }), ...(next ? { next: true } : {}),
       ...(this.group === 1 ? {} : { group: this.group }), ...(this.session === 1 ? {} : { session: this.session }) }
   }
 
@@ -258,12 +304,13 @@ export class Terminal {
 
   /** What was typed goes through the line discipline: into the input what can be read now. Answers what is echoed, and the signals for the foreground. */
   arrive(bytes: Uint8Array): Pick<DisciplineResult, 'echo' | 'signals'> {
-    const { readable, eofs, breaks, line, echo, signals, flush } = discipline(this.#termios, this.#line, bytes)
+    const { readable, eofs, breaks, literals, pending, echo, signals, flush } = discipline(this.#termios, this.#pending, bytes)
     if (flush) this.#clear()
     const { length } = this.input
-    this.#line = line
+    this.#pending = pending
     this.#eofs.push(...eofs.map(at => at + length))
     this.#breaks.push(...breaks.map(at => at + length))
+    this.#literals.push(...literals.map(at => at + length))
     if (readable.length > 0) this.input.put(readable)
     if (eofs.length > 0) this.input.changed()
     return { echo, signals }
@@ -274,12 +321,13 @@ export class Terminal {
     const [end] = this.#eofs, limit = end ?? this.input.length
     if (end === 0) return { count: 0, eof: true }
     if (!this.has(ICANON)) return { count: limit, eof: false }
-    const { cc } = this.#termios, cut = this.#breaks.find(at => at <= limit), most = cut ?? limit
+    const cut = this.#breaks.find(at => at <= limit), most = cut ?? limit
+    const literals = new Set(this.#literals)
     let at = 0
     for (const chunk of this.input.chunks()) for (const c of chunk) {
       if (at >= most) break
       at++
-      if (c === 10 || (cc[VEOL] !== 0 && c === cc[VEOL]) || (cc[VEOL2] !== 0 && c === cc[VEOL2])) return { count: at, eof: false }
+      if (endsLine(this.#termios, c) && !literals.has(at - 1)) return { count: at, eof: false }
     }
     return { count: cut ?? end ?? 0, eof: false }
   }
@@ -289,18 +337,20 @@ export class Terminal {
     else if (count > 0) {
       this.#eofs = this.#eofs.map(at => at - count)
       this.#breaks = this.#breaks.map(at => at - count).filter(at => at > 0)
+      this.#literals = this.#literals.map(at => at - count).filter(at => at >= 0)
     }
   }
 
   /** Sets the mode. `flush` discards what was not read (TCSAFLUSH). */
   set(next: Termios, flush: boolean): void {
-    // Leaving canonical mode makes the unfinished line readable
-    if (this.has(ICANON) && (next.lflag & ICANON) === 0 && this.#line.length > 0) {
-      this.input.put(this.#line)
-      this.#line = NOTHING
+    // Leaving canonical mode makes the unfinished line readable, and nothing in it is told from the rest any more
+    if (this.has(ICANON) && (next.lflag & ICANON) === 0) {
+      if (this.#pending.line.length > 0) this.input.put(this.#pending.line)
+      this.#pending = NOTHING
+      this.#literals = []
     }
     this.#termios = next
-    if (flush) { this.#clear(); this.#line = NOTHING }
+    if (flush) { this.#clear(); this.#pending = NOTHING }
     this.input.changed()
   }
 
@@ -323,7 +373,7 @@ export class Terminal {
   hangUp(): void {
     this.gone = true
     this.#clear()
-    this.#line = NOTHING
+    this.#pending = NOTHING
     this.leave()
   }
 
@@ -331,5 +381,6 @@ export class Terminal {
     this.input.clear()
     this.#eofs = []
     this.#breaks = []
+    this.#literals = []
   }
 }

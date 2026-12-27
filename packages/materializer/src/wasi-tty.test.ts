@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cookedTermios, discipline, ECHO, ICANON, ISIG, NOFLSH, OPOST, rawTermios, Terminal, type StoredTerminal, type Termios,
+  cookedTermios, discipline, ECHO, ICANON, IEXTEN, ISIG, NOFLSH, OPOST, rawTermios, Terminal, type StoredTerminal, type Termios,
 } from './wasi-tty.js'
 
 const bytes = (s: string) => new TextEncoder().encode(s)
 const text = (b: Uint8Array) => new TextDecoder().decode(b)
 const run = (t: Termios, input: string, pending = '') => {
-  const r = discipline(t, bytes(pending), bytes(input))
-  return { ...r, readable: text(r.readable), line: text(r.line), echo: text(r.echo) }
+  const r = discipline(t, { line: bytes(pending), literals: [], next: false }, bytes(input))
+  return { ...r, readable: text(r.readable), line: text(r.pending.line), echo: text(r.echo) }
 }
 
 describe('chronolog-tty/v1 line discipline', () => {
@@ -24,10 +24,8 @@ describe('chronolog-tty/v1 line discipline', () => {
   })
 
   it('marks end of file on an empty line and a line break otherwise', () => {
-    expect(discipline(cooked, new Uint8Array(0), bytes('\x04'))).toMatchObject({ eofs: [0], breaks: [] })
-    const r = discipline(cooked, new Uint8Array(0), bytes('ab\x04cd'))
-    expect({ readable: text(r.readable), breaks: r.breaks, eofs: r.eofs, line: text(r.line) })
-      .toEqual({ readable: 'ab', breaks: [2], eofs: [], line: 'cd' })
+    expect(run(cooked, '\x04')).toMatchObject({ eofs: [0], breaks: [] })
+    expect(run(cooked, 'ab\x04cd')).toMatchObject({ readable: 'ab', breaks: [2], eofs: [], line: 'cd' })
   })
 
   it('turns ISIG characters into signals and flushes unread input unless NOFLSH', () => {
@@ -35,6 +33,27 @@ describe('chronolog-tty/v1 line discipline', () => {
     expect(run({ ...cooked, lflag: cooked.lflag | NOFLSH }, 'kept\n\x1c')).toMatchObject({ readable: 'kept\n', signals: [3], flush: false })
     // Without ISIG the same byte is data.
     expect(run({ ...cooked, lflag: cooked.lflag & ~ISIG }, '\x03\n')).toMatchObject({ readable: '\x03\n', signals: [] })
+  })
+
+  it('has the control characters of a new Linux terminal, of which ^O does nothing', () => {
+    expect(cooked.cc.slice(0, 17)).toEqual([3, 0x1c, 0x7f, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1a, 0, 0x12, 0x0f, 0x17, 0x16, 0])
+    expect(run(cooked, 'a\x0fb\n')).toMatchObject({ readable: 'a\x0fb\n', echo: 'a^Ob\r\n' })
+  })
+
+  it('takes the character after ^V literally', () => {
+    expect(run(cooked, 'a\x16\x03\x16\x16\x16\x7f\x16\x04b\n')).toMatchObject({ readable: 'a\x03\x16\x7f\x04b\n', signals: [], echo: 'a^\b^C^\b^V^\b^?^\b^Db\r\n' })
+    // It stays a CR, and is erased as the two characters that it is shown as
+    expect(run(cooked, '\x16\r')).toMatchObject({ readable: '', line: '\r', echo: '^\b^M' })
+    expect(run(cooked, '\x16\r\x7f')).toMatchObject({ line: '', echo: '^\b^M\b \b\b \b' })
+    // Without IEXTEN and in raw mode it is data, as is ^R
+    expect(run({ ...cooked, lflag: cooked.lflag & ~IEXTEN }, '\x16\x12\n')).toMatchObject({ readable: '\x16\x12\n' })
+    expect(run(rawTermios(), '\x16\x12')).toMatchObject({ readable: '\x16\x12', echo: '' })
+  })
+
+  it('shows the line again for ^R', () => {
+    expect(run(cooked, 'ab\x7f\x16\x03c\x12d\n')).toMatchObject({ readable: 'a\x03cd\n', echo: 'ab\b \b^\b^Cc^R\r\na^Ccd\r\n' })
+    // Where nothing is shown it is data
+    expect(run({ ...cooked, lflag: cooked.lflag & ~ECHO }, 'a\x12\n')).toMatchObject({ readable: 'a\x12\n', echo: '' })
   })
 
   it('passes raw input through unedited and without echo', () => {
@@ -75,6 +94,26 @@ describe('what a terminal keeps', () => {
       expect(at.read()).toBe('three\n')
     }
     expect(() => terminal({ termios: { ...cookedTermios(), cc: [] } })).toThrow('WASI_TERMINAL_INVALID')
+  })
+
+  it('ends no line at a newline typed after ^V, also where a checkpoint lies between the two or before the read', () => {
+    let { t, type, read, held } = terminal()
+    // Every key by itself, and a checkpoint after each
+    for (const key of 'x\ny\x16\nz\n\x16\n\x04w') {
+      type(key);
+      ({ t, type, read, held } = terminal(JSON.parse(JSON.stringify(t.snapshot())) as StoredTerminal, held()))
+    }
+    expect([read(), read(1), read(), read(), read()]).toEqual(['x\n', 'y', '\nz\n', '\n', undefined])
+    expect(t.snapshot()).not.toHaveProperty('literals')
+    // Erased, it is forgotten
+    type('\x15a\x16\n\x7f\n')
+    expect([read(), read()]).toEqual(['a\n', undefined])
+    // Raw mode knows no lines, and what it left has them again
+    type('p\x16\nq\x16')
+    t.set(rawTermios(), false)
+    type('\n')
+    t.set(cookedTermios(), false)
+    expect([read(), read()]).toEqual(['p\n', 'q\n'])
   })
 
   it('has the unfinished line for a read once it leaves canonical mode, and nothing of it after a flush', () => {
