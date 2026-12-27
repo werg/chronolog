@@ -1,62 +1,38 @@
-//! The process statement: what a receipt proves about one `wasi-proc-v3` run.
+//! The process statement: what a receipt proves about one `wasi-proc-v3` run. It is the one statement about a run (docs/RUN_STATEMENT.md, `chronolog-run-statement`), and the
+//! journal is that run's name, with the image after it by which the run could take other proofs. A public run and a hidden one differ in the salt only.
 //!
-//! Journal (`chronolog-wasi-process-run/v3`), JSON with this exact field order:
+//! What the fields hold for a process, where the form leaves that open:
 //!
-//! ```text
-//! {"format":"chronolog-wasi-process-run/v3","profile":"wasi-proc-v3","io":"posix/v1",
-//!  "module":"cas:sha256-<blob DAG root of the executed .wasm>",
-//!  "rules":"chronolog-wasm-rules/v3","maxMemoryBytes":N,
-//!  "preState":"<hex>","input":"<hex>","reads":"<hex>","postState":"<hex>","outputs":"<hex>",
-//!  "outcome":"exit"|"fuel_exhausted"|"stack_exhausted"|"trapped"|"module_rejected",
-//!  "exitCode":N|null,"fuel":{"limit":N,"used":N}}
-//! ```
+//! - `environment`: the variables as the program gets them (`PWD` is among them).
+//! - `grants`: stable JSON of what is not as it is without: `executables`, `packages`, `packageInodes`, `processes`, `programLimits`, `queriesLog`, `writes`. Empty if nothing is.
+//!   `executables` are the programs of `packages`, so a run that may start nothing has the same name whoever proves it.
+//! - `effects`: stable JSON of `commands`, `writes` and `cwd`, empty if the run left none of them.
+//! - `reads`: stable JSON of the read set that the run observed (`entries`, `dirs`, `log`, `users`), for every outcome. Empty if it read nothing.
+//! - `given`: for each proof that it took, in the order of first use, the image and the SHA-256 of the journal.
 //!
-//! - `preState` = H(`chronolog-wasi-pre-state/v2`, salt || stableJson({args, cwd, env, executables,
-//!   intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, programLimits?, queriesLog,
-//!   timeMs, writes})): the invocation, the descriptor's package map, every package program a
-//!   child may run (its module root, tool environment and limits, when its package sets any), the
-//!   root package's limits (when it sets any) and the topics the run may write.
-//! - `input` = H(`chronolog-wasi-input/v1`, salt || stdin).
-//! - `reads` = H(`chronolog-wasi-reads/v1`, salt || stableJson(reads)): the read set the run
-//!   observed (`{entries, dirs, log, pure, users?}` as `executeWasiProcV3` records it), for every
-//!   outcome. A replica checks it against its own drive, log and accounts.
-//! - `postState` = H(`chronolog-wasi-post-state/v1`, stableJson({commands, writes})).
-//! - `outputs` = H(`chronolog-wasi-outputs/v1`, stableJson(output)) where `output` is exactly the
-//!   `executeWasiProcV3` output JSON (`{exitCode, stdout, stderr, cwd?, commands, writes, usage}`
-//!   or `{rejected}`).
-//!
-//! H is Chronolog's domain-separated SHA-256.
-//!
-//! A run with a salt that is not zero has a sealed journal instead (`chronolog-wasi-process-sealed/v1`,
-//! [`sealed_journal`]): one commitment for each field under a key of its own, so whoever made the proof
-//! can open any of them to anybody and the others stay hidden.
+//! A run that did not exit has no streams and no effects, as in the runtime's output.
 
-use crate::cas::{blob_dag_hash, cas_ref, domain_hasher, hex};
+use crate::cas::{blob_dag_hash, cas_ref};
 use crate::host::{Executable, Limits, UserAnswer};
 use crate::json::Json;
 use crate::vfs::{CasNode, DriveWitness, VfsEntry};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use chronolog_run_statement::{self as run, Field, Names};
 use sha2::Digest;
-
-pub const JOURNAL_FORMAT: &str = "chronolog-wasi-process-run/v3";
-pub const SEALED_JOURNAL_FORMAT: &str = "chronolog-wasi-process-sealed/v1";
-/// The fields of a sealed journal, in its order.
-pub const SEALED_FIELDS: [&str; 13] = [
-    "args", "context", "effects", "environment", "fuel", "input", "limits", "module", "outcome", "programs", "reads", "stderr", "stdout",
-];
-pub const IO_PROFILE: &str = "posix/v1";
-pub const RULES_VERSION: &str = crate::meter::WASM_RULES_VERSION;
 
 /// Whether there is a proof by `image` with this journal. A guest shows that by an assumption, which the prover has to resolve, and never answers no: a run in which a proof does
 /// not hold can't be proved. It doesn't look at the receipt, which a device does that runs the same.
 pub type Proven = fn(receipt: &[u8], journal: &[u8], image: &[u8; 32]) -> bool;
 
-/// Whether a proof with this journal is one that counts inside of a sealed run: of a public run, or of a sealed one that goes by the same reference image.
-pub fn counts_inside(journal: &[u8], reference: &[u8; 32]) -> bool {
-    journal.starts_with(alloc::format!("{{\"format\":\"{JOURNAL_FORMAT}\",").as_bytes())
-        || journal.starts_with(alloc::format!("{{\"format\":\"{SEALED_JOURNAL_FORMAT}\",\"reference\":\"{}\",", hex(reference)).as_bytes())
+/// SHA-256 over the parts of one message, for `chronolog_run_statement`.
+pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = sha2::Sha256::new();
+    for part in parts {
+        h.update(part);
+    }
+    h.finalize().into()
 }
 
 /// One process invocation, after the runtime's input normalization, with its witness.
@@ -71,13 +47,13 @@ pub struct Invocation {
     pub intent_id: String,
     pub max_fuel: u64,
     pub max_memory_bytes: u64,
-    /// Zero for a public run. Any other makes the journal a sealed one.
+    /// Zero for a public run. Any other hides all fields.
     pub salt: [u8; 32],
-    /// What a sealed proof is for (a digest its checker expects), in the open: a proof made for one use is none for another.
-    pub purpose: [u8; 32],
-    /// The image of the reference guest, which a sealed run takes other proofs by (`chronolog_proc.zk_verify`). No guest knows its own, so the journal names it, always, and a
-    /// checker compares it with the one that it checks the receipt against.
-    pub reference: [u8; 32],
+    /// What the run is for, in the bytes that its checker expects: a proof made for one use is none for another.
+    pub place: Vec<u8>,
+    /// The image by which the run may take other proofs (`chronolog_proc.zk_verify`): that of the reference guest, or zero for none. No guest knows its own, so the journal
+    /// names it, and a checker compares it with the one that it checks the receipt against. A hidden run always names it, or everybody would see which run takes proofs.
+    pub by: [u8; 32],
     /// How this guest or host makes sure of another proof: of the receipt, the journal and the image. None: it can't.
     pub proven: Option<Proven>,
     pub package_inodes: bool,
@@ -86,7 +62,7 @@ pub struct Invocation {
     pub executables: Vec<Executable>,
     /// The limits of the run's first program (its package's `tool.limits`).
     pub program_limits: Limits,
-    /// Optional POSIX process profile (`"posix-processes-v1"`). Omitted from pre-state when `None`.
+    /// Optional POSIX process profile (`"posix-processes-v1"`).
     pub processes: Option<String>,
     pub writes: Vec<String>,
     pub drive: DriveWitness,
@@ -103,8 +79,7 @@ fn obj(entries: Vec<(&str, Json)>) -> Json {
     Json::Object(entries.into_iter().map(|(k, v)| (String::from(k), v)).collect())
 }
 
-/// `{ maxFuel?, maxMemoryBytes? }`, or `None` when a package sets no limits: the pre-state of a
-/// run without limits is the one it was before limits existed.
+/// `{ maxFuel?, maxMemoryBytes? }`, or `None` when a package sets no limits.
 fn limits_json(l: &Limits) -> Option<Json> {
     if l.is_empty() {
         return None;
@@ -137,7 +112,8 @@ impl Invocation {
     }
 
     fn executables_json(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Json {
-        let mut executables: Vec<&Executable> = self.executables.iter().collect();
+        // A program of no package that the run has can't be started
+        let mut executables: Vec<&Executable> = self.executables.iter().filter(|e| self.packages.iter().any(|(_, package)| *package == e.package)).collect();
         executables.sort_by(|a, b| crate::json::js_cmp(&a.package, &b.package).then_with(|| crate::json::js_cmp(&a.bin, &b.bin)));
         Json::Array(
             executables
@@ -158,62 +134,38 @@ impl Invocation {
         )
     }
 
-    fn packages_json(&self) -> Json {
-        Json::Object(self.packages.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())
-    }
-
-    pub fn pre_state_doc(&self) -> String {
-        self.pre_state_doc_by(&blob_dag_hash)
-    }
-
-    fn pre_state_doc_by(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> String {
-        let writes = self.sorted_writes();
-        let mut doc = obj(alloc::vec![
-            ("args", str_list(&self.args)),
-            ("cwd", Json::Str(self.cwd.clone())),
-            ("env", str_list(&self.env_list())),
-            ("executables", self.executables_json(root)),
-            ("intentId", Json::Str(self.intent_id.clone())),
-            ("io", Json::Str(String::from(IO_PROFILE))),
-            ("maxFuel", Json::Int(self.max_fuel as i64)),
-            ("maxMemoryBytes", Json::Int(self.max_memory_bytes as i64)),
-            ("packageInodes", Json::Bool(self.package_inodes)),
-            ("packages", self.packages_json()),
-            ("queriesLog", Json::Bool(self.queries_log)),
-            ("timeMs", Json::Int(self.time_ms)),
-            ("writes", str_list(&writes)),
-        ]);
-        if let (Some(l), Json::Object(entries)) = (limits_json(&self.program_limits), &mut doc) {
-            entries.push((String::from("programLimits"), l));
+    /// `grants`: what the run may do besides running. `root`: the blob DAG root of what stands for a program.
+    fn grants(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Vec<u8> {
+        let mut entries = Vec::new();
+        if !self.packages.is_empty() {
+            entries.push(("packages", Json::Object(self.packages.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())));
+            match self.executables_json(root) {
+                Json::Array(l) if l.is_empty() => {}
+                executables => entries.push(("executables", executables)),
+            }
         }
-        if let (Some(p), Json::Object(entries)) = (&self.processes, &mut doc) {
-            entries.push((String::from("processes"), Json::Str(p.clone())));
+        if self.package_inodes {
+            entries.push(("packageInodes", Json::Bool(true)));
         }
-        doc.canonical_string()
+        if let Some(p) = &self.processes {
+            entries.push(("processes", Json::Str(p.clone())));
+        }
+        if let Some(l) = limits_json(&self.program_limits) {
+            entries.push(("programLimits", l));
+        }
+        if self.queries_log {
+            entries.push(("queriesLog", Json::Bool(true)));
+        }
+        if !self.writes.is_empty() {
+            entries.push(("writes", str_list(&self.sorted_writes())));
+        }
+        if entries.is_empty() { Vec::new() } else { obj(entries).canonical_string().into_bytes() }
     }
 
-    pub fn pre_state_digest(&self) -> [u8; 32] {
-        self.pre_state_digest_by(&blob_dag_hash)
-    }
-
-    fn pre_state_digest_by(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> [u8; 32] {
-        let mut h = domain_hasher("chronolog-wasi-pre-state/v2");
-        h.update(self.salt);
-        h.update(self.pre_state_doc_by(root).as_bytes());
-        h.finalize().into()
-    }
-
-    pub fn input_digest(&self) -> [u8; 32] {
-        let mut h = domain_hasher("chronolog-wasi-input/v1");
-        h.update(self.salt);
-        h.update(&self.stdin);
-        h.finalize().into()
-    }
-
-    /// Wire encoding of the private guest input: `CWPI4`, then length-prefixed fields.
+    /// Wire encoding of the private guest input: `CWPI5`, then length-prefixed fields.
     pub fn encode(&self, module: &[u8]) -> Vec<u8> {
         let mut w = Wire(Vec::with_capacity(256 + module.len() + self.stdin.len()));
-        w.raw(b"CWPI4");
+        w.raw(b"CWPI5");
         w.bytes(module);
         w.strs(&self.args);
         w.pairs(&self.env);
@@ -224,8 +176,8 @@ impl Invocation {
         w.raw(&self.max_fuel.to_le_bytes());
         w.raw(&self.max_memory_bytes.to_le_bytes());
         w.raw(&self.salt);
-        w.raw(&self.purpose);
-        w.raw(&self.reference);
+        w.bytes(&self.place);
+        w.raw(&self.by);
         w.raw(&[u8::from(self.package_inodes), u8::from(self.queries_log)]);
         w.pairs(&self.packages);
         w.u32(self.executables.len() as u32);
@@ -298,17 +250,20 @@ impl Invocation {
                 w.raw(&id.to_le_bytes());
             }
         }
-        if let Some(p) = &self.processes {
-            w.raw(&[1]);
-            w.str(p);
-        }
+        w.opt_str(&self.processes);
         w.0
     }
 
     /// Decode [`Invocation::encode`]; returns the invocation and the root module bytes.
     pub fn decode(bytes: &[u8]) -> Option<(Invocation, Vec<u8>)> {
+        let (inv, module, rest) = Invocation::decode_first(bytes)?;
+        rest.is_empty().then_some((inv, module))
+    }
+
+    /// The same of bytes that an invocation begins, with those that follow it.
+    pub fn decode_first(bytes: &[u8]) -> Option<(Invocation, Vec<u8>, &[u8])> {
         let mut r = WireReader { b: bytes, p: 0 };
-        if r.take(5)? != b"CWPI4" {
+        if r.take(5)? != b"CWPI5" {
             return None;
         }
         let module = r.bytes()?.to_vec();
@@ -318,8 +273,8 @@ impl Invocation {
         inv.max_fuel = r.i64()? as u64;
         inv.max_memory_bytes = r.i64()? as u64;
         inv.salt = r.take(32)?.try_into().ok()?;
-        inv.purpose = r.take(32)?.try_into().ok()?;
-        inv.reference = r.take(32)?.try_into().ok()?;
+        inv.place = r.bytes()?.to_vec();
+        inv.by = r.take(32)?.try_into().ok()?;
         inv.package_inodes = r.flag()?;
         inv.queries_log = r.flag()?;
         inv.packages = r.pairs()?;
@@ -381,17 +336,14 @@ impl Invocation {
             };
             inv.users.push((key, answer));
         }
-        if r.p < bytes.len() && r.flag()? {
-            inv.processes = Some(r.string()?);
-        }
-        // A public journal doesn't say what the proof is for, or by which image it took others: a run that asks for that has a salt.
-        if inv.salt == [0; 32] && (inv.purpose != [0; 32] || inv.reference != [0; 32]) {
+        inv.processes = r.opt_str()?;
+        if inv.salt != [0; 32] && inv.by == [0; 32] {
             return None;
         }
-        if r.p != bytes.len() || inv.max_fuel == 0 || inv.max_fuel > (1 << 53) - 1 {
+        if inv.max_fuel == 0 || inv.max_fuel > (1 << 53) - 1 {
             return None;
         }
-        Some((inv, module))
+        Some((inv, module, &bytes[r.p..]))
     }
 }
 
@@ -520,13 +472,14 @@ impl Outcome {
     }
 }
 
-/// What the module identity part of the statement says.
+/// The program that ran.
 pub struct ModuleIdentity {
     /// Blob DAG root of the executed module bytes.
     pub module: [u8; 32],
 }
 
 /// Everything the run produced, in runtime terms.
+#[derive(Debug)]
 pub struct RunResult {
     pub outcome: Outcome,
     pub signal: Option<i32>,
@@ -553,17 +506,20 @@ fn writes_json(writes: &[(String, Vec<Json>)]) -> Json {
     Json::Object(writes.iter().map(|(t, l)| (t.clone(), Json::Array(l.clone()))).collect())
 }
 
-/// The runtime's output JSON for this run (stable form).
-/// `fitsWasiProcV3Output`: an output past it is recorded in part by reference, or refused.
-fn fits(output: &Json, text: &str) -> bool {
-    text.len() <= 65_536 && output.within(&mut 8192, 32)
+/// Whether the runtime records this output inline (`fitsWasiProcV3Output`): one past that is recorded in part by reference, or refused.
+pub fn fits(r: &RunResult) -> bool {
+    // A character takes at most six bytes in JSON, and the rest of an output without effects far less than 1,024: so most need not be written out for this
+    let text = r.stdout.len() + r.stderr.len() + r.cwd.as_ref().map_or(0, String::len);
+    if r.commands.is_empty() && r.writes.is_empty() && text <= (65_536 - 1024) / 6 {
+        return true;
+    }
+    let output = output_value(r);
+    output.canonical_string().len() <= 65_536 && output.within(&mut 8192, 32)
 }
 
-/// The output the runtime records inline, or `None` when it does not fit.
-pub fn output_json(r: &RunResult) -> Option<String> {
-    let output = output_value(r);
-    let text = output.canonical_string();
-    fits(&output, &text).then_some(text)
+/// The runtime's output JSON for this run (stable form).
+pub fn output_json(r: &RunResult) -> String {
+    output_value(r).canonical_string()
 }
 
 fn output_value(r: &RunResult) -> Json {
@@ -589,12 +545,29 @@ fn output_value(r: &RunResult) -> Json {
     }
 }
 
-pub fn post_state_json(r: &RunResult) -> String {
-    let (commands, writes) = match r.outcome {
-        Outcome::Exit(_) => (Json::Array(r.commands.clone()), writes_json(&r.writes)),
-        _ => (Json::Array(Vec::new()), Json::Object(Vec::new())),
-    };
-    obj(alloc::vec![("commands", commands), ("writes", writes)]).canonical_string()
+/// `effects`.
+fn effects(r: &RunResult) -> Vec<u8> {
+    let mut entries = Vec::new();
+    if !r.commands.is_empty() {
+        entries.push(("commands", Json::Array(r.commands.clone())));
+    }
+    if !r.writes.is_empty() {
+        entries.push(("writes", writes_json(&r.writes)));
+    }
+    if let Some(cwd) = &r.cwd {
+        entries.push(("cwd", Json::Str(cwd.clone())));
+    }
+    if entries.is_empty() { Vec::new() } else { obj(entries).canonical_string().into_bytes() }
+}
+
+/// `reads`: the observed read set without `pure`, which an empty field says.
+fn reads(r: &RunResult) -> Vec<u8> {
+    match &r.reads {
+        Json::Object(entries) if !entries.iter().any(|(k, v)| k == "pure" && matches!(v, Json::Bool(true))) => {
+            Json::Object(entries.iter().filter(|(k, _)| k != "pure").cloned().collect()).canonical_string().into_bytes()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The observed read set as `executeWasiProcV3` shapes it.
@@ -612,163 +585,98 @@ pub fn reads_json(entries: &BTreeMap<String, Option<String>>, dirs: &BTreeMap<St
     obj(fields)
 }
 
-fn digest(domain: &str, salt: Option<&[u8; 32]>, text: &str) -> [u8; 32] {
-    let mut h = domain_hasher(domain);
-    if let Some(s) = salt {
-        h.update(s);
-    }
-    h.update(text.as_bytes());
-    h.finalize().into()
-}
-
-/// The invocation's part of the statement, computed before the witness moves into the run.
+/// The invocation's part of the statement, made before the witness moves into the run.
 pub struct Header {
-    pub pre_state: [u8; 32],
-    pub input: [u8; 32],
     pub salt: [u8; 32],
+    pub by: [u8; 32],
     pub max_fuel: u64,
-    pub max_memory_bytes: u64,
-    /// The commitments a sealed journal makes of the invocation; `None` for a public run.
-    pub sealed: Option<SealedHeader>,
+    /// Of the question. That of `program` is left out until the program is known.
+    question: [[u8; 32]; 8],
 }
 
-pub struct SealedHeader {
-    pub purpose: [u8; 32],
-    pub reference: [u8; 32],
-    fields: Vec<(&'static str, [u8; 32])>,
-}
+/// Why a run has no statement: a program gets no such text or time.
+pub const UNSTATED: &str = "UNSUPPORTED_IMPORT: a text with a zero in it, a variable with = in its name or a time before 1970 is outside the provable posix/v1 profile";
 
-/// The commitment to one field of a sealed run. Its key comes from the salt and the field's name, so to open one field
-/// is to give its key and its value, and says nothing of the others.
-pub fn seal(salt: &[u8; 32], field: &str, value: &[u8]) -> [u8; 32] {
-    let mut key = domain_hasher("chronolog-wasi-seal-key/v1");
-    key.update(salt);
-    key.update(field.as_bytes());
-    let mut h = domain_hasher("chronolog-wasi-seal/v1");
-    h.update(key.finalize());
-    h.update(value);
-    h.finalize().into()
+fn leaf(salt: &[u8; 32], field: Field, bytes: &[u8]) -> [u8; 32] {
+    run::leaf(sha256, &run::key(sha256, salt, field), field, bytes)
 }
 
 impl Invocation {
-    fn sealed_header(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Option<SealedHeader> {
-        if self.salt == [0; 32] {
-            return None;
-        }
-        let mut context = alloc::vec![
-            ("intentId", Json::Str(self.intent_id.clone())),
-            ("packageInodes", Json::Bool(self.package_inodes)),
-            ("queriesLog", Json::Bool(self.queries_log)),
-            ("timeMs", Json::Int(self.time_ms)),
-            ("writes", str_list(&self.sorted_writes())),
-        ];
-        if let Some(p) = &self.processes {
-            context.push(("processes", Json::Str(p.clone())));
-        }
-        let mut programs = alloc::vec![("executables", self.executables_json(root)), ("packages", self.packages_json())];
-        if let Some(l) = limits_json(&self.program_limits) {
-            programs.push(("programLimits", l));
-        }
-        let environment = obj(alloc::vec![("cwd", Json::Str(self.cwd.clone())), ("env", str_list(&self.env_list()))]);
-        let limits = obj(alloc::vec![("maxFuel", Json::Int(self.max_fuel as i64)), ("maxMemoryBytes", Json::Int(self.max_memory_bytes as i64))]);
-        let of = |field: &'static str, doc: Json| (field, seal(&self.salt, field, doc.canonical_string().as_bytes()));
-        Some(SealedHeader {
-            purpose: self.purpose,
-            reference: self.reference,
-            fields: alloc::vec![
-                of("args", str_list(&self.args)),
-                of("context", obj(context)),
-                of("environment", environment),
-                ("input", seal(&self.salt, "input", &self.stdin)),
-                of("limits", limits),
-                of("programs", obj(programs)),
-            ],
-        })
-    }
-
-    pub fn header(&self) -> Header {
+    pub fn header(&self) -> Result<Header, String> {
         self.header_by(&blob_dag_hash)
     }
 
     /// The same for a guest that holds its programs in another form: `root` says the blob DAG root of what stands for one.
-    pub fn header_by(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Header {
-        Header { sealed: self.sealed_header(root), pre_state: self.pre_state_digest_by(root), input: self.input_digest(), salt: self.salt, max_fuel: self.max_fuel, max_memory_bytes: self.max_memory_bytes }
+    pub fn header_by(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result<Header, String> {
+        let env = self.env_list();
+        // The first `=` ends a name
+        let variables: Vec<(&str, &str)> = env.iter().filter_map(|v| v.split_once('=')).collect();
+        let stated = || {
+            if self.env.iter().any(|(name, _)| name.contains('=')) {
+                return None;
+            }
+            let time = u64::try_from(self.time_ms).ok()?;
+            Some((run::args(self.args.iter().map(|a| a.as_bytes()))?, run::environment(time, &self.intent_id, &self.cwd, &variables)?))
+        };
+        let (args, environment) = stated().ok_or_else(|| String::from(UNSTATED))?;
+        let limits = run::limits(self.max_fuel, self.max_memory_bytes);
+        let grants = self.grants(root);
+        let mut question = [[0; 32]; 8];
+        for (field, bytes) in [
+            (Field::Rules, run::PROCESS_RULES.as_bytes()),
+            (Field::Args, &args),
+            (Field::Input, &self.stdin),
+            (Field::Environment, &environment),
+            (Field::Grants, &grants),
+            (Field::Limits, &limits),
+            (Field::Place, &self.place),
+        ] {
+            question[field as usize] = leaf(&self.salt, field, bytes);
+        }
+        Ok(Header { salt: self.salt, by: self.by, max_fuel: self.max_fuel, question })
     }
 }
 
-/// Build the journal bytes of a run with the recorded `output` (`output_json`). Both guests and the TypeScript statement builder must agree on them.
-pub fn journal(inv: &Header, id: &ModuleIdentity, r: &RunResult, output: &str) -> Vec<u8> {
-    if let Some(sealed) = &inv.sealed {
-        return sealed_journal(&inv.salt, sealed, id, r);
-    }
-    let mut j = String::with_capacity(720);
-    j.push_str("{\"format\":\"");
-    j.push_str(JOURNAL_FORMAT);
-    j.push_str("\",\"profile\":\"wasi-proc-v3\",\"io\":\"");
-    j.push_str(IO_PROFILE);
-    j.push_str("\",\"module\":\"");
-    j.push_str(&cas_ref(&id.module));
-    j.push_str("\",\"rules\":\"");
-    j.push_str(RULES_VERSION);
-    j.push('"');
-    j.push_str(&alloc::format!(",\"maxMemoryBytes\":{}", inv.max_memory_bytes));
-    for (key, value) in [
-        ("preState", inv.pre_state),
-        ("input", inv.input),
-        ("reads", digest("chronolog-wasi-reads/v1", Some(&inv.salt), &r.reads.canonical_string())),
-        ("postState", digest("chronolog-wasi-post-state/v1", None, &post_state_json(r))),
-        ("outputs", digest("chronolog-wasi-outputs/v1", None, output)),
-    ] {
-        j.push_str(&alloc::format!(",\"{key}\":\"{}\"", hex(&value)));
-    }
-    j.push_str(&alloc::format!(",\"outcome\":\"{}\"", r.outcome.name()));
-    match r.outcome {
-        Outcome::Exit(code) => j.push_str(&alloc::format!(",\"exitCode\":{code}")),
-        _ => j.push_str(",\"exitCode\":null"),
-    }
-    j.push_str(&alloc::format!(",\"fuel\":{{\"limit\":{},\"used\":{}}}}}", inv.max_fuel, r.fuel_used));
-    j.into_bytes()
+/// The run as it is stated: all leaves, and the names over them.
+#[derive(Clone, Debug)]
+pub struct Stated {
+    pub leaves: [[u8; 32]; 16],
+    pub names: Names,
 }
 
-/// The journal of a run with a salt. It shows that some program ran by these rules, `purpose`, and `reference`. Everything else, how it ended
-/// and what it took included, is a commitment (`SEALED_FIELDS`). As in the output, a run that did not exit has no streams or effects.
-fn sealed_journal(salt: &[u8; 32], header: &SealedHeader, id: &ModuleIdentity, r: &RunResult) -> Vec<u8> {
+/// `given`: the proofs that the run took. Every engine and the TypeScript statement builder have to give the same name.
+pub fn state(header: &Header, id: &ModuleIdentity, r: &RunResult, given: &[([u8; 32], [u8; 32])]) -> Stated {
     let exited = matches!(r.outcome, Outcome::Exit(_));
-    let mut outcome = alloc::vec![
-        ("exitCode", if let Outcome::Exit(code) = r.outcome { Json::Int(i64::from(code)) } else { Json::Null }),
-        ("outcome", Json::Str(String::from(r.outcome.name()))),
-    ];
-    let mut effects = alloc::vec![("commands", Json::Array(Vec::new())), ("writes", Json::Object(Vec::new()))];
-    if exited {
-        if let Some(sig) = r.signal {
-            outcome.push(("signal", Json::Int(i64::from(sig))));
-        }
-        effects = alloc::vec![("commands", Json::Array(r.commands.clone())), ("writes", writes_json(&r.writes))];
-        if let Some(cwd) = &r.cwd {
-            effects.push(("cwd", Json::Str(cwd.clone())));
-        }
+    let signal = r.signal.filter(|_| exited).map_or(0, |s| s as u8);
+    let end = match r.outcome {
+        Outcome::Exit(_) if signal != 0 => run::End::Signal,
+        Outcome::Exit(_) => run::End::Exit,
+        Outcome::FuelExhausted => run::End::FuelExhausted,
+        Outcome::StackExhausted => run::End::StackExhausted,
+        Outcome::Trapped => run::End::Trapped,
+        Outcome::ModuleRejected => run::End::ModuleRejected,
+        Outcome::Deadlock => run::End::Deadlock,
+    };
+    let outcome = run::outcome(end, if let Outcome::Exit(code) = r.outcome { code } else { 0 }, signal);
+    let fuel = run::fuel(r.fuel_used, if exited { r.wasm_ops } else { 0 });
+    let given: Vec<u8> = given.iter().flat_map(|(image, journal)| image.iter().chain(journal)).copied().collect();
+    let (stdout, stderr, effects) = if exited { (r.stdout.as_bytes(), r.stderr.as_bytes(), effects(r)) } else { (&b""[..], &b""[..], Vec::new()) };
+    let reads = reads(r);
+    let mut leaves = [[0; 32]; 16];
+    leaves[..8].copy_from_slice(&header.question);
+    for (field, bytes) in [
+        (Field::Program, &id.module[..]),
+        (Field::Outcome, &outcome),
+        (Field::Stdout, stdout),
+        (Field::Stderr, stderr),
+        (Field::Effects, &effects),
+        (Field::Reads, &reads),
+        // A process leaves nothing behind but its effects
+        (Field::State, b""),
+        (Field::Fuel, &fuel),
+        (Field::Given, &given),
+    ] {
+        leaves[field as usize] = leaf(&header.salt, field, bytes);
     }
-    let of = |field: &'static str, doc: Json| (field, seal(salt, field, doc.canonical_string().as_bytes()));
-    let stream = |field: &'static str, text: &str| (field, seal(salt, field, if exited { text.as_bytes() } else { b"" }));
-    let mut fields = header.fields.clone();
-    fields.extend([
-        of("effects", obj(effects)),
-        of("fuel", obj(alloc::vec![("used", Json::Int(r.fuel_used as i64))])),
-        of("module", Json::Str(cas_ref(&id.module))),
-        of("outcome", obj(outcome)),
-        of("reads", r.reads.clone()),
-        stream("stderr", &r.stderr),
-        stream("stdout", &r.stdout),
-    ]);
-    fields.sort_by_key(|(name, _)| *name);
-    let mut j = alloc::format!(
-        "{{\"format\":\"{SEALED_JOURNAL_FORMAT}\",\"reference\":\"{}\",\"profile\":\"wasi-proc-v3\",\"io\":\"{IO_PROFILE}\",\"rules\":\"{RULES_VERSION}\",\"purpose\":\"{}\",\"sealed\":{{",
-        hex(&header.reference),
-        hex(&header.purpose)
-    );
-    for (i, (name, digest)) in fields.iter().enumerate() {
-        j.push_str(&alloc::format!("{}\"{name}\":\"{}\"", if i == 0 { "" } else { "," }, hex(digest)));
-    }
-    j.push_str("}}");
-    j.into_bytes()
+    Stated { leaves, names: run::names(sha256, &leaves) }
 }

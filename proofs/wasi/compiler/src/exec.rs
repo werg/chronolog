@@ -1310,7 +1310,7 @@ pub fn run(inv: Invocation, module: &[u8]) -> Result<chronolog_wasi_proof_core::
 pub fn run_with_counters(inv: Invocation, module: &[u8]) -> Result<(chronolog_wasi_proof_core::Finished, ExecCounters), String> {
     let id = ModuleIdentity { module: chronolog_wasi_proof_core::cas::blob_dag_hash(module) };
     let max_memory = inv.program_memory();
-    let (header, mut sh, launch, stdin) = setup(inv);
+    let (header, mut sh, launch, stdin) = setup(inv)?;
     let ctx = Rc::new(CoreCtx::new());
     let program = match ctx.compile(module, max_memory, false) {
         Ok(program) => program,

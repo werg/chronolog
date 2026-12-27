@@ -31,7 +31,7 @@ import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
 export { wasmCheckpointParts }
 import { continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import {
-  adoptWasiProcessBatchProof, adoptWasiProcessProof, isWasiProcessBatchProof,
+  adoptWasiProcessBatchProof, adoptWasiProcessProof, isWasiProcessBatchProof, wasiProcessProofPrograms,
   WASI_PROCESS_BATCH_PROOF_FORMAT, WASI_PROCESS_CHAIN_PROOF_FORMAT, WASI_PROCESS_PROOF_FORMAT,
   WASI_SP1_COMPILE_PROOF_FORMAT, WASI_SP1_VK_ATTESTATION_FORMAT,
   type WasiProcessBatchProof, type WasiProcessBatchStatement, type WasiProcessChainProof,
@@ -935,18 +935,10 @@ export class DerivationTable implements DeriveHost {
       if (isWasiProcessBatchProof(proof)) {
         addRef(proof.receiptRef)
         addRef(proof.batchJournalRef)
-        for (const e of proof.entries) {
-          addRef(e.journalRef)
-          addRef(e.outputRef)
-          addRef(e.readsRef)
-          for (const ex of e.executables) addRef(ex.package, execRoots)
-        }
+        for (const e of proof.entries) addRef(e.runRef)
       } else {
         addRef(proof.proof.receiptRef)
-        addRef(proof.proof.journalRef)
-        addRef(proof.outputRef)
-        addRef(proof.readsRef)
-        for (const ex of proof.executables) addRef(ex.package, execRoots)
+        addRef(proof.runRef)
       }
     }
     if (mergedCompileProofs !== undefined) {
@@ -963,6 +955,17 @@ export class DerivationTable implements DeriveHost {
       }
       if (missing.length > 0) await this.#options.prefetchRun(missing).catch(() => {})
     }
+    // The programs that a run started stand in the run itself, which is here only now
+    const started = new Set<string>()
+    for (const proof of proofs) for (const ref of isWasiProcessBatchProof(proof) ? proof.entries.map(e => e.runRef) : [proof.runRef]) {
+      for (const program of await wasiProcessProofPrograms(cas, ref).catch(() => [])) addRef(program, started)
+    }
+    const absent: string[] = []
+    for (const h of started) {
+      if (!execRoots.has(h) && this.#options.prefetchRun !== undefined && !(await hasBlobTree(cas, h, readPart))) absent.push(h)
+      execRoots.add(h)
+    }
+    if (absent.length > 0) await this.#options.prefetchRun!(absent).catch(() => {})
     // Warm executable roots (and first blob chunk) into CAS sync cache for `resolveExecutableIdentity`.
     for (const h of execRoots) {
       const node = await cas.get(h, readPart)

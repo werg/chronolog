@@ -67,8 +67,12 @@ function readSp1Fixture(name: string) {
   const dir = new URL(`proofs-sp1/${name}/`, FIXTURES_DIR)
   const receipt = new Uint8Array(readFileSync(new URL('receipt.bin', dir)))
   const vk = new Uint8Array(readFileSync(new URL('vk.bin', dir)))
-  const journal = readFileSync(new URL('journal.json', dir), 'utf8')
-  return { receipt, vk, vkHex: bytesToHex(vk), journal }
+  return {
+    receipt, vk, vkHex: bytesToHex(vk),
+    /** What the proof of a run shows, and what one of several proofs or of a build says. */
+    get shows() { return bytesToHex(new Uint8Array(readFileSync(new URL('journal.bin', dir)))) },
+    get journal() { return readFileSync(new URL('journal.json', dir), 'utf8') },
+  }
 }
 
 /** Replicate referenced CAS blob DAGs from `src` to `dst`, verifying every content address. */
@@ -165,19 +169,18 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
         cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic,
       })
       const fx = readSp1Fixture(caseName)
-      expect(fx.journal).toBe(run.journal)
+      expect(fx.shows).toBe(bytesToHex(run.journal))
       const sp1: WasiProcessSp1Build = {
         format: 'chronolog-wasi-sp1-build/v1',
-        modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
-        maxMemoryBytes: run.statement.maxMemoryBytes,
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
         compiler: COMPILER_ID,
         baseHost: WASI_SP1_BASE_HOST_REF,
         vkHash: fx.vkHex,
       }
       const proof = await putWasiProcessProof(st.cas, {
         profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, sp1,
-        receipt: fx.receipt, journal: fx.journal, executables: run.invocation.executables,
-        output: run.output, reads: run.observed,
+        receipt: fx.receipt, run: run,
       })
       return { c, st, run, fx, sp1, proof }
     }
@@ -236,11 +239,10 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     // 2. Verify universal SP1 reference guest (`wasi-sp1-ref`, engine: 'reference') with ZERO trustedJetImages and ZERO vkAttestations!
     const notesRefFx = readSp1Fixture('notes-ref')
     expect(notesRefFx.vkHex).toBe(WASI_SP1_REFERENCE_VK)
-    expect(notesRefFx.journal).toBe(notesB.run.journal)
+    expect(notesRefFx.shows).toBe(bytesToHex(notesB.run.journal))
     const refProof = await putWasiProcessProof(notesB.st.cas, {
       profile: 'sp1-rv64-wasi/v1', engine: 'reference', image: WASI_SP1_REFERENCE_VK,
-      receipt: notesRefFx.receipt, journal: notesRefFx.journal, executables: notesB.run.invocation.executables,
-      output: notesB.run.output, reads: notesB.run.observed,
+      receipt: notesRefFx.receipt, run: notesB.run,
     })
     const refFuel1 = new FuelMeter(8_000_000)
     const refFuel2 = new FuelMeter(8_000_000)
@@ -266,13 +268,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
       batchJournal: batchFx.journal,
       aggregatorVk: WASI_SP1_AGGREGATOR_VK,
       entries: [bNotes, bPipe, bFork].map(item => ({
-        engine: 'aot' as const,
-        image: item.fx.vkHex,
-        journal: item.fx.journal,
-        executables: item.run.invocation.executables,
-        output: item.run.output,
-        reads: item.run.observed,
-        sp1: item.sp1,
+        profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: item.fx.vkHex, sp1: item.sp1, run: item.run,
       })),
     })
 
@@ -391,16 +387,16 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     const pipelineFx = readSp1Fixture('pipeline')
     const sp1A: WasiProcessSp1Build = {
       format: 'chronolog-wasi-sp1-build/v1',
-      modules: [...new Set([notesRun.statement.module, ...notesRun.invocation.executables.map(e => e.module)])].sort(),
-      maxMemoryBytes: notesRun.statement.maxMemoryBytes,
+      modules: [...new Set([notesRun.module, ...notesRun.invocation.executables.map(e => e.module)])].sort(),
+      maxMemoryBytes: notesRun.invocation.maxMemoryBytes,
       compiler: COMPILER_ID,
       baseHost: WASI_SP1_BASE_HOST_REF,
       vkHash: notesFx.vkHex,
     }
     const sp1B: WasiProcessSp1Build = {
       format: 'chronolog-wasi-sp1-build/v1',
-      modules: [...new Set([pipelineRun.statement.module, ...pipelineRun.invocation.executables.map(e => e.module)])].sort(),
-      maxMemoryBytes: pipelineRun.statement.maxMemoryBytes,
+      modules: [...new Set([pipelineRun.module, ...pipelineRun.invocation.executables.map(e => e.module)])].sort(),
+      maxMemoryBytes: pipelineRun.invocation.maxMemoryBytes,
       compiler: COMPILER_ID,
       baseHost: WASI_SP1_BASE_HOST_REF,
       vkHash: pipelineFx.vkHex,
@@ -496,11 +492,10 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     expect(isTrustedSp1Build(sp1B, { vkAttestations: coldAllowedClaims, trustedVkSigners: coldActiveDeciders })).toBe(false)
 
     // End-to-end proof check on the cold replica: rejects revoked VK, then accepts only after active owner re-attests.
-    expect(notesFx.journal).toBe(notesRun.journal)
+    expect(notesFx.shows).toBe(bytesToHex(notesRun.journal))
     const notesProof = await putWasiProcessProof(notesSt.cas, {
       profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: notesFx.vkHex, sp1: sp1A,
-      receipt: notesFx.receipt, journal: notesFx.journal, executables: notesRun.invocation.executables,
-      output: notesRun.output, reads: notesRun.observed,
+      receipt: notesFx.receipt, run: notesRun,
     })
     await expect(adoptWasiProcessProof(notesSt.cas, 'public', notesSt.descriptor, notesSt.inputs, notesProof, {
       vkAttestations: coldState.attestations,
@@ -559,7 +554,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     const compileFx = readSp1Fixture('compile-notes')
     const notesFx = readSp1Fixture('notes')
     expect(compileFx.vkHex).toBe(WASI_SP1_COMPILER_VK)
-    expect(notesFx.journal).toBe(notesRun.journal)
+    expect(notesFx.shows).toBe(bytesToHex(notesRun.journal))
     const compileStmt = parseWasiSp1CompileJournal(compileFx.journal)
     expect(compileStmt.baseHost).toBe(WASI_SP1_BASE_HOST_REF)
     expect(compileStmt.compiler).toBe(COMPILER_ID)
@@ -571,8 +566,8 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     })
     const sp1: WasiProcessSp1Build = {
       format: 'chronolog-wasi-sp1-build/v1',
-      modules: [...new Set([notesRun.statement.module, ...notesRun.invocation.executables.map(e => e.module)])].sort(),
-      maxMemoryBytes: notesRun.statement.maxMemoryBytes,
+      modules: [...new Set([notesRun.module, ...notesRun.invocation.executables.map(e => e.module)])].sort(),
+      maxMemoryBytes: notesRun.invocation.maxMemoryBytes,
       compiler: COMPILER_ID,
       baseHost: WASI_SP1_BASE_HOST_REF,
       vkHash: notesFx.vkHex,
@@ -580,8 +575,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     }
     const notesProof = await putWasiProcessProof(proverSt.cas, {
       profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: notesFx.vkHex, sp1,
-      receipt: notesFx.receipt, journal: notesFx.journal, executables: notesRun.invocation.executables,
-      output: notesRun.output, reads: notesRun.observed,
+      receipt: notesFx.receipt, run: notesRun,
     })
 
     // Partition prover from verifier while publishing compile + process certificates through owner relay.
@@ -612,9 +606,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
       replicatedCompile.receiptRef,
       replicatedCompile.journalRef,
       replicatedProof.proof.receiptRef,
-      replicatedProof.proof.journalRef,
-      replicatedProof.outputRef,
-      replicatedProof.readsRef,
+      replicatedProof.runRef,
     ])
 
     const verifiedCompile = await verifyWasiSp1CompileProof(verifierSt.cas, replicatedCompile, {

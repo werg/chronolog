@@ -386,11 +386,20 @@ pub struct Shared {
     pub user_reads: BTreeMap<String, String>,
     /// Of the job that runs.
     pub schedule: ProcessSchedule,
-    /// How other proofs are made sure of, and the reference image (`Invocation::proven`).
+    /// How other proofs are made sure of, and by which image (`Invocation::by`).
     pub(crate) proven: Option<(crate::statement::Proven, [u8; 32])>,
+    /// The proofs that the run took, each once: the image and the SHA-256 of the journal.
+    pub(crate) given: Vec<([u8; 32], [u8; 32])>,
 }
 
 impl Shared {
+    /// Notes that the run was told that a proof holds. A guest does so only where it made sure, and the statement names each once.
+    pub fn take_proof(&mut self, image: [u8; 32], journal: &[u8]) {
+        let taken = (image, crate::statement::sha256(&[journal]));
+        if !self.given.contains(&taken) {
+            self.given.push(taken);
+        }
+    }
     pub fn used(&self) -> u64 {
         self.limit - self.remaining
     }
@@ -2344,11 +2353,10 @@ impl Process {
                 Ok(0)
             }
             ("chronolog_proc", "spawn") => self.proc_spawn(sh, sp, inst, u(0), u(1), u(2), u(3)),
-            // zk_verify(receipt, receiptLen, journal, journalLen, image): 1 it holds, -2 bad arguments. Only in a sealed run, and of a proof that holds: no guest can show that
-            // there is none. SP1's receipts have another verifier.
+            // zk_verify(receipt, receiptLen, journal, journalLen, image): 1 it holds, -2 bad arguments. Only where the journal names the image that such an answer rests on, and of a
+            // proof that holds: no guest can show that there is none. SP1's receipts have another verifier.
             ("chronolog_proc", "zk_verify") => {
                 let unsupported = || Err(Stop::Unsupported(String::from("chronolog_proc.zk_verify")));
-                let Some((proven, reference)) = sh.proven else { return unsupported() };
                 let (rl, jl) = (u(1) as usize, u(3) as usize);
                 let mem = inst.memory();
                 if rl == 0 || rl > 1024 * 1024 || jl > 32 * 1024 || !valid(mem, s(0), rl as i64) || !valid(mem, s(2), jl as i64) || (s(4) != 0 && !valid(mem, s(4), 32)) {
@@ -2360,12 +2368,15 @@ impl Process {
                 }
                 sh.charge_host(inst, (rl + jl) as u64)?;
                 sh.pay(inst, ZK_VERIFY_FUEL)?;
+                // Up to here, also where the fuel is out, what the program is told rests on no image
+                let Some((proven, by)) = sh.proven else { return unsupported() };
                 let mem = inst.memory();
                 let (receipt, journal) = (&mem[u(0) as usize..][..rl], &mem[u(2) as usize..][..jl]);
-                let image: [u8; 32] = if s(4) == 0 { reference } else { mem[u(4) as usize..][..32].try_into().unwrap() };
-                if sp1 || image == [0; 32] || !crate::statement::counts_inside(journal, &reference) || !proven(receipt, journal, &image) {
+                let image: [u8; 32] = if s(4) == 0 { by } else { mem[u(4) as usize..][..32].try_into().unwrap() };
+                if sp1 || image == [0; 32] || !chronolog_run_statement::stands_by(journal, &by) || !proven(receipt, journal, &image) {
                     return unsupported();
                 }
+                sh.take_proof(image, journal);
                 Ok(1)
             }
             ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") | ("chronolog_proc", "cas_get") | ("chronolog_proc", "cas_put") => {

@@ -1,12 +1,10 @@
 /**
  * `run-axioms` (docs/HIDDEN_CODE.md) against another reading of the same axioms, in TypeScript: for random inputs and outputs of a hidden run both say the same of random
- * axioms. The run's journal is made of random values, as nothing here depends on what made it.
+ * axioms. The run is made of random values, as nothing here depends on what made it.
  */
 import { readFileSync } from 'node:fs'
-import { bytesToBase64, sha256Sync, utf8 } from '@chronolog/canonical'
-import {
-  openWasiProcessFields, runWasiProcessForProof, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, WASI_PROCESS_SEALED_FIELDS, wasiProcessSealedJournal, type WasiProcessSealedField,
-} from '@chronolog/materializer'
+import { bytesToBase64, handOverRun, type RunField, runJournal, runKey, runOutcome, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
+import { runWasiProcessForProof, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import fc from 'fast-check'
@@ -21,11 +19,12 @@ const program = casRef((await putBlobDag(cas, new Uint8Array(readFileSync(new UR
 const salt = sha256Sync(utf8('salt'))
 
 async function says(input: JsonValue, output: JsonValue, axioms: readonly RunAxiom[]): Promise<boolean> {
-  const values = { ...Object.fromEntries(WASI_PROCESS_SEALED_FIELDS.map(f => [f, utf8('{}')])), input: utf8(JSON.stringify(input)), stdout: utf8(JSON.stringify(output)), outcome: utf8('{"exitCode":0,"outcome":"exit"}') } as Record<WasiProcessSealedField, Uint8Array>
-  const run = { journal: wasiProcessSealedJournal(salt, salt, values), openings: openWasiProcessFields(salt, values, ['input', 'outcome', 'stdout']) }, receipt = standInReceipt(run.journal)
+  const values = { input: utf8(JSON.stringify(input)), stdout: utf8(JSON.stringify(output)), outcome: runOutcome('exit') }, { leaves, run } = stateRun(salt, values)
+  const open = Object.fromEntries(Object.entries(values).map(([field, bytes]) => [field, { key: runKey(salt, field as RunField), bytes }]))
+  const shown = handOverRun(leaves, open), journal = runJournal(run), receipt = standInReceipt(journal)
   const { output: said } = await runWasiProcessForProof({
     cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 100_000_000, maxMemoryBytes: 32 * 65536 },
-    inputs: { args: [...runAxiomsArgs(axioms)], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(runAxiomsInput({ ...run, receipt })) }, context: {}, partition: 'public', salt, purpose: salt,
+    inputs: { args: [...runAxiomsArgs(axioms)], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(runAxiomsInput({ shown, journal, receipt })) }, context: {}, partition: 'public', salt, place: salt,
   })
   const { exitCode, stderr } = said as { exitCode: number; stderr: string }
   if (exitCode !== 0) expect(stderr).toBe('run-axioms:axiom')

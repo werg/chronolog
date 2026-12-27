@@ -1,19 +1,19 @@
 /** One signed root of a log follows from another, by the program that is proved and on roots that a log really has (docs/PRIVATE_STATE.md). A text stands in for each receipt. */
 import { readFileSync } from 'node:fs'
-import { bytesToBase64, bytesToHex, principalOf, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, hexToBytes, principalOf, utf8 } from '@chronolog/canonical'
 import type { ShownRows } from '@chronolog/kernel'
 import { casRef, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
-import { openWasiProcessFields, readWasiProcessOpenings, runWasiProcessForProof } from '../../materializer/src/wasi-process-proof.js'
+import { runWasiProcessForProof } from '../../materializer/src/wasi-process-proof.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { type FoldedRules, PRIVATE_HISTORY_READS, privateHistoryArgs, privateHistoryInput } from './private-history.js'
 import { advanceInput, privateHead, privateStateRun } from './private-state.js'
-import { amount, h } from './private-state-fixture.js'
+import { amount, h, openedOf } from './private-state-fixture.js'
 import { ROOT_FOLLOWS_ARGS, type RootFollowsAsk, readRootFollows, rootFollowsInput, rootFollowsRows } from './root-follows.js'
-import type { RunToRead } from './run-axioms.js'
+import { readableRun, type RunToRead } from './run-axioms.js'
 import { PRIVATE_BALANCE_REF, PRIVATE_HISTORY_REF, PRIVATE_NOTES_REF, ROOT_FOLLOWS_REF } from './sealed-programs.generated.js'
 import { standInReceipt } from './sealed-stand-in.js'
 
@@ -48,21 +48,21 @@ async function setUp(topic: string, bind = topic, config: Record<string, string>
     await expect.poll(async () => { await app.sync(); rows = (await app.show('app', rootFollowsRows(topic)))?.rows[0]; return rows !== undefined }, { timeout: 30_000, interval: 100 }).toBe(true)
     return rows!
   }
-  const run = async (name: string, stdin: Uint8Array, args: readonly string[], purpose: Uint8Array) => {
+  const run = async (name: string, stdin: Uint8Array, args: readonly string[], place: Uint8Array) => {
     const module = await wasm(name), salt = new Uint8Array(32).fill(5)
     const out = await runWasiProcessForProof({
       cas: app.cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: module, maxFuel: 200_000_000, maxMemoryBytes: 256 * 65536 },
-      inputs: { args: [...args], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(stdin) }, context: {}, partition: 'public', salt, purpose,
+      inputs: { args: [...args], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(stdin) }, context: {}, partition: 'public', salt, place,
     })
-    const { exitCode, stderr } = out.output as { exitCode: number; stderr: string }, openings = openWasiProcessFields(salt, out.sealed!.values, PRIVATE_HISTORY_READS)
-    return { why: exitCode === 0 ? null : stderr.trim(), read: { journal: out.journal, openings, receipt: standInReceipt(out.journal) } as RunToRead, opened: readWasiProcessOpenings(out.sealed!.statement, openings) }
+    const { exitCode, stderr } = out.output as { exitCode: number; stderr: string }, read = readableRun(out, PRIVATE_HISTORY_READS, standInReceipt(out.journal))
+    return { why: exitCode === 0 ? null : stderr.trim(), read, opened: openedOf(read.shown) }
   }
   /** The one proof of the steps from `from` to `to`. */
   const history = async (from: number, to: number, o: Partial<FoldedRules> = {}) => {
     const { log, topic: at } = { log: genesis.logId, topic, ...o }, steps: RunToRead[] = []
     for (let i = from; i < to; i++) {
-      const { args, purpose } = privateStateRun({ log, topic: at, author: principalOf(ANN.publicKeyHex) })
-      steps.push((await run('private-balance', advanceInput({ key: h(i + 1), state: amount(left[i]!), nextKey: h(i + 2), asks: amount(left[i]! - left[i + 1]!) }), args, purpose)).read)
+      const { args, place } = privateStateRun({ log, topic: at, author: principalOf(ANN.publicKeyHex) })
+      steps.push((await run('private-balance', advanceInput({ key: h(i + 1), state: amount(left[i]!), nextKey: h(i + 2), asks: amount(left[i]! - left[i + 1]!) }), args, place)).read)
     }
     const made = await run('private-history', privateHistoryInput({ steps }), privateHistoryArgs({ log, topic: at, from: head(from), program: PRIVATE_BALANCE_REF, ...o }), new Uint8Array(32).fill(8))
     expect(made.why).toBe(null)
@@ -86,7 +86,7 @@ describe('a root that follows from another', () => {
     // Whoever reads it says which reducer and image they go by
     expect(() => readRootFollows(opened, { reducer: ROOT_FOLLOWS_REF })).toThrow('ROOT_FOLLOWS_REDUCER')
     expect(() => readRootFollows(opened, { reducer: t.reducer, own: h(1) })).toThrow('ROOT_FOLLOWS_IMAGE')
-    expect(() => readRootFollows({ ...opened, module: utf8(JSON.stringify(PRIVATE_NOTES_REF)) }, { reducer: t.reducer })).toThrow('ROOT_FOLLOWS_PROGRAM')
+    expect(() => readRootFollows({ ...opened, program: hexToBytes(PRIVATE_NOTES_REF.slice(-64)) }, { reducer: t.reducer })).toThrow('ROOT_FOLLOWS_PROGRAM')
 
     const other = program.slice()
     other[other.length - 1]! ^= 1

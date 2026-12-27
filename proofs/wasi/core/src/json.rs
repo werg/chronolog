@@ -452,8 +452,7 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// `decodeUtf8`: a fatal `TextDecoder`, which also drops one leading byte order mark.
+/// `decodeUtf8`: a fatal `TextDecoder` that keeps a leading byte order mark.
 pub fn decode_utf8(bytes: &[u8]) -> Option<&str> {
-    let text = core::str::from_utf8(bytes).ok()?;
-    Some(text.strip_prefix('\u{feff}').unwrap_or(text))
+    core::str::from_utf8(bytes).ok()
 }

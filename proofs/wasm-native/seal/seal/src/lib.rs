@@ -3,7 +3,7 @@
 //! What it finds is what the machine kept of the run: arguments, input, both outputs, exit code, fuel and pages. What the prover adds (salt, limits, environment, place) only goes into the name: the
 //! program can't have seen it. A run with grants, effects or anything read besides its input has no proof here, so those fields are empty.
 
-use chronolog_run_statement::{End, FIELDS, Field, PROCESS_RULES, head, key, names, outcome};
+use chronolog_run_statement::{End, FIELDS, Field, PROCESS_RULES, fuel, head, key, names, outcome};
 use chronolog_wasm_lower::program::{GUEST_LINES, HEADER, LINE, Space};
 use runtime::{Message, blake3_of, bytes, commitment, must, number, say};
 
@@ -45,7 +45,7 @@ fn args(salt: &Digest) -> Digest {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() {
-    let [fuel, code, stdout, stderr, pages, end] =
+    let [instructions, code, stdout, stderr, pages, calls, end] =
         core::array::from_fn(|i| number(Space::Facts, 8 * i as u32));
     // What the prover adds: the run's salt, a hidden program's salt and its module's hash, and the rest of the question
     let from_prover = |at: u32| -> Digest {
@@ -68,7 +68,9 @@ pub extern "C" fn _start() {
         out.copy_from_slice(&bytes(Space::Facts, 64, 32));
         out
     };
-    must(fuel <= most_fuel);
+    // Neither comes near to 64 bits in a run that has a proof
+    let took = instructions + calls;
+    must(took <= most_fuel);
     // The machine's memory ends where the module says. If it stayed within the limit, then the limit refused nothing
     must(pages * 65536 <= most_memory);
     let from = |field, space, at, n| leaf(&salt, field, n, |to| to.take(64, space, at, n));
@@ -88,7 +90,7 @@ pub extern "C" fn _start() {
         Field::Outcome => own(field, &outcome(End::Exit, code as u32 as i32, 0)),
         Field::Stdout => from(field, Space::Stdout, 0, short(stdout)),
         Field::Stderr => from(field, Space::Stderr, 0, short(stderr)),
-        Field::Fuel => own(field, &fuel.to_le_bytes()),
+        Field::Fuel => own(field, &fuel(took, instructions)),
         Field::Grants | Field::Effects | Field::Reads | Field::State | Field::Given => {
             own(field, &[])
         }

@@ -180,6 +180,8 @@ pub extern "C" fn rust_main() -> ! {
     let input = unsafe { core::slice::from_raw_parts(witness_words.as_ptr() as *const u8, witness_len) };
     let (inv, module) = Invocation::decode(input).expect("WASI_PROCESS_INPUT_INVALID");
     assert!(!module.is_empty(), "SP1_REF_REQUIRES_MODULE_BYTES");
+    // An SP1 proof does not hide, and this guest takes no other proofs: the journal is the name alone
+    assert!(inv.salt == [0; 32] && inv.by == [0; 32], "SP1_PROOFS_DO_NOT_HIDE");
     let finished = chronolog_wasm_compiler::exec::run(inv, &module).unwrap_or_else(|_| syscall_halt(2));
     commit_journal_and_halt(&finished.journal)
 }

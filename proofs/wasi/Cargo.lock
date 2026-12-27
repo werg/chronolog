@@ -547,6 +547,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-run-statement"
+version = "0.1.0"
+
+[[package]]
 name = "chronolog-wasi-methods"
 version = "0.1.0"
 dependencies = [
@@ -557,6 +561,7 @@ dependencies = [
 name = "chronolog-wasi-proof-core"
 version = "0.1.0"
 dependencies = [
+ "chronolog-run-statement",
  "sha1",
  "sha2",
  "wasmi",
@@ -569,6 +574,7 @@ name = "chronolog-wasi-prover"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "chronolog-run-statement",
  "chronolog-wasi-methods",
  "chronolog-wasi-proof-core",
  "risc0-binfmt",
@@ -585,6 +591,7 @@ name = "chronolog-wasi-verifier"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "chronolog-run-statement",
  "chronolog-wasi-proof-core",
  "risc0-zkvm",
  "serde_json",

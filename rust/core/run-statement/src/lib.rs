@@ -54,6 +54,29 @@ pub const FIELDS: [Field; 16] = {
     ]
 };
 
+impl Field {
+    pub fn name(self) -> &'static str {
+        [
+            "program",
+            "rules",
+            "args",
+            "input",
+            "environment",
+            "grants",
+            "limits",
+            "place",
+            "outcome",
+            "stdout",
+            "stderr",
+            "effects",
+            "reads",
+            "state",
+            "fuel",
+            "given",
+        ][self as usize]
+    }
+}
+
 /// What opens one field, and says nothing of the others. The salt of a public run is zero.
 pub fn key(hash: impl Fn(&[&[u8]]) -> Digest, salt: &Digest, field: Field) -> Digest {
     hash(&[salt, &(field as u64).to_le_bytes()])

@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 chronolog-wasi-proof-core = { path = "../core", features = ["reference"] }
+chronolog-run-statement = { path = "../../../rust/core/run-statement" }
 serde_json = "1"
 sha2 = "0.10.9"
 wasmparser = { version = "0.228.0", default-features = false, features = ["validate", "features", "std"] }

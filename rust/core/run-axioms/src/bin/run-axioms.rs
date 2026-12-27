@@ -7,8 +7,9 @@ use alloc::{format, string::String, vec::Vec};
 use chronolog_run_axioms::{
     axioms::{all_hold, Values},
     json::{parse, Json},
-    run::{SealedRun, FIELDS},
+    run::SealedRun,
 };
+use chronolog_run_statement::{Field, FIELDS};
 use chronolog_sealed_guest::state::{commit, hex, Reader, FORMAT};
 
 fn json(bytes: &[u8]) -> Result<Json, &'static str> {
@@ -36,9 +37,13 @@ fn answer(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
     };
     for field in FIELDS {
         // The two streams of the program are its own to fill, and what isn't opened can't be spoken of
-        if let Some(value) = run.field(field).filter(|_| field != "stderr") {
-            values.push((if field == "stdout" { "output" } else { field }, json(value)?));
-        }
+        let Some(bytes) = run.field(field) else { continue };
+        values.push(match field {
+            Field::Stderr => continue,
+            Field::Input => ("input", json(bytes)?),
+            Field::Stdout => ("output", json(bytes)?),
+            _ => (field.name(), run.json(field).ok_or("run-axioms:json")?),
+        });
     }
     if !all_hold(&values, &json(axioms)?) {
         return Err("run-axioms:axiom");
@@ -46,7 +51,7 @@ fn answer(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
     let at = |field: &str, name: &str| values.iter().find(|(f, _)| *f == field).and_then(|(_, v)| v.get(name)).map(Json::canonical_string);
     let says = at("output", "says").unwrap_or_else(|| "null".into());
     if !of_topic {
-        let run_is = hex(&run.journal);
+        let run_is = hex(&run.name());
         return r.0.is_empty().then(|| format!("{{\"format\":\"chronolog-run-axioms/v1\",\"run\":\"{run_is}\",\"says\":{says}}}\n").into_bytes()).ok_or("run-axioms:input");
     }
     let mut keys = || Some((r.hash()?, r.hash()?, r.hash().filter(|_| r.0.is_empty())?));

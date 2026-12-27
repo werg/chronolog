@@ -468,7 +468,7 @@ describe('the processes profile', () => {
     const { processes: _, ...plain } = descriptor
     const [posix, other] = await Promise.all([descriptor, plain].map(d => runWasiProcessForProof({ cas, descriptor: d, inputs: {}, context: null, partition: 'public' })))
     expect(posix!.input.processes).toBe(WASI_PROC_V3_PROCESSES_V1)
-    expect(posix!.statement.preState).not.toBe(other!.statement.preState)
+    expect(posix!.fields.grants).not.toEqual(other!.fields.grants)
     await expect(runWasiProcessForProof({ cas, descriptor: { ...descriptor, processes: 'unbounded' as never }, inputs: {}, context: null, partition: 'public' })).rejects.toThrow('NOT_PROVABLE:processes')
   })
 })

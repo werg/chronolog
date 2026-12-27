@@ -46,7 +46,9 @@ function readSp1Fixture(name: string) {
   return {
     receipt: new Uint8Array(readFileSync(new URL('receipt.bin', dir))),
     vkHex: bytesToHex(new Uint8Array(readFileSync(new URL('vk.bin', dir)))),
-    journal: readFileSync(new URL('journal.json', dir), 'utf8'),
+    /** What the proof of a run shows, and what one of several proofs or of a build says. */
+    get shows() { return bytesToHex(new Uint8Array(readFileSync(new URL('journal.bin', dir)))) },
+    get journal() { return readFileSync(new URL('journal.json', dir), 'utf8') },
   }
 }
 
@@ -65,8 +67,8 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       const fx = readSp1Fixture(name)
       const sp1: WasiProcessSp1Build = {
         format: 'chronolog-wasi-sp1-build/v1',
-        modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
-        maxMemoryBytes: run.statement.maxMemoryBytes,
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
         compiler: COMPILER_ID,
         baseHost: WASI_SP1_BASE_HOST_REF,
         vkHash: fx.vkHex,
@@ -82,15 +84,13 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
     // 1. Build a single proof (for notes) and a 3-in-1 recursive batch proof (for notes + pipeline + call-fork).
     const singleProof = await putWasiProcessProof(cas, {
       profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: items[0]!.fx.vkHex, sp1: items[0]!.sp1,
-      receipt: items[0]!.fx.receipt, journal: items[0]!.fx.journal,
-      executables: items[0]!.run.invocation.executables, output: items[0]!.run.output, reads: items[0]!.run.observed,
+      receipt: items[0]!.fx.receipt, run: items[0]!.run,
     })
     const batchFx = readSp1Fixture('batch-3')
     const batchProof = await putWasiProcessBatchProof(cas, {
       receipt: batchFx.receipt, batchJournal: batchFx.journal, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
       entries: items.map(i => ({
-        engine: 'aot' as const, image: i.fx.vkHex, journal: i.fx.journal,
-        executables: i.run.invocation.executables, output: i.run.output, reads: i.run.observed, sp1: i.sp1,
+        profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: i.fx.vkHex, sp1: i.sp1, run: i.run,
       })),
     })
 
@@ -151,8 +151,8 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       const fx = readSp1Fixture('notes')
       const sp1: WasiProcessSp1Build = {
         format: 'chronolog-wasi-sp1-build/v1',
-        modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
-        maxMemoryBytes: run.statement.maxMemoryBytes,
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
         compiler: COMPILER_ID,
         baseHost: WASI_SP1_BASE_HOST_REF,
         vkHash: fx.vkHex,
@@ -163,8 +163,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       }).drvHash
       const proof = await putWasiProcessProof(writerCas, {
         profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, sp1,
-        receipt: fx.receipt, journal: fx.journal,
-        executables: run.invocation.executables, output: run.output, reads: run.observed,
+        receipt: fx.receipt, run: run,
       })
       const reducerPkg = await putPackageDag(writerCas, {
         name: 'test/notes-sp1-reducer', version: '1.0.0', runtime: 'esm-quickjs',
@@ -197,9 +196,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         parseCasRef(reducerPkg.ref),
         parseCasRef(driveRoot),
         parseCasRef(proof.proof.receiptRef),
-        parseCasRef(proof.proof.journalRef),
-        parseCasRef(proof.outputRef!),
-        parseCasRef(proof.readsRef!),
+        parseCasRef(proof.runRef),
       ])
 
       // Author the command WITHOUT ordinary execution claims (`attest: false`) so cold readers MUST prove it.
@@ -266,9 +263,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         parseCasRef(reducerPkg.ref),
         parseCasRef(driveRoot),
         parseCasRef(proof.proof.receiptRef),
-        parseCasRef(proof.proof.journalRef),
-        parseCasRef(proof.outputRef!),
-        parseCasRef(proof.readsRef!),
+        parseCasRef(proof.runRef),
       ])
       await untrustedWriter.authorCommand({
         domain: 'os', topic: 'process', command: 'run',
@@ -333,8 +328,8 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       })
       const sp1: WasiProcessSp1Build = {
         format: 'chronolog-wasi-sp1-build/v1',
-        modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
-        maxMemoryBytes: run.statement.maxMemoryBytes,
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
         compiler: COMPILER_ID,
         baseHost: WASI_SP1_BASE_HOST_REF,
         vkHash: fx.vkHex,
@@ -346,8 +341,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       }).drvHash
       const proof = await putWasiProcessProof(writerCas, {
         profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, sp1,
-        receipt: fx.receipt, journal: fx.journal,
-        executables: run.invocation.executables, output: run.output, reads: run.observed,
+        receipt: fx.receipt, run: run,
       })
 
       // 1. Verify DerivationClaimIndex ingests compile-proof/v1 and chain-proof/v1 without polluting claims/proofs.
@@ -416,9 +410,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         parseCasRef(reducerPkg.ref),
         parseCasRef(driveRoot),
         parseCasRef(proof.proof.receiptRef),
-        parseCasRef(proof.proof.journalRef),
-        parseCasRef(proof.outputRef!),
-        parseCasRef(proof.readsRef!),
+        parseCasRef(proof.runRef),
         parseCasRef(compileCert.receiptRef),
         parseCasRef(compileCert.journalRef),
       ])
@@ -709,8 +701,8 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       const fx = readSp1Fixture('notes')
       const sp1: WasiProcessSp1Build = {
         format: 'chronolog-wasi-sp1-build/v1',
-        modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
-        maxMemoryBytes: run.statement.maxMemoryBytes,
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
         compiler: COMPILER_ID,
         baseHost: WASI_SP1_BASE_HOST_REF,
         vkHash: fx.vkHex,
@@ -738,7 +730,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
             httpRes.end(JSON.stringify({
               proof: { profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, compressed: true, sp1 },
               vkHex: fx.vkHex,
-              journal: fx.journal,
+              journalHex: fx.shows,
               receiptHex: bytesToHex(fx.receipt),
             }))
             return

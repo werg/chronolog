@@ -35,7 +35,7 @@ describe('a private state with one head', () => {
     expect(await t.send('advance', { proof, says: { to: 'cleo' } })).toBe('private-state:args')
     expect(await t.send('advance', { proof: (await t.prove(takes(30n), { at: 'other' })).proof })).toBe('private-state:proof')
     expect(await t.send('advance', { proof: (await t.prove(takes(30n), { opens: ['args', 'limits', 'outcome', 'stdout'] })).proof })).toBe('private-state:program')
-    expect(await t.send('advance', { proof: (await t.prove(takes(30n), { opens: ['args', 'limits', 'module', 'stdout'] })).proof })).toBe('private-state:refused')
+    expect(await t.send('advance', { proof: (await t.prove(takes(30n), { opens: ['args', 'limits', 'program', 'stdout'] })).proof })).toBe('private-state:refused')
     // Another program that keeps private states by other rules
     const strict = await topicOf('private-balance', { head: privateHead(first.key, first.state) }, 'purse', PRIVATE_NOTES_REF)
     expect(await strict.send('advance', { proof: (await strict.prove(takes(30n))).proof })).toBe('private-state:program')
@@ -46,9 +46,9 @@ describe('a private state with one head', () => {
 
   it('goes by its members only where the topic says so: each vouches with a command of their own, once, for the run that waits', async () => {
     const [x, y, z] = [h(101), h(102), h(103)], by = { members: [x, y], needs: 2 }, start = { head: privateHead(first.key, first.state) }, says = { to: 'Zoë' }
-    const t = await topicOf('private-balance', start, 'purse', PRIVATE_BALANCE_REF, by), { proof: run, id } = await t.prove(takes(30n), { says })
+    const t = await topicOf('private-balance', start, 'purse', PRIVATE_BALANCE_REF, by), { handed: run, id } = await t.prove(takes(30n), { says })
     expect(await t.send('advance', { run, says }, BEN)).toBe('private-state:args')
-    expect(await t.send('advance', { run: (await t.prove(takes(30n), { at: 'other' })).proof })).toBe('private-state:run')
+    expect(await t.send('advance', { run: (await t.prove(takes(30n), { at: 'other' })).handed })).toBe('private-state:run')
     expect(await t.send('advance', { run, says })).toBe('ok')
     expect(t.state()).toMatchObject(start)
     expect(await t.send('vouch', { author: ANN, run: id }, z)).toBe('private-state:not_allowed')
@@ -56,7 +56,7 @@ describe('a private state with one head', () => {
     for (const twice of [1, 2]) expect([twice, await t.send('vouch', { author: ANN, run: id }, x), t.state().head]).toEqual([twice, 'ok', start.head])
     // Another run takes its place, and what was said of the first doesn't count for it
     const other = await t.prove(takes(40n))
-    expect(await t.send('advance', { run: other.proof })).toBe('ok')
+    expect(await t.send('advance', { run: other.handed })).toBe('ok')
     expect(await t.send('vouch', { author: ANN, run: id }, y)).toBe('private-state:run')
     expect([await t.send('vouch', { author: ANN, run: other.id }, y), t.state().head]).toEqual(['ok', start.head])
     expect(await t.send('vouch', { author: ANN, run: other.id }, x)).toBe('ok')

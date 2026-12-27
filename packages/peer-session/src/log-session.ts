@@ -7060,12 +7060,7 @@ export class LogSession {
           }
         }
         if (this.#sp1ProverClosed || this.#closing !== null) break
-        const proofRoots = [
-          cert.proof.receiptRef,
-          cert.proof.journalRef,
-          ...(cert.outputRef !== undefined ? [cert.outputRef] : []),
-          ...(cert.readsRef !== undefined ? [cert.readsRef] : []),
-        ].map(parseCasRef)
+        const proofRoots = [cert.proof.receiptRef, cert.runRef].map(parseCasRef)
         if (this.host !== null && this.#online) {
           await this.publishContent(proofRoots)
         }

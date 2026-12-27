@@ -1,7 +1,7 @@
 # Hidden programs
 
 A log can keep its program to itself and still say something of it that nobody has to take on trust. The program that says it, `bound-code`, is public (`rust/core/bound-code`). It reads the
-hidden parts in a [sealed process proof](WASI_PROCESS_PROOFS.md#sealed-runs), and only its answer is opened.
+hidden parts in a [hidden run](WASI_PROCESS_PROOFS.md#hidden-runs), and only its answer is opened.
 
 ```js
 import { boundCodeAsk, readBoundCode } from '@chronolog/peer-session/shown'
@@ -9,11 +9,11 @@ import { boundCodeAsk, readBoundCode } from '@chronolog/peer-session/shown'
 const stdin = boundCodeAsk({
   binding: await app.showBinding('ledger'),      // SHOWN.md §8. Stays with the owner, like all of this input
   among: null, topic: false, unchangedSinceMs,
-  runs: [key],                                   // the key of `module` of a sealed run by the hidden program
+  runs: [key],                                   // `runKey(salt, 'program')` of a hidden run by the hidden program
   claims: [['builtins-within', []], ['imports-within', []]],
 })
-// The owner proves a run of BOUND_CODE_REF on it with a salt and the checker's purpose, and opens `module`, `limits`, `outcome` and `stdout`
-const said = readBoundCode(opened)               // the checker, with what `verifyWasiProcessSealedProof` opened
+// The owner proves a run of BOUND_CODE_REF on it with a salt and the checker's `place`, and opens `program`, `limits`, `outcome` and `stdout`
+const said = readBoundCode(open)                 // the checker, with what `verifyWasiProcessProof` gives as `open`
 ```
 
 `readBoundCode` takes only the words of `bound-code` itself, and only if it exited with 0. The checker compares what `said` names with what it asked for. An answer names everything that it claims, and the program
@@ -26,7 +26,7 @@ exits with 1 and an empty output if any of it isn't so.
 | `topic` | The topic, or null if it isn't said |
 | `unchangedSinceMs` | The program has been the same since then or longer |
 | `sealed` | It is shown that nobody can change the binding any more |
-| `modules` | Commitments to the bound module. If one is `sealed.module` in the journal of another sealed run, the bound program made that run |
+| `modules` | Leaves of the bound module. If one is the `program` leaf of another hidden run, the bound program made that run |
 | `claims` | What is so of the program |
 
 | Claim | Of what |
@@ -36,13 +36,13 @@ exits with 1 and an empty output if any of it isn't so.
 
 - **What it doesn't say:** what the program computes. [Axioms of its runs](#axioms-of-a-hidden-programs-runs) do. It doesn't say either that the log's state is what the program makes of its entries.
 - **What stays visible:** that somebody asked `bound-code`, the limits of the run, and in `under.logs` how many logs there are to choose from. With `under.root` the log is known.
-- **How well it hides** is what the proof system's authors claim, and nobody has written down a proof of it ([Sealed runs](WASI_PROCESS_PROOFS.md#sealed-runs)).
+- **How well it hides** is what the proof system's authors claim, and nobody has written down a proof of it ([Hidden runs](WASI_PROCESS_PROOFS.md#hidden-runs)).
 - **Cost:** 0.4 million fuel under a root, 25 million with the signatures. `bound-code` is public, so its translated program (jet) may prove it.
 
 ## Axioms of a hidden program's runs
 
-What a hidden program does is held to axioms that everybody sees. The program's own run is proved sealed and opens nothing. `run-axioms` (`rust/core/run-axioms`) is public. It reads that run in a sealed run of its own,
-checks its proof and the axioms, and names the run by the SHA-256 of its journal. [The first proof becomes a part of the second](WASI_PROCESS_PROOFS.md#proofs-inside-of-a-sealed-run), so one is left, and nobody but
+What a hidden program does is held to axioms that everybody sees. The proof of the program's own run opens nothing. `run-axioms` (`rust/core/run-axioms`) is public. It reads that run in a hidden run of its own,
+checks its proof and the axioms, and says [the run's name](RUN_STATEMENT.md). [The first proof becomes a part of the second](WASI_PROCESS_PROOFS.md#runs-that-take-other-proofs), so one is left, and nobody but
 the owner sees the program, its input or its output.
 
 ```js
@@ -78,7 +78,7 @@ const axioms = [
 `{"state":…, "asks":…}` and prints `{"state":…, "says":…}`. Each step is `advance { proof, says? }`, the proof of `run-axioms`. The log takes it if it holds and is for this topic, the
 axioms are the topic's, the state before is the log's, and **the code is the topic's code**. Axioms may speak of `words`, the public words of the command, and of `author` too.
 
-`code` is a commitment to everything that a run is given besides its input: module, arguments, environment, limits, packages, time, and what it read of the drive. The module alone would say little: an interpreter
+`code` is a commitment to everything that a run is given besides its input: program, arguments, environment, grants, limits, and what it read of the drive. The program alone would say little: an interpreter
 with another script is another program. So the state is what one hidden program makes of the owner's commands, one after the other, and each time the axioms held.
 
 The hidden run is proved on the reference image, since a jet's image names its program. That costs about 250 to 300 cycles for each byte of the hidden module and 25 for each unit of its fuel, so it is for small programs as yet.
@@ -87,11 +87,11 @@ The hidden run is proved on the reference image, since a jet's image names its p
 ## A hidden program that was proved to keep a law
 
 Axioms of runs say what a program did. A machine-checked proof says what it does **whatever it is asked**: the program's bytes keep a promise, for every input and in every state. Whoever has such a proof can let others know
-that it holds, and show neither the program nor the proof. Two runs are proved, both sealed:
+that it holds, and show neither the program nor the proof. Two runs are proved, both hidden:
 
 1. The law's checker, a public program, reads the statement about the hidden program in its arguments and the proof on its input. It ends with 0 if the proof holds. This run opens nothing.
 2. `kept-code` (`rust/core/kept-code`), public too, reads that run and checks its proof. It sees that the checker was the law's, that it was asked for just this law of just this program, and that it passed. It then links the program with
-   the law's shell and says which module that makes: by the commitment to `module` in the runs of it, or by the `code` of a topic.
+   the law's shell and says which module that makes: by the leaf of `program` in the runs of it, or by the `code` of a topic.
 
 ```js
 import { keptCodeArgs, keptCodeInput, lawCheckerArgs, readKeptCode } from '@chronolog/peer-session/kept-code'

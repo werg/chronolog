@@ -6,7 +6,8 @@
 #![no_std]
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
-use chronolog_run_axioms::{json::{parse, Json}, run::SealedRun};
+use chronolog_run_axioms::{json::{parse, Json}, run::{sha256, SealedRun}};
+use chronolog_run_statement::{environment, leaf, Field};
 use chronolog_sealed_guest::state::{commit, from_hex, hex, Hash, Reader};
 
 // How a log names a module by its bytes
@@ -17,10 +18,14 @@ pub mod link;
 
 pub const FORMAT: &str = "chronolog-kept-code/v1";
 const GAP: &str = "{file}";
-/// What a run has that was given nothing but its arguments and its input. The checker's word is worth something only then: a variable of its environment could change it.
-const BARE: [(&str, &[u8]); 2] = [("environment", br#"{"cwd":"/mnt","env":["PWD=/mnt"]}"#), ("reads", br#"{"dirs":{},"entries":{},"log":[],"pure":true}"#)];
-/// The place of `module` among what makes a hidden program (`privateCode`): args, context, environment, limits, module, programs, reads.
-const MODULE: usize = 4;
+/// Whether a run was given nothing but its arguments and its input: no variables, no programs or files, and nothing that it read. The checker's word is worth something only
+/// then: a variable of its environment could change it. When it ran is its own affair.
+fn bare(run: &SealedRun) -> bool {
+    let nothing = environment(0, "", "/mnt", &[("PWD", "/mnt")]).unwrap_or_default();
+    // The time and the id come first, and the id ends with the first zero after the time
+    let given = run.field(Field::Environment).and_then(|e| e.get(8..)).and_then(|e| e.get(e.iter().position(|b| *b == 0)?..));
+    given == nothing.get(8..) && [Field::Grants, Field::Reads].iter().all(|f| run.field(*f) == Some(&[]))
+}
 
 /// The bytes as a number, little-endian, in decimal.
 fn decimal(bytes: &[u8]) -> String {
@@ -94,12 +99,9 @@ fn law_of(text: &[u8]) -> Option<Law> {
 fn named(bytes: &[u8]) -> String {
     cas::cas_ref(&cas::blob_dag_hash(bytes))
 }
-fn quoted(text: String) -> Vec<u8> {
-    Json::Str(text).canonical_string().into_bytes()
-}
 
-/// `args`: `kept-code <law>`. Input, all of it hidden: the checker's sealed run, the program, the shell if the law has one, how many commitments to its module there are, each a key
-/// of `module` in a sealed run, and how many hidden programs of logs, each a key and the seven values of `privateCode`.
+/// `args`: `kept-code <law>`. Input, all of it hidden: the checker's sealed run, the program, the shell if the law has one, how many commitments to its module there are, each the key
+/// of `program` in a hidden run, and how many hidden programs of logs, each a key and the seven values of `privateCode`.
 pub fn kept_code(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
     let bad = "kept-code:input";
     let law = match args {
@@ -113,30 +115,30 @@ pub fn kept_code(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str
         return Err("kept-code:proof");
     }
     let program = r.value().ok_or(bad)?;
-    if run.field("module") != Some(&quoted(law.checker)) || BARE.iter().any(|(name, value)| run.field(name) != Some(value)) {
+    if run.program() != Some(law.checker) || !bare(&run) {
         return Err("kept-code:checker");
     }
     let asked = law.statement.0 + &file_term(program) + &law.statement.1;
-    let words = ["antt-core".into(), "--proves".into(), asked, "submission.a".into()].map(Json::Str);
-    if run.field("args") != Some(Json::Array(words.into()).canonical_string().as_bytes()) {
+    if !run.was_asked(&[b"antt-core", b"--proves", asked.as_bytes(), b"submission.a"]) {
         return Err("kept-code:asked");
     }
     if !run.exited() {
         return Err("kept-code:refused");
     }
     let shell = law.shell.map(|name| r.value().filter(|bytes| named(bytes) == name).ok_or("kept-code:shell")).transpose()?;
-    let module = quoted(named(&link::link(program, shell).map_err(|_| "kept-code:link")?));
+    let module = cas::blob_dag_hash(&link::link(program, shell).map_err(|_| "kept-code:link")?);
 
     let mut said = [Vec::new(), Vec::new()];
     for _ in 0..r.number().ok_or(bad)? {
-        said[0].push(cas::domain_hash("chronolog-wasi-seal/v1", &[&r.hash().ok_or(bad)?[..], &module].concat()));
+        said[0].push(leaf(sha256, &r.hash().ok_or(bad)?, Field::Program, &module));
     }
     for _ in 0..r.number().ok_or(bad)? {
         let key: Hash = r.hash().ok_or(bad)?;
         let from = r.0;
         for at in 0..7 {
             let value = r.value().ok_or(bad)?;
-            if at == MODULE && value != module {
+            // The program is the first of them (`SealedRun::code`)
+            if at == 0 && value != module {
                 return Err("kept-code:module");
             }
         }
@@ -147,5 +149,5 @@ pub fn kept_code(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str
         return Err(bad);
     }
     let list = |all: &[Hash]| all.iter().map(|h| format!("\"{}\"", hex(h))).collect::<Vec<_>>().join(",");
-    Ok(format!("{{\"format\":\"{FORMAT}\",\"modules\":[{}],\"codes\":[{}]}}\n", list(&said[0]), list(&said[1])).into_bytes())
+    Ok(format!("{{\"format\":\"{FORMAT}\",\"programs\":[{}],\"codes\":[{}]}}\n", list(&said[0]), list(&said[1])).into_bytes())
 }

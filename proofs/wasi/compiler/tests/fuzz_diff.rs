@@ -326,21 +326,18 @@ fn differential_fuzz_ir_vs_strict_rv64im_200_modules() {
         let img = emit_rv64im(&compiled, cfg);
         assert!(!img.words.is_empty(), "seed {seed}: empty rv64 image");
 
-        let j: serde_json::Value = serde_json::from_slice(&ir.journal).unwrap();
-        match j["outcome"].as_str().unwrap() {
+        match ir.result.outcome.name() {
             "exit" => ok_exits += 1,
             "trapped" => ok_traps += 1,
             other => panic!("seed {seed}: unexpected outcome {other}"),
         }
         // Fuel boundary check on every 10th module: exact fuel exits, fuel-1 exhausts!
-        if seed % 10 == 0 && j["outcome"].as_str() == Some("exit") {
-            let used = j["fuel"]["used"].as_u64().unwrap();
+        if seed % 10 == 0 && ir.result.outcome.name() == "exit" {
+            let used = ir.result.fuel_used;
             let exact = exec::run(make_inv(used), &wasm).unwrap();
-            let ej: serde_json::Value = serde_json::from_slice(&exact.journal).unwrap();
-            assert_eq!(ej["outcome"].as_str(), Some("exit"), "seed {seed}: exact fuel {used} should exit");
+            assert_eq!(exact.result.outcome.name(), "exit", "seed {seed}: exact fuel {used} should exit");
             let short = exec::run(make_inv(used - 1), &wasm).unwrap();
-            let sj: serde_json::Value = serde_json::from_slice(&short.journal).unwrap();
-            assert_eq!(sj["outcome"].as_str(), Some("fuel_exhausted"), "seed {seed}: fuel-1 should exhaust");
+            assert_eq!(short.result.outcome.name(), "fuel_exhausted", "seed {seed}: fuel-1 should exhaust");
         }
     }
     assert!(ok_exits > 150 && ok_traps > 5, "expected mix of exits ({ok_exits}) and traps ({ok_traps})");

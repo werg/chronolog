@@ -1,10 +1,10 @@
 /** What `bound-code` says of a program that a log runs (docs/HIDDEN_CODE.md), by the module that is proved, in a sealed run. */
 import { readFileSync } from 'node:fs'
-import { bytesToBase64, bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, hexToBytes, runKey, runOutcome, stateRun, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
-import { openWasiProcessFields, readWasiProcessOpenings, runWasiProcessForProof } from '../../materializer/src/wasi-process-proof.js'
+import { runWasiProcessForProof } from '../../materializer/src/wasi-process-proof.js'
 import { boundCodeAsk, type BoundCodeAsk, readBoundCode } from './bound-code.js'
 import { BOUND_CODE_REF } from './sealed-programs.generated.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -22,14 +22,14 @@ async function run(module: Uint8Array, stdin: Uint8Array, seal: number) {
   const program = casRef((await putBlobDag(cas, module, 'public')).hash)
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 2_000_000_000, maxMemoryBytes: 64 * 65536 } as const
   return runWasiProcessForProof({
-    cas, descriptor, inputs: { args: [], timeMs: 0, intentId: 'bound-code', stdinBase64: bytesToBase64(stdin) }, context: {}, partition: 'public', salt: salt(seal), purpose: salt(9),
+    cas, descriptor, inputs: { args: [], timeMs: 0, intentId: 'bound-code', stdinBase64: bytesToBase64(stdin) }, context: {}, partition: 'public', salt: salt(seal), place: salt(9),
   })
 }
 const wasm = (name: string) => new Uint8Array(readFileSync(new URL(`../wasm/${name}.wasm`, import.meta.url)))
 const says = async (ask: BoundCodeAsk, name = 'bound-code') => {
-  const { sealed, statement, output } = await run(wasm(name), boundCodeAsk(ask), 1), { exitCode, stdout, stderr } = output as { exitCode: number; stdout: string; stderr: string }
-  if (statement.outcome !== 'exit') throw new Error(JSON.stringify([statement.outcome, output]))
-  const opened = readWasiProcessOpenings(sealed!.statement, openWasiProcessFields(salt(1), sealed!.values, ['module', 'outcome', 'stdout']))
+  const { fields, output } = await run(wasm(name), boundCodeAsk(ask), 1), { exitCode, stdout, stderr } = output as { exitCode: number; stdout: string; stderr: string }
+  if (typeof exitCode !== 'number') throw new Error(JSON.stringify(output))
+  const { program, outcome, stdout: printed } = fields, opened = { program, outcome, stdout: printed }
   if (exitCode === 0) return readBoundCode(opened)
   expect(stdout).toBe('')
   expect(() => readBoundCode(opened)).toThrow('BOUND_CODE_REFUSED')
@@ -62,18 +62,17 @@ describe('what is said of a program that stays hidden', () => {
   it('says under which root it is bound, since when, and that a sealed run is of it, and neither the program nor its configuration', async () => {
     const { log, binding } = await bound(code), { program, sinceMs } = checkBinding(binding, { log, topic: 'notes' }), root = bytesToHex(binding.shown.rows[0]!.root)
     // A run whose module is the bound one, and one of another module
-    const ours = openWasiProcessFields(salt(3), { module: utf8(JSON.stringify(program.module)) } as never, ['module'])[0]!
-    const answer = await says({ binding, among: null, topic: false, unchangedSinceMs: sinceMs, runs: [hexToBytes(ours.key)], claims: [['builtins-within', []], ['imports-within', ['chronolog:x']]] })
+    const own = hexToBytes(program.module.slice(-64)), ours = stateRun(salt(3), { program: own }).leaves[0]!
+    const answer = await says({ binding, among: null, topic: false, unchangedSinceMs: sinceMs, runs: [runKey(salt(3), 'program')], claims: [['builtins-within', []], ['imports-within', ['chronolog:x']]] })
     expect(answer).toMatchObject({ under: { root }, topic: null, unchangedSinceMs: sinceMs, sealed: false, claims: [['builtins-within', []], ['imports-within', ['chronolog:x']]] })
-    const { modules } = answer as { modules: readonly string[] }
-    expect(readWasiProcessOpenings({ sealed: { module: modules[0] } } as never, [ours]).module).toEqual(utf8(JSON.stringify(program.module)))
+    expect((answer as { programs: readonly string[] }).programs).toEqual([bytesToHex(ours)])
     for (const secret of [program.module, 'secret', 'notes', log]) expect(JSON.stringify(answer)).not.toContain(secret)
     // The same words by another program are worth nothing
-    const as = (module: string) => readBoundCode({ module: utf8(JSON.stringify(module)), outcome: utf8('{"exitCode":0,"outcome":"exit"}'), stdout: utf8(JSON.stringify(answer)) })
+    const as = (module: string) => readBoundCode({ program: hexToBytes(module.slice(-64)), outcome: runOutcome('exit'), stdout: utf8(JSON.stringify(answer)) })
     expect(as(BOUND_CODE_REF)).toEqual(answer)
     expect(() => as(program.module)).toThrow('BOUND_CODE_PROGRAM')
     expect(() => readBoundCode({ stdout: utf8(JSON.stringify(answer)) })).toThrow('BOUND_CODE_HIDDEN')
-    expect(await says({ binding, among: null, topic: true })).toMatchObject({ topic: 'notes', unchangedSinceMs: null, modules: [] })
+    expect(await says({ binding, among: null, topic: true })).toMatchObject({ topic: 'notes', unchangedSinceMs: null, programs: [] })
   }, 60_000)
 
   it('says nothing of a proof, topic, program, time or claim that is not so', async () => {

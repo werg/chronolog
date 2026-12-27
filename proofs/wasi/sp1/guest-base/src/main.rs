@@ -19,14 +19,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, hex};
 use chronolog_wasi_proof_core::host::{
-    Instance, Launch, Process, Shared, Spawner, Stop, Turn, HOST_BYTES_PER_FUEL,
+    Instance, Process, Shared, Spawner, Stop, Turn, HOST_BYTES_PER_FUEL,
     HOST_CALL_FUEL, SIGXCPU,
 };
 use chronolog_wasi_proof_core::json::{parse as parse_json, Json};
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
-use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity};
-use chronolog_wasi_proof_core::{classify, conclude, root_process, End};
+use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
+use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
 use chronolog_wasm_compiler::ir::{ConstExpr, ValType};
 use chronolog_wasm_compiler::rv64im::{
     eval_host_conv, eval_host_float_bin, eval_host_float_un, CALL_FRAME_BYTES, SLOT_BYTES,
@@ -70,7 +70,6 @@ const DEFAULT_CAS_MAX_CHUNK_BYTES: usize = 1024 * 1024;
 const SP1X_MAGIC: &[u8; 4] = b"SP1X";
 /// Matches `MAX_RECEIPT_BYTES` in `proofs/wasi/sp1/verifier/src/lib.rs`.
 const MAX_SP1_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
-const RUN_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-run/v3\",";
 const BATCH_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-batch/v1\",";
 const QUANTUM_STEP_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-quantum-step/v1\",";
 const COMPILE_FORMAT_MARKER: &[u8] = b",\"format\":\"chronolog-wasi-sp1-compile/v1\",";
@@ -218,8 +217,9 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// A run's journal is its name; of the others the beginning says what they are.
 fn allowed_sp1_journal(journal: &[u8]) -> bool {
-    journal.starts_with(RUN_JOURNAL_PREFIX)
+    journal.len() == 32
         || journal.starts_with(BATCH_JOURNAL_PREFIX)
         || journal.starts_with(QUANTUM_STEP_PREFIX)
         || (journal.starts_with(b"{\"baseHost\":\"sha256:") && contains_subslice(journal, COMPILE_FORMAT_MARKER))
@@ -304,138 +304,6 @@ fn parse_hex64(s: &str) -> Option<[u8; 32]> {
 fn parse_cas_ref_or_hex64(s: &str) -> Option<[u8; 32]> {
     let body = s.strip_prefix("cas:sha256-").unwrap_or(s);
     parse_hex64(body)
-}
-
-/// Compute the exact byte length of the leading `CWPI4` invocation framing so an optional `SP1X`
-/// trailer can be split cleanly before calling `Invocation::decode` (which rejects trailing bytes).
-fn cwpi4_prefix_len(bytes: &[u8]) -> Option<usize> {
-    struct Skip<'a> {
-        b: &'a [u8],
-        p: usize,
-    }
-    impl<'a> Skip<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let end = self.p.checked_add(n)?;
-            let out = self.b.get(self.p..end)?;
-            self.p = end;
-            Some(out)
-        }
-        fn u32(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn flag(&mut self) -> Option<bool> {
-            match self.take(1)?[0] {
-                0 => Some(false),
-                1 => Some(true),
-                _ => None,
-            }
-        }
-        fn skip_bytes(&mut self) -> Option<()> {
-            let n = self.u32()? as usize;
-            self.take(n)?;
-            Some(())
-        }
-        fn skip_strs(&mut self) -> Option<()> {
-            for _ in 0..self.u32()? {
-                self.skip_bytes()?;
-            }
-            Some(())
-        }
-        fn skip_pairs(&mut self) -> Option<()> {
-            for _ in 0..self.u32()? {
-                self.skip_bytes()?;
-                self.skip_bytes()?;
-            }
-            Some(())
-        }
-        fn skip_opt_int(&mut self) -> Option<()> {
-            if self.flag()? {
-                self.take(8)?;
-            }
-            Some(())
-        }
-        fn skip_opt_str(&mut self) -> Option<()> {
-            if self.flag()? {
-                self.skip_bytes()?;
-            }
-            Some(())
-        }
-        fn skip_limits(&mut self) -> Option<()> {
-            self.skip_opt_int()?;
-            self.skip_opt_int()?;
-            Some(())
-        }
-    }
-
-    let mut r = Skip { b: bytes, p: 0 };
-    if r.take(5)? != b"CWPI4" {
-        return None;
-    }
-    r.skip_bytes()?; // module
-    r.skip_strs()?; // args
-    r.skip_pairs()?; // env
-    r.skip_bytes()?; // cwd
-    r.skip_bytes()?; // stdin
-    r.take(8)?; // time_ms
-    r.skip_bytes()?; // intent_id
-    r.take(8)?; // max_fuel
-    r.take(8)?; // max_memory_bytes
-    r.take(32)?; // salt
-    r.take(32)?; // purpose
-    r.take(32)?; // reference
-    r.flag()?; // package_inodes
-    r.flag()?; // queries_log
-    r.skip_pairs()?; // packages
-    for _ in 0..r.u32()? {
-        r.skip_bytes()?; // package
-        r.skip_bytes()?; // bin
-        r.skip_bytes()?; // module
-        r.skip_pairs()?; // env
-        r.skip_limits()?; // limits
-    }
-    r.skip_limits()?; // program_limits
-    r.skip_strs()?; // writes
-    r.flag()?; // drive.mounted
-    for _ in 0..r.u32()? {
-        r.skip_bytes()?; // path
-        if r.flag()? {
-            r.skip_bytes()?; // kind
-            for _ in 0..4 {
-                r.skip_opt_int()?; // ino, version, mode, size
-            }
-            r.skip_opt_str()?; // page_root
-            r.skip_opt_int()?; // page_size
-            r.skip_opt_str()?; // target
-            r.skip_opt_int()?; // updated_at_ms
-        }
-    }
-    for _ in 0..r.u32()? {
-        r.skip_bytes()?; // dir
-        r.skip_strs()?; // names
-    }
-    for _ in 0..r.u32()? {
-        r.skip_bytes()?; // node.bytes
-        let links = r.u32()? as usize;
-        r.take(links.checked_mul(32)?)?;
-    }
-    for _ in 0..r.u32()? {
-        r.skip_bytes()?; // key
-        r.skip_bytes()?; // answer json
-    }
-    for _ in 0..r.u32()? {
-        r.skip_bytes()?; // key
-        r.take(1)?; // kind
-        for _ in 0..r.u32()? {
-            r.skip_bytes()?; // user
-            r.take(8)?; // uid
-        }
-    }
-    if r.p < bytes.len() && bytes[r.p..].get(..4) != Some(SP1X_MAGIC.as_slice()) {
-        if r.flag()? {
-            r.skip_bytes()?; // processes
-        }
-    }
-    Some(r.p)
 }
 
 /// Decode and cryptographically verify an `SP1X` witness trailer carrying admitted CAS nodes:
@@ -529,15 +397,11 @@ fn call_import_with_sp1_ext(
                     }
                     vk_limbs[j] = limb;
                 }
-                let pv_bytes: [u8; 32] = {
-                    let mem = inst.memory();
-                    let journal = &mem[jp..jp + jl];
-                    let receipt = &mem[rp..rp + rl];
-                    if !allowed_sp1_journal(journal) || !validate_cgz1_container(receipt) {
-                        return Ok(0);
-                    }
-                    Sha256::digest(journal).into()
-                };
+                let journal = inst.memory()[jp..jp + jl].to_vec();
+                if !allowed_sp1_journal(&journal) || !validate_cgz1_container(&inst.memory()[rp..rp + rl]) {
+                    return Ok(0);
+                }
+                let pv_bytes: [u8; 32] = Sha256::digest(&journal).into();
                 let mut vk_u64 = [0u64; 4];
                 let mut pv_u64 = [0u64; 4];
                 for w in 0..4 {
@@ -554,6 +418,7 @@ fn call_import_with_sp1_ext(
                     let prev = DEFERRED_DIGEST;
                     DEFERRED_DIGEST = poseidon2::hash_deferred_proof(&prev, &vk_limbs, &pv_bytes);
                 }
+                sh.take_proof(vk_bytes, &journal);
                 return Ok(1);
             }
             "inflate_raw" => {
@@ -775,36 +640,6 @@ fn resolve_exe_hash(bundle: &BundleMetaView<'_>, module_field: &[u8]) -> [u8; 32
         return hash;
     }
     blob_dag_hash(module_field)
-}
-
-/// Mode B `setup`: identical to `chronolog_wasi_proof_core::setup`, except pre-hashed child
-/// executables (`CHMH || hash`) skip redundant SHA-256 hashing because their `module_hash` is
-/// already cryptographically bound in the ELF's `BundleMeta` (committed by the SP1 VK).
-fn mode_b_setup(mut inv: Invocation, bundle: &BundleMetaView<'_>) -> (Header, Shared, Launch, Vec<u8>) {
-    let header = inv.header_by(&|module| resolve_exe_hash(bundle, module));
-    let names = inv.packages.iter().map(|(n, _)| n.clone()).collect();
-    let mut sh = Shared::default();
-    sh.time_ms = inv.time_ms;
-    sh.intent_id = core::mem::take(&mut inv.intent_id);
-    sh.max_memory_bytes = inv.max_memory_bytes;
-    sh.vfs = chronolog_wasi_proof_core::vfs::Vfs::new(core::mem::take(&mut inv.drive), names, inv.package_inodes, inv.time_ms);
-    sh.packages = core::mem::take(&mut inv.packages);
-    sh.executables = core::mem::take(&mut inv.executables);
-    sh.writes_allowed = core::mem::take(&mut inv.writes);
-    sh.queries_log = inv.queries_log;
-    sh.answers = core::mem::take(&mut inv.answers).into_iter().collect();
-    sh.users = core::mem::take(&mut inv.users).into_iter().collect();
-    sh.vfs.log_files = inv.queries_log;
-    sh.posix_processes = inv.processes.as_deref() == Some("posix-processes-v1");
-    if sh.posix_processes {
-        sh.vfs.enable_posix();
-    }
-    sh.superuser = inv.env.iter().any(|(name, value)| name == "UID" && value == "0");
-    sh.set_limit(inv.max_fuel);
-    let own = sh.within(None, inv.program_limits.max_fuel);
-    sh.run_for(own);
-    let launch = Launch { args: core::mem::take(&mut inv.args), env: core::mem::take(&mut inv.env), cwd: core::mem::take(&mut inv.cwd) };
-    (header, sh, launch, core::mem::take(&mut inv.stdin))
 }
 
 // --- Runtime InstanceCtx & HostAbi matching `chronolog_wasm_compiler::rv64im` ----------------
@@ -1878,18 +1713,16 @@ pub extern "C" fn rust_main() -> ! {
 
     let (witness_words, witness_len) = read_witness_words();
     let input = unsafe { core::slice::from_raw_parts(witness_words.as_ptr() as *const u8, witness_len) };
-    let cwpi_len = cwpi4_prefix_len(input).expect("WASI_PROCESS_INPUT_INVALID");
-    let (inv, module) = Invocation::decode(&input[..cwpi_len]).expect("WASI_PROCESS_INPUT_INVALID");
-    let mut sp1_cas = if cwpi_len < input.len() {
-        parse_sp1x_trailer(&input[cwpi_len..])
-    } else {
-        Sp1CasState::default()
-    };
+    let (inv, module, rest) = Invocation::decode_first(input).expect("WASI_PROCESS_INPUT_INVALID");
+    // An SP1 proof does not hide, and whatever proofs its run takes the run names itself: the journal is the name alone
+    assert!(inv.salt == [0; 32] && inv.by == [0; 32], "SP1_PROOFS_DO_NOT_HIDE");
+    let mut sp1_cas = if rest.is_empty() { Sp1CasState::default() } else { parse_sp1x_trailer(rest) };
     assert!(module.is_empty(), "SP1 Mode B bundle carries its compiled module(s)");
     let root_meta = &bundle.modules[0];
     assert_eq!(inv.program_memory(), root_meta.max_memory_bytes, "SP1_BUNDLE_PROGRAM_MEMORY_MISMATCH");
 
-    let (header, mut sh, launch, stdin) = mode_b_setup(inv, &bundle);
+    // The children's programs stand here by the hash that the key binds in `BundleMeta`, so that they needn't be hashed again
+    let (header, mut sh, launch, stdin) = setup_by(inv, &|module| resolve_exe_hash(&bundle, module)).expect("WASI_PROCESS_INPUT_INVALID");
     let root = root_process(&mut sh, launch, stdin);
     let sink = root.sink;
     let (result, mut sh) = run_native_job(code_vaddr, &bundle, &mut sp1_cas, sh, root_meta, root, None);

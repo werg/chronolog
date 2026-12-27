@@ -771,7 +771,7 @@ fn main() {
         inv.program_memory(), MAX_MEMORY_BYTES,
         "JET_MEMORY_LIMIT: the program's package limits its memory below the jet build"
     );
-    let (header, mut shared, launch, stdin) = setup(inv);
+    let (header, mut shared, launch, stdin) = setup(inv).unwrap_or_else(|e| panic!("{e}"));
     let root = root_process(&mut shared, launch, stdin);
     let sink = root.sink;
     let (result, mut shared) = run_jet_job(shared, root);

@@ -16,6 +16,7 @@ use std::path::Path;
 pub const JET_SOURCES: &[(&str, &[&str], &[&str])] = &[
     ("guest-jet", &["build.rs", "Cargo.lock", "Cargo.toml"], &["runtime", "src"]),
     ("core", &["Cargo.toml"], &["src"]),
+    ("../../rust/core/run-statement", &["Cargo.toml"], &["src"]),
 ];
 
 /// Each compiled file under `wasi_root` (the `proofs/wasi` directory) with its SHA-256, sorted by

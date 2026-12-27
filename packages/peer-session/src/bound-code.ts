@@ -2,8 +2,10 @@
  * What somebody says of the program that a log runs without showing it (docs/HIDDEN_CODE.md): the question for `bound-code`, which its owner keeps, and the answer,
  * which a sealed process proof opens. The program that answers is public, and everybody has the same.
  */
-import { decodeUtf8, hexToBytes } from '@chronolog/canonical'
+import { hexToBytes } from '@chronolog/canonical'
 import { encodeKernelCbor, shownPart } from '@chronolog/kernel'
+import type { OpenFields } from '../../materializer/src/wasi-process-proof.js'
+import { saidBy } from './said-by.js'
 import { BOUND_CODE_REF, BOUND_CODE_SIGNATURES_REF } from './sealed-programs.generated.js'
 import { SHOWN_BINDING_FORMAT, type ShownBinding } from './shown-binding.js'
 
@@ -25,7 +27,7 @@ export interface BoundCodeAsk {
   /** Whether the answer names the topic. */
   readonly topic: boolean
   readonly unchangedSinceMs?: number
-  /** For each sealed run of the bound program: the key that opens `module` there. The answer has the commitments, and none of the keys. */
+  /** For each hidden run of the bound program: the key that opens `program` there (`runKey`). The answer has the leaves, and none of the keys. */
   readonly runs?: readonly Uint8Array[]
   readonly claims?: readonly CodeClaim[]
   /** The module's bytes, for what is claimed of them. */
@@ -38,8 +40,8 @@ export interface BoundCode {
   readonly topic: string | null
   readonly unchangedSinceMs: number | null
   readonly sealed: boolean
-  /** Commitments to the bound module, as sealed journals have them in `sealed.module`. */
-  readonly modules: readonly string[]
+  /** The leaves of `program` of hidden runs by the bound module, in hex. */
+  readonly programs: readonly string[]
   readonly claims: readonly CodeClaim[]
 }
 
@@ -55,15 +57,9 @@ export function boundCodeAsk({ binding, among, topic, unchangedSinceMs, runs = [
   ])
 }
 
-/** What `bound-code` said in a sealed run, from the fields that its proof opens (`verifyWasiProcessSealedProof`). Throws if another program said it, or if it refused. */
-export function readBoundCode(opened: { readonly module?: Uint8Array; readonly outcome?: Uint8Array; readonly stdout?: Uint8Array }): BoundCode {
-  const { module, outcome, stdout } = opened
-  if (module === undefined || outcome === undefined || stdout === undefined) throw new Error('BOUND_CODE_HIDDEN')
-  const program = JSON.parse(decodeUtf8(module)) as unknown
-  if (program !== BOUND_CODE_REF && program !== BOUND_CODE_SIGNATURES_REF) throw new Error('BOUND_CODE_PROGRAM')
-  const ended = JSON.parse(decodeUtf8(outcome)) as { readonly outcome: string; readonly exitCode: number | null }
-  if (ended.outcome !== 'exit' || ended.exitCode !== 0) throw new Error('BOUND_CODE_REFUSED')
-  const said = JSON.parse(decodeUtf8(stdout)) as BoundCode
+/** What `bound-code` said in a hidden run, from the fields that its proof opens (`verifyWasiProcessProof`). Throws if another program said it, or if it refused. */
+export function readBoundCode(open: OpenFields): BoundCode {
+  const said = saidBy(open, { program: [BOUND_CODE_REF, BOUND_CODE_SIGNATURES_REF] }, why => { throw new Error(`BOUND_CODE_${why}`) }) as unknown as BoundCode
   if (said.format !== ANSWER) throw new Error('BOUND_CODE_ANSWER')
   return said
 }
