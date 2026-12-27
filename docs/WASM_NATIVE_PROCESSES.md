@@ -163,6 +163,7 @@ Everything that the reference refuses, and besides:
 - `zk_verify`, until such a proof can be folded in.
 - Libraries that write to a table with an instruction or have passive data, or that want a global which isn't a 32-bit number. A function's type has the same number in every module (`lower/src/tables.rs`): up to 19 parameters and results are spelled out in it, and longer types are counted by rows of the same kind. A library is refused if its table has a type with too many such rows, more than seven. The same goes for programs that write to their own table and then load a library.
 - One library under two paths in one process.
+- A library in place 32 of the run or later that a program loads. Its lines have five bits for the number of their module, and further on two libraries of a process would share their globals. A module's root says nothing of its place, and whoever proves gives the order, so the linker itself refuses it (`Linkable::file`; the test is `libraries_in_far_places_dont_share_their_globals`). `stated::in_order` has all libraries first, so a run can know 30 of them, or 15 if it has programs with exceptions and without. The reference lets a process load 1024.
 - A process with 2 GiB of memory or more, a run that uses 2^31 fuel or more, calls of the system from the deepest frame, and a program that has more lines than there are numbers for (about 15 million).
 
 These shared cases have a name by the reference's interpreter, and its compiled form, which this follows, refuses them:

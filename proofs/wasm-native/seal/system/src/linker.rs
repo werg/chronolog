@@ -15,7 +15,7 @@ use chronolog_wasi_proof_core::dylink::{
 use chronolog_wasi_proof_core::host::Stop;
 use chronolog_wasi_proof_core::meter::DL_FUNCTIONS;
 use chronolog_wasi_proof_core::{fit, End};
-use chronolog_wasm_lower::program::{Border, Space, ENTRY_MODULE, FRAME};
+use chronolog_wasm_lower::program::{Border, Space, ENTRY_MODULE, FRAME, MODULES};
 use runtime::{give, must, no, number, refuse, see, share, shared};
 
 use super::{CoreHost, Digest, Facts, Instance, LiveInstance, Why, SEEN, WINDOW};
@@ -130,6 +130,10 @@ impl Linkable {
         match flags >> 8 {
             0 => File::Refused(facts.text()),
             1 => {
+                // Its lines have five bits for its number, and further on it would share its globals with another one
+                if self.number as u64 >= MODULES {
+                    refuse("a library in too high a place: a run can load those in places 2 to 31");
+                }
                 let refused = facts.text();
                 let exports = Exports::read(&mut facts);
                 let [setup, mem_size, mem_align, table_size, table_align] = core::array::from_fn(|_| facts.word());
