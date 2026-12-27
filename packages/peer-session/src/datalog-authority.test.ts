@@ -1124,8 +1124,9 @@ describe('quorum governance', () => {
     const into = (who: string, untilMs?: number): AuthorityAssertion => ({ relation: 'group_member', group: board, member: account(`acct:${who}`), ...(untilMs === undefined ? {} : { untilMs }) })
     expect(s.submit(s.owner, [...admitAs(ann.id, 'admin', 'acct:ann'), ...admitAs(ben.id, null, 'acct:ben'), ...admitAs(dan.id, null, 'acct:dan'), into('ann'), into('ben'), into('dan', 5_000),
       { relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: board } }]).ok).toBe(true)
-    expect(s.submit(ann, [into('dan')], 4_000).ok).toBe(true)
-    expect(s.submit(ann, [into('dan', 5_000)], 4_500).ok).toBe(true)
+    // Nor for longer than the vote said
+    for (const longer of [into('dan'), into('dan', 6_000)]) expect(s.submit(ann, [longer], 4_000)).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    expect(s.submit(ann, [into('dan', 4_800)], 4_500).ok).toBe(true)
     expect(s.submit(ann, [into('dan')], 9_000)).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
   })
 

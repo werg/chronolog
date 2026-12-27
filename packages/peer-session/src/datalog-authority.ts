@@ -6008,7 +6008,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   if (regs.quorum !== null && next.quorum !== null && !appliedProposal) {
     const relayed = withSourced(regs, next, bySource)
     // Whose time as an approver has ended since the last fact is none any more
-    const named = (r: AuthorityRegisters, subject: string): boolean => isApprover(authorityStateOf(genesis, r), { signers: r.signers, accounts: r.accounts, timeMs: nowMs }, subject, r.quorum!.approvers)
+    const named = (r: AuthorityRegisters, subject: string, timeMs = nowMs): boolean => isApprover(authorityStateOf(genesis, r), { signers: r.signers, accounts: r.accounts, timeMs }, subject, r.quorum!.approvers)
     const counts = (r: AuthorityRegisters, d: PrincipalId, key: string): boolean => quorumApproves(genesis, r, d) && approverKey(r, d) === key && named(r, deviceSubjectOf(d))
     for (const d of touched ?? membersOf(genesis, next)) {
       if (!quorumApproves(genesis, next, d) || !isMember(genesis, next, d)) continue
@@ -6022,11 +6022,13 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       return refuseAfter('AUTHORITY_QUORUM_REQUIRED', `this would make device ${d.slice(0, 16)} an approver of the page's quorum (${key}): propose it`)
     }
     // Nor does a person become one, whether their devices count already or they have none here yet: what the sign-in says is only whose device it is.
-    // Whoever comes in by their own sign-in gets what all get by it
+    // Whoever comes in by their own sign-in gets what all get by it. Nor does anybody stay one for longer
+    const times = [...new Set([nowMs, NEVER, ...assertions.flatMap(a => ('untilMs' in a && a.untilMs !== undefined && a.untilMs > nowMs ? [a.untilMs] : []))])]
     const news = next.quorum.approvers === 'signers' || isMember(genesis, regs, author) ? undefined : next.accounts.get(author)
     if (next.quorum.approvers !== 'signers') for (const who of touched === null ? accountsNamed(next) : [...memberIndex(next).changes.people].filter(p => subjectKind(p) === 'account')) {
-      if (!named(next, who) || named(regs, who) || named(relayed, who) || (news !== undefined && who === accountSubject(news))) continue
-      return refuseAfter('AUTHORITY_QUORUM_REQUIRED', `this would make ${who} an approver of the page's quorum: propose it`)
+      const until = times.find(t => named(next, who, t) && !named(regs, who, t) && !named(relayed, who, t))
+      if (until === undefined || (news !== undefined && who === accountSubject(news))) continue
+      return refuseAfter('AUTHORITY_QUORUM_REQUIRED', `this would make ${who} an approver of the page's quorum${until === nowMs ? '' : ' for longer'}: propose it`)
     }
   }
   // A group whose current key a member held before this fact and does not now (removed, a grant
