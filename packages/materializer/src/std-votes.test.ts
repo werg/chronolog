@@ -26,7 +26,7 @@ async function vote(rules: JsonValue, more: Partial<ReducerBallot> = {}) {
     if (out.ok) topics[topic] = out.state!
     return out.ok ? 'ok' : out.code!
   }
-  const say = (voter: string, says: JsonValue, atMs = 1, topic = `voices/${VOTE}/${voter.slice(0, 1)}`) => send(topic, voter, 'voice', { says }, atMs)
+  const say = (voter: string, says: JsonValue, atMs = 1, topic = `decision/${VOTE}/${voter.slice(0, 1)}`) => send(topic, voter, 'voice', { says }, atMs)
   const count = (atMs: number) => send(`decision/${VOTE}`, null, 'count', null, atMs)
   return { topics, send, say, count, outcome: () => topics[`decision/${VOTE}`] }
 }
@@ -42,11 +42,11 @@ it('takes one word of each voter, the last one, and counts once the vote is over
 })
 
 it('refuses who has no voice, a wrong place, and what is no word', async () => {
-  const v = await vote({ need: 2 }), topic = `voices/${VOTE}/0`
+  const v = await vote({ need: 2 }), topic = `decision/${VOTE}/0`
   expect(await v.send(topic, null, 'voice', { says: 'yes' }, 1)).toBe('votes:no_voice')
   expect(await v.send(topic, undefined, 'voice', { says: 'yes' }, 1)).toBe('votes:unknown')
-  expect(await v.say(name(1), 'yes', 1, `voices/${VOTE}/1`)).toBe('votes:elsewhere')
-  expect(await v.say(name(1), 'yes', 1, `voices/${'00'.repeat(32)}/0`)).toBe('votes:elsewhere')
+  expect(await v.say(name(1), 'yes', 1, `decision/${VOTE}/1`)).toBe('votes:elsewhere')
+  expect(await v.say(name(1), 'yes', 1, `decision/${'00'.repeat(32)}/0`)).toBe('votes:elsewhere')
   for (const says of ['maybe', 1, null, { for: name(1) }, { for: 'ann' }, { for: name(2), and: 1 }] as JsonValue[]) expect(await v.say(name(1), says)).toBe('votes:no_word')
   expect(await v.send(topic, name(1), 'count', null, 1)).toBe('votes:unknown_command')
   expect(v.topics).toEqual({})
@@ -65,8 +65,8 @@ it('counts a number of voices as soon as they are there, and refuses without rul
 it('has room for thousands: 256 topics from 4097 people on', async () => {
   const v = await vote({ need: [1, 2], voteMs: HOUR }, { people: 5000 }), voter = 'ab'.repeat(32)
   expect(await v.say(voter, 'yes')).toBe('votes:elsewhere')
-  expect(await v.say(voter, 'yes', 1, `voices/${VOTE}/ab`)).toBe('ok')
-  for (let s = 0; s < 256; s++) v.topics[`voices/${VOTE}/${s.toString(16).padStart(2, '0')}`] = Object.fromEntries(Array.from({ length: 19 }, (_, i) => [`${s.toString(16).padStart(2, '0')}${i.toString(16).padStart(62, '0')}`, i < 10 ? 'yes' : 'no']))
+  expect(await v.say(voter, 'yes', 1, `decision/${VOTE}/ab`)).toBe('ok')
+  for (let s = 0; s < 256; s++) v.topics[`decision/${VOTE}/${s.toString(16).padStart(2, '0')}`] = Object.fromEntries(Array.from({ length: 19 }, (_, i) => [`${s.toString(16).padStart(2, '0')}${i.toString(16).padStart(62, '0')}`, i < 10 ? 'yes' : 'no']))
   expect(await v.count(HOUR)).toBe('ok')
   expect(v.outcome()).toEqual({ outcome: 'passed', people: 5000, yes: 2560, no: 2304, abstain: 0 })
 })

@@ -23,7 +23,7 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
   const [ada, ben, cem] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, grants: [],
-    trustedIssuers: options.keysOnly === true ? [] : [host.identity.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
+    trustedIssuers: options.keysOnly === true ? [] : [host.identity.publicKeyHex],
   })
   const rules = authorityGenesisOf(genesis)
   const open = async (identity: LogPrincipalIdentity) => {
@@ -174,7 +174,6 @@ describe('a recovery code belongs to one person', () => {
     const [ada, phone, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, {
       finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, trustedIssuers: [host.identity.publicKeyHex],
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
     })
     const open = async (identity: LogPrincipalIdentity) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const attest = (d: LogPrincipalIdentity) => host.issueJoinAttestation(genesis.logId, { deviceHex: d.publicKeyHex, accountId: ADA, issuedAtMs: Date.now() })

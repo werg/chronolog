@@ -3,7 +3,7 @@ import { expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import {
-  admitAs, AUTHORITY_DOMAIN, buildLogGenesis, createLogIdentity, LogSession, notaryPolicy, reconcilePeerSessions, type DomainLogGenesis, type DomainOptions,
+  admitAs, AUTHORITY_DOMAIN, buildLogGenesis, createLogIdentity, LogSession, notaryPolicy, reconcilePeerSessions, type DomainLogGenesis,
 } from './index.js'
 
 /**
@@ -16,17 +16,16 @@ const LIST: DomainProgram = {
 }
 const START = 1_700_000_000_000
 type Identity = ReturnType<typeof createLogIdentity>
-const domain = (name: string, finality?: DomainOptions['finality']): DomainOptions => ({ domain: name, topics: [name], ...(name === 'a' ? { isDefaultDomain: true } : {}), ...(finality !== undefined ? { finality } : {}) })
 const open = (genesis: DomainLogGenesis, identity: Identity, clock: { t: number }) => new LogSession({
-  logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
-  initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),
+  logId: genesis.logId, genesis, identity, programs: [LIST], now: () => clock.t,
+  initialBindings: ['a', ...Object.keys(genesis.settings).filter(name => /^[bc]$/u.test(name))].map(topic => ({ topic, programHash: LIST.hash, initialState: [] })),
 })
-const write = async (s: LogSession, name: string, i: number) => (await s.authorCommand({ domain: name, topic: name, command: 'add', input: i })).factId
+const write = async (s: LogSession, name: string, i: number) => (await s.authorCommand({ topic: name, command: 'add', input: i })).factId
 
 it('one key signs domains with different windows: each turns final while writes go on in all of them', async () => {
   const clock = { t: START }, owner = createLogIdentity()
   const notary = (quietMs: number) => notaryPolicy(owner.publicKeyHex, { quietMs, intervalMs: 0 })
-  const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notary(1000), domains: [domain('a', notary(100)), domain('b', notary(400))] })
+  const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notary(1000), settings: { '/': { order: notary(100) }, b: { order: notary(400) } } })
   const s = open(genesis, owner, clock)
   await give(s, AUTHORITY_DOMAIN, facts)
   for (let i = 0; i < 40; i++) {
@@ -35,7 +34,7 @@ it('one key signs domains with different windows: each turns final while writes 
     await s.publishVotes()
   }
   // Final to within the widest window: the authority's bounds them all
-  for (const d of [AUTHORITY_DOMAIN, 'a', 'b']) expect([d, clock.t - s.finality(d).finalThroughMs! <= 1000 + 100]).toEqual([d, true])
+  for (const d of [AUTHORITY_DOMAIN, '/', 'b']) expect([d, clock.t - s.finality(d).finalThroughMs! <= 1000 + 100]).toEqual([d, true])
 })
 
 it('says a statement is due only when it signs one then, and none once everything is sealed', async () => {
@@ -49,7 +48,7 @@ it('says a statement is due only when it signs one then, and none once everythin
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, createdAtMs: clock.t, finality: own(window(), interval()),
       // The last one is signed by a key that is not here
-      domains: [domain('a', own(window(), interval())), domain('b', own(window(), interval())), domain('c', own(window(), interval(), other))],
+      settings: { '/': { order: own(window(), interval()) }, b: { order: own(window(), interval()) }, c: { order: own(window(), interval(), other) } },
       initialAuthority: admitAs(other.publicKeyHex, 'writer'),
     })
     const s = open(genesis, owner, clock)
@@ -73,20 +72,20 @@ it('says a statement is due only when it signs one then, and none once everythin
     while (await step(Number.POSITIVE_INFINITY)) expect(left++).toBeLessThan(50)
     expect(s.nextVoteDueAt()).toBeNull()
     expect(await s.publishVotes()).toEqual([])
-    for (const d of ['a', 'b']) expect([run, d, s.unfinalFacts(d)]).toEqual([run, d, 0])
+    for (const d of ['/', 'b']) expect([run, d, s.unfinalFacts(d)]).toEqual([run, d, 0])
   }
 }, 120_000)
 
 it('a signer replaced by a rotation is due once more, to close its part, and then never', async () => {
   const clock = { t: START }, owner = createLogIdentity(), next = createLogIdentity()
   const policy = (key: typeof owner) => notaryPolicy(key.publicKeyHex, { quietMs: 200, intervalMs: 0 })
-  const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: policy(owner), domains: [domain('a', policy(next))], initialAuthority: admitAs(next.publicKeyHex, 'writer') })
+  const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: policy(owner), settings: { '/': { order: policy(next) } }, initialAuthority: admitAs(next.publicKeyHex, 'writer') })
   const s = open(genesis, owner, clock), n = open(genesis, next, clock)
   await give(s, AUTHORITY_DOMAIN, facts)
   await reconcilePeerSessions(s, n)
   clock.t += 10
   await write(s, 'a', 1)
-  await s.submitAuthority([{ relation: 'domain_finality', domain: 'a', verifier: { verifier: 'anchor-quorum', policy: policy(owner) } }])
+  await s.submitAuthority([{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'anchor-quorum', policy: policy(owner) } }])
   await reconcilePeerSessions(s, n)
   expect(n.nextVoteDueAt()).not.toBeNull()
   let signed = 0

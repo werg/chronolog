@@ -19,7 +19,7 @@ import { MAX_WAITING, outerEntry } from '../../peer-session/src/entry-log.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 
-const DOMAIN = 'bank', AUTHORITY = 'authority', SLACK = 200, TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1'
+const DOMAIN = '/', AUTHORITY = 'authority', SLACK = 200, TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1'
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
 afterAll(() => { sandbox.dispose() })
@@ -32,7 +32,7 @@ const PEOPLE = Array.from({ length: 12 }, (_, i) => `p${i}`)
 /** Of a private domain: the group that reads it, and its keys by epoch. */
 const GROUP = 'a1'.repeat(32), KEYS = Array.from({ length: 12 }, () => generateEpochKey())
 const giveKeys = (s: LogSession, epochs = 1): LogSession => { KEYS.slice(0, epochs).forEach(key => { s.setGroupKey(GROUP, key) }); return s }
-const domainOf = (sealed: boolean) => ({ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel: 10_000_000, ...(sealed ? { privacy: { content: { group: GROUP } } } : {}) })
+const rootOf = (sealed: boolean) => ({ limits: { fuel: 10_000_000 }, ...(sealed ? { readers: { group: GROUP } } : {}) })
 const groupsOf = (sealed: boolean) => sealed ? { initialGroups: [groupEpoch(GROUP, KEYS[0]!)] } : {}
 /** Somebody left the group: from here on the domain is written under another key. */
 async function rotate(s: LogSession, epoch: number): Promise<void> {
@@ -63,25 +63,25 @@ async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?
   const clock = { t: 1_000_000 }
   const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
-    domains: [{ ...domainOf(sealed), ...(orderer === undefined ? {} : { finality: sequencerPolicy(orderer.publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }) }], ...groupsOf(sealed),
+    settings: { [DOMAIN]: { ...rootOf(sealed), ...(orderer === undefined ? {} : { order: sequencerPolicy(orderer.publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }) } }, ...groupsOf(sealed),
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...[reader, other].flatMap(r => admitAs(r.publicKeyHex, 'reader'))],
   })
   const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
   const open = (identity: LogPrincipalIdentity, store?: MemoryBytesStore, log: DomainLogGenesis = genesis) =>
-    giveKeys(new LogSession({ logId: log.logId, genesis: log, identity, domains: log.domains, modules: { cas, sandbox }, now: () => clock.t, ...(orderer !== undefined && identity === owner ? { orderingKey: orderer } : {}), ...(store === undefined ? {} : { store }) }))
+    giveKeys(new LogSession({ logId: log.logId, genesis: log, identity, modules: { cas, sandbox }, now: () => clock.t, ...(orderer !== undefined && identity === owner ? { orderingKey: orderer } : {}), ...(store === undefined ? {} : { store }) }))
   const a = open(owner, store)
   await giveTo(a, AUTHORITY, facts)
   clock.t += 1
-  if (bind) expect(await a.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(people) })).toMatchObject({ ok: true })
+  if (bind) expect(await a.bindTopic({ topic: TOPICS, module, ...await bindingOf(people) })).toMatchObject({ ok: true })
   const reopen = (identity: LogPrincipalIdentity, store: MemoryBytesStore) =>
-    LogSession.open({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t, store })
+    LogSession.open({ logId: genesis.logId, genesis, identity, modules: { cas, sandbox }, now: () => clock.t, store })
   return { clock, open, reopen, a, module, facts, genesis }
 }
 const send = async (s: LogSession, input: Uint8Array, authorTimeMs?: number) => {
-  const bound = await s.boundOf(DOMAIN, 't0', input)
-  return s.authorCommand({ domain: DOMAIN, topic: bound!.topics[0]!.name, command: 'entry', input, ...(authorTimeMs === undefined ? {} : { authorTimeMs }) })
+  const bound = await s.boundOf('t0', input)
+  return s.authorCommand({ topic: bound!.topics[0]!.name, command: 'entry', input, ...(authorTimeMs === undefined ? {} : { authorTimeMs }) })
 }
-const balance = async (s: LogSession, name: string): Promise<number> => amountOf(await s.query(DOMAIN, 't0', { name: READ, ask: utf8(name) }) as Uint8Array)
+const balance = async (s: LogSession, name: string): Promise<number> => amountOf(await s.query('t0', { name: READ, ask: utf8(name) }) as Uint8Array)
 
 /** The next version of the tests' program: it takes over from these modules, with the state as it is or after converting it. `cured`: it can add to `poison`. */
 async function nextVersion(converts: string | null, same: string | null = null, cured = false): Promise<string> {
@@ -98,7 +98,7 @@ const program = (module: string, own: Uint8Array = config({ split: BigInt(TOPICS
 /** Binds it although this device sees that it can't follow, or can't begin, as somebody could who doesn't look. */
 async function bindAnyway(s: LogSession, nowMs: number, { topic: topics, ...rest }: ReturnType<typeof program> & { readonly initialState?: string }, host?: LogService): Promise<void> {
   const bound = s.bindings().find(b => b.topics.includes('t0')), own = { topics, exportName: 'default', imports: {}, builtins: {}, ...rest }
-  const assertion = bound === undefined ? { relation: 'bind' as const, domain: DOMAIN, initialState: null, ...own }
+  const assertion = bound === undefined ? { relation: 'bind' as const, initialState: null, ...own }
     : { relation: 'rebind' as const, ...own, from: { programHash: bound.programHash, revision: bound.revision } }
   const written = createAuthorityEntry({ logId: s.logId, author: owner, authorTimeMs: nowMs, assertions: [assertion] })
   if (host === undefined) await giveTo(s, AUTHORITY, [written])
@@ -120,23 +120,23 @@ async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) =>
 
 it('a key that the log has never seen enters a payment, and so does one that it removed: only the program says who may', async () => {
   const clock = { t: 1_000_000 }, now = () => clock.t, host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
-  const log = await createLog(host, { creator: owner, createdAtMs: clock.t, domains: [domainOf(false), { domain: 'notes', topics: ['note'] }], initialAuthority: admitAs(writer.id, 'writer') })
+  const log = await createLog(host, { creator: owner, createdAtMs: clock.t, settings: { [DOMAIN]: rootOf(false), note: { readers: 'public' } }, initialAuthority: admitAs(writer.id, 'writer') })
   const open = async (identity: LogPrincipalIdentity) => {
-    const s = new LogSession({ logId: log.logId, genesis: log, identity, host, domains: log.domains, modules: { cas, sandbox }, now })
+    const s = new LogSession({ logId: log.logId, genesis: log, identity, host, modules: { cas, sandbox }, now })
     await s.bootFromHost()
     await s.syncWithHost()
     return s
   }
   const mine = await open(owner), module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
   clock.t += 1
-  expect(await mine.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(PEOPLE) })).toMatchObject({ ok: true })
+  expect(await mine.bindTopic({ topic: TOPICS, module, ...await bindingOf(PEOPLE) })).toMatchObject({ ok: true })
   const stranger = await open(createLogIdentity()), removed = await open(writer), submitted = vi.spyOn(host, 'submitEntries')
   clock.t += 1
   expect(await mine.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
   for (const [i, s] of [stranger, removed].entries()) {
     submitted.mockClear()
     clock.t += 1
-    const paid = await send(s, pay('p1', 'p2', 30)), note = await s.authorCommand({ domain: 'notes', topic: 'note', command: 'add', input: 1 })
+    const paid = await send(s, pay('p1', 'p2', 30)), note = await s.authorCommand({ topic: 'note', command: 'add', input: 1 })
     await s.syncWithHost()
     expect([s.refusalOf(paid.factId), s.refusalOf(note.factId)?.code]).toEqual([undefined, 'UNAUTHORIZED'])
     // At once: nobody has to ask first whose key it is. The service can't judge it, and nobody listens there who could
@@ -156,6 +156,40 @@ it('a key that the log has never seen enters a payment, and so does one that it 
   for (const s of [mine, stranger, removed, far]) await s.close()
 }, 60_000)
 
+it('a program that stands below a name comes to the same as at the root, beside it there or in a domain of its own', async () => {
+  const clock = { t: 1_000_000 }, module = `cas:sha256-${await cas.put(WASM, [], 'public')}`, { config: own, ...binding } = await bindingOf(PEOPLE)
+  const { genesis, entries } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: 'none', settings: { [DOMAIN]: rootOf(false), bank: { readers: 'public' } } })
+  const s = new LogSession({ logId: genesis.logId, genesis, identity: owner, modules: { cas, sandbox }, now: () => clock.t })
+  onTestFinished(() => s.close())
+  await giveTo(s, AUTHORITY, entries)
+  const places = ['', 'shop/', 'bank/']
+  const bind = (prefix: string, below: string | undefined, topics = TOPICS) => s.bindTopic({ topic: topics.map(t => prefix + t), module, ...binding, config: { ...own, ...(below === undefined ? {} : { below }) } })
+  clock.t += 1
+  // It would name topics that it isn't bound to. What is refused leaves nothing behind for the same program with the right ones
+  for (const [prefix, below] of [['', 'shop'], ['shop/', 'shop/t0'], ['shop/', '/shop'], ['shop/', 'shop/']] as const) expect(await bind(prefix, below)).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
+  for (const prefix of places) expect(await bind(prefix, prefix === '' ? undefined : prefix.slice(0, -1))).toMatchObject({ ok: true })
+  const seen = []
+  for (const prefix of places) {
+    const told: string[] = [], domain = s.domainOf(prefix + 't0'), stop = s.onChange(() => { told.push('changed') })
+    for (const input of [pay('p1', 'p2', 30), give('p1', 'p3', 5), pay('p1', 'p2', 100_000)]) {
+      const bound = (await s.boundOf(`${prefix}t0`, input))!
+      expect(bound.topics.every(({ name }) => name.startsWith(prefix))).toBe(true)
+      clock.t += 1
+      const { factId } = await s.authorCommand({ topic: bound.topics[0]!.name, command: 'entry', input }), outcome = s.getEngine(domain).getOutcome(factId, 0)!
+      told.push(...bound.topics.map(({ name }) => name.slice(prefix.length)), outcome.status, outcome.reason ?? '')
+    }
+    stop()
+    const ask = async (name: string) => amountOf(await s.query(`${prefix}t0`, { name: READ, ask: utf8(name) }) as Uint8Array)
+    seen.push({ told, people: await Promise.all(PEOPLE.map(ask)), topics: (await s.batchTopics(`${prefix}t0`)).map(t => t.slice(prefix.length)) })
+    // It has no name for a topic beside it
+    if (prefix !== '') await expect(s.query(`${prefix}t0`, { name: READ, ask: utf8('p1'), topics: ['t0'] })).rejects.toThrow('BATCH_QUERY_INVALID')
+  }
+  expect(seen[0]!.people.slice(0, 4)).toEqual([1_000, 964, 1_030, 1_005])
+  for (const other of seen.slice(1)) expect(other).toEqual(seen[0])
+  // It stays below that name for as long as it is bound
+  expect(await s.rebindTopic({ topic: TOPICS.map(t => `shop/${t}`), module, interpreter: 'batch', config: own })).toMatchObject({ ok: false })
+}, 60_000)
+
 it('an orderer takes in what such a key pays, once it is final what program runs there', async () => {
   const { a, clock, open, module } = await setUp(false, PEOPLE, undefined, false, createLogIdentity()), stranger = open(createLogIdentity())
   onTestFinished(async () => { await a.close(); await stranger.close() })
@@ -163,7 +197,7 @@ it('an orderer takes in what such a key pays, once it is final what program runs
   clock.t += SLACK + 10
   await a.publishVotes()
   clock.t += 1
-  expect(await a.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(PEOPLE) })).toMatchObject({ ok: true })
+  expect(await a.bindTopic({ topic: TOPICS, module, ...await bindingOf(PEOPLE) })).toMatchObject({ ok: true })
   await reconcilePeerSessions(a, stranger)
   clock.t += 1
   const paid = await send(stranger, pay('p1', 'p2', 30))
@@ -219,12 +253,12 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     await send(a, give('p1', 'p3', 5))
     expect([await balance(a, 'p1'), await balance(a, 'p3')]).toEqual([965, 1_005])
     const after = a.captureSnapshot(), ask = { name: READ, ask: utf8('p1') }
-    expect(amountOf(await a.queryAtSnapshot(before, DOMAIN, 't0', ask) as Uint8Array)).toBe(1_000)
-    expect(amountOf(await a.queryAtSnapshot(after, DOMAIN, 't0', ask) as Uint8Array)).toBe(965)
-    expect(await a.batchTopics(DOMAIN, 't0')).toEqual(['t0'])
+    expect(amountOf(await a.queryAtSnapshot(before, 't0', ask) as Uint8Array)).toBe(1_000)
+    expect(amountOf(await a.queryAtSnapshot(after, 't0', ask) as Uint8Array)).toBe(965)
+    expect(await a.batchTopics('t0')).toEqual(['t0'])
     // A program that breaks the interface: whoever writes hears of it at once
-    await expect(a.boundOf(DOMAIN, 't0', bad('bound', 'garbage'))).rejects.toThrow('BATCH_PROGRAM_FAULT: message')
-    await expect(a.query(DOMAIN, 't0', { name: 'none/1', ask: utf8('p1') })).rejects.toMatchObject({ code: 'BATCH_INTERFACE_UNKNOWN', asked: 'none/1', offers: expect.arrayContaining([READ]) })
+    await expect(a.boundOf('t0', bad('bound', 'garbage'))).rejects.toThrow('BATCH_PROGRAM_FAULT: message')
+    await expect(a.query('t0', { name: 'none/1', ask: utf8('p1') })).rejects.toMatchObject({ code: 'BATCH_INTERFACE_UNKNOWN', asked: 'none/1', offers: expect.arrayContaining([READ]) })
     await a.close()
   })
 
@@ -279,22 +313,22 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     const identity = createLogIdentity(), clock = { offsetMs: 0 }, now = () => Date.now() + clock.offsetMs
     const shop = new MemoryBytesStore(), host = new LogService({ identity, store: shop, now, autoVote: false })
     const log = await createLog(host, {
-      creator: owner, finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), domains: [domainOf(sealed)], ...groupsOf(sealed),
+      creator: owner, finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), settings: { [DOMAIN]: rootOf(sealed) }, ...groupsOf(sealed),
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const binding = async (bind: (s: LogSession) => Promise<unknown>) => {
-      const s = giveKeys(new LogSession({ logId: log.logId, identity: owner, host, domains: log.domains, modules: { cas, sandbox }, now }))
+      const s = giveKeys(new LogSession({ logId: log.logId, identity: owner, host, genesis: log, modules: { cas, sandbox }, now }))
       await s.bootFromHost()
       await bind(s)
       await s.close()
     }
     const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
-    await binding(async s => { expect(await s.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(Array.from({ length: 500 }, (_, i) => `p${i}`)) })).toMatchObject({ ok: true }) })
+    await binding(async s => { expect(await s.bindTopic({ topic: TOPICS, module, ...await bindingOf(Array.from({ length: 500 }, (_, i) => `p${i}`)) })).toMatchObject({ ok: true }) })
     const apps: LogApplicationSession[] = []
     const open = async (trust: 'admins' | 'none', who = sealed ? writer : createLogIdentity(), store = new MemoryBytesStore()) => {
       // What lies in a checkpoint of a private domain, only its readers can open
       if (sealed) {
-        const s = await LogSession.open({ logId: log.logId, genesis: log, identity: who, domains: log.domains, modules: { cas, sandbox }, now, store })
+        const s = await LogSession.open({ logId: log.logId, genesis: log, identity: who, modules: { cas, sandbox }, now, store })
         giveKeys(s)
         await s.flush()
         await s.close()
@@ -307,15 +341,15 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     try {
       const publisher = await open('admins', owner)
       // Nothing is written yet, and what is final is what the program begins with
-      expect(await publisher.session.queryFinal(DOMAIN, 't0', { name: READ, ask: utf8('p0') }).then(f => f.kind === 'final' ? amountOf(f.value as Uint8Array) : f.reason)).toBe(await publisher.session.finalState(DOMAIN).then(() => 1_000, (e: unknown) => (e as Error).message.split(':')[2]))
+      expect(await publisher.session.queryFinal('t0', { name: READ, ask: utf8('p0') }).then(f => f.kind === 'final' ? amountOf(f.value as Uint8Array) : f.reason)).toBe(await publisher.session.finalState(DOMAIN).then(() => 1_000, (e: unknown) => (e as Error).message.split(':')[2]))
       const settle = async () => { await publisher.sync(); await host.vote(); clock.offsetMs += SLACK + 1; await host.vote(); await publisher.sync(); await publisher.sync() }
-      const say = async (input: Uint8Array) => publisher.write((await publisher.session.boundOf(DOMAIN, 't0', input))!.topics[0]!.name, 'entry', input)
+      const say = async (input: Uint8Array) => publisher.write((await publisher.session.boundOf('t0', input))!.topics[0]!.name, 'entry', input)
       for (let i = 1; i <= 12; i++) await say(i % 2 === 0 ? pay('p0', `p${i}`, i) : give('p0', `p${i}`, i))
       // A row that names a file, whose writer declares it
       const text = utf8(`what the file says ${'x'.repeat(300_000)}`), { hash: file } = await putBlobDag(publisher.cas, text), row = utf8('the name of the row')
-      await publisher.submit({ updates: [{ topic: (await publisher.session.boundOf(DOMAIN, 't0', set(row, utf8('x'))))!.topics[0]!.name, command: 'entry', input: set(row, new Uint8Array([0xc0, ...hexToBytes(file)])) }], content: [file] })
+      await publisher.submit({ updates: [{ topic: (await publisher.session.boundOf('t0', set(row, utf8('x'))))!.topics[0]!.name, command: 'entry', input: set(row, new Uint8Array([0xc0, ...hexToBytes(file)])) }], content: [file] })
       await settle()
-      const final = await publisher.session.queryFinal(DOMAIN, 't0', { name: READ, ask: utf8('p0') })
+      const final = await publisher.session.queryFinal('t0', { name: READ, ask: utf8('p0') })
       expect(final.kind === 'final' && amountOf(final.value as Uint8Array)).toBe(1_000 - 78)
       await publisher.publishCheckpoint(DOMAIN)
       await say(pay('p0', 'p1', 100))
@@ -330,8 +364,8 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
       for (const app of [cold, replayed]) {
         await same(app)
         // Whoever reads the row learns where its file lies
-        const topic = (await app.session.boundOf(DOMAIN, 't0', set(row, utf8('x'))))!.topics[0]!.name
-        const named = await app.session.query(DOMAIN, 't0', { name: READ, ask: row, topics: [topic] }) as Uint8Array
+        const topic = (await app.session.boundOf('t0', set(row, utf8('x'))))!.topics[0]!.name
+        const named = await app.session.query('t0', { name: READ, ask: row, topics: [topic] }) as Uint8Array
         expect(bytesToHex(named.subarray(1))).toBe(file)
         await app.session.fetchContent([file])
         expect(await readBlobDag(app.cas, file)).toEqual(text)
@@ -376,7 +410,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     await settle()
     const one = await a.finalState(DOMAIN), rowsOf = async (s: LogSession, from: StateRef | null, to: StateRef) => {
       const rows: [string, string, number][] = []
-      await s.changes(DOMAIN, 't0', 'fixture/rows/1', from, to, (topic, part) => { for (const { key, value } of part.rows) if (value?.length === 8) rows.push([topic, new TextDecoder().decode(key), amountOf(value)]) })
+      await s.changes('t0', 'fixture/rows/1', from, to, (topic, part) => { for (const { key, value } of part.rows) if (value?.length === 8) rows.push([topic, new TextDecoder().decode(key), amountOf(value)]) })
       return rows
     }
     expect(one.binding.interpreter).toBe('batch')
@@ -423,7 +457,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
 
   it('is refused before it runs where it holds a signature of somebody it does not name, on every device alike', async () => {
     const { a, clock, open } = await setUp(sealed), co = createLogIdentity(), yes = utf8('yes'), key = [KEY_SCHEME, co.publicKey] as const
-    const input = signed(hexToBytes(co.id), yes, signMLDSA65Sync(co.signingSeed, yes), 'p1'), topic = (await a.boundOf(DOMAIN, 't0', input))!.topics[0]!.name
+    const input = signed(hexToBytes(co.id), yes, signMLDSA65Sync(co.signingSeed, yes), 'p1'), topic = (await a.boundOf('t0', input))!.topics[0]!.name
     const by = (signers: readonly Uint8Array[]) => written(owner, { logId: a.logId, domain: DOMAIN, at: clock.t += 10, commands: [{ topic, command: 'entry', input }], ...(signers.length === 0 ? {} : { signers }) })
     const silent = by([]), says = by([hexToBytes(co.id)]), named = { ...says, keys: [...says.keys, key] }
     const early = open(other)
@@ -442,11 +476,11 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   it('takes nobody with it when its author invented a signer', async () => {
     const { a, clock, facts, open, genesis } = await setUp(sealed), ghost = createLogIdentity(), w = open(writer), told: string[][] = []
     await reconcilePeerSessions(a, w)
-    // It votes without the group's key, so it can't look inside what it puts in order
-    const voter = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, now: () => clock.t })
+    // It votes without the group's key, so it can't look inside what it puts in order. It has the program that is bound: nobody signs for content that they lack
+    const voter = new LogSession({ logId: genesis.logId, genesis, identity: owner, modules: { cas, sandbox }, now: () => clock.t })
     await giveTo(voter, AUTHORITY, facts)
     await giveTo(voter, AUTHORITY, a.heldEntries(AUTHORITY)!)
-    const reader = open(other), input = pay('p1', 'p2', 1), topic = (await a.boundOf(DOMAIN, 't0', input))!.topics[0]!.name
+    const reader = open(other), input = pay('p1', 'p2', 1), topic = (await a.boundOf('t0', input))!.topics[0]!.name
     await reconcilePeerSessions(a, reader)
     reader.askForKeys(ids => { told.push([...ids]) })
     clock.t += 10
@@ -481,9 +515,9 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
 
   it('asks another module for a fact that declares it, and is held up by none that nobody has', async () => {
     const { a, module } = await setUp(sealed), hash = module.slice('cas:sha256-'.length), nobody = 'c3'.repeat(32), none = await cas.put(utf8('no program'), [], 'public')
-    const home = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
+    const home = (await a.boundOf('t0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
     const ask = (of: string, content: readonly string[]) => a.authorCommand({
-      domain: DOMAIN, topic: home, command: 'entry', content,
+      topic: home, command: 'entry', content,
       input: judged(hexToBytes(of), judgeMessage(of, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) }), 'p1'),
     })
     await ask(nobody, [])
@@ -504,11 +538,11 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     })
     onTestFinished(() => { spy.mockRestore() })
     const { a, clock, module, open } = await setUp(sealed), hash = module.slice('cas:sha256-'.length)
-    const topic = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
+    const topic = (await a.boundOf('t0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
     const input = judged(hexToBytes(hash), judgeMessage(hash, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) }), 'p1')
     const ask = (approved: boolean) => {
       clock.t += 10
-      return a.authorCommand({ domain: DOMAIN, topic, command: 'entry', content: [hash], input, approved })
+      return a.authorCommand({ topic, command: 'entry', content: [hash], input, approved })
     }
     await expect(ask(false)).rejects.toThrow('ENTRY_NEEDS_APPROVAL:')
     await ask(true)
@@ -521,10 +555,10 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   it('gives a fact that waited its verdict and its outcome, although its log has gone on to another program meanwhile', async () => {
     const { a, clock, open, module } = await setUp(sealed), hash = module.slice('cas:sha256-'.length), w = open(writer)
     await reconcilePeerSessions(a, w)
-    const home = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
+    const home = (await a.boundOf('t0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
     const inner = judgeMessage(hash, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) })
     // One dated before the change and one after it, and the log hears of both later. They ask the module that ran when they were written
-    const asks = async () => (await w.authorCommand({ domain: DOMAIN, topic: home, command: 'entry', content: [hash], input: judged(hexToBytes(hash), inner, 'p1') })).factId
+    const asks = async () => (await w.authorCommand({ topic: home, command: 'entry', content: [hash], input: judged(hexToBytes(hash), inner, 'p1') })).factId
     clock.t += 10
     const early = await asks()
     clock.t += 10
@@ -551,10 +585,10 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     await giveTo(s, AUTHORITY, facts)
     clock.t += 1
     const binding = { topic: TOPICS, module, ...await bindingOf(PEOPLE), ...await wrong() }
-    expect(await s.bindTopic({ domain: DOMAIN, ...binding })).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
+    expect(await s.bindTopic({ ...binding })).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
     await bindAnyway(s, clock.t, binding as ReturnType<typeof program>)
-    expect(await s.boundOf(DOMAIN, 't0', pay('p1', 'p2', 1))).toBeNull()
-    const { factId } = await s.authorCommand({ domain: DOMAIN, topic: 't0', command: 'entry', input: pay('p1', 'p2', 1) }).catch((e: unknown) => ({ factId: String(e) }))
+    expect(await s.boundOf('t0', pay('p1', 'p2', 1))).toBeNull()
+    const { factId } = await s.authorCommand({ topic: 't0', command: 'entry', input: pay('p1', 'p2', 1) }).catch((e: unknown) => ({ factId: String(e) }))
     expect(s.interruptedFolds.size).toBe(0)
     expect(s.provisionalCommands(DOMAIN).map(c => [c.factId, c.parts.map(p => p.reason)])).toEqual([[factId, ['program:work_limit']]])
     await s.close()
@@ -577,7 +611,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
       await cold.close()
     }
     expect(new Set(roots).size).toBe(3)
-    await expect(a.changes(DOMAIN, 't0', 'fixture/rows/1', before, a.captureSnapshot(), () => undefined)).rejects.toThrow('BATCH_CHANGES_OTHER_PROGRAM')
+    await expect(a.changes('t0', 'fixture/rows/1', before, a.captureSnapshot(), () => undefined)).rejects.toThrow('BATCH_CHANGES_OTHER_PROGRAM')
     clock.t += 10
     await send(a, give('p1', 'p3', 5))
     expect([await balance(a, 'p1'), await balance(a, 'p3')]).toEqual([965, 1_005])
@@ -591,26 +625,26 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     const clock = { t: 1_000_000 }, crowd = Array.from({ length: 200 }, (_, i) => `p${i}`), own = config({ split: 2n ** 63n + 60n })
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
-      domains: [{ ...domainOf(sealed), topics: ['row/*'] }], ...groupsOf(sealed), initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(other.publicKeyHex, 'reader')],
+      settings: { [DOMAIN]: rootOf(sealed) }, ...groupsOf(sealed), initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(other.publicKeyHex, 'reader')],
     })
-    const open = (identity: LogPrincipalIdentity) => giveKeys(new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t }))
+    const open = (identity: LogPrincipalIdentity) => giveKeys(new LogSession({ logId: genesis.logId, genesis, identity, modules: { cas, sandbox }, now: () => clock.t }))
     const a = open(owner), module = `cas:sha256-${await cas.put(WASM, [], 'public')}`, bound = (next: string) => ({ ...program(next, own), topic: 'row/*' })
     await giveTo(a, AUTHORITY, facts)
     clock.t += 1
-    expect(await a.bindTopic({ domain: DOMAIN, topic: 'row/*', module, ...await bindingOf(crowd), config: batchConfig(own) })).toMatchObject({ ok: true })
-    const write = async (input: Uint8Array) => { clock.t += 10; return a.authorCommand({ domain: DOMAIN, topic: (await a.boundOf(DOMAIN, 'row/0', input))!.topics[0]!.name, command: 'entry', input }) }
+    expect(await a.bindTopic({ topic: 'row/*', module, ...await bindingOf(crowd), config: batchConfig(own) })).toMatchObject({ ok: true })
+    const write = async (input: Uint8Array) => { clock.t += 10; return a.authorCommand({ topic: (await a.boundOf('row/0', input))!.topics[0]!.name, command: 'entry', input }) }
     const has = async (s: LogSession, name: string) => {
-      const topic = (await s.boundOf(DOMAIN, 'row/0', set(utf8(name), utf8('x'))))!.topics[0]!.name
-      return amountOf(await s.query(DOMAIN, topic, { name: READ, ask: utf8(name), topics: [topic] }) as Uint8Array)
+      const topic = (await s.boundOf('row/0', set(utf8(name), utf8('x'))))!.topics[0]!.name
+      return amountOf(await s.query(topic, { name: READ, ask: utf8(name), topics: [topic] }) as Uint8Array)
     }
     const same = async () => {
       const cold = await coldCopy(a, open)
       expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
-      expect(await cold.batchTopics(DOMAIN, 'row/*')).toEqual(await a.batchTopics(DOMAIN, 'row/*'))
+      expect(await cold.batchTopics('row/*')).toEqual(await a.batchTopics('row/*'))
       await cold.close()
     }
     await write(pay('p1', 'p2', 30))
-    const topics = await a.batchTopics(DOMAIN, 'row/*'), before = stateRootOf(a.getEngine(DOMAIN))
+    const topics = await a.batchTopics('row/*'), before = stateRootOf(a.getEngine(DOMAIN))
     expect(topics.length).toBeGreaterThan(40)
     expect(topics.every(t => t.startsWith('row/'))).toBe(true)
     // One topic with a row that the next program refuses, and none goes over
@@ -629,7 +663,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     for (let i = 0; i < 20; i++) await write(set(utf8(`new${i}`), amount(i)))
     await write(give('p1', 'p3', 5))
     expect([await has(a, 'p1'), await has(a, 'p3'), await has(a, 'new7')]).toEqual([965, 1_005, 7])
-    expect((await a.batchTopics(DOMAIN, 'row/*')).length).toBeGreaterThanOrEqual(topics.length)
+    expect((await a.batchTopics('row/*')).length).toBeGreaterThanOrEqual(topics.length)
     await same()
     await a.close()
   }, 60_000)
@@ -702,10 +736,10 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   it('begins afresh where the program before never began', async () => {
     const { a, clock, open, module } = await setUp(sealed, PEOPLE, undefined, false), { initialState, ...rest } = await bindingOf(PEOPLE)
     const wrong = { topic: TOPICS, module, ...rest, initialState: `cas:sha256-${await cas.put(utf8('nothing it knows'), [], 'public')}` }
-    expect(await a.bindTopic({ domain: DOMAIN, ...wrong })).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
-    expect(await a.bindTopics([{ domain: DOMAIN, ...wrong }])).toMatchObject([{ ok: false, code: 'BATCH_GENESIS_REFUSED' }])
+    expect(await a.bindTopic({ ...wrong })).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
+    expect(await a.bindTopics([{ ...wrong }])).toMatchObject([{ ok: false, code: 'BATCH_GENESIS_REFUSED' }])
     // An act that says more than that is tried alike
-    const { topic: topics, ...own } = wrong, act = { relation: 'bind' as const, domain: DOMAIN, topics, exportName: 'default', imports: {}, builtins: {}, ...own }
+    const { topic: topics, ...own } = wrong, act = { relation: 'bind' as const, topics, exportName: 'default', imports: {}, builtins: {}, ...own }
     expect(await a.submitAuthority([act, { relation: 'seal', action: 'bind', resource: 't9' }])).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
     expect(a.bindings()).toEqual([])
     await bindAnyway(a, clock.t, wrong)
@@ -880,11 +914,11 @@ async function follow(s: LogSession, kept: { readonly rows: Map<string, string>;
       else kept.rows.set(name, bytesToHex(value))
     }
   }
-  try { await s.changes(DOMAIN, 't0', 'fixture/rows/1', kept.at, to, take) } catch (error) {
+  try { await s.changes('t0', 'fixture/rows/1', kept.at, to, take) } catch (error) {
     // The next version may write its rows another way: who follows them begins again
     if ((error as Error).message !== 'BATCH_CHANGES_OTHER_PROGRAM') throw error
     kept.rows.clear()
-    await s.changes(DOMAIN, 't0', 'fixture/rows/1', null, to, take)
+    await s.changes('t0', 'fixture/rows/1', null, to, take)
   }
   kept.at = to
 }

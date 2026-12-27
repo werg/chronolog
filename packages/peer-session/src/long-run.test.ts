@@ -37,8 +37,7 @@ interface Row { readonly what: unknown; readonly date: number; readonly clock: n
 async function page(context: TestContext, limit: { readonly clockBehindMs?: number } = {}) {
   const clock = { t: T0 }, now = () => clock.t, ada = createLogIdentity(), ben = createLogIdentity()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: ada, creatorAccountId: 'ada', createdAtMs: T0, finality: notaryPolicy(host.info().voterId, { quietMs: WINDOW, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['proc', 'notes', 'bids', 'limit'] }] })
+  const genesis = await createLog(host, { creator: ada, creatorAccountId: 'ada', createdAtMs: T0, finality: notaryPolicy(host.info().voterId, { quietMs: WINDOW, intervalMs: 0 }) })
   const open = async (identity: LogPrincipalIdentity, attest = false) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 },
       derive: { policy: attest ? { mode: 'execute' } : { mode: 'claims-only', trustedSigners: '*', threshold: 1 }, attest: attest ? 'all' : false } })
@@ -51,7 +50,7 @@ async function page(context: TestContext, limit: { readonly clockBehindMs?: numb
   const descriptor = await putWasiProcV3Descriptor(A.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 })
   const { ref: module } = await putPackageDag(A.cas, { name: 'test/long-run', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': PROGRAM }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
   for (const [topic, config] of [['proc', { clockBehindMs: HOUR, derive: { descriptors: [descriptor] } }], ['notes', { derive: { descriptors: [descriptor] } }], ['bids', { takesFrom: ['proc'], derive: { descriptors: [descriptor] } }], ['limit', { ...limit, derive: { descriptors: [descriptor] } }]] as const) {
-    expect((await A.session.bindTopic({ domain: 'app', topic, module, imports: {}, config })).ok).toBe(true)
+    expect((await A.session.bindTopic({ topic, module, imports: {}, config })).ok).toBe(true)
   }
   await A.caughtUp()
   await admitPrincipal(host, genesis.logId, { admitter: ada, principalHex: ben.id, role: 'writer' })
@@ -75,7 +74,7 @@ async function page(context: TestContext, limit: { readonly clockBehindMs?: numb
     for (const app of apps) await app.caughtUp()
   }
   const rows = async (app: LogApplicationSession, topic = 'proc'): Promise<Row[]> => await app.query(topic, null)
-  const entry = (app: LogApplicationSession, id: string) => held(app.session, 'app', id)!.said
+  const entry = (app: LogApplicationSession, id: string) => held(app.session, '/', id)!.said
   return { clock, now, host, genesis, ada, ben, A, open, run, settle, rows, entry }
 }
 
@@ -86,7 +85,7 @@ it('a run three times as long as the voters wait is in the log from its start, l
   run.during = async () => {
     // Others go on meanwhile, and the voters close past the date the run began at
     for (let k = 0; k < 3; k++) { await B.write('notes', 'add', k); await settle(B) }
-    there = B.session.heldEntries('app')!.filter(({ said }) => said.commands.some(c => c.command === 'run')).length
+    there = B.session.heldEntries('/')!.filter(({ said }) => said.commands.some(c => c.command === 'run')).length
   }
   let there = 0
   const op = await A.write('proc', 'run', 'make')
@@ -95,7 +94,7 @@ it('a run three times as long as the voters wait is in the log from its start, l
   expect([run.count, there]).toEqual([1, 1])
   const { head, clock: saw } = entry(A, op.id)
   expect([head.at! >= began, head.at! < began + WINDOW, saw]).toEqual([true, true, null])
-  expect(claimsAbout(A.session, 'app', op.id)).toHaveLength(1)
+  expect(claimsAbout(A.session, '/', op.id)).toHaveLength(1)
   for (const app of [A, B]) expect(await rows(app)).toEqual([{ what: 'make', date: head.at, clock: head.at, out: 'echo\0' + '0\0make\0' }])
   expect(await A.refusals()).toEqual([])
 }, 120_000)
@@ -126,7 +125,7 @@ it('what somebody writes while it runs comes after it, and it runs again only wh
   run.during = async () => {
     run.during = async () => undefined
     // It is there before the voters close its date
-    await vi.waitFor(async () => { await B.caughtUp(); expect(B.session.heldEntries('app')!.some(({ said }) => said.commands.some(c => c.command === 'run'))).toBe(true) })
+    await vi.waitFor(async () => { await B.caughtUp(); expect(B.session.heldEntries('/')!.some(({ said }) => said.commands.some(c => c.command === 'run'))).toBe(true) })
     clock.t += 3 * WINDOW
     await B.write('proc', 'note', 'mine')
     await settle(B)
@@ -185,16 +184,16 @@ it('a simulation that is submitted is dated when it goes out, however long the p
 it('an entry whose clock is later than its date, or older than a topic it writes allows, is refused everywhere for the same reason', async context => {
   const { clock, A, ada, ben, open, host, genesis, settle, rows } = await page(context), B = await open(ben)
   await settle(A, B)
-  const at = clock.t, says = (topic: string, saw: number) => written(ada, { logId: genesis.logId, domain: 'app', at, commands: [{ topic, command: 'add', input: saw - at }], clock: saw })
+  const at = clock.t, says = (topic: string, saw: number) => written(ada, { logId: genesis.logId, domain: '/', at, commands: [{ topic, command: 'add', input: saw - at }], clock: saw })
   const cases = [[says('proc', at + 1), 'ENTRY_VALUE_WRONG:clock'], [says('proc', at), 'ENTRY_VALUE_WRONG:clock'], [says('proc', at - HOUR - 1), 'CLOCK_BEHIND:proc'],
     [says('notes', at - 1), null], [says('proc', at - HOUR), null]] as const
   // The first two can be told from the entry alone: no service or device takes them in. The others go by the binding at their place
-  for (const [entry, reason] of cases.slice(0, 2)) expect(await handIn(host, genesis.logId, { domain: 'app', ...entry })).toMatchObject({ code: 'ENTRY_INVALID', reason })
+  for (const [entry, reason] of cases.slice(0, 2)) expect(await handIn(host, genesis.logId, { domain: '/', ...entry })).toMatchObject({ code: 'ENTRY_INVALID', reason })
   const taken = cases.slice(2)
-  for (const [entry] of taken) expect(await handIn(host, genesis.logId, { domain: 'app', ...entry })).toMatchObject({ ok: true })
+  for (const [entry] of taken) expect(await handIn(host, genesis.logId, { domain: '/', ...entry })).toMatchObject({ ok: true })
   await settle(A, B)
   for (const app of [A, B, await open(createLogIdentity())]) {
-    for (const [{ said }, reason] of taken) expect(app.session.getEngine('app').getOutcome(said.id, 0)).toMatchObject(reason === null ? { status: 'accepted' } : { status: 'rejected', reason })
+    for (const [{ said }, reason] of taken) expect(app.session.getEngine().getOutcome(said.id, 0)).toMatchObject(reason === null ? { status: 'accepted' } : { status: 'rejected', reason })
     // A topic that allows none is given the date
     expect([(await rows(app)).map(r => r.what), await rows(app, 'notes')]).toEqual([[-HOUR], [{ what: -1, date: at, clock: at }]])
   }
@@ -238,7 +237,7 @@ it.each([
   expect(await late.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'TOO_LATE' })
   expect(entry(A, late.id).head.at).toBeGreaterThanOrEqual(until)
   // Nothing is claimed for a run that nobody asks for any more
-  expect(claimsAbout(A.session, 'app', late.id)).toHaveLength(early ? 0 : 1)
+  expect(claimsAbout(A.session, '/', late.id)).toHaveLength(early ? 0 : 1)
   expect([run.count, (await rows(A)).length, (await rows(A, 'limit')).length]).toEqual([2, 1, 2])
 }, 120_000)
 

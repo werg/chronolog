@@ -43,14 +43,14 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       }, 'public')
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }] })
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
+      const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner' })
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
       await writer.bootFromHost()
-      expect((await writer.bindTopic({ domain: 'os', topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+      expect((await writer.bindTopic({ topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       await writer.syncWithHost()
       const warmReader = async () => {
         const session = new LogSession({
-          logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+          logId: genesis.logId, identity: createLogIdentity(), host, genesis,
           modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
             derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } },
         })
@@ -82,22 +82,22 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         })
         return { receive, stop: () => { unsubscribe(); controller.abort() } }
       })
-      const written = await writer.authorCommand({ domain: 'os', topic: 'process', command: 'run', input: { stdin: 'hello from inside the reducer' }, attest: true })
+      const written = await writer.authorCommand({ topic: 'process', command: 'run', input: { stdin: 'hello from inside the reducer' }, attest: true })
       expect(await writer.publishAttestations()).toBe(2)
       try {
         expect(written.provisionalOutcome?.status).toBe('accepted')
         // The write, and then what it came to
         await vi.waitFor(() => expect(links.every(link => link.receive.stats.factsReceived === 2)).toBe(true), { timeout: 5000 })
         expect(claimsIn(written.entry)).toEqual([])
-        for (const session of linked) expect(claimsAbout(session, 'os', written.factId)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v3' }))
+        for (const session of linked) expect(claimsAbout(session, '/', written.factId)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v3' }))
         expect(violations).toEqual([])
         expect(forwarded).toHaveLength(32)
         // The write goes on before anybody it came to folds it
         expect(forwarded.filter(({ copies }) => copies.includes(written.entry.copy)).map(({ folds }) => folds)).toEqual(Array(16).fill(0))
-        const state = await writer.query('os', 'process', null)
+        const state = await writer.query('process', null)
         for (const session of linked) {
           expect(session.interruptedFolds.size).toBe(0)
-          expect(await session.query('os', 'process', null)).toEqual(state)
+          expect(await session.query('process', null)).toEqual(state)
         }
         expect(reads).not.toHaveBeenCalled()
         expect(uploads).not.toHaveBeenCalled()
@@ -109,17 +109,17 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         submissions.mockRestore()
       }
       await writer.syncWithHost()
-      const expected = await writer.query('os', 'process', null)
+      const expected = await writer.query('process', null)
       expect(expected).toMatchObject({ count: 1, text: 'echo\0hello from inside the reducer', out: { exitCode: 0 } })
 
       const coldCas = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
       const reader = new LogSession({
-        logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+        logId: genesis.logId, identity: createLogIdentity(), host, genesis,
         modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } },
       })
       await reader.bootFromHost()
       expect(reader.interruptedFolds.size).toBe(0)
-      expect(await reader.query('os', 'process', null)).toEqual(expected)
+      expect(await reader.query('process', null)).toEqual(expected)
     } finally { sandbox.dispose() }
   })
 })

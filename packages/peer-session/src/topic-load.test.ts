@@ -35,13 +35,12 @@ async function page(onTestFinished: (done: () => unknown) => void) {
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes', 'large', 'small'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NOTES), [], 'public')}`
-  for (const topic of ['notes', 'large', 'small']) expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: { items: [] } })).ok).toBe(true)
+  for (const topic of ['notes', 'large', 'small']) expect((await setup.bindTopic({ topic, module, initialState: { items: [] } })).ok).toBe(true)
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.id, role: 'writer' })
   const reducerHost = createSourceReducerHost({ maxWorkers: 1 })
   onTestFinished(() => reducerHost.close())
@@ -72,7 +71,7 @@ describe('a topic that is loaded when a program first reads it', () => {
     const add = async (app: LogApplicationSession, topic: string, input: Record<string, unknown>) => app.submit({ updates: [{ topic, command: 'add', input }] })
     const texts = async (app: LogApplicationSession, topic: string) => (await app.query<Notes>(topic, null)).items.map(i => i.text.slice(0, 20))
     const root = async (app: LogApplicationSession) => {
-      const rows = app.session.getEngine('app').rows()
+      const rows = app.session.getEngine().rows()
       for (const topic of rows.states.keys()) for (const held of [rows.states.raw(topic), rows.results.get(topic)]) if (held instanceof TopicPage) await held.hydrate()
       return stateRootOf({ label: 'public', rows: () => rows })
     }
@@ -82,8 +81,8 @@ describe('a topic that is loaded when a program first reads it', () => {
     for (let i = 0; i < LARGE; i++) await (await add(desk, 'large', { text: `${i} ${Array.from({ length: 2_500 }, (_, n) => String(i * 10_000 + n).padStart(8)).join('')}` })).materialized()
     await (await add(desk, 'notes', { text: 'first' })).materialized()
     await settle(desk)
-    const { base, first } = (await desk.session.exportCheckpoint('app'))!
-    await desk.publishCheckpoint('app')
+    const { base, first } = (await desk.session.exportCheckpoint('/'))!
+    await desk.publishCheckpoint('/')
     const lost = new Set<string>(), way = [base.state!.hash]
     while (way.length > 0) {
       const hash = way.pop()!, { nodes } = await host.getContent(desk.logId, [hash])
@@ -103,12 +102,12 @@ describe('a topic that is loaded when a program first reads it', () => {
     context.onTestFinished(() => spy.mockRestore())
     const store = new MemoryBytesStore()
     const phone = await open(second, store)
-    expect(phone.session.checkpointBaseOf('app')).toBeDefined()
+    expect(phone.session.checkpointBaseOf('/')).toBeDefined()
 
     const write = await add(phone, 'notes', { text: 'second', count: 'large', careful })
     let outcome: string | undefined
     const written = write.materialized().then(o => { outcome = o.outcome })
-    await vi.waitFor(() => { expect(phone.session.interruptedFolds.get('app')).toMatchObject({ reason: 'missing-content', missing: [expect.any(String)] }) }, { timeout: 10_000 })
+    await vi.waitFor(() => { expect(phone.session.interruptedFolds.get('/')).toMatchObject({ reason: 'missing-content', missing: [expect.any(String)] }) }, { timeout: 10_000 })
     // What is there can be read and written, and the waiting write is no refusal
     await add(phone, 'small', { text: 'a small one' })
     await vi.waitFor(async () => { expect(await texts(phone, 'small')).toEqual(['a small one']) }, { timeout: 10_000 })
@@ -119,7 +118,7 @@ describe('a topic that is loaded when a program first reads it', () => {
     expect(phone.session.pendingCount).toBe(0)
     await settle(desk)
     await phone.sync()
-    expect(await phone.publishCheckpoint('app')).toEqual([])
+    expect(await phone.publishCheckpoint('/')).toEqual([])
     expect(asked).toBeGreaterThan(1)
 
     // Back again: it goes on by itself
@@ -134,9 +133,9 @@ describe('a topic that is loaded when a program first reads it', () => {
     await phone.close()
     const reopened = await open(second, store)
     expect(await root(reopened)).toBe(await root(desk))
-    const [published] = await reopened.publishCheckpoint('app')
+    const [published] = await reopened.publishCheckpoint('/')
     const fresh = await open(owner)
-    expect(fresh.session.checkpointBaseOf('app')?.throughMs).toBe(published!.throughMs)
+    expect(fresh.session.checkpointBaseOf('/')?.throughMs).toBe(published!.throughMs)
     expect(await root(fresh)).toBe(await root(desk))
   }, 60_000)
 })

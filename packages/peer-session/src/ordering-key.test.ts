@@ -29,7 +29,7 @@ const pid = (k: { readonly publicKeyHex: string; readonly publicKey: Uint8Array 
 type Extra = Partial<Parameters<typeof buildLogGenesis>[0]>
 const logOf = (orderer: string, extra: Extra = {}) => buildLogGenesis({
   creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: T0, finality: { signers: { roles: ['owner'] }, ...TIMES }, trustedIssuers: [service.publicKeyHex],
-  domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderer) }], ...extra,
+  settings: { '/': { order: sequencerPolicy(orderer) } }, ...extra,
 })
 
 /** The log's authority, one fact by the owner after another, and steps that name who orders (`names`); the answer is the refusal's code, or null. */
@@ -47,7 +47,7 @@ function authority(genesis: ReturnType<typeof logOf>['genesis']) {
   }
   const names = (key: string): string | null => {
     at += 10
-    const kept = regs, [ask, say] = stepFacts(g.logId, owner, regs.signers.step, { notes: finalityBinding(sequencerPolicy(key)) }, at)
+    const kept = regs, [ask, say] = stepFacts(g.logId, owner, regs.signers.step, { '/': finalityBinding(sequencerPolicy(key)) }, at)
     const refused = take(ask, at) ?? take(say, at + 1)
     if (refused !== null) regs = kept
     return refused
@@ -118,12 +118,12 @@ describe('a session that orders', () => {
   const log = () => {
     const clock = { t: T0 }
     const { genesis, entries: facts } = logOf(orderingKeyOf(member).publicKeyHex, {
-      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(member).publicKeyHex, { windowMs: 5_000, intervalMs: 0 }) }],
+      settings: { '/': { order: sequencerPolicy(orderingKeyOf(member).publicKeyHex, { windowMs: 5_000, intervalMs: 0 }) } },
       initialAuthority: admitAs(member.publicKeyHex, 'writer'),
     })
     const open = (identity: typeof owner, orderingKey?: typeof owner) => new LogSession({
-      logId: genesis.logId, genesis, identity, ...(orderingKey !== undefined ? { orderingKey } : {}), domains: genesis.domains, programs: [LIST],
-      initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }], now: () => clock.t,
+      logId: genesis.logId, genesis, identity, ...(orderingKey !== undefined ? { orderingKey } : {}), programs: [LIST],
+      initialBindings: [{ topic: 'list', programHash: LIST.hash, initialState: [] }], now: () => clock.t,
     })
     const settle = async (...on: readonly [LogSession, LogSession]) => {
       for (let i = 0; i < 3; i++) {
@@ -141,17 +141,17 @@ describe('a session that orders', () => {
     const { facts, open, settle } = log()
     const a = open(owner), without = open(member), q = open(member, orderingKeyOf(member))
     await give(a, AUTHORITY_DOMAIN, facts)
-    const { factId } = await a.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: 'x' })
+    const { factId } = await a.authorCommand({ topic: 'list', command: 'add', input: 'x' })
     await reconcilePeerSessions(a, without)
     await settle(a, without)
-    expect([without.orderingKey, a.factStatus('notes', factId), a.finality('notes').sequence!.height]).toEqual([null, 'provisional', 0])
+    expect([without.orderingKey, a.factStatus('/', factId), a.finality().sequence!.height]).toEqual([null, 'provisional', 0])
     await reconcilePeerSessions(a, q)
-    const own = await q.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: 'y' })
+    const own = await q.authorCommand({ topic: 'list', command: 'add', input: 'y' })
     await settle(a, q)
-    expect([factId, own.factId].map(id => a.factStatus('notes', id))).toEqual(['final', 'final'])
-    expect(a.finality('notes').policy).toBeNull()
-    expect(a.finality('notes').sequence!.policy!.members).toEqual([orderingKeyOf(member).publicKeyHex])
-    expect(a.finalCommand('notes', own.factId)).toMatchObject({ authorHex: member.id })
+    expect([factId, own.factId].map(id => a.factStatus('/', id))).toEqual(['final', 'final'])
+    expect(a.finality().policy).toBeNull()
+    expect(a.finality().sequence!.policy!.members).toEqual([orderingKeyOf(member).publicKeyHex])
+    expect(a.finalCommand('/', own.factId)).toMatchObject({ authorHex: member.id })
   })
 
   it('a stolen ordering key writes nothing and changes nothing in the authority', async () => {
@@ -162,19 +162,19 @@ describe('a session that orders', () => {
     await reconcilePeerSessions(a, thief)
     expect(await thief.submitAuthority(admitAs(createLogIdentity().id, 'owner'))).toMatchObject({ ok: false })
     // It settles like any stranger's write, and is refused
-    const { factId } = await thief.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: 'forged' })
+    const { factId } = await thief.authorCommand({ topic: 'list', command: 'add', input: 'forged' })
     await reconcilePeerSessions(a, thief)
     await settle(a, q)
-    expect(a.finalCommand('notes', factId)!.parts).toMatchObject([{ outcome: 'rejected' }])
-    expect(a.getEngine('notes').getTopicState('list')).toEqual([])
+    expect(a.finalCommand('/', factId)!.parts).toMatchObject([{ outcome: 'rejected' }])
+    expect(a.getEngine().getTopicState('list')).toEqual([])
   })
 
   it('does not open with one key for both, and takes no seat without an ordering key and a journal of what it signed', async () => {
     const { open } = log(), engine = () => Promise.reject(new Error('unused'))
     expect(() => open(member, member)).toThrow('ORDERING_KEY_IN_USE')
-    await expect(joinCommittee(open(member), { domain: 'notes', engine })).rejects.toThrow('ORDERING_KEY_MISSING')
+    await expect(joinCommittee(open(member), { domain: '/', engine })).rejects.toThrow('ORDERING_KEY_MISSING')
     // Votes that nothing remembers could be given twice
-    await expect(joinCommittee(open(member, orderingKeyOf(member)), { domain: 'notes', engine })).rejects.toThrow('SIGNING_JOURNAL_MISSING')
+    await expect(joinCommittee(open(member, orderingKeyOf(member)), { domain: '/', engine })).rejects.toThrow('SIGNING_JOURNAL_MISSING')
   })
 
   it('gets a committee’s frames over a link only while a driver of its own takes them', async () => {
@@ -188,10 +188,10 @@ describe('a session that orders', () => {
     ]
     const quiet = async () => { for (let i = 0; i < 20; i++) { await Promise.all(links.map(l => l.settled())); await new Promise(done => setTimeout(done, 0)) } }
     for (const l of links) l.start()
-    const sender = a.attachCommittee('notes', () => undefined)
+    const sender = a.attachCommittee('/', () => undefined)
     const send = async (n: number) => { sender.send(Uint8Array.of(n)); await quiet() }
     await send(1)
-    const taker = b.attachCommittee('notes', frame => { got.push(frame[0]!) })
+    const taker = b.attachCommittee('/', frame => { got.push(frame[0]!) })
     await quiet()
     await send(2)
     taker.detach()

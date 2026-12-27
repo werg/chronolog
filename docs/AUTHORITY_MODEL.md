@@ -557,13 +557,13 @@ rule sees voters by a name made of a hash. It says nothing about the person, and
 in force: of two that contradict each other the first one carried out holds. With a notice, nothing but a decision changes the rules, whatever `gated` names, and the decision
 has the `bind` and `govern` that this takes. So a member who holds neither can propose it.
 
-**`votes`: the voices stand in a domain of their own.** At most 64 people decide in the authority itself, since every device loads that at the start. For more, name a domain and bind the
-program that counts there. The rule is then the program's setting:
+**`votes`: the voices stand in a domain of their own.** At most 64 people decide in the authority itself, since every device loads that at the start. For more, begin a domain with the genesis
+(`settings: { decision: { readers: 'public' } }`) and bind the program that counts there, to `decision/*` and `decision/*/*`. A voice is a command to `decision/<vote>/<part>`. The rule is then the program's setting:
 
 ```ts
 const modules = await seedStandardModules(app.cas)
-await app.bindTopic({ domain: 'votes', module: modules['chronolog/votes'], ...votesBinding({ need: [1, 2], of: 'voices', least: [1, 10], voteMs: 7 * DAY }) })
-await app.setQuorum({ gated: ['govern'], approvers: '@signed-in', votes: 'votes', noticeMs: 14 * DAY, fallback: ['acct:ann', 'acct:ben', 'acct:cem'] })
+await app.bindTopic({ module: modules['chronolog/votes'], ...votesBinding({ need: [1, 2], of: 'voices', least: [1, 10], voteMs: 7 * DAY }) })
+await app.setQuorum({ gated: ['govern'], approvers: '@signed-in', votes: 'decision', noticeMs: 14 * DAY, fallback: ['acct:ann', 'acct:ben', 'acct:cem'] })
 ```
 
 `propose`, `endorse`, `voice` and `carryOut` are the same for both. Here `carryOut` first has the voices counted, then shows the authority the outcome. An outcome counts only under a root

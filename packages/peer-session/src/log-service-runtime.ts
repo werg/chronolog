@@ -1,14 +1,14 @@
 import type { PublicName } from './public-name.js'
 import { RUNS_RELATION } from './announced-runs.js'
-import { assertGenesisRecords, domainLabel } from './domain-records.js'
+import { assertGenesisRecords, domainLabel, domainsOf } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } from './log-entries.js'
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { settlingTimes } from './periods.js'
 import { openEnds } from './authority-ends.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, deadlineDates, keepDeadlines, type OpenDate, type Rush, rushed, type ToldDeadlines, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
-import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName, concatBytes } from '@chronolog/canonical'
-import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC, logSignalDomain } from './log-signals.js'
+import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName, concatBytes, nameInKey, ROOT_TOPIC } from '@chronolog/canonical'
+import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
 import { APPLY_OUTBOX, MAX_OUTBOX_DELIVER_BATCH, decodeAnyEntry, decodeEntry, encodeEntry, flowRulePermitsRead, markName, markPath, MAX_ENTRY_CONTENT, onceMark, parseOutboxReceiverKey, readEntry, signDrafts, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot, readVote, type ShownRows } from '@chronolog/kernel'
 import { preloadStateTree, stateParts, type Path, type PartsTree } from '@chronolog/state-tree'
@@ -75,7 +75,7 @@ import {
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
+import { assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, authorityGenesisOf, isOpen, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
 import { MAX_LOCKBOX_PRESENCE, COPY_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod, lockboxTag, SIGNED_AHEAD_ENTRIES, type EntryOffer, ENTRY_OFFER_SIGNAL } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
@@ -259,11 +259,11 @@ const EntryKeys = {
   newsOwed: 'news-owed/',
   /** What waits for this service's word on who signs (`CountedDays`). */
   counted: (logId: string) => `${LogStoreKeys.log(logId)}signers-counted`,
-  checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
+  checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${nameInKey(domain)}`,
   /** What each signer offers as the domain's checkpoint, by its id, until enough of them signed the same. */
   /** Set while the domain's current checkpoint may still hold what the log withdrew or hid since: its bundle goes with the next one. */
-  outdatedCheckpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpo/${encodeURIComponent(domain)}`,
-  pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
+  outdatedCheckpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpo/${nameInKey(domain)}`,
+  pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${nameInKey(domain)}`,
   /** The latest sign-in a guest's accepted facts carried (`SignedInGuest`), by signer: who may use signals as a signed-in guest. */
   signedInGuest: (logId: string, signerHex: PrincipalId) => `${LogStoreKeys.log(logId)}sg/${signerHex}`,
 } as const
@@ -822,7 +822,7 @@ export class LogService {
       this.#touched.add(logId)
       const log = this.#logs.get(logId) ?? await this.#load(logId)
       if (log === null || log.state === 'deleted') return null
-      return { genesis: log.genesis, open: log.state === 'open', hosts: log.authority.hosts, settlesInBatches: log.genesis.domains.flatMap(({ domain }) => (this.#laneSegmentsOf(log, domain) === null ? [] : [domain])) }
+      return { genesis: log.genesis, open: log.state === 'open', hosts: log.authority.hosts, settlesInBatches: domainsOf(log.genesis).records.flatMap(({ domain }) => (this.#laneSegmentsOf(log, domain) === null ? [] : [domain])) }
     })
   }
 
@@ -939,7 +939,7 @@ export class LogService {
       access: {
         logId, keyOf: id => known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null,
         states: { reading: () => Promise.reject(new Error('SHOW_STATE: a service shows only the authority')) },
-        logGenesis: () => Promise.resolve(log.genesis), registers: () => log.authority, treeOf: regs => trees.treeOf(regs),
+        genesis: log.genesis, registers: () => log.authority, treeOf: regs => trees.treeOf(regs),
         authorityEntries: ids => open(AUTHORITY_DOMAIN, ids), outcomes: () => Promise.resolve(null),
       },
     }
@@ -1206,7 +1206,7 @@ export class LogService {
   async #openLog(params: OpenLogParams): Promise<DomainLogGenesis> {
     const genesis = asRead(params.genesis)
     // Every domain record valid (lane, finality, privacy, fuel), names distinct, a standard rule set
-    assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
+    assertGenesisRecords(genesis)
     assertForkBaseBeforeGenesis(genesis)
     // A genesis may be built long before it is opened (offline, or a retried upload): its age
     // grants nothing, since the creator's facts are judged at their author times.
@@ -1224,7 +1224,7 @@ export class LogService {
     if (window !== undefined && (!Number.isSafeInteger(window) || window <= 0)) {
       throw new Error('INGRESS_WINDOW_INVALID: windowMs must be a positive integer')
     }
-    const names = genesis.domains.map(d => d.domain)
+    const names = domainsOf(genesis).records.map(d => d.domain)
     if (new Set(names).size !== names.length || names.includes(AUTHORITY_DOMAIN)) {
       throw new Error('GENESIS_DOMAINS_INVALID')
     }
@@ -2246,7 +2246,7 @@ export class LogService {
       const voteCursors: Record<string, string> = {}
       const logId = request.logId
       const firstPages: Record<string, BootResponse['firstPages'][string]> = {}
-      const visibleSpecs = logRecordsOf(log.genesis).filter(spec => authenticated || isOpen(log.genesis, spec.domain))
+      const visibleSpecs = domainsOf(log.genesis).all.filter(spec => authenticated || isOpen(log.genesis, spec.domain))
       const [domainResults, lockboxes] = await readTogether(
         Promise.all(visibleSpecs.map(async spec => {
           const domain = spec.domain
@@ -2871,7 +2871,7 @@ export class LogService {
     return this.#run(async () => {
       const log = await this.#getLog(logId, idOf(request.signer)), { domain, throughMs, before, votes, state, bundle, picture } = request.body
       if (this.#isStranger(log, idOf(request.signer))) throw new Error('CHECKPOINT_UNAUTHORIZED')
-      if (domain !== AUTHORITY_DOMAIN && !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${String(domain)}`)
+      if (domainsOf(log.genesis).get(domain) === undefined) throw new Error(`UNKNOWN_DOMAIN:${String(domain)}`)
       const asked = await this.#checkRequest(log, request, 'publish_checkpoint', null)
       if (!asked.ok) throw new Error(`CHECKPOINT_UNAUTHORIZED:${asked.reason}`)
       const signers = signersOf(logId, log.authority), purpose = rootsList(signers.lists, domain), list = signers.lists.get(purpose)!, by = idOf(request.signer)
@@ -2993,7 +2993,7 @@ export class LogService {
       }
 
       try {
-        for (const spec of log.genesis.domains) {
+        for (const spec of domainsOf(log.genesis).records) {
           const sourceDomain = spec.domain
           const src = await openPublicTree(sourceDomain)
           if (src === null) continue
@@ -3431,7 +3431,7 @@ export class LogService {
 
   /** Whether this service has something to sign for the log: any of its domains, or perhaps the days of a change of who signs. */
   #signsFor(log: HostLogState): boolean {
-    return log.authority.signersAsks.size > 0 || [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].some(d => this.#dutyPolicy(log, d) !== null)
+    return log.authority.signersAsks.size > 0 || domainsOf(log.genesis).all.map(d => d.domain).some(d => this.#dutyPolicy(log, d) !== null)
   }
 
   /**
@@ -3591,7 +3591,7 @@ export class LogService {
 
   /** The log's domains whose writes this service's votes must close: none when it votes on no domain. */
   #votedDomains(log: HostLogState): readonly VotedDomain[] {
-    const domains = [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].flatMap((domain): VotedDomain[] => {
+    const domains = domainsOf(log.genesis).all.map(d => d.domain).flatMap((domain): VotedDomain[] => {
       const policies = this.#policiesOf(log, domain), topics = policies.find(p => p.closingEveryMs !== null) ?? null
       const signs = topics === null ? this.#dutyPolicy(log, domain) : null, ordered = isSequencePolicy(domainFinalityAt(log.authority, domain, Number.MAX_SAFE_INTEGER)?.policy)
       return ordered || policies.length > 0 ? [{ domain, signs, topics }] : []
@@ -3604,7 +3604,7 @@ export class LogService {
     const now = this.#now(), prefix = EntryKeys.entries(log.genesis.logId, domain), after = prefix + duty.seen.slice(1), skew = this.#maxFutureSkewMs(log.genesis, domain)
     let { seen } = duty, read = 0, more = false
     const times: number[] = [], turns: number[] = []
-    const voting = new Set([AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].flatMap(d => this.#policiesOf(log, d).flatMap(p => p.roles)))
+    const voting = new Set(domainsOf(log.genesis).all.map(d => d.domain).flatMap(d => this.#policiesOf(log, d).flatMap(p => p.roles)))
     for await (const row of this.store.iteratePrefix(prefix, { after })) {
       if (row.key <= after) continue
       if (++read > SEEN_RUN_ENTRIES) { more = true; break }
@@ -3751,7 +3751,7 @@ export class LogService {
   compareCopies(logId: string, given: CopyMessages, options?: LogReader): Promise<CopiesCompared> {
     return this.#run(async () => {
       const log = await this.#getLog(logId), domains = Object.keys(given)
-      if (domains.length > 2 * logRecordsOf(log.genesis).length) throw new Error('COMPARE_INVALID')
+      if (domains.length > 2 * domainsOf(log.genesis).all.length) throw new Error('COMPARE_INVALID')
       for (const domain of domains) await this.#checkDomainRead(log, domain, options?.reader)
       const seq = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0, out: Record<string, CopyCompared> = {}
       for (const domain of domains) out[domain] = await this.#negentropy(logId, domain).reconcile(given[domain]!)
@@ -3884,7 +3884,7 @@ export class LogService {
     if (given === undefined) throw new Error('LOG_NOT_FOUND: its genesis comes with it')
     const genesis = asRead(given)
     if (genesis.logId !== logId) throw new Error('COPY_PAGE_INVALID')
-    assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
+    assertGenesisRecords(genesis)
     assertForkBaseBeforeGenesis(genesis)
     return genesis
   }
@@ -3925,7 +3925,7 @@ export class LogService {
 
   /** The page's entries, and the votes on them as entries of their own domain, with the keys of who signed them: every one verified. */
   async #checkedPage(genesis: DomainLogGenesis, page: CopyPage): Promise<{ readonly entries: readonly NewEntry[]; readonly votes: readonly NewEntry[] }> {
-    const spec = logRecordsOf(genesis).find(d=>d.domain===page.domain)
+    const spec = domainsOf(genesis).get(page.domain)
     const entries = page.entries ?? [], votes = page.votes ?? []
     if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > COPY_PAGE_ENTRIES) throw new Error('COPY_PAGE_INVALID')
     const records = votesRecord(spec), keyOf = keysBeside(page.keys)
@@ -3977,7 +3977,7 @@ export class LogService {
   /** What the authority withdrew or hid since `before` goes from every domain. */
   async #forgetWithdrawn(log: HostLogState, before: AuthorityRegisters): Promise<void> {
     if (log.authority.withdrawn.size <= before.withdrawn.size && log.authority.hidden.size <= before.hidden.size) return
-    for (const { domain } of log.genesis.domains) {
+    for (const { domain } of domainsOf(log.genesis).records) {
       await this.#forgetEntries(log, domain, [...factsNamedIn(log.authority.withdrawn, domain)].filter(id => !before.withdrawn.has(domainFactKey(domain, id))), { withdrawn: true })
       await this.#forgetHidden(log, domain, before)
     }
@@ -4360,7 +4360,7 @@ export class LogService {
     }
     // A guest's upload counts like a guest's entry: without it, anyone a log lets write as a guest could store and retain content without bound
     if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {
-      const domains = log.genesis.domains.filter(d => domainLabel(d) === 'public').map(d => d.domain)
+      const domains = domainsOf(log.genesis).records.filter(d => domainLabel(d) === 'public').map(d => d.domain)
       const refused = this.#countGuest(log, domains, { key: checked.signerHex, account: guest.account, bytes: 0 })
       if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
     }
@@ -4720,7 +4720,7 @@ export class LogService {
    */
   async publishedPictures(logId: string): Promise<PictureSet | null> {
     const log = await this.#getLog(logId), { genesis } = log
-    const pictures = await Promise.all(genesis.domains.filter(({ domain }) => isOpen(genesis, domain)).map(async ({ domain }) => {
+    const pictures = await Promise.all(domainsOf(genesis).records.filter(({ domain }) => isOpen(genesis, domain)).map(async ({ domain }) => {
       const checkpoint = this.#standing(log, await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain)))
       return checkpoint?.picture === undefined ? null : signedPicture(checkRoot(signersOf(logId, log.authority), domain, checkpoint.votes, await this.#keysOfShown(logId, checkpoint.votes)), logId, domain, checkpoint.picture,
         ref => readBlobDag(this.#cas, contentRootOf(ref), 'public', { maxBytes: PICTURE_MAX_BYTES }).catch(() => null))
@@ -4756,7 +4756,7 @@ export class LogService {
   #hearsSignals(log: HostLogState, principalHex: PrincipalId): boolean {
     return !this.#isSuspended(log, principalHex) && (this.#allows(log, principalHex, 'read', log.genesis.logId) ||
       // A ban comes before any guest rule, `@anyone` included
-      (domainLabel(logSignalDomain(log.genesis)) === 'public' && !isBannedSigner(log.authority, principalHex)))
+      (domainLabel(genesisRecordOf(log.genesis, ROOT_TOPIC)) === 'public' && !isBannedSigner(log.authority, principalHex)))
   }
 
   /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may use signals. */

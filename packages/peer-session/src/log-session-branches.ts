@@ -1,10 +1,10 @@
 import { stateRootOf } from './domain-tree.js'
 import { SessionError } from './operation-error.js'
 import { exactNames, needsBindingSync, syncBinding } from './binding-sync.js'
-import { domainLabel, domainOptionsOf } from './domain-records.js'
+import { domainLabel, settingsOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
-import { assertKnownOptions, bytesToHex, optionKeys, setOwn, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, ROOT_TOPIC, setOwn, sha256Sync } from '@chronolog/canonical'
 import {
   reconstructCleanForkDb,
   type CleanForkReconstructionResult,
@@ -43,7 +43,7 @@ import type {
   SessionForkResult,
   SettledCommandRecord,
 } from './log-session-types.js'
-import { defaultDomainOf, type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
+import { type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
 import { openOwn, refusePrivate } from './log-session-authoring.js'
 import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
@@ -56,7 +56,8 @@ export interface LogSessionBranchesAccess {
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   flushDeferredFolds(domain?: string): Promise<void>
   readonly engines: Map<string, DomainFoldEngine>
-  readonly domainOfTopic: LogSession['domainOfTopic']
+  readonly domainOf: LogSession['domainOf']
+  readonly hasTopic: LogSession['hasTopic']
   readonly modulePrograms: ModulePrograms | null
   programFor(b: BindRegister): Promise<LogProgram>
   queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs?: ModulePrograms | null): Promise<unknown>
@@ -114,7 +115,7 @@ export interface LogSessionBranchesAccess {
   readonly host: LogSession['host']
   noteHostHolds(hashes: readonly string[]): void
   familyRootIfCopy(): Promise<{ readonly familyRootLogId?: string }>
-  logGenesis(): Promise<DomainLogGenesis>
+  readonly genesis: DomainLogGenesis
 }
 
 /**
@@ -184,7 +185,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
   // Topics the caller runs under another program in this candidate only (their state as it is)
   const overrides = Object.entries(options.programs ?? {})
   for (const [topic, p] of overrides) {
-    if (session.domainOfTopic(topic) !== domain) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+    if (session.domainOf(topic) !== domain || !session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
     if (session.modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
     const binding: BindRegister = {
       topics: [topic], domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
@@ -229,7 +230,7 @@ export interface SessionOpenBranchOptions {
   readonly base?: DomainFoldEngine
 }
 const OPEN_BRANCH_OPTIONS = optionKeys<SessionOpenBranchOptions>()(['scratchpad', 'casPrefix', 'guestElevate', 'isolateCas', 'base'])
-const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['lifetime', 'forkMode', 'at', 'domain', 'cleanForkSql'])
+const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['lifetime', 'forkMode', 'at', 'topic', 'cleanForkSql'])
 const CLEAN_FORK_SQL_OPTIONS = optionKeys<NonNullable<SessionForkOptions['cleanForkSql']>>()(['driver', 'cas', 'sourceDbRoot', 'permittedTables', 'permittedContentRefs'])
 
 /**
@@ -627,9 +628,7 @@ export async function foldForkBase(session: LogSessionBranchesAccess, base: Fork
 export async function fork(session: LogSessionBranchesAccess, options: SessionForkOptions): Promise<SessionForkResult> {
   assertKnownOptions(options, FORK_OPTIONS, 'LogSession.fork')
   assertKnownOptions(options.cleanForkSql, CLEAN_FORK_SQL_OPTIONS, 'LogSession.fork cleanForkSql')
-  const domainName = options.domain ?? defaultDomainOf(await session.logGenesis()).domain
-  const spec = session.domainSpecs.get(domainName)
-  if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domainName}`)
+  const domainName = session.domainOf(options.topic ?? ROOT_TOPIC)
   await session.holdEarlier(domainName)
 
   // From this device's current view (`full-history` O(1) inherited-epoch OR
@@ -684,17 +683,15 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
 
   let childGenesis: DomainLogGenesis | undefined
   if (session.host && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')) {
-    const parent = await session.logGenesis()
+    const parent = session.genesis
     // The child's creator is this device under the account the parent log knows it as, if any
     const account = session.authorityView?.latest().registers.accountOf(session.identity.id)
     childGenesis = await createLog(session.host, {
       creator: session.identity,
       ...(account !== undefined ? { creatorAccountId: account } : {}),
       // The child settles, orders and seals as its parent started (the same signers, window and quorum)
-      finality: parent.authorityFinality.policy,
+      settings: settingsOptionsOf(parent.settings),
       grants: parent.grants,
-      domains: [...session.domainSpecs.values()].map(domainOptionsOf),
-      signals: parent.signals,
       origin: {
         parentLogId: session.logId,
         ...(await session.familyRootIfCopy()),

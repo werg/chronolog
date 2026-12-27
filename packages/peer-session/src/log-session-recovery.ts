@@ -26,9 +26,8 @@ import type { KeyOf } from './log-keys.js'
 
 export interface LogSessionRecoveryAccess {
   readonly store: LogSessionStore | null
-  readonly genesis: DomainLogGenesis | null
   readonly host: LogSession['host']
-  logGenesis(): Promise<DomainLogGenesis>
+  readonly genesis: DomainLogGenesis
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
   readonly keyOf: KeyOf
@@ -109,10 +108,7 @@ async function offerStart(session: LogSessionRecoveryAccess, registers: Authorit
 export async function exportHistory(session: LogSessionRecoveryAccess, request: LogHistoryRequest): Promise<LogHistoryExport> {
   const store = session.store
   if (store === null) throw historyFailure('notHeld', 'no device store keeps this log\'s history')
-  // The genesis, checked against the log id, once this device took it (from its service if not yet)
-  let genesis = session.genesis
-  if (genesis === null && session.host !== null) genesis = await session.logGenesis().catch(() => null)
-  if (genesis === null) throw historyFailure('notHeld', 'this device holds no genesis of the log yet: sync with its service first')
+  const { genesis } = session
   await store.flush()
   const loaded = await wholeLog(session, store)
   if (!loaded) throw historyFailure('notHeld','no local history')
@@ -254,7 +250,7 @@ function compareWithHost(session: LogSessionRecoveryAccess, copies: ReadonlyMap<
  */
 export async function meetHost(session: LogSessionRecoveryAccess): Promise<boolean> {
   const { store, genesis } = session
-  if (store === null || genesis === null) return false
+  if (store === null) return false
   await store.flush()
   const loaded = await wholeLog(session, store)
   if (loaded === null) return false
@@ -278,7 +274,7 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
   const { host, store, genesis, logId } = session
   if (host === null) throw new Error('SESSION_NO_HOST')
   const mayGive = session.mayRestore(), knowsMe = missing === null && session.reads()
-  if (store === null || genesis === null || (!mayGive && !knowsMe)) return null
+  if (store === null || (!mayGive && !knowsMe)) return null
   await store.flush()
   const loaded = await wholeLog(session, store)
   if (loaded === null) return null

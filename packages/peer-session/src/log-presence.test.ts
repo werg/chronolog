@@ -31,14 +31,14 @@ async function world(members: number, voting = members) {
   const policy = (more: object): SettlementPolicy => ({ signers: { keys: k.slice(0, voting).map(x => x.id), present: { oneLiarIn: 10 } }, ...more })
   const { genesis, entries: first } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t - 1_000, finality: policy({}),
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['one'], finality: policy({ settles: 'topics' }) }],
+    settings: { '/': { order: policy({ settles: 'topics' }) } },
     initialAuthority: [{ relation: 'role', name: 'voter', label: 'Voter', caps: ['read', 'write', 'anchor'] }],
   })
   const admitted = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t - 500, assertions: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'voter', `person-${i}`)) })
   const entries = [...first, admitted]
   const open = (identity: typeof owner, store = new MemoryBytesStore()) => LogSession.open({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store, now: () => clock.t, engine: loadCommitteeEngine,
-    initialBindings: [{ domain: 'notes', topic: 'one', programHash: LIST.hash, initialState: [] }],
+    logId: genesis.logId, genesis, identity, programs: [LIST], store, now: () => clock.t, engine: loadCommitteeEngine,
+    initialBindings: [{ topic: 'one', programHash: LIST.hash, initialState: [] }],
   })
   const stores = k.map(() => new MemoryBytesStore()), sessions = await Promise.all(k.map((x, i) => open(x, stores[i])))
   for (const s of sessions) await give(s, AUTHORITY_DOMAIN, entries)
@@ -62,13 +62,13 @@ const votersAt = (s: LogSession, ms: number): readonly PrincipalId[] => {
 }
 /** `by` writes a line, and everybody comes to see it for good. */
 async function lasts(clock: { t: number }, sessions: readonly LogSession[], by: LogSession, text: string): Promise<void> {
-  const { factId } = await by.authorCommand({ domain: 'notes', topic: 'one', command: 'add', input: text })
+  const { factId } = await by.authorCommand({ topic: 'one', command: 'add', input: text })
   await gossip(sessions)
   const from = clock.t, all = (done: (s: LogSession) => boolean) => sessions.every(done)
-  while (!all(s => s.factStatus('notes', factId) === 'accepted') && clock.t < from + 60_000) await run(clock, sessions, clock.t + 100, 100)
-  expect(sessions.map(s => s.factStatus('notes', factId))).toEqual(sessions.map(() => 'accepted'))
-  while (!all(s => s.lasts('notes', factId)) && clock.t < from + 180_000) await run(clock, sessions, clock.t + 1_000)
-  expect(sessions.map(s => s.lasts('notes', factId))).toEqual(sessions.map(() => true))
+  while (!all(s => s.factStatus('/', factId) === 'accepted') && clock.t < from + 60_000) await run(clock, sessions, clock.t + 100, 100)
+  expect(sessions.map(s => s.factStatus('/', factId))).toEqual(sessions.map(() => 'accepted'))
+  while (!all(s => s.lasts('/', factId)) && clock.t < from + 180_000) await run(clock, sessions, clock.t + 1_000)
+  expect(sessions.map(s => s.lasts('/', factId))).toEqual(sessions.map(() => true))
 }
 /** Those who are there settle who votes from `from` on. With one asleep votes alone are too few, and they agree on it: whoever waits for a proposer waits by the real clock. */
 async function settle(clock: { t: number }, sessions: readonly LogSession[], from = NEXT): Promise<void> {
@@ -92,7 +92,7 @@ describe('a log whose members vote while they are there', () => {
     // The newcomer's vote counts from the next period on, in every domain
     clock.t = NEXT + 60_000
     await lasts(clock, there, there[4]!, 'hello')
-    expect(there.map(s => s.getEngine('notes').getTopicState('one'))).toEqual(there.map(() => ['hello']))
+    expect(there.map(s => s.getEngine().getTopicState('one'))).toEqual(there.map(() => ['hello']))
   }, 120_000)
 
   it('serves one who comes back in the middle of a period as always, and lets them vote again from the next one on', async () => {
@@ -248,7 +248,7 @@ describe('a log whose members vote while they are there', () => {
     expect(await say(voter!, { from: NEXT + HOUR })).toMatchObject({ ok: false, code: 'AUTHORITY_PRESENT' })
     expect(await say(voter!, { numbers: new Uint8Array(32) })).toMatchObject({ ok: false, code: 'AUTHORITY_PRESENT' })
     const creator = createLogIdentity()
-    expect(() => buildLogGenesis({ creator, creatorAccountId: 'a', createdAtMs: START, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['one'], finality: { signers: { keys: [creator.id], present: { oneLiarIn: 10 } } } }] })).toThrow(/while they are there only where they do so/u)
+    expect(() => buildLogGenesis({ creator, creatorAccountId: 'a', createdAtMs: START, settings: { '/': { order: { signers: { keys: [creator.id], present: { oneLiarIn: 10 } } } } } })).toThrow(/while they are there only where they do so/u)
   })
 
   it('takes in one who has no link to any voter and sends its number over the relay', async () => {

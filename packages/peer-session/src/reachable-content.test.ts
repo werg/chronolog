@@ -46,7 +46,7 @@ it.each([['public', true], ['private', false]] as const)('of every standard prog
   const { a } = p, std = await seedStandardModules(a.cas)
   await p.bind('packages', 'registry', { exportName: 'packageRegistry', config: { takesFrom: ['releases'] } })
   await p.bind('releases', 'release-channel', { exportName: 'releaseChannel' })
-  expect(await a.session.bindTopic({ domain: 'os', topic: 'album', module: casRef(await a.cas.put(utf8(ALBUM), [], 'public')), imports: std })).toMatchObject({ ok: true })
+  expect(await a.session.bindTopic({ topic: 'album', module: casRef(await a.cas.put(utf8(ALBUM), [], 'public')), imports: std })).toMatchObject({ ok: true })
   await a.sync()
   let serial = 0
   /** Some content, as a person's device puts it there. */
@@ -75,7 +75,7 @@ it.each([['public', true], ['private', false]] as const)('of every standard prog
   await write('album', 'add', { name: 'x', image: old })
   await write('album', 'add', { name: 'x', image: photo })
   await p.settle(a)
-  const [checkpoint] = await a.publishCheckpoint('os'), state = (await a.session.exportCheckpoint('os'))!.base.state!
+  const [checkpoint] = await a.publishCheckpoint('/'), state = (await a.session.exportCheckpoint('/'))!.base.state!
 
   // What bindings name is part of the log
   const { outside, host } = await leading(p.host, p.genesis.logId, [state.hash, ...checkpoint!.bundle!.roots, ...contentResourceHashes([a.session.bindings()])])
@@ -105,7 +105,7 @@ it.each([['public', true], ['private', false]] as const)('of every standard prog
   expect(head).toBeDefined()
   expect([...outside]).toEqual([])
   await p.settle(a, b)
-  const [one, other] = await Promise.all([a, b].map(async app => (await app.session.exportCheckpoint('os'))?.base.stateRoot))
+  const [one, other] = await Promise.all([a, b].map(async app => (await app.session.exportCheckpoint('/'))?.base.stateRoot))
   expect(one).toBeDefined()
   expect(other).toEqual(one)
 }, 60_000)
@@ -114,7 +114,7 @@ it('is looked for in the newer checkpoint, when it is gone since a device began 
   const p = await page({ policy: { mode: 'execute' } }, [writes('/src/a', 'one'), copies('/src/a', '/src/b'), writes('/src/a', 'two')], false, { open: true }), { a } = p
   await p.run(a)
   await p.settle(a)
-  await a.publishCheckpoint('os')
+  await a.publishCheckpoint('/')
   // The service drops what no state names any more
   const gone = new Set<string>()
   const host = new Proxy(p.host, { get: (of, name) => {
@@ -126,19 +126,19 @@ it('is looked for in the newer checkpoint, when it is gone since a device began 
     }
   } })
   const b = await p.open(p.member, 1, { policy: { mode: 'execute' } }, {}, host)
-  const begun = b.session.startsAfter('os')
+  const begun = b.session.startsAfter('/')
   expect(begun).toBeGreaterThan(0)
   gone.add((await putBlobDag(a.cas, utf8('one'), 'public')).hash)
   // Whoever runs this needs the file as it was
   await p.run(a, { program: 1 })
   await p.run(a, { program: 2 })
   await p.settle(a)
-  await a.publishCheckpoint('os')
+  await a.publishCheckpoint('/')
   for (let i = 0; i < 3; i++) await b.sync()
   await caught(b)
-  expect(b.session.lacksContent('os')).toBe(false)
+  expect(b.session.lacksContent('/')).toBe(false)
   expect(await b.query('source', { kind: 'summary' })).toEqual(await a.query('source', { kind: 'summary' }))
-  expect(b.session.startsAfter('os')).toBeGreaterThan(begun)
+  expect(b.session.startsAfter('/')).toBeGreaterThan(begun)
 })
 
 it.each([['public', true], ['private', false]] as const)('that was withdrawn goes from the service with what leads to it, though a table of the state names it (%s)', async (_, isPublic) => {
@@ -150,10 +150,10 @@ it.each([['public', true], ['private', false]] as const)('that was withdrawn goe
     await a.sync()
   }
   await p.settle(a)
-  await a.publishCheckpoint('os')
+  await a.publishCheckpoint('/')
   const roots = pushed.map(({ root }) => root), logId = p.genesis.logId
   expect((await p.host.getContent(logId, roots)).absent).toEqual([])
-  expect(await a.session.submitAuthority([{ relation: 'withdraw', domain: 'os', factIds: [pushed[1]!.id] }])).toMatchObject({ ok: true })
+  expect(await a.session.submitAuthority([{ relation: 'withdraw', domain: '/', factIds: [pushed[1]!.id] }])).toMatchObject({ ok: true })
   await a.sync()
   // The rest of it is there, for whoever reads the state as it was
   expect((await p.host.getContent(logId, roots)).absent).toEqual([roots[1]])

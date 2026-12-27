@@ -112,11 +112,11 @@ const counter = {
 const t = await createLogSessionTest({
   peers: ['alice', 'bob'],
   programs: [counter],
-  bindings: [{ domain: 'public', topic: 'counter', programHash: hash, initialState: 0 }],
+  bindings: [{ topic: 'counter', programHash: hash, initialState: 0 }],
 })
-await t.command({ domain: 'public', topic: 'counter', command: 'add', input: 3, as: 'alice' })
+await t.command({ topic: 'counter', command: 'add', input: 3, as: 'alice' })
 await t.syncAll()
-assert.equal(t.assertConverged('public', 'counter'), 3)
+assert.equal(t.assertConverged('counter'), 3)
 ```
 
 ---

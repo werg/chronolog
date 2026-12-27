@@ -13,7 +13,7 @@ interface LocalBranchParent {
   readonly follow: boolean
   readonly onRebase: LogBranchOptions['onRebase']
   readonly submit: LogApplicationSession['submit'] | undefined
-  domainOfTopic(topic: string): string | undefined
+  domainOf(topic: string): string
   checkExpectations(expects: LogSubmission['expects']): void
   onChange(listener: () => void): () => void
   closed(): boolean
@@ -38,7 +38,7 @@ export async function openLocalBranch(engine: SessionBranchEngine, parent: Local
     parent.checkExpectations(submission.expects)
     if (!submission.updates.length) throw new Error('SUBMIT_EMPTY')
     const parts = submission.updates.map(update => {
-      if (parent.domainOfTopic(update.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${domain},${update.topic}`)
+      if (parent.domainOf(update.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${domain},${update.topic}`)
       return { topic: update.topic, command: commandOfUpdate(update), input: update.input }
     })
     const res = await apply(parts, submission)

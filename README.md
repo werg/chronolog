@@ -35,7 +35,6 @@ const host = new LogService()          // an in-memory service; in production, a
 const identity = createLogIdentity()   // this device's signing and encryption keys
 const genesis = await createLog(host, {
   creator: identity,
-  domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
 })
 const app = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore() })
 

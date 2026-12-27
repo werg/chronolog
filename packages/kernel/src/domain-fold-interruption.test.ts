@@ -38,7 +38,7 @@ const program: DomainProgram = {
 }
 
 function engine(): DomainFoldEngine {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG_ID })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
   e.registerProgram(program)
   e.bindInitial('a', PROG_HASH, [])
   e.bindInitial('b', PROG_HASH, [])
@@ -173,9 +173,9 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
       },
     }
     const make = () => {
-      const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b', 'c', 'd'], logId: LOG_ID })
+      const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
       e.registerProgram(pages)
-      for (const t of e.topics) e.bindInitial(t, pages.hash, [])
+      for (const t of ['a', 'b', 'c', 'd']) e.bindInitial(t, pages.hash, [])
       return e
     }
     const f = (n: number, topic: string, command: string) => fact(n, [{ topic, command }])
@@ -229,9 +229,9 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
         return { state: [...((state as unknown[] | null) ?? []), command + seen] }
       },
     }
-    const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b', 'c', 'd'], logId: LOG_ID })
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
     e.registerProgram(costly)
-    for (const t of e.topics) e.bindInitial(t, costly.hash, [])
+    for (const t of ['a', 'b', 'c', 'd']) e.bindInitial(t, costly.hash, [])
     const f = (n: number, topic: string, command: string, from = '') => entryBy(seed, 1000 + n, { commands: [{ topic, command, input: { from } }] })
     const done = e.fold(batch([f(1, 'a', 'slow'), f(2, 'b', 'add'), f(3, 'c', 'work', 'a'), f(4, 'd', 'work', 'b')]))
     await new Promise(resolve => setTimeout(resolve, 5))
@@ -244,7 +244,7 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
   })
 
   it('a topic bound to a program this engine lacks interrupts instead of refusing', async () => {
-    const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: LOG_ID })
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
     e.bindInitial('a', 'f'.repeat(64), [])
     const err = await e.fold(batch([fact(1, [{ topic: 'a', command: 'add' }])])).then(() => null, (x: unknown) => x)
     expect(err).toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'host-fault', missing: [] })
@@ -260,7 +260,7 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     }
     const make = (parallel: boolean) => {
       const e = new DomainFoldEngine({
-        domain: 'app', label: 'public', topics: ['a', 'b', 'c'], logId: LOG_ID, costSchedule,
+        domain: 'app', label: 'public', logId: LOG_ID, costSchedule,
       })
       for (const t of ['a', 'b', 'c']) e.bindInitial(t, PROG_HASH, 0)
       e.registerProgram({

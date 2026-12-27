@@ -3,6 +3,7 @@
  * other, in both directions, by the calls that every device uses. It goes to the others itself, so it needs no address where
  * they can reach it. What it carries is signed by who wrote it, or named by its hash: neither host takes the other's word.
  */
+import { domainsOf } from './domain-records.js'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { NOTHING_HELD } from '@chronolog/kernel/negentropy'
 import { decodeCasNode, plainCasTransferBody } from '@chronolog/records'
@@ -210,7 +211,7 @@ class Carrier {
   }
 
   /** The genesis' domains, and the authority. */
-  get #domains(): readonly string[] { return this.#genesis.domains.map(d => d.domain) }
+  get #domains(): readonly string[] { return domainsOf(this.#genesis).records.map(d => d.domain) }
 
   /** At the start and after every break. A host that is new is given all of it first. */
   async #meet(): Promise<void> {

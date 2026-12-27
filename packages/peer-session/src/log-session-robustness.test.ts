@@ -50,7 +50,7 @@ async function teamLog(program: DomainProgram = notes) {
     sealGroupLockbox({ logId, group, epochKey: key, recipientHex: who.id, recipientWrapPublicKey: who.wrapPublicKey })
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'acct:owner',
-    domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
+    settings: { '/': { readers: { group } } },
     initialGroups: [groupEpoch(group, key)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', lockboxes: [await box(genesis.logId, member)] })
@@ -59,9 +59,9 @@ async function teamLog(program: DomainProgram = notes) {
       logId: genesis.logId,
       identity: who,
       host,
-      domains: genesis.domains,
+      genesis,
       programs: [program],
-      initialBindings: [{ domain: 'team', topic: 'notes', programHash: program.hash, initialState: [] }],
+      initialBindings: [{ topic: 'notes', programHash: program.hash, initialState: [] }],
       ...(store !== undefined ? { store } : {}),
     })
   const openSession = (who: LogPrincipalIdentity, store: MemoryBytesStore) =>
@@ -69,28 +69,28 @@ async function teamLog(program: DomainProgram = notes) {
       logId: genesis.logId,
       identity: who,
       host,
-      domains: genesis.domains,
+      genesis,
       programs: [program],
-      initialBindings: [{ domain: 'team', topic: 'notes', programHash: program.hash, initialState: [] }],
+      initialBindings: [{ topic: 'notes', programHash: program.hash, initialState: [] }],
       store,
     })
   return { host, serviceStore, owner, member, group, key, genesis, session, openSession }
 }
 
-const texts = (s: LogSession) => (s.getEngine('team').getTopicState('notes') as Array<{ text: string }>).map(n => n.text)
+const texts = (s: LogSession) => (s.getEngine().getTopicState('notes') as Array<{ text: string }>).map(n => n.text)
 
 describe('log session robustness', () => {
   it('skips a settled entry it holds the key for but cannot decrypt, instead of stopping every reader there', async () => {
     const { host, owner, member, group, key, genesis, session } = await teamLog()
     // A member sequences junk: a valid outer signature over a ciphertext that names the group's key and is under another
-    const junkFact = written(member, { logId: genesis.logId, domain: 'team', at: Date.now(), commands: [{ topic: 'notes', command: 'add', input: { text: 'junk' } }] })
+    const junkFact = written(member, { logId: genesis.logId, domain: '/', at: Date.now(), commands: [{ topic: 'notes', command: 'add', input: { text: 'junk' } }] })
     const junk = await sealed(junkFact, member, { group, key: generateEpochKey(), named: key })
-    const [submitted] = await host.submitEntries(genesis.logId, { domain: 'team', items: [junk] })
+    const [submitted] = await host.submitEntries(genesis.logId, { domain: '/', items: [junk] })
     expect(submitted!.ok).toBe(true)
 
     const writer = session(member)
     await writer.bootFromHost()
-    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after the junk' } })
+    await writer.authorCommand({ topic: 'notes', command: 'add', input: { text: 'after the junk' } })
     await writer.syncWithHost()
 
     const reader = session(owner)
@@ -98,7 +98,7 @@ describe('log session robustness', () => {
     await reader.bootFromHost()
     await reader.syncWithHost()
     expect(texts(reader)).toEqual(['after the junk'])
-    expect(reader.invalidEntries().map(e => e.domain)).toEqual(['team'])
+    expect(reader.invalidEntries().map(e => e.domain)).toEqual(['/'])
     // The next sync goes on from past it, with nothing more to skip
     await reader.syncWithHost()
     expect(reader.invalidEntries()).toHaveLength(1)
@@ -114,15 +114,15 @@ describe('log session robustness', () => {
     const submit = host.submitEntries.bind(host)
     let lose = true
     host.submitEntries = async (logId, params) => {
-      if (lose && params.domain === 'team') {
+      if (lose && params.domain === '/') {
         lose = false
         await submit(logId, { ...params, items: params.items.slice(0, 1) })
         throw new Error('NETWORK_LOST')
       }
       return submit(logId, params)
     }
-    await first.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'stored' } })
-    await first.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'dropped' } })
+    await first.authorCommand({ topic: 'notes', command: 'add', input: { text: 'stored' } })
+    await first.authorCommand({ topic: 'notes', command: 'add', input: { text: 'dropped' } })
     await first.syncWithHost()
     expect(first.pendingCount).toBe(2)
     await first.flush()
@@ -135,7 +135,7 @@ describe('log session robustness', () => {
     await second.bootFromHost()
     await second.syncWithHost()
     expect(second.pendingCount).toBe(0)
-    const page = await host.pullAfter(genesis.logId, 'team', '', {
+    const page = await host.pullAfter(genesis.logId, '/', '', {
       reader: signHostRequest({ to: host.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: Date.now(), signer: member }),
     })
     // Both under the second key, and the stored one under the first too, as it was taken: another copy of the same entry
@@ -154,11 +154,11 @@ describe('log session robustness', () => {
     await sibling.bootFromHost()
     // Looked up before the write exists: nothing, and nothing kept that hides it later
     expect(await sibling.ownEntryFor('op-sibling-1')).toBeNull()
-    const { factId } = await tab.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'tab' }, request: { id: 'op-sibling-1' } })
+    const { factId } = await tab.authorCommand({ topic: 'notes', command: 'add', input: { text: 'tab' }, request: { id: 'op-sibling-1' } })
     expect((await tab.ownEntryFor('op-sibling-1'))?.entry.id).toBe(factId)
     await tab.flush()
     await sibling.syncFromStore()
-    expect(await sibling.ownEntryFor('op-sibling-1')).toMatchObject({ domain: 'team', entry: { id: factId } })
+    expect(await sibling.ownEntryFor('op-sibling-1')).toMatchObject({ domain: '/', entry: { id: factId } })
     // Nearest other: another command id is not this write
     expect(await sibling.ownEntryFor('op-sibling-2')).toBeNull()
     await Promise.all([tab.close(), sibling.close()])
@@ -168,7 +168,7 @@ describe('log session robustness', () => {
     const { host, owner, member, group, key, genesis, session } = await teamLog()
     const writer = session(member)
     await writer.bootFromHost()
-    for (let i = 0; i < 20; i++) await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: `note ${i} ${'x'.repeat(400)}` } })
+    for (let i = 0; i < 20; i++) await writer.authorCommand({ topic: 'notes', command: 'add', input: { text: `note ${i} ${'x'.repeat(400)}` } })
     await writer.syncWithHost()
     // A member admitted without a lockbox: it holds no key for the domain yet
     const late = createLogIdentity()
@@ -180,19 +180,19 @@ describe('log session robustness', () => {
         if ((prop !== 'pullAfter' && prop !== 'boot') || typeof value !== 'function') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
         return async (...args: unknown[]) => {
           const page = await (value as (...a: unknown[]) => unknown).apply(target, args) as { entries: unknown[]; deltaEntries?: Record<string, unknown[]> }
-          if (prop === 'boot') pulls += page.deltaEntries!['team']?.length ?? 0
-          else if (args[1] === 'team') pulls += page.entries.length
+          if (prop === 'boot') pulls += page.deltaEntries!['/']?.length ?? 0
+          else if (args[1] === '/') pulls += page.entries.length
           return page
         }
       },
     })
     const reader = new LogSession({
-      logId: genesis.logId, identity: late, host: counted, domains: genesis.domains, programs: [notes],
-      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+      logId: genesis.logId, identity: late, host: counted, genesis, programs: [notes],
+      initialBindings: [{ topic: 'notes', programHash: notes.hash, initialState: [] }],
     })
     await reader.bootFromHost()
     await reader.syncWithHost()
-    expect(reader.awaitingKeys.has('team')).toBe(true)
+    expect(reader.awaitingKeys.has('/')).toBe(true)
     // It has all of them, though it can read none: no later sync gets one again, nor does the key's coming
     expect(pulls).toBe(20)
     for (let i = 0; i < 5; i++) await reader.syncWithHost()
@@ -205,7 +205,7 @@ describe('log session robustness', () => {
     await reader.syncWithHost()
     expect(texts(reader)).toHaveLength(20)
     expect(pulls).toBe(20)
-    expect(reader.awaitingKeys.has('team')).toBe(false)
+    expect(reader.awaitingKeys.has('/')).toBe(false)
   })
 
   it('refuses a write too large for one request when it is authored, not on every later sync', async () => {
@@ -213,11 +213,11 @@ describe('log session robustness', () => {
     const writer = session(member)
     await writer.bootFromHost()
     await expect(
-      writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'x'.repeat(LOG_BATCH_BYTES + 1) } }),
+      writer.authorCommand({ topic: 'notes', command: 'add', input: { text: 'x'.repeat(LOG_BATCH_BYTES + 1) } }),
     ).rejects.toThrow('ENTRY_TOO_LARGE')
     expect(writer.pendingCount).toBe(0)
     expect(texts(writer)).toEqual([])
-    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'small' } })
+    await writer.authorCommand({ topic: 'notes', command: 'add', input: { text: 'small' } })
     expect((await writer.syncWithHost()).pushedCount).toBe(1)
   })
 
@@ -235,7 +235,7 @@ describe('log session robustness', () => {
       { relation: 'revoke_grant', subject, role: 'writer', target: PAGE },
       { relation: 'grant', subject, role: 'reader', target: PAGE },
     ])).ok).toBe(true)
-    const { factId } = await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'ghost' } })
+    const { factId } = await writer.authorCommand({ topic: 'notes', command: 'add', input: { text: 'ghost' } })
     expect(texts(writer)).toEqual(['ghost'])
     const result = await writer.syncWithHost()
     expect(result.rejected.map(r => r.factId)).toContain(factId)
@@ -256,20 +256,20 @@ describe('log session robustness', () => {
     await reader.bootFromHost()
     const writer = session(member)
     await writer.bootFromHost()
-    for (let i = 0; i < 3; i++) await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: `n${i}` } })
+    for (let i = 0; i < 3; i++) await writer.authorCommand({ topic: 'notes', command: 'add', input: { text: `n${i}` } })
     await writer.syncWithHost()
     await reader.syncWithHost()
     expect(texts(reader)).toEqual(['n0', 'n1', 'n2'])
     await reader.flush()
     // A copy stored under another name than its own, with a byte of its head changed
-    const filed = (await store.keys()).find(key => key.startsWith(`le/${genesis.logId}/team/`) && key.includes('/e/'))!
+    const filed = (await store.keys()).find(key => key.startsWith(`le/${genesis.logId}/%2F/`) && key.includes('/e/'))!
     const row = decodeKernelCbor((await store.get(filed))!) as KeptEntry
     await store.put(`${filed.slice(0, -64)}${'0'.repeat(64)}`, encodeKernelCbor({ ...row, entry: row.entry!.map((b, i) => i === 40 ? b ^ 1 : b) }))
     clearMLDSA65Memo()
     const before = perfCounters()
     const reopened = await LogSession.open({
-      logId: genesis.logId, identity: owner, host: reader.host!, domains: genesis.domains, programs: [notes],
-      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }], store,
+      logId: genesis.logId, identity: owner, host: reader.host!, genesis, programs: [notes],
+      initialBindings: [{ topic: 'notes', programHash: notes.hash, initialState: [] }], store,
     })
     const after = perfCounters()
     expect(texts(reopened)).toEqual(['n0', 'n1', 'n2'])
@@ -280,13 +280,13 @@ describe('log session robustness', () => {
 
   it('close lets a running write finish and keeps it: a reopen from the store holds the same state', async () => {
     const owner = createLogIdentity()
-    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none' })
     const store = new MemoryBytesStore()
     const options = {
-      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [slowNotes], store,
-      initialBindings: [{ domain: 'notes', topic: 'list', programHash: slowNotes.hash, initialState: [] }],
+      logId: genesis.logId, genesis, identity: owner, programs: [slowNotes], store,
+      initialBindings: [{ topic: 'list', programHash: slowNotes.hash, initialState: [] }],
     }
-    const add = (s: LogSession, input: number) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input })
+    const add = (s: LogSession, input: number) => s.authorCommand({ topic: 'list', command: 'add', input })
     const session = await LogSession.open(options)
     for (const i of [1, 2]) expect((await add(session, i)).provisionalOutcome?.status).toBe('accepted')
     // A write already running when close is called finishes, and the store keeps it
@@ -295,37 +295,37 @@ describe('log session robustness', () => {
     expect((await running).provisionalOutcome?.status).toBe('accepted')
     // A cold reopen reads what the closed session left in the store
     const reopened = await LogSession.open(options)
-    expect(reopened.getEngine('notes').getTopicState('list')).toEqual([1, 2, 3])
+    expect(reopened.getEngine().getTopicState('list')).toEqual([1, 2, 3])
     await reopened.close()
   })
 
   it('close lets a peer ingest already running finish: the store keeps what it took and its fold, so a reopen folds nothing again', async () => {
     const owner = createLogIdentity()
-    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none' })
     let reduces = 0
     const counted: DomainProgram = { hash: '63'.repeat(32), reduce: (state, command, input, read) => { reduces += 1; return slowNotes.reduce(state, command, input, read) } }
     const open = (store: MemoryBytesStore) => LogSession.open({
-      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [counted], store,
-      initialBindings: [{ domain: 'notes', topic: 'list', programHash: counted.hash, initialState: [] }],
+      logId: genesis.logId, genesis, identity: owner, programs: [counted], store,
+      initialBindings: [{ topic: 'list', programHash: counted.hash, initialState: [] }],
     })
     // A peer's device wrote 1..3; this one holds 1 and 2 and takes the peer's facts as close is called
     const peer = await open(new MemoryBytesStore())
-    for (const input of [1, 2, 3]) await peer.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input })
-    const facts = peer.heldEntries('notes')!
+    for (const input of [1, 2, 3]) await peer.authorCommand({ topic: 'list', command: 'add', input })
+    const facts = peer.heldEntries('/')!
     await peer.close()
     const store = new MemoryBytesStore()
     const session = await open(store)
-    expect((await give(session, 'notes', facts.slice(0, 2))).added).toHaveLength(2)
-    const ingesting = give(session, 'notes', facts)
+    expect((await give(session, '/', facts.slice(0, 2))).added).toHaveLength(2)
+    const ingesting = give(session, '/', facts)
     await session.close()
     const result = await ingesting
     expect(result).toMatchObject({ added: [expect.any(String)], rejected: 0 })
     expect(result.accepted).toHaveLength(3)
-    await expect(give(session, 'notes', facts)).rejects.toMatchObject({ code: 'SESSION_CLOSED' })
+    await expect(give(session, '/', facts)).rejects.toMatchObject({ code: 'SESSION_CLOSED' })
     // Close waited for the ingest's fold and kept it: a reopen restores it, folding nothing again
     reduces = 0
     const reopened = await open(store)
-    expect(reopened.getEngine('notes').getTopicState('list')).toEqual([1, 2, 3])
+    expect(reopened.getEngine().getTopicState('list')).toEqual([1, 2, 3])
     expect(reduces).toBe(0)
     await reopened.close()
   })
@@ -342,7 +342,7 @@ describe('log session robustness', () => {
     const readerPseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'acct:owner',
-      domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
+      settings: { '/': { readers: { group }, authorTime: 'sealed' } },
       initialGroups: [groupEpoch(group, key, [ownerPseudonym.publicKey, readerPseudonym.publicKey])],
     })
     await admitPrincipal(host, genesis.logId, {
@@ -356,13 +356,13 @@ describe('log session robustness', () => {
         logId: genesis.logId,
         identity: who,
         host,
-        domains: genesis.domains,
+        genesis,
         programs: [notes],
-        initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+        initialBindings: [{ topic: 'notes', programHash: notes.hash, initialState: [] }],
       })
     const sneaky = session(reader)
     await sneaky.bootFromHost()
-    await sneaky.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'unseen' } })
+    await sneaky.authorCommand({ topic: 'notes', command: 'add', input: { text: 'unseen' } })
     const sent = await sneaky.syncWithHost()
     expect(sent).toMatchObject({ pushedCount: 1, rejected: [] })
 
@@ -371,7 +371,7 @@ describe('log session robustness', () => {
     await ownerSession.bootFromHost()
     await ownerSession.syncWithHost()
     expect(texts(ownerSession)).toEqual([])
-    const outcomes = ownerSession.getEngine('team').listOutcomes()
+    const outcomes = ownerSession.getEngine().listOutcomes()
     expect(outcomes.map(o => o.reason)).toEqual(['UNAUTHORIZED_WRITE:notes'])
   })
 
@@ -387,12 +387,12 @@ describe('log session robustness', () => {
     sibling.setGroupKey(group, key)
     await sibling.bootFromHost()
     sibling.setOnline(false)
-    await sibling.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'sibling' } })
+    await sibling.authorCommand({ topic: 'notes', command: 'add', input: { text: 'sibling' } })
     await sibling.flush()
     // Meanwhile another member's writes settle on the host
     const writer = session(member)
     await writer.bootFromHost()
-    for (let i = 0; i < 12; i++) await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: `n${i}` } })
+    for (let i = 0; i < 12; i++) await writer.authorCommand({ topic: 'notes', command: 'add', input: { text: `n${i}` } })
     await writer.syncWithHost()
     await Promise.all([reader.syncWithHost(), reader.syncFromStore()])
     const all = texts(reader)
@@ -403,39 +403,38 @@ describe('log session robustness', () => {
   it('opens a log whose genesis was built a day before (offline), but not one dated ahead', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const domains = [{ domain: 'team', isDefaultDomain: true, topics: ['notes'] }]
     const day = 24 * 60 * 60 * 1000
-    const genesis = await createLog(host, { creator: owner, creatorAccountId: 'acct:owner', domains, createdAtMs: Date.now() - day })
+    const genesis = await createLog(host, { creator: owner, creatorAccountId: 'acct:owner', createdAtMs: Date.now() - day })
     const writer = new LogSession({
-      logId: genesis.logId, identity: owner, host, domains: genesis.domains, programs: [notes],
-      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+      logId: genesis.logId, identity: owner, host, genesis, programs: [notes],
+      initialBindings: [{ topic: 'notes', programHash: notes.hash, initialState: [] }],
     })
     await writer.bootFromHost()
-    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'late' } })
+    await writer.authorCommand({ topic: 'notes', command: 'add', input: { text: 'late' } })
     await writer.syncWithHost()
     expect(texts(writer)).toEqual(['late'])
-    await expect(createLog(host, { creator: owner, creatorAccountId: 'acct:owner', domains, createdAtMs: Date.now() + day })).rejects.toThrow('GENESIS_FROM_FUTURE')
+    await expect(createLog(host, { creator: owner, creatorAccountId: 'acct:owner', createdAtMs: Date.now() + day })).rejects.toThrow('GENESIS_FROM_FUTURE')
   })
 
   it('works from a device whose clock is off, or jumps: every signed request resyncs once', async () => {
     const { member, genesis, host } = await teamLog()
     const skewed = new LogSession({
-      logId: genesis.logId, identity: member, host, domains: genesis.domains, programs: [notes],
-      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+      logId: genesis.logId, identity: member, host, genesis, programs: [notes],
+      initialBindings: [{ topic: 'notes', programHash: notes.hash, initialState: [] }],
       now: () => Date.now() + offset,
     })
     let offset = 60 * 60_000
     await skewed.bootFromHost()
     // The device clock jumps after boot (sleep, manual change): requests go stale until resynced
     offset = 0
-    await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'on time' } })
+    await skewed.authorCommand({ topic: 'notes', command: 'add', input: { text: 'on time' } })
     offset = 3 * 60 * 60_000
     const res = await skewed.syncWithHost()
     expect(res.rejected).toEqual([])
     expect(res.pushedCount).toBe(1)
     // A later write is dated after the device's last one, wherever its clock went
     offset = -2 * 60 * 60_000
-    await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after a jump back' } })
+    await skewed.authorCommand({ topic: 'notes', command: 'add', input: { text: 'after a jump back' } })
     offset = 0
     expect((await skewed.syncWithHost()).rejected).toEqual([])
     offset = -60 * 60_000
@@ -456,7 +455,7 @@ describe('log session robustness', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'acct:owner',
-      domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
+      settings: { '/': { readers: { group }, authorTime: 'sealed' } },
       initialGroups: [groupEpoch(group, key)],
     })
     await admitPrincipal(host, genesis.logId, {
@@ -465,8 +464,8 @@ describe('log session robustness', () => {
     })
     // Signed by someone else: no answer about who is in the group
     const session = (who: LogPrincipalIdentity) => new LogSession({
-      logId: genesis.logId, identity: who, host, domains: genesis.domains, programs: [notes],
-      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+      logId: genesis.logId, identity: who, host, genesis, programs: [notes],
+      initialBindings: [{ topic: 'notes', programHash: notes.hash, initialState: [] }],
     })
     const prober = session(stranger)
     await expect(prober.bootFromHost({ authenticated: false })).rejects.toThrow('LOG_PRIVATE')
@@ -474,13 +473,13 @@ describe('log session robustness', () => {
     // The recipient reads its own; the owner (a key courier) can check whose keys are delivered
     const own = session(member)
     await own.bootFromHost()
-    expect(metadataHiddenAt(own, 'team', Date.now())).toBe(true)
+    expect(metadataHiddenAt(own, '/', Date.now())).toBe(true)
     expect(await own.fetchLockbox(group, epochKeyCommitment(key), member.id)).not.toBeNull()
     const courier = session(owner)
     await courier.bootFromHost()
     expect(await courier.fetchLockbox(group, epochKeyCommitment(key), member.id)).not.toBeNull()
     // The member reads the group's notes with the key from its lockbox
-    await own.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'hidden' } })
+    await own.authorCommand({ topic: 'notes', command: 'add', input: { text: 'hidden' } })
     await own.syncWithHost()
     expect(texts(own)).toEqual(['hidden'])
   })

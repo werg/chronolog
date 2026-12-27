@@ -98,20 +98,18 @@ others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, 
 | `grants` | What it grants from its start |
 | `signers` | Whose keys change who signs, and who counts the days |
 | `start` | The hash of the lists of signers that follow from the genesis, so that whoever is shown one of them elsewhere needs this part alone ([Going by another log](SHOWN.md)) |
-| `finality` | What makes the authority final |
-| `signals` | The domain whose readers get the live signals |
 | `issuers` | The keys whose word on an account it takes |
 | `skew` | How old such a word may be, in ms |
 | `rate` | How much one person may write |
 | `origin` | What it is a copy of, and of which moment |
-| `domains` | How many domains follow |
-| `domain/<name>` … | Each domain's first record, by name in ascending order. Exactly one is the default |
+| `settings` | How many topics follow |
+| `topic/<name>` … | What the log sets for a topic ([Domains](SOVEREIGN_DOMAINS.md) §1), by name in ascending order. `topic//` is the root's and `topic/authority` that of the rules: both are always there |
 
 - **All of them are always there, in this order,** each with one value: `null` where the log has none. A genesis with a part missing, twice, in another
   place or with another name is none.
 - A key or a hash is bytes, never text: whatever a session writes as 32 bytes or more in lowercase hex. A table whose rows are about keys or people
   (`proofs` and the helpers' `weights` in `signers`) is a list of pairs, ascending by the text a session has for them.
-- At most 1,000 domains, so the way stays within 10 digests.
+- At most 1,000 topics, so the way stays within 10 digests.
 
 BLAKE3 for whatever a proof opens, SHA-256 for people's ids and for content. The page's thread uses
 a small implementation of our own.
@@ -687,8 +685,8 @@ enters it in the authority first.
 | `group_epoch` | `group`, `epoch` (a hash), `pseudonyms`, `left?` (a hash), `pending?` (key ids), `number?` (at least 2) |
 | `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
-| `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` } |
-| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §3) |
+| `bind` | `topics`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` } |
+| `rebind` | as `bind`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §3) |
 | `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §1) |
 | `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, or `name` alone: it goes ([Going by another log](SHOWN.md) §4) |
 | `seated` | `source`, `audience`, `people` [{ `device`, `seat`, `cohort`, `until`, `slots` }]. The rows stand in the entry's `shown` parts |

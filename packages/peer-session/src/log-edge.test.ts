@@ -13,10 +13,9 @@ async function openLog() {
   const owner = createLogIdentity()
   const genesis = await createLog(host.service, {
     creator: owner,
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }],
   })
   let n = 0
-  const fact = (who = owner) => written(who, { logId: genesis.logId, domain: 'app', at: Date.now() + n++, commands: [{ topic: 't', command: 'c', input: { n } }] })
+  const fact = (who = owner) => written(who, { logId: genesis.logId, domain: '/', at: Date.now() + n++, commands: [{ topic: 't', command: 'c', input: { n } }] })
   return { host, service: host.service, logId: genesis.logId, fact }
 }
 
@@ -24,36 +23,36 @@ describe('edge checks', () => {
   it('a front tier checks a write\'s signature; the service takes its receipt and does not check it again', async () => {
     const { service, logId, fact } = await openLog()
     const f = fact()
-    const args = [logId, { domain: 'app', items: [f] }] as const
+    const args = [logId, { domain: '/', items: [f] }] as const
     const receipts = edgeCheckLogCall('submitEntries', args)
     expect(receipts).toHaveLength(1)
     // The service's isolate has not seen the signature
     clearMLDSA65Memo()
     expect(acceptLogCallReceipts(receipts)).toBe(1)
     resetPerfCounters()
-    const res = await handIn(service, logId, { domain: 'app', ...f })
+    const res = await handIn(service, logId, { domain: '/', ...f })
     expect(res.ok).toBe(true)
     const withReceipt = perfCounters()['mldsa65.verify'] ?? 0
     // Without one, the service checks the signature itself: one check more
     const g = fact()
     clearMLDSA65Memo()
     resetPerfCounters()
-    expect((await handIn(service, logId, { domain: 'app', ...g })).ok).toBe(true)
+    expect((await handIn(service, logId, { domain: '/', ...g })).ok).toBe(true)
     expect(perfCounters()['mldsa65.verify'] ?? 0).toBe(withReceipt + 1)
 
     // A forged signature gets no receipt; more signatures than the budget get none checked
     const forged = badlySigned(fact())
-    expect(edgeCheckLogCall('submitEntries', [logId, { domain: 'app', items: [forged] }])).toEqual([])
-    const two = [logId, { domain: 'app', items: [fact(), fact()] }]
+    expect(edgeCheckLogCall('submitEntries', [logId, { domain: '/', items: [forged] }])).toEqual([])
+    const two = [logId, { domain: '/', items: [fact(), fact()] }]
     expect(edgeCheckLogCall('submitEntries', two)).toEqual([])
     expect(edgeCheckLogCall('submitEntries', two, { maxSignatures: 2 })).toHaveLength(2)
-    expect(edgeCheckLogCall('pullAfter', [logId, 'app', ''])).toEqual([])
+    expect(edgeCheckLogCall('pullAfter', [logId, '/', ''])).toEqual([])
     expect(acceptLogCallReceipts(['not a receipt'])).toBe(0)
   })
 
   it('a public pull is a GET that caches may keep: full pages long, the last page only after a notice', async () => {
     const { host, service, logId, fact } = await openLog()
-    for (let i = 0; i < 4; i++) expect((await handIn(service, logId, { domain: 'app', ...fact() })).ok).toBe(true)
+    for (let i = 0; i < 4; i++) expect((await handIn(service, logId, { domain: '/', ...fact() })).ok).toBe(true)
     const handler = createLogServiceHandler(host, { prefix: '/log' })
     const seen: { method: string; url: string; cache: string | null }[] = []
     const api = connectLogService('https://svc.test/log', {
@@ -64,28 +63,28 @@ describe('edge checks', () => {
         return res
       },
     })
-    const page = await api.pullAfter(logId, 'app', '', { limit: 2 })
+    const page = await api.pullAfter(logId, '/', '', { limit: 2 })
     expect(page.more).toBe(true)
     expect(seen.at(-1)).toMatchObject({ method: 'GET', cache: `public, max-age=${PULL_CACHE_SETTLED_SECONDS}` })
-    const last = await api.pullAfter(logId, 'app', page.next)
+    const last = await api.pullAfter(logId, '/', page.next)
     expect(last.more).toBe(false)
     expect(last.entries.length).toBeGreaterThan(0)
     // No notice heard yet: the last page is not kept
     expect(seen.at(-1)).toMatchObject({ method: 'GET', cache: 'no-store' })
-    const a = encodeURIComponent(encodeLogWire([logId, 'app', page.next]))
+    const a = encodeURIComponent(encodeLogWire([logId, '/', page.next]))
     const withNotice = (await handler(new Request(`https://svc.test/log/pullAfter?protocol=${CHRONOLOG_PROTOCOL}&a=${a}&s=ring.3.0`)))!
     expect(withNotice.headers.get('cache-control')).toBe(`public, max-age=${PULL_CACHE_TAIL_SECONDS}`)
     // A signed pull never goes by GET
-    const signed = encodeURIComponent(encodeLogWire([logId, 'app', '', { reader: { body: {} } }]))
+    const signed = encodeURIComponent(encodeLogWire([logId, '/', '', { reader: { body: {} } }]))
     expect((await handler(new Request(`https://svc.test/log/pullAfter?protocol=${CHRONOLOG_PROTOCOL}&a=${signed}`)))!.status).toBe(400)
   })
 
   it('a pull after a notice of newly stored facts misses a cache that kept the page before it', async () => {
     const { host, service, logId, fact } = await openLog()
-    const initial = await handIn(service, logId, { domain: 'app', ...fact() })
+    const initial = await handIn(service, logId, { domain: '/', ...fact() })
     if (!initial.ok) throw new Error(initial.code)
     // The service's cursor just past the first fact
-    const start = (await service.pullAfter(logId, 'app', '', { limit: 1 })).next
+    const start = (await service.pullAfter(logId, '/', '', { limit: 1 })).next
     const handler = createLogServiceHandler(host, { prefix: '/log' })
     // A cache in front of the service, as a page's router keeps public pulls: by URL, while public
     const cache = new Map<string, Response>()
@@ -131,13 +130,13 @@ describe('edge checks', () => {
     const stop = new AbortController()
     const watching = api.watchSignals!({} as never, () => {}, stop.signal)
     // A fact is stored: the stream hears the notice, and the pull after it is kept
-    expect((await handIn(service, logId, { domain: 'app', ...fact() })).ok).toBe(true)
-    const first = await api.pullAfter(logId, 'app', start)
+    expect((await handIn(service, logId, { domain: '/', ...fact() })).ok).toBe(true)
+    const first = await api.pullAfter(logId, '/', start)
     expect(first.entries).toHaveLength(1)
     expect(cache.size).toBe(1)
     // Another is stored: its notice leaves the ring's cursor where it was, and names a new mark
-    expect((await handIn(service, logId, { domain: 'app', ...fact() })).ok).toBe(true)
-    const after = await api.pullAfter(logId, 'app', start)
+    expect((await handIn(service, logId, { domain: '/', ...fact() })).ok).toBe(true)
+    const after = await api.pullAfter(logId, '/', start)
     expect(after.entries).toHaveLength(2)
     expect(cache.size).toBe(2)
     stop.abort()

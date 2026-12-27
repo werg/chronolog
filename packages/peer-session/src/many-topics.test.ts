@@ -15,18 +15,18 @@ const sum: DomainProgram = {
 async function touched(many: number): Promise<Record<string, number>> {
   const clock = { ms: Date.now() }, now = () => clock.ms
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now }), owner = createLogIdentity()
-  const genesis = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', domains: [{ domain: 'app', isDefaultDomain: true, topics: ['account/000000'] }] })
+  const genesis = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner' })
   const topic = (i: number) => `account/${String(i).padStart(6, '0')}`
   const session = await LogSession.open({
-    logId: genesis.logId, identity: owner, host: service, now, domains: genesis.domains, programs: [sum], store: new MemoryBytesStore(),
-    initialBindings: Array.from({ length: many }, (_, i) => ({ domain: 'app', topic: topic(i), programHash: sum.hash, initialState: { n: 0 } })),
+    logId: genesis.logId, identity: owner, host: service, now, genesis, programs: [sum], store: new MemoryBytesStore(),
+    initialBindings: Array.from({ length: many }, (_, i) => ({ topic: topic(i), programHash: sum.hash, initialState: { n: 0 } })),
   })
   const out: Record<string, number> = {}
   const measure = async (name: string, run: () => unknown) => { const before = visited(); await run(); out[name] = visited() - before }
   const write = async (i: number) => {
     clock.ms += 10
-    const { factId } = await session.authorCommand({ domain: 'app', topic: topic(i), command: 'add', input: 1 })
-    expect(session.getEngine('app').getOutcome(factId, 0)?.status).toBe('accepted')
+    const { factId } = await session.authorCommand({ topic: topic(i), command: 'add', input: 1 })
+    expect(session.getEngine().getOutcome(factId, 0)?.status).toBe('accepted')
   }
   try {
     await session.syncWithHost()
@@ -36,8 +36,8 @@ async function touched(many: number): Promise<Record<string, number>> {
     await measure('its sync', () => session.syncWithHost())
     await measure('the state root', () => session.computeStateRoot())
     await measure('a snapshot', () => {
-      const snapshot = session.captureSnapshot(), app = snapshot.domains.get('app')!
-      expect([snapshot.domainOf(topic(many / 2)), app.states.get(topic(many / 2)), app.states.size]).toEqual(['app', { n: 1 }, many])
+      const snapshot = session.captureSnapshot(), app = snapshot.domains.get('/')!
+      expect([session.domainOf(topic(many / 2)), app.states.get(topic(many / 2)), app.states.size]).toEqual(['/', { n: 1 }, many])
       expect(app.topicRoots.size).toBe(many)
     })
     return out

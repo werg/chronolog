@@ -49,7 +49,7 @@ describe('a signature that this device could not check', () => {
   it('is neither good nor bad, whoever asks', async () => {
     const me = createLogIdentity(), logId = 'ab'.repeat(32), now = 1_700_000_000_000
     const signer = { publicKey: me.publicKey, signingSeed: me.signingSeed }
-    const vote = entryRow(logId, votesRecord({ domain: 'feed', privacy: { content: 'public' } } as DomainRecord), (await signedVote(me, { logId, domain: 'feed', at: now })).entry).outer
+    const vote = entryRow(logId, votesRecord({ domain: '/', privacy: { content: 'public' } } as DomainRecord), (await signedVote(me, { logId, domain: '/', at: now })).entry).outer
     const request = signHostRequest({ to: 'https://service.test', action: 'read', logId, body: {}, issuedAtMs: now, signer })
     const { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: now })
     const entry = written(me, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, at: now, says: [{ relation: 'admit', value: {} }] })
@@ -91,7 +91,7 @@ describe('the authority view', () => {
   it('holds nothing of a fold it could not finish, and folds the same facts when they come again', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), issuer = createLogIdentity()
-    const genesis = await createLog(service, { creator: owner, trustedIssuers: [issuer.publicKeyHex], domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const genesis = await createLog(service, { creator: owner, trustedIssuers: [issuer.publicKeyHex] })
     const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => said(e.entry) ?? [])
     const t = Math.max(Date.now(), ...base.map(f => f.head.at ?? 0))
     const join = (n: number) => {
@@ -126,8 +126,8 @@ describe('a private entry', () => {
     await b.sync()
     for (const text of ['one', 'two']) await a.write('notes', 'add', text)
     await a.sync()
-    const ids = a.session.peerItems('secret').map(i => i.id)
-    const held = (): number => b.session.peerItems('secret').filter(i => ids.includes(i.id)).length
+    const ids = a.session.peerItems('notes').map(i => i.id)
+    const held = (): number => b.session.peerItems('notes').filter(i => ids.includes(i.id)).length
     expect(ids.length).toBeGreaterThanOrEqual(2)
     const before = held()
     const real = crypto.subtle.decrypt.bind(crypto.subtle)
@@ -155,7 +155,7 @@ describe('a key a linked member hands over', () => {
     const page = await meshPage(2, { mesh: false, writers: 1 })
     const identity = page.identities[1]!, logId = page.apps[1]!.session.logId
     const { genesis } = await page.service.boot({ logId })
-    const session = new LogSession({ logId, identity, host: page.service, domains: genesis.domains })
+    const session = new LogSession({ logId, identity, host: page.service, genesis })
     await session.bootFromHost()
     expect(session.getGroupKey(SECRET)).toBeNull()
     const box = await sealGroupLockbox({
@@ -180,12 +180,12 @@ describe('what a peer sends', () => {
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
     for (const text of ['one', 'two', 'three']) await a.write('feed', 'add', text)
     await a.sync()
-    const ids = a.session.peerItems('feed').map(i => i.id)
-    const facts = await given(a.session, 'feed', ids)
+    const ids = a.session.peerItems('/').map(i => i.id)
+    const facts = await given(a.session, '/', ids)
     expect(facts).toHaveLength(3)
-    const held = (): number => b.session.peerItems('feed').filter(i => ids.includes(i.id)).length
+    const held = (): number => b.session.peerItems('/').filter(i => ids.includes(i.id)).length
     failAfter(1)
-    await expect(give(b.session, 'feed', facts)).rejects.toThrow(HostFaultError)
+    await expect(give(b.session, '/', facts)).rejects.toThrow(HostFaultError)
     expect(held()).toBe(1)
 
     // A link that hears of it ends, and holds nothing against the peer
@@ -195,26 +195,26 @@ describe('what a peer sends', () => {
     const link = new PeerFactLink({ session: b.session, lane: mine, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: e => heard.push(e) })
     link.start()
     failAfter(0)
-    await theirs.send(encodePeerFactMessage({ t: 'entries', d: 'feed', entries: facts.map(f => f.entry), keys: facts[0]!.keys }))
+    await theirs.send(encodePeerFactMessage({ t: 'entries', d: '/', entries: facts.map(f => f.entry), keys: facts[0]!.keys }))
     await expect.poll(() => heard.length, { timeout: 5_000 }).toBe(1)
     expect(heard[0]).toBeInstanceOf(HostFaultError)
     expect(link.stats.rejected).toBe(0)
     stop.abort()
 
     recover()
-    expect(await give(b.session, 'feed', facts)).toMatchObject({ accepted: ids, rejected: 0 })
+    expect(await give(b.session, '/', facts)).toMatchObject({ accepted: ids, rejected: 0 })
     expect(held()).toBe(3)
 
     // Votes: the last one's signature stands for all of them, so none counts before that one is checked
     const votes: Awaited<ReturnType<typeof signedVote>>[] = []
-    const before = votesBy(b.session, 'feed', a.publicKeyHex), at = Date.now()
-    for (let i = 0; i < 3; i++) votes.push(await signedVote(a.identity, { logId: a.logId, domain: 'feed', at: at + i, after: (votes.at(-1) ?? before.at(-1))?.id }))
-    const count = (): number => votesBy(b.session, 'feed', a.publicKeyHex).length - before.length, entries = votes.map(v => v.entry)
+    const before = votesBy(b.session, '/', a.publicKeyHex), at = Date.now()
+    for (let i = 0; i < 3; i++) votes.push(await signedVote(a.identity, { logId: a.logId, domain: '/', at: at + i, after: (votes.at(-1) ?? before.at(-1))?.id }))
+    const count = (): number => votesBy(b.session, '/', a.publicKeyHex).length - before.length, entries = votes.map(v => v.entry)
     failAfter(0)
-    await expect(b.session.ingestPeerVotes('feed', entries)).rejects.toThrow(HostFaultError)
+    await expect(b.session.ingestPeerVotes('/', entries)).rejects.toThrow(HostFaultError)
     expect(count()).toBe(0)
     recover()
-    expect(await b.session.ingestPeerVotes('feed', entries)).toMatchObject({ rejected: 0 })
+    expect(await b.session.ingestPeerVotes('/', entries)).toMatchObject({ rejected: 0 })
     expect(count()).toBe(3)
   }, 120_000)
 })

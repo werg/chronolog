@@ -16,7 +16,6 @@ const LIST: DomainProgram = {
 }
 const START = 1_700_000_000_000
 type Identity = ReturnType<typeof createLogIdentity>
-const DOMAIN = { domain: 'd', topics: ['d'], isDefaultDomain: true } as const
 
 afterEach(() => resetPerfCounters())
 
@@ -31,19 +30,18 @@ async function counted(run: () => Promise<unknown>): Promise<readonly [signature
 it('on a device: an entry has as many signatures checked, votes read and policies checked after 1,000 closings as after 10', async () => {
   const clock = { t: START }, owner = createLogIdentity(), reader = createLogIdentity()
   const { genesis, entries: facts } = buildLogGenesis({
-    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { quietMs: 10, intervalMs: 0 }), domains: [DOMAIN],
-    initialAuthority: admitAs(reader.publicKeyHex, 'reader'),
+    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { quietMs: 10, intervalMs: 0 }), initialAuthority: admitAs(reader.publicKeyHex, 'reader'),
   })
   const open = (identity: Identity) => new LogSession({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
-    initialBindings: [{ domain: 'd', topic: 'd', programHash: LIST.hash, initialState: 0 }],
+    logId: genesis.logId, genesis, identity, programs: [LIST], now: () => clock.t,
+    initialBindings: [{ topic: 'd', programHash: LIST.hash, initialState: 0 }],
   })
   const signer = open(owner), other = open(reader)
   for (const s of [signer, other]) await give(s, AUTHORITY_DOMAIN, facts)
   const had = new Set<string>()
   /** As a link does: what is new since the last push goes over. */
   const push = async () => {
-    for (const domain of [AUTHORITY_DOMAIN, 'd']) {
+    for (const domain of [AUTHORITY_DOMAIN, '/']) {
       const copies = signer.votesOn(domain).map(v => v.copy).filter(copy => !had.has(copy))
       for (const copy of copies) had.add(copy)
       if (copies.length > 0) await other.ingestPeerVotes(domain, signer.peerVotes(domain, copies))
@@ -52,11 +50,11 @@ it('on a device: an entry has as many signatures checked, votes read and policie
   const close = async () => { clock.t += 20; await signer.publishVotes(); await push() }
   const entry = async () => {
     clock.t += 20
-    const { factId } = await signer.authorCommand({ domain: 'd', topic: 'd', command: 'add', input: 1 })
-    await give(other, 'd', (await given(signer, 'd', [factId])))
+    const { factId } = await signer.authorCommand({ topic: 'd', command: 'add', input: 1 })
+    await give(other, '/', (await given(signer, '/', [factId])))
     for (let i = 0; i < 3; i++) await close()
   }
-  const held = () => signer.votesOn(AUTHORITY_DOMAIN).length + signer.votesOn('d').length
+  const held = () => signer.votesOn(AUTHORITY_DOMAIN).length + signer.votesOn('/').length
   const until = async (n: number) => { while (held() < n) await entry() }
   await until(10)
   const few = await counted(entry)
@@ -67,7 +65,7 @@ it('on a device: an entry has as many signatures checked, votes read and policie
   expect(few[0]).toBeGreaterThan(0)
   expect(few[1]).toBeGreaterThan(0)
   expect(few[2]).toBe(0)
-  expect(other.finality('d').finalThroughMs).toBe(signer.finality('d').finalThroughMs)
+  expect(other.finality().finalThroughMs).toBe(signer.finality().finalThroughMs)
 }, 240_000)
 
 it('on a service that signs: an entry has the same rows read, signatures checked and votes read after 1,000 closings as after 100, also the first one after it woke', async () => {
@@ -84,12 +82,12 @@ it('on a service that signs: an entry has the same rows read, signatures checked
   } })
   const wake = () => new LogService({ identity, store: counting, now: () => clock.t, autoVote: false })
   let host = wake()
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.publicKeyHex, { quietMs: 10, intervalMs: 0 }), domains: [DOMAIN] })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.publicKeyHex, { quietMs: 10, intervalMs: 0 }) })
   let closings = 0
   const entry = async () => {
     clock.t += 20
-    const publicFact = written(owner, { logId: genesis.logId, domain: 'd', at: clock.t, commands: [{ topic: 'd', command: 'add', input: 1 }] })
-    expect(await handIn(host, genesis.logId, { domain: 'd', ...publicFact })).toMatchObject({ ok: true })
+    const publicFact = written(owner, { logId: genesis.logId, domain: '/', at: clock.t, commands: [{ topic: 'd', command: 'add', input: 1 }] })
+    expect(await handIn(host, genesis.logId, { domain: '/', ...publicFact })).toMatchObject({ ok: true })
     for (let i = 0; i < 3; i++) { closings += (await host.vote(genesis.logId)).length; clock.t += 20 }
   }
   const cost = async () => { reads = 0; const [signatures, votes, policies] = await counted(entry); return { reads, signatures, votes, policies } }
@@ -108,44 +106,44 @@ it('on a service that signs: an entry has the same rows read, signatures checked
 it('new signers count from their rotation on, and the old ones no more, though the old policy was remembered', async () => {
   const clock = { t: START }, first = createLogIdentity(), second = createLogIdentity()
   const policy = (key: Identity) => notaryPolicy(key.publicKeyHex, { quietMs: 10, intervalMs: 0 })
-  const { genesis, entries: facts } = buildLogGenesis({ creator: first, createdAtMs: clock.t, finality: policy(first), domains: [DOMAIN], initialAuthority: admitAs(second.publicKeyHex, 'writer') })
+  const { genesis, entries: facts } = buildLogGenesis({ creator: first, createdAtMs: clock.t, finality: policy(first), initialAuthority: admitAs(second.publicKeyHex, 'writer') })
   const open = (identity: Identity) => new LogSession({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
-    initialBindings: [{ domain: 'd', topic: 'd', programHash: LIST.hash, initialState: 0 }],
+    logId: genesis.logId, genesis, identity, programs: [LIST], now: () => clock.t,
+    initialBindings: [{ topic: 'd', programHash: LIST.hash, initialState: 0 }],
   })
   const a = open(first), b = open(second)
   for (const s of [a, b]) await give(s, AUTHORITY_DOMAIN, facts)
   const round = async (...signing: LogSession[]) => { for (let i = 0; i < 3; i++) { clock.t += 20; for (const s of signing) await s.publishVotes(); await reconcilePeerSessions(a, b) } }
-  const write = async () => { clock.t += 20; return (await a.authorCommand({ domain: 'd', topic: 'd', command: 'add', input: 1 })).factId }
+  const write = async () => { clock.t += 20; return (await a.authorCommand({ topic: 'd', command: 'add', input: 1 })).factId }
   const before = await write()
   await round(a, b)
-  expect([a.factStatus('d', before), b.factStatus('d', before)]).toEqual(['final', 'final'])
-  expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'd', verifier: { verifier: 'anchor-quorum', policy: policy(second) } }])).toMatchObject({ ok: true })
+  expect([a.factStatus('/', before), b.factStatus('/', before)]).toEqual(['final', 'final'])
+  expect(await a.submitAuthority([{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'anchor-quorum', policy: policy(second) } }])).toMatchObject({ ok: true })
   await round(a, b)
   const after = await write()
   await reconcilePeerSessions(a, b)
   // The old signer alone makes it final no more
   await round(a)
-  expect([a.factStatus('d', after), b.factStatus('d', after)]).not.toContain('final')
+  expect([a.factStatus('/', after), b.factStatus('/', after)]).not.toContain('final')
   await round(a, b)
-  expect([a.factStatus('d', after), b.factStatus('d', after)]).toEqual(['final', 'final'])
+  expect([a.factStatus('/', after), b.factStatus('/', after)]).toEqual(['final', 'final'])
   // A device that hears of all this only now comes to the same
   const late = open(createLogIdentity())
   await give(late, AUTHORITY_DOMAIN, facts)
   await reconcilePeerSessions(a, late)
-  expect([before, after].map(id => late.factStatus('d', id))).toEqual(['final', 'final'])
+  expect([before, after].map(id => late.factStatus('/', id))).toEqual(['final', 'final'])
 }, 60_000)
 
 it('a service that signs looks once what it owes for all writes of half a second', async () => {
   vi.useFakeTimers({ now: START, toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   try {
     const identity = createLogIdentity(), owner = createLogIdentity(), store = new MemoryBytesStore(), looks: number[] = [], get = store.get.bind(store)
-    store.get = key => { if (key.endsWith('/d/d/duty')) looks.push(Date.now()); return get(key) }
+    store.get = key => { if (key.endsWith('/d/%2F/duty')) looks.push(Date.now()); return get(key) }
     const host = new LogService({ identity, store, now: () => Date.now() })
-    const genesis = await createLog(host, { creator: owner, createdAtMs: START, finality: notaryPolicy(identity.publicKeyHex, { quietMs: 500, intervalMs: 10_000 }), domains: [DOMAIN] })
+    const genesis = await createLog(host, { creator: owner, createdAtMs: START, finality: notaryPolicy(identity.publicKeyHex, { quietMs: 500, intervalMs: 10_000 }) })
     await vi.advanceTimersByTimeAsync(30_000)
     const write = async () => {
-      expect(await handIn(host, genesis.logId, { domain: 'd', ...written(owner, { logId: genesis.logId, domain: 'd', at: Date.now(), commands: [{ topic: 'd', command: 'add', input: 1 }] }) })).toMatchObject({ ok: true })
+      expect(await handIn(host, genesis.logId, { domain: '/', ...written(owner, { logId: genesis.logId, domain: '/', at: Date.now(), commands: [{ topic: 'd', command: 'add', input: 1 }] }) })).toMatchObject({ ok: true })
     }
     looks.length = 0
     await write()

@@ -120,7 +120,7 @@ it('one of four voters whose clock is 50 s ahead moves nobody\'s dates', async (
   for (let n = 0; n < 6; n++) took.push(await finalOn(page, n % 3, `right ${n}`))
   console.info('one voter 50 s ahead', took)
   expect(took.map(t => t.tries)).toEqual([1, 1, 1, 1, 1, 1])
-  for (const app of page.apps.slice(0, 3)) for (const { said } of app.session.heldEntries('feed') ?? []) if (said.by !== page.identities[3]!.id) expect(said.head.at! - Date.now()).toBeLessThan(1_000)
+  for (const app of page.apps.slice(0, 3)) for (const { said } of app.session.heldEntries('/') ?? []) if (said.by !== page.identities[3]!.id) expect(said.head.at! - Date.now()).toBeLessThan(1_000)
 }, 180_000)
 
 it('what is written offline gets in by itself when the device is back, and waits visibly until then', async () => {
@@ -136,5 +136,5 @@ it('what is written offline gets in by itself when the device is back, and waits
   await away.close()
   page.apps[3] = await page.open(3)
   await everywhere(page, [...await stop(), 'offline'])
-  await vi.waitFor(() => { expect(page.apps[3]!.session.unfinalFacts('feed')).toBe(0) }, { timeout: 60_000, interval: 200 })
+  await vi.waitFor(() => { expect(page.apps[3]!.session.unfinalFacts()).toBe(0) }, { timeout: 60_000, interval: 200 })
 }, 300_000)

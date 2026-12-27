@@ -86,8 +86,8 @@ export interface AuthorityFacts {
   /** Whether a device, or an account (`acct:<id>`) with all its devices, was removed. */
   isRevoked(subject: string): boolean
   isBanned(subject: string): boolean
-  /** The domain a topic is in (undefined: the page holds it directly). */
-  domainOfTopic(topic: string): string | undefined
+  /** The domain a name is in. */
+  domainOf(name: string): string
   /** Whether `target_policy(target, { inherit: false })` cuts inheritance below `target`. */
   isCut(target: string): boolean
   /** A role's capabilities, or undefined when the page defines no such role. */
@@ -197,7 +197,7 @@ function ancestry(state: AuthorityFacts, target: string): readonly (readonly [st
   const out: [string, boolean, boolean][] = []
   let above = false
   let aboveRead = false
-  for (let t: string | null = target; t !== null; t = targetParent(t, topic => state.domainOfTopic(topic))) {
+  for (let t: string | null = target; t !== null; t = targetParent(t, name => state.domainOf(name))) {
     out.push([t, above, aboveRead])
     if (state.isCut(t)) {
       above = true
@@ -464,7 +464,7 @@ export type GrantVerdict =
 export function domainOf(state: AuthorityFacts, target: string): string | undefined {
   const kind = targetKind(target)
   if (kind === 'domain') return targetName(target)
-  if (kind === 'topic') return state.domainOfTopic(targetName(target))
+  if (kind === 'topic') return state.domainOf(targetName(target))
   return undefined
 }
 

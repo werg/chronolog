@@ -10,9 +10,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import { loadAfter, type AddedToRestored, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredRefusal } from './log-session-store.js'
 import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
-import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
-import { assertGenesis } from './log-session-genesis.js'
-import { isGenesisOf } from './genesis-parts.js'
+import type { DomainRecord, LogChangeSource, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 
@@ -61,9 +59,8 @@ export interface LogSessionPersistenceAccess {
   restoreLanes(certificates: readonly StoredCertificate[], batches: ReadonlyMap<string, readonly SettledBatch[]>, voided: ReadonlyMap<string, readonly string[]>): Set<string>
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
-  genesis: DomainLogGenesis | null
   begins: LoadedSessionState['begins']
-  ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
+  ensureAuthorityView(): LogAuthorityView
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<string, Uint8Array>>
   readonly seatSecrets: SeatSecrets
@@ -131,10 +128,7 @@ function queueStored(session: LogSessionPersistenceAccess, { domain, factId, seq
 export async function restore(session: LogSessionPersistenceAccess): Promise<void> {
   const loaded = await session.store?.load()
   if (loaded === undefined || loaded === null) return
-  const { genesis } = loaded
-  if (genesis.logId !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
-  assertGenesis(genesis, session.logId)
-  session.genesis = genesis
+  if (loaded.genesis.logId !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   session.begins = loaded.begins
   for (const [key, programRef] of loaded.builds) session.ownBuilds.set(key, programRef)
   for (const k of loaded.groupKeys) {
@@ -164,7 +158,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
         if (d === AUTHORITY_DOMAIN) {
           const { registers, entryCount, inlineBodies, programBindings } = b.authority!
           await session.readyFor([], registers)
-          session.ensureAuthorityView(genesis).installBase({
+          session.ensureAuthorityView().installBase({
             throughMs: b.throughMs, entryCount, registers: AuthorityRegisters.fromRecord(registers),
             ...(inlineBodies !== undefined ? { inlineBodies } : {}),
             ...(Array.isArray(programBindings) ? { programBindings } : {}),
@@ -247,8 +241,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   const changed: string[] = []
   session.changeSource = 'store'
   try {
-    session.genesis ??= loaded.genesis
-    if (!isGenesisOf(session.genesis, session.logId)) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
+    if (loaded.genesis.logId !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
     const rows = [...loaded.domains.values()]
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
     session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)

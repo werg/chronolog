@@ -66,10 +66,10 @@ describe('chronolog:derive in a log session', () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const alice = createLogIdentity()
       const erin = createLogIdentity()
-      const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
+      const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice' })
       const session = async (identity: typeof alice, policy: DerivePolicy, attest = false) => {
         const { sandbox, counter } = counting(quickjs)
-        const s = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy, attest: attest ? 'all' : false } } })
+        const s = new LogSession({ logId: genesis.logId, identity, host, genesis, modules: { cas, sandbox, derive: { policy, attest: attest ? 'all' : false } } })
         await s.bootFromHost()
         return { s, counter }
       }
@@ -78,12 +78,12 @@ describe('chronolog:derive in a log session', () => {
         ['kv', await pkg('test/kv', KV, []), {}],
         ['calc', await pkg('test/calc', CALC, ['chronolog:derive']), { derive: { descriptors: [descriptor] } }],
       ] as const) {
-        const r = await submitter.s.bindTopic({ domain: 'd', topic, module, imports: {}, config })
+        const r = await submitter.s.bindTopic({ topic, module, imports: {}, config })
         expect(r.ok, `bind ${topic}`).toBe(true)
       }
-      const set = (s: LogSession, b: number) => s.authorCommand({ domain: 'd', topic: 'kv', command: 'set', input: { b } })
-      const calc = (s: LogSession, a: number, attest = true) => s.authorCommand({ domain: 'd', topic: 'calc', command: 'calc', input: { a }, attest })
-      const out = async (s: LogSession) => ((await s.query('d', 'calc', null)) as { out?: { sum: number } } | null)?.out?.sum
+      const set = (s: LogSession, b: number) => s.authorCommand({ topic: 'kv', command: 'set', input: { b } })
+      const calc = (s: LogSession, a: number, attest = true) => s.authorCommand({ topic: 'calc', command: 'calc', input: { a }, attest })
+      const out = async (s: LogSession) => ((await s.query('calc', null)) as { out?: { sum: number } } | null)?.out?.sum
       await set(submitter.s, 1)
       const first = await calc(submitter.s, 2)
       expect(first.provisionalOutcome?.status).toBe('accepted')
@@ -101,7 +101,7 @@ describe('chronolog:derive in a log session', () => {
       await calc(submitter.s, 5, false)
       await submitter.s.syncWithHost()
       await reader.s.syncWithHost()
-      const waiting = reader.s.interruptedFolds.get('d')
+      const waiting = reader.s.interruptedFolds.get('/')
       expect(waiting?.message).toMatch(/DERIVATION_AWAITING_ATTESTATION/u)
       expect(await out(reader.s)).toBe(3)
 

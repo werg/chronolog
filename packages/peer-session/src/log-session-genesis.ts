@@ -3,12 +3,11 @@ import { bytesToHex } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { encodeEntry, GenesisError, type LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityGenesis, type GroupEpochRegister } from './datalog-authority.js'
-import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
+import { domainLabel, domainsOf } from './domain-records.js'
 import { signerKeys, votedOn, votesRecord } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
 import type { FamilyEntry } from './log-session-family.js'
 import { isGenesisOf } from './genesis-parts.js'
-import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainPrivacy, DomainRecord, ForkBase } from './log-session-types.js'
 
@@ -93,13 +92,8 @@ export function assertCreatorKey(hex: unknown): void {
 /** Refuse what is not the genesis of the log `logId`, or none a session can work with. */
 export function assertGenesis(genesis: DomainLogGenesis, logId: string): void {
   if (!isGenesisOf(genesis, logId)) throw new GenesisError('it is not this log\'s')
-  if (!genesis.domains.some(d => d.domain === genesis.signals)) throw new GenesisError('signals name none of its domains')
-  if (genesis.domains.filter(d => d.isDefaultDomain).length !== 1) throw new GenesisError('one of its domains is the default')
   assertForkBaseBeforeGenesis(genesis)
 }
-
-/** The domain that stands for whoever names none. */
-export const defaultDomainOf = (genesis: Pick<DomainLogGenesis, 'domains'>): DomainRecord => genesis.domains.find(d => d.isDefaultDomain)!
 
 /**
  * The newest author time among a fork base's facts (`ForkBase`): its last tail fact's, else its
@@ -141,42 +135,24 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     signers: genesis.signers,
     trustedIssuers: genesis.trustedIssuers,
     maxAttestationSkewMs: genesis.maxAttestationSkewMs,
-    domains: [authorityRecordOf(genesis), ...genesis.domains],
+    domains: domainsOf(genesis).all,
   })
   return own
 }
 
-/** The authority domain's record: public, in authored order, final under the genesis's `authorityFinality`. */
-export function authorityRecordOf(genesis: { readonly authorityFinality: DomainRecord['finality'] }): DomainRecord {
-  return {
-    domain: AUTHORITY_DOMAIN,
-    topics: ['authority'],
-    isDefaultDomain: true,
-    finality: genesis.authorityFinality,
-    privacy: DEFAULT_DOMAIN_PRIVACY,
-    uses: STANDARD_USES,
-  }
-}
-
-/** Every domain's initial record, the authority domain's first. */
-export function logRecordsOf(genesis: Pick<DomainLogGenesis, 'authorityFinality' | 'domains'>): DomainRecord[] {
-  return [authorityRecordOf(genesis), ...genesis.domains]
-}
-
-/** The initial record of `domain` as the genesis states it (the authority domain's included), or as it follows from that for a domain of votes. */
-export function genesisRecordOf(genesis: Pick<DomainLogGenesis, 'authorityFinality' | 'domains'>, domain: string): DomainRecord | undefined {
-  const on = votedOn(domain)
-  if (on !== null) { const record = genesisRecordOf(genesis, on); return record && votesRecord(record) }
-  return domain === AUTHORITY_DOMAIN ? authorityRecordOf(genesis) : genesis.domains.find(d => d.domain === domain)
+/** The initial record of `domain` as it follows from the genesis's settings (the authority domain's included), or as it follows from that for a domain of votes. */
+export function genesisRecordOf(genesis: Pick<DomainLogGenesis, 'settings'>, domain: string): DomainRecord | undefined {
+  const on = votedOn(domain), record = domainsOf(genesis).get(on ?? domain)
+  return on === null ? record : record && votesRecord(record)
 }
 
 /**
  * Whether anybody may read `domain`: a public one, and the rights (`authority`) of a log with a public domain. Where none is
  * public, who is on the log and what they may do is as private as what they write. The votes on a domain are as open as it is.
  */
-export function isOpen(genesis: Pick<DomainLogGenesis, 'domains'>, domain: string = AUTHORITY_DOMAIN): boolean {
-  const on = votedOn(domain) ?? domain
-  return genesis.domains.some(d => (on === AUTHORITY_DOMAIN || d.domain === on) && domainLabel(d) === 'public')
+export function isOpen(genesis: Pick<DomainLogGenesis, 'settings'>, domain: string = AUTHORITY_DOMAIN): boolean {
+  const on = votedOn(domain) ?? domain, { records, get } = domainsOf(genesis)
+  return on === AUTHORITY_DOMAIN ? records.some(d => domainLabel(d) === 'public') : domainLabel(get(on)) === 'public'
 }
 
 const GENESIS_REGISTERS = new WeakMap<DomainLogGenesis, AuthorityRegisters>()

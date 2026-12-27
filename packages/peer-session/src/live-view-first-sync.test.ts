@@ -52,7 +52,7 @@ describe('live views over a first sync (tendriller#166)', () => {
     const topics = ['obligation', 'thread', 'fixture']
     const genesis = await createLog(host, {
       creator: identity, initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics }],
+      settings: { '/': { readers: { group } } },
     })
     const open = async () => {
       const session = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -64,7 +64,7 @@ describe('live views over a first sync (tendriller#166)', () => {
     const agent = await open()
     for (const topic of topics) {
       const module = 'cas:sha256-' + await agent.cas.put(utf8(reducer(topic)), [], 'public')
-      expect((await agent.session.bindTopic({ domain: 'app', topic, module, initialState: { count: 0 } })).ok).toBe(true)
+      expect((await agent.session.bindTopic({ topic, module, initialState: { count: 0 } })).ok).toBe(true)
     }
     await agent.sync()
     const browser = await open()

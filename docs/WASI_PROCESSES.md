@@ -755,8 +755,8 @@ commands to topics alike. The step's fact names none of them: `chronolog/proc-tr
 step, as its author ([derived applies](PARALLEL_FOLDS.md#derived-applies)). None of them is left in the tree's state. The
 drive and each such topic name the tree in their binding (`config: { takesFrom: ['procs'] }`), or the step is refused
 with `APPLY_NOT_TAKEN:<topic>`. A
-topic that refuses a write (its reason, then the topic's name), one the log does not have
-(`UNKNOWN_TOPIC_IN_DOMAIN:<topic>`) or has bound to nothing yet (`TOPIC_UNBOUND_AT_TIME:<topic>`), and one the author may not write to (`UNAUTHORIZED_WRITE:<topic>`)
+topic that refuses a write (its reason, then the topic's name), one that
+nothing is bound to at that time (`TOPIC_UNBOUND_AT_TIME:<topic>`), and one the author may not write to (`UNAUTHORIZED_WRITE:<topic>`)
 refuse the whole step: the process stands where it was before it, so it
 never goes on as if it had written, and the refusal is the caller's to see, not the program's. The
 commands of one sync are one transaction, also when they were written over several steps: a process

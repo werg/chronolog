@@ -16,7 +16,7 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
   const laptop = createLogIdentity()
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: options.quietMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
-    trustedIssuers: [service.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
+    trustedIssuers: [service.publicKeyHex],
   })
   const open = async (identity: LogPrincipalIdentity, on: LogService = host) => {
     const app = await LogApplicationSession.open({ genesis, identity, host: on, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -37,6 +37,8 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
   const phoneIdentity = createLogIdentity(), phone = await signIn(ADA, phoneIdentity), ben = await signIn(BEN)
   expect(await does(a, { relation: 'admit', principalHex: phoneIdentity.id, accountId: ADA }, { relation: 'admit', principalHex: ben.id, accountId: BEN })).toBe('done')
   if (options.every === true) expect(await does(a, { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' })).toBe('done')
+  const module = `cas:sha256-${await a.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s } } }'), [], 'public')}`
+  await a.bindTopic({ topic: 'book', module, initialState: null })
   for (const app of [a, phone, ben]) await app.sync()
   const remove: AuthorityAssertion = { relation: 'revoke_device', principalHex: laptop.id }
   const isIn = async (app: LogApplicationSession) => { await app.sync(); return app.members().some(m => m.principalHex === laptop.id) }

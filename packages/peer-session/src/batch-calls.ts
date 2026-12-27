@@ -133,7 +133,7 @@ export class BatchCalls {
     const refused = engine.followed.get(next.topics[0]!)?.refused ?? null, program = programs.get(next.programHash, domain)
     if (refused !== null) return { ok: false, code: 'BATCH_PROGRAM_NOT_FOLLOWED', reason: `${names} can't go on with this program: ${refused}` }
     if (!isBatch(program) || (await engine.batchTopics()).some(([topic]) => engine.programAt(topic) === program.hash)) return null
-    const first = await program.first(next.initialState, next.sinceMs)
+    const first = await program.first(next)
     return 'refused' in first ? { ok: false, code: 'BATCH_GENESIS_REFUSED', reason: `the program of ${names} can't begin: ${first.refused}` } : null
   }
 

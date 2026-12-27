@@ -1,3 +1,4 @@
+import { domainsOf } from './domain-records.js'
 import { checkedEntry, type CheckedEntry } from './log-entries.js'
 import { entryRow, openEntry, votedOn, votesStanding } from './entry-log.js'
 import { keysBeside, type WholeKey } from './log-keys.js'
@@ -169,7 +170,7 @@ export async function verifyLogHistory(
   for (const item of h.facts) {
     const f = item as Partial<LogHistoryFact> | null
     if (f === null || typeof f !== 'object' || typeof f.domain !== 'string' || !(f.entry instanceof Uint8Array)) throw historyFailure('format', 'a named entry is not a domain and an entry')
-    const { domain } = f, record = genesis.domains.find(d => d.domain === domain)
+    const { domain } = f, record = domainsOf(genesis).get(domain)
     // One shown in clear out of a private domain stood inside another: its author hid
     const checked = record === undefined ? null : checkedEntry(genesis, record, f.entry, keyOf) ?? checkedEntry(genesis, { ...record, privacy: { ...record.privacy, content: 'public' } }, f.entry, keyOf)
     const entry = checked === null ? null : await read(checked, domain, f.contents).catch(() => null)

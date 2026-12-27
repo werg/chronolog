@@ -43,7 +43,7 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
     const lender = regs.worksFor.get(job ? person : who)
     if (lender !== undefined) {
       // Never more than its person, whatever it was granted, and no say over who is in or what the rules are
-      for (const cap of RUNTIME_CAPABILITIES) for (const target of [PAGE, 'domain:team', 'topic:plans', 'topic:notes', G]) {
+      for (const cap of RUNTIME_CAPABILITIES) for (const target of [PAGE, 'domain:team', 'topic:team/plans', 'topic:notes', G]) {
         if (can(state, who, cap, target, at)) expect([cap, target, OWN_CAPABILITIES.has(cap), lender.person !== undefined && can(state, `acct:${lender.person}`, cap, target, at)]).toEqual([cap, target, false, true])
       }
       // Its person has the seat
@@ -97,7 +97,7 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
 /** The ends for whoever closes a domain are exactly those at which somebody can do something for the last time. */
 function expectEnds(p: Page, everybody: readonly string[]): void {
   const regs = p.regs(), state = p.state(), caps = [...new Set([...regs.roleDefs.values()].flatMap(r => r.caps))].filter(c => c !== 'read')
-  for (const [domain, targets] of Object.entries({ public: ['domain:public', 'topic:notes'], team: ['domain:team', 'topic:plans'], authority: [PAGE, 'domain:public', 'domain:team', 'topic:notes', 'topic:plans', G] })) {
+  for (const [domain, targets] of Object.entries({ '/': ['domain:/', 'topic:notes'], team: ['domain:team', 'topic:team/plans'], authority: [PAGE, 'domain:/', 'domain:team', 'topic:notes', 'topic:team/plans', G] })) {
     const ends = [...memberIndex(regs).ends.keys()].filter(end => everybody.some(who => targets.some(t => caps.some(cap => can(state, who, cap, t, end) && !can(state, who, cap, t, end + 1)))))
     expect([domain, endsIn(p.genesis, regs, domain)]).toEqual([domain, ends.sort((a, b) => a - b)])
   }
@@ -116,15 +116,15 @@ describe('seats and audiences', () => {
       const p = page({
         grants: seed % 3 === 0 ? [] : [{ subject: SIGNED_IN, role: 'writer', target: PAGE }, ...(seed % 4 === 0 ? [{ subject: ANYONE, role: 'reader', target: PAGE }] : [])],
         domains: [
-          { domain: 'public', lane: 'authored-order', privacy: { content: 'public' }, topics: ['notes'], isDefaultDomain: true },
-          { domain: 'team', lane: 'authored-order', privacy: { content: { group: 'a'.repeat(64) } }, topics: ['plans'] },
+          { domain: '/', privacy: { content: 'public' } },
+          { domain: 'team', privacy: { content: { group: 'a'.repeat(64) } } },
         ].map(d => ({ finality: { verifier: 'none', policy: 'none' }, uses: [], ...d })) as unknown as NonNullable<AuthorityGenesis['domains']>,
       })
-      const accounts = ['ann', 'ben', 'cleo'], jobs = ['job-1', 'agent:2'], groups = ['grp:a', 'grp:b', 'grp:c'], targets = [PAGE, PAGE, 'domain:team', 'topic:plans', 'topic:notes', G]
+      const accounts = ['ann', 'ben', 'cleo'], jobs = ['job-1', 'agent:2'], groups = ['grp:a', 'grp:b', 'grp:c'], targets = [PAGE, PAGE, 'domain:team', 'topic:team/plans', 'topic:notes', G]
       const roles = ['reader', 'writer', 'admin', 'odd', 'chair']
       const someone = (): string => next(4) === 0 ? pick([...groups, SIGNED_IN, 'org:github-org:x']) : next(2) === 0 ? pid(pick(ids)) : next(5) === 0 ? pick([`acct:${pick(jobs)}`, pid(pick(workers))]) : `acct:${pick(accounts)}`
       const end = (): number | undefined => (next(3) === 0 ? p.now() + (1 + next(40)) * MIN + next(MIN) : undefined)
-      p.ok(p.owner, [role('odd', ['write']), role('chair', ['govern']), ask('writes', PAGE, 'write'), ask('plans', 'topic:plans', 'write'), ask('reads', G, 'read')])
+      p.ok(p.owner, [role('odd', ['write']), role('chair', ['govern']), ask('writes', PAGE, 'write'), ask('plans', 'topic:team/plans', 'write'), ask('reads', G, 'read')])
       let tree = AuthorityTree.of(p.regs())
       for (let step = 0; step < 60; step++) {
         const before = p.regs()
@@ -147,7 +147,7 @@ describe('seats and audiences', () => {
             case 7: case 8: return own('member', member(pick(groups), someone(), end()))
             case 9: { const m = pick([...before.groupMembers.values(), { group: 'grp:a', member: 'acct:none' }]); return own('leave', leave(m.group, m.member)) }
             case 10: return own('role', role(pick(['odd', 'chair']), ['read', 'write', 'govern', 'admit', 'moderate'].filter(() => next(2) === 0).concat(next(2) === 0 ? [] : ['bind'])))
-            case 11: return own('cut', cut(pick(['domain:team', 'topic:plans', 'topic:notes', G]), next(2) === 0))
+            case 11: return own('cut', cut(pick(['domain:team', 'topic:team/plans', 'topic:notes', G]), next(2) === 0))
             case 12: return own('ban', { relation: 'ban', subject: next(2) === 0 ? `acct:${pick([...accounts, ...jobs])}` : `pid:${device.id}`, banned: next(3) > 0 })
             case 13: return own('remove a device', { relation: 'revoke_device', principalHex: device.id })
             case 14: return own('remove a person', { relation: 'remove_person', accountId: pick([...accounts, ...jobs]) })
@@ -189,7 +189,7 @@ describe('seats and audiences', () => {
   it('a role for a group, a cut or a changed role writes audience rows and no seat', () => {
     const p = page()
     const [ann, ben] = [createLogIdentity(), createLogIdentity()]
-    p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'reader', 'ann'), ...admitAs(ben.publicKeyHex, 'reader', 'ben'), member('grp:a', 'acct:ann'), member('grp:a', 'acct:ben'), ask('plans', 'topic:plans', 'write')])
+    p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'reader', 'ann'), ...admitAs(ben.publicKeyHex, 'reader', 'ben'), member('grp:a', 'acct:ann'), member('grp:a', 'acct:ben'), ask('plans', 'topic:team/plans', 'write')])
     const seats = [...p.regs().seats.values()]
     const same = () => expect([...p.regs().seats.values()]).toEqual(seats)
     const lost = (name: string) => p.regs().audiences.get(name)!.lost
@@ -198,7 +198,7 @@ describe('seats and audiences', () => {
     same()
     expect([byRows(p.regs(), 'writer', 'acct:ann', p.now()) > 0, lost('writer')]).toEqual([true, start])
     // The cut takes the topic from those who do not govern
-    const at = p.ok(p.owner, only(cut('topic:plans', false)))
+    const at = p.ok(p.owner, only(cut('topic:team/plans', false)))
     same()
     expect([lost('plans'), lost('writer')]).toEqual([at, start])
     const later = p.ok(p.owner, only(revoke('grp:a', 'writer')))

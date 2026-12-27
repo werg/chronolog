@@ -99,10 +99,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
       creator: owner,
       finality: pol,
       trustedIssuers: [service.publicKeyHex],
-      domains: [
-        { domain: 'vault', finality: pol, privacy: { content: { group } }, topics: ['pay'] },
-        { domain: 'pub', finality: pol, isDefaultDomain: true, topics: ['recv'] },
-      ],
+      settings: { '/': { order: pol }, pay: { order: pol, readers: { group } } },
       initialGroups: [groupEpoch(group, key)],
     })
 
@@ -116,7 +113,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
         return {
           ok: true,
           state: { count: (s.count || 0) + 1 },
-          outbox: [{ to: { domain: 'pub', topic: 'recv' }, slot: tx.payload.slot, payload: { n: tx.payload.n }, amount: tx.payload.n }],
+          outbox: [{ to: { domain: '/', topic: 'recv' }, slot: tx.payload.slot, payload: { n: tx.payload.n }, amount: tx.payload.n }],
         }
       },
       query(s) { return s },
@@ -128,15 +125,15 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
       query(s) { return s },
     }`), [], 'public')
 
-    expect(await app.session.bindTopic({ domain: 'vault', topic: 'pay', module: payMod, initialState: {} })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'pub', topic: 'recv', module: recvMod, initialState: {}, config: { takesOutboxFrom: ['self:vault/pay'] } })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'pay', module: payMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'recv', module: recvMod, initialState: {}, config: { takesOutboxFrom: ['self:pay/pay'] } })).toMatchObject({ ok: true })
     await app.sync()
 
     await app.write('pay', 'send', { slot: 's1', n: 42 })
-    await expect.poll(async () => { await app.sync(); return app.session.finality('vault').finalCount }, { timeout: 30_000, interval: 100 }).toBe(1)
+    await expect.poll(async () => { await app.sync(); return app.session.finality('pay').finalCount }, { timeout: 30_000, interval: 100 }).toBe(1)
 
-    // Publish checkpoint of `vault` while outbox row is still open, then cold-boot a fresh replica from checkpoint!
-    await app.publishCheckpoint('vault')
+    // Publish checkpoint of `pay` while outbox row is still open, then cold-boot a fresh replica from checkpoint!
+    await app.publishCheckpoint('pay')
     const fresh = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
     open.push(fresh)
     fresh.session.setGroupKey(group, key)
@@ -144,8 +141,8 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
     await fresh.sync()
 
     // Cold-booted replica hydrated the open outbox row (including 64-byte head!) and can deliver it directly!
-    const recvKey = outboxReceiverKey({ domain: 'pub', topic: 'recv' })
-    const hydrated = fresh.session.getEngine('vault').outboxRows().get(recvKey)
+    const recvKey = outboxReceiverKey({ domain: '/', topic: 'recv' })
+    const hydrated = fresh.session.getEngine('pay').outboxRows().get(recvKey)
     expect(hydrated?.size).toBe(1)
     const row = [...hydrated!.values()][0]!
     expect(row.head.length).toBe(64)
@@ -155,7 +152,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
     expect(delivered.delivered).toBe(1)
     expect(await fresh.query('recv', null)).toEqual({ got: [42] })
 
-    // Public-only reader sees identical `pub` state without ever holding `vault`'s group key
+    // Public-only reader sees identical root state without ever holding `pay`'s group key
     await fresh.sync()
     const pubOnly = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
     open.push(pubOnly)
@@ -182,10 +179,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
         finality: pol,
         trustedIssuers: [svc.publicKeyHex],
         initialGroups: [groupEpoch(group, key)],
-        domains: [
-          { domain: 'vault', finality: pol, privacy: { content: { group } }, topics: ['pay'] },
-          { domain: 'pub', finality: pol, isDefaultDomain: true, topics: ['recv'] },
-        ],
+        settings: { '/': { order: pol }, pay: { order: pol, readers: { group } } },
       })
       await admitPrincipal(host, genesis.logId, { admitter: admin, principalHex: peerB.id, role: 'writer' })
 
@@ -202,7 +196,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
           return {
             ok: true,
             state: { count: ((s && s.count) || 0) + 1 },
-            outbox: [{ to: { domain: 'pub', topic: 'recv' }, slot: tx.payload.slot, payload: { v: tx.payload.v }, amount: tx.payload.v }],
+            outbox: [{ to: { domain: '/', topic: 'recv' }, slot: tx.payload.slot, payload: { v: tx.payload.v }, amount: tx.payload.v }],
           }
         },
         query(s) { return s },
@@ -214,8 +208,8 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
         query(s) { return s },
       }`), [], 'public')
 
-      expect(await appA.session.bindTopic({ domain: 'vault', topic: 'pay', module: payMod, initialState: {} })).toMatchObject({ ok: true })
-      expect(await appA.session.bindTopic({ domain: 'pub', topic: 'recv', module: recvMod, initialState: {}, config: { takesOutboxFrom: ['self:vault/pay'] } })).toMatchObject({ ok: true })
+      expect(await appA.session.bindTopic({ topic: 'pay', module: payMod, initialState: {} })).toMatchObject({ ok: true })
+      expect(await appA.session.bindTopic({ topic: 'recv', module: recvMod, initialState: {}, config: { takesOutboxFrom: ['self:pay/pay'] } })).toMatchObject({ ok: true })
       await Promise.all([appA.sync(), appB.sync(), appBlind.sync()])
 
       await appA.write('pay', 'send', { slot: 'race-1', v: 77 })
@@ -223,7 +217,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
         cluster.advanceTime(250)
         await host.vote(genesis.logId)
         await Promise.all([appA.sync(), appB.sync()])
-        return Math.min(appA.session.finality('vault').finalCount, appB.session.finality('vault').finalCount)
+        return Math.min(appA.session.finality('pay').finalCount, appB.session.finality('pay').finalCount)
       }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(1)
 
       // Competing couriers: BOTH `appA` and `appB` race to deliver the exact same outbox row!

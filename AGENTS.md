@@ -10,7 +10,7 @@ For release work, separate [protected source merges](docs/SOVEREIGN_UPDATES.md#p
 
 ## Architectural Invariants
 
-For page applications use the log API above: a log is configured with domains, authority facts and topic bindings.
+For page applications use the log API above: a log is configured with settings by topic, authority facts and topic bindings.
 
 Read [the Chronolog interpretation and state contract](docs/CRDT_CONTRACT.md).
 

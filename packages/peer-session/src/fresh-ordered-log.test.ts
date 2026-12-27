@@ -16,7 +16,7 @@ async function first(members: number, busy: boolean): Promise<number> {
   const people = Array.from({ length: members }, () => createLogIdentity()), owner = people[0]!, orderer = people.at(-1)!, writer = people[Math.min(1, members - 1)]!
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
-    creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(orderer).publicKeyHex) }],
+    creator: owner, settings: { '/': { order: sequencerPolicy(orderingKeyOf(orderer).publicKeyHex) } },
     initialAuthority: people.slice(1).flatMap(m => admitAs(m.publicKeyHex, 'writer')),
   })
   const app = async (identity: LogPrincipalIdentity) => {
@@ -26,15 +26,15 @@ async function first(members: number, busy: boolean): Promise<number> {
     return a
   }
   const apps = await Promise.all(people.map(app)), mine = apps[people.indexOf(writer)]!
-  expect((await apps[0]!.session.bindTopic({ domain: 'notes', topic: 'list', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: [] })).ok).toBe(true)
+  expect((await apps[0]!.session.bindTopic({ topic: 'list', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: [] })).ok).toBe(true)
   void apps[0]!.sync()
   while (!mine.session.topicNames().includes('list')) await new Promise(resolve => setTimeout(resolve, 5))
-  const write = async (text: string) => (await mine.session.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: text })).factId
+  const write = async (text: string) => (await mine.session.authorCommand({ topic: 'list', command: 'add', input: text })).factId
   const wroteMs = Date.now(), id = await write('first')
   void mine.sync()
   let last = wroteMs
-  while (mine.session.factStatus('notes', id) !== 'final') {
-    if (Date.now() - wroteMs > 30_000) throw new Error(`not final after 30 s: ${mine.session.factStatus('notes', id)}`)
+  while (mine.session.factStatus('/', id) !== 'final') {
+    if (Date.now() - wroteMs > 30_000) throw new Error(`not final after 30 s: ${mine.session.factStatus('/', id)}`)
     if (busy && Date.now() - last > 150) { last = Date.now(); await write(`at ${last}`); void mine.sync() }
     await new Promise(resolve => setTimeout(resolve, 10))
   }

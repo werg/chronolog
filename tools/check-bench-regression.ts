@@ -75,19 +75,17 @@ function assert(cond: boolean, message: string): void {
 
 const kvProgram = await readFile(new URL('./lib/log-bench-kv.mjs', import.meta.url))
 
-async function openBenchLog(topic: string) {
+async function openBenchLog() {
   const identity = createLogIdentity()
   const host = new LogService()
-  const genesis = await createLog(host, {
-    creator: identity, domains: [{ domain: 'app', topics: [topic], isDefaultDomain: true }],
-  })
+  const genesis = await createLog(host, { creator: identity })
   const app = await LogApplicationSession.open({ identity, host, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await app.sync()
   return app
 }
 
 async function checkLogAppend(): Promise<Record<string, number>> {
-  const app = await openBenchLog('kv')
+  const app = await openBenchLog()
   try {
     const hash = await app.cas.put(kvProgram, [], 'public')
     await app.bindTopic({ topic: 'kv', module: `cas:sha256-${hash}`, initialState: {} })
@@ -105,10 +103,10 @@ async function checkLogAppend(): Promise<Record<string, number>> {
     assert(app.topic<Record<string, number>>('kv')?.tip === 999, 'tip missing from fold')
     assert(counters['vm.reduce'] === 1, 'tip append must run exactly one reducer')
     assert((counters.sha256Sync ?? 0) <= 64, 'tip append exceeded 64 hashes')
-    const { entries } = await app.session.peerEntries('app', [tip.id])
+    const { entries } = await app.session.peerEntries('/', [tip.id])
     resetPerfCounters()
     assert((await append()).id === tip.id, 'retry changed the signed fact')
-    const duplicate = await app.session.ingestPeerEntries('app', entries.map(({ entry }) => entry))
+    const duplicate = await app.session.ingestPeerEntries('/', entries.map(({ entry }) => entry))
     assert(duplicate.accepted[0] === tip.id && duplicate.added.length === 0, 'duplicate delivery changed the log')
     assert((perfCounters()['vm.reduce'] ?? 0) === 0, 'retry or duplicate delivery ran a reducer')
     return { ms, vmReduce: counters['vm.reduce'] ?? 0, sha256Sync: counters.sha256Sync ?? 0 }
@@ -367,7 +365,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   // service's debounced notary with its default window, as a hosted page does
   const genesis = await createLog(service, {
     creator: owner, finality: notaryPolicy(service.info().voterId),
-    domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
+    settings: { '/': { readers: { group } } }, initialGroups: [groupEpoch(group, key)],
   })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const admin = await open()
@@ -477,7 +475,6 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   const genesis = await createLog(host, {
     creator: identity,
     finality: notaryPolicy(host.info().voterId, { quietMs: 1_000, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv'] }],
   })
   const options = { host, genesis, now, syncIntervalMs: 0 }
   const writer = await LogApplicationSession.open({ ...options, identity, store: new MemoryBytesStore() })
@@ -500,7 +497,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     const hash = await writer.cas.put(kvProgram, [], 'public')
     await writer.bindTopic({ topic: 'kv', module: `cas:sha256-${hash}`, initialState: {} })
     await appendBatch(0)
-    assert((await writer.publishCheckpoint('app')).length === 1, 'checkpoint was not published')
+    assert((await writer.publishCheckpoint('/')).length === 1, 'checkpoint was not published')
     await appendBatch(batchSize)
   } finally {
     await writer.close()
@@ -515,7 +512,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     try {
       await reader.caughtUp()
       const session: LogSession = reader.session
-      assert((session.checkpointBaseOf('app') !== undefined) === (trust === 'admins'), 'unexpected checkpoint selection')
+      assert((session.checkpointBaseOf('/') !== undefined) === (trust === 'admins'), 'unexpected checkpoint selection')
       assert(reader.topic<{ value: number }>('kv')?.value === 2 * batchSize, 'catch-up lost the tip')
       const reductions = () => perfCounters()['vm.reduce'] ?? 0
       const count = reductions()
@@ -537,7 +534,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
 async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>> {
   const sqliteDriver = await createSqliteCasDriver()
   const measureCleanFork = async (rowsCount: number) => {
-    const session = await openBenchLog('db')
+    const session = await openBenchLog()
     const secret = `CLEAN_FORK_SECRET_${rowsCount}_NEVER_LEAK`
     try {
       const imports = await seedStandardModules(session.cas)

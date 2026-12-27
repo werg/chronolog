@@ -393,7 +393,6 @@ export class PastReads {
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
       viewRoots: parts.viewRoots,
-      domainOf: topic => [...domains].findLast(([, { states }]) => states.has(topic))?.[0],
       domains,
       authorityGrants: rawGrants === undefined ? undefined : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])]))),
       declaredCapabilities: view?.declaredCapabilities(cut.t),

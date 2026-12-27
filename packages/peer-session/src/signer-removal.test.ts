@@ -20,13 +20,13 @@ const byRoles = (): SettlementPolicy => ({ signers: { roles: ['owner', 'admin'] 
 async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: string) => SettlementPolicy = byRoles) {
   const service = createLogIdentity(), a = createLogIdentity(), b = createLogIdentity(), clock = { t: T0 }, now = () => clock.t
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: a, createdAtMs: T0, finality: policy(service.publicKeyHex), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
+  const genesis = await createLog(host, { creator: a, createdAtMs: T0, finality: policy(service.publicKeyHex) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: a, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: a, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])
-  await setup.bindTopic({ domain: 'app', topic: 't', module: `cas:sha256-${root}`, initialState: 0 })
+  await setup.bindTopic({ topic: 't', module: `cas:sha256-${root}`, initialState: 0 })
   await setup.close()
   const open = async (identity: LogPrincipalIdentity) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -37,7 +37,7 @@ async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: strin
   const signing = { service: true, byHand: false }
   /** What the service's key signs with a program of its own: a list of all that is new. */
   const byHand = async (app: LogApplicationSession) => {
-    for (const domain of [AUTHORITY_DOMAIN, 'app']) {
+    for (const domain of [AUTHORITY_DOMAIN, '/']) {
       const own = votesBy(app.session, domain, service.publicKeyHex), votes = own.map(said), listed = new Set(votes.flatMap(v => v.list.map(l => bytesToHex(l.copy))))
       const closed = Math.max(-1, ...votes.map(v => v.closed ?? -1)), list = app.session.heldEntries(domain)!.map(({ said }) => [said.id, said.head.at!] as const).filter(([id, at]) => at > closed && !listed.has(id))
       const vote = await signedVote(service, { logId: genesis.logId, domain, at: clock.t, after: own.at(-1)?.id, list, closed: clock.t - SLACK })
@@ -59,8 +59,8 @@ async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: strin
   if (role !== null) await A.admitMember({ principalHex: b.id, role })
   const B = role === null ? A : await open(b)
   await settle(A, B)
-  const statusOf = (app: LogApplicationSession, ...ids: readonly string[]) => ids.map(id => app.session.factStatus('app', id))
-  const votes = (key: string) => [AUTHORITY_DOMAIN, 'app'].flatMap(d => votesBy(A.session, d, key)).length
+  const statusOf = (app: LogApplicationSession, ...ids: readonly string[]) => ids.map(id => app.session.factStatus('/', id))
+  const votes = (key: string) => [AUTHORITY_DOMAIN, '/'].flatMap(d => votesBy(A.session, d, key)).length
   return { service, signing, a, b, A, B, host, genesis, clock, now, open, settle, write, statusOf, votes }
 }
 
@@ -72,7 +72,7 @@ describe('a signer removed or demoted closes what it signed for', () => {
     else await A.revokeGrant({ subject: deviceSubjectOf(p.b.publicKeyHex), role })
     await A.caughtUp()
     p.clock.t += 5
-    const after = await p.write(A), left = p.A.session.knownFact('app', after)!.head.at!
+    const after = await p.write(A), left = p.A.session.knownFact('/', after)!.head.at!
     await p.settle(A, B)
     expect(p.statusOf(A, before, after)).toEqual(['final', 'final'])
     expect(A.session.finality(AUTHORITY_DOMAIN).finalThroughMs).toBeGreaterThanOrEqual(left)
@@ -108,7 +108,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     if (how === 'against it') {
       // Two windows late, a vote that lists neither the removal nor the writes
       const late = p.clock.t + 2 * SLACK
-      for (const domain of [AUTHORITY_DOMAIN, 'app']) {
+      for (const domain of [AUTHORITY_DOMAIN, '/']) {
         const s = await signs(p, p.b, domain, late)
         await A.session.publishVotes()
         p.clock.t = late
@@ -183,19 +183,19 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     const p = await shared('admin', withService), { A, B } = p
     p.signing.service = false
     const next = createLogIdentity(), binding = { verifier: 'anchor-quorum', policy: withService(next.publicKeyHex) } as const
-    for (const domain of [AUTHORITY_DOMAIN, 'app']) expect(await A.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: binding }])).toMatchObject({ ok: true })
+    for (const domain of [AUTHORITY_DOMAIN, '/']) expect(await A.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: binding }])).toMatchObject({ ok: true })
     p.clock.t += 5
     const both = await p.write(A)
     await p.settle(A, B)
     expect(p.statusOf(A, both)).toEqual(['final'])
-    expect(A.session.finality('app').signers).toContain(next.id)
+    expect(A.session.finality().signers).toContain(next.id)
     // One goes, and the new key signs with the other
     const alone = await p.write(A)
     for (let i = 0; i < 3; i++) {
       await A.session.publishVotes()
       await A.caughtUp()
-      for (const domain of [AUTHORITY_DOMAIN, 'app']) {
-        const s = await signs(p, next, domain, p.clock.t, domain === 'app' && i === 0 ? [[alone, p.clock.t - 5]] : [])
+      for (const domain of [AUTHORITY_DOMAIN, '/']) {
+        const s = await signs(p, next, domain, p.clock.t, domain === '/' && i === 0 ? [[alone, p.clock.t - 5]] : [])
         await put(p, domain, [s])
       }
       await A.caughtUp()
@@ -208,18 +208,18 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     const p = await shared('admin', withService), { A } = p
     const settled = await p.write(A)
     await p.settle(A, p.B)
-    const cut = A.session.finality('app').finalThroughMs!
+    const cut = A.session.finality().finalThroughMs!
     p.signing.service = false
     await A.removeDevice(p.b.publicKeyHex)
     await A.caughtUp()
     const changes = () => A.session.heldEntries(AUTHORITY_DOMAIN)!.length, before = changes()
     p.clock.t += 2 * SLACK
-    for (const domain of [AUTHORITY_DOMAIN, 'app']) await put(p, domain, [await signs(p, p.b, domain, p.clock.t), await signs(p, p.service, domain, p.clock.t)])
+    for (const domain of [AUTHORITY_DOMAIN, '/']) await put(p, domain, [await signs(p, p.b, domain, p.clock.t), await signs(p, p.service, domain, p.clock.t)])
     await A.caughtUp()
     // The first came too late, so there is a second
     expect([changes(), roleOf(A, p.b.id)]).toEqual([before + 1, null])
     expect(p.statusOf(A, settled)).toEqual(['final'])
-    expect(A.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(cut)
+    expect(A.session.finality().finalThroughMs).toBeGreaterThanOrEqual(cut)
     // It goes on by hand too: what signed beside it has ended its own journal's word
     p.signing.byHand = true
     const after = await p.write(A)
@@ -240,24 +240,24 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     await A.caughtUp()
     await B.write('t', 'add', null)
     await B.session.publishVotes()
-    const taken = await signs(p, p.service, 'app', p.clock.t, [[id, at]])
+    const taken = await signs(p, p.service, '/', p.clock.t, [[id, at]])
     p.clock.t += 2 * SLACK
-    const left = await signs(p, p.service, 'app', p.clock.t)
+    const left = await signs(p, p.service, '/', p.clock.t)
     await B.session.publishVotes()
     B.setOnline(true)
-    await B.session.ingestPeerVotes('app', [left.entry])
-    await A.session.ingestPeerVotes('app', [taken.entry])
+    await B.session.ingestPeerVotes('/', [left.entry])
+    await A.session.ingestPeerVotes('/', [taken.entry])
     p.clock.t += SLACK + 50
     for (let i = 0; i < 2; i++) for (const app of [A, B]) { await app.caughtUp(); await app.session.publishVotes(); await app.caughtUp() }
     const seen = [p.statusOf(A, id), p.statusOf(B, id)]
     expect(seen).toEqual([['final'], ['refused']])
-    expect([A, B].map(app => app.session.finality('app').forks.length)).toEqual([0, 0])
+    expect([A, B].map(app => app.session.finality().forks.length)).toEqual([0, 0])
     let told = 0
-    for (const app of [A, B]) app.session.onVotes(domain => { if (domain === 'app') told += 1 })
-    await A.session.ingestPeerVotes('app', [left.entry])
-    await B.session.ingestPeerVotes('app', [taken.entry])
+    for (const app of [A, B]) app.session.onVotes(domain => { if (domain === '/') told += 1 })
+    await A.session.ingestPeerVotes('/', [left.entry])
+    await B.session.ingestPeerVotes('/', [taken.entry])
     expect(told).toBe(2)
-    expect([A, B].map(app => app.session.finality('app').forks.map(f => f.by))).toEqual([[p.service.id], [p.service.id]])
+    expect([A, B].map(app => app.session.finality().forks.map(f => f.by))).toEqual([[p.service.id], [p.service.id]])
     p.clock.t += SLACK + 50
     for (const app of [A, B]) { await app.caughtUp(); await app.session.publishVotes(); await app.caughtUp() }
     expect([p.statusOf(A, id), p.statusOf(B, id)]).toEqual(seen)

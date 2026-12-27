@@ -1,4 +1,5 @@
 /** Changing where a log is kept (`hosts`): what a page loads when somebody does it. */
+import { domainsOf } from './domain-records.js'
 import { principalOf } from '@chronolog/canonical'
 import { NOTHING_HELD } from '@chronolog/kernel/negentropy'
 import { AUTHORITY_DOMAIN, signHostRequest, type AuthorityAssertion } from './datalog-authority.js'
@@ -84,7 +85,7 @@ export async function hostStates(session: LogSession, genesis: DomainLogGenesis,
       return { address, lacks, error: null as string | null, ask: (messages: CopyMessages) => api.compareCopies(logId, messages, { reader }) }
     } catch (err) { return { address, lacks, error: errorMessage(err), ask: null } }
   }))
-  const names = [...genesis.domains.map(d => d.domain), AUTHORITY_DOMAIN].flatMap(d => [d, votesDomain(d)]), nothing = Object.fromEntries(names.map(d => [d, NOTHING_HELD]))
+  const names = domainsOf(genesis).all.map(d => d.domain).flatMap(d => [d, votesDomain(d)]), nothing = Object.fromEntries(names.map(d => [d, NOTHING_HELD]))
   // The one in use is what the others are held against; what it lacks itself shows in what they have
   const order = [...sides].sort((a, b) => Number(b.address === inUse) - Number(a.address === inUse)), one = order.find(s => s.ask !== null)
   if (one !== undefined) {

@@ -21,14 +21,14 @@ import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, GivenEntry, JointEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
 
 const VOTES = 'votes/'
-/** The domain that holds the votes on `domain`. No domain of a genesis can have such a name. */
+/** The domain that holds the votes on `domain`. No topic can have such a name. */
 export const votesDomain = (domain: string): string => VOTES + domain
 const VOTES_ON_AUTHORITY = votesDomain('authority')
 /** The domain whose votes `domain` holds, or null for any other. Nobody votes on votes. */
 export const votedOn = (domain: string): string | null => domain.startsWith(VOTES) && !domain.startsWith(VOTES + VOTES) ? domain.slice(VOTES.length) : null
 /** The record of the votes on `record`'s domain: the same people read them. Who votes and when is always shown, since every reader counts them. */
 export const votesRecord = (record: DomainRecord): DomainRecord =>
-  ({ ...record, domain: votesDomain(record.domain), topics: [], isDefaultDomain: false, privacy: { ...record.privacy, author: 'shown', authorTime: 'shown' }, uses: [] })
+  ({ ...record, domain: votesDomain(record.domain), privacy: { ...record.privacy, authorTime: 'shown' }, uses: [] })
 
 /**
  * An entry opened for somebody who lacks the group's key: its encoding in clear, and for one that was sealed the digest of its

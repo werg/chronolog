@@ -1,6 +1,6 @@
 # One tree
 
-A plan, written 2026-12-27. Nothing here is built yet unless it says so. [TOPIC_TREE.md](TOPIC_TREE.md) says what is there today.
+A plan, written 2026-12-27. Step 1 is built, the others aren't. [TOPIC_TREE.md](TOPIC_TREE.md) says what is there today.
 
 **There is one kind of thing, a topic.** It has a name, which is its place in the tree, a reducer, a state, settings for what is below it, and topics below it. A log is the topic at the root. Domains, the authority and the page's
 settings are no things of their own any more.
@@ -9,10 +9,10 @@ settings are no things of their own any more.
 
 | Setting | Says | Today |
 | --- | --- | --- |
-| `order` | What is below has a history of its own: who orders and signs it, and when it is final | a domain's `finality` |
-| `readers` | What is below is sealed for a group. It has a history of its own too, since who can't read it can't fold it | `privacy.content` |
-| `limits` | Fuel for a command, what guests may send | `factFuel`, `domain_guest_limits` |
-| `allows` | Which interpreters and verifiers may be used | `uses` |
+| `order` | What is below has a history of its own: who orders and signs it, and when it is final | in the genesis; changed by `domain_finality` |
+| `readers` | What is below is sealed for a group. It has a history of its own too, since who can't read it can't fold it | in the genesis; changed by `domain_privacy` |
+| `limits` | Fuel for a command, what guests may send | fuel in the genesis; guests by `domain_guest_limits` |
+| `allows` | Which interpreters and verifiers may be used | in the genesis; changed by `domain_uses` |
 | `guards` | Programs that each command below passes before its own reducer sees it | none |
 
 Rights go down the tree already. A setting that is missing is that of the nearest topic above. `limits`, `allows` and `guards` can only become tighter on the way down.
@@ -27,9 +27,8 @@ takes that guard away without asking it.
 ## Names
 
 - **A topic has one name, from the root on,** in calls, in programs and in what is stored. Nothing is ever converted.
-- **Everything is found by its name.** `ledger/account/7f…` is in the domain `ledger` because that is the nearest name above it that sets an order. That is one lookup, in the rules alone. There are three today, which don't agree on names that
-  nobody bound.
-- **A name is in one domain,** so nobody can introduce the same one twice. Today two domains can each have it (found by reading, not tested).
+- **Everything is found by its name.** `ledger/account/7f…` is in the domain `ledger` because that is the nearest name above it that sets an order. That is one lookup, in the rules alone (`domainOf`).
+- **A name is in one domain,** so nobody can introduce the same one twice.
 - **A topic can have an order of its own:** a game with its own sequencer is the topic `game/7`, which sets `order`, and with a setting on `game/*` each game has one.
 - **A batch program stands anywhere.** It names topics from its command's bytes alone, so its binding says below which name it stands (`below: 'ledger'`), and its host puts that before the names. The ledger's kernel and its proofs stay as they are.
 - **Stored bytes stay:** `[2, log, domain, by, at]` in an entry's head, `votes/<domain>`, marks, sequences, the keys of states. `authority` and `votes` are names that no topic can have.
@@ -96,11 +95,9 @@ step deep: it writes.
 
 ## What goes
 
-- In a genesis: `domains` with their lists of topics, `isDefaultDomain`, `domainRefs`, `authorityFinality`, `signals`, and `privacy.author`, `hostView` and `disclosure`, which nothing reads today. `settings` by topic is what is left.
 - In the authority: `domain_finality`, `domain_privacy`, `domain_uses`, `domain_guest_limits` and the target `domain:<name>`. One relation is left, `settings { topic, … }`, and
   what needs more voices or has to wait names a setting where it named a relation (`settings.order`), so a change of `order` can still need more than a tighter `limits`.
-- In every call: the `domain`. A call names a topic. What is about a domain (`finality`, `finalState`, checkpoints) takes any name in it.
-- The two extra ways to find a topic's domain, `CROSS_DOMAIN_*` as a set of its own, and the outbox's own form of address.
+- `CROSS_DOMAIN_*` as a set of its own, and the outbox's own form of address.
 - `AUTHORITY_DOMAIN` as a special case wherever the rules are just another domain. What stays special: Chronolog folds them itself, and everything else goes by them.
 - In Chronolog OS `resolveTopicDomain` and each `domain` parameter; in Tendriller the domains it makes of topics and of key groups; in the ledger the domain it declares. Its `domainId` is the name of the topic it stands at.
 
@@ -114,7 +111,7 @@ step deep: it writes.
 
 Each lands on main by itself, with its tests, documents and models, and leaves nothing of the old beside it.
 
-1. **Names.** Settings by topic in the genesis, one lookup, calls without a domain. Everything in Chronolog moves at once.
+1. **Names.** Built. Settings by topic in the genesis, one lookup, calls without a domain, and batch programs below a name.
 2. **Rules.** The relation `settings`, domains that begin later, any order for the rules, and `rulesMs`.
 3. **Seeing and sending** by one address.
 4. **Guards,** those before the rules included.

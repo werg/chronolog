@@ -23,14 +23,14 @@ const cleanups: (() => unknown)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close() })
 
 /** What two builds have to agree on, as recorded for one number. */
-const RECORDED = { protocol: 5, digest: '960ecb56384fea4177b8c53c3eabeea89d3475a7de2e555e140b7a60292e4cdd' }
+const RECORDED = { protocol: 5, digest: '81348b351696a803096615f1b70b13d817418f3012f10ee864491ea1bf3da635' }
 
 it('has another number once anything two builds must agree on is another', () => {
   const seed = new Uint8Array(32).fill(7)
   const file = (path: string) => sha256Sync(readFileSync(new URL(`../../../${path}`, import.meta.url)))
   const key = { signingSeed: seed, publicKey: mldsa65PublicKeyFromSeedSync(seed) }
   // Nothing in it may be random but its signature
-  const head = { log: new Uint8Array(32).fill(0xaa), domain: 'notes', by: principalIdSync(key.publicKey), at: 1000 }, parts = draftParts({ request: { id: 'one' }, commands: [{ topic: 'notes', command: 'add', input: { text: 'hello', n: 1 } }], notes: [{ relation: 'n', value: 1 }] }, seed)
+  const head = { log: new Uint8Array(32).fill(0xaa), domain: '/', by: principalIdSync(key.publicKey), at: 1000 }, parts = draftParts({ request: { id: 'one' }, commands: [{ topic: 'notes', command: 'add', input: { text: 'hello', n: 1 } }], notes: [{ relation: 'n', value: 1 }] }, seed)
   const [seal] = sealEntries([entryId(head, entryRoot(seed, parts))], seed), entry = { head, seed, parts, seal: seal! }
   const digest = bytesToHex(sha256Sync(concatBytes(
     file('packages/state-tree/vectors/tree-v1.json'),
@@ -44,8 +44,6 @@ it('has another number once anything two builds must agree on is another', () =>
   // Once a release has gone out with this number, a new digest needs a new number too. Before that, only the digest
   expect({ protocol: CHRONOLOG_PROTOCOL, digest }).toEqual(RECORDED)
 })
-
-const DOMAINS = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
 
 it('a service refuses every request that names another number or none, before it reads anything of it', async () => {
   const call = vi.fn(async () => ({}))
@@ -81,7 +79,7 @@ it('a session tells of a service that changed its number, opens no stream to it 
     fetch: async (url, init) => (await handler(new Request(theirs ? url.replace(`protocol=${CHRONOLOG_PROTOCOL}`, 'protocol=99') : url, init)))!,
   })
   const owner = createLogIdentity()
-  const genesis = await createLog(client, { creator: owner, domains: DOMAINS })
+  const genesis = await createLog(client, { creator: owner })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host: client, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   cleanups.push(() => app.close())
   await app.sync()
@@ -106,7 +104,7 @@ it('neither store reads a log that another build wrote, or takes it for a missin
   const kept = new MemoryBytesStore(), device = new MemoryBytesStore()
   const identity = createLogIdentity(), owner = createLogIdentity()
   const host = new LogService({ identity, store: kept })
-  const genesis = await createLog(host, { creator: owner, domains: DOMAINS })
+  const genesis = await createLog(host, { creator: owner })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: device, syncIntervalMs: 0 })
   await app.sync()
   await app.close()
@@ -137,7 +135,7 @@ it('a tab and the owner it talks to say so when they come from different builds,
   const answered = new MessageChannel()
   cleanups.push(() => { answered.port1.close(); answered.port2.close() })
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: DOMAINS })
+  const genesis = await createLog(host, { creator: owner })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   cleanups.push(() => app.close(), serveLogApplication(app, answered.port1))
   // The owner also tells what changes in the log meanwhile

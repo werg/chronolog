@@ -77,11 +77,11 @@ function watched(host: LogServiceApi, traffic: Traffic): LogServiceApi {
 const traffic = (): Traffic => ({ putNodes: [], probes: [], gets: [] })
 
 async function page(host: LogService, creator: LogPrincipalIdentity) {
-  return createLog(host, { creator, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['os'] }] })
+  return createLog(host, { creator })
 }
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, seen: Traffic, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, host: watched(host, seen), domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host: watched(host, seen), genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await session.bootFromHost()
   await session.syncWithHost()
   return { session, cas }
@@ -91,7 +91,7 @@ async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrinc
 async function bindOs(session: LogSession, cas: ContentAddressedStore, imageRoot: string) {
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   const descriptor = await cas.put(utf8(JSON.stringify({ os: 'chronolog-os', image: imageRoot })), [imageRoot], 'public')
-  const bound = await session.bindTopic({ domain: 'os', topic: 'os', module, config: { descriptor: `cas:sha256-${descriptor}` }, initialState: 0 })
+  const bound = await session.bindTopic({ topic: 'os', module, config: { descriptor: `cas:sha256-${descriptor}` }, initialState: 0 })
   await session.syncWithHost()
   return { bound, descriptor, module: module.slice('cas:sha256-'.length) }
 }
@@ -178,7 +178,7 @@ describe('a run of a descriptor that names an image', () => {
     const { img, source } = await sharedImage()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [source] }), owner = createLogIdentity(), reader = createLogIdentity(), voter = createLogIdentity(), seen = traffic()
     const finality = { signers: { roles: ['owner'] }, quietMs: 600_000, intervalMs: 0 } as const
-    const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['os'], finality }] })
+    const genesis = await createLog(host, { creator: owner, finality, settings: { '/': { order: finality } } })
     const { session, cas } = await device(host, genesis, owner, seen)
     await bindOs(session, cas, img.root)
     for (const [who, role] of [[reader, 'writer'], [voter, 'owner']] as const) expect((await session.submitAuthority(admitAs(who.publicKeyHex, role))).ok).toBe(true)
@@ -195,11 +195,11 @@ describe('a run of a descriptor that names an image', () => {
           return answer
         }
       } })
-      const opened = await LogSession.open({ logId: genesis.logId, identity: who, host: counted, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
+      const opened = await LogSession.open({ logId: genesis.logId, identity: who, host: counted, genesis, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
       await opened.bootFromHost()
       await opened.syncWithHost()
       await opened.publishVotes()
-      expect(await opened.query('os', 'os', null)).toBe(0)
+      expect(await opened.query('os', null)).toBe(0)
       // Whatever it began meanwhile
       await new Promise(resolve => setTimeout(resolve, 300))
       const votes = opened.votesOn('authority').filter(v => v.by === who.id).length
@@ -233,7 +233,7 @@ describe('a run of a descriptor that names an image', () => {
       program, image: imageRef, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 })
     const module = casRef(await a.cas.put(utf8(RUNNER), [], 'public'))
     // (A device without the image binds it only because the host holds it: a failure here is an assertion)
-    await expect(a.session.bindTopic({ domain: 'os', topic: 'os', module, config: { derive: { descriptors: [descriptor] }, image: imageRef } }))
+    await expect(a.session.bindTopic({ topic: 'os', module, config: { derive: { descriptors: [descriptor] }, image: imageRef } }))
       .resolves.toMatchObject({ ok: true })
     await a.session.syncWithHost()
     expect(seenA.putNodes.filter(h => imageNodes.has(h))).toEqual([])
@@ -242,12 +242,12 @@ describe('a run of a descriptor that names an image', () => {
     // and of the other package its root alone (asked for with the first: a run may stat it), none of its files
     const seen = traffic()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const session = await LogSession.open({ logId: genesis.logId, identity: owner, host: watched(host, seen), domains: genesis.domains,
+    const session = await LogSession.open({ logId: genesis.logId, identity: owner, host: watched(host, seen), genesis,
       modules: { cas, sandbox: new QuickJsSandbox(), derive: { policy: { mode: 'execute' } } } })
     await session.bootFromHost()
     await session.syncWithHost()
-    await session.authorCommand({ domain: 'os', topic: 'os', command: 'run', input: {} })
-    expect(await session.query('os', 'os', null)).toBe('from the image')
+    await session.authorCommand({ topic: 'os', command: 'run', input: {} })
+    expect(await session.query('os', null)).toBe('from the image')
     const dataNodes = await sharedCas.reachable([data.slice('cas:sha256-'.length)])
     const fetchedOfImage = new Set(seen.gets.filter(h => imageNodes.has(h)))
     expect(fetchedOfImage).toEqual(new Set([imageRef.slice('cas:sha256-'.length), ...dataNodes, unused.slice('cas:sha256-'.length)]))
@@ -272,7 +272,7 @@ function faulty(host: LogServiceApi, fault: { tamper?: string; down?: boolean })
 
 async function reader(host: LogServiceApi, genesis: DomainLogGenesis, who: LogPrincipalIdentity) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   return { session, cas }
 }
 

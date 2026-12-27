@@ -80,7 +80,7 @@ function stateOf(page: Page): AuthorityState {
     inDirect: c => pick(direct, r => r[1] === c, r => [r[0], r[2]]),
     isRevoked: d => page.revoked?.includes(d) ?? false,
     isBanned: s => page.banned?.includes(s) ?? false,
-    domainOfTopic: t => page.topics?.[t],
+    domainOf: t => page.topics?.[t] ?? '/',
     isCut: t => page.cuts?.includes(t) ?? false,
     roleCaps: r => roles.find(x => x.name === r)?.caps,
     isPrivateDomain: d => page.privateDomains?.includes(d) ?? false,

@@ -36,13 +36,13 @@ async function page({ sealed = false, asked = ASKED }: { readonly sealed?: boole
   const kept = new MemoryBytesStore(), host = new LogService({ identity: createLogIdentity(), store: kept, now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'], ...(sealed ? { privacy: { content: { group: GROUP } } } : {}) }],
+    settings: { '/': { ...(sealed ? { readers: { group: GROUP } } : {}) } },
     ...(sealed ? { initialGroups: [groupEpoch(GROUP, key)] } : {}),
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
-  expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: null })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'notes', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: null })).ok).toBe(true)
   await setup.close()
   clock.t += 100
   const open = async (identity: LogPrincipalIdentity, { at = host, onPictures }: { readonly at?: LogServiceApi; readonly onPictures?: (set: PictureSet) => void } = {}) => {
@@ -62,7 +62,7 @@ async function page({ sealed = false, asked = ASKED }: { readonly sealed?: boole
     for (const app of [a, ...apps]) await app.sync()
   }
   const add = async (title: string) => { const op = await a.write('notes', 'add', { title }); await settle(); return op.id }
-  const latest = async () => (await host.getLatestCheckpoint(genesis.logId, 'app', { reader: signHostRequest({ action: 'read', to: host.address, logId: genesis.logId, body: null, issuedAtMs: clock.t, signer: owner }) }))!
+  const latest = async () => (await host.getLatestCheckpoint(genesis.logId, '/', { reader: signHostRequest({ action: 'read', to: host.address, logId: genesis.logId, body: null, issuedAtMs: clock.t, signer: owner }) }))!
   return { clock, now, owner, admin, reader, kept, host, genesis, key, a, open, settle, add, latest }
 }
 
@@ -100,7 +100,7 @@ describe('the picture beside a checkpoint', () => {
     const set = await first
     // It waited for nothing else
     expect(calls).toEqual(['boot'])
-    expect(set).toMatchObject({ by: 'page', pictures: [{ domain: 'app', answers: [{ topic: 'notes', input: { all: false }, value: ['one', 'two', 'three'] }] }] })
+    expect(set).toMatchObject({ by: 'page', pictures: [{ domain: '/', answers: [{ topic: 'notes', input: { all: false }, value: ['one', 'two', 'three'] }] }] })
     const [best] = await openPictures({ profileId: 'p', logId: p.genesis.logId, account: 'x', published: set, store: { get: () => Promise.resolve(null), put: () => Promise.resolve() } }).sets
     expect(best).toEqual(set)
     goOn()
@@ -122,7 +122,7 @@ describe('the picture beside a checkpoint', () => {
   it('is sealed like its domain, and whoever does not read the domain gets none', async () => {
     const p = await page({ sealed: true })
     await p.add('the plan')
-    await p.a.publishCheckpoint('app')
+    await p.a.publishCheckpoint('/')
     const root = contentRootOf((await p.latest()).picture!)
     expect((await p.host.holdsContent(p.genesis.logId, [root])).held).toEqual([root])
     const all = await Promise.all((await p.kept.keys('')).map(async key => Buffer.from((await p.kept.get(key))!).toString('latin1')))
@@ -136,14 +136,14 @@ describe('the picture beside a checkpoint', () => {
     await p.add('one')
     const b = await p.open(p.admin)
     await p.settle(b)
-    const [mine, theirs] = await Promise.all([p.a, b].map(async app => (await app.session.exportCheckpoint('app', { firstQueries: ASKED }))!.picture!))
+    const [mine, theirs] = await Promise.all([p.a, b].map(async app => (await app.session.exportCheckpoint('/', { firstQueries: ASKED }))!.picture!))
     expect(bytesToHex(encodePicture(theirs!))).toBe(bytesToHex(encodePicture(mine!)))
   })
 
   it('goes with an entry that is withdrawn, and the service keeps nothing of it', async () => {
     const p = await page()
     const secret = await p.add('a secret')
-    await p.a.publishCheckpoint('app')
+    await p.a.publishCheckpoint('/')
     const before = await p.latest(), root = contentRootOf(before.picture!)
     expect((await p.host.holdsContent(p.genesis.logId, [root])).held).toEqual([root])
     await p.a.withdraw([secret])
@@ -160,20 +160,20 @@ describe('the picture beside a checkpoint', () => {
   it('that is too large is left out whole, and the publisher is told', async () => {
     const p = await page({ asked: [{ topic: 'notes', input: { all: true } }] })
     for (const title of ['one', 'two', 'three', 'four']) await p.add(title)
-    await p.a.publishCheckpoint('app')
-    expect(p.a.pictureGaps.get('app')).toEqual([{ topic: 'notes', code: 'PICTURE_TOO_LARGE', bytes: expect.any(Number) as number }])
+    await p.a.publishCheckpoint('/')
+    expect(p.a.pictureGaps.get('/')).toEqual([{ topic: 'notes', code: 'PICTURE_TOO_LARGE', bytes: expect.any(Number) as number }])
     expect([(await p.latest()).picture, namedIn((await p.latest()))]).toEqual([undefined, null])
   })
 
   it('is taken only for the root whose votes name it', async () => {
     const p = await page()
     await p.add('one')
-    await p.a.publishCheckpoint('app')
+    await p.a.publishCheckpoint('/')
     const { votes, picture, throughMs } = await p.latest(), bytes = await p.a.content.get(picture!) as Uint8Array, { logId } = p.genesis
     const { stateRoot, cut } = rootNamed(votes)!, said = { root: hexToBytes(stateRoot), picture: hexToBytes(contentRootOf(picture!)), asOf: cut }
-    const take = (change: Partial<typeof said> = {}, { log = logId, domain = 'app', of = bytes, ref = picture! } = {}) => signedPicture({ ...said, ...change }, log, domain, ref, () => Promise.resolve(of))
+    const take = (change: Partial<typeof said> = {}, { log = logId, domain = '/', of = bytes, ref = picture! } = {}) => signedPicture({ ...said, ...change }, log, domain, ref, () => Promise.resolve(of))
     const taken = await take()
-    expect(taken).toMatchObject({ domain: 'app', root: stateRoot, throughMs, answers: [{ value: ['one'] }] })
+    expect(taken).toMatchObject({ domain: '/', root: stateRoot, throughMs, answers: [{ value: ['one'] }] })
     // What the host puts into the page is the same
     expect(await p.host.publishedPictures(logId)).toEqual({ by: 'page', pictures: [taken] })
     // Of another root, log or domain, of a later time than the root, or another one than the votes name
@@ -182,8 +182,8 @@ describe('the picture beside a checkpoint', () => {
 
     // The service checks that the votes, the picture and its content belong together, and who signs
     await p.add('two')
-    const { base } = (await p.a.session.exportCheckpoint('app'))!
-    await p.a.session.publishState('app', base.state!.hash)
+    const { base } = (await p.a.session.exportCheckpoint('/'))!
+    await p.a.session.publishState('/', base.state!.hash)
     const give = async (key: LogPrincipalIdentity, named: typeof picture, brought: typeof picture = named) => {
       const { picture: _, ...said } = await saidBy(key, base, named === undefined ? {} : { picture: named })
       return offerSaid(p.host, base, { ...said, ...(brought === undefined ? {} : { picture: brought }) }, key, p.now())
@@ -204,7 +204,7 @@ describe('a service that lies', () => {
   async function prepared() {
     const p = await page(), service = createLogIdentity()
     await p.add('one')
-    const { base } = (await p.a.session.exportCheckpoint('app'))!
+    const { base } = (await p.a.session.exportCheckpoint('/'))!
     await p.a.publishCheckpoint()
     const right = await p.latest(), picture = JSON.parse(new TextDecoder().decode((await p.a.content.get(right.picture!))!)) as Picture
     const forged = await p.a.content.put(encodePicture({ ...picture, answers: picture.answers.map(a => ({ ...a, value: [MADE_UP] })) }), { visibility: 'public', mediaType: 'application/json' })
@@ -224,7 +224,7 @@ describe('a service that lies', () => {
     return { shown, read: await app.query('notes', { all: false }).catch((error: unknown) => error) }
   }
   const beside = (checkpoint: LogCheckpoint, authority?: Partial<LogCheckpoint>, by?: Key) => (right: Boot): Boot => ({ ...right, keys: [...right.keys, ...(by === undefined ? [] : [[KEY_SCHEME, by.publicKey] as const])], bestCheckpoints: {
-    ...right.bestCheckpoints, app: { ...right.bestCheckpoints['app']!, ...checkpoint }, ...(authority === undefined ? {} : { authority: { ...right.bestCheckpoints['authority']!, ...authority } }),
+    ...right.bestCheckpoints, '/': { ...right.bestCheckpoints['/']!, ...checkpoint }, ...(authority === undefined ? {} : { authority: { ...right.bestCheckpoints['authority']!, ...authority } }),
   } })
 
   /** A step of the log that lets `key` sign its roots, as `key` alone says it. */
@@ -246,7 +246,7 @@ describe('a service that lies', () => {
       'the other way around': beside({ ...right, picture: forged, votes: [...right.votes, ...own.votes] }, undefined, service),
       'and called itself one who signs': beside(own, { steps: [await ownStep(p, service)] }, service),
       'for a page of its own under this name': answer => ({ ...beside(own, undefined, service)(answer), genesis: { ...answer.genesis, creator: service.id } }),
-      'as the picture of another domain': answer => ({ ...answer, bestCheckpoints: { ...answer.bestCheckpoints, app: { ...answer.bestCheckpoints['app']!, domain: 'authority', votes: answer.bestCheckpoints['authority']!.votes, picture: forged } } }),
+      'as the picture of another domain': answer => ({ ...answer, bestCheckpoints: { ...answer.bestCheckpoints, '/': { ...answer.bestCheckpoints['/']!, domain: 'authority', votes: answer.bestCheckpoints['authority']!.votes, picture: forged } } }),
     }
     for (const [name, lie] of Object.entries(lies)) {
       const { shown, read } = await shownBy(p, lie)

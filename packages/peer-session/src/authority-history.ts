@@ -39,9 +39,7 @@ export interface AuthorityHistoryAccess {
   readonly entries: EntryLogs
   readonly store: LogSessionStore | null
   view(): LogAuthorityView | null
-  /** Whether the log's genesis is here. */
-  begun(): boolean
-  logGenesis(): Promise<DomainLogGenesis>
+  readonly genesis: DomainLogGenesis
   /** The authority's own record. */
   rights(): DomainRecord
   online(): boolean
@@ -112,7 +110,7 @@ export async function loadHistory(own: AuthorityHistoryAccess): Promise<boolean>
 async function readHistory(own: AuthorityHistoryAccess, base: LogCheckpointBase): Promise<AuthorityPast> {
   const { session } = own
   if (session.host === null || !own.online()) throw new Error('SESSION_NO_HOST')
-  const genesis = await own.logGenesis(), spec = own.rights(), records = votesRecord(spec), out: { row: StoredLogEntry; entry: LogEntry }[] = [], votes: StoredLogEntry[] = []
+  const genesis = own.genesis, spec = own.rights(), records = votesRecord(spec), out: { row: StoredLogEntry; entry: LogEntry }[] = [], votes: StoredLogEntry[] = []
   let cursor = '', votesAfter = ''
   for (let pages = 0; ; pages++) {
     if (own.closing()) throw new Error('SESSION_CLOSED')
@@ -153,7 +151,7 @@ async function readHistory(own: AuthorityHistoryAccess, base: LogCheckpointBase)
  */
 async function decided(own: AuthorityHistoryAccess, base: LogCheckpointBase): Promise<ReadonlySet<string> | null> {
   const { session, seen } = own
-  if (!own.begun() || Date.now() - seen.undecidedAtMs < AUTHORITY_UNDECIDED_RETRY_MS) return null
+  if (Date.now() - seen.undecidedAtMs < AUTHORITY_UNDECIDED_RETRY_MS) return null
   perfCount('session.checkpoint.authority.decided')
   const alone = own.alone()
   try {

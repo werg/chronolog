@@ -60,13 +60,13 @@ export interface LogSessionOrderingAccess {
   readonly at: AtHost
   readonly store: LogSessionStore | null
   readonly closing: Promise<void> | null
-  readonly genesis: DomainLogGenesis | null
+  readonly genesis: DomainLogGenesis
   readonly authorityView: LogAuthorityView | null
   readonly authorityRoots: AuthorityRoots
   authorityFinal(authority: DomainDecisions | null): number
   readonly decisions: ReadonlyMap<string, DomainDecisions>
   readonly domainSpecs: ReadonlyMap<string, DomainRecord>
-  domainOfTopic(topic: string): string | undefined
+  domainOf(topic: string): string
   readonly entries: EntryLogs
   readonly voidEntries: ReadonlyMap<string, ReadonlySet<string>>
   readonly checkpointBases: ReadonlyMap<string, LogBase>
@@ -147,7 +147,7 @@ export class SessionOrdering {
   #standingAt(entry: LogEntry, placeMs: number): string | null {
     const view = this.#s.authorityView!, t = entry.head.at!, said: unknown[] = [view.grants(t, placeMs)[entry.by] ?? null, view.account(entry.by, t, placeMs) ?? null]
     for (const topic of new Set(entry.commands.map(c => c.topic))) {
-      const domain = this.#s.domainOfTopic(topic) ?? '', bound = view.boundSince(domain)
+      const domain = this.#s.domainOf(topic), bound = view.boundSince(domain)
       if ((bound.get(topic) ?? bound.get(templateOf(topic) ?? '') ?? placeMs) > placeMs) return null
       const right = this.#rightOn(entry, topic, domain, placeMs)
       // Where a program decides itself what a key may do, everybody's entries stand
@@ -164,7 +164,7 @@ export class SessionOrdering {
    */
   #wasInTime(domain: string, entry: LogEntry, placeMs: number): boolean {
     const view = this.#s.authorityView!, t = entry.head.at!, then = Math.max(t, view.startsAtMs)
-    return t >= view.latestTimeMs || commandTopics(entry).every(topic => view.registersAt(placeMs).programsDecide(domain, [topic]) || this.#rightOn(entry, topic, this.#s.domainOfTopic(topic) ?? '', then) !== null)
+    return t >= view.latestTimeMs || commandTopics(entry).every(topic => view.registersAt(placeMs).programsDecide(domain, [topic]) || this.#rightOn(entry, topic, this.#s.domainOf(topic), then) !== null)
   }
 
   /**
@@ -308,7 +308,7 @@ export class SessionOrdering {
       const turns = !lane.begun || passes(segment.until) || segment.bindings.some((b, i) => i > 0 && sameStep(b.step, segment.bindings[i - 1]!.step) && passes(b.from - 1))
       const closes = Number.isFinite(lastSettled) && lastSettled >= chain.floorMs && atMs - policy.windowMs > lastSettled
       // Whoever was removed gets nothing in once a batch goes by that, whoever still hasn't heard of it. So it doesn't wait for the next entry
-      const since = Math.max(chain.authorityMs, bound, this.#s.genesis!.createdAtMs), ends = this.#s.pageTurns().some(({ t, votesOnly }) => !votesOnly && t > since && t <= authorityMs)
+      const since = Math.max(chain.authorityMs, bound, this.#s.genesis.createdAtMs), ends = this.#s.pageTurns().some(({ t, votesOnly }) => !votesOnly && t > since && t <= authorityMs)
       const shows = atMs >= chain.atMs + policy.quietMs && this.#owesState(domain, policy, chain, authorityMs)
       if (!turns && !ends && !closes && !expires && !shows) return null
     }

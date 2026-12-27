@@ -96,7 +96,7 @@ async function sealedPage(): Promise<SealedPage> {
     createdAtMs: tick(),
     grants: [],
     initialAuthority: [...atGate(people), ...admitAs(owners.publicKeyHex, 'owner'), { relation: 'revoke_device', principalHex: creator.publicKeyHex }],
-    domains: [{ domain: 'inside', isDefaultDomain: true, topics: ['rights'], privacy: { content: { group: GROUP }, authorTime: 'sealed', author: 'pseudonym' } }],
+    settings: { '/': { readers: { group: GROUP }, authorTime: 'sealed' } },
   })
   // `known`: which throwaway key belongs to which device. That comes to stand in `admit`, a field it does not have yet
   const page: SealedPage = { host, store, logId, people, owners, creator, known: new Map(people.map(p => [p.device.publicKeyHex, p])), epoch: 0 }
@@ -158,7 +158,7 @@ async function sealed(page: SealedPage, who: { readonly gate: LogIdentity }, fac
     sealMetadata: true,
     pseudonymSeed: seed ?? mine?.pseudonymSeed ?? createPseudonym().seed,
   })
-  return page.host.service.submitEntry(page.logId, { domain: 'inside', encryptedEnvelope })
+  return page.host.service.submitEntry(page.logId, { domain: '/', encryptedEnvelope })
 }
 
 const say = (page: SealedPage, who: Person, text: string, how?: { epoch?: number; seed?: Uint8Array }) =>
@@ -178,8 +178,8 @@ const say = (page: SealedPage, who: Person, text: string, how?: { epoch?: number
   )
 
 const pull = (page: SealedPage, who: { readonly gate: LogIdentity }) =>
-  page.host.service.pullAfter(page.logId, 'inside', '', {
-    reader: signHostRequest({ action: 'pull', logId: page.logId, body: { domain: 'inside' }, issuedAtMs: Date.now(), signer: who.gate }),
+  page.host.service.pullAfter(page.logId, '/', '', {
+    reader: signHostRequest({ action: 'pull', logId: page.logId, body: { domain: '/' }, issuedAtMs: Date.now(), signer: who.gate }),
   })
 
 async function entries(page: SealedPage, who: { readonly gate: LogIdentity }): Promise<SignedFact[]> {
@@ -339,7 +339,7 @@ describe('a sealed page on the service as it is', () => {
         createdAtMs: tick(),
         grants: [],
         initialAuthority: [...admitAs(owners.publicKeyHex, 'owner'), { relation: 'revoke_device', principalHex: creator.publicKeyHex }],
-        domains: [{ domain: 'inside', isDefaultDomain: true, topics: ['rights'], privacy: { content: { group: GROUP }, authorTime: 'sealed', author: 'pseudonym' } }],
+        settings: { '/': { readers: { group: GROUP }, authorTime: 'sealed' } },
       })
       expect(facts).toHaveLength(1)
       const crashed = await openLogServiceHost({ identity: createLogIdentity(), store }).openLog({ genesis, facts }).then(() => false, (e: unknown) => (e as Error).message === 'CRASH')

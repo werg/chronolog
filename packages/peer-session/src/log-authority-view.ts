@@ -684,7 +684,7 @@ export class LogAuthorityView {
   }
 
   reservedTopic(name: string, cutTimeMs: number, placeMs?: number): boolean {
-    return this.atTime(cutTimeMs, placeMs).registers.bindingOf(name) !== undefined || this.#genesis.domains.some(d => d.topics.includes(name))
+    return this.atTime(cutTimeMs, placeMs).registers.bindingOf(name) !== undefined || Object.hasOwn(this.#genesis.settings, name)
   }
 
   /**

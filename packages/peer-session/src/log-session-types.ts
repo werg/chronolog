@@ -73,53 +73,44 @@ export interface DomainPrivacy {
   readonly content: 'public' | { readonly group: string }
   /** `sealed`: envelopes seal the author time and sync items carry time 0. */
   readonly authorTime: 'shown' | 'sealed'
-  /** `pseudonym`: private facts travel under the epoch's hidden-sender pseudonyms. */
-  readonly author: 'shown' | 'pseudonym'
-  /** What the hosting service may do with the domain's data. */
-  readonly hostView: 'store-and-relay' | 'opaque'
-  /** Whether page observations and exports may disclose the domain's facts. */
-  readonly disclosure: { readonly exports: 'none' | 'consented' | 'public' }
 }
 
 /**
- * A domain's declaration (§1). The genesis lists each domain's initial record; on-log governance
- * rotates its finality and privacy at a cut (a step of its signers, `domain_finality`, `domain_privacy`).
+ * What a topic sets for itself and all topics below it, down to the next one that says otherwise (docs/ONE_TREE.md). One that sets `order` or
+ * `readers` begins a domain: its own history, which goes by the name of that topic. What it leaves out is that of the nearest such topic above it.
  */
-export interface DomainRecord {
-  readonly domain: string
-  readonly topics: readonly string[]
-  readonly isDefaultDomain: boolean
-  readonly finality: VerifierBinding
-  readonly privacy: DomainPrivacy
-  /** Most fuel one fact may spend folding (`ctx.meter` units); absent: `DEFAULT_FACT_FUEL`. */
-  readonly factFuel?: number
+export interface TopicSettings {
+  /** Who orders and signs what is below, and when it is final. */
+  readonly order?: VerifierBinding
+  /** `public`, or sealed under a key group's epochs (ML-KEM-768 lockboxes). */
+  readonly readers?: DomainPrivacy['content']
+  readonly authorTime?: DomainPrivacy['authorTime']
+  /** `fuel`: most fuel one fact may spend folding (`ctx.meter` units); absent: `DEFAULT_FACT_FUEL`. */
+  readonly limits?: { readonly fuel?: number }
   /**
-   * The registry names the domain uses (§4; rotated by `domain_uses`): a replica loads only these
+   * The registry names that may be used below (rotated by `domain_uses`): a replica loads only these
    * programs, and a finality binding or a topic binding's interpreter names only these.
    */
-  readonly uses: readonly string[]
-  /**
-   * Optional allowlist of sibling domain names permitted in `of: ['self', domain]` shown proofs
-   * (`docs/CROSS_DOMAIN.md §2.1`). Omitted: all sibling domains are allowed by default.
-   */
-  readonly domainRefs?: readonly string[]
+  readonly allows?: readonly string[]
 }
 
-/** A domain as `createLog` takes it: everything but its name and topics has a default. */
-export interface DomainOptions {
+/** A log's settings by topic: `/` is the root, which says at least `order` and `allows`, and `authority` stands for the rules, which have an `order` and nothing else. */
+export type LogSettings = Readonly<Record<string, TopicSettings>>
+
+/** A domain as it follows from the settings (`domainsOf`): nobody writes it down. The rules rotate its finality and privacy later (`domain_finality`, `domain_privacy`). */
+export interface DomainRecord {
+  /** The name of the topic that begins it. */
   readonly domain: string
-  readonly topics: readonly string[]
-  readonly isDefaultDomain?: boolean
-  /** Who votes on the domain, or certifies its order; default the log's `finality`. */
-  readonly finality?: SettlementPolicy | SequencePolicy
-  /** Default `DEFAULT_DOMAIN_PRIVACY` (public, times and authors shown, stored and relayed, no exports). */
-  readonly privacy?: Partial<DomainPrivacy>
-  /** Most fuel one fact may spend folding; default `DEFAULT_FACT_FUEL`, at most `MAX_FACT_FUEL`. */
+  readonly finality: VerifierBinding
+  readonly privacy: DomainPrivacy
   readonly factFuel?: number
-  /** Optional allowlist of sibling domains allowed in `of: ['self', domain]` shown proofs. */
-  readonly domainRefs?: readonly string[]
-  /** The registry names the domain uses; default every standard entry (`STANDARD_USES`), with its sequence verifier. */
-  readonly uses?: readonly string[]
+  readonly uses: readonly string[]
+}
+
+/** A topic's settings as `createLog` takes them. */
+export interface TopicOptions extends Omit<TopicSettings, 'order'> {
+  /** Who votes, or certifies the order; for the root and the rules (`authority`) by default the log's `finality`. */
+  readonly order?: SettlementPolicy | SequencePolicy
 }
 
 export interface ForkOriginMetadata {
@@ -170,12 +161,8 @@ export interface DomainLogGenesis {
   readonly grants: readonly GenesisGrant[]
   /** Whose keys change who signs for the log, and who counts the days (docs/AUTHORITY_MODEL.md §2.11). */
   readonly signers: GenesisSigners
-  /** What makes the authority domain final (`authorityRecordOf`). */
-  readonly authorityFinality: AnchorBinding
-  /** The application domains' initial records, by name (the authority domain's is `authorityRecordOf`). Exactly one is the default. */
-  readonly domains: readonly DomainRecord[]
-  /** The domain whose readers get the log's live signals, sealed under its key group when it has one. */
-  readonly signals: string
+  /** What topics set from the start, by name. Whoever reads the root gets the log's live signals too. */
+  readonly settings: LogSettings
   readonly trustedIssuers: readonly string[]
   readonly creatorAccountId?: string
   readonly maxAttestationSkewMs: number
@@ -186,7 +173,7 @@ export interface DomainLogGenesis {
 
 export interface CreateDomainLogOptions {
   /**
-   * Who votes on the authority domain and every domain that names no `finality` of its own
+   * Who votes on the rules and on the root where `settings` doesn't say it
    * (default `DEFAULT_SETTLEMENT`: the log's owners and admins, a majority).
    */
   readonly finality?: SettlementPolicy
@@ -199,10 +186,8 @@ export interface CreateDomainLogOptions {
    */
   readonly creatorAccountId?: string
   readonly createdAtMs?: number
-  /** Default: one public domain `public` with topic `app`. */
-  readonly domains?: readonly DomainOptions[]
-  /** The domain whose readers get the log's live signals (default: the default domain, else the first). */
-  readonly signals?: string
+  /** What topics set, by name (`/` is the root, `authority` the rules). Default: everybody reads all of it, in one history. */
+  readonly settings?: Readonly<Record<string, TopicOptions>>
   readonly trustedIssuers?: readonly string[]
   /**
    * What the page grants from its start, besides the creator's `owner` grant (default: `writer` to
@@ -672,8 +657,6 @@ export interface LogSessionSnapshot {
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
   readonly viewRoots: Readonly<Record<string, string>>
-  /** The domain a topic is in. */
-  domainOf(topic: string): string | undefined
   readonly domains: ReadonlyMap<string, {
     readonly label: string
     readonly stateRoot: string
@@ -907,20 +890,16 @@ export interface LogSessionOptions {
   /** From how many voters on a group's votes go by tag (docs/FINALITY.md, "Votes by tag"). For tests. */
   readonly tagsFrom?: number
   readonly host?: LogServiceApi | null
-  /**
-   * The log's genesis (checked against `logId`). Without a service the session needs it here; with
-   * one it is otherwise read from the service's boot answer.
-   */
-  readonly genesis?: DomainLogGenesis
+  /** The log's genesis (checked against `logId`). */
+  readonly genesis: DomainLogGenesis
   /**
    * The first entries of a log that this device made itself (`buildLogGenesis`), with nobody asked. It works on it at once. The first
    * time its host answers and doesn't have the log, the session opens it there with these and hands over what was written since. A
    * session over a store that has the log already pays no attention to them.
    */
   readonly begins?: readonly GivenEntry[]
-  readonly domains: readonly DomainRecord[]
   readonly programs?: readonly DomainProgram[]
-  readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
+  readonly initialBindings?: readonly { readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
   /** This device's wall clock (author times, request and boot-proof issue times); defaults to `Date.now`. */
   readonly now?: () => number
   /** How voters wait for each other in an agreement; whoever gives a `now` that stands still gives this too. Defaults to the system's timers. */
@@ -1081,8 +1060,8 @@ export interface SessionForkOptions {
   readonly forkMode?: 'full-history' | 'clean-fork'
   /** A past moment's base (`LogSession.branchBaseAt`) instead of this device's current view. */
   readonly at?: { readonly base: ForkBase; readonly tail: readonly LogEntry[]; readonly engine: DomainFoldEngine }
-  /** Domain to fork (defaults to the first domain). */
-  readonly domain?: string
+  /** A topic of the domain to fork; by default the root. */
+  readonly topic?: string
   /** Optional SQLite-CAS inputs for `forkMode: 'clean-fork'` disclosure-scoped reconstruction via `@chronolog/derivations`. */
   readonly cleanForkSql?: {
     readonly driver: SqliteBuiltinDriver

@@ -44,14 +44,18 @@ A log runs one under the interpreter `batch`. All topics of the program are boun
 
 ```ts
 await session.bindTopic({
-  domain: 'bank', topic: ['account/*', 'asset/*'], interpreter: 'batch', module: 'cas:sha256-…',
-  config: batchConfig(programsOwnBytes),            // and the limits, BATCH_LIMITS if you name none
+  topic: ['bank/account/*', 'bank/asset/*'], interpreter: 'batch', module: 'cas:sha256-…',
+  config: batchConfig(programsOwnBytes, undefined, 'bank'),   // the limits, BATCH_LIMITS if you name none, and below which name it stands
   initialState: await putGenesis(cas, genesisBytes),
 })
-const { topics } = await session.boundOf('bank', 'account/*', payload)
-await session.authorCommand({ domain: 'bank', topic: topics[0].name, command: 'entry', input: payload })
-await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        // also queryFinal and queryAtSnapshot
+const { topics } = await session.boundOf('bank/account/*', payload)
+await session.authorCommand({ topic: topics[0].name, command: 'entry', input: payload })
+await session.query('bank/account/*', { name: 'ledger/read/1', ask })        // also queryFinal and queryAtSnapshot
 ```
+
+- **It stands anywhere in the tree.** The program names topics from its command's bytes alone, here `account/7f…`. Its binding says below which name it stands (`below: 'bank'`, or nothing for the
+  root). The log puts that name and a `/` before every name that the program gives, and takes them away from every name that it tells the program. So calls, rights and states have the topic's one name,
+  `bank/account/7f…`, and the program knows nothing of `bank`. All names it is bound to have to be below it (`BATCH_GENESIS_REFUSED`), and it stays there: a new version with another `below` is refused.
 
 | Call of `LogSession` | What it gives |
 |---|---|

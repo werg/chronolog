@@ -19,8 +19,7 @@ const calls = {
   creator: async () => owner.id,
   /** Begins the log with these passkeys, one release and one program; from then on both, and who gets them, take an approval. */
   begin: async ({ proofs, origin }: { proofs: readonly string[]; origin: string }) => {
-    genesis = await createLog(host, { creator: owner, signers: { proofs: Object.fromEntries(proofs.map(id => [id, 'passkey' as const])) }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }),
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
+    genesis = await createLog(host, { creator: owner, signers: { proofs: Object.fromEntries(proofs.map(id => [id, 'passkey' as const])) }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }) })
     const app = await open(owner, cas), modules = await Promise.all(programs.map(async source => `cas:sha256-${await cas.put(utf8(source), [], 'public')}`))
     await app.bindTopic({ topic: 'notes', module: modules[0]!, exportName: 'default' })
     await app.session.publishContent(modules.map(m => m.slice('cas:sha256-'.length)))

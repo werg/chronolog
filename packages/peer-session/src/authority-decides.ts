@@ -117,7 +117,7 @@ function votesRules(regs: AuthorityRegisters): DecidingRules | null | undefined 
 function votesProblem(genesis: AuthorityGenesis, regs: AuthorityRegisters, votes: string, approvers: ReadonlySet<string>): string | null {
   const bound = regs.bindingOf(DECISIONS), state = authorityStateOf(genesis, regs), vote = '0'.repeat(64)
   // The standard program has the voices in topics beside its own; one's own may take them in the topic of the decision
-  const places = [`voices/${vote}/0`, decisionTopic(vote)]
+  const places = [`${decisionTopic(vote)}/0`, decisionTopic(vote)]
   if (votes === AUTHORITY_DOMAIN || !regs.domainFinality.has(votes)) return `there is no domain ${votes} for voices`
   if (bound?.domain !== votes) return `no program in ${votes} counts the voices: bind one to ${DECISIONS}`
   // Each vote has topics of its own, which its commands make

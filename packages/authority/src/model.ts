@@ -5,7 +5,7 @@
  * Pure data and checks: no Node or DOM imports, so it runs in browsers, Workers, Node and the
  * kernel worker alike.
  */
-import { encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
+import { encodeCanonicalCbor, ROOT_TOPIC, utf8 } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import { casRef, computeBlobDagHash } from '@chronolog/records'
 
@@ -140,7 +140,6 @@ export const MAX_GROUP_DEPTH = 4
 export type TargetKind = 'page' | 'domain' | 'keys' | 'branch' | 'topic'
 
 export const PAGE = 'page'
-const DOMAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u
 const KEY_GROUP = /^(?:default|[0-9a-f]{64})$/u
 const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u
 const TOPIC = /^[^\s\0]{1,256}$/u
@@ -158,7 +157,7 @@ export function targetKind(target: unknown): TargetKind | null {
   if (colon < 0) return null
   const rest = target.slice(colon + 1)
   switch (target.slice(0, colon)) {
-    case 'domain': return DOMAIN_NAME.test(rest) ? 'domain' : null
+    case 'domain': return rest === ROOT_TOPIC || TOPIC.test(rest) ? 'domain' : null
     case 'keys': return KEY_GROUP.test(rest) ? 'keys' : null
     case 'branch': return BRANCH.test(rest) ? 'branch' : null
     case 'topic': return TOPIC.test(rest) ? 'topic' : null
@@ -171,17 +170,16 @@ export const targetName = (target: string): string => (target === PAGE ? PAGE : 
 
 /**
  * A target's parent: the page has none, a topic's is the name above it, and every other target's is the page. Above `games/duel/board`
- * stand `games/duel/*`, `games/duel`, `games/*` and `games`, then its domain (the page when the topic is in none): what somebody may do on
+ * stand `games/duel/*`, `games/duel`, `games/*` and `games`, then its domain: what somebody may do on
  * a topic they may do on all below it, `games/*` is what is below without `games` itself, and a cut anywhere cuts for all below. A name
  * that is in another domain passes nothing on.
  */
-export function targetParent(target: string, domainOfTopic: (topic: string) => string | undefined): string | null {
+export function targetParent(target: string, domainOf: (name: string) => string): string | null {
   if (target === PAGE) return null
   if (target.startsWith('topic:')) {
-    const topic = target.slice(6), domain = domainOfTopic(topic), all = topic.endsWith('/*'), end = all ? topic.length - 2 : topic.lastIndexOf('/')
+    const topic = target.slice(6), domain = domainOf(topic), all = topic.endsWith('/*'), end = all ? topic.length - 2 : topic.lastIndexOf('/')
     const above = end <= 0 ? undefined : all ? topic.slice(0, end) : `${topic.slice(0, end)}/*`
-    if (above !== undefined && domainOfTopic(above) === domain) return topicTarget(above)
-    return domain === undefined ? PAGE : domainTarget(domain)
+    return above !== undefined && domainOf(above) === domain ? topicTarget(above) : domainTarget(domain)
   }
   return PAGE
 }

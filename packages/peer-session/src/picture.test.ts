@@ -34,7 +34,7 @@ const later = (session: LogApplicationSession) => {
   }
 }
 const picture = (over: Partial<Picture> = {}): Picture => ({
-  format: 'chronolog-picture/v1', logId: 'log', domain: 'app', root: 'r1', throughMs: 5, without: [],
+  format: 'chronolog-picture/v1', logId: 'log', domain: '/', root: 'r1', throughMs: 5, without: [],
   answers: [{ topic: 'messages', program: 'p', input: { all: true }, value: { events: [] }, lastOpId: 'op' }], ...over,
 })
 
@@ -172,7 +172,7 @@ describe('taking pictures', () => {
     const source = view.topicSource('messages')!
     const { pictures, gaps } = await takePictures(view, [{ topic: 'messages', program, input: { all: true } }, { topic: 'messages', program }])
     expect(gaps).toEqual([])
-    expect(pictures).toMatchObject([{ logId: session.logId, domain: 'app', root: source.root, answers: [{ program, lastOpId: view.topicLastOpId('messages') }, { value: view.topic('messages') }] }])
+    expect(pictures).toMatchObject([{ logId: session.logId, domain: '/', root: source.root, answers: [{ program, lastOpId: view.topicLastOpId('messages') }, { value: view.topic('messages') }] }])
     const drawn = pictureView(pictures)
     expect(await texts(drawn.view)).toEqual(['one'])
     expect(drawn.view.topic('messages')).toEqual(view.topic('messages'))

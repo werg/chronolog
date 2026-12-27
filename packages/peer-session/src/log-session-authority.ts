@@ -26,9 +26,8 @@ export interface LogSessionAuthorityAccess {
   authorNow(domain: string): number
   readonly serviceCursors: Map<string, string>
   readonly host: LogSession['host']
-  ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
-  takeGenesis(genesis: DomainLogGenesis): void
-  logGenesis(): Promise<DomainLogGenesis>
+  ensureAuthorityView(): LogAuthorityView
+  readonly genesis: DomainLogGenesis
   readonly logId: LogSession['logId']
   readonly authorityView: LogAuthorityView | null
   readonly domainSpecs: Map<string, DomainRecord>
@@ -74,8 +73,7 @@ export interface LogSessionAuthorityAccess {
 /** Pull the authority's new facts: how many were new, and whether the log withdrew more facts with them (`foldWithoutWithdrawn`). */
 export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initialPage?: PullAfterResponse): Promise<{ readonly added: number; readonly withdrew: boolean }> {
   if (!session.host) return { added: 0, withdrew: false }
-  const genesis = await session.logGenesis()
-  const view = session.ensureAuthorityView(genesis)
+  const view = session.ensureAuthorityView()
     const withdrawnBefore = view.latest().registers.withdrawn.size
     const added = await session.pullDomain(AUTHORITY_DOMAIN, initialPage)
   return { added, withdrew: view.latest().registers.withdrawn.size > withdrawnBefore }
@@ -259,8 +257,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
 export async function selfAdmit(session: LogSessionAuthorityAccess, how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }): Promise<{ readonly unwrappedLockboxCount: number }> {
   const { genesis, entry, lockboxes } = await (await session.entrance()).join(how, session.seatSecrets)
   if (genesis === null) return { unwrappedLockboxCount: 0 }
-  session.takeGenesis(genesis)
-  session.ensureAuthorityView(genesis)
+  session.ensureAuthorityView()
   await session.ingestEntries(AUTHORITY_DOMAIN, [entryRow(genesis.logId, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry).row], entry.keys)
   await session.pullAuthority()
   for (const lb of lockboxes) await session.openLockbox(lb, lb.group, lb.epoch)

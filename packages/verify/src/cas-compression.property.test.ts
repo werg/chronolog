@@ -116,7 +116,7 @@ it('replica state roots are identical with compression on, off and mixed, also a
     async (inputs, mixedWriter) => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const identity = createLogIdentity()
-      const genesis = await createLog(host, { creator: identity, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['value'] }] })
+      const genesis = await createLog(host, { creator: identity })
       const stores: MemoryBytesStore[] = []
       const open = async (mode: CasCompression) => {
         const store = new MemoryBytesStore()
@@ -128,7 +128,7 @@ it('replica state roots are identical with compression on, off and mixed, also a
       try {
         await writer.sync()
         const module = 'cas:sha256-' + await writer.cas.put(utf8(MODULE), [], 'public')
-        expect((await writer.session.bindTopic({ domain: 'app', topic: 'value', module, initialState: null })).ok).toBe(true)
+        expect((await writer.session.bindTopic({ topic: 'value', module, initialState: null })).ok).toBe(true)
         // A long first value, so the compressing replica has state worth compressing
         for (const input of ['compressible state text', ...inputs]) expect((await (await writer.write('value', 'set', input)).materialized()).outcome).toBe('accepted')
         await writer.sync()

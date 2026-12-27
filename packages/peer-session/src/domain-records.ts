@@ -1,7 +1,7 @@
 /**
- * Domain records (docs/SOVEREIGN_DOMAINS.md §1, §5, §6).
+ * What topics set, and the domains that follow from it (docs/ONE_TREE.md, docs/SOVEREIGN_DOMAINS.md §1, §5, §6).
  *
- * The genesis states each domain's initial record (its lane, finality and privacy) and the rule set
+ * The genesis states settings by topic (who orders, who reads, limits) and the rule set
  * the log starts under; the authority domain rotates them later (a step of its signers, `domain_finality`,
  * `domain_privacy`, `authority_rules`). This module holds the shapes' checks, shared by `createLog`,
  * the genesis check and the authority fold, so that all three refuse the same records.
@@ -9,9 +9,10 @@
 import type { TopicIntroducer } from '@chronolog/kernel'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
-import { assertKnownOptions, optionKeys, principalOf, type PrincipalId } from '@chronolog/canonical'
+import { assertKnownOptions, compareBytes, domainLookup, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN } from './authority-values.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, resolveSettlement, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
-import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
+import type { AnchorBinding, DomainPrivacy, DomainRecord, LogSettings, OrderingLane, TopicOptions, TopicSettings, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { genesisSignersProblem, type GenesisSigners } from './authority-signers.js'
 import { isSequencePolicy, sequenceMembers, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
@@ -30,9 +31,6 @@ export const RULE_SOURCE_MAX_BYTES = 64 * 1024
 export const DEFAULT_DOMAIN_PRIVACY: DomainPrivacy = Object.freeze({
   content: 'public',
   authorTime: 'shown',
-  author: 'shown',
-  hostView: 'store-and-relay',
-  disclosure: Object.freeze({ exports: 'none' }),
 })
 
 /** The anchor-quorum binding of a settlement policy (`notaryPolicy`, `committeePolicy` and the default): of a copy, so what its caller does with `policy` later changes no log. */
@@ -72,10 +70,7 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 const onlyKeys = (v: Record<string, unknown>, allowed: readonly string[]): boolean =>
   Object.keys(v).every(k => allowed.includes(k))
 
-const DOMAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u
-const TOPIC_NAME = /^[^\s\0]{1,256}$/u
 const GROUP_LABEL = /^(?:default|[0-9a-f]{64})$/u
-const MAX_TOPICS = 1024
 
 /** The most registry names one domain lists. */
 const MAX_USES = 64
@@ -96,23 +91,17 @@ export function verifierBindingProblem(binding: unknown): string | null {
   return settlementPolicyProblem(policy as SettlementPolicy)
 }
 
+/** Why these are not a domain's readers, or null. */
+function readersProblem(content: unknown): string | null {
+  return content === 'public' || (isPlainObject(content) && onlyKeys(content, ['group']) && typeof content['group'] === 'string' && GROUP_LABEL.test(content['group'])) ? null
+    : "readers are 'public' or { group } with a key-group label"
+}
+const authorTimeProblem = (time: unknown): string | null => time === 'shown' || time === 'sealed' ? null : "authorTime is 'shown' or 'sealed'"
+
 /** Why `privacy` is not a domain privacy record (every field, nothing else), or null. */
 export function domainPrivacyProblem(privacy: unknown): string | null {
-  if (!isPlainObject(privacy) || !onlyKeys(privacy, ['content', 'authorTime', 'author', 'hostView', 'disclosure'])) return 'malformed privacy'
-  const content = privacy['content']
-  if (content !== 'public') {
-    if (!isPlainObject(content) || !onlyKeys(content, ['group']) || typeof content['group'] !== 'string' || !GROUP_LABEL.test(content['group'])) {
-      return "content is 'public' or { group } with a key-group label"
-    }
-  }
-  if (privacy['authorTime'] !== 'shown' && privacy['authorTime'] !== 'sealed') return "authorTime is 'shown' or 'sealed'"
-  if (privacy['author'] !== 'shown' && privacy['author'] !== 'pseudonym') return "author is 'shown' or 'pseudonym'"
-  if (privacy['hostView'] !== 'store-and-relay' && privacy['hostView'] !== 'opaque') return "hostView is 'store-and-relay' or 'opaque'"
-  const disclosure = privacy['disclosure']
-  if (!isPlainObject(disclosure) || !onlyKeys(disclosure, ['exports']) || !['none', 'consented', 'public'].includes(disclosure['exports'] as string)) {
-    return "disclosure is { exports: 'none' | 'consented' | 'public' }"
-  }
-  return null
+  if (!isPlainObject(privacy) || !onlyKeys(privacy, ['content', 'authorTime'])) return 'malformed privacy'
+  return readersProblem(privacy['content']) ?? authorTimeProblem(privacy['authorTime'])
 }
 
 /**
@@ -142,47 +131,62 @@ function genesisBindingProblem(binding: VerifierBinding, uses: readonly string[]
   return null
 }
 
-/** Why `fuel` cannot be a domain's `factFuel` (`DOMAIN_FACT_FUEL_INVALID`), or null. */
-export function factFuelProblem(fuel: unknown): string | null {
-  if (fuel === undefined) return null
-  if (typeof fuel !== 'number' || !Number.isSafeInteger(fuel) || fuel <= 0 || fuel > MAX_FACT_FUEL) {
-    return `DOMAIN_FACT_FUEL_INVALID: factFuel must be an integer in 1..${MAX_FACT_FUEL}`
-  }
-  return null
+/** Why `limits` are none that a topic can set, or null. */
+function limitsProblem(limits: unknown): string | null {
+  if (!isPlainObject(limits) || !onlyKeys(limits, ['fuel'])) return 'limits are { fuel }'
+  const { fuel } = limits
+  return fuel === undefined || (typeof fuel === 'number' && Number.isSafeInteger(fuel) && fuel > 0 && fuel <= MAX_FACT_FUEL) ? null : `limits.fuel is an integer in 1..${MAX_FACT_FUEL}`
 }
 
-/** Why `domainRefs` is not a valid sibling-domain allowlist, or null (omitted: all sibling domains allowed). */
-export function domainRefsProblem(domainRefs: unknown): string | null {
-  if (domainRefs === undefined) return null
-  if (!Array.isArray(domainRefs) || domainRefs.length > MAX_USES || !domainRefs.every(d => typeof d === 'string' && DOMAIN_NAME.test(d))) {
-    return `DOMAIN_REFS_INVALID: domainRefs is a list of at most ${MAX_USES} domain names`
-  }
-  for (let i = 1; i < domainRefs.length; i++) {
-    if (!((domainRefs[i - 1] as string) < (domainRefs[i] as string))) return 'DOMAIN_REFS_INVALID: domainRefs is ascending and distinct'
-  }
-  return null
+/** Why these are not the settings of one topic, or null. */
+function topicSettingsProblem(name: string, settings: unknown): string | null {
+  if (!isPlainObject(settings) || !onlyKeys(settings, name === AUTHORITY_DOMAIN ? ['order'] : ['order', 'readers', 'authorTime', 'limits', 'allows'])) return 'malformed settings'
+  const { order, readers, authorTime, limits, allows } = settings
+  if (name === ROOT_TOPIC || name === AUTHORITY_DOMAIN) {
+    if (order === undefined) return 'it has an order'
+    // What a build allows by default changes with it, and a log's root goes by what it says itself
+    if (name === ROOT_TOPIC && allows === undefined) return 'the root says what it allows'
+  } else if (!isTopicName(name) || isTemplate(name)) return 'no topic can have this name'
+  else if (order === undefined && readers === undefined) return 'it sets an order or readers'
+  return (order === undefined ? null : verifierBindingProblem(order)) ?? (readers === undefined ? null : readersProblem(readers)) ?? (authorTime === undefined ? null : authorTimeProblem(authorTime))
+    ?? (limits === undefined ? null : limitsProblem(limits)) ?? (allows === undefined ? null : usesProblem(allows))
 }
 
-/** Why `record` is not a valid domain record, or null (prefixed with its refusal code). */
-export function domainRecordProblem(record: unknown): string | null {
-  if (!isPlainObject(record) || !onlyKeys(record, ['domain', 'topics', 'isDefaultDomain', 'finality', 'privacy', 'factFuel', 'uses', 'domainRefs'])) {
-    return 'DOMAIN_RECORD_INVALID: malformed domain record'
+/** What a log's settings come to. */
+export interface LogDomains {
+  /** Every domain once, that of the rules first and the root's after it. */
+  readonly all: readonly DomainRecord[]
+  /** Those that hold topics: all but the rules'. */
+  readonly records: readonly DomainRecord[]
+  readonly get: (domain: string) => DomainRecord | undefined
+  /** The domain that a name is in: the nearest name at or above it that begins one, else the root (`domainLookup`). */
+  readonly of: (name: string) => string
+}
+const DOMAINS = new WeakMap<LogSettings, LogDomains>()
+
+/** The domains of a log with these settings, made once for each. */
+export function domainsOf({ settings }: { readonly settings: LogSettings }): LogDomains {
+  let made = DOMAINS.get(settings)
+  if (made === undefined) {
+    // A name stands before all below it, so what a topic goes by is there already
+    const names = Object.keys(settings).filter(name => name !== ROOT_TOPIC && name !== AUTHORITY_DOMAIN).sort((a, b) => compareBytes(utf8(a), utf8(b)))
+    const of = domainLookup(new Set(names)), found = new Map<string, DomainRecord>()
+    const add = (domain: string, own: TopicSettings, above: Omit<DomainRecord, 'domain' | 'finality'> & { readonly finality?: VerifierBinding }): DomainRecord => {
+      const factFuel = own.limits?.fuel ?? above.factFuel
+      const record = {
+        domain, finality: own.order ?? above.finality!,
+        privacy: { content: own.readers ?? above.privacy.content, authorTime: own.authorTime ?? above.privacy.authorTime },
+        ...(factFuel === undefined ? {} : { factFuel }), uses: own.allows ?? above.uses,
+      }
+      found.set(domain, record)
+      return record
+    }
+    const none = { privacy: DEFAULT_DOMAIN_PRIVACY, uses: STANDARD_USES }
+    const rules = add(AUTHORITY_DOMAIN, settings[AUTHORITY_DOMAIN]!, none), records = [add(ROOT_TOPIC, settings[ROOT_TOPIC]!, none)]
+    for (const name of names) records.push(add(name, settings[name]!, found.get(of(name.slice(0, Math.max(0, name.lastIndexOf('/')))))!))
+    DOMAINS.set(settings, made = { all: [rules, ...records], records, get: domain => found.get(domain), of })
   }
-  const { domain, topics } = record
-  if (typeof domain !== 'string' || !DOMAIN_NAME.test(domain)) return `DOMAIN_RECORD_INVALID: domain name ${String(domain)}`
-  if (!Array.isArray(topics) || topics.length > MAX_TOPICS || !topics.every(t => typeof t === 'string' && TOPIC_NAME.test(t)) || new Set(topics).size !== topics.length) {
-    return `DOMAIN_RECORD_INVALID: topics of ${domain}`
-  }
-  if (typeof record['isDefaultDomain'] !== 'boolean') return `DOMAIN_RECORD_INVALID: isDefaultDomain of ${domain}`
-  const finality = verifierBindingProblem(record['finality'])
-  if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${domain}: ${finality}`
-  const privacy = domainPrivacyProblem(record['privacy'])
-  if (privacy !== null) return `DOMAIN_PRIVACY_INVALID: ${domain}: ${privacy}`
-  const uses = usesProblem(record['uses'])
-  if (uses !== null) return `DOMAIN_RECORD_INVALID: ${domain}: ${uses}`
-  const refs = domainRefsProblem(record['domainRefs'])
-  if (refs !== null) return refs
-  return factFuelProblem(record['factFuel'])
+  return made
 }
 
 /**
@@ -205,56 +209,37 @@ export function orderingKeyProblem(policies: Iterable<VerifierBinding['policy']>
 }
 
 /**
- * Why a genesis's records cannot start a log, or null: each domain record valid, names distinct and
- * not the authority domain's, topics in one domain each, at most one domain marked default, the rule
- * set the standard one, the authority domain's finality a valid binding, and no key that orders a
+ * Why a genesis's records cannot start a log, or null: the settings of each topic valid, those of the root and the rules there,
+ * the rule set the standard one, the finality of the rules in authored order, and no key that orders a
  * domain used for anything else.
  */
 export function genesisRecordsProblem(genesis: {
   readonly authorityRules: unknown
-  readonly authorityFinality: unknown
   readonly signers: unknown
-  readonly domains: unknown
+  readonly settings: unknown
   readonly creator: PrincipalId
   readonly grants: readonly { readonly subject: string }[]
   readonly trustedIssuers: readonly string[]
-  readonly signals: unknown
-}, authorityDomain: string): string | null {
+}): string | null {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
   const signers = genesisSignersProblem(genesis.signers)
   if (signers !== null) return `GENESIS_SIGNERS_INVALID: ${signers}`
-  const finality = verifierBindingProblem(genesis.authorityFinality)
-  if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${authorityDomain}: ${finality}`
-  const authorityBinding = genesisBindingProblem(genesis.authorityFinality as VerifierBinding, STANDARD_USES)
-  if (authorityBinding !== null) return authorityBinding
-  if (isSequencePolicy((genesis.authorityFinality as VerifierBinding).policy)) return `DOMAIN_FINALITY_INVALID: ${authorityDomain} stays in authored order`
-  if (settlesTopics(genesis.authorityFinality as VerifierBinding)) return `DOMAIN_FINALITY_INVALID: ${authorityDomain} has no topics to settle`
-  if (!Array.isArray(genesis.domains) || genesis.domains.length === 0) return 'DOMAIN_RECORD_INVALID: a log has at least one domain'
-  const names = new Set<string>([authorityDomain])
-  const topics = new Set<string>()
-  let marked: string | null = null
-  for (const record of genesis.domains as unknown[]) {
-    const problem = domainRecordProblem(record)
-    if (problem !== null) return problem
-    const r = record as DomainRecord
+  const { settings } = genesis
+  if (!isPlainObject(settings) || !Object.hasOwn(settings, ROOT_TOPIC) || !Object.hasOwn(settings, AUTHORITY_DOMAIN)) return `SETTINGS_INVALID: a log sets something for ${ROOT_TOPIC} and for ${AUTHORITY_DOMAIN}`
+  for (const [name, own] of Object.entries(settings)) {
+    const problem = topicSettingsProblem(name, own)
+    if (problem !== null) return `SETTINGS_INVALID: ${name}: ${problem}`
+  }
+  const { all } = domainsOf(genesis as { readonly settings: LogSettings }), [{ finality }] = all as readonly [DomainRecord]
+  if (isSequencePolicy(finality.policy)) return `SETTINGS_INVALID: ${AUTHORITY_DOMAIN}: it stays in authored order`
+  if (settlesTopics(finality)) return `SETTINGS_INVALID: ${AUTHORITY_DOMAIN}: it has no topics to settle`
+  for (const r of all) {
     const binding = genesisBindingProblem(r.finality, r.uses)
     if (binding !== null) return binding
     const present = resolveSettlement(r.finality.policy)?.oneLiarIn ?? null
-    if (present !== null && resolveSettlement((genesis.authorityFinality as VerifierBinding).policy)?.oneLiarIn !== present) return `DOMAIN_FINALITY_INVALID: ${r.domain}: members vote while they are there only where they do so in ${authorityDomain} too`
-    if (names.has(r.domain)) return `DOMAIN_RECORD_INVALID: domain ${r.domain} is named twice or is reserved`
-    names.add(r.domain)
-    if (r.isDefaultDomain === true) {
-      if (marked !== null) return `DOMAIN_RECORD_INVALID: domains ${marked} and ${r.domain} are both marked default`
-      marked = r.domain
-    }
-    for (const t of r.topics) {
-      if (topics.has(t)) return `DOMAIN_RECORD_INVALID: topic ${t} is in two domains`
-      topics.add(t)
-    }
+    if (present !== null && resolveSettlement(finality.policy)?.oneLiarIn !== present) return `SETTINGS_INVALID: ${r.domain}: members vote while they are there only where they do so in ${AUTHORITY_DOMAIN} too`
   }
-  if (marked === null) return 'DOMAIN_RECORD_INVALID: one of a log\'s domains is marked default'
-  if (genesis.signals === authorityDomain || !names.has(genesis.signals as string)) return 'GENESIS_SIGNALS_INVALID: signals name one of the genesis\'s domains'
-  const policies = [genesis.authorityFinality as VerifierBinding, ...(genesis.domains as DomainRecord[]).map(r => r.finality)].map(b => b.policy)
+  const policies = all.map(r => r.finality.policy)
   const { devices, proofs, helpers, by, roots, list } = genesis.signers as GenesisSigners
   const signs = new Set([...devices, ...Object.keys(proofs), ...Object.keys(helpers?.weights ?? {}), ...by, ...roots.keys, ...list.keys])
   return orderingKeyProblem(policies, key => principalOf(key) === genesis.creator ? 'is the creator’s device'
@@ -264,62 +249,42 @@ export function genesisRecordsProblem(genesis: {
 }
 
 /** Throw the refusal `genesisRecordsProblem` names, if any. */
-export function assertGenesisRecords(genesis: Parameters<typeof genesisRecordsProblem>[0], authorityDomain: string): void {
-  const problem = genesisRecordsProblem(genesis, authorityDomain)
+export function assertGenesisRecords(genesis: Parameters<typeof genesisRecordsProblem>[0]): void {
+  const problem = genesisRecordsProblem(genesis)
   if (problem !== null) throw new Error(problem)
 }
 
-/** A domain's record from `createLog`'s options: defaults filled in, then checked (throws its refusal code). */
-const DOMAIN_OPTIONS = optionKeys<DomainOptions>()(['domain', 'topics', 'isDefaultDomain', 'finality', 'privacy', 'factFuel', 'uses', 'domainRefs'])
-const DOMAIN_PRIVACY_OPTIONS = optionKeys<DomainPrivacy>()(['content', 'authorTime', 'author', 'hostView', 'disclosure'])
-const CONTENT_GROUP_OPTIONS = optionKeys<Exclude<DomainPrivacy['content'], 'public'>>()(['group'])
-const DISCLOSURE_OPTIONS = optionKeys<DomainPrivacy['disclosure']>()(['exports'])
+const TOPIC_OPTIONS = optionKeys<TopicOptions>()(['order', 'readers', 'authorTime', 'limits', 'allows'])
+const READERS_OPTIONS = optionKeys<Exclude<DomainPrivacy['content'], 'public'>>()(['group'])
+const LIMITS_OPTIONS = optionKeys<NonNullable<TopicSettings['limits']>>()(['fuel'])
 
-/** Refuse a domain's options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
-function assertDomainOptions(options: DomainOptions): void {
-  const where = `domain ${String(options?.domain)}`
-  assertKnownOptions(options, DOMAIN_OPTIONS, where)
-  if (!isSequencePolicy(options.finality)) assertSettlementOptions(options.finality, `${where} finality`)
-  assertKnownOptions(options.privacy, DOMAIN_PRIVACY_OPTIONS, `${where} privacy`)
-  assertKnownOptions(options.privacy?.content, CONTENT_GROUP_OPTIONS, `${where} privacy.content`)
-  assertKnownOptions(options.privacy?.disclosure, DISCLOSURE_OPTIONS, `${where} privacy.disclosure`)
-}
-
-export function domainRecordOf(options: DomainOptions, finality: SettlementPolicy = DEFAULT_SETTLEMENT): DomainRecord {
-  assertDomainOptions(options)
-  const binding = finalityBinding(options.finality ?? finality)
-  const record: DomainRecord = {
-    domain: options.domain,
-    topics: [...options.topics],
-    isDefaultDomain: options.isDefaultDomain ?? false,
-    finality: binding,
-    privacy: {
-      ...DEFAULT_DOMAIN_PRIVACY,
-      ...options.privacy,
-      disclosure: { ...(options.privacy?.disclosure ?? DEFAULT_DOMAIN_PRIVACY.disclosure) },
-    },
-    ...(options.factFuel !== undefined ? { factFuel: options.factFuel } : {}),
-    uses: [...(options.uses ?? (isSequencePolicy(binding.policy) ? [...STANDARD_USES, binding.verifier].sort() : STANDARD_USES))],
-    ...(options.domainRefs !== undefined ? { domainRefs: [...new Set(options.domainRefs)].sort() } : {}),
+/**
+ * A genesis's settings from `createLog`'s: the root and the rules under `finality` where they name no order, the root with all that it allows
+ * said (`STANDARD_USES`), and a topic under a sequence verifier that nothing above it allows with that one added. Refuses an option it does not
+ * know (`OPTION_UNKNOWN:<key>`), at each level.
+ */
+export function settingsOf(options: Readonly<Record<string, TopicOptions>>, finality: SettlementPolicy): LogSettings {
+  const out: [string, TopicSettings][] = []
+  const allowed = new Map<string, readonly string[]>(), begin = new Set(Object.keys(options)), of = domainLookup(begin)
+  for (const name of new Set([AUTHORITY_DOMAIN, ROOT_TOPIC, ...[...begin].sort()])) {
+    const given = Object.hasOwn(options, name) ? options[name]! : {}, where = `settings of ${name}`
+    assertKnownOptions(given, TOPIC_OPTIONS, where)
+    if (!isSequencePolicy(given.order)) assertSettlementOptions(given.order, `${where} order`)
+    assertKnownOptions(given.readers, READERS_OPTIONS, `${where} readers`)
+    assertKnownOptions(given.limits, LIMITS_OPTIONS, `${where} limits`)
+    const isRoot = name === ROOT_TOPIC, { order = isRoot || name === AUTHORITY_DOMAIN ? finality : undefined, ...own } = given
+    const above = isRoot ? STANDARD_USES : allowed.get(of(name.slice(0, Math.max(0, name.lastIndexOf('/'))))) ?? STANDARD_USES
+    const binding = order === undefined ? undefined : finalityBinding(order)
+    const allows = own.allows ?? (binding !== undefined && !above.includes(binding.verifier) ? [...above, binding.verifier].sort() : above)
+    allowed.set(name, allows)
+    out.push([name, { ...own, ...(binding === undefined ? {} : { order: binding }), ...(isRoot || (name !== AUTHORITY_DOMAIN && allows !== above) ? { allows } : {}) }])
   }
-  const problem = domainRecordProblem(record)
-  if (problem !== null) throw new Error(problem)
-  return record
+  return Object.fromEntries(out)
 }
 
-/** `createLog`'s options for a domain that starts as `record` does (a copy of a log keeps its domains). */
-export function domainOptionsOf(record: DomainRecord): DomainOptions {
-  return {
-    domain: record.domain,
-    topics: record.topics,
-    isDefaultDomain: record.isDefaultDomain,
-    finality: record.finality.policy,
-    privacy: record.privacy,
-    ...(record.factFuel !== undefined ? { factFuel: record.factFuel } : {}),
-    uses: record.uses,
-    ...(record.domainRefs !== undefined ? { domainRefs: record.domainRefs } : {}),
-  }
-}
+/** `createLog`'s options for a log that starts with these settings (a copy of a log keeps them). */
+export const settingsOptionsOf = (settings: LogSettings): Record<string, TopicOptions> =>
+  Object.fromEntries(Object.entries(settings).map(([name, { order, ...own }]) => [name, { ...own, ...(order === undefined ? {} : { order: order.policy }) }]))
 
 /** The fact label a domain's content travels under: `public`, or its key group. */
 export function domainLabel(record: Pick<DomainRecord, 'privacy'>): FactLabel
@@ -336,7 +301,7 @@ export function factFuelOf(record: Pick<DomainRecord, 'factFuel'> | undefined): 
 }
 
 /**
- * What a domain's fold engine is built from: its name, label and topics, its log (and the log's
+ * What a domain's fold engine is built from: its name and label, its log (and the log's
  * family root, once its genesis is known), and a cost schedule whose per-fact cap admits the
  * domain's `factFuel` (the default schedule while it fits).
  */
@@ -349,8 +314,6 @@ export function foldEngineOptionsOf(record: DomainRecord, log: {
 }): {
   readonly domain: string
   readonly label: FactLabel
-  readonly isDefaultDomain: boolean
-  readonly topics: readonly string[]
   readonly logId: string
   readonly familyRootLogId?: string
   readonly costSchedule?: CostSchedule
@@ -362,8 +325,6 @@ export function foldEngineOptionsOf(record: DomainRecord, log: {
   return {
     domain: record.domain,
     label: domainLabel(record),
-    isDefaultDomain: record.isDefaultDomain,
-    topics: record.topics,
     logId: log.logId,
     ...(log.familyRootLogId !== undefined ? { familyRootLogId: log.familyRootLogId } : {}),
     ...(log.shown !== undefined ? { shown: log.shown } : {}),
@@ -392,4 +353,4 @@ export function segmentAt<S extends { readonly from: number }>(segments: readonl
   return found
 }
 
-export type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding }
+export type { AnchorBinding, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding }

@@ -16,7 +16,7 @@ const counts = (hash: string, calls: string[], more: Partial<DomainProgram> = {}
   },
 })
 function device() {
-  const calls: string[] = [], e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['plain', 'asks'], logId: LOG })
+  const calls: string[] = [], e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG })
   e.registerProgram(counts(PLAIN, calls)); e.registerProgram(counts(ASKS, calls, { approves: true, takesFrom: ['plain'], instanceCommands: ['add'] }))
   e.bindInitial('plain', PLAIN, {}); e.bindInitial('asks', ASKS, {}); e.bindTemplate('each/*', ASKS)
   let at = 1_000

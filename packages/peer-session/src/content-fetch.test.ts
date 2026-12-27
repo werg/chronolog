@@ -69,11 +69,10 @@ describe('bounded public content retrieval', () => {
     const identity = createLogIdentity()
     const genesis = await createLog(host, {
       creator: identity,
-      domains: [{ domain: 'files', isDefaultDomain: true, topics: ['files'] }],
     })
     const source = await graph()
     const publisher = new LogSession({
-      logId: genesis.logId, identity, host, domains: genesis.domains,
+      logId: genesis.logId, identity, host, genesis,
       modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
     })
     await publisher.bootFromHost()
@@ -81,7 +80,7 @@ describe('bounded public content retrieval', () => {
     const cas = fresh()
     await cas.putRaw(source.root, source.encoded.get(source.root)!, 'public')
     const reader = new LogSession({
-      logId: genesis.logId, identity, host, domains: genesis.domains,
+      logId: genesis.logId, identity, host, genesis,
       modules: { cas, sandbox: new QuickJsSandbox() },
     })
     expect(await reader.fetchContent([source.root], undefined, { links: false })).toBe(0)
@@ -99,11 +98,10 @@ describe('bounded public content retrieval', () => {
     const identity = createLogIdentity()
     const genesis = await createLog(host, {
       creator: identity,
-      domains: [{ domain: 'files', isDefaultDomain: true, topics: ['files'] }],
     })
     const source = await graph()
     const publisher = new LogSession({
-      logId: genesis.logId, identity, host, domains: genesis.domains,
+      logId: genesis.logId, identity, host, genesis,
       modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
     })
     await publisher.bootFromHost()
@@ -116,7 +114,7 @@ describe('bounded public content retrieval', () => {
     // A reader fetches the whole of the new root from the host
     const readerCas = fresh()
     const reader = new LogSession({
-      logId: genesis.logId, identity, host, domains: genesis.domains,
+      logId: genesis.logId, identity, host, genesis,
       modules: { cas: readerCas, sandbox: new QuickJsSandbox() },
     })
     await reader.bootFromHost()
@@ -126,7 +124,7 @@ describe('bounded public content retrieval', () => {
     // sibling root uploads only new nodes and asks nothing, the host finds the rest.
     const lazyCas = fresh()
     const lazyReader = new LogSession({
-      logId: genesis.logId, identity, host, domains: genesis.domains,
+      logId: genesis.logId, identity, host, genesis,
       modules: { cas: lazyCas, sandbox: new QuickJsSandbox() },
     })
     await lazyReader.bootFromHost()

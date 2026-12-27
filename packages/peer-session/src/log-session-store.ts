@@ -1,3 +1,4 @@
+import { domainsOf } from './domain-records.js'
 import { type CheckpointBaseRecord, type EarlierVotes, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
 import { KeptParts } from './kept-parts.js'
 import { ownBaseOn, partsNamed, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
@@ -15,11 +16,10 @@ import { decodeKernelCbor, encodeKernelCbor, type LogEntry } from '@chronolog/ke
 import { keptEntry } from './entry-log.js'
 import { commandTopics } from './log-session-derivations.js'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, type PrincipalId, nameInKey } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { genesisBytes } from './genesis-parts.js'
 
-export const seg = (s: string): string => encodeURIComponent(s)
 /** Where the own reading keeps what it has, beside the rest (own-reading.ts). */
 export const gapPrefix = (logId: string): string => `gap/${logId}/`
 export const pad = (n: number): string => String(n).padStart(15, '0')
@@ -239,7 +239,7 @@ export class LogSessionStore {
     return run
   }
 
-  #logPrefix(domain: string): string { return `le/${this.#logId}/${seg(domain)}/` }
+  #logPrefix(domain: string): string { return `le/${this.#logId}/${nameInKey(domain)}/` }
   /** A row of the log at a time. */
   #at(domain: string, t: number, rest: string): string { return `${this.#logPrefix(domain)}t${pad(t)}/${rest}` }
   /** One at the height of a batch. */
@@ -280,8 +280,8 @@ export class LogSessionStore {
   deleteEntry({ domain, copy }: StoredLogEntry, { id, head }: LogEntry): void { this.#delAt(this.#at(domain, head.at!, `e/${id}/${copy}`)) }
 
   /** A copy that this device can't check or read yet, apart from the log: nobody knows the place of a hidden author's. */
-  putWaiting(row: KeptEntry): void { this.#put(`w/${seg(row.domain)}/${row.copy}`, row) }
-  deleteWaiting({ domain, copy }: Pick<StoredLogEntry, 'domain' | 'copy'>): void { this.#del(`w/${seg(domain)}/${copy}`) }
+  putWaiting(row: KeptEntry): void { this.#put(`w/${nameInKey(row.domain)}/${row.copy}`, row) }
+  deleteWaiting({ domain, copy }: Pick<StoredLogEntry, 'domain' | 'copy'>): void { this.#del(`w/${nameInKey(domain)}/${copy}`) }
 
   /** Forget the log of `domain` up to a time and a batch, but for the votes that later ones go on from: a published state stands for it now. */
   forgetThrough(domain: string, { throughMs, height, before }: LoadAfter): void {
@@ -297,14 +297,14 @@ export class LogSessionStore {
     })
   }
 
-  putCheckpointBase(domain: string, record: CheckpointBaseRecord): void { this.#put(`cb/${seg(domain)}`, record) }
-  dropCheckpointBase(domain: string): void { this.#del(`sc/${seg(domain)}`); this.#del(`cb/${seg(domain)}`) }
+  putCheckpointBase(domain: string, record: CheckpointBaseRecord): void { this.#put(`cb/${nameInKey(domain)}`, record) }
+  dropCheckpointBase(domain: string): void { this.#del(`sc/${nameInKey(domain)}`); this.#del(`cb/${nameInKey(domain)}`) }
   /** A published checkpoint kept as a starting point for reads of the past. */
-  putPastCheckpoint(domain: string, throughMs: number, record: CheckpointBaseRecord): void { this.#put(`pc/${seg(domain)}/${throughMs}`, record) }
-  dropPastCheckpoint(domain: string, throughMs: number): void { this.#del(`pc/${seg(domain)}/${throughMs}`) }
+  putPastCheckpoint(domain: string, throughMs: number, record: CheckpointBaseRecord): void { this.#put(`pc/${nameInKey(domain)}/${throughMs}`, record) }
+  dropPastCheckpoint(domain: string, throughMs: number): void { this.#del(`pc/${nameInKey(domain)}/${throughMs}`) }
 
   /** The checkpoint this device offers peers for `domain`, replacing the one before. */
-  putPeerCheckpoint(domain: string, checkpoint: LogCheckpoint): void { this.#put(`po/${seg(domain)}`, checkpoint) }
+  putPeerCheckpoint(domain: string, checkpoint: LogCheckpoint): void { this.#put(`po/${nameInKey(domain)}`, checkpoint) }
 
   /** Where the parts of this domain's states lie. They are written in turn with everything else, so a record never names a part that is not there. */
   keptParts(domain: string): KeptParts {
@@ -316,15 +316,15 @@ export class LogSessionStore {
   /** A domain's kept fold as it stands in the store, after every write so far. */
   async foldSnapshot(domain: string): Promise<LogFoldSnapshot | undefined> {
     await this.#chain
-    const bytes = await this.#store.get(`${this.#prefix}fs/${seg(domain)}`)
+    const bytes = await this.#store.get(`${this.#prefix}fs/${nameInKey(domain)}`)
     return bytes === null ? undefined : decodeKernelCbor(bytes) as LogFoldSnapshot
   }
 
-  putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${seg(domain)}`, snapshot) }
-  dropFoldSnapshot(domain: string): void { this.#del(`fs/${seg(domain)}`) }
+  putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${nameInKey(domain)}`, snapshot) }
+  dropFoldSnapshot(domain: string): void { this.#del(`fs/${nameInKey(domain)}`) }
   /** The parts that the records standing there name: another session over this store may have written them. */
   async namedParts(domain: string): Promise<readonly string[]> {
-    const records = await readBytesMany(this.#store, ['', gapPrefix(this.#logId)].flatMap(from => ['fs', 'cb'].map(kind => `${from}${this.#prefix}${kind}/${seg(domain)}`)))
+    const records = await readBytesMany(this.#store, ['', gapPrefix(this.#logId)].flatMap(from => ['fs', 'cb'].map(kind => `${from}${this.#prefix}${kind}/${nameInKey(domain)}`)))
     return records.flatMap((bytes, i) => {
       if (bytes === null) return []
       if (i % 2 === 0) return partsNamed(decodeKernelCbor(bytes) as LogFoldSnapshot)
@@ -358,23 +358,23 @@ export class LogSessionStore {
 
   /** The batches of `domain` from `height` on settled here no more, and `entries` with them. */
   putGivenUp(domain: string, heights: readonly number[], entries: readonly GivenUp[]): void {
-    this.#write(() => writeBytesMany(this.#store, entries.map(e => ({ key: `${this.#prefix}gu/${seg(domain)}/${e.factId}`, value: encodeKernelCbor(e) }))))
-    for (const height of heights) this.#del(`sb/${seg(domain)}/${pad(height)}`)
+    this.#write(() => writeBytesMany(this.#store, entries.map(e => ({ key: `${this.#prefix}gu/${nameInKey(domain)}/${e.factId}`, value: encodeKernelCbor(e) }))))
+    for (const height of heights) this.#del(`sb/${nameInKey(domain)}/${pad(height)}`)
   }
 
   /** The device's person has seen them. */
-  dropGivenUp(domain: string, factId: string): void { this.#del(`gu/${seg(domain)}/${factId}`) }
+  dropGivenUp(domain: string, factId: string): void { this.#del(`gu/${nameInKey(domain)}/${factId}`) }
 
   putContactTime(time: ContactTime): void { this.#put('ct', time) }
 
   putVoidEntry(domain: string, entryId: string): void {
-    this.#put(`ve/${seg(domain)}/${entryId}`, true)
+    this.#put(`ve/${nameInKey(domain)}/${entryId}`, true)
   }
 
   putAddedToRestored(added: AddedToRestored): void { this.#put('ar', added) }
 
   putServiceCursor(domain: string, cursor: ServiceCursor): void {
-    this.#put(`sc/${seg(domain)}`, cursor)
+    this.#put(`sc/${nameInKey(domain)}`, cursor)
   }
 
   /**
@@ -552,7 +552,7 @@ export class LogSessionStore {
     }
   }
 
-  #requestKey(requestId: string): string { return `lc/${this.#logId}/${seg(requestId)}` }
+  #requestKey(requestId: string): string { return `lc/${this.#logId}/${nameInKey(requestId)}` }
 
   /** This device's newest entry for a request, however long ago it wrote it. */
   async ownEntryFor(requestId: string): Promise<{ readonly domain: string; readonly entry: LogEntry } | null> {
@@ -571,7 +571,7 @@ export class LogSessionStore {
 
   /** Keep a claim this device disproved by running it (`DerivationOverturn.disproof`). */
   putDisproof(record: StoredDisproof): void {
-    this.#put(`dc/${seg(record.disproof)}`, record)
+    this.#put(`dc/${nameInKey(record.disproof)}`, record)
   }
 
   deleteOutbox(factId: string): void {
@@ -579,7 +579,7 @@ export class LogSessionStore {
   }
 
   putGroupKey(group: string, epoch: string, key: Uint8Array, pseudonymSeed?: Uint8Array): void {
-    this.#put(`k/${seg(group)}/${epoch}`, { group, epoch, key, ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}) })
+    this.#put(`k/${nameInKey(group)}/${epoch}`, { group, epoch, key, ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}) })
   }
 
   /** This person's two secrets for the log (`SeatSecrets`). */
@@ -722,7 +722,7 @@ export class LogSessionStore {
     if (oldParts.length > 0 && !this.#closed) await this.#run(() => deleteBytesMany(this.#store, oldParts))
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
-    const names = [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)]
+    const names = domainsOf(genesis).all.map(d => d.domain)
     const ownBases = new Map(names.flatMap(domain => { const own = ownBaseOn(foldSnapshots.get(domain), this.#logId, domain, checkpointBases.get(domain)); return own === null ? [] : [[domain, own] as const] }))
     const from = after ?? ((domain: string) => {
       // The authority's history before its base is read along: it answers for the past

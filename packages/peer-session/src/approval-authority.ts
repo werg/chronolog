@@ -64,7 +64,7 @@ async function program(a: Said<'bind'> | Said<'rebind'>, object: ObjectReader): 
   const source = (module: string) => object({ module }), topics = a.topics.join(', ')
   return {
     title: `${was === null ? 'Start' : 'Change'} the program of ${topics}?`, yes: was === null ? 'Start it' : 'Change it',
-    facts: [['For', topics], ...(a.relation === 'bind' ? [['In', a.domain] as const] : []), ['Runs under', a.interpreter ?? 'the usual interpreter'], ['Is now', a.relation === 'rebind' ? a.from.programHash : 'nothing'],
+    facts: [['For', topics], ['Runs under', a.interpreter ?? 'the usual interpreter'], ['Is now', a.relation === 'rebind' ? a.from.programHash : 'nothing'],
       ['Takes releases from', a.follows === undefined ? 'nowhere' : `${a.follows.source}, at ${a.follows.path.join(' / ')}, after number ${a.follows.seq}`]],
     warnings: ['A program decides alone what may be written there, and by whom.', ...(a.follows === undefined ? [] : ['Each later release from there runs without asking you.'])],
     changes: [

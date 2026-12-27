@@ -4,7 +4,8 @@ A Chronolog log is one authenticated application owner. Reducer topics are compo
 owner; one signed fact updates the topics of its domain atomically. Distinct logs have distinct
 genesis identities, authority, command identities, keys and replay state.
 
-Within one page log, domains separate topics. Each domain has its own content label (public or one
+Within one page log, topics form a tree, and one that sets an order or readers begins a domain with all
+that is below it ([topics as a tree](TOPIC_TREE.md)). Each domain has its own content label (public or one
 key group), its own ordering lane (authored order unless it asks for another) and its own finality policy. An application can therefore
 keep collaborative topics open and eventually consistent while a financial or governance domain
 becomes final, without splitting into several logs. A domain that needs an order agreed by a

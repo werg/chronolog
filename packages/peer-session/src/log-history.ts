@@ -1,4 +1,5 @@
 /** Walking a log's commands: a page of them (`LogApplicationSession.history`), and all of one author's taken back (`withdrawBy`). Loaded with the first one. */
+import { domainsOf } from './domain-records.js'
 import type { LogApplicationSession, LogHistoryCommand, LogHistoryPage } from './log-application.js'
 import type { SettledCommand } from './log-session.js'
 
@@ -37,7 +38,7 @@ export async function historyPage(log: HistoryLog, wanted: ReadonlySet<string> |
   const scanned: Record<string, { authorTimeMs: number; factId: string }> = {}
   const byPlace = (a: { readonly authorTimeMs: number | null; readonly factId: string }, b: { readonly authorTimeMs: number | null; readonly factId: string }) =>
     (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0)
-  for (const { domain } of log.genesis.domains) {
+  for (const { domain } of domainsOf(log.genesis).records) {
     let after = places[domain]
     let taken = 0
     if ((after?.authorTimeMs ?? 0) <= log.session.startsAfter(domain)) await log.session.holdEarlier(domain)
@@ -80,7 +81,7 @@ async function historyTail(log: HistoryLog, wanted: ReadonlySet<string> | null, 
   const matches = (c: SettledCommand) => wanted === null || c.parts.some(part => wanted.has(part.topic))
   const found: LogHistoryCommand[] = []
   const ends: HistoryPlaces = {}
-  for (const { domain } of log.genesis.domains) {
+  for (const { domain } of domainsOf(log.genesis).records) {
     // Newest first: provisional commands sort after the final ones of their domain
     const mine: LogHistoryCommand[] = []
     if (!finalOnly) {
@@ -117,7 +118,7 @@ export async function withdrawBy(log: Pick<LogApplicationSession, 'genesis' | 's
     if (c.hidden === true || (c.authorTimeMs ?? 0) < since) return
     if (account !== null ? c.credentialAccount === account : `pid:${c.authorHex}` === who) (log.session.settlesBatches(c.domain) ? hidden : withdrawn).add(c.factId)
   }
-  for (const { domain } of log.genesis.domains) {
+  for (const { domain } of domainsOf(log.genesis).records) {
     if (since <= log.session.startsAfter(domain)) await log.session.holdEarlier(domain)
     let after: { authorTimeMs: number; factId: string } | undefined
     for (;;) {

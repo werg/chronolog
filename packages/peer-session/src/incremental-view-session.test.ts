@@ -14,7 +14,6 @@ describe('views a device registers on its session', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'alice',
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
 
     const app = await LogApplicationSession.open({

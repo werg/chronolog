@@ -45,14 +45,13 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
   const people = [createLogIdentity(), createLogIdentity()] as const
   const genesis = await createLog(host, {
     creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: [...TOPICS] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: people[0], principalHex: people[1].id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: people[0], host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: people[0], host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
-  for (const topic of TOPICS) expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: [] })).ok).toBe(true)
+  for (const topic of TOPICS) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
   await setup.close()
 
   let answer: 'yes' | 'lost' | 'none' = 'yes'
@@ -105,8 +104,8 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
       } else if (s.kind === 'deliver') {
         // A write of its own it keeps back is not among them
         const { session } = apps[s.by]!
-        const facts = await given(session, 'app', session.peerItems('app').map(i => i.id))
-        for (const entry of facts) await handIn(host, genesis.logId, { domain: 'app', ...entry })
+        const facts = await given(session, '/', session.peerItems('/').map(i => i.id))
+        for (const entry of facts) await handIn(host, genesis.logId, { domain: '/', ...entry })
       } else {
         await apps[s.by]!.close()
         apps[s.by] = await open(s.by)

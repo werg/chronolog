@@ -339,7 +339,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   circle: record<Omit<CircleAssertion, 'relation'>>({
     circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
   }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
-  bind: record({ topics, domain: must('domain', domainOf), ...program, initialState: orNull('state', any), follows }),
+  bind: record({ topics, ...program, initialState: orNull('state', any), follows }),
   rebind: record({
     topics, ...program, initialState: may('state', any),
     from: must('from', record<{ readonly programHash: string; readonly revision: number }>({ programHash: must('program', hash), revision: must('revision', count()) })),

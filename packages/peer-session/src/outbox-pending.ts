@@ -2,6 +2,7 @@
  * Whether a session has outbox rows to deliver or to take back, and when. Every session asks after each
  * change; what delivers them (`outbox-courier.ts`) loads with the first row.
  */
+import { domainsOf } from './domain-records.js'
 import { blake3Sync, utf8 } from '@chronolog/canonical'
 import { parseOutboxReceiverKey } from '@chronolog/kernel'
 import type { LogApplicationSession } from './log-application.js'
@@ -50,7 +51,7 @@ export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCour
   let pendingCount = 0
   let ackCount = 0
 
-  for (const spec of app.genesis.domains) {
+  for (const spec of domainsOf(app.genesis).records) {
     const sourceDomain = spec.domain
     const sourceEngine = app.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue
@@ -61,7 +62,7 @@ export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCour
       if (rowsById.size === 0) continue
       const target = parseOutboxReceiverKey(receiverKey)
       if (target === null || target.logId !== undefined) continue
-      if (!app.genesis.domains.some(d => d.domain === target.domain)) continue
+      if (domainsOf(app.genesis).get(target.domain) === undefined) continue
       const targetEngine = app.session.getEngine(target.domain)
       const targetMarks = targetEngine.onceMarks()
       const targetSettled = wantAck ? app.session.settledEngine(target.domain) : undefined

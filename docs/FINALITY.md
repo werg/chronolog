@@ -688,11 +688,11 @@ or else at its next sync. Until there is one, a new device waits and says so (`H
 ## Policies
 
 Each domain's record binds a verifier and its policy (`DomainRecord.finality`, a `VerifierBinding`;
-so far only the anchor quorum: `{ verifier: 'anchor-quorum', policy }`). The genesis seeds each
-domain's binding and the authority domain's (`authorityFinality`), and an admin rotates one with a
+so far only the anchor quorum: `{ verifier: 'anchor-quorum', policy }`). The genesis has them in its
+`settings`, as the `order` of the topic a domain begins at and of `authority`, and an admin rotates one with a
 `domain_finality` authority fact, which `seal` with action `finality` can freeze
 ([sovereign domains](SOVEREIGN_DOMAINS.md)). `createLog`'s `finality` option is the policy of the
-authority domain and of every domain that names none of its own (`DomainOptions.finality`):
+root and of the authority. A topic in `settings` with an `order` has that one, and a domain without one has that of the nearest name above it:
 
 ```ts
 type SettlementPolicy =
@@ -1180,8 +1180,8 @@ need the hold rule, and the rest is local.
 | --- | --- |
 | `factStatus(domain, factId)` | `'provisional' \| 'accepted' \| 'final' \| 'refused' \| 'unknown'` |
 | `lasts(domain, factId)` | Whether its effect stays: it is final, or its domain settles each topic by itself and nothing it rests on is open |
-| `finality(domain)` | `{ policy, finalThroughMs, signers, waitingOn, refused, forks }`. `waitingOn` lists the signers whose votes would move the cut, `forks` the proofs that one lied |
-| `queryFinal(domain, topic, input)` | Query at the final cut. `cut.throughMs` is `F` |
+| `finality(name)` | Of the domain that `name` is in, by default the root's: `{ policy, finalThroughMs, signers, waitingOn, refused, forks }`. `waitingOn` lists the signers whose votes would move the cut, `forks` the proofs that one lied |
+| `queryFinal(topic, input)` | Query at the final cut. `cut.throughMs` is `F` |
 | `finalCommands(domain, { after, limit })` | Cursor `{ authorTimeMs, factId }` |
 | `votesOn(domain)` | The votes held on a domain |
 | `publishVotes()`, `nextVoteDueAt()` | Give the votes this device owes as a signer (also run on every sync and on peer facts), and when the next is due |
@@ -1198,7 +1198,7 @@ All of these say what the fold has worked out (`FoldedCut.decided`), never what 
 
 | Member | Meaning |
 | --- | --- |
-| `app.finality(domain?)` | `LogSession.finality` for a domain, by default the default domain |
+| `app.finality(name?)` | `LogSession.finality` for the domain that a name is in, by default the root's |
 | `app.whenFinal(domain?, { signal })` | Resolves once everything this device holds in the domain is final or refused, and shown so: in `finalCommands`, the final state and `finality`, with the change event given. A write of this device that came too late is waited for until it is in anew. What comes by itself is waited for: a connection, a slow answer, content or a key that is on its way, and `status` says what is waited for. Once five syncs in a row were answered and brought nothing, it rejects with `FOLD_INTERRUPTED` (`interruption` says why the fold stopped), `CONTENT_MISSING` (a program nobody has) or `KEY_MISSING` (`missing` names group and epoch); `LOG_GONE` at once. It can be asked again |
 | `operation.finalized()` | Resolves with the final outcome, or the refusal (`late` included): `rejectionCode`, and in `rejectionReason` what whoever refused it says beside it |
 | `inspect().status` | `'provisional' \| 'accepted' \| 'final' \| 'refused'`. One that its signers accepted stays `'provisional'` while the fold here has not got to it. One that was accepted here and is refused for good later, by the service or as late, turns `'refused'` with its reason in `materialized`: `operations.subscribe` gives that as its last value, also to whoever subscribes after a restart |

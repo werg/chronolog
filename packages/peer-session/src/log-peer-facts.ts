@@ -84,7 +84,8 @@ const BATCH_ITEMS = 256
 const BATCH_BYTES = 512 * 1024
 const MAX_WANT_IDS = 4096
 const MAX_PRESENCE_FRAMES = 512
-const MAX_DOMAIN_CHARS = 128
+/** `votes/` and a topic's name. */
+const MAX_DOMAIN_CHARS = 262
 /** Rounds one reconciliation runs at most; the next link open continues past it. */
 const MAX_ROUNDS = 64
 const FACT_ID = /^[0-9a-f]{64}$/u
@@ -140,7 +141,7 @@ const ITEM_SETS: readonly unknown[] = ['f', 'v'] satisfies ItemSet[]
 interface PeerSpan { readonly from: number; readonly need: number; readonly reach: number; readonly again?: true }
 /** Most domains a `seats` message names, and the length of a name. */
 const MAX_SEATS = 256
-const MAX_SEAT_CHARS = 128
+const MAX_SEAT_CHARS = MAX_DOMAIN_CHARS
 export type PeerFactMessage =
   /** The next `bytes` of a message too large to go in one, of `total` in all. Its parts follow each other with nothing between. */
   | { readonly t: 'part'; readonly total: number; readonly bytes: Uint8Array }

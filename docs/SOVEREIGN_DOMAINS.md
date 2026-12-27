@@ -27,17 +27,22 @@ proven equivalent to (a jet). It never adds a second semantics.
 
 ## 1. The domain declaration
 
-A domain is a record in the authority domain. The genesis states its first value:
+A domain is the root of the log, `/`, or a topic that has an order or readers of its own, with all topics below it down to the next one that has ([topics as a tree](TOPIC_TREE.md#which-domain-a-name-is-in)).
+It goes by the name of that topic. Nobody writes down which topics it has: their names say it. The genesis has the first settings, by topic:
 
 ```ts
-interface DomainRecord {
-  readonly domain: string
-  readonly topics: readonly string[]
-  readonly finality: VerifierBinding         // §3: also says how the domain is ordered (§2)
-  readonly privacy: DomainPrivacy            // §6
-  readonly uses: readonly string[]           // §4: the registry names the domain uses (default: every standard name)
+type Settings = Readonly<Record<string, TopicSettings>>   // '/' is always there, with an order; 'authority' has only an order
+
+interface TopicSettings {
+  readonly order?: VerifierBinding                      // §3: also says how the domain is ordered (§2)
+  readonly readers?: 'public' | { readonly group: string }   // §6
+  readonly authorTime?: 'shown' | 'sealed'              // §6
+  readonly limits?: { readonly fuel?: number }          // the most one command may use
+  readonly allows?: readonly string[]                   // §4: the registry names it may use (the root's default: every standard name)
 }
 ```
+
+What a topic leaves out is that of the nearest name above it with settings. Each device works out a `DomainRecord` from this (`domain`, `finality`, `privacy`, `factFuel`, `uses`), which is written down nowhere.
 
 **One public domain opens the log's rights to everybody**: who is on it, in which groups, under what names. They stay
 with the log's readers only where every domain is private ([authority model](AUTHORITY_MODEL.md) §11). So something
@@ -62,9 +67,8 @@ Where `finality` is sealed, no step changes the domain's either.
 
 The genesis keeps only what must exist before the first authority fact:
 - the creator;
-- the initial domain records;
-- the initial authority rule set (§5, a CAS ref);
-- the authority domain's own finality verifier binding.
+- the initial `settings`, the order of the authority domain among them;
+- the initial authority rule set (§5, a CAS ref).
 
 ## 2. Ordering lanes
 
@@ -266,7 +270,7 @@ A device that certifies the domain supplies the root:
 ```ts
 const app = session.attachAppState('ledger', async (at, format) => {   // at: { height, head, stateKey }
   if (at.height === 0) return EMPTY_STATE_ROOT
-  const r = await session.queryFinal('ledger', 'accounts', { root: true })
+  const r = await session.queryFinal('ledger/accounts', { root: true })
   return r.kind === 'final' && r.cut.sequence?.head === at.head ? r.value : null
 })
 ```
@@ -585,8 +589,6 @@ log can seal `authority_rules` to freeze its constitution.
 interface DomainPrivacy {
   readonly content: 'public' | { readonly group: string }  // a group: sealed under its ML-KEM-768 lockboxes
   readonly authorTime: 'shown' | 'sealed'                   // sealed: sync items carry time 0, entries seal the time
-  readonly author: 'shown' | 'pseudonym'                    // pseudonym: the epoch's hidden-sender pseudonyms
-  readonly hostView: 'store-and-relay' | 'opaque'           // what the hosting service may do with the data
 }
 ```
 
@@ -595,7 +597,7 @@ interface DomainPrivacy {
 | | Host / relays | Signers, sequencer, committee | Readers (key holders) |
 | --- | --- | --- | --- |
 | Public, time shown | entry, author, time | same | same |
-| Group, time shown | sealed entry, author or pseudonym, time | copy, time | what is inside |
+| Group, time shown | sealed entry, author, time | copy, time | what is inside |
 | Group, time sealed | sealed entry, pseudonym, no time | copy only (lists `null`) | what is inside, and the time |
 
 ### Ordering and finality with hidden times
@@ -611,7 +613,7 @@ interface DomainPrivacy {
   `finality(domain).sequence.waiting` is `{ kind: 'key' }`. A genesis cannot refuse this, because it
   does not say who will hold the key. A member that holds the sequencer's key works, also beside public
   domains with other verifiers in the same log. A blind orderer is not supported.
-- **What the lane shows of a private domain.** The domain record is public: name, topics, the
+- **What the lane shows of a private domain.** The settings are public: the topic's name, the
   certifying keys, timing and the group's label. A certificate shows the domain, height, `prev`,
   `atMs`, `authorityMs`, the roots of the programs and of the authority, how many facts it orders, their ids, the root of the
   application's state and its key's number if the policy asks for them, and who signed. A header without its ids shows the same, less the ids. Peers send it only to

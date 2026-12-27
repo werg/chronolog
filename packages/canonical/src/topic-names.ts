@@ -14,5 +14,25 @@ export function templateOf(topic: string): string | undefined {
   return parts.length > 1 && topic.length <= MADE_NAME_BYTES && parts.every(p => NAME_PART.test(p)) ? `${parts[0]!}${'/*'.repeat(parts.length - 1)}` : undefined
 }
 
+const TOPIC_NAME = /^(?!\/)[^\s\0]{1,256}(?<!\/)$/u, RESERVED = /^(?:authority|votes)(?:\/|$)/u
+/** Whether a topic can have the name `name`: its place in the tree, from the root on (docs/TOPIC_TREE.md). `authority` and `votes` are no topics, nor is anything below them. */
+export const isTopicName = (name: string): boolean => TOPIC_NAME.test(name) && name.isWellFormed() && !RESERVED.test(name)
+
 /** Whether a program can be bound to `name`: a topic, or a template (`account/*`), whose `*` stands for every part after the first. */
-export const isBindName = (name: string): boolean => name !== '' && (!isTemplate(name) || templateOf(name.replaceAll('*', '_')) === name)
+export const isBindName = (name: string): boolean => isTopicName(name) && (!isTemplate(name) || templateOf(name.replaceAll('*', '_')) === name)
+
+/** The topic at the root: the log itself, and the domain of every topic that no other name above it begins one for. */
+export const ROOT_TOPIC = '/'
+
+/**
+ * Which domain a name is in, given the names (but the root) that begin one: the nearest of them at or above it, else the root. The
+ * name of a domain is a name in it, those of the rules (`authority`) and of the votes on a domain (`votes/<domain>`) included.
+ */
+export const domainLookup = (begin: ReadonlySet<string>) => (name: string): string => {
+  if (name === 'authority' || name.startsWith('votes/')) return name
+  for (let at = begin.size > 0 ? name : ''; at !== ''; at = at.slice(0, Math.max(0, at.lastIndexOf('/')))) if (begin.has(at)) return at
+  return ROOT_TOPIC
+}
+
+/** A name as one part of a key: it holds no `/`, so no key of one domain begins with that of another. `decodeURIComponent` reads it. */
+export const nameInKey = (name: string): string => encodeURIComponent(name)

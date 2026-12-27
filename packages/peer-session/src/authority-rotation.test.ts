@@ -28,13 +28,12 @@ const guest = () => admitAs(createLogIdentity().publicKeyHex, 'writer')
 async function log(old: readonly Identity[], young: readonly Identity[]) {
   const clock = { t: 1_000_000 }, owner = createLogIdentity()
   const { genesis, entries: facts } = buildLogGenesis({
-    creator: owner, createdAtMs: clock.t, finality: policyOf(old), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
-    initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
+    creator: owner, createdAtMs: clock.t, finality: policyOf(old), initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
   })
   const open = (identity: Identity, store?: MemoryBytesStore) => {
     const session = new LogSession({
-      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
-      initialBindings: [{ domain: 'd', topic: 'list', programHash: LIST.hash, initialState: [] }], ...(store !== undefined ? { store } : {}),
+      logId: genesis.logId, genesis, identity, programs: [LIST], now: () => clock.t,
+      initialBindings: [{ topic: 'list', programHash: LIST.hash, initialState: [] }], ...(store !== undefined ? { store } : {}),
     })
     // As a link does before it gives votes or a checkpoint
     session.passKeys([owner, ...old, ...young].map(({ publicKey }) => [KEY_SCHEME, publicKey]))
@@ -172,10 +171,9 @@ it('through a service that only stores and relays: the replaced signers\' closin
   const clock = { t: 1_000_000 }, owner = createLogIdentity(), old = people(4), young = people(4)
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
   const genesis = await createLog(service, {
-    creator: owner, createdAtMs: clock.t, finality: policyOf(old), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
-    initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
+    creator: owner, createdAtMs: clock.t, finality: policyOf(old), initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
   })
-  const open = (identity: Identity) => new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, host: service, now: () => clock.t })
+  const open = (identity: Identity) => new LogSession({ logId: genesis.logId, genesis, identity, host: service, now: () => clock.t })
   const own = open(owner), olds = old.map(open), youngs = young.map(open)
   const round = async (sessions: readonly LogSession[]) => {
     clock.t += SLACK + 10
@@ -200,10 +198,9 @@ it('a service that is the notary closes its segment and hands over; one named by
     const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const from = starts ? notary : device, to = starts ? device : notary
     const genesis = await createLog(service, {
-      creator: owner, createdAtMs: clock.t, finality: policyOf([from]), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
-      initialAuthority: admitAs(device.publicKeyHex, 'writer'),
+      creator: owner, createdAtMs: clock.t, finality: policyOf([from]), initialAuthority: admitAs(device.publicKeyHex, 'writer'),
     })
-    const [own, signer] = [owner, device].map(identity => new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, host: service, now: () => clock.t }))
+    const [own, signer] = [owner, device].map(identity => new LogSession({ logId: genesis.logId, genesis, identity, host: service, now: () => clock.t }))
     const round = async () => {
       clock.t += SLACK + 10
       for (let i = 0; i < 3; i++) {
@@ -230,32 +227,32 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
   await round([own, ...olds, ...youngs])
   clock.t += 5
   // The application domain changes signers at the same time: its first segment is as gone as the authority's
-  expect(await own.submitAuthority([...rotation(young), { relation: 'domain_finality', domain: 'd', verifier: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
+  expect(await own.submitAuthority([...rotation(young), { relation: 'domain_finality', domain: '/', verifier: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
   for (let i = 0; i < 3; i++) await round([own, ...olds, ...youngs])
-  await own.authorCommand({ domain: 'd', topic: 'list', command: 'add', input: 'x' })
+  await own.authorCommand({ topic: 'list', command: 'add', input: 'x' })
   for (let i = 0; i < 2; i++) await round([own, ...youngs])
   const candidates = [], joiner = open(createLogIdentity())
-  for (const domain of ['authority', 'd']) {
+  for (const domain of ['authority', '/']) {
     const bundle = (await own.exportCheckpoint(domain))!
     candidates.push(handedOver(joiner, (await own.signCheckpoint(bundle.base))!, bundle))
   }
-  expect(await joiner.installCheckpoints(candidates)).toEqual({ installed: ['authority', 'd'], refused: [] })
+  expect(await joiner.installCheckpoints(candidates)).toEqual({ installed: ['authority', '/'], refused: [] })
   expect(joiner.heldEntries('authority')).toHaveLength(0)
   const cut = through(joiner)
   expect(cut).toBe(through(own))
   const later = clock.t += 10
   const written = await own.submitAuthority(guest()) as { factId: string }
-  const { factId } = await own.authorCommand({ domain: 'd', topic: 'list', command: 'add', input: 'y' })
+  const { factId } = await own.authorCommand({ topic: 'list', command: 'add', input: 'y' })
   for (let i = 0; i < 2; i++) {
     await round([own, ...youngs])
     // Only what lies past the checkpoint is sent to it: nothing the old signer signed
-    for (const domain of ['authority', 'd']) {
+    for (const domain of ['authority', '/']) {
       await give(joiner, domain, own.heldEntries(domain)!.filter(f => f.said.head.at! > cut))
       await joiner.ingestPeerVotes(domain, votesOf(own, domain, v => youngs.some(y => y.identity.id === bytesToHex(v.head.by))))
     }
   }
   expect(through(joiner)).toBeGreaterThanOrEqual(later)
-  expect([joiner.factStatus('authority', written.factId), joiner.factStatus('d', factId)]).toEqual(['final', 'final'])
+  expect([joiner.factStatus('authority', written.factId), joiner.factStatus('/', factId)]).toEqual(['final', 'final'])
 })
 
 it('who has the genesis alone follows a rotation: the replaced signers close nothing past it, unless a quorum of them hides it', async () => {
@@ -264,7 +261,7 @@ it('who has the genesis alone follows a rotation: the replaced signers close not
   await round(all)
   const before = own.heldEntries('authority')!
   const at = clock.t += 5
-  expect(await own.submitAuthority([...rotation(young), { relation: 'domain_finality', domain: 'd', verifier: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
+  expect(await own.submitAuthority([...rotation(young), { relation: 'domain_finality', domain: '/', verifier: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
   for (let i = 0; i < 3; i++) await round(all)
   clock.t += 5
   await own.submitAuthority(guest())
@@ -310,10 +307,9 @@ it('a late rotation through a service that is the notary is refused by every dev
   const clock = { t: 1_700_000_000_000 }, owner = createLogIdentity(), notary = createLogIdentity(), young = createLogIdentity()
   const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
   const genesis = await createLog(service, {
-    creator: owner, createdAtMs: clock.t, finality: policyOf([notary]), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
-    initialAuthority: admitAs(young.publicKeyHex, 'writer'),
+    creator: owner, createdAtMs: clock.t, finality: policyOf([notary]), initialAuthority: admitAs(young.publicKeyHex, 'writer'),
   })
-  const open = (identity: Identity) => new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, host: service, now: () => clock.t })
+  const open = (identity: Identity) => new LogSession({ logId: genesis.logId, genesis, identity, host: service, now: () => clock.t })
   const own = open(owner), named = open(young), away = open(owner)
   const round = async (...sessions: readonly LogSession[]) => {
     clock.t += SLACK + 10

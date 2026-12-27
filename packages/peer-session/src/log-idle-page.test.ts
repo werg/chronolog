@@ -81,12 +81,12 @@ describe('an idle page', () => {
     const { store, calls: storeCalls } = countingStore()
     const service = new LogService({ identity: createLogIdentity(), store, now: () => Date.now() })
     const identities = Array.from({ length: MEMBERS }, () => createLogIdentity())
-    const genesis = await createLog(service, { creator: identities[0]!, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const genesis = await createLog(service, { creator: identities[0]! })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)
     for (let i = 1; i < MEMBERS; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.id, role: 'writer' })
     // Load the modules a session uses in real time, before the simulated clock starts
     const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -163,12 +163,12 @@ describe('an idle page', () => {
   it('a member no link reaches syncs for a change notice only when it names an entry the member does not hold', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), member = createLogIdentity()
-    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const genesis = await createLog(service, { creator: owner })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)
     await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer' })
     // The service's notices are kept here and handed to the member by the test, one at a time
     const notices: RelayedSignal[] = []
@@ -195,7 +195,7 @@ describe('an idle page', () => {
       await sleep(300)
       expect(pulls()).toBe(before)
       // A notice naming an entry it does not hold: it syncs
-      watcher!.push([{ ...own.at(-1)!, payload: { ...(own.at(-1)!.payload as object), entries: [noticeTag(genesis.logId, 'feed', 'f'.repeat(64))] } }])
+      watcher!.push([{ ...own.at(-1)!, payload: { ...(own.at(-1)!.payload as object), entries: [noticeTag(genesis.logId, '/', 'f'.repeat(64))] } }])
       for (let i = 0; i < 100 && pulls() === before; i++) await sleep(20)
       expect(pulls()).toBeGreaterThan(before)
     } finally {

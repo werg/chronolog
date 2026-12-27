@@ -38,7 +38,6 @@ describe('@chronolog/kernel fold, fuel, Negentropy', () => {
     const engine = new DomainFoldEngine({
       domain: 'default',
       label: 'public',
-      topics: ['notes'],
       logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
@@ -63,12 +62,12 @@ describe('@chronolog/kernel fold, fuel, Negentropy', () => {
     const crossFact = entryBy(alice.seed, 500, { commands: [{ topic: 'notes', command: 'add', input: { v: 'x' } }, { topic: 'ledger', command: 'pay', input: { amt: 1 } }] })
     const before = engine.exportState()
     const crossed = await engine.fold([{ entry: crossFact, authority: oracle, authorityPosition: 3 }])
-    expect(crossed.map(o => o.reason)).toEqual(['ATOMIC_FACT_ROLLED_BACK', 'UNKNOWN_TOPIC_IN_DOMAIN:ledger'])
+    expect(crossed.map(o => o.reason)).toEqual(['ATOMIC_FACT_ROLLED_BACK', 'TOPIC_UNBOUND_AT_TIME:ledger'])
     expect(engine.exportState()).toEqual(before)
   })
 
   it('refuses a program whose hash is none, before anything names it', () => {
-    const engine = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['notes'], logId: LOG_ID })
+    const engine = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
     for (const hash of ['notes/v1', 'n'.repeat(64), 'A'.repeat(64), 'a'.repeat(63)]) expect(() => { engine.registerProgram({ hash, reduce: state => ({ state }) }) }, hash).toThrow('PROGRAM_HASH_INVALID')
   })
 })

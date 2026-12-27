@@ -1,5 +1,6 @@
 /** Decides about `setReducer` (docs/TOPIC_TREE.md). Loaded with the first one: most pages never see any. */
 import { encodeKernelCbor, type OwnTopic, type ReducerAsked, type ReducerDecision } from '@chronolog/kernel'
+import { isTemplate, isTopicName } from '@chronolog/canonical'
 import { isBindConfig } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
@@ -33,7 +34,7 @@ export interface SetReducerInput {
 /** What is kept of an introduced reducer: its program and the interpreter that its name stood for. */
 export interface KeptProgram extends ReducerProgram { readonly interpreterRef: string }
 
-const NAME = /^[^\s\0*]{1,256}$/u, CAS = /^cas:sha256-[0-9a-f]{64}$/u, OWNER = /^(?:pid:[0-9a-f]{64}|acct:[^\s\0]{1,256})$/u, HASH = /^[0-9a-f]{64}$/u
+const CAS = /^cas:sha256-[0-9a-f]{64}$/u, OWNER = /^(?:pid:[0-9a-f]{64}|acct:[^\s\0]{1,256})$/u, HASH = /^[0-9a-f]{64}$/u
 /** The most bytes that stand beside a topic: every device keeps them for each. A program's code lies in content. */
 const MAX_PROGRAM_BYTES = 64 * 1024
 const isRecord = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -68,9 +69,9 @@ const takesUnknown = ({ topic, has }: ReducerAsked, config: unknown): boolean =>
 
 export function decide(asked: ReducerAsked): ReducerDecision {
   const { topic, domain, author, account, position, authority, was, above } = asked, input = readInput(asked.input)
-  if (input === null || !NAME.test(topic)) return { refused: 'REDUCER_MALFORMED' }
-  // What the log bound by its authority changes there alone
-  if (authority.reservedTopic?.(topic, position) === true) return { refused: 'REDUCER_IS_THE_LOGS' }
+  if (input === null || !isTopicName(topic) || isTemplate(topic)) return { refused: 'REDUCER_MALFORMED' }
+  // What the log bound by its authority changes there alone, and no name is in two domains
+  if (authority.reservedTopic?.(topic, domain, position) === true) return { refused: 'REDUCER_IS_THE_LOGS' }
   const who = authority.introduces?.(author, account, topic, domain, position)
   if (who === undefined) return { refused: 'REDUCER_UNAUTHORIZED' }
   const mine = (own: OwnTopic): boolean => who.holds && ((who.trusted && own.owner === who.owner) || own.with === who.key || own.owner === who.key)

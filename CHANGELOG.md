@@ -49,10 +49,19 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - A process that is kept in memory after steps that saved none goes on where the image they were made again from is gone: another session in the same thread, or one's own store after a cleanup. Its log waited for content that nobody has.
 - **Proofs of process runs wait for the next release.** The rules of metering changed, and the pinned provers and verifiers are still those of the old ones: a proof of a run (RISC Zero or SP1) can't be made or checked with
   this version, nor can what relies on a sealed proof (`private-state`, `run-axioms`, `kept-code`, `root-follows`, `private-history`). Running programs and logs without proofs is as before. A run that watches files can't be proved yet.
+- **Breaking: topics are one tree, and a topic's name says which domain it is in** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#which-domain-a-name-is-in)).
+  - A genesis has `settings` by topic (`order`, `readers`, `authorTime`, `limits`, `allows`) in place of `domains` with their lists of topics, `authorityFinality` and `signals`. The root is `/`. A topic with an `order` or `readers` begins
+    a domain, which goes by its name. `isDefaultDomain`, `domainRefs`, `privacy.author`, `privacy.hostView` and `privacy.disclosure` are gone. `createLog({ creator })` alone makes a log with one public domain.
+  - No call takes a domain beside a topic: `query(topic, input)`, `authorCommand({ topic, … })`, `bindTopic({ topic, … })`, `setReducer`, `sqlJoin({ alias: topic })` and all others. What is about a domain takes any name in it, by default the root
+    (`finality(name)`). `domainOf(name)` says which domain it is. The topics of one binding are in one domain.
+  - A name can be introduced only in its own domain, so there are no two topics of one name. A write to a topic that nothing is bound to is refused with `UNKNOWN_TOPIC`; a device that hasn't read the log's rules yet writes, and the write waits for them.
+  - A batch program can stand below a name: `batchConfig(own, limits, 'bank')`. It keeps the short names that its bytes give ([BATCH_PROGRAMS.md](docs/BATCH_PROGRAMS.md#in-a-log)).
+  - Live signals go to the readers of the root.
 - **Breaking:** the protocol's number is 5.
 
 ### On-log modules
 
+- `chronolog/votes` release 2: a voice stands at `decision/<vote>/<part>`, below the decision that it is about, so both are in one domain.
 - `chronolog/vfs` release 10: the query `changed` ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#a-long-running-job)).
 - `chronolog/proc-tree` release 14: `watching` in a process's record, and `step { wake: 'drive' }`, which needs no fence ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#a-long-running-job)).
 - `chronolog/proc-tree` release 13: `exchanges` in a process's record, and `deliver { kind: 'http', incarnation, answers }` for them ([PROC_HTTP.md](docs/PROC_HTTP.md#delivering)).

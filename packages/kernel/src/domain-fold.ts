@@ -582,7 +582,7 @@ export interface ShownMay {
   /** Signers of the source whose word counts here no more. */
   readonly barred: readonly string[]
   /** Same-log signer context for sibling-domain `shown` (`of: ['self', domain]`), avoiding `source/<name>` mutations. */
-  readonly selfSigners?: { readonly log: Uint8Array; readonly signers: unknown; readonly allowedDomains?: readonly string[] } | null
+  readonly selfSigners?: { readonly log: Uint8Array; readonly signers: unknown } | null
   /** Pinned ZK proof verifier callback (`proof: ['zk', verifier, statement, stark, ...]`). */
   readonly verifyZk?: (verifier: string, statement: Uint8Array, stark: Uint8Array) => boolean | 'unlisted' | 'not-loaded'
 }
@@ -642,8 +642,10 @@ export interface Ballot {
 }
 
 export interface AuthorityOracle {
-  /** Whether a binding or the genesis names it exactly, in any domain: then no template makes it. */
-  reservedTopic?(name: string, position: number): boolean
+  /** This device hasn't read the log's rules yet: a name that nothing is bound to here may be a topic. */
+  readonly unread?: true
+  /** Whether a binding or the genesis's settings name it exactly, or it is a name of another domain than `domain`: then no template makes it there, and nobody introduces it. */
+  reservedTopic?(name: string, domain: string, position: number): boolean
   /**
    * What `author` may do with the reducer of `topic` in `domain` at `position`: whether they hold `introduce` there, whether the log leaves that name
    * free, whether they may replace anybody's (`bind`), and whom what they introduce belongs to. `trusted`: the key speaks for all of that person.
@@ -656,7 +658,7 @@ export interface AuthorityOracle {
   /** The rule by which `domain` goes by another log under this name, as the log's authority says it. Null: it doesn't. Undefined where nothing of the authority is known yet. */
   source?(domain: string, name: string, position: number): unknown
   /** This log's own signer context at `position`, for sibling-domain `shown` (`of: ['self', domain]`). */
-  selfSigners?(position: number, readingDomain?: string): { readonly log: Uint8Array; readonly signers: unknown; readonly allowedDomains?: readonly string[] } | null
+  selfSigners?(position: number): { readonly log: Uint8Array; readonly signers: unknown } | null
   /** Verify a pinned ZK STARK proof named in `domain`'s `proof` registry at `position`. */
   verifyZk?(domain: string, verifier: string, statement: Uint8Array, stark: Uint8Array, position: number): boolean | 'unlisted' | 'not-loaded'
   fuelBudget(
@@ -1125,7 +1127,6 @@ export class DomainFoldEngine {
   constructor(options: {
     readonly domain: string
     readonly label: FactLabel
-    readonly topics: Iterable<string>
     readonly logId: string
     readonly familyRootLogId?: string
     readonly costSchedule?: CostSchedule
@@ -1138,7 +1139,6 @@ export class DomainFoldEngine {
   }) {
     this.domain = options.domain
     this.label = options.label
-    this.#at = { ...this.#at, topics: new SharedSet(options.topics) }
     this.logId = options.logId
     this.familyRootLogId = options.familyRootLogId
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
@@ -1422,11 +1422,8 @@ export class DomainFoldEngine {
 
   /** Go on from `rows` (its programs must be registered by the caller). */
   start(rows: DomainRows): void {
-    // What the domain names and nothing is bound to stands in no state
-    const named = this.#at.topics
     this.#clear()
     this.#at = copyRows(rows)
-    for (const topic of named) this.#at.topics.add(topic)
     this.broughtTo = undefined
     this.followed = new Map()
   }
@@ -1758,7 +1755,7 @@ export class DomainFoldEngine {
       const may = needsMay ? {
         early: false,
         barred: [],
-        ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition, this.domain) ?? null } : {}),
+        ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition) ?? null } : {}),
         ...(isZkShownProof(shown.proof) && row.authority.verifyZk !== undefined ? { verifyZk: (v: string, st: Uint8Array, sk: Uint8Array) => row.authority.verifyZk!(this.domain, v, st, sk, row.authorityPosition) } : {}),
       } : undefined
       const taken = this.#shown!.take(shown, this.#sourceFor(row, shown, held), clockOf(row), may)
@@ -2294,7 +2291,7 @@ export class DomainFoldEngine {
             const may = needsMay ? {
               early: false,
               barred: [],
-              ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition, this.domain) ?? null } : {}),
+              ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition) ?? null } : {}),
               ...(isZkShownProof(shown.proof) && row.authority.verifyZk !== undefined ? { verifyZk: (v: string, st: Uint8Array, sk: Uint8Array) => row.authority.verifyZk!(this.domain, v, st, sk, row.authorityPosition) } : {}),
             } : undefined
             const taken = this.#shown.take(shown, this.#sourceFor(row, shown, held), clockOf(row), may)
@@ -2318,16 +2315,20 @@ export class DomainFoldEngine {
         const there = (topic: string): boolean => this.hasTopic(topic) || stagedDynamicTopics.has(topic)
         /** Why `command` can't write `topic`, or null. Its first use makes a topic of a template, empty, which stays only if the fact is accepted. */
         const openTopic = (topic: string, command: string): string | null => {
-          if (there(topic)) return null
-          const template = templateOf(topic), hash = template === undefined ? undefined : this.#at.programs.get(template)
+          const here = there(topic), template = here || this.#boundSince.has(topic) ? undefined : templateOf(topic), since = stagedBindings.has(topic) ? undefined : this.#boundSince.get(template ?? topic)
+          // Whether this device knows of a later binding or of none, it says the same
+          if (since !== undefined && placeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${topic}`
+          if (here) return null
           if (template !== undefined) note(programKey(template))
-          if (hash === undefined) return `UNKNOWN_TOPIC_IN_DOMAIN:${topic}`
+          const hash = template === undefined ? undefined : this.#at.programs.get(template)
+          if (hash === undefined && since === undefined && row.authority.unread !== true) return `TOPIC_UNBOUND_AT_TIME:${topic}`
+          // The log bound it, or may have, and this device has no program for it
+          if (hash === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@unbound` })
           const program = this.#programs.get(hash)
-          if (this.#batches.has(hash)) return `UNKNOWN_TOPIC_IN_DOMAIN:${topic}`
+          if (this.#batches.has(hash)) return `TOPIC_UNBOUND_AT_TIME:${topic}`
           // The log bound it: a device that does not have the program cannot decide
           if (program === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${template!}@${hash}` })
-          if (program.instanceCommands?.includes(command) !== true || row.authority.reservedTopic?.(topic, row.authorityPosition) === true ||
-            placeOf(row) < (this.#boundSince.get(template!) ?? 0)) return `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${topic}`
+          if (program.instanceCommands?.includes(command) !== true || row.authority.reservedTopic?.(topic, this.domain, row.authorityPosition) === true) return `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${topic}`
           stagedDynamicTopics.add(topic)
           stagedBindings.set(topic, hash)
           stagedState.set(topic, {})
@@ -2514,8 +2515,6 @@ export class DomainFoldEngine {
             // The log binds the topic only after the command's place: every replica answers
             // the same (the live fold holding the binding, the settled fold not yet), so the
             // command is refused and the fold goes on
-            const since = stagedBindings.has(topic) ? undefined : this.#boundSince.get(topic)
-            if (since !== undefined && placeOf(row) < since) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${topic}`)
             const prog = progHash ? await this.#programOf(progHash, getOwn(topic)) : undefined
             // The log bound the topic to this program: a device that does not have it cannot decide
             if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${progHash ?? 'unbound'}` })
@@ -2864,7 +2863,6 @@ export class DomainFoldEngine {
     const copy = new DomainFoldEngine({
       domain: this.domain,
       label: this.label,
-      topics: [],
       logId: this.logId,
       ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,

@@ -188,7 +188,7 @@ export function askedOf<View extends LogReadView>(live: View): { readonly view: 
     },
     topicSource: (topic: string) => { const source = live.topicSource(topic); if (source === null) without.add(topic); return source },
     readEvents: (options?: LogReadEventsOptions) => { answerable = false; return live.readEvents(options) },
-    evidenceForDomain: (domain: string) => { answerable = false; return live.evidenceForDomain(domain) },
+    evidenceForDomain: (name?: string) => { answerable = false; return live.evidenceForDomain(name) },
     can: (capability: string, principalHex?: string) => { answerable = false; return live.can(capability, principalHex) },
   }
   return { view, asked: () => answerable && questions.size > 0 ? { questions: [...questions.values()], without: [...without] } : null }

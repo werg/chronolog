@@ -25,7 +25,6 @@ import { bindingProgramHash } from './named-bytes.js'
 import { writeStatement } from './authority-relations.js'
 import { DEFAULT_DOMAIN_PRIVACY, GENESIS_POSITION, MAX_FACT_FUEL, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
-import { logSignalDomain } from './log-signals.js'
 import { authorityGenesisOf, finalityOf } from './log-session-genesis.js'
 import { genesisLogId } from './genesis-parts.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
@@ -46,17 +45,14 @@ import { sequencerPolicy } from './settled-sequence.js'
 const T0 = 1_000_000
 const owner = createLogIdentity()
 const writer = createLogIdentity()
-const SEALED: DomainPrivacy = { ...DEFAULT_DOMAIN_PRIVACY, authorTime: 'sealed', author: 'pseudonym' }
+const SEALED: DomainPrivacy = { ...DEFAULT_DOMAIN_PRIVACY, authorTime: 'sealed' }
 const NOTARY: VerifierBinding = { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex, { quietMs: 10, intervalMs: 0 }) }
 
 function genesisOf(): DomainLogGenesis {
   return buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner),
     createdAtMs: T0,
-    domains: [
-      { domain: 'notes', topics: ['list'], isDefaultDomain: true },
-      { domain: 'team', topics: ['chat'], privacy: { content: { group: 'ab'.repeat(32) } } },
-    ],
+    settings: { chat: { readers: { group: 'ab'.repeat(32) } } },
   }).genesis
 }
 
@@ -102,14 +98,14 @@ const hookWasm = new Uint8Array([
 const RULES_SOURCE = `${STANDARD_AUTHORITY_RULES}\n// a custom rule set\n`
 
 describe('genesis', () => {
-  it('states domain records, the authority finality and the rule set, and round-trips through its id and the wire', () => {
+  it('states the settings and the rule set, and round-trips through its id and the wire', () => {
     const genesis = genesisOf()
     expect(genesisLogId(genesis)).toBe(genesis.logId)
     const back = decodeLogWire(encodeLogWire(genesis)) as DomainLogGenesis
     expect(back).toEqual(genesis)
     expect(genesisLogId(back)).toBe(genesis.logId)
-    // Any field changes the id: a domain's privacy, its finality, the rule set, the grants
-    const sealed = { ...back, domains: [{ ...back.domains[0]!, privacy: SEALED }, back.domains[1]!] }
+    // Any field changes the id: what a topic sets, the rule set, the grants
+    const sealed = { ...back, settings: { ...back.settings, '/': { ...back.settings['/']!, authorTime: 'sealed' as const } } }
     expect(genesisLogId(sealed)).not.toBe(genesis.logId)
     expect(genesisLogId({ ...back, authorityRules: programRef(utf8(RULES_SOURCE)) })).not.toBe(genesis.logId)
     expect(genesisLogId({ ...back, grants: [] })).not.toBe(genesis.logId)
@@ -117,41 +113,36 @@ describe('genesis', () => {
 
   it('refuses a field it does not know, an invalid fact fuel and a malformed privacy, at creation and in the genesis check', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const base = { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'app', topics: ['t'], isDefaultDomain: true }] }
-    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'settled-sequence' } as never] })).rejects.toThrow('OPTION_UNKNOWN')
+    const base = { creator: owner, creatorAccountId: 'owner' }
+    await expect(createLog(service, { ...base, settings: { '/': { lane: 'settled-sequence' } as never } })).rejects.toThrow('OPTION_UNKNOWN')
     for (const factFuel of [0, -5, 1.5, MAX_FACT_FUEL + 1]) {
-      await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], factFuel }] })).rejects.toThrow('DOMAIN_FACT_FUEL_INVALID')
+      await expect(createLog(service, { ...base, settings: { '/': { limits: { fuel: factFuel } } } })).rejects.toThrow('SETTINGS_INVALID: /: limits.fuel')
     }
-    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], privacy: { content: { group: 'team' } } }] })).rejects.toThrow('DOMAIN_PRIVACY_INVALID')
-    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], factFuel: MAX_FACT_FUEL }] })).resolves.toHaveProperty('logId')
+    await expect(createLog(service, { ...base, settings: { '/': { readers: { group: 'team' } } } })).rejects.toThrow('SETTINGS_INVALID: /: readers are')
+    await expect(createLog(service, { ...base, settings: { '/': { limits: { fuel: MAX_FACT_FUEL } } } })).resolves.toHaveProperty('logId')
     // A genesis built by hand (its id recomputed) is checked again when a service opens it
     const { genesis } = buildLogGenesis({ ...base, createdAtMs: Date.now() })
-    const forge = (domain: object): DomainLogGenesis => {
-      const body = { ...genesis, seed: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), domains: [{ ...genesis.domains[0]!, ...domain }] }
+    const forge = (root: object, more: object = {}): DomainLogGenesis => {
+      const body = { ...genesis, seed: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), settings: { ...genesis.settings, '/': { ...genesis.settings['/']!, ...root }, ...more } }
       return { ...body, logId: genesisLogId(body) }
     }
-    await expect(service.openLog({ genesis: forge({ lane: 'settled-sequence' }) })).rejects.toThrow('DOMAIN_RECORD_INVALID')
-    await expect(service.openLog({ genesis: forge({ factFuel: MAX_FACT_FUEL + 1 }) })).rejects.toThrow('DOMAIN_FACT_FUEL_INVALID')
+    await expect(service.openLog({ genesis: forge({ lane: 'settled-sequence' }) })).rejects.toThrow('SETTINGS_INVALID: /: malformed settings')
+    await expect(service.openLog({ genesis: forge({ limits: { fuel: MAX_FACT_FUEL + 1 } }) })).rejects.toThrow('SETTINGS_INVALID: /: limits.fuel')
     // A verifier the standard registry does not name, or one the domain does not list
-    await expect(service.openLog({ genesis: forge({ finality: { verifier: 'bft-qc', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
-    await expect(service.openLog({ genesis: forge({ finality: { verifier: 'risc0', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
-    await expect(service.openLog({ genesis: forge({ uses: ['risc0'] }) })).rejects.toThrow('REGISTRY_NAME_UNLISTED')
-    await expect(service.openLog({ genesis: forge({ finality: { verifier: 'Bad Name', policy: 'none' } }) })).rejects.toThrow('DOMAIN_FINALITY_INVALID')
+    await expect(service.openLog({ genesis: forge({ order: { verifier: 'bft-qc', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
+    await expect(service.openLog({ genesis: forge({ order: { verifier: 'risc0', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
+    await expect(service.openLog({ genesis: forge({ allows: ['risc0'] }) })).rejects.toThrow('REGISTRY_NAME_UNLISTED')
+    await expect(service.openLog({ genesis: forge({ order: { verifier: 'Bad Name', policy: 'none' } }) })).rejects.toThrow('SETTINGS_INVALID: /: unknown verifier')
     const unknownRules = { ...genesis, authorityRules: programRef(utf8(RULES_SOURCE)) }
     await expect(service.openLog({ genesis: { ...unknownRules, logId: genesisLogId(unknownRules) } })).rejects.toThrow('AUTHORITY_RULES_UNKNOWN')
+    // The root says what it allows, and it and the rules who orders: without that there is no id
+    await expect(service.openLog({ genesis: forge({ allows: undefined }) })).rejects.toThrow('SETTINGS_INVALID: /: the root says what it allows')
+    for (const name of ['/', 'authority']) await expect(service.openLog({ genesis: { ...genesis, settings: { ...genesis.settings, [name]: { allows: [...STANDARD_USES] } } } })).rejects.toThrow('GENESIS_INVALID')
+    for (const [name, own] of [['notes', {}], ['notes', { authorTime: 'sealed' }], ['authority', { ...genesis.settings['authority'], readers: 'public' }]] as const) {
+      await expect(service.openLog({ genesis: forge({}, { [name]: own }) })).rejects.toThrow(`SETTINGS_INVALID: ${name}`)
+    }
+    await expect(service.openLog({ genesis: forge({}, { notes: { readers: 'public' } }) })).resolves.toHaveProperty('logId')
     await expect(service.openLog({ genesis: forge({}) })).resolves.toHaveProperty('logId')
-  })
-
-  it('names the domain its signals go by, one of its own, and a hand-built genesis that names none is refused', async () => {
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const domains = [{ domain: 'a', topics: ['x'] }, { domain: 'b', topics: ['y'], isDefaultDomain: true }, { domain: 'c', topics: ['z'], privacy: { content: { group: 'a'.repeat(64) } } }]
-    const made = (signals?: string) => buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: 1000, domains, ...(signals !== undefined ? { signals } : {}) }).genesis
-    expect(made().signals).toBe('b')
-    expect(logSignalDomain(made('c'))).toMatchObject({ domain: 'c' })
-    for (const signals of ['nope', 'authority', '']) expect(() => made(signals)).toThrow('GENESIS_SIGNALS_INVALID')
-    const body = { ...made(), signals: 'nope' }, genesis = { ...body, logId: genesisLogId(body) }
-    await expect(service.openLog({ genesis })).rejects.toThrow('GENESIS_SIGNALS_INVALID')
-    expect(() => new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains })).toThrow('GENESIS_INVALID')
   })
 })
 
@@ -159,18 +150,18 @@ describe('domain relations', () => {
   it('domain_privacy: an admin rotates it from the next author time; a writer, a sealed domain, an unknown domain and a malformed record are refused', () => {
     const { apply, applyChanged } = authority()
     const t = T0 + 500
-    const regs = ok(apply(owner, t, [{ relation: 'domain_privacy', domain: 'notes', privacy: SEALED }]))
-    expect(regs.domainPrivacy.get('notes')).toEqual([{ from: GENESIS_POSITION, privacy: DEFAULT_DOMAIN_PRIVACY }, { from: t + 1, privacy: SEALED }])
-    expect(refused(apply(writer, t, [{ relation: 'domain_privacy', domain: 'notes', privacy: SEALED }]))).toBe('AUTHORITY_UNAUTHORIZED')
-    const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'privacy', resource: 'notes' }]))
-    expect(refused(apply(owner, t + 1, [{ relation: 'domain_privacy', domain: 'notes', privacy: SEALED }], sealed))).toBe('AUTHORITY_SEALED')
+    const regs = ok(apply(owner, t, [{ relation: 'domain_privacy', domain: '/', privacy: SEALED }]))
+    expect(regs.domainPrivacy.get('/')).toEqual([{ from: GENESIS_POSITION, privacy: DEFAULT_DOMAIN_PRIVACY }, { from: t + 1, privacy: SEALED }])
+    expect(refused(apply(writer, t, [{ relation: 'domain_privacy', domain: '/', privacy: SEALED }]))).toBe('AUTHORITY_UNAUTHORIZED')
+    const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'privacy', resource: '/' }]))
+    expect(refused(apply(owner, t + 1, [{ relation: 'domain_privacy', domain: '/', privacy: SEALED }], sealed))).toBe('AUTHORITY_SEALED')
     // The seal is the domain's: another domain stays open
-    expect(refused(apply(owner, t + 1, [{ relation: 'domain_privacy', domain: 'team', privacy: { ...SEALED, content: { group: 'ab'.repeat(32) } } }], sealed))).toBe('ok')
+    expect(refused(apply(owner, t + 1, [{ relation: 'domain_privacy', domain: 'chat', privacy: { ...SEALED, content: { group: 'ab'.repeat(32) } } }], sealed))).toBe('ok')
     expect(refused(apply(owner, t, [{ relation: 'domain_privacy', domain: 'nope', privacy: SEALED }]))).toBe('AUTHORITY_UNKNOWN_DOMAIN')
     expect(refused(apply(owner, t, [{ relation: 'domain_privacy', domain: 'authority', privacy: SEALED }]))).toBe('AUTHORITY_MALFORMED')
-    const privacy: AuthorityAssertion = { relation: 'domain_privacy', domain: 'notes', privacy: SEALED }
+    const privacy: AuthorityAssertion = { relation: 'domain_privacy', domain: '/', privacy: SEALED }
     expect(applyChanged(privacy, t, {})).toBe('ok')
-    for (const bad of [{ ...SEALED, authorTime: 'hidden' }, { ...SEALED, extra: 1 }, { ...SEALED, content: { group: 'team' } }, { ...SEALED, disclosure: { exports: 'all' } }]) {
+    for (const bad of [{ ...SEALED, authorTime: 'hidden' }, { ...SEALED, extra: 1 }, { ...SEALED, content: { group: 'team' } }, { ...SEALED, author: 'pseudonym' }]) {
       expect(applyChanged(privacy, t, { privacy: bad })).toBe('AUTHORITY_MALFORMED')
     }
   })
@@ -178,19 +169,19 @@ describe('domain relations', () => {
   it('domain_finality: an admin rotates the verifier binding; a writer, a seal and a malformed policy are refused', () => {
     const { apply, applyChanged, genesis } = authority()
     const t = T0 + 700
-    const regs = ok(apply(owner, t, [{ relation: 'domain_finality', domain: 'notes', verifier: NOTARY }]))
-    expect(regs.domainFinality.get('notes')!.at(-1)).toEqual({ from: t + 1, verifier: NOTARY, step: { ...NO_STEP } })
-    expect(finalityOf(regs, 'notes', t)?.keys).toEqual([])
-    expect(finalityOf(regs, 'notes', t + 1)?.keys).toEqual([owner.id])
+    const regs = ok(apply(owner, t, [{ relation: 'domain_finality', domain: '/', verifier: NOTARY }]))
+    expect(regs.domainFinality.get('/')!.at(-1)).toEqual({ from: t + 1, verifier: NOTARY, step: { ...NO_STEP } })
+    expect(finalityOf(regs, '/', t)?.keys).toEqual([])
+    expect(finalityOf(regs, '/', t + 1)?.keys).toEqual([owner.id])
     // The authority domain's own finality rotates the same way
     expect(ok(apply(owner, t, [{ relation: 'domain_finality', domain: 'authority', verifier: NOTARY }])).domainFinality.get('authority')!.length).toBe(2)
-    expect(refused(apply(writer, t, [{ relation: 'domain_finality', domain: 'notes', verifier: NOTARY }]))).toBe('AUTHORITY_UNAUTHORIZED')
-    const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'finality', resource: 'notes' }]))
-    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: NOTARY }], sealed))).toBe('AUTHORITY_SEALED')
+    expect(refused(apply(writer, t, [{ relation: 'domain_finality', domain: '/', verifier: NOTARY }]))).toBe('AUTHORITY_UNAUTHORIZED')
+    const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'finality', resource: '/' }]))
+    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: '/', verifier: NOTARY }], sealed))).toBe('AUTHORITY_SEALED')
     expect(refused(apply(owner, t, [{ relation: 'domain_finality', domain: 'nope', verifier: NOTARY }]))).toBe('AUTHORITY_UNKNOWN_DOMAIN')
     // A name the registry lacks is refused when applied, a malformed binding when decoded
-    expect(refused(apply(owner, t, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'bft-qc', policy: 'none' } }]))).toBe('REGISTRY_NAME_UNKNOWN')
-    const finality: AuthorityAssertion = { relation: 'domain_finality', domain: 'notes', verifier: NOTARY }
+    expect(refused(apply(owner, t, [{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'bft-qc', policy: 'none' } }]))).toBe('REGISTRY_NAME_UNKNOWN')
+    const finality: AuthorityAssertion = { relation: 'domain_finality', domain: '/', verifier: NOTARY }
     expect(applyChanged(finality, t, {})).toBe('ok')
     for (const bad of [
       { verifier: 'Bft QC', policy: 'none' },
@@ -205,11 +196,11 @@ describe('domain relations', () => {
     ]) {
       expect(applyChanged(finality, t, { verifier: bad })).toBe('AUTHORITY_MALFORMED')
     }
-    expect(genesis.domains[0]!.finality.verifier).toBe('anchor-quorum')
+    expect(genesis.settings['/']!.order!.verifier).toBe('anchor-quorum')
     // A committee binding declares its tolerated equivocators (floor((4 - 1) / 3) = 1 of four) and is accepted
     const committee = { verifier: 'anchor-quorum', policy: committeePolicy([owner, writer, createLogIdentity(), createLogIdentity()].map(k => k.publicKeyHex), 'majority') } as const
-    const bound = ok(apply(owner, t, [{ relation: 'domain_finality', domain: 'notes', verifier: committee }]))
-    expect((bound.domainFinality.get('notes')!.at(-1)!.verifier.policy as { equivocators?: number }).equivocators).toBe(1)
+    const bound = ok(apply(owner, t, [{ relation: 'domain_finality', domain: '/', verifier: committee }]))
+    expect((bound.domainFinality.get('/')!.at(-1)!.verifier.policy as { equivocators?: number }).equivocators).toBe(1)
   })
 
   it('registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both', () => {
@@ -219,28 +210,28 @@ describe('domain relations', () => {
     const rotated = programRef(utf8('a third build'))
     // A new finality entry; a name of another kind, or none at all, is no verifier
     const regs = ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: other, profile: ANCHOR_QUORUM_PROFILE }]))
-    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'risc0', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
-    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'no-such', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
+    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'risc0', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
+    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'no-such', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
     // An entry keeps its kind
     expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'aq-2', ref: other, profile: 'x' }], regs))).toBe('AUTHORITY_MALFORMED')
     // A domain lists every standard name until it lists its own: a new entry is unlisted
-    expect(domainUsesAt(regs, 'notes', t + 1)).toEqual(STANDARD_USES)
-    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-2', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNLISTED')
+    expect(domainUsesAt(regs, '/', t + 1)).toEqual(STANDARD_USES)
+    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'aq-2', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNLISTED')
     // Once the domain lists its names, a binding names only a listed one
-    const listed = ok(apply(owner, t + 1, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'risc0'] }], regs))
-    expect(domainUsesAt(listed, 'notes', t + 2)).toEqual(['anchor-quorum', 'risc0'])
-    expect(domainUsesAt(listed, 'notes', t + 1)).toEqual(STANDARD_USES)
-    expect(refused(apply(owner, t + 2, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-2', policy: 'none' } }], listed))).toBe('REGISTRY_NAME_UNLISTED')
+    const listed = ok(apply(owner, t + 1, [{ relation: 'domain_uses', domain: '/', uses: ['anchor-quorum', 'risc0'] }], regs))
+    expect(domainUsesAt(listed, '/', t + 2)).toEqual(['anchor-quorum', 'risc0'])
+    expect(domainUsesAt(listed, '/', t + 1)).toEqual(STANDARD_USES)
+    expect(refused(apply(owner, t + 2, [{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'aq-2', policy: 'none' } }], listed))).toBe('REGISTRY_NAME_UNLISTED')
     // A list must name entries that exist, and keep the verifier in force
-    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'no-such'] }], listed))).toBe('REGISTRY_NAME_UNKNOWN')
+    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: '/', uses: ['anchor-quorum', 'no-such'] }], listed))).toBe('REGISTRY_NAME_UNKNOWN')
     // One encoding per set: names ascending and distinct
-    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['risc0', 'anchor-quorum'] }], listed))).toBe('AUTHORITY_MALFORMED')
-    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'anchor-quorum'] }], listed))).toBe('AUTHORITY_MALFORMED')
-    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['aq-2'] }], listed))).toBe('REGISTRY_NAME_UNLISTED')
-    expect(refused(apply(writer, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'aq-2'] }], listed))).toBe('AUTHORITY_UNAUTHORIZED')
-    const both = ok(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'aq-2'] }], listed))
-    const bound = ok(apply(owner, t + 3, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-2', policy: 'none' } }], both))
-    expect(bound.domainFinality.get('notes')!.at(-1)).toEqual({ from: t + 4, verifier: { verifier: 'aq-2', policy: 'none' }, step: { ...NO_STEP } })
+    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: '/', uses: ['risc0', 'anchor-quorum'] }], listed))).toBe('AUTHORITY_MALFORMED')
+    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: '/', uses: ['anchor-quorum', 'anchor-quorum'] }], listed))).toBe('AUTHORITY_MALFORMED')
+    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: '/', uses: ['aq-2'] }], listed))).toBe('REGISTRY_NAME_UNLISTED')
+    expect(refused(apply(writer, t + 2, [{ relation: 'domain_uses', domain: '/', uses: ['anchor-quorum', 'aq-2'] }], listed))).toBe('AUTHORITY_UNAUTHORIZED')
+    const both = ok(apply(owner, t + 2, [{ relation: 'domain_uses', domain: '/', uses: ['anchor-quorum', 'aq-2'] }], listed))
+    const bound = ok(apply(owner, t + 3, [{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'aq-2', policy: 'none' } }], both))
+    expect(bound.domainFinality.get('/')!.at(-1)).toEqual({ from: t + 4, verifier: { verifier: 'aq-2', policy: 'none' }, step: { ...NO_STEP } })
     // Rotating the entry leaves the ref that held at every earlier position
     const later = ok(apply(owner, t + 10, [{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: rotated, profile: ANCHOR_QUORUM_PROFILE }], bound))
     expect(registryAt(later, 'aq-2', t + 4)?.ref).toBe(other)
@@ -248,9 +239,9 @@ describe('domain relations', () => {
     // The standard entries hold from the genesis until a log rotates one
     expect(registryAt(later, 'anchor-quorum', t)?.ref).toBe(STANDARD_REGISTRY.get('anchor-quorum')!.ref)
     // Seals: a sealed entry never rotates, a sealed list never changes (and nothing lifts a seal)
-    const sealed = ok(apply(owner, t + 11, [{ relation: 'seal', action: 'registry:aq-2', resource: 'authority' }, { relation: 'seal', action: 'uses', resource: 'notes' }], later))
+    const sealed = ok(apply(owner, t + 11, [{ relation: 'seal', action: 'registry:aq-2', resource: 'authority' }, { relation: 'seal', action: 'uses', resource: '/' }], later))
     expect(refused(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: other, profile: ANCHOR_QUORUM_PROFILE }], sealed))).toBe('AUTHORITY_SEALED')
-    expect(refused(apply(owner, t + 12, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'aq-2', 'risc0'] }], sealed))).toBe('AUTHORITY_SEALED')
+    expect(refused(apply(owner, t + 12, [{ relation: 'domain_uses', domain: '/', uses: ['anchor-quorum', 'aq-2', 'risc0'] }], sealed))).toBe('AUTHORITY_SEALED')
     // The nearest accepted change: an unsealed entry still rotates
     ok(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'proof', name: 'risc0', ref: other, profile: 'risc0/v1' }], sealed))
   })
@@ -259,14 +250,14 @@ describe('domain relations', () => {
     const { apply } = authority()
     const t = T0 + 840, module = programRef(utf8('export default {}'))
     const program = { module, exportName: 'default', imports: {}, builtins: {}, initialState: null }
-    const bind = (topic: string, domain = 'authority') => ({ relation: 'bind' as const, topics: [topic], domain, ...program })
-    for (const topic of ['list', 'steps']) expect(refused(apply(owner, t, [bind(topic)]))).toBe('AUTHORITY_MALFORMED')
+    const bind = (topic: string) => ({ relation: 'bind' as const, topics: [topic], ...program })
+    for (const topic of ['authority', 'authority/steps', 'votes/steps', '/', '/steps', 'steps/']) expect(refused(apply(owner, t, [bind(topic)]))).toBe('AUTHORITY_MALFORMED')
     const uses = apply(owner, t, [{ relation: 'domain_uses', domain: 'authority', uses: [...STANDARD_USES].sort() }])
-    if (uses.ok) expect(refused(apply(owner, t + 1, [bind('steps')], uses.registers))).toBe('AUTHORITY_MALFORMED')
-    // A rebind can't bring a topic there either: it names no domain, and one that isn't bound is refused
+    if (uses.ok) expect(refused(apply(owner, t + 1, [bind('authority/steps')], uses.registers))).toBe('AUTHORITY_MALFORMED')
+    // Nor does a rebind bring one there
     const from = { programHash: 'ab'.repeat(32), revision: 0 }
-    expect(refused(apply(owner, t, [{ relation: 'rebind', topics: ['steps'], module, exportName: 'default', imports: {}, builtins: {}, from }]))).toBe('AUTHORITY_REBIND_UNBOUND')
-    expect(refused(apply(owner, t, [bind('steps', 'notes')]))).toBe('ok')
+    expect(refused(apply(owner, t, [{ relation: 'rebind', topics: ['authority/steps'], module, exportName: 'default', imports: {}, builtins: {}, from }]))).toBe('AUTHORITY_MALFORMED')
+    expect(refused(apply(owner, t, [bind('steps')]))).toBe('ok')
   })
 
   it('interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash', () => {
@@ -274,7 +265,7 @@ describe('domain relations', () => {
     const t = T0 + 850
     const module = programRef(utf8('export default {}'))
     const other = programRef(utf8('another reducer runtime build'))
-    const bind = (interpreter?: string) => ({ relation: 'bind' as const, topics: ['list'], domain: 'notes', module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
+    const bind = (interpreter?: string) => ({ relation: 'bind' as const, topics: ['list'], module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
       ...(interpreter !== undefined ? { interpreter } : {}) })
     const hashUnder = (interpreterRef: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {}, interpreterRef })
     // The default interpreter is the standard QuickJS entry
@@ -285,7 +276,7 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t, [bind('anchor-quorum')]))).toBe('REGISTRY_NAME_UNKNOWN')
     const entry = ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: other, profile: REDUCER_SANDBOX_PROFILE }]))
     expect(refused(apply(owner, t + 1, [bind('other-js')], entry))).toBe('REGISTRY_NAME_UNLISTED')
-    const listed = ok(apply(owner, t + 1, [{ relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'other-js'].sort() }], entry))
+    const listed = ok(apply(owner, t + 1, [{ relation: 'domain_uses', domain: '/', uses: [...STANDARD_USES, 'other-js'].sort() }], entry))
     expect(ok(apply(owner, t + 2, [bind('other-js')], listed)).bindings.get('list')).toMatchObject({ interpreter: 'other-js', interpreterRef: other, programHash: hashUnder(other) })
     // On a bound topic the resolved hash decides: the same bind again is a no-op; once the entry
     // rotates, the same fact names another program (AUTHORITY_BIND_EXISTS) and the binding keeps its ref
@@ -315,7 +306,7 @@ describe('domain relations', () => {
     const key = () => orderingKeyOf(createLogIdentity()).publicKeyHex, [one, two] = [key(), key()], ordered = (k: string, windowMs = 1000) => finalityBinding(sequencerPolicy(k, { windowMs }))
     let regs = ok(apply(owner, T0 + 900, [
       { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
-      ...['notes', 'team'].map(domain => ({ relation: 'domain_uses' as const, domain, uses: [...STANDARD_USES, 'sequencer'].sort() })),
+      ...['/', 'chat'].map(domain => ({ relation: 'domain_uses' as const, domain, uses: [...STANDARD_USES, 'sequencer'].sort() })),
     ])), at = T0 + 1000
     const named = (orders: Readonly<Record<string, VerifierBinding>>): string => {
       // By then nobody goes back over the step before any more (`MAX_FORMER`)
@@ -329,35 +320,35 @@ describe('domain relations', () => {
     }
     const last = (domain: string) => regs.domainFinality.get(domain)!.at(-1)!
     const change = (domain: string, verifier: VerifierBinding) => apply(owner, at += 10, [{ relation: 'domain_finality', domain, verifier }], regs)
-    expect(base.domainFinality.get('notes')!.map(s => s.step)).toEqual([NO_STEP])
-    expect(refused(change('notes', ordered(one)))).toBe('SIGNERS_BY_STEP')
-    expect(named({ notes: ordered(one) })).toBe('ok')
+    expect(base.domainFinality.get('/')!.map(s => s.step)).toEqual([NO_STEP])
+    expect(refused(change('/', ordered(one)))).toBe('SIGNERS_BY_STEP')
+    expect(named({ '/': ordered(one) })).toBe('ok')
     const first = regs.signers.step
-    expect(last('notes')).toEqual({ from: at + 2, verifier: ordered(one), step: { number: 1, hash: first.hash } })
+    expect(last('/')).toEqual({ from: at + 2, verifier: ordered(one), step: { number: 1, hash: first.hash } })
     // Its times change by whoever governs, under the same step
-    regs = ok(change('notes', ordered(one, 2000)))
-    expect(last('notes')).toEqual({ from: at + 1, verifier: ordered(one, 2000), step: { number: 1, hash: first.hash } })
-    for (const other of [ordered(two), NOTARY]) expect(refused(change('notes', other))).toBe('SIGNERS_BY_STEP')
+    regs = ok(change('/', ordered(one, 2000)))
+    expect(last('/')).toEqual({ from: at + 1, verifier: ordered(one, 2000), step: { number: 1, hash: first.hash } })
+    for (const other of [ordered(two), NOTARY]) expect(refused(change('/', other))).toBe('SIGNERS_BY_STEP')
     // A step that names another domain counts here too
-    expect(named({ team: ordered(two) })).toBe('ok')
-    expect([last('notes'), last('team')].map(s => [s.from, s.step.number])).toEqual([[at + 2, 2], [at + 2, 2]])
-    expect(last('notes').verifier).toEqual(ordered(one, 2000))
+    expect(named({ chat: ordered(two) })).toBe('ok')
+    expect([last('/'), last('chat')].map(s => [s.from, s.step.number])).toEqual([[at + 2, 2], [at + 2, 2]])
+    expect(last('/').verifier).toEqual(ordered(one, 2000))
     // A key that orders one domain may take another; one that was replaced never comes back
-    expect(named({ notes: ordered(two) })).toBe('ok')
-    expect(named({ notes: ordered(one) })).toMatch('SIGNERS_INVALID')
-    expect(named({ notes: ordered(two, 3000) })).toMatch('SIGNERS_INVALID')
+    expect(named({ '/': ordered(two) })).toBe('ok')
+    expect(named({ '/': ordered(one) })).toMatch('SIGNERS_INVALID')
+    expect(named({ '/': ordered(two, 3000) })).toMatch('SIGNERS_INVALID')
     expect(named({ nope: ordered(key()) })).toMatch('SIGNERS_INVALID')
     expect(named({ authority: ordered(key()) })).toMatch('AUTHORITY_MALFORMED')
-    expect(named({ notes: ordered(owner.publicKeyHex) })).toMatch('ORDERING_KEY_IN_USE')
-    expect(named({ notes: { ...ordered(key()), verifier: 'anchor-quorum' } })).toMatch('DOMAIN_LANE_FINALITY_MISMATCH')
+    expect(named({ '/': ordered(owner.publicKeyHex) })).toMatch('ORDERING_KEY_IN_USE')
+    expect(named({ '/': { ...ordered(key()), verifier: 'anchor-quorum' } })).toMatch('DOMAIN_LANE_FINALITY_MISMATCH')
     // A sealed finality stays, and its orderer names the last step as every other does
-    regs = ok(apply(owner, at += 10, [{ relation: 'seal', action: 'finality', resource: 'notes' }], regs))
-    expect(named({ notes: ordered(key()) })).toMatch('sealed')
+    regs = ok(apply(owner, at += 10, [{ relation: 'seal', action: 'finality', resource: '/' }], regs))
+    expect(named({ '/': ordered(key()) })).toMatch('sealed')
     const count = regs.signers.step.number
-    expect(named({ team: NOTARY })).toBe('ok')
-    expect([last('notes').step.number, last('team').step.number, last('notes').verifier]).toEqual([count + 1, count + 1, ordered(two)])
+    expect(named({ chat: NOTARY })).toBe('ok')
+    expect([last('/').step.number, last('chat').step.number, last('/').verifier]).toEqual([count + 1, count + 1, ordered(two)])
     expect(named({})).toBe('ok')
-    expect([last('notes').step.number, last('team').step.number]).toEqual([count + 2, count + 1])
+    expect([last('/').step.number, last('chat').step.number]).toEqual([count + 2, count + 1])
   })
 
   it('registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref', () => {
@@ -431,21 +422,21 @@ group_closure(Member, Group, Until) :- group_member(Group, Member, Until).
     ]) expect(applyChanged(rules, t, bad)).toBe('AUTHORITY_MALFORMED')
   })
 
-  it('a topic bound after genesis is under the domain its binding names: that domain\'s cut and grants decide it', () => {
+  it('a topic bound after genesis is in the domain that its name says: that domain\'s cut and grants decide it', () => {
     const { genesis, apply } = authority()
     const rules = authorityGenesisOf(genesis)
     const t = T0 + 1_200
     const module = programRef(utf8('export default {}'))
-    // `board` is in no genesis record: its binding puts it in `team`, not the default domain
-    const bound = ok(apply(owner, t, [{ relation: 'bind', topics: ['board'], domain: 'team', module, exportName: 'default', imports: {}, builtins: {}, initialState: null }]))
+    // `chat/board` is in no setting of the genesis: `chat` above it is
+    const bound = ok(apply(owner, t, [{ relation: 'bind', topics: ['chat/board'], module, exportName: 'default', imports: {}, builtins: {}, initialState: null }]))
     const can = (regs: AuthorityRegisters, target: string) => capable(rules, regs, writer.publicKeyHex, 'write', target)
-    expect([can(bound, 'topic:board'), can(bound, 'topic:list')]).toEqual([true, true])
-    // A cut on `team` holds the page's writer grant back from `board`; the default domain stays open
-    const cut = ok(apply(owner, t + 1, [{ relation: 'target_policy', target: 'domain:team', inherit: false }], bound))
-    expect([can(cut, 'topic:board'), can(cut, 'topic:list')]).toEqual([false, true])
-    // A grant on `team` reaches `board` below the cut
-    const granted = ok(apply(owner, t + 2, [{ relation: 'grant', subject: deviceSubjectOf(writer.publicKeyHex), role: 'writer', target: 'domain:team' }], cut))
-    expect(can(granted, 'topic:board')).toBe(true)
+    expect([can(bound, 'topic:chat/board'), can(bound, 'topic:list')]).toEqual([true, true])
+    // A cut on `chat` holds the page's writer grant back from `chat/board`; the root stays open
+    const cut = ok(apply(owner, t + 1, [{ relation: 'target_policy', target: 'domain:chat', inherit: false }], bound))
+    expect([can(cut, 'topic:chat/board'), can(cut, 'topic:list')]).toEqual([false, true])
+    // A grant on `chat` reaches `chat/board` below the cut
+    const granted = ok(apply(owner, t + 2, [{ relation: 'grant', subject: deviceSubjectOf(writer.publicKeyHex), role: 'writer', target: 'domain:chat' }], cut))
+    expect(can(granted, 'topic:chat/board')).toBe(true)
   })
 })
 
@@ -461,14 +452,14 @@ describe('per-domain fact fuel', () => {
   const outcomeWith = async (factFuel: number | undefined): Promise<string | undefined> => {
     const { genesis } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: T0, finality: 'none',
-      domains: [{ domain: 'app', topics: ['heavy'], isDefaultDomain: true, ...(factFuel !== undefined ? { factFuel } : {}) }],
+      settings: { '/': { ...(factFuel !== undefined ? { limits: { fuel: factFuel } } : {}) } },
     })
     const session = new LogSession({
-      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [HEAVY],
-      initialBindings: [{ domain: 'app', topic: 'heavy', programHash: HEAVY.hash, initialState: [] }],
+      logId: genesis.logId, genesis, identity: owner, programs: [HEAVY],
+      initialBindings: [{ topic: 'heavy', programHash: HEAVY.hash, initialState: [] }],
       now: () => T0 + 10,
     })
-    const res = await session.authorCommand({ domain: 'app', topic: 'heavy', command: 'add', input: 1, authorTimeMs: T0 + 10 })
+    const res = await session.authorCommand({ topic: 'heavy', command: 'add', input: 1, authorTimeMs: T0 + 10 })
     return res.provisionalOutcome?.status
   }
 
@@ -498,24 +489,24 @@ export default { reduce(state, tx) { return { ok: true, state: invoke(tx.payload
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'owner', finality: 'none',
-      domains: [{ domain: 'app', topics: ['spin'], isDefaultDomain: true, ...(factFuel !== undefined ? { factFuel } : {}) }],
+      settings: { '/': { ...(factFuel !== undefined ? { limits: { fuel: factFuel } } : {}) } },
     })
     const device = async () => {
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+      const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
       await session.bootFromHost()
       return { session, cas }
     }
     const warm = await device()
     const ref = `cas:sha256-${await warm.cas.put(SPIN_WASM, [], 'public')}`
     const module = `cas:sha256-${await warm.cas.put(utf8(SPIN_SOURCE), [], 'public')}`
-    expect((await warm.session.bindTopic({ domain: 'app', topic: 'spin', module, initialState: 0 })).ok).toBe(true)
-    const authored = await warm.session.authorCommand({ domain: 'app', topic: 'spin', command: 'spin', input: { ref, n } })
+    expect((await warm.session.bindTopic({ topic: 'spin', module, initialState: 0 })).ok).toBe(true)
+    const authored = await warm.session.authorCommand({ topic: 'spin', command: 'spin', input: { ref, n } })
     await warm.session.syncWithHost()
     const cold = await device()
     await cold.session.syncWithHost()
-    const outcomes = (s: LogSession) => s.getEngine('app').listOutcomes().filter(o => o.topic === 'spin').map(o => ({ status: o.status, usage: o.usage, totalFuel: o.totalFuel }))
-    return { provisional: authored.provisionalOutcome, warm: outcomes(warm.session), cold: outcomes(cold.session), state: [warm.session.getEngine('app').getTopicState('spin'), cold.session.getEngine('app').getTopicState('spin')] }
+    const outcomes = (s: LogSession) => s.getEngine().listOutcomes().filter(o => o.topic === 'spin').map(o => ({ status: o.status, usage: o.usage, totalFuel: o.totalFuel }))
+    return { provisional: authored.provisionalOutcome, warm: outcomes(warm.session), cold: outcomes(cold.session), state: [warm.session.getEngine().getTopicState('spin'), cold.session.getEngine().getTopicState('spin')] }
   }
 
   it('charges a wasm call per WASM_INSTRUCTIONS_PER_FUEL, as the sandbox meters it: identical on a warm replica and a cold replay', async () => {

@@ -28,7 +28,7 @@ async function page(copies: readonly string[] = ['two']) {
   p.clock.t += 10
   await ada.write('a', 'add', 'open 1'); await ben.write('b', 'add', 'secret 1')
   await ada.sync(); await ben.sync(); await ada.sync()
-  const { logId } = p.genesis, domains = [AUTHORITY_DOMAIN, 'open', 'team'].flatMap(d => [d, votesDomain(d)])
+  const { logId } = p.genesis, domains = [AUTHORITY_DOMAIN, '/', 'b'].flatMap(d => [d, votesDomain(d)])
   /** All copies that a host has, by name. */
   const held = async (host: TestHost): Promise<string[]> => {
     const reader = signHostRequest({ to: host.service.address, action: 'read', logId, body: null, issuedAtMs: p.now(), signer: p.owner }), names: string[] = []
@@ -209,7 +209,7 @@ it('a page whose program runs jobs from an image goes on at the second host: a n
   const image = await putWasiImage(cas, { data: (await putTreeDag(cas, { 'info.txt': utf8('from the image') }, 'public')).ref })
   const descriptor = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(await cas.put(catWasm('/pkg/data/info.txt'), [], 'public')), image, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 })
   await session.publishContent([image.slice('cas:sha256-'.length)])
-  expect((await session.bindTopic({ domain: 'open', topic: 'jobs', module: casRef(await cas.put(utf8(RUNNER), [], 'public')), config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  expect((await session.bindTopic({ topic: 'jobs', module: casRef(await cas.put(utf8(RUNNER), [], 'public')), config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await p.ada.sync()
   await p.ada.addHost(p.two.listed.address)
   const { token } = await p.ada.createInvite({ role: 'writer' })

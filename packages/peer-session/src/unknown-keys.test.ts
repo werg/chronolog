@@ -22,18 +22,18 @@ import { batchConfig, bftPolicy, createLog, createLogIdentity, groupEpoch, LogSe
 import { orderingKeyOf } from './ordering-key.fixture.js'
 
 const TIMES = { windowMs: 1_000, intervalMs: 0 }
-const DOMAIN = 'bank', TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1', PEOPLE = Array.from({ length: 12 }, (_, i) => `p${i}`)
+const DOMAIN = '/', TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1', PEOPLE = Array.from({ length: 12 }, (_, i) => `p${i}`)
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
 afterAll(() => { sandbox.dispose() })
 const amount = (n: number): Uint8Array => { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n), true); return out }
 const balance = async (s: LogSession, name: string): Promise<number> => {
-  const bytes = await s.query(DOMAIN, 't0', { name: READ, ask: utf8(name) }) as Uint8Array
+  const bytes = await s.query('t0', { name: READ, ask: utf8(name) }) as Uint8Array
   return bytes.length === 0 ? 0 : Number(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true))
 }
 const send = async (s: LogSession, input: Uint8Array) => {
-  const bound = await s.boundOf(DOMAIN, 't0', input)
-  return s.authorCommand({ domain: DOMAIN, topic: bound!.topics[0]!.name, command: 'entry', input })
+  const bound = await s.boundOf('t0', input)
+  return s.authorCommand({ topic: bound!.topics[0]!.name, command: 'entry', input })
 }
 
 /** Where an entry may cost 20,000 units, a payment announces a good fifth of that: twice as many as one sender may have tried in vain. */
@@ -46,7 +46,7 @@ async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }:
   const host = new LogService({ identity: createLogIdentity(), store, now })
   const genesis = await createLog(host, {
     creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 },
-    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel, finality: members.length === 0 ? sequencerPolicy(orderer.publicKeyHex, TIMES) : bftPolicy([owner, ...members].map(m => orderingKeyOf(m).publicKeyHex), TIMES), ...(isPrivate ? { privacy: { content: { group: GROUP } } } : {}) }],
+    settings: { '/': { limits: { fuel: factFuel }, order: members.length === 0 ? sequencerPolicy(orderer.publicKeyHex, TIMES) : bftPolicy([owner, ...members].map(m => orderingKeyOf(m).publicKeyHex), TIMES), ...(isPrivate ? { readers: { group: GROUP } } : {}) } },
     initialAuthority: [createLogIdentity(), ...members].flatMap(m => admitAs(m.id, 'writer')), ...(isPrivate ? { initialGroups: [groupEpoch(GROUP, KEY)] } : {}),
   })
   const app = async (identity: LogPrincipalIdentity, service: LogService = host) => {
@@ -57,7 +57,7 @@ async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }:
     return a
   }
   const session = async (identity: LogPrincipalIdentity, service: LogService | null = host) => {
-    const s = await LogSession.open({ logId: genesis.logId, genesis, identity, ...(identity === owner ? { store: device } : {}), ...(service === null ? {} : { host: service }), domains: genesis.domains, modules: { cas, sandbox }, now, ...(identity === owner ? { orderingKey: orderer } : {}) })
+    const s = await LogSession.open({ logId: genesis.logId, genesis, identity, ...(identity === owner ? { store: device } : {}), ...(service === null ? {} : { host: service }), modules: { cas, sandbox }, now, ...(identity === owner ? { orderingKey: orderer } : {}) })
     onTestFinished(() => s.close())
     if (isPrivate) s.setGroupKey(GROUP, KEY)
     if (service !== null) { await s.bootFromHost(); await s.syncWithHost() }
@@ -65,7 +65,7 @@ async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }:
   }
   const first = await session(owner), module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
   expect(await first.bindTopic({
-    domain: DOMAIN, topic: TOPICS, module, interpreter: 'batch', config: batchConfig(config({ split: BigInt(TOPICS.length) })), initialState: await putGenesis(cas, rows(PEOPLE.map(p => [utf8(p), amount(1_000)] as const))),
+    topic: TOPICS, module, interpreter: 'batch', config: batchConfig(config({ split: BigInt(TOPICS.length) })), initialState: await putGenesis(cas, rows(PEOPLE.map(p => [utf8(p), amount(1_000)] as const))),
   })).toMatchObject({ ok: true })
   clock.ahead += 200
   await first.syncWithHost()

@@ -2,9 +2,8 @@
  * Typed client for a canonical Chronolog Source + Release Channel Log
  * (docs/SOVEREIGN_UPDATES.md §3–§4, §8).
  *
- * Places `source`, `builders`, `packages`, and `releases` inside one shared domain (`domain: 'release'`,
- * public on public channels or one shared private key-group domain on private org channels) so
- * a promotion moves the refs and publishes the packages in the write that decides it (`applies`).
+ * Places `source`, `builders`, `packages`, and `releases` in the log's root domain (public, or
+ * read by one key group on private org channels), so a promotion moves the refs and publishes the packages in the write that decides it (`applies`).
  */
 import { bytesToHex, sha256Sync, principalOf } from '@chronolog/canonical'
 import type {
@@ -17,7 +16,6 @@ import type {
   SettlementPolicy,
 } from '@chronolog/peer-session'
 
-export const RELEASE_DOMAIN = 'release'
 export const RELEASE_STREAMS = Object.freeze({
   dev: 'channel/dev',
   staging: 'channel/staging',
@@ -32,29 +30,20 @@ async function stdImports(cas: LogApplicationSession['cas']) {
 export interface CreateReleaseChannelLogOptions {
   readonly creator: LogPrincipalIdentity
   readonly finality?: SettlementPolicy
-  readonly domain?: string
   /** Optional private key-group label for an encrypted org Release Channel Log. */
   readonly privateGroup?: string
 }
 
-/** Create a Release Channel Log with `source`, `builders`, `packages`, and `releases` co-located in one domain. */
+/** Create a Release Channel Log with `source`, `builders`, `packages`, and `releases` in its root domain. */
 export async function createReleaseChannelLog(
   service: LogServiceApi,
   options: CreateReleaseChannelLogOptions,
 ): Promise<DomainLogGenesis> {
-  const domain = options.domain ?? RELEASE_DOMAIN
   const { createLog } = await import('@chronolog/peer-session')
   return createLog(service, {
     creator: options.creator,
     finality: options.finality ?? { signers: { roles: ['owner', 'admin'] }, quorum: 'majority' },
-    domains: [
-      {
-        domain,
-        isDefaultDomain: true,
-        ...(options.privateGroup !== undefined ? { label: options.privateGroup } : {}),
-        topics: ['source', 'builders', 'packages', 'releases'],
-      },
-    ],
+    ...(options.privateGroup !== undefined ? { settings: { '/': { readers: { group: options.privateGroup } } } } : {}),
   })
 }
 
@@ -138,20 +127,15 @@ export interface CandidatePromotionStatus {
 }
 
 export class ReleaseChannelClient {
-  constructor(
-    readonly session: LogApplicationSession,
-    readonly domain: string = RELEASE_DOMAIN,
-  ) {}
+  constructor(readonly session: LogApplicationSession) {}
 
-  /** Bind `source`, `builders`, `packages`, and `releases` into the shared domain. */
+  /** Bind `source`, `builders`, `packages`, and `releases`. */
   static async bind(
     session: LogApplicationSession,
     options: {
-      readonly domain?: string
       readonly protectedBranches?: Readonly<Record<string, string>>
     } = {},
   ): Promise<ReleaseChannelClient> {
-    const domain = options.domain ?? RELEASE_DOMAIN
     const imports = await stdImports(session.cas)
     const bind = async (binding: Parameters<typeof session.session.bindTopic>[0]) => {
       const result = await session.session.bindTopic(binding)
@@ -162,7 +146,6 @@ export class ReleaseChannelClient {
       production: 'release.publish',
     }
     await bind({
-      domain,
       topic: 'source',
       module: imports['chronolog/source']!,
       exportName: 'sourceRepo',
@@ -170,14 +153,12 @@ export class ReleaseChannelClient {
       config: { defaultBranch: 'main', protectedBranches, releaseTopic: 'releases', takesFrom: ['releases'] },
     })
     await bind({
-      domain,
       topic: 'builders',
       module: imports['chronolog/builders']!,
       exportName: 'attestedBuilders',
       imports,
     })
     await bind({
-      domain,
       topic: 'packages',
       module: imports['chronolog/registry']!,
       exportName: 'packageRegistryComponent',
@@ -185,13 +166,12 @@ export class ReleaseChannelClient {
       imports,
     })
     await bind({
-      domain,
       topic: 'releases',
       module: imports['chronolog/release-channel']!,
       exportName: 'releaseChannel',
       imports,
     })
-    return new ReleaseChannelClient(session, domain)
+    return new ReleaseChannelClient(session)
   }
 
   async #write(action: string, payload: Record<string, unknown>): Promise<void> {
@@ -218,7 +198,7 @@ export class ReleaseChannelClient {
   async sign(): Promise<boolean> {
     await this.session.sync()
     if (this.#last !== null && !(await this.#last.inspect()).finalized) return false
-    return (await this.session.publishCheckpoint(this.domain)).length > 0
+    return (await this.session.publishCheckpoint('/')).length > 0
   }
 
   /** The people named, by their keys or the ids of these. */

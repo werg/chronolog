@@ -27,7 +27,6 @@ const alice = createLogIdentity()
 const bob = createLogIdentity()
 const genesis = await createLog(host, {
   creator: alice,
-  domains: [{ domain: 'app', isDefaultDomain: true, topics: ['score'] }],
   initialAuthority: admitAs(bob.publicKeyHex, 'writer'),
 })
 

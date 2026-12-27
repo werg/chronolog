@@ -7,16 +7,14 @@ describe('registry packages on application logs', () => {
   it('publishes a packed reducer once and installs its verified public DAG into a second log', async () => {
     const host = new LogService()
     const identity = createLogIdentity()
-    const open = async (topic: string) => {
-      const genesis = await createLog(host, {
-        creator: identity, domains: [{ domain: 'app', isDefaultDomain: true, topics: [topic] }],
-      })
+    const open = async () => {
+      const genesis = await createLog(host, { creator: identity })
       const app = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()
       return app
     }
-    const registry = await open('packages')
-    const target = await open('counter')
+    const registry = await open()
+    const target = await open()
     try {
       const client = await RegistryClient.bind(registry)
       const bundle = await packReducers({

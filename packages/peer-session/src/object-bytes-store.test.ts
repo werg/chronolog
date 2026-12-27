@@ -471,13 +471,12 @@ describe('object-bytes-store', () => {
     const host = new LogService({ identity, store: storeOf(mem.bucket, 'logs/busy/', { patienceMs: 20 }) })
     const genesis = await createLog(host, {
       finality: notaryPolicy(identity.publicKeyHex, { quietMs: 20, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice',
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     const open = () => LogApplicationSession.open({ genesis, identity: alice, host, store: kept, syncIntervalMs: 100 })
     let app = await open()
     await app.sync()
     const module = await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text] }; }, query(s) { return s ?? []; } };'), [], 'public')
-    expect((await app.session.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${module}` })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'notes', module: `cas:sha256-${module}` })).ok).toBe(true)
     await (await app.write('notes', 'add', { text: 'before' })).finalized()
     mem.bucket.put = async () => { throw Object.assign(new Error('Reduce your concurrent request rate for the same object'), { status: 429 }) }
     await app.write('notes', 'add', { text: 'mine' })
@@ -513,7 +512,6 @@ describe('object-bytes-store', () => {
     const genesis = await createLog(host1, {
       finality: notaryPolicy(hostIdentity.publicKeyHex, { quietMs: 20, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice',
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     const writer = await LogApplicationSession.open({
       genesis,
@@ -525,8 +523,8 @@ describe('object-bytes-store', () => {
     try {
       await writer.sync()
       const modHash = await writer.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] }; }, query(s) { return s ?? []; } };'), [], 'public')
-      expect((await writer.session.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${modHash}` })).ok).toBe(true)
-      const ref = await writer.content.put(utf8('hello object store'), { domain: 'app' })
+      expect((await writer.session.bindTopic({ topic: 'notes', module: `cas:sha256-${modHash}` })).ok).toBe(true)
+      const ref = await writer.content.put(utf8('hello object store'), { topic: 'notes' })
       const op = await writer.write('notes', 'add', { text: 'persisted', ref })
       expect((await op.finalized()).outcome).toBe('accepted')
     } finally {

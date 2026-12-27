@@ -36,7 +36,7 @@ class Log {
   readonly code = createLogIdentity()
   readonly genesis = buildLogGenesis({
     creator: ann, creatorAccountId: 'ann', createdAtMs: T0, trustedIssuers: [service.publicKeyHex],
-    domains: [{ domain: 'app', topics: ['ledger'], isDefaultDomain: true }, { domain: 'votes', topics: ['decision/*', 'voices/*/*'] }],
+    settings: { decision: { readers: 'public' } },
     signers: { proofs: { [this.passkey.id]: 'passkey', [this.code.id]: 'code' } },
   }).genesis
   readonly logId = this.genesis.logId
@@ -55,7 +55,7 @@ class Log {
   }
 
   constructor() {
-    this.ok(ann, { relation: 'bind', topics: ['ledger'], domain: 'app', ...program('export default {}') })
+    this.ok(ann, { relation: 'bind', topics: ['ledger'], ...program('export default {}') })
     for (const who of [ben, cem, dan, eve]) this.ok(ann, ...admitAs(who.publicKeyHex, 'admin', NAMES.get(who)))
     for (const who of [ben, cem, dan, eve]) this.ok(ann, { relation: 'grant', subject: acct(who), role: 'owner', target: PAGE })
   }
@@ -88,7 +88,7 @@ class Log {
     for (const who of by.slice(1)) expect(this.voice(who, id)).toBe('ok')
     return id
   }
-  outcome(by: LogPrincipalIdentity, proposalId: string, root: Root, domain = 'votes'): string {
+  outcome(by: LogPrincipalIdentity, proposalId: string, root: Root, domain = 'decision'): string {
     this.roots.set(root.n, root)
     const vote = this.regs.proposals.get(proposalId)?.vote ?? '0'.repeat(64)
     const part = { of: [hexToBytes(this.logId), domain], root: new Uint8Array(32).fill(root.n), word: [], rows: [{ path: Decides.outcomePath(vote), taker: null }], proof: new Uint8Array() }
@@ -256,12 +256,12 @@ describe('nothing gets around whoever decides', () => {
     const log = new Log()
     // Only one capability is gated here, and every governor is an owner
     expect(log.setsQuorum({ ...governors, gated: ['moderate'] })).toBe('ok')
-    const { verifier } = log.regs.domainFinality.get('app')![0]!, by = log.regs.signers.step
+    const { verifier } = log.regs.domainFinality.get('/')![0]!, by = log.regs.signers.step
     const acts: AuthorityAssertion[][] = [
       [{ relation: 'quorum', quorum: { gated: ['govern'], approvers: acct(ann), need: 1 } }], [{ relation: 'quorum', quorum: null }], [log.fee(9)],
-      [{ relation: 'bind', topics: ['other'], domain: 'app', ...program('export default {}') }],
+      [{ relation: 'bind', topics: ['other'], ...program('export default {}') }],
       [{ relation: 'authority_rules', rules: `cas:sha256-${'a'.repeat(64)}` }],
-      [{ relation: 'domain_finality', domain: 'votes', verifier: { ...verifier, config: (notaryPolicy(other.publicKeyHex) as { config?: unknown }).config ?? null } } as unknown as AuthorityAssertion],
+      [{ relation: 'domain_finality', domain: 'decision', verifier: { ...verifier, config: (notaryPolicy(other.publicKeyHex) as { config?: unknown }).config ?? null } } as unknown as AuthorityAssertion],
       [{ relation: 'history_retention', retention: { keep: 'auto', minAgeMs: DAY } }],
       [{ relation: 'revoke_grant', subject: acct(ben), role: 'owner', target: PAGE }, { relation: 'remove_person', accountId: 'ben' }],
     ]
@@ -323,18 +323,18 @@ describe('nothing gets around whoever decides', () => {
 })
 
 describe('voices in a domain of their own', () => {
-  const VOTES: QuorumConfig = { gated: ['govern'], approvers: '@signed-in', votes: 'votes', noticeMs: 14 * DAY, fallback: THREE }
+  const VOTES: QuorumConfig = { gated: ['govern'], approvers: '@signed-in', votes: 'decision', noticeMs: 14 * DAY, fallback: THREE }
   const binds = (rules: JsonValue, more: object = {}) => ({ topics: [...VOTES_TOPICS], ...program('votes', { rules, instanceCommands: ['voice', 'count'], ...more }) })
-  const counted = (log: Log) => log.ok(ann, { relation: 'bind', domain: 'votes', ...binds({ need: [1, 2], of: 'voices', least: 2, voteMs: DAY }) })
+  const counted = (log: Log) => log.ok(ann, { relation: 'bind', ...binds({ need: [1, 2], of: 'voices', least: 2, voteMs: DAY }) })
 
   it('need a program that can make the topics of each vote', () => {
-    for (const bound of [{ ...binds({ need: 1 }), topics: ['decision/*'] }, binds({ need: 1 }, { instanceCommands: ['count'] }), { topics: ['decision/*'], ...program('own') }, { topics: ['voices/*/*'], ...program('own', { instanceCommands: ['aye'] }) }]) {
+    for (const bound of [{ ...binds({ need: 1 }), topics: ['decision/*'] }, binds({ need: 1 }, { instanceCommands: ['count'] }), { topics: ['decision/*'], ...program('own') }, { topics: ['decision/*/*'], ...program('own', { instanceCommands: ['aye'] }) }]) {
       const log = new Log()
-      log.ok(ann, { relation: 'bind', domain: 'votes', ...bound })
+      log.ok(ann, { relation: 'bind', ...bound })
       expect(log.setsQuorum(VOTES)).toBe('AUTHORITY_QUORUM_LOCKOUT')
     }
     const own = new Log()
-    own.ok(ann, { relation: 'bind', domain: 'votes', topics: ['decision/*'], ...program('own', { instanceCommands: ['aye'] }) })
+    own.ok(ann, { relation: 'bind', topics: ['decision/*'], ...program('own', { instanceCommands: ['aye'] }) })
     expect(own.setsQuorum(VOTES)).toBe('ok')
   })
 
@@ -344,7 +344,7 @@ describe('voices in a domain of their own', () => {
     counted(log)
     const { noticeMs: _n, ...now } = VOTES, { fallback: _f, ...nobody } = VOTES
     for (const quorum of [now, nobody, { ...VOTES, need: 2 }]) expect(log.setsQuorum(quorum)).toBe('AUTHORITY_MALFORMED')
-    expect(log.setsQuorum({ ...VOTES, votes: 'app' })).toBe('AUTHORITY_QUORUM_LOCKOUT')
+    expect(log.setsQuorum({ ...VOTES, votes: '/' })).toBe('AUTHORITY_QUORUM_LOCKOUT')
     expect(log.setsQuorum({ ...VOTES, votes: 'authority' })).not.toBe('ok')
     expect(log.setsQuorum(VOTES)).toBe('ok')
   })
@@ -357,7 +357,7 @@ describe('voices in a domain of their own', () => {
     // Not a voice in the authority, another domain, no decision yet, a word that is none, or a root by signers from before
     expect(log.voice(ben, id)).toBe('AUTHORITY_MALFORMED')
     expect(log.carryOut(ben, id)).toBe('AUTHORITY_PROPOSAL_WAITS')
-    expect(log.outcome(ben, id, { n: 1, says: 'passed', throughMs: log.time }, 'app')).toBe('AUTHORITY_MALFORMED')
+    expect(log.outcome(ben, id, { n: 1, says: 'passed', throughMs: log.time }, '/')).toBe('AUTHORITY_MALFORMED')
     expect(log.outcome(ben, id, { n: 2, says: null, throughMs: log.time })).toBe('AUTHORITY_PROPOSAL_WAITS')
     expect(log.outcome(ben, id, { n: 3, says: 'maybe', throughMs: log.time })).toBe('AUTHORITY_MALFORMED')
     expect(log.outcome(ben, id, { n: 4, says: 'passed', throughMs: log.time, step: { number: 7, hash: 'a'.repeat(64) } })).toBe('AUTHORITY_SOURCE')
