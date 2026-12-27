@@ -15,6 +15,7 @@ use chronolog_wasm_compiler::{
 
 mod float;
 pub mod program;
+pub mod stops;
 use program::*;
 
 pub type Reg = u32;

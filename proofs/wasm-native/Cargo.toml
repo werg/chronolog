@@ -7,7 +7,7 @@ publish = false
 description = "Prototype: proves WebAssembly runs as WebAssembly, on word-level chips over binary fields (docs/WASM_NATIVE_PROOFS.md)"
 
 [workspace]
-members = ["lower"]
+members = ["lower", "state"]
 
 [dependencies]
 binius-alloc = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }

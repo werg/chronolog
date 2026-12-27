@@ -485,6 +485,9 @@ impl Chip {
     pub fn n_words(&self) -> usize {
         self.fills.len().max(self.pinned_at + self.n_pinned)
     }
+    pub fn n_muls(&self) -> usize {
+        self.muls.len()
+    }
     pub fn n_ands(&self) -> usize {
         self.ands.len()
     }
