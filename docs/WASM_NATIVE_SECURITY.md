@@ -69,6 +69,9 @@ Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2
 ## Open
 
 - With the system, a proof with a secret shows the set of modules that the run may start, because the verifier builds its facts from them, and that the system ran at all. Hidden sets of programs (stage 6 of WASM_NATIVE_PROCESSES.md) would close this.
+- Hidden sets of programs (stage 6) must keep two things that hold today only because processes are known programs. A space whose cells come by file (a hidden program's lines and image) has no
+  end on its chain, so that chain could run on into a region born later and open its cells as zero: such spaces need an end, or must lie above every region that can be born. And hidden lines must
+  not hold the system's own classes (`Bear`, `Go`, `Settle`): with a system, a hidden `Bear` could begin a region as any other one was.
 - `seal/build.sh --check`, which says that `system.wasm`, `seal.wasm` and `translate.wasm` are what their sources give, runs in no workflow or hook.
 - The lowering, `seal.wasm` and `translate.wasm` are tested, not proved. So are the chips against their instructions: the next machine check is an exporter of constraint systems and a bit-vector
   proof per chip.
@@ -77,3 +80,21 @@ Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2
 - `grown cells` ends its chain on the end cell with no "used" bit. It is safe only because a grown cell needs a `grow` of its page, which the lowering never does beyond the maximum.
 - Pinned columns aren't used by name proofs, only by folds, whose check is fixed by the verifier. Their root is bound in `about`.
 - BLAKE3 has 7 rounds, against SHA-256's 64. Using its compression with our own flags is beyond what BLAKE3's designers claim.
+- **32 bits.** The checker, `system.wasm` and `translate.wasm` run as wasm32, and the tests run on 64 bits. There, `as usize` cuts a number, sums and products of `usize` wrap in release, and `<<` loses high
+  bits, which `overflow-checks` doesn't see either (it checks only by how much one shifts). Two places are known, both as of `89bacee71`:
+  - `wasi_ext.map_shared` with an offset of 4 GiB or more (`host.rs`, `take_shared` and `give_shared`): the program would see the start of the file, where the reference has zeros. That is a false proof. Found by reading.
+  - The guards on sizes (`system_at`, `Soundness`, `shape`): with several shards, sizes pass that 64 bits refuse. The bus term is then 2^-95 or worse where we claim 2^-100. A table whose length wrapped is opened
+    as a shorter one, so we found no false proof from it. The lengths have to be summed in `u64` and bounded (2^28 elements) before anything else uses them, and `tuples * shards` counted in `u64`.
+
+## What has been read
+
+For false proofs, line by line, with two questions: does the run depend on something that the statement doesn't say, and does the statement say something that nobody checked? Read as of `8a9671df4` to `89bacee71`; what changed since hasn't been.
+
+- **Read whole:** in `proofs/system/core/src` all but the files below; `seal/seal`, `seal/system`, `seal/runtime`, `seal/translate`, `seal/sha2`; `system/compiler/src/exec.rs` but for some conversions of floats; `run-statement`;
+  the checker's `lib.rs` and `wire.rs`; `sizes.rs`, `drawn.rs`.
+- **Read in part:** `lower/src/lib.rs` (imports, roles, bounds of memory); `frontend.rs` to line 330. For 32 bits: `system.rs`, `bus.rs`, `opening.rs`, `stated.rs` and `wide.rs` where they compute sizes and places, and upstream's `layout_round`.
+- **Nobody has read:** `reference.rs`, `dylink.rs` and `request.rs` of the core (the reference and the native side only: a mistake there makes a test blind, not a proof false); the rest of `frontend.rs`, `simd.rs`,
+  `softfloat.rs`, `ir.rs` and `abi.rs` of the compiler; upstream's FRI, Merkle trees and ring switching for 32 bits; most of `lower/` for 32 bits, which `translate.wasm` runs.
+
+`private-balance` and `private-notes` import only `args_get`, `args_sizes_get`, `fd_read`, `fd_write` and `proc_exit`, and are proved without the system. The environment, time, answers and maps of files can't reach
+them. The guards on sizes above are in the checker that logs use for them.

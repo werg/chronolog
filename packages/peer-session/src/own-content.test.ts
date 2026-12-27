@@ -257,9 +257,9 @@ it('a large public tree is looked through once, and never where the log names it
     await caught(device)
     return device
   }
-  const first = await open(), files = await Promise.all(Array.from({ length: 1_000 }, (_, i) => first.cas.put(utf8(`file ${i}`), [], 'public')))
+  const first = await open(), files = await Promise.all(Array.from({ length: 1_000 }, (_, i) => first.cas.put(utf8(`{"file":${i}}`), [], 'public')))
   const lists = await Promise.all(Array.from({ length: 10 }, (_, i) => first.cas.put(utf8(`list ${i}`), files.slice(i * 100, i * 100 + 100), 'public'))), top = await first.cas.put(utf8('all lists'), lists, 'public')
-  /** How many of the files a write that names all of them reads before it is made. */
+  /** How many of the files a write that names all of them reads before it is made. They are JSON, which may name content: other files need no reading at all. */
   const reads = async (device: LogApplicationSession) => {
     const get = vi.spyOn(device.cas, 'getMany')
     p.clock.t += 1_000

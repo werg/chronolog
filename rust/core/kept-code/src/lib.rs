@@ -11,7 +11,7 @@ use chronolog_run_statement::{environment, leaf, Field};
 use chronolog_sealed_guest::state::{commit, from_hex, hex, Hash, Reader};
 
 // How a log names a module by its bytes
-#[path = "../../../../proofs/wasi/core/src/cas.rs"]
+#[path = "../../../../proofs/system/core/src/cas.rs"]
 #[allow(dead_code)]
 pub mod cas;
 pub mod link;

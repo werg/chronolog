@@ -12,12 +12,12 @@ use rayon::prelude::*;
 
 use crate::{
     Error,
-    bus::Boundary,
+    bus::{Boundary, Tuples},
     chip::{Chip, Columns, Lin, field, halves},
     drawn::{CHUNK_END, CHUNK_START, HASH_ROOT, IV},
     machine::blake3_rounds,
-    record::{Cell, Step, Tape},
-    system::{Packed, System},
+    record::{Cell, Num, Step, Tape},
+    system::{self, Packed, Shared, System},
     wide::{Pinned, Root},
 };
 
@@ -50,7 +50,7 @@ pub enum Kind {
     Constant,
 }
 use Kind::*;
-const KINDS: [Kind; 9] = [
+pub(crate) const KINDS: [Kind; 9] = [
     Field, Hash, Climb, Bits, Terms, Zip, Put, Look, Constant,
 ];
 
@@ -244,7 +244,7 @@ pub struct Program {
 
 /// Rows that a table of its own is worth. A table has a power of two, so a second one can take what is over.
 const SMALLEST: usize = 3;
-fn split(n: usize) -> Vec<usize> {
+pub(crate) fn split(n: usize) -> Vec<usize> {
     let whole = n.next_power_of_two().ilog2() as usize;
     let half = whole.saturating_sub(1);
     let rest = n.saturating_sub(1 << half);
@@ -269,6 +269,10 @@ struct Sum {
 impl Program {
     /// The rows of what `tape` has. Sums and products go together where nobody else reads what is between.
     pub fn new(tape: &Tape) -> Self {
+        Self::within(tape, &[]).expect("tables that fit")
+    }
+    /// The same in tables of these sizes, the rest of them empty. None if there are more rows than they have. Without any, the sizes that fit.
+    pub fn within(tape: &Tape, sizes: &[(Kind, usize)]) -> Option<Self> {
         let mut uses = vec![0u32; tape.values.len()];
         let mut count = |all: &[Cell]| all.iter().for_each(|c| uses[*c as usize] += 1);
         for step in &tape.steps {
@@ -419,13 +423,23 @@ impl Program {
             same[a as usize] = b;
         }
 
+        let own: Vec<(Kind, usize)>;
+        let sizes = if sizes.is_empty() {
+            let each = lines.iter().flat_map(|(kind, l)| split(l.len()).into_iter().map(|n| (*kind, n)));
+            own = each.collect();
+            &own
+        } else {
+            sizes
+        };
+        let mut room: HashMap<Kind, usize> = HashMap::new();
         let mut tables = vec![];
-        for (kind, lines) in &lines {
-            let mut begin = 0;
-            for log in split(lines.len()) {
-                tables.push((*kind, begin, log));
-                begin += 1 << log;
-            }
+        for (kind, log) in sizes {
+            let begin = room.entry(*kind).or_default();
+            tables.push((*kind, *begin, *log));
+            *begin += 1 << log;
+        }
+        if lines.iter().any(|(kind, l)| room.get(kind).copied().unwrap_or(0) < l.len()) {
+            return None;
         }
         // The rings: the statement's cells have the first slots, and the slots right after these come next
         let n_public = tape.public.len() as u64;
@@ -435,8 +449,8 @@ impl Program {
             assert!(other.is_none(), "two numbers of the statement in one cell");
         }
         let rows = |(kind, begin, log): &(Kind, usize, usize)| {
-            let lines = &lines.iter().find(|(k, _)| k == kind).expect("lines").1;
-            &lines[*begin..(begin + (1 << log)).min(lines.len())]
+            let lines = lines.iter().find(|(k, _)| k == kind).map_or(&[][..], |(_, l)| l);
+            &lines[lines.len().min(*begin)..lines.len().min(begin + (1 << log))]
         };
         let mut rings: HashMap<Cell, Vec<u64>> = HashMap::new();
         let mut slots = 2 * n_public;
@@ -480,34 +494,25 @@ impl Program {
                 words
             })
             .collect();
-        Self {
+        Some(Self {
             lines,
             tables,
             pins,
             n_public: n_public as usize,
-        }
+        })
     }
 
     pub fn system(&self, log_inverse_rate: usize, hiding: bool) -> System {
-        let chips = self.tables.iter().map(|(k, _, log)| (k.chip(), *log));
-        System::new(chips.collect(), log_inverse_rate, hiding, 1)
+        self.form().system(log_inverse_rate, hiding)
     }
-    /// What the checker puts on the bus: the numbers of the statement in their cells.
-    pub fn boundary(&self, numbers: &[B128]) -> Boundary {
-        assert_eq!(numbers.len(), self.n_public);
-        let n = self.n_public as u64;
-        let side = |first: u64| {
-            let all = numbers.iter().zip(first..);
-            all.map(|(x, slot)| {
-                let [lo, hi] = halves(*x);
-                (CELL, vec![slot, lo, hi])
-            })
-            .collect()
-        };
-        Boundary {
-            push: side(1),
-            pull: side(1 + n),
+    pub fn form(&self) -> Form {
+        Form {
+            tables: self.sizes(),
+            n_public: self.n_public,
         }
+    }
+    pub fn boundary(&self, numbers: &[B128]) -> Boundary {
+        self.form().boundary(numbers)
     }
 
     /// The tables with the values of `tape`, which has the same steps.
@@ -533,8 +538,8 @@ impl Program {
             .par_iter()
             .zip(&self.pins)
             .map(|((kind, begin, log), pins)| {
-                let all = &lines(*kind).next().expect("lines").1;
-                let rows = &all[*begin..(begin + (1 << log)).min(all.len())];
+                let all = lines(*kind).next().map_or(&[][..], |(_, l)| l);
+                let rows = &all[all.len().min(*begin)..all.len().min(begin + (1 << log))];
                 let mut inputs = vec![];
                 for (i, line) in rows.iter().enumerate() {
                     let cells = &line.cells;
@@ -600,16 +605,99 @@ impl Program {
     }
 }
 
+/// What a checker of outer proofs needs besides the root: the tables, and how many numbers the statement has. Not the check itself, which the root stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Form {
+    pub tables: Vec<(Kind, usize)>,
+    pub n_public: usize,
+}
+impl Form {
+    pub fn system(&self, log_inverse_rate: usize, hiding: bool) -> System {
+        let chips = self.tables.iter().map(|(k, log)| (k.chip(), *log));
+        System::new(chips.collect(), log_inverse_rate, hiding, 1)
+    }
+    /// What the checker puts on the bus: the numbers of the statement in their cells.
+    pub fn boundary(&self, numbers: &[B128]) -> Boundary {
+        let [push, pull] = self.sides(numbers, |x| halves(*x), |slot| slot);
+        Boundary { push, pull }
+    }
+    /// The same in cells.
+    pub(crate) fn boundary_of(&self, numbers: &[Num]) -> [Tuples<Num>; 2] {
+        self.sides(numbers, Num::halves, |at| Num::from(B128::new(at.into())))
+    }
+    fn sides<N, W: Clone>(
+        &self,
+        numbers: &[N],
+        halves: impl Fn(&N) -> [W; 2],
+        slot: impl Fn(u64) -> W,
+    ) -> [Vec<(u64, Vec<W>)>; 2] {
+        assert_eq!(numbers.len(), self.n_public);
+        let halves: Vec<_> = numbers.iter().map(halves).collect();
+        [1, 1 + self.n_public as u64].map(|first| {
+            let all = halves.iter().zip(first..);
+            all.map(|([lo, hi], at)| (CELL, vec![slot(at), lo.clone(), hi.clone()]))
+                .collect()
+        })
+    }
+    /// As bytes: one for each table's kind and one for its size, then the count. Read back by `read`.
+    pub fn bytes(&self) -> Vec<u8> {
+        let kinds = self.tables.iter().flat_map(|(k, log)| [*k as u8, *log as u8]);
+        let mut out: Vec<u8> = kinds.collect();
+        out.extend((self.n_public as u32).to_le_bytes());
+        out
+    }
+    pub fn read(bytes: &[u8]) -> Option<Self> {
+        let (tables, count) = bytes.split_at_checked(bytes.len().checked_sub(4)?)?;
+        let tables = tables.as_chunks::<2>();
+        if !tables.1.is_empty() {
+            return None;
+        }
+        let tables = tables.0.iter().map(|[k, log]| Some((*KINDS.get(*k as usize)?, *log as usize)));
+        Some(Self {
+            tables: tables.collect::<Option<_>>()?,
+            n_public: u32::from_le_bytes(count.try_into().ok()?) as usize,
+        })
+    }
+}
+
+/// Outer proofs of one kind, for whoever only checks them.
+pub struct Checker {
+    form: Form,
+    system: System,
+}
+impl Checker {
+    pub fn new(form: Form, root: Root, log_inverse_rate: usize, hiding: bool) -> Self {
+        let system = form.system(log_inverse_rate, hiding).with_root(root);
+        Self { form, system }
+    }
+    pub fn verify(&self, numbers: &[B128], proof: &[u8]) -> Result<(), Error> {
+        if numbers.len() != self.form.n_public {
+            return Err("another number of numbers".into());
+        }
+        let boundary = self.form.boundary(numbers);
+        self.system.verify(&[], &boundary, &[proof.to_vec()])
+    }
+}
+
 /// A check that is to be proved, set up: everybody who has the same check has the same root.
 pub struct Fold {
     pub program: Program,
     pub system: System,
     pinned: Pinned<Packed>,
+    rate: usize,
+    hiding: bool,
 }
 impl Fold {
     /// `dry`: the check over zeros.
     pub fn new(dry: &Tape, log_inverse_rate: usize, hiding: bool) -> Self {
-        let program = Program::new(dry);
+        Self::of(Program::new(dry), log_inverse_rate, hiding)
+    }
+    /// In tables of these sizes. Panics if they are too small.
+    pub fn within(dry: &Tape, log_inverse_rate: usize, hiding: bool, sizes: &[(Kind, usize)]) -> Self {
+        let program = Program::within(dry, sizes).expect("tables that fit");
+        Self::of(program, log_inverse_rate, hiding)
+    }
+    fn of(program: Program, log_inverse_rate: usize, hiding: bool) -> Self {
         let system = program.system(log_inverse_rate, hiding);
         let pinned = system.pin(&program.pins);
         let system = system.with_root(pinned.root);
@@ -617,10 +705,16 @@ impl Fold {
             program,
             system,
             pinned,
+            rate: log_inverse_rate,
+            hiding,
         }
     }
     pub fn root(&self) -> Root {
         self.pinned.root
+    }
+    /// What checks its proofs without the check that they are of.
+    pub fn checker(&self) -> Checker {
+        Checker::new(self.program.form(), self.root(), self.rate, self.hiding)
     }
     /// A proof that the check accepts, of what `tape` has.
     pub fn prove(&self, tape: &Tape, rng: impl CryptoRng) -> Result<Vec<u8>, Error> {
@@ -643,4 +737,80 @@ impl Fold {
         let boundary = self.program.boundary(numbers);
         self.system.verify(&[], &boundary, &[proof.to_vec()])
     }
+}
+
+/// The check of some shards of a proof that has several, so that each fold has only as much to do as fits into memory and into the bus. What such a fold says has a fixed form: what the proof is about,
+/// the digest of all roots and the random numbers that all shards share (`System::in_common`), the place of its first shard, the roots of its shards, and the product of their ratios. It says nothing
+/// about whether the shared numbers are the right ones or the bus comes out even. That is for whoever puts the parts together (`whole`).
+///
+/// `first` is a multiple of a power of two that isn't less than the number of shards here.
+pub fn part(
+    of: &System,
+    in_common: &[B128],
+    first: usize,
+    n: usize,
+    proof: Option<&[Vec<u8>]>,
+) -> Result<(), Error> {
+    assert!(first.is_multiple_of(n.next_power_of_two()), "shards that begin elsewhere");
+    let common: Vec<Num> = in_common.iter().map(|x| Num::public(*x)).collect();
+    let (about, shared) = shared_of(&common);
+    assert_eq!(shared.numbers.len(), of.n_shared());
+    let place = Num::public(system::place(first));
+    let roots: Vec<_> = (0..n)
+        .map(|i| system::root_of(proof.map(|p| &p[i][..]), Num::public))
+        .collect();
+    let ratio = of.record_shards(about, &shared, place, &roots, proof)?;
+    Num::public(ratio.value()).equals(&ratio);
+    Ok(())
+}
+fn shared_of(common: &[Num]) -> ([Num; 2], Shared) {
+    let shared = Shared {
+        by_roots: [common[2], common[3]],
+        numbers: common[4..].to_vec(),
+    };
+    ([common[0], common[1]], shared)
+}
+
+/// A part as whoever puts parts together has it: the kind of fold (which stands for the number of its shards), and the proof with its numbers.
+pub struct Part<'a> {
+    pub fold: &'a Checker,
+    pub shards: usize,
+    pub proof: Option<(&'a [B128], &'a [u8])>,
+}
+
+/// The whole check of a proof whose shards are checked in folds of their own: `parts` in the order of the shards. Everything that a part takes for granted is made here, from the statement and the roots.
+pub fn whole(of: &System, boundary: &[Tuples<Num>; 2], parts: &[Part]) -> Result<(), Error> {
+    let about = of.record_about(&[], boundary, of.known());
+    // The last numbers of a part: its roots, and the ratio
+    let own = parts.iter().map(|part| {
+        let n = 2 * part.shards + 1;
+        let numbers = part.proof.map(|(numbers, _)| numbers);
+        if numbers.is_some_and(|all| all.len() != part.fold.form.n_public) {
+            return Err("another number of numbers");
+        }
+        let of = |i: usize| numbers.map_or(B128::new(0), |all| all[all.len() - n + i]);
+        Ok((0..n).map(|i| Num::said(of(i))).collect::<Vec<_>>())
+    });
+    let own: Vec<Vec<Num>> = own.collect::<Result<_, _>>()?;
+    let roots: Vec<[Num; 2]> = own
+        .iter()
+        .flat_map(|own| own[..own.len() - 1].as_chunks::<2>().0)
+        .copied()
+        .collect();
+    let shared = of.record_shared(about, &roots);
+    let mut first = 0usize;
+    let mut ratios = vec![];
+    for (part, own) in parts.iter().zip(&own) {
+        assert!(first.is_multiple_of(part.shards.next_power_of_two()));
+        let place = [Num::from(system::place(first))];
+        let numbers = [&about[..], &shared.by_roots, &shared.numbers, &place, own].concat();
+        let boundary = part.fold.form.boundary_of(&numbers);
+        let proof = part.proof.map(|(_, proof)| [proof.to_vec()]);
+        let proof = proof.as_ref().map(|p| &p[..]);
+        part.fold.system.record(&[], &boundary, proof)?;
+        first += part.shards;
+        ratios.push(own[own.len() - 1]);
+    }
+    of.record_balance(boundary, &shared.numbers, &ratios);
+    Ok(())
 }

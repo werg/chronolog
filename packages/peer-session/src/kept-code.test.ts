@@ -10,6 +10,7 @@ import { ANN, BEN, CHECKER, checkSealed, h, LOG, openedOf, topicOf } from './pri
 import { privateCode, type PrivateCodeValues } from './run-axioms.js'
 import { KEPT_CODE_REF, RUN_AXIOMS_REF } from './sealed-programs.generated.js'
 import { standInReceipt } from './sealed-stand-in.js'
+import { SLICE_OUTCOMES } from './slice-stand-in.js'
 
 vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
@@ -35,8 +36,8 @@ const checks = (yes: string, takes = false) => binaryen.parseText(`(module
 async function lawful() {
   const t = await topicOf('kept-code', {})
   const law: KeptLaw = { checker: await t.put(checks('y')), statement: '"Kept.program" : "Wasm.Promise.FileKeeps" "Fund.Passes" ({file})', shell: await t.put(shell) }
-  const check = async (program: Uint8Array, proof = 'yes', o: { module?: string; args?: readonly string[]; reads?: readonly RunField[] } = {}) => {
-    const run = await t.prove(utf8(proof), { module: o.module ?? law.checker, args: o.args ?? lawCheckerArgs(law, program), opens: [] })
+  const check = async (program: Uint8Array, proof = 'yes', o: { module?: string; args?: readonly string[]; reads?: readonly RunField[]; slice?: Uint8Array } = {}) => {
+    const run = await t.prove(utf8(proof), { module: o.module ?? law.checker, args: o.args ?? lawCheckerArgs(law, program), opens: [], ...(o.slice === undefined ? {} : { slice: o.slice }) })
     return run.read(o.reads ?? KEPT_CODE_READS)
   }
   /** A run by the hidden program itself, as a log would have it. */
@@ -74,6 +75,7 @@ describe('a hidden program that was proved to keep a law', () => {
       (await says({ run, program, shell, programKeys: [own.key], ...o }, args)).why
     const good = await check(program)
     expect(await why(await check(program, 'no'))).toBe('kept-code:refused')
+    for (const slice of SLICE_OUTCOMES) expect(await why(await check(program, 'yes', { slice }))).toBe('kept-code:refused')
     expect(await why(await check(long!.program))).toBe('kept-code:asked')
     expect(await why(await check(program, 'yes', { args: lawCheckerArgs({ ...law, statement: '"Kept.program" : "Anything" ({file})' }, program) }))).toBe('kept-code:asked')
     expect(await why(await check(program, 'yes', { args: [...lawCheckerArgs(law, program), '--kernel'] }))).toBe('kept-code:asked')

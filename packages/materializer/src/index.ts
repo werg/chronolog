@@ -27,6 +27,7 @@ export {
   type ContinuationDefinition, type ContinuationFrontier, type ContinuationOutput, type ContinuationSeed,
   type ContinuationStatus, type ContinuationStep, type ContinuationView,
 } from './continuation-chain.js'
+export * from './job-slices.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
@@ -52,6 +53,7 @@ export * from './wasi-run-lane.js'
 
 export * from './receipt-verifier-artifact.js'
 export * from './sp1-receipt-verifier-artifact.js'
+export * from './wasm-native-checker-artifact.js'
 export * from './sp1-guest-artifacts.js'
 export * from './sp1-prover-client.js'
 export * from './sp1-vk-setup.js'

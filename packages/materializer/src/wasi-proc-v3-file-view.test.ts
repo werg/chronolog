@@ -4,6 +4,7 @@ import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prol
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { FileViews } from './file-view.js'
+import { listFuel } from './guest-memory.js'
 import { $, drop, fork, LIMITS, num, program } from './wasi-job-test-fixture.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram, type RunMount, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -131,12 +132,51 @@ it('refuses every way of writing where a mount is read-only, and what is mounted
   expect(JSON.stringify(commands)).toContain('/w/x')
 })
 
-it('refuses changes by an open descriptor only where no name of the file may be written, and shows no write bits there', async () => {
+it('refuses changes by a descriptor that was opened where a mount is read-only, whatever other names the file has', async () => {
   const fd = (path: string) => `(local.set $m (i32.const 0)) (if ${opens(path, 0, READ)} (then (unreachable))) (local.set $m (i32.load (i32.const 16)))`
   const each = (path: string) => fd(path) + num('(call $fd_times (local.get $m) (i64.const 0) (i64.const 5) (i32.const 4))') + num('(call $fd_chmod (local.get $m) (i32.const 384))') + num('(call $fd_size (local.get $m) (i64.const 0))')
     + drop(`(call $path_mode (i32.const 3) (i32.const 1) '${path}' (i32.const 48))`) + num('(i32.load (i32.const 112))')
-  // /in/f has another name, by which it may be changed; /w/keep/k has not
-  expect((await run(extra(each('/w/keep/k') + bar + each('/in/f')), { mounts: SANDBOX })).stdout).toBe('69 69 2 292 |0 0 2 256')
+  const none = '69 69 2 292'
+  // Nothing of these is written, so the run goes through checkpoints too, which keep what a descriptor may. What a child is given stays so
+  const { stdout, commands } = await run(extra(each('/w/keep/k') + bar + each('/in/f') + bar + each('/in') + fork(num('(call $fd_chmod (local.get $m) (i32.const 384))')) + drop('(call $waitpid (local.get $pid) (i32.const 40) (i32.const 0))')), { mounts: SANDBOX })
+  expect(stdout).toBe(`${none} |${none} |69 69 8 365 69`)
+  expect(commands).toEqual([])
+  // The same file as /in/f, by its other name. The mode is that of the file then, shown without write bits where the mount is read-only
+  const changed = await run(extra(each('/deep/er/a/f') + bar + each('/in/f')), { mounts: SANDBOX })
+  expect(changed.stdout).toBe('0 0 2 384 |69 69 2 256')
+  expect(JSON.stringify(changed.commands)).toContain('"/a/f"')
+})
+
+it('takes a FIFO and the root for as read-only as where they were opened', async () => {
+  const chmods = (path: string) => `(if ${opens(path, 0, READ)} (then (unreachable)))` + num('(call $fd_chmod (i32.load (i32.const 16)) (i32.const 384))')
+  const fifo = await run(extra(num(`(call $path_fifo (i32.const 3) '/w/p' (i32.const 420))`) + chmods('/w/p') + chmods('/again/p')), { mounts: [...SANDBOX, { at: '/again', from: '/mnt/w', readOnly: true }] })
+  expect(fifo.stdout).toBe('0 0 69')
+  const root = num('(call $fd_chmod (i32.const 3) (i32.const 384))') + num('(call $fd_times (i32.const 3) (i64.const 0) (i64.const 5) (i32.const 4))')
+  expect((await run(extra(root), { mounts: [{ at: '/', from: '/mnt/a', readOnly: true }] })).stdout).toBe('69 69')
+})
+
+it('mounts only on what is there, and to look is a read', async () => {
+  const look = (path: string, mounts: RunMount[]) => run(extra(num(stat(path)).repeat(4)), { mounts })
+  await expect(look('/w/on/f', [...SANDBOX, { at: '/w/on', from: '/mnt/a' }])).rejects.toThrow('WASI_RUN_MOUNTS: errno 44')
+  const { stdout, reads } = await look('/mnt/secret/f', [{ at: '/', from: '/' }, { at: '/mnt/secret', from: '/mnt/a' }])
+  expect(stdout).toBe('0 0 0 0')
+  expect(reads).toContain('"/secret"')
+})
+
+it('goes on from an open directory that was renamed, and has what goes through mounts paid by them', async () => {
+  const body = drop(at3('path_mkdir', '/d')) + put('/d/x', 'x') + `(local.set $m (call $open '/d' (i32.const 0)))`
+  const fuel = async (renamed: boolean, more: number, then = '') => {
+    const mounts: RunMount[] = [{ at: '/', tmpfs: true }, ...Array.from({ length: more }, (_, n) => ({ at: `/m${n}`, from: '/mnt/a' }))]
+    const { step } = await jobOf(extra(body + num(rename('/d', renamed ? '/e' : '/d')) + num(stat('x', '(local.get $m)')) + then), { mounts })
+    const { output } = await step(100_000_000)
+    expect(output).toMatchObject({ status: 'exited', stdout: '0 0 ' })
+    return Number(output.usage.wasmOps)
+  }
+  expect(await fuel(false, 500) - await fuel(false, 0)).toBe(0)
+  expect(await fuel(true, 500) - await fuel(true, 0)).toBe(listFuel(501) - listFuel(1))
+  // With no room for any name
+  const list = drop(`(call $readdir ${"(call $open '/' (i32.const 0))"} (i32.const 1024) (i32.const 0) (i64.const 0) (i32.const 8))`)
+  expect(await fuel(false, 500, list) - await fuel(false, 0, list)).toBe(listFuel(500))
 })
 
 it('lists a directory with what is mounted in it', async () => {

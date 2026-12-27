@@ -8,7 +8,7 @@ use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     lower,
     machine::{Program, Run, Runs, Space, chips},
-    sizes::Sizes,
+    sizes::{Kind, Sizes, of_class},
     stated::{self, Question},
     system::System,
 };
@@ -109,6 +109,15 @@ fn a_hidden_program_has_proofs() {
     let mut other = proof.clone();
     other.run[9] ^= 1;
     no(&known_by, &other);
+    // The same tables, but said one by one, as only a run in the open may have them
+    let Sizes::Class(class) = proof.shards.sizes else {
+        panic!("a class")
+    };
+    let mut other = proof.clone();
+    let each = of_class(Kind::Hidden, class, proof.shards.proofs.len());
+    other.shards.sizes = Sizes::Each(each, vec![]);
+    let said = stated::verify_hidden(&known_by, &other).unwrap_err().to_string();
+    assert!(said.contains("tables of just its size"), "{said}");
     // It says nothing about a program that all know
     let known = stated::program(&module).unwrap();
     let mut other = proof.clone();
@@ -263,11 +272,11 @@ fn proofs_of_different_runs_look_the_same() {
         (proof, bytes)
     };
     let (one, bytes) = run([1; 32], 3, 24);
-    let (other, others) = run([2; 32], 300, 24);
+    let (other, others) = run([2; 32], 100, 24);
     assert!(matches!(one.shards.sizes, Sizes::Class(_)));
     assert_eq!((&one.shards.sizes, bytes), (&other.shards.sizes, others));
     // More of one thing than a small class has room for, in shards
-    let (many, bytes) = run([1; 32], 3000, 20);
+    let (many, bytes) = run([1; 32], 400, 20);
     assert_eq!(many.shards.sizes, Sizes::Class(20));
     assert!(bytes.len() > 1);
     let program = stated::program(&module).unwrap();
@@ -277,7 +286,73 @@ fn proofs_of_different_runs_look_the_same() {
         assert!(stated::verify(&program, &wrong).is_err());
     }
     // Anybody can count what a public run did
-    assert!(matches!(run([0; 32], 3, 24).0.shards.sizes, Sizes::Each(_)));
+    assert!(matches!(run([0; 32], 3, 24).0.shards.sizes, Sizes::Each(..)));
+}
+
+/// Where some tables are just too small, a run that anybody can repeat has second ones for them. It isn't for the prover to say more with that.
+#[test]
+fn a_chip_can_have_a_second_table() {
+    use chronolog_wasm_native::machine::{BLIND, HIDDEN, LEAST};
+    let module = |n: usize| {
+        let body = "(local.set $a (i64.add (i64.mul (local.get $a) (i64.const 77)) (i64.const 3)))".repeat(8);
+        let text = format!(
+            r#"(module (memory (export "memory") 1) (func (export "_start") (local $a i64) (local $n i32)
+              (local.set $n (i32.const {n}))
+              (loop $l {body} (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))"#
+        );
+        wat::parse_str(text).unwrap()
+    };
+    let of = Question {
+        max_fuel: 1 << 30,
+        max_memory: 1 << 20,
+        ..Default::default()
+    };
+    // Which lengths need it follows from the tables, so this looks for one
+    let (program, proof) = [1100, 1300, 1700, 2100, 2500]
+        .into_iter()
+        .find_map(|n| {
+            let program = stated::program(&module(n)).unwrap();
+            let proof = stated::prove(&program, None, &of, 1 << 24, 1 << 24, rng()).unwrap();
+            stated::verify(&program, &proof).unwrap();
+            let split = matches!(&proof.shards.sizes, Sizes::Each(_, seconds) if !seconds.is_empty());
+            split.then_some((program, proof))
+        })
+        .expect("a run with tables just too small");
+    let Sizes::Each(firsts, seconds) = &proof.shards.sizes else { unreachable!() };
+    let (chip, second) = seconds[0];
+    // It's only done where it halves what is committed to
+    let committed = |firsts: &[Option<usize>], seconds: &[(usize, usize)]| {
+        let all = chips();
+        let each = firsts.iter().enumerate().filter_map(|(k, log)| Some((k, (*log)?)));
+        let tables = each.chain(seconds.iter().copied()).map(|(k, log)| (all[k].clone(), log));
+        chronolog_wasm_native::system::log_committed(&tables.collect::<Vec<_>>(), 1)
+    };
+    let mut whole = firsts.clone();
+    for (chip, _) in seconds {
+        whole[*chip] = whole[*chip].map(|log| log + 1);
+    }
+    assert_eq!(committed(firsts, seconds) + 1, committed(&whole, &[]));
+    let refused = |firsts: &[Option<usize>], seconds: Vec<(usize, usize)>, why: &str| {
+        let mut wrong = proof.clone();
+        wrong.shards.sizes = Sizes::Each(firsts.to_vec(), seconds);
+        let said = stated::verify(&program, &wrong).unwrap_err().to_string();
+        assert!(said.contains(why), "{said}");
+    };
+    const NONE: &str = "sizes that no proof has";
+    refused(firsts, vec![(chip, second), (chip, second)], NONE);
+    refused(firsts, vec![(chip, firsts[chip].unwrap())], NONE);
+    refused(firsts, vec![(chip, LEAST - 1)], NONE);
+    refused(firsts, vec![(firsts.len(), LEAST)], NONE);
+    refused(firsts, vec![(HIDDEN.start, LEAST)], NONE);
+    let mut blind = firsts.clone();
+    blind[BLIND] = Some(LEAST + 1);
+    refused(&blind, vec![(BLIND, LEAST)], NONE);
+    // Sizes that there could be, but not those of this proof
+    let mut wrong = proof.clone();
+    wrong.shards.sizes = Sizes::Each(firsts.clone(), vec![(chip, second + 1)]);
+    assert!(stated::verify(&program, &wrong).is_err());
+    wrong.shards.sizes = Sizes::Each(firsts.clone(), vec![]);
+    assert!(stated::verify(&program, &wrong).is_err());
 }
 
 /// The way that the closing modules hash a file gives its BLAKE3, however long its two parts are.

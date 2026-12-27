@@ -78,7 +78,7 @@ const ALLOWED_PROC_IMPORTS: &[&str] = &[
     "log_query", "sql_query", "sql_exec", "source_query", "source_push", "user_lookup", "topic_write",
     "cas_get", "cas_put", "sha256", "sha1", "deflate_raw", "inflate_raw",
     "spawn", "last_out_len", "read_last_out", "poll_event", "await_input",
-    "tty_size", "present_frame", "zk_verify",
+    "tty_size", "present_frame", "zk_verify", "zk_verify_module",
 ];
 /// Dynamic-linking host functions imported from `env` (`DL_FUNCTIONS` in `wasm-instrumentation.ts`):
 /// `(name, i32_param_count)`, each returning one `i32`.
@@ -912,7 +912,7 @@ pub fn instrument_with(
                         return rej("v128_boundary");
                     }
                     if allowed_ext {
-                        let expected = crate::host::call_params(module, field);
+                        let expected = crate::calls::call_params(module, field);
                         let ok = match (type_param_bytes.get(ty), type_results.get(ty), expected) {
                             (Some(params), Some(results), Some(expected)) => {
                                 params.len() == expected.len()

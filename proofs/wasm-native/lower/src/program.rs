@@ -92,6 +92,19 @@ pub enum Space {
     Border = 14,
 }
 
+/// Cells that one owner or one memory has lie in regions of so many bits, each at a multiple of its size: a [`Class::Bear`] says of a whole region that it begins as another one was.
+pub const REGION: u32 = 30;
+/// The regions of what has this number as an owner and as a memory: slots, globals of the owner, those of the memory, and the memory itself. As the first one's place, and the bit where the number begins.
+pub const REGIONS: [(u64, u32); 4] = [
+    (SLOTS, OWNER),
+    (GLOBALS, OWNER),
+    (GLOBALS, MEMORY),
+    (memory_of(0), WINDOW + 1 - 3),
+];
+
+/// Nobody has the last two numbers. The very last one is the end of the line of births, and the one before is what it begins as.
+pub const LAST_NUMBERS: [u64; 2] = [NUMBERS - 2, NUMBERS - 1];
+
 /// The first cell of the memory that a frame's word names.
 pub const fn memory_of(who: u64) -> u64 {
     let number = (who & MEMORY_MASK) >> MEMORY;
@@ -147,7 +160,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Go, Settle, Halt, FSum, FMul
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Go, Bear, Settle, Halt, FSum, FMul
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +238,20 @@ pub mod floats {
         pub const DEMOTE: u64 = 1 << 38;
         /// Of `f64`, to an `f32`.
         pub const NARROW: u64 = 1 << 37;
+        /// Where else to go, if a comparison holds: 24 bits from here on.
+        pub const WHERE: u32 = 1;
+        /// How `a` compares to `b`, by `a - b`. A row that isn't one has none of the following flags up to `MAX`.
+        pub const ORDER: u64 = 1 << 43;
+        /// One of the two, or the canonical NaN.
+        pub const PICK: u64 = 1 << 44;
+        /// The comparison holds if it is less, if it is equal, or if what these say isn't so. Neither is for a NaN.
+        pub const LESS: u64 = 1 << 45;
+        pub const EQUAL: u64 = 1 << 46;
+        pub const NOT: u64 = 1 << 47;
+        /// The greater one of the two.
+        pub const MAX: u64 = 1 << 48;
+        /// An `f64`, of which goes away what it has no place for, and nothing is rounded up. All nine bits together.
+        pub const DIRECTED: u64 = 0x1ff << 25;
 
         pub const F64: u64 = 0;
         pub const F32: u64 = TO_F32 | OF_F32 | B_F32;
@@ -232,6 +259,19 @@ pub mod floats {
         /// The sum of two `f64`, rounded once to an `f32`. For whole numbers of 64 bits: such a sum is 0 or at least 1.
         pub const F64_TO_F32: u64 = TO_F32 | NARROW;
         pub const DOWN: u64 = F64_TO_F32 | DEMOTE;
+
+        /// 1 if it is so (`LESS`, `EQUAL`, `NOT`) and 0 if not.
+        pub const fn compare(so: u64, narrow: bool) -> u64 {
+            SUB | ORDER | so | if narrow { OF_F32 | B_F32 } else { 0 }
+        }
+        /// Whether these are the flags of a comparison.
+        pub const fn compares(flags: u64) -> bool {
+            flags & (ORDER | PICK) == ORDER
+        }
+        /// The lesser one of two, or the greater.
+        pub const fn pick(max: bool, narrow: bool) -> u64 {
+            SUB | ORDER | PICK | if max { MAX } else { 0 } | if narrow { F32 } else { 0 }
+        }
     }
 
     /// What a row of the chip for products does.
@@ -494,6 +534,8 @@ pub struct Program {
     pub first: Unit,
     /// The program, if its runs are closed. A verifier doesn't have it if it is hidden.
     pub guest: Option<Unit>,
+    /// Those that a run may start besides, with a system: each has lines, tables and numbers of its own.
+    pub others: Vec<Unit>,
     pub hidden: bool,
     /// What the verifier tells whoever closes the run: cells of [`Space::Facts`].
     pub facts: Vec<(u64, u64)>,
@@ -504,7 +546,11 @@ impl Program {
     /// What a verifier has of it.
     pub fn known(&self) -> impl Iterator<Item = &Unit> {
         let guest = self.guest.as_ref().filter(|_| !self.hidden);
-        [&self.first].into_iter().chain(guest)
+        [&self.first].into_iter().chain(guest).chain(&self.others)
+    }
+    /// Everything that has lines.
+    pub fn units(&self) -> Vec<&Unit> {
+        [&self.first].into_iter().chain(&self.guest).chain(&self.others).collect()
     }
 }
 

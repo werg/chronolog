@@ -5,7 +5,7 @@ import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from '../../materializer/src/wasi-process-proof-artifact.js'
-import { type Case, FIXTURES, runScenario } from '../../materializer/src/wasi-process-proof-fixture.js'
+import { type Case, CASES, runScenario } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { foldedCase } from './folded-fixture.js'
 import {
   checkPrivateHistory, type FoldedRules, PRIVATE_HISTORY_READS, privateHistoryArgs, privateHistoryInput, privateHistoryWords, type PrivateRules, type PrivateStep, readPrivateHistory,
@@ -15,6 +15,7 @@ import { amount, ANN, BEN, checkSealed, h, LOG, openedOf, type SealedStandIn, to
 import type { RunToRead } from './run-axioms.js'
 import { PRIVATE_BALANCE_REF, PRIVATE_HISTORY_REF, PRIVATE_NOTES_REF } from './sealed-programs.generated.js'
 import { standInReceipt } from './sealed-stand-in.js'
+import { SLICE_OUTCOMES } from './slice-stand-in.js'
 
 vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
@@ -41,6 +42,14 @@ describe('the history of a private topic', () => {
     const too = await t.prove(advanceInput({ key: h(4), state: amount(5n), nextKey: h(5), asks: amount(6n) }))
     await expect(check({ steps: [...steps, { does: 'advance', author: ANN, proof: too.sealed }] })).rejects.toThrow('PRIVATE_HISTORY_REFUSED: step 3')
     await expect(check({ rules: { ...rules, code: h(1) } })).rejects.toThrow('PRIVATE_HISTORY_RULES')
+    // Nor does a slice of a job, which could have begun in the middle of the program with whatever it was to have checked. The same run as a whole one is the next step
+    const next = (slice?: Uint8Array) => t.prove(advanceInput({ key: h(4), state: amount(5n), nextKey: h(5), asks: amount(1n) }), slice === undefined ? {} : { slice })
+    for (const slice of SLICE_OUTCOMES) {
+      const { proof, sealed } = await next(slice)
+      await expect(check({ steps: [...steps, { does: 'advance', author: ANN, proof: sealed }] })).rejects.toThrow('PRIVATE_HISTORY_REFUSED: step 3')
+      expect(await t.send('advance', { proof })).toBe('private-state:refused')
+    }
+    expect(await t.send('advance', { proof: (await next()).proof })).toBe('ok')
   }, 60_000)
 
   it('has each note once, and says how many came in without a proof', async () => {
@@ -64,8 +73,8 @@ describe('the history of a private topic', () => {
     const rules: FoldedRules = { log: LOG, topic: 'purse', from, program: PRIVATE_BALANCE_REF }
     const read = (run: Awaited<ReturnType<typeof t.prove>>, image?: string): RunToRead =>
       run.read(PRIVATE_HISTORY_READS, standInReceipt(run.journal, image === undefined ? undefined : hexToBytes(image)))
-    const step = async (i: number, o: { at?: string; image?: string; asks?: bigint } = {}) =>
-      read(await t.prove(advanceInput({ key: h(i + 1), state: amount(left[i]!), nextKey: h(i + 2), asks: amount(o.asks ?? left[i]! - left[i + 1]!) }), { says: { to: i }, ...(o.at === undefined ? {} : { at: o.at }) }), o.image)
+    const step = async (i: number, o: { at?: string; image?: string; asks?: bigint; slice?: Uint8Array } = {}) =>
+      read(await t.prove(advanceInput({ key: h(i + 1), state: amount(left[i]!), nextKey: h(i + 2), asks: amount(o.asks ?? left[i]! - left[i + 1]!) }), { says: { to: i }, ...(o.at === undefined ? {} : { at: o.at }), ...(o.slice === undefined ? {} : { slice: o.slice }) }), o.image)
     const fold = (of: Parameters<typeof privateHistoryInput>[0], by = rules, module = folds) => t.prove(privateHistoryInput(of), { module, args: privateHistoryArgs(by) })
     const steps = await Promise.all([0, 1, 2].map(i => step(i)))
     const one = await fold({ steps: steps.slice(0, 1) }), two = await fold({ earlier: read(one), steps: steps.slice(1, 2) }), all = await fold({ earlier: read(two), steps: steps.slice(2) })
@@ -85,6 +94,12 @@ describe('the history of a private topic', () => {
     expect(await why({ steps }, { ...rules, program: PRIVATE_NOTES_REF })).toBe('private-history:step')
     expect(await why({ steps: [await step(0, { asks: 101n })] })).toBe('private-history:step')
     expect(await why({ steps }, { ...rules, code: h(1), axioms: [] })).toBe('private-history:step')
+    // A slice of a job in place of a step, and in place of the history before
+    for (const slice of SLICE_OUTCOMES) {
+      expect(await why({ steps: [await step(0, { slice })] })).toBe('private-history:step')
+      const earlier = read(await t.prove(privateHistoryInput({ steps: steps.slice(0, 1) }), { module: folds, args: privateHistoryArgs(rules), slice }))
+      expect(await why({ earlier, steps: steps.slice(1) })).toBe('private-history:earlier')
+    }
     // An earlier history by other rules, or a step in its place, or none that goes on
     expect(await why({ earlier: read(one), steps: steps.slice(1) }, { ...rules, from: h(9) })).toBe('private-history:earlier')
     expect(await why({ earlier: steps[0]!, steps: steps.slice(1) })).toBe('private-history:earlier')
@@ -114,7 +129,7 @@ describe('the history of a private topic', () => {
   }, 60_000)
 
   it('is proved for real by the workflow in this run (process-receipts.yml)', async () => {
-    const step = await runScenario((JSON.parse(readFileSync(join(FIXTURES, 'cases.json'), 'utf8')) as Case[]).find(c => c.name === 'private-balance')!.scenario, hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID))
+    const step = await runScenario((JSON.parse(readFileSync(CASES, 'utf8')) as Case[]).find(c => c.name === 'private-balance')!.scenario, hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID))
     const dir = ownedTempDir('folded-case-'), image = h(7), put = (receipt: Uint8Array) => {
       for (const [name, data] of [['journal.bin', step.journal], ['proof.json', JSON.stringify({ image })], ['receipt.bin', receipt]] as const) writeFileSync(join(dir, name), data)
     }
