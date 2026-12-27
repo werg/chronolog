@@ -11,6 +11,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { checkBinding, type ShownBinding } from './shown-binding.js'
+import { SLICE_OUTCOMES } from './slice-stand-in.js'
 
 const open: LogApplicationSession[] = []
 afterEach(async () => { for (const app of open.splice(0)) await app.close() })
@@ -71,6 +72,7 @@ describe('what is said of a program that stays hidden', () => {
     const as = (module: string) => readBoundCode({ program: hexToBytes(module.slice(-64)), rules: utf8(PROCESS_RULES), outcome: runOutcome('exit'), stdout: utf8(JSON.stringify(answer)) })
     expect(as(BOUND_CODE_REF)).toEqual(answer)
     expect(() => as(program.module)).toThrow('BOUND_CODE_PROGRAM')
+    for (const outcome of SLICE_OUTCOMES) expect(() => readBoundCode({ program: hexToBytes(BOUND_CODE_REF.slice(-64)), outcome, stdout: utf8(JSON.stringify(answer)) })).toThrow('BOUND_CODE_REFUSED')
     expect(() => readBoundCode({ stdout: utf8(JSON.stringify(answer)) })).toThrow('BOUND_CODE_HIDDEN')
     expect(await says({ binding, among: null, topic: true })).toMatchObject({ topic: 'notes', unchangedSinceMs: null, programs: [] })
   }, 60_000)
