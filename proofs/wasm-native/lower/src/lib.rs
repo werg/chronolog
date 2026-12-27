@@ -2039,6 +2039,10 @@ impl Out {
 
     /// After the last line. A call goes on there when it comes back.
     fn go_on(&mut self, to: u32) {
+        if self.lines.last().unwrap().class == Class::Settle {
+            // That one goes to the first line of all, and whoever comes back does so to the next one
+            self.put(Class::Li, 0, BRIDGE, 0, [0; 3]);
+        }
         let last = self.lines.last_mut().unwrap();
         if matches!(last.class, Class::Call | Class::CallR) {
             last.c[0] = to as u64
@@ -2719,9 +2723,6 @@ impl Fun {
         self.at = stop;
         self.set_global(ENDED, K(ASKED));
         self.i(I::Settle);
-        // The line that it comes back to
-        let d = self.reg();
-        self.mov(d, K(0));
         self.end(End::Jump(on));
         self.at = on;
     }
