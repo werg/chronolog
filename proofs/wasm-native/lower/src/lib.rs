@@ -127,6 +127,8 @@ enum I {
     Blake(V, V, V),
     /// The region that begins at the second cell was the one at the first when it was then: [`Class::Bear`].
     Bear(V, V, V),
+    /// Nobody opens a cell from the first one to the second, in the whole run: [`Class::Rest`]. The third is 1 if they are of pages that were added, and 0 if they were there at first.
+    Rest(V, V, V),
     /// Of what kind, and where the eight words begin that say what another proof shows: [`Class::Claim`].
     Claim(V, V),
     Fuel(u64),
@@ -185,7 +187,7 @@ impl I {
                 f(a);
                 f(b);
             }
-            I::Select(_, a, b, c) | I::Blake(a, b, c) | I::Bear(a, b, c) => [a, b, c].into_iter().for_each(f),
+            I::Select(_, a, b, c) | I::Blake(a, b, c) | I::Bear(a, b, c) | I::Rest(a, b, c) => [a, b, c].into_iter().for_each(f),
             I::Get(..) | I::Call(_) | I::Fuel(_) | I::Settle | I::Time(_) | I::Frame(..) | I::Line(..) => {}
         }
     }
@@ -2380,6 +2382,10 @@ impl Out {
                 );
                 self.put(Class::Bear, a, 0, b, [c as u64, 0, 0]);
             }
+            I::Rest(a, b, c) => {
+                let (a, b, c) = (self.reg(a, spare), self.reg(b, spare + 1), self.reg(c, spare + 2));
+                self.put(Class::Rest, a, 0, b, [c as u64, 0, 0]);
+            }
             I::Claim(a, b) => {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Claim, a, 0, b, [0; 3]);
@@ -2812,7 +2818,8 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
     }
     // Every number of a line has one meaning
     let lines = NOWHERE as usize - out.missing.len();
-    let most_globals = if guest { GUEST_ROOM } else { GUEST_GLOBALS } as usize;
+    // Between a module's own and those of a program lies one that nobody has: spaces that touch would have room for two links in the chain of cells
+    let most_globals = if guest { GUEST_ROOM } else { GUEST_GLOBALS - 1 } as usize;
     if out.here() as usize >= lines || globals.len() + FIRST_GLOBAL as usize > most_globals {
         return Err(format!(
             "a program with too many lines or globals: {} and {}",
@@ -2981,6 +2988,20 @@ fn system_import(name: &str, place: Place) -> Option<Fun> {
                 });
                 f.i(I::Bear(from, to, R(at)));
             }
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        // rest(memory, from, to, added): nobody opens the pages of 4 KiB from this one to that one, exclusive, of the memory with this number
+        "inflate_raw" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let number = f.shift(Sh::Shl, true, R(0), K((WINDOW + 1 - 3) as u64));
+            let memory = f.alu(Alu::Xor, true, number, K(memory_of(0)));
+            let [from, to] = [1, 2].map(|r| {
+                let cells = f.shift(Sh::Shl, true, R(r), K(9));
+                f.alu(Alu::Add, true, cells, memory)
+            });
+            let last = f.alu(Alu::Sub, true, to, K(1));
+            f.i(I::Rest(from, last, R(3)));
             f.mov(0, K(0));
             f.end(End::Return);
         }

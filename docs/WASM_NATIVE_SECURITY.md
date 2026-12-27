@@ -38,6 +38,26 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 the sibling leaf, and confirm the guess. Name proofs were safe even before, because their rows always hold a 256-bit secret (the run's salt, or a hidden program's). `System` with `hiding` alone was not.
 **Fixed in `ab86c0fb2`:** a random salt of 128 bits in each leaf, hashed and never combined (`wide.rs` `a_leaf_beside_an_opened_one_tells_nothing`), for about 4 KB per proof.
 
+## Cells that nobody opened
+
+A line `Rest` (`machine.rs`, chip "rest") says of cells A to L that no row of the whole run opened any of them. The system uses it for pages of a job's saved memory that a slice never touched: they keep their hash, and are neither
+brought nor looked at.
+
+1. **What opens a cell.** Every access takes a tuple `MEM(cell, value, time)` away and puts one back, so each cell that is used has a first tuple. Three chips push one: `cells`, with a link of the first `CHAIN`; `grown cells`, with a link
+   of the second one, for a page that a `Grow` line added; and `inherited`, for a region that a `Bear` line began. No others do.
+2. **Links only rise.** A row of the first two chips pulls the number `before`, pushes `cell`, and holds `before < cell` over 64 bits. A `Rest` row pulls `before`, pushes L, and holds `before < A` and `A <= L`. So it is a rising link too.
+3. **How many cross a place.** The bus is balanced, so for each number c the links from below c to c or above are as many as the verifier's beginnings below c less its ends below c. A space from s to e, exclusive, begins at `s - 1` and
+   ends at `e`. The second word of a link says whether its number is a cell that is used, or only an end. The first chain ends with a 0 there and a `Rest` on it has a 1, so its last link is never a `Rest`. So for c in one space it is one link, and between two spaces none, if at least one number lies between the end of one space and the first cell of the next. `spaces()` has to hold that, and a test checks it.
+4. **So there is no room.** A link that opens c crosses c. So does a `Rest` with A <= c <= L, since `before < A <= c`. Both can't be.
+5. **Over a border.** A `Rest` that begins before its memory or ends after it would cross a place where no link does. An empty or reversed range would be a link that doesn't rise, and could make up for a second one: 2. forbids it. That
+   a place has one memory and several users (threads, or a copy that was mapped as shared) changes nothing: the cell is the same, and is opened once.
+6. **What the line doesn't say.** It speaks of one chain. The third word of a link says which, and every link keeps it. The pages that a module begins with are opened on the first chain only, since `memory.grow` adds only pages above them, and all
+   others on the second one only. A `Rest` on the second chain over a module's first pages holds and says nothing about them. So whoever uses it splits the range there, by the module that it compiled itself. And it says nothing about a region that was born, whose cells `inherited` opens: slices have one
+   process and none is born in them, and stages with more of them need another rule first.
+7. **Cells of the image.** The verifier gives the first value of each cell of a module's data. Its tuple has to be taken, so each is opened, and no `Rest` can cover one. A proof that lists what it used of its programs (`opened.rs`) leaves
+   the cells of all other chunks out of the spaces, so no link crosses them, a `Rest` neither. So a page with data can't be called untouched in the first slice of a job, where that would say that it's empty. The system doesn't rely on
+   this: in a first slice it asks for every page from the first to the last one with data (`sites::DATA`).
+
 ## Error in bits
 
 These are upper bounds as powers of two, from the code's own sizes:
@@ -77,7 +97,7 @@ Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2
   proof per chip.
 - Upstream's wrapper and m4 have no published proof that we know of.
 - The `8n/|F|` constant is our reading of the papers. It needs checking against their exact statements.
-- `grown cells` ends its chain on the end cell with no "used" bit. It is safe only because a grown cell needs a `grow` of its page, which the lowering never does beyond the maximum.
+- `grown cells` ends its chain on the end cell with nothing in the "used" word. It is safe only because a grown cell needs a `grow` of its page, which the lowering never does beyond the maximum.
 - Pinned columns aren't used by name proofs, only by folds, whose check is fixed by the verifier. Their root is bound in `about`.
 - BLAKE3 has 7 rounds, against SHA-256's 64. Using its compression with our own flags is beyond what BLAKE3's designers claim.
 - **32 bits.** The checker, `system.wasm` and `translate.wasm` run as wasm32, and the tests run on 64 bits. What guards against numbers that are cut off or wrap is below, under Closed. What `<<` loses in the high bits is seen by none of it. No test runs the checker's own arithmetic at its limits as wasm32.
