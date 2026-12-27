@@ -345,6 +345,19 @@ fn a_proof_in_another_form_is_not_read() {
 }
 
 #[test]
+fn no_proof_is_handed_out_that_a_device_refuses_for_its_size() {
+    let (with, mut shards) = read(&fixture(ALL[0]).proof);
+    let rest = wire::write(with, &shards).len() - shards.proofs[0].len();
+    shards.proofs[0].resize(wire::MAX_BYTES - rest, 0);
+    let bytes = wire::hand_out(with, &shards).expect("just as many as a device takes");
+    assert!(wire::read(&bytes).is_some());
+    shards.proofs[0].push(0);
+    let why = wire::hand_out(with, &shards).unwrap_err().to_string();
+    assert!(why.starts_with(chronolog_wasm_native::stated::TOO_LARGE), "{why}");
+    assert!(wire::read(&wire::write(with, &shards)).is_none());
+}
+
+#[test]
 fn a_table_of_another_size_is_refused() {
     quiet();
     let f = fixture(PUBLIC);
