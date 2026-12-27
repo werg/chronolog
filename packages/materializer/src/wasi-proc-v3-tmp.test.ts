@@ -235,8 +235,8 @@ describe('a resident process\'s /tmp', () => {
     const first = await run()
     expect(first).toMatchObject({ status: 'suspended' })
     const [listing, env] = first.stdout!.split('|')
-    // The root lists /tmp beside the drive; HOME is /tmp
-    expect(direntNames(utf8(listing!))).toEqual(['dev', 'mnt', 'tmp'])
+    // The root lists /tmp beside the drive and the system's directories, by name; HOME is /tmp
+    expect(direntNames(utf8(listing!))).toEqual(['bin', 'dev', 'mnt', 'tmp', 'usr'])
     expect(env!.split('\0')).toContain('HOME=/tmp')
     expect(first.commands ?? []).toEqual([])
     // The checkpoint links /tmp; the file's bytes are a blob of it, not inline in the host state
@@ -303,7 +303,7 @@ describe('a resident process\'s /tmp', () => {
     module.dispose()
     const { run, cold } = await setup(bytes)
     const result = await run()
-    expect([...utf8(result.stdout!)]).toEqual([0, 0, 0, 28, 8, 63, 52, 5, 116, 109, 0, 0, 5])
+    expect([...utf8(result.stdout!)]).toEqual([0, 0, 0, 28, 8, 63, 20, 5, 116, 109, 0, 0, 5])
     expect(result.commands ?? []).toEqual([])
     expect(await cold()()).toEqual(result)
   })
@@ -317,7 +317,7 @@ describe('a resident process\'s /tmp', () => {
     const ino = 2 ** 30
     const files = Array.from({ length: 1800 }, (_, i) => ['/d/pkg' + String(i).padStart(4, '0'), ino + i + 2, ref, 9, 9, 0o644, '7'])
     const encoded = utf8(canonicalJson({
-      format: PROC_TMP_FORMAT, nextIno: ino + files.length + 2, dirs: [['/d', ino, 0o755, '7']], files: [...files, ['/d/x', ino + 1, ref, 9, 9, 0o644, '7']],
+      format: PROC_TMP_FORMAT, nextIno: ino + files.length + 2, dirs: [['/d', ino, 0o755, '7']], files: [...files, ['/d/x', ino + 1, ref, 9, 9, 0o644, '7']], symlinks: [],
     }, { maxBytes: 1024 * 1024, maxNodes: 65536, maxDepth: 32 }))
     expect(encoded.length).toBeGreaterThan(171477)
     const checkpoint = async (data: Uint8Array) => {
@@ -333,7 +333,7 @@ describe('a resident process\'s /tmp', () => {
     const warm = await run(resume)
     expect(warm.stdout?.endsWith('hello tmp')).toBe(true)
     expect(await cold()(resume)).toEqual(warm)
-    const oversized = await checkpoint(utf8(JSON.stringify({ dirs: [], files: [], format: PROC_TMP_FORMAT, nextIno: ino, pad: 'x'.repeat(1024 * 1024) })))
+    const oversized = await checkpoint(utf8(JSON.stringify({ dirs: [], files: [], format: PROC_TMP_FORMAT, nextIno: ino, symlinks: [], pad: 'x'.repeat(1024 * 1024) })))
     expect(await cold()({ checkpointRoot: oversized, deliveries: GO })).toEqual({ rejected: 'wasi:invalid_checkpoint' })
   })
 
@@ -349,7 +349,7 @@ describe('a resident process\'s /tmp', () => {
       const text = canonicalJson({ ...ckpt, tmpRoot } as unknown as JsonValue), root = casRef(await cas.put(utf8(text), linksIn(text), 'public'))
       return run({ checkpointRoot: root, deliveries: GO })
     }
-    const base = { format: PROC_TMP_FORMAT, nextIno: 2 ** 30 + 2, dirs: [['/d', 2 ** 30, 0o755, '7']] }
+    const base = { format: PROC_TMP_FORMAT, nextIno: 2 ** 30 + 2, dirs: [['/d', 2 ** 30, 0o755, '7']], symlinks: [] }
     // The node as stored resumes
     expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9, 0o644, '7']] })).toMatchObject({ status: 'exited', exitCode: 0 })
     expect(tmp.files[0]![2]).toBe(casRef(blob.hash))
@@ -360,6 +360,11 @@ describe('a resident process\'s /tmp', () => {
     for (const about of [[0o1000, '7'], [0o644, '-7']]) expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9, ...about]] })).toEqual(invalid)
     expect(await forge({ ...base, files: [['/e/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9, 0o644, '7']] })).toEqual(invalid)
     expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9, 0o644, '7']] }, [])).toEqual(invalid)
+    // A link that leads nowhere, one where a directory is, and one in no directory
+    const file = ['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9, 0o644, '7']
+    const linked = (...symlinks: JsonValue[]) => forge({ ...base, nextIno: 2 ** 30 + 3, files: [file], symlinks })
+    expect(await linked(['/l', 2 ** 30 + 2, 'd', '7'])).toMatchObject({ status: 'exited', exitCode: 0 })
+    for (const bad of [['/l', 2 ** 30 + 2, '', '7'], ['/d', 2 ** 30 + 2, 'x', '7'], ['/l', 2 ** 30 + 1, 'd', '7'], ['/e/l', 2 ** 30 + 2, 'd', '7']]) expect(await linked(bad)).toEqual(invalid)
   })
 })
 

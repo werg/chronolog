@@ -127,7 +127,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
     expect(fx.vkHex).toBe(WASI_SP1_AGGREGATOR_VK)
     expect(fx.stmt.startRamRoot).toBe('3f19ac396750eff4908460104264c3c0c8a50b962127c15b0bce4e3c2a1a4776')
     expect(fx.stmt.endRamRoot).toBe('0b300eac425090992de18ea60b3b40428aa8bcb557e3660e49706bef2fa326e2')
-    expect(fx.stmt.totalFuelUsed).toBe(5026)
+    expect(fx.stmt.totalFuelUsed).toBe(4821)
 
     // Round-trip initial SP1 state node in CAS
     expect(await readContinuationSp1State(cas, initialStateRef, 'public')).toEqual(initialState)
@@ -144,12 +144,12 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
       toStatus: 'terminated',
       trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       expectedSteps: 3,
-      expectedFuelUsed: 5026,
+      expectedFuelUsed: 4821,
     })
 
     expect(advanced.sequence).toBe(3)
     expect(advanced.stepsAdvanced).toBe(3)
-    expect(advanced.fuelUsed).toBe(5026)
+    expect(advanced.fuelUsed).toBe(4821)
     expect(advanced.status).toBe('terminated')
     expect(advanced.definition).toBe(definitionRef)
     expect(advanced.state).toEqual({
@@ -198,7 +198,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
       chainProof,
       trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       expectedSteps: 3,
-      expectedFuelUsed: 5026,
+      expectedFuelUsed: 4821,
       fuel: fuel1,
     })
     const verified2 = await verifyContinuationSp1ChainProof(cas, {

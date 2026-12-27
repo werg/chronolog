@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ownedTempDir } from '../../../tools/lib/owned-temp.js'
 import { FuelMeter } from './fuel.js'
@@ -257,7 +257,8 @@ describe('wasi-proc-v3 process proof statements', () => {
       new URL('../../../proofs/wasi/target/debug/chronolog-wasi-prover', import.meta.url).pathname,
       new URL('../../../proofs/wasi/target/release/chronolog-wasi-prover', import.meta.url).pathname,
     ]
-    const proverBin = proverCandidates.find(p => existsSync(p))
+    // The one that was built last: an older one goes by older rules
+    const proverBin = proverCandidates.filter(p => existsSync(p)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]
     if (proverBin !== undefined) {
       const dir = ownedTempDir('chronolog-dylink-')
       try {
@@ -410,9 +411,10 @@ describe('a proof of a program that throws or catches', () => {
   }, 60_000)
 })
 
-async function provedCertificate(st: ScenarioStore, receipt = read('receipt.bin')): Promise<WasiProcessProof> {
+/** `of`: the folder that holds the case's receipt. */
+async function provedCertificate(st: ScenarioStore, receipt = read('receipt.bin'), of = '.'): Promise<WasiProcessProof> {
   const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
-  expect(bytesToHex(read('journal.bin'))).toBe(bytesToHex(run.journal))
+  expect(bytesToHex(read(`${of}/journal.bin`))).toBe(bytesToHex(run.journal))
   return putWasiProcessProof(st.cas, { ...REFERENCE, receipt, run })
 }
 
@@ -440,22 +442,18 @@ describe('a proved drive, pipe and child-process run', () => {
     await expect(verifyWasiProcessProof(st.cas, await provedCertificate(st, receipt))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
   }, 120_000)
 
-  /** `fixtures/other-guest`: a genuine receipt of the same journal, by a guest that is not the pinned one. */
+  /** `notes-jet`: a genuine receipt of what the pinned guest would say too, by a guest that is not the pinned one. */
   it('is refused when another guest than the pinned one proved it, whichever image it names', async () => {
-    const st = await scenarioStore(scenario('pipeline'))
-    const proof = await provedCertificate(st, read('../../other-guest/receipt.bin'))
-    const { image } = JSON.parse(new TextDecoder().decode(read('../../other-guest/proof.json'))) as { image: string }
+    const st = await scenarioStore(scenario('notes'))
+    const proof = await provedCertificate(st, read('../notes-jet/receipt.bin'), '../notes-jet')
+    const { image, jet } = JSON.parse(new TextDecoder().decode(read('../notes-jet/proof.json'))) as { image: string; jet: WasiProcessJetBuild }
     const own = { ...proof, proof: { ...proof.proof, image } }
     await expect(verifyWasiProcessProof(st.cas, proof)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     await expect(verifyWasiProcessProof(st.cas, own)).rejects.toThrow('WASI_PROCESS_IMAGE_MISMATCH')
     // Only the image is at fault: a replica that trusts that image by name accepts the receipt
-    const run = await runScenario(scenario('pipeline'))
-    const jet: WasiProcessJetBuild = {
-      ...(JSON.parse(new TextDecoder().decode(read('../notes-jet/proof.json'))) as { jet: WasiProcessJetBuild }).jet,
-      modules: [run.module], maxMemoryBytes: run.invocation.maxMemoryBytes, translator: WASI_PROCESS_JET_TRANSLATOR, imageId: image,
-    }
     const { verifierRef, receiptRef } = proof.proof, named: WasiProcessProof = { ...proof, proof: { profile: 'risc0-wasi/v1', engine: 'jet', image, jet, verifierRef, receiptRef } }
-    await expect(verifyWasiProcessProof(st.cas, named, { trustedJetImages: new Set([image]) })).resolves.toMatchObject({ run: { run: run.stated.run } })
+    const { run } = await verifyWasiProcessProof(st.cas, named, { trustedJetImages: new Set([image]) })
+    expect(bytesToHex(run.run)).toBe(cases.find(c => c.name === 'notes')!.journal)
     // A replica that is offered it runs the step itself
     const request = { fn: st.fn, inputs: st.inputs, context: st.context }
     const replica = table(st, [proof])

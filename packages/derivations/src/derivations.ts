@@ -92,7 +92,7 @@ export const challengesIn = (entry: LogEntry): readonly (Challenge & Said)[] => 
 export interface EvaluateClaimsResult {
   readonly accepted: boolean
   /** Explicitly separates independent replay verification from configured quorum trust. */
-  readonly basis: 'replay' | 'quorum-trust' | 'none'
+  readonly basis: 'executed' | 'claimed' | 'none'
   readonly ambiguous: boolean
   readonly outputRoot: string | null
   readonly trustedClaimers: readonly string[]
@@ -111,7 +111,7 @@ export interface EvaluateClaimsResult {
  * What the claims in a log's entries say about a derivation.
  * - Separates stale claims (different `derivationHash` after history reordering) from actual fraud.
  * - Rejects ambiguous quorum ties (`ambiguous: true`) instead of choosing by encounter order.
- * - Reports explicit verification `basis` (`'replay'` vs `'quorum-trust'` vs `'none'`).
+ * - Reports explicit verification `basis` (`'executed'` vs `'claimed'` vs `'none'`).
  * - Drops every claim of a signer that equivocates (two outputs for one derivation) and reports it.
  * - Throws `CLAIM_POLICY_THRESHOLD_INVALID` for a quorum threshold that is not an integer >= 1.
  */
@@ -167,7 +167,7 @@ export function evaluateClaims(
     }
     return {
       accepted: true,
-      basis: 'replay',
+      basis: 'executed',
       ambiguous: false,
       outputRoot: expected,
       trustedClaimers: [...matchedSigners].sort(),
@@ -209,7 +209,7 @@ export function evaluateClaims(
     }
     return {
       accepted: true,
-      basis: 'replay',
+      basis: 'executed',
       ambiguous: false,
       outputRoot: expected,
       trustedClaimers: [...matched].sort(),
@@ -235,7 +235,7 @@ export function evaluateClaims(
   const [bestOutput, bestSigners] = qualifying[0]!
   return {
     accepted: true,
-    basis: 'quorum-trust',
+    basis: 'claimed',
     ambiguous: false,
     outputRoot: bestOutput,
     trustedClaimers: [...bestSigners].sort(),

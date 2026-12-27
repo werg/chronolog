@@ -270,7 +270,7 @@ function canStageDriveCommand(c, allowed) {
   const args = c?.arguments;
   const paths = c?.command === 'move' ? [args?.from, args?.to]
     : c?.command === 'utimes' && args?.list === undefined ? Object.keys(args?.times ?? {})
-    : ['writeFile', 'writeTree', 'delete', 'mkdir', 'chmod', 'utimes'].includes(c?.command) ? [args?.path] : null;
+    : ['writeFile', 'writeTree', 'delete', 'mkdir', 'symlink', 'chmod', 'utimes'].includes(c?.command) ? [args?.path] : null;
   return paths !== null && paths.every(path => typeof path === 'string' &&
     path.startsWith('/') && !path.includes('\0') && !path.includes('\\') &&
     // A tree of files may go to the drive's root: anywhere on it, so only where all of it is allowed.

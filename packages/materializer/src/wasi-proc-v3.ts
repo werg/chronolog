@@ -10,8 +10,6 @@ import {
   putBlobDag,
   readBlobDag,
   tryDecodePackageNode,
-  deflateRawDeterministic,
-  inflateRawBounded,
   parseCasRef,
   CasContentInvalidError,
   CasMissingNodeError,
@@ -19,8 +17,6 @@ import {
   statBlobDag,
   tryDecodeBlobTreeNode,
   openBlobDagSync,
-  DEFAULT_CAS_MAX_CHUNK_BYTES,
-  sha1Hex,
   tryParseCasRef,
   type CasPartition,
   type ChronologPackageNode,
@@ -31,10 +27,9 @@ import { packageNodeOf } from './decoded-nodes.js'
 import { DESCRIPTOR_CONTENT, WASI_PROC_V3_DESCRIPTOR_FORMAT } from './named-content.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import type { FetchMissing } from './derivation-job.js'
-import { loadedReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import {
   committedPathOf, listingDigest, vfsRegionDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
-  missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, SHARED_DIRS, stageDriveFiles, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot,
+  inPackages, missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, SYSTEM_DIRS, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
@@ -50,7 +45,7 @@ import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWa
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
-import { answering, GuestCallError, guestFuelLimit, GuestMemory, guestJson, guestObject, guestString, guestText, leastFuel, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
+import { answering, GuestCallError, guestFuelLimit, GuestMemory, guestObject, guestString, guestText, leastFuel, listFuel, readable, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
 import { ContentAhead, PendingContentError, RunContent } from './content-names.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
@@ -58,9 +53,10 @@ import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
-import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
+import { chronologCalls } from './wasi-chronolog-calls.js'
+import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
@@ -224,7 +220,6 @@ const MAX_LIVE_INSTANCES = 32
 /** A run's stdout or stderr past this refuses it (`wasi:output_too_large`). */
 export const WASI_PROC_V3_MAX_STDIO_BYTES = 4 * 1024 * 1024
 const MAX_STDIO_BYTES = WASI_PROC_V3_MAX_STDIO_BYTES
-const MAX_COMPRESS_BYTES = 16 * 1024 * 1024
 /** How often a run may stop for one kind of thing before this device gives up. */
 const MAX_STOPS = 256
 /** How often a run may miss the same content after it was loaded. */
@@ -1315,9 +1310,6 @@ const MAX_LINKS = 40, MAX_LINK_TARGET = 4095
 
 const normPath = (raw: string): string | null => normalizePosixPath(raw)
 
-/** The directories of `/usr` beside `bin`, which show those of all packages (`SHARED_DIRS`), with their inodes. */
-const USR_INODES: ReadonlyMap<string, number> = new Map(SHARED_DIRS.map((dir, i) => ['/' + dir, 24 + i]))
-
 function parentOf(p: string): string {
   if (p === '/') return '/'
   const idx = p.lastIndexOf('/')
@@ -1456,13 +1448,9 @@ export class DemandVfs {
     let content: Uint8Array | StoredFile | undefined
     if (path?.ns === 'mnt' && !this.#mntDeletedAnc(path.sub)) content = openCommittedVfsFile(this.#cas, this.#recordMntRead(path.sub), this.#partition)
     else if (path?.ns === 'pkg') {
-      const node = this.#pkg.stat(path.sub)
+      const node = this.#pkg.at(path.sub)
       if (node?.kind === 'file') content = node.reader
-    } else if (path?.ns === 'usr') {
-      const node = this.#pkg.shared(path.sub)
-      if (node?.kind === 'file') content = node.reader
-    } else if (path?.ns === 'bin') content = this.#pkg.command(path.sub.slice(1))?.reader
-    else if (path?.ns === 'chronolog') {
+    } else if (path?.ns === 'chronolog') {
       const node = this.#chronologFs?.stat(path.sub)
       if (node) content = chronologFileContent(node)
     }
@@ -1550,21 +1538,13 @@ export class DemandVfs {
     return ns === 'tmp' ? parentOf(sub) === '/' : sub === '/'
   }
 
-  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'bin' | 'usr' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
+  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
     const p = normPath(rawPath)
     if (p === null) return null
     if (p === '/') return { ns: 'root', sub: '/' }
     if (p === '/mnt') return { ns: 'mnt', sub: '/' }
     if (p.startsWith('/mnt/')) return { ns: 'mnt', sub: p.slice(4) }
-    if (p === '/pkg') return { ns: 'pkg', sub: '/' }
-    if (p.startsWith('/pkg/')) return { ns: 'pkg', sub: p.slice(4) }
-    if (this.#posix) {
-      if (p === '/usr') return { ns: 'usr', sub: '/' }
-      const bin = p.startsWith('/usr/') ? p.slice(4) : p
-      if (bin === '/bin') return { ns: 'bin', sub: '/' }
-      if (bin.startsWith('/bin/')) return { ns: 'bin', sub: bin.slice(4) }
-      if (p.startsWith('/usr/')) return { ns: 'usr', sub: bin }
-    }
+    if (this.#posix ? inPackages(p) : p === '/pkg' || p.startsWith('/pkg/')) return { ns: 'pkg', sub: p }
     if (p === '/dev') return { ns: 'dev', sub: '/' }
     if (p.startsWith('/dev/')) return { ns: 'dev', sub: p.slice(4) }
     if (p === '/tmp' || p.startsWith('/tmp/')) return { ns: 'tmp', sub: p }
@@ -1596,21 +1576,12 @@ export class DemandVfs {
       if (n === undefined) return null
       return { kind: n.kind, ino: n.ino, size: n.file?.byteLength ?? 0, mode: modeOf(n), updatedAtMs: n.updatedAtMs, ...(n.mtimeNs !== undefined ? { mtimeNs: n.mtimeNs } : {}), ...(n.target !== undefined ? { target: n.target } : {}), readOnly: false }
     }
-    if (s.ns === 'usr') {
-      const own = s.sub === '/' ? 21 : USR_INODES.get(s.sub)
-      if (own !== undefined) return { kind: 'dir', ino: own, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-    }
-    if (s.ns === 'bin') {
-      if (s.sub === '/') return { kind: 'dir', ino: 22, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-      const command = this.#pkg.command(s.sub.slice(1))
-      return command === null ? null : { kind: 'file', ino: command.ino, size: command.size, mode: 0o555, updatedAtMs: 0, readOnly: true }
-    }
-    if (s.ns === 'pkg' || s.ns === 'usr') {
-      const node = s.ns === 'pkg' ? this.#pkg.stat(s.sub) : this.#pkg.shared(s.sub)
+    if (s.ns === 'pkg') {
+      const node = this.#pkg.at(s.sub)
       if (node === null) return null
       return node.kind === 'dir'
         ? { kind: 'dir', ino: node.ino, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-        : { kind: 'file', ino: node.ino, size: node.size, mode: 0o444, updatedAtMs: 0, readOnly: true }
+        : { kind: 'file', ino: node.ino, size: node.size, mode: node.executable ? 0o555 : 0o444, updatedAtMs: 0, readOnly: true }
     }
     // /mnt
     const o = this.mntOverlay.get(s.sub)
@@ -1628,16 +1599,14 @@ export class DemandVfs {
     if (s.ns === 'chronolog') return this.#chronologFs?.readdir(s.sub) ?? null
     if (s.ns === 'root') {
       const base: { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly mode?: number }[] = [
-        ...(this.#posix ? [{ name: 'bin', kind: 'dir' as const, ino: 22 }] : []),
         { name: 'dev', kind: 'dir', ino: 20 },
         { name: 'mnt', kind: 'dir', ino: 1 },
         ...(this.#posix ? [{ name: 'nix', kind: 'dir' as const, ino: 23 }] : []),
         { name: 'pkg', kind: 'dir', ino: 3 },
         { name: 'tmp', kind: 'dir', ino: 2 },
-        ...(this.#posix ? [{ name: 'usr', kind: 'dir' as const, ino: 21 }] : []),
       ]
-      if (this.#chronologFs !== null) {
-        return [...base, ...this.#chronologFs.rootEntries()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      if (this.#posix || this.#chronologFs !== null) {
+        return [...base, ...(this.#posix ? SYSTEM_DIRS.map(dir => ({ ...dir, kind: 'dir' as const })) : []), ...this.#chronologFs?.rootEntries() ?? []].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       }
       return base
     }
@@ -1656,12 +1625,7 @@ export class DemandVfs {
       }
       return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     }
-    if (s.ns === 'pkg') return this.#pkg.readdir(s.sub)
-    if (s.ns === 'usr') {
-      if (s.sub === '/') return [{ name: 'bin', kind: 'dir', ino: 22 }, ...[...USR_INODES].map(([dir, ino]) => ({ name: dir.slice(1), kind: 'dir' as const, ino }))]
-      return this.#pkg.sharedEntries(s.sub) ?? (USR_INODES.has(s.sub) ? [] : null)
-    }
-    if (s.ns === 'bin') return s.sub === '/' ? (this.#pkg.readdir('/') ?? []).map(entry => ({ ...entry, kind: 'file' as const })) : null
+    if (s.ns === 'pkg') return this.#pkg.list(s.sub)
     // /mnt
     const st = this.stat(rawPath)
     if (st === null || st.kind !== 'dir') return null
@@ -2568,7 +2532,6 @@ function buildProcessHost(
   }
   const dv = (): DataView => guest.view()
   const u8 = (): Uint8Array => guest.bytes()
-  const readMem = (ptr: number, len: number): Uint8Array => guest.range(ptr, len)
   const readStr = (ptr: number, len: number): string => guest.text(ptr, len)
   const writeOut = (bytes: Uint8Array, outPtr: number, outCap: number): number => {
     procState.lastOut = bytes
@@ -2616,10 +2579,6 @@ function buildProcessHost(
 
   const askTopic = (topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } => {
     return askSharedTopic(shared, topic, query)
-  }
-  /** `stage` as a `chronolog_proc` write answers it. */
-  const staged = (topic: string, command: string, args: JsonValue): number => {
-    return stage(shared, topic, command, args) ? 0 : -4
   }
   // A `/dev/chronolog` request makes the call its import makes, at the same charge.
   // One-shot runs omit `handleHttp` / `handleLink` (no `await_http` or file linking).
@@ -3313,105 +3272,22 @@ function buildProcessHost(
 
   // Direct Chronolog host imports (`chronolog_proc`) — zero 9P / vsock / execd / CLI marshaling!
   const chronologProc: Record<string, (...a: never[]) => unknown> = {
+    ...chronologCalls({
+      guest, partition: shared.partition, cas: shared.cas, onMissing: shared.onMissing, admitted: shared.admittedCas,
+      charge: chargeHost, writeOut, ask: askTopic, mayWrite: topic => shared.writesAllowed.has(topic), stage: (topic, command, args) => stage(shared, topic, command, args),
+      pay(units) {
+        syncFuelFromWasm()
+        chargeUnits(units)
+        syncFuelToWasm()
+      },
+      proofChecked: (input, told) => shared.proofChecked?.(input, told),
+    }),
     last_out_len: () => procState.lastOut.byteLength,
     read_last_out: (outPtr: number, outCap: number) => {
       chargeHost(Math.min(procState.lastOut.byteLength, outCap >>> 0))
       const n = Math.min(procState.lastOut.byteLength, outCap >>> 0)
       if (n > 0) u8().set(procState.lastOut.subarray(0, n), outPtr >>> 0)
       return n
-    },
-    // zk_verify(receipt, receiptLen, journal, journalLen, image) -> 1 valid, 0 invalid, -2 bad
-    // arguments, -3 over the fixed verifier budget. `image` is 0 (the pinned RISC Zero reference
-    // image) or 32 bytes naming a jet image or SP1 Mode B verifying key the caller has already
-    // decided to trust. `CGZ1`-framed compressed receipts (~803 KiB) dispatch to the pinned SP1
-    // Hypercube v6.10.0 verifier (requiring explicit 32-byte `image`); raw receipts dispatch to
-    // the pinned RISC Zero verifier. The pinned verifier runs natively for a fixed charge: the
-    // verdict depends on the bytes alone.
-    zk_verify: (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, imagePtr: number) => {
-      const rl = receiptLen >>> 0, jl = journalLen >>> 0, size = u8().byteLength
-      if (rl === 0 || rl > 1024 * 1024 || jl > 32768 || (receiptPtr >>> 0) + rl > size || (journalPtr >>> 0) + jl > size ||
-        (imagePtr !== 0 && (imagePtr >>> 0) + 32 > size)) return -2
-      const receipt = readMem(receiptPtr, rl).slice()
-      const isSp1 = rl >= 8 && receipt[0] === 0x43 && receipt[1] === 0x47 && receipt[2] === 0x5a && receipt[3] === 0x31
-      if (isSp1 && imagePtr === 0) return -2
-      chargeHost(rl + jl)
-      syncFuelFromWasm()
-      chargeUnits(ZK_VERIFY_FUEL)
-      syncFuelToWasm()
-      // The first call may stop the run to load it. So the answer never says whether it was there
-      const verifier = loadedReceiptVerifier(isSp1 ? 'sp1-rv64-wasi/v1' : 'risc0-wasi/v1')
-      const input = {
-        receipt, journal: readMem(journalPtr, jl).slice(),
-        ...(imagePtr === 0 ? {} : { image: readMem(imagePtr, 32).slice() }),
-      }
-      try {
-        verifier.verify(input, { fuel: new FuelMeter(ZK_VERIFY_BUDGET), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
-        shared.proofChecked?.(input, 1)
-        return 1
-      } catch (error) {
-        if (error instanceof HostFaultError) throw error
-        const told = error instanceof FuelExhaustedError ? -3 : 0
-        shared.proofChecked?.(input, told)
-        return told
-      }
-    },
-    sha256: (ptr: number, len: number, outHexPtr: number) => {
-      const data = readMem(ptr, len)
-      chargeHost(data.byteLength)
-      const hex = utf8(bytesToHex(sha256Sync(data)))
-      u8().set(hex, outHexPtr >>> 0)
-      return 64
-    },
-    sha1: (ptr: number, len: number, outHexPtr: number) => {
-      const data = readMem(ptr, len)
-      chargeHost(data.byteLength)
-      const hex = utf8(sha1Hex(data))
-      u8().set(hex, outHexPtr >>> 0)
-      return 40
-    },
-    deflate_raw: (ptr: number, len: number, outPtr: number, outCap: number) => {
-      const data = readMem(ptr, len)
-      if (data.byteLength > MAX_COMPRESS_BYTES) return -1
-      chargeHost(data.byteLength)
-      const compressed = deflateRawDeterministic(data)
-      return writeOut(compressed, outPtr, outCap)
-    },
-    inflate_raw: (ptr: number, len: number, outPtr: number, outCap: number) => {
-      const data = readMem(ptr, len)
-      if (data.byteLength > MAX_COMPRESS_BYTES) return -1
-      chargeHost(data.byteLength)
-      try {
-        const plain = inflateRawBounded(data, MAX_COMPRESS_BYTES)
-        return writeOut(plain, outPtr, outCap)
-      } catch {
-        return -1
-      }
-    },
-    cas_get: (hashPtr: number, hashLen: number, outPtr: number, outCap: number) => {
-      const rawHash = readStr(hashPtr, hashLen)
-      const hash = tryParseCasRef(rawHash) ?? rawHash
-      if (!HEX64_RE.test(hash)) return -2
-      if (!shared.admittedCas.has(hash)) return -3
-      const readPart: CasPartition | 'any' = shared.partition === 'public' ? 'public' : 'any'
-      const node = shared.cas.getSyncView(hash, readPart)
-      if (node === null) return shared.onMissing(hash)
-      for (const link of node.links) shared.admittedCas.add(link)
-      chargeHost(node.bytes.byteLength)
-      return writeOut(node.bytes, outPtr, outCap)
-    },
-    cas_put: (bytesPtr: number, bytesLen: number, linksPtr: number, linksLen: number, outHashPtr: number) => {
-      const bytes = readMem(bytesPtr, bytesLen).slice()
-      const linksRaw: unknown = linksLen > 0 ? guestJson(readStr(linksPtr, linksLen)) : []
-      if (!Array.isArray(linksRaw) || !linksRaw.every((l): l is string => typeof l === 'string' && HEX64_RE.test(l))) return -2
-      for (const link of linksRaw) {
-        if (!shared.admittedCas.has(link)) return -3
-      }
-      if (bytes.byteLength > DEFAULT_CAS_MAX_CHUNK_BYTES) return -2
-      chargeHost(bytes.byteLength)
-      const hash = shared.cas.putSync(bytes, linksRaw, shared.partition)
-      shared.admittedCas.add(hash)
-      u8().set(utf8(hash), outHashPtr >>> 0)
-      return 64
     },
     user_lookup: (namePtr: number, nameLen: number, uid: number, outPtr: number, outCap: number) => {
       const n = nameLen >>> 0
@@ -3424,61 +3300,6 @@ function buildProcessHost(
       chargeHost(bytes.byteLength)
       if (!shared.userReads.has(key)) shared.userReads.set(key, userLookupDigest(result))
       return writeOut(bytes, outPtr, outCap)
-    },
-    topic_write: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number) => {
-      if (topicLen <= 0 || reqLen <= 0 || (topicPtr >>> 0) + topicLen > u8().byteLength || (reqPtr >>> 0) + reqLen > u8().byteLength) return -2
-      chargeHost(topicLen + reqLen)
-      const topic = readStr(topicPtr, topicLen)
-      if (!shared.writesAllowed.has(topic)) return -3
-      let req: unknown
-      try { req = parseJson(readStr(reqPtr, reqLen)); canonicalJson(req as JsonValue) } catch { return -2 }
-      if (!isRecord(req) || typeof req['command'] !== 'string' || req['command'].length === 0 || !Object.hasOwn(req, 'arguments')) return -2
-      return staged(topic, req['command'], req['arguments'] as JsonValue)
-    },
-    log_query: (topicPtr: number, topicLen: number, qPtr: number, qLen: number, outPtr: number, outCap: number) => {
-      const topic = readStr(topicPtr, topicLen)
-      const query = qLen > 0 ? guestJson(readStr(qPtr, qLen)) : null
-      chargeHost((topicLen >>> 0) + (qLen >>> 0))
-      const ans = askTopic(topic, query)
-      const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
-      return writeOut(bytes, outPtr, outCap)
-    },
-    sql_query: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
-      const topic = readStr(topicPtr, topicLen) || 'db'
-      if (!SQL_TOPIC_RE.test(topic)) return writeOut(utf8(JSON.stringify({ ok: false, code: 'db:invalid_topic' })), outPtr, outCap)
-      const req = guestObject(readStr(reqPtr, reqLen))
-      chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      const ans = askTopic(topic, sqlTopicQuery({ ...req, sql: guestString(req.sql ?? '') }))
-      const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
-      return writeOut(bytes, outPtr, outCap)
-    },
-    sql_exec: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number) => {
-      const topic = readStr(topicPtr, topicLen) || 'db'
-      if (!SQL_TOPIC_RE.test(topic)) return -2
-      if (!shared.writesAllowed.has(topic)) return -3
-      const req = guestObject(readStr(reqPtr, reqLen))
-      chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      return staged(topic, 'exec', req)
-    },
-    source_query: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
-      const topic = readStr(topicPtr, topicLen) || 'source'
-      if (!SOURCE_TOPIC_RE.test(topic)) return writeOut(utf8(JSON.stringify({ ok: false, code: 'source:invalid_topic' })), outPtr, outCap)
-      const req = guestJson(readStr(reqPtr, reqLen))
-      chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      const ans = askTopic(topic, req)
-      const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
-      return writeOut(bytes, outPtr, outCap)
-    },
-    source_push: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number) => {
-      const topic = readStr(topicPtr, topicLen) || 'source'
-      if (!SOURCE_TOPIC_RE.test(topic)) return -2
-      if (!shared.writesAllowed.has(topic)) return -3
-      const req = guestObject(readStr(reqPtr, reqLen))
-      chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      const action = req.action === 'deleteRef' ? 'deleteRef' : 'push'
-      const args: Record<string, JsonValue> = { ...req }
-      delete args.action
-      return stage(shared, topic, action, args) ? 0 : -4
     },
     spawn: (reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
       if (!mayNest()) {

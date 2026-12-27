@@ -11,11 +11,14 @@ proof_mode="${2:-all}"
 [[ "$proof_mode" = all || "$proof_mode" = prover || "$proof_mode" = jets ]] || exit 1
 mkdir -p "$proof_root/downloads"
 
+# A release host refuses now and then (403, 5xx), and hours of proofs wait for these files
+proof_fetch() { curl --fail --location --retry 8 --retry-all-errors --retry-max-time 900 --proto '=https' --tlsv1.2 -o "$2" "$1"; }
+
 proof_install_archive() {
   local url="$1" checksum="$2" destination="$3" archive="$proof_root/downloads/$2.tar.gz"
   if [[ -f "$destination/.chronolog-sha256" ]] && [[ "$(cat "$destination/.chronolog-sha256")" = "$checksum" ]]; then return; fi
   if [[ ! -f "$archive" ]]; then
-    curl --fail --location --retry 3 --proto '=https' --tlsv1.2 "$url" -o "$archive.partial"
+    proof_fetch "$url" "$archive.partial"
     printf '%s  %s\n' "$checksum" "$archive.partial" | sha256sum --check --status
     mv "$archive.partial" "$archive"
   fi
@@ -51,13 +54,12 @@ SUMS
   }
   if ! proof_check_jets 2>/dev/null; then
     mkdir -p "$proof_jets/llvm"
-    curl --fail --location --retry 3 --proto '=https' --tlsv1.2 -o "$proof_root/downloads/wabt.deb" \
-      'https://launchpad.net/ubuntu/+archive/primary/+files/wabt_1.0.36+dfsg+~cs1.0.36-2ubuntu1_amd64.deb'
+    proof_fetch 'https://launchpad.net/ubuntu/+archive/primary/+files/wabt_1.0.36+dfsg+~cs1.0.36-2ubuntu1_amd64.deb' "$proof_root/downloads/wabt.deb"
     dpkg-deb --extract "$proof_root/downloads/wabt.deb" "$proof_jets"
     # 1.6 GB, of which the compiler and its own headers are needed
-    curl --fail --location --retry 3 --proto '=https' --tlsv1.2 \
-      'https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-Linux-X64.tar.xz' |
-      tar -xJ -C "$proof_jets/llvm" --strip-components=1 --wildcards '*/bin/clang' '*/bin/clang-19' '*/bin/llvm-ar' '*/lib/clang/19/include/*'
+    proof_fetch 'https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-Linux-X64.tar.xz' "$proof_root/downloads/llvm.tar.xz"
+    tar -xJf "$proof_root/downloads/llvm.tar.xz" -C "$proof_jets/llvm" --strip-components=1 --wildcards '*/bin/clang' '*/bin/clang-19' '*/bin/llvm-ar' '*/lib/clang/19/include/*'
+    rm "$proof_root/downloads/llvm.tar.xz"
     proof_check_jets
   fi
   "$proof_jets/usr/bin/wasm2c" --version

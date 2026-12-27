@@ -105,7 +105,7 @@ const CALLS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
 }
 /** The calls only one of the hosts has. */
 const ONLY: Readonly<Record<CallHost, ReadonlySet<string>>> = {
-  'one-shot': new Set(['log_query', 'sql_query', 'source_query', 'topic_write', 'cas_get', 'cas_put', 'deflate_raw', 'inflate_raw', 'spawn', 'zk_verify'].map(name => `chronolog_proc.${name}`)),
+  'one-shot': new Set(),
   resident: new Set(['poll_event', 'await_input', 'await_http', 'tty_size', 'present_frame'].map(name => `chronolog_proc.${name}`)),
 }
 

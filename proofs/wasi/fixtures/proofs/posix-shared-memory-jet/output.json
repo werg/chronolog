@@ -1,0 +1,1 @@
+{"commands":[{"arguments":{"base64":"U0hNX0RBVEE=","mode":420,"path":"/shared.bin"},"command":"writeFile"}],"exitCode":0,"stderr":"","stdout":"","usage":{"bytesHashed":0,"casBytes":0,"jsTicks":0,"pageReads":0,"pageWrites":0,"sigVerifies":0,"sqlSteps":0,"wasmOps":12452},"writes":{}}

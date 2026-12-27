@@ -528,7 +528,8 @@ and files with modes and times.
   0.2 to 2 s for each G. A log that runs programs supplied by others should set a lower `maxFuel` for
   them than for its own.
 - **Commands as files.** `/bin` and `/usr/bin` hold the run's commands as read-only executable files,
-  so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`.
+  so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`. A resident process
+  sees them as a one-shot run does, and `/usr` as below.
 - **Headers and libraries in one place.** `/usr/include`, `/usr/lib` and `/usr/share` show what the run's packages have in the
   directory of that name, all in one, read-only. Of two files at one path, that of the package whose name comes first is shown. A package's
   library tree (`tool.libRoot`), which can be large and is a program's own, is not shown.
@@ -538,7 +539,8 @@ and files with modes and times.
 - **Symbolic links.** `path_symlink` makes one in `/tmp`, `/nix` or on the drive, where it is staged as
   the `symlink` command. Every call follows them on the way to a name, and at the name itself unless
   it asks not to; `..` after a link is what is above where it leads. More than 40 for one path are
-  `ELOOP`. (Without the field `path_symlink` is `ENOSYS`, and a drive's link is not followed.)
+  `ELOOP`. A resident process has links in `/tmp` and on the drive by the same rules. A link never widens what it may reach
+  (`vfsAllow`): that is asked of where the link leads. (A one-shot run without the field has `ENOSYS` for `path_symlink`, and does not follow a drive's link.)
 - **`/dev/fd/<n>`**, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` open the process's own descriptor again,
   pipes included, as a shell's `<(command)` needs.
 - **`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom`** are in every run, also a long-running one, which
@@ -557,6 +559,18 @@ and files with modes and times.
   and for a file changed after the run read it: what the run built from it before stays older. Each step of a
   long-running job is such a run.
   The mode of what the run did not write is staged alone (`chmod`), so a write to the file by another run stays.
+
+## Host calls of a resident process
+
+A resident process has every call of `chronolog_proc` that a one-shot run has, with the same answers at the same price
+([`wasi-chronolog-calls.ts`](../packages/materializer/src/wasi-chronolog-calls.ts) is both hosts' code), so one program, such as a shell, runs either way. Two things
+differ:
+
+- `cas_get` and `cas_put` take content that an answer to one of its queries named, what that content links, and what the process made itself. That holds in any
+  later step: a checkpoint lists it, and links what the process made.
+- `spawn`, which runs a program to its end within the call, answers `{"ok":false,"code":"proc:spawn_unavailable"}`: no step could be stopped in it. `posix_spawn` starts one.
+
+A topic write that has no room left in the step answers -4 ([drive files](#drive-files-in-wasi-proc-v3)).
 
 ## Host calls through /dev/chronolog
 
@@ -884,8 +898,8 @@ in it with the same calls as on the drive, and can run or load a program from it
 
 Its bytes are kept in the process's checkpoint, so a step that resumes it sees what the last
 step left, on whichever replica resumes it: one that ran the last step, one that restored the
-checkpoint cold, or a fork. A checkpoint links a `chronolog-proc-tmp/v3` node (canonical JSON
-`{ format, nextIno, dirs: [[path, ino, mode, mtime]], files: [[path, ino, ref, size, stored, mode, mtime]] }`, paths below
+checkpoint cold, or a fork. A checkpoint links a `chronolog-proc-tmp/v4` node (canonical JSON
+`{ format, nextIno, dirs: [[path, ino, mode, mtime]], files: [[path, ino, ref, size, stored, mode, mtime]], symlinks: [[path, ino, target, mtime]] }`, paths below
 `/tmp` and strictly increasing, linking each file's content: a blob, or a page tree for more than
 16 MiB). `mtime` is in nanoseconds, in decimal, and a file's `mode` is null until one is set. `stored` is what the file counts toward the cap, its holes apart. A file a step did not
 change keeps its content, and one restored is read only when the process reads it. Reading it back costs no fuel, so a

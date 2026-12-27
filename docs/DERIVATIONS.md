@@ -267,8 +267,8 @@ Mirrors serve content by its hash and no claims: a claim counts by who may write
 
 `evaluateClaims(derivation, entries, policy, replayFn?, sanctionedSigners?)` decides whether a derived output is usable and says on what basis:
 
-- `{ mode: 'replay' }` recomputes the derivation (`replayFn`) and accepts only its own result (`basis: 'replay'`). Claims are provenance or mismatch evidence; signers whose claims contradict the replay are reported as sanctions (`invalid_claim_output`).
-- `{ mode: 'm-of-n', threshold, trustedSigners }` and `{ mode: 'spot-check', ... }` accept an output that `threshold` trusted signers, named by their ids, claim (`basis: 'quorum-trust'`): an explicit trust choice, not independent verification.
+- `{ mode: 'replay' }` recomputes the derivation (`replayFn`) and accepts only its own result (`basis: 'executed'`). Claims are provenance or mismatch evidence; signers whose claims contradict the replay are reported as sanctions (`invalid_claim_output`).
+- `{ mode: 'm-of-n', threshold, trustedSigners }` and `{ mode: 'spot-check', ... }` accept an output that `threshold` trusted signers, named by their ids, claim (`basis: 'claimed'`): an explicit trust choice, not independent verification.
 
 The evaluator drops every claim of a signer that claimed two outputs for one derivation (`equivocators`), refuses ambiguous quorum ties (`ambiguous: true`) instead of choosing by encounter order, and separates claims about an earlier derivation hash (`staleClaims`, never treated as fraud) from conflicting ones. `evaluateDerivation()` and `verifyDerivationOutput()` in `@chronolog/materializer` recompute a derivation with durable `drvHash -> outputHash` memoization. External, non-reproducible build claims remain provenance and cannot produce a verified computation result.
 

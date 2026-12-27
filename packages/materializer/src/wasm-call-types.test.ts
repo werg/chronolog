@@ -40,13 +40,12 @@ it.each(['one-shot', 'resident'] as const)('a %s run has every call the table of
   expect(await run(importing(offeredCalls(host)), host)).toMatchObject({ exitCode: 0 })
 })
 
-it('refuses a program with a call of the other kind of run', async () => {
+it('has every call of a one-shot run in a resident one, and refuses a one-shot program with a call that only the other has', async () => {
   const only = (host: CallHost, other: CallHost) => offeredCalls(host).filter(c => !offeredCalls(other).some(o => o.module === c.module && o.name === c.name))
-  for (const [host, other] of [['one-shot', 'resident'], ['resident', 'one-shot']] as const) {
-    const calls = only(host, other)
-    expect(calls.length).toBeGreaterThan(0)
-    for (const call of calls) expect([call.name, await run(importing([call]), other)]).toEqual([call.name, { rejected: 'wasi:module_rejected' }])
-  }
+  expect(only('one-shot', 'resident')).toEqual([])
+  const calls = only('resident', 'one-shot')
+  expect(calls.length).toBeGreaterThan(0)
+  for (const call of calls) expect([call.name, await run(importing([call]), 'one-shot')]).toEqual([call.name, { rejected: 'wasi:module_rejected' }])
 })
 
 it('admits a resident program by its bytes, whoever made it', async () => {
