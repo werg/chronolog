@@ -176,7 +176,7 @@ pub fn listed(files: &[(Opened, Place)], used: Vec<Vec<Used>>) -> Result<Listed,
 pub fn chunks_of(
     file: &[u8],
     place: &Place,
-    read: impl Fn(u32) -> bool,
+    read: impl Fn(u64) -> bool,
     touched: &[u64],
 ) -> Vec<Used> {
     let head = Head::read(&file[..Head::len(file).unwrap() * CHUNK]).unwrap();
@@ -188,7 +188,7 @@ pub fn chunks_of(
             let chunk = Lines::read(chunk).unwrap();
             let mut bits = vec![0; (chunk.count as usize).div_ceil(8)];
             for i in (0..chunk.count as usize)
-                .filter(|i| read(place.first_line + chunk.first + *i as u32))
+                .filter(|i| read(place.first_line + chunk.first as u64 + *i as u64))
             {
                 bits[i / 8] |= 1 << (i % 8);
             }

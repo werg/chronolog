@@ -3,11 +3,11 @@
 use std::path::Path;
 
 use chronolog_wasi_proof_core::{cas::blob_dag_hash, content::CasNode, request, statement::Invocation};
-use chronolog_wasm_compiler::exec;
+use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, Class, GLOBALS, Keep, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
+    machine::{ALONE, CLAIMED, Class, GLOBALS, Keep, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
     stated,
     system::System,
 };
@@ -121,9 +121,8 @@ fn a_call_is_answered_by_the_system() {
     let at = lines.iter().position(which).unwrap();
     assert_eq!(lines[at + 2].class, Class::Settle);
     assert_eq!(lines[at + 3].class, Class::Get);
-    let first = honest.guest.as_ref().unwrap().first_line;
     let li = |u: &mut Unit, at: usize, k: u64| {
-        let (d, next) = (u.lines[at].d, first + at as u32 + 1);
+        let (d, next) = (u.lines[at].d, at as u32 + 1);
         u.lines[at].class = Class::Li;
         (u.lines[at].a, u.lines[at].b, u.lines[at].d) = (0, 0, d);
         (u.lines[at].c, u.lines[at].next) = ([k, 0, 0], next);
@@ -181,7 +180,7 @@ fn lines_of_a_program_name_only_what_is_its_own() {
         let program = stated::process(module, &[]).unwrap();
         let u = program.guest.as_ref().unwrap();
         // The last one goes on by what it reads
-        let own = |line: u32| (u.first_line..=u.first_line + u.lines.len() as u32).contains(&line);
+        let own = |line: u32| (0..=u.lines.len() as u32).contains(&line);
         // Behind the last way to the system
         let functions = u.lines.iter().rposition(|i| i.class == Class::Settle).unwrap() + 3;
         for (n, i) in u.lines.iter().enumerate() {
@@ -340,21 +339,12 @@ fn a_child_begins_as_its_parent_was() {
     let region = |number: u64| REGIONS[3].0 ^ number << REGIONS[3].1;
     let cell = region(2) ^ 64 / 8;
     // A prover who lets it begin otherwise has a run of another name, where all but one thing fits
-    let left = |run: &Run| {
-        let shards = run.split(1, &mut rng());
-        let used = chips().into_iter().zip(&shards.sizes);
-        let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
-        let columns = shards.columns(0);
-        let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-        let left = leftovers(&used, &program.boundary(&run.shown));
-        left.into_iter().map(|(tag, ..)| tag).collect::<std::collections::BTreeSet<_>>()
-    };
     const CHAIN: u64 = 4;
     const BIRTH: u64 = 14;
     for (lie, stops) in [(Lie::Late(cell), BIRTH), (Lie::Fresh(cell), CHAIN)] {
         let run = program.passes(&asked, MOST, u64::MAX, Some(lie), Keep::default()).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
-        assert_eq!(left(&run), [stops].into(), "{lie:?}");
+        assert_eq!(uneven(&program, &run), [stops].into(), "{lie:?}");
         // Each row is right by itself, so there is a proof, and it is the verifier that refuses it
         assert_eq!(accepted(&program, &run), [Some(false); 2], "{lie:?}");
     }
@@ -421,6 +411,121 @@ fn a_child_begins_as_its_parent_was() {
     line[width - 1] += 1;
     assert!(!sound(&program, &run));
     refused(&run, "a cell that is begun twice");
+}
+
+/// What finds nobody to take it, by kind.
+fn uneven(program: &Program, run: &Run) -> std::collections::BTreeSet<u64> {
+    let shards = run.split(1, &mut rng());
+    let used = chips().into_iter().zip(&shards.sizes);
+    let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
+    let columns = shards.columns(0);
+    let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
+    let left = leftovers(&used, &program.boundary(&run.shown));
+    left.into_iter().map(|(tag, ..)| tag).collect()
+}
+
+/// A program goes on until its turn is over. Whoever cuts it earlier lets the other one write first.
+#[test]
+fn a_turn_ends_where_it_is_over() {
+    let module = wat::parse_str(
+        r#"(module
+          (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+          (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (data (i32.const 0) "pc")
+          (func $say (param i32)
+            (i32.store (i32.const 64) (local.get 0)) (i32.store (i32.const 68) (i32.const 1))
+            (drop (call $write (i32.const 1) (i32.const 64) (i32.const 1) (i32.const 72))))
+          (func (export "_start") (local $n i32)
+            (drop (call $fork (i32.const 0) (i32.const 16)))
+            (loop $l (local.set $n (i32.add (local.get $n) (i32.const 1))) (br_if $l (i32.lt_u (local.get $n) (i32.const 10))))
+            (if (i32.eqz (i32.load (i32.const 16))) (then (call $say (i32.const 1)) (call $exit (i32.const 0))))
+            (call $say (i32.const 0))
+            (drop (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)))))"#,
+    )
+    .unwrap();
+    let theirs = exec::run(asked(), &module).unwrap();
+    let program = program(&module, &asked());
+    let request = request_of(&module, asked());
+    let honest = program.run(&request, MOST).unwrap();
+    let name = |run: &Run| lower::output(&run.shown, 0);
+    assert_eq!(name(&honest), theirs.stated.names.run);
+    assert!(sound(&program, &honest));
+    let places = honest.clone().rows_of("due").len() / 11;
+    println!("{places} places");
+    assert!(places >= 10);
+    const STATE: u64 = 1;
+    let mut others = 0;
+    for n in 0..places {
+        let run = program.passes(&request, MOST, u64::MAX, Some(Lie::Turn(n)), Keep::default()).unwrap();
+        assert_eq!(uneven(&program, &run), [STATE].into(), "place {n}");
+        if [0, places - 1].contains(&n) {
+            assert_eq!(accepted(&program, &run), [Some(false); 2], "place {n}");
+        }
+        others += (name(&run) != name(&honest)) as usize;
+    }
+    println!("{others} of them give another name");
+    assert!(others > 0);
+}
+
+/// A run that was told that another proof holds has the name that the reference gives it, and says to whoever folds that proof into its own what has to be in it. By itself it says something that nobody has checked,
+/// and has no proof.
+#[test]
+fn a_proof_in_a_run_is_for_who_folds_it() {
+    let journal = |n: u32| {
+        wat::parse_str(format!(
+            r#"(module
+              (import "chronolog_proc" "zk_verify" (func $holds (param i32 i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1) (data (i32.const 3) "{}") (data (i32.const 101) "{}")
+              (func (export "_start")
+                (if (i32.ne (call $holds (i32.const 200) (i32.const 5) (i32.const 3) (i32.const {n}) (i32.const 101)) (i32.const 1)) (then (call $exit (i32.const 9))))
+                (call $exit (call $holds (i32.const 200) (i32.const 5) (i32.const 3) (i32.const {n}) (i32.const 101)))))"#,
+            "N".repeat(32) + &"b".repeat(32),
+            "I".repeat(32),
+        ))
+        .unwrap()
+    };
+    let of = || Invocation { by: [b'b'; 32], proven: Some(|_, _, _| true), max_fuel: 100_000_000, ..asked() };
+    let module = journal(32);
+    let theirs = exec::run(of(), &module).unwrap();
+    assert_eq!(format!("{:?}", theirs.result.outcome), "Exit(1)");
+    let program = program(&module, &of());
+    let run = program.run(&request_of(&module, of()), MOST).unwrap();
+    assert_eq!(lower::output(&run.shown, 0), theirs.stated.names.run);
+    // Once for each time that it asked
+    let word = |c: u8| u64::from_le_bytes([c; 8]);
+    let [i, n] = [b'I', b'N'].map(word);
+    assert_eq!(run.claims, [[1, i, i, i, i, n, n, n, n]; 2]);
+    let used = chips().into_iter().zip(&run.logs).filter_map(|(c, log)| log.map(|_| c));
+    used.zip(run.columns()).for_each(|(c, t)| c.check(&t).unwrap());
+    assert_eq!(uneven(&program, &run), [CLAIMED].into());
+    assert_eq!(accepted(&program, &run), [Some(false); 2]);
+    assert!(stated::prove_process(&program, &module, of(), MOST, 1 << 24, rng()).is_err());
+    // Without the rows that say so, the system's line has nobody
+    let mut quiet = run.clone();
+    quiet.rows_of("claim").clear();
+    assert!(!fits(&program, &quiet));
+    assert!(accepted(&program, &quiet).iter().all(|a| *a != Some(true)));
+    // Who is told nothing of itself takes no proof, and one that says more than a run's name isn't of this kind
+    let none = |of: Invocation, module: &[u8]| stated::run_process(&self::program(module, &of), module, of, MOST).is_err();
+    assert!(none(Invocation { by: [0; 32], ..of() }, &module));
+    assert!(none(of(), &journal(64)));
+}
+
+/// A module's lines are the same wherever it stands among those of a run, so one table of them serves every run that may start it.
+#[test]
+fn lines_say_nothing_of_their_modules_place() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
+    for name in ["tool", "filter"] {
+        let module = std::fs::read(here.join(format!("{name}.wasm"))).unwrap();
+        let module = compile_module(&module, 1 << 32, true, TargetArch::PortableIr).unwrap();
+        let [first, other] = [1, 77].map(|number| lower::beside(&module, lower::At { number, entries: 0 }).unwrap());
+        assert_eq!(first.lines, other.lines, "{name}");
+        assert_ne!(first.first_line(), other.first_line());
+        assert_ne!(first.first_frame(), other.first_frame());
+    }
 }
 
 /// Calls go as deep as the rules let them. From the last frame of all a call of the system has no proof, since it takes a frame itself here. One frame less and one more are as in the reference.

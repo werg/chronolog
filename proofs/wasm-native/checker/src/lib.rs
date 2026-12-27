@@ -36,7 +36,7 @@ pub fn unpinned(program: Program) -> Program {
 }
 
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
-    let (Ok(run), Some((with, shards, _))) = (run.try_into(), wire::read(proof)) else {
+    let (Ok(run), Some((with, shards))) = (run.try_into(), wire::read(proof)) else {
         return false;
     };
     if with != With::Names {
@@ -75,12 +75,13 @@ pub const MISSING: u32 = 2;
 
 /// Whether the program of the first of these files has a run with this name, in which it may start those of the others. `files`: their hashes. `chunks`: what `opened::supply` gives of them.
 pub fn holds_by_files(proof: &[u8], run: &[u8], files: &[u8], chunks: &[u8]) -> u32 {
-    let (Ok(run), Some((With::Files, shards, used))) = (run.try_into(), wire::read(proof)) else {
+    let (Ok(run), Some((shards, used))) = (run.try_into(), wire::read_opened(proof)) else {
         return REFUSED;
     };
     let (files, []) = files.as_chunks::<32>() else {
         return REFUSED;
     };
+    let used = used.to_vec();
     match opened::verify(&opened::SYSTEM, files, &opened::Proof { run, used, shards }, chunks) {
         Ok(()) => HOLDS,
         Err(Why::Missing) => MISSING,

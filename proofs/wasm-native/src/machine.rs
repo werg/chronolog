@@ -16,6 +16,8 @@ use crate::{
     float,
 };
 
+/// The tag of [`Run::claims`] on the bus.
+pub const CLAIMED: u64 = tag::CLAIM;
 /// What a tuple is about.
 mod tag {
     pub const STATE: u64 = 1; // pc, frame, time
@@ -31,6 +33,7 @@ mod tag {
     pub const GROWN_CHAIN: u64 = 12; // cell, of memory that wasn't there at first
     pub const BLIND: u64 = 13; // random numbers, from one shard to the next
     pub const BIRTH: u64 = 14; // the region that another begins as, that one, as of when, how often it was looked up
+    pub const CLAIM: u64 = 16; // what another proof has to show: of what kind, for whom, and the name of its run. Only a fold takes it
     pub const LINEAGE: u64 = 15; // the region that was born last, of those of its kind
 }
 
@@ -112,7 +115,11 @@ impl Cpu {
         &from(64 - PROGRAM.ilog2() as usize) ^ &from(64 - MEMORY as usize)
     }
     fn next(&self) -> Lin {
-        self.fields.bits(36, 24)
+        self.here(&self.fields.bits(36, LINE_BITS as usize))
+    }
+    /// The line with this number in the module that the row is in.
+    fn here(&self, line: &Lin) -> Lin {
+        &module_of(&self.pc) ^ line
     }
     fn access(&mut self, cell: Lin, old: &Lin, new: &Lin) {
         // Times are multiples of `TICK`, so the accesses of a row have times of their own
@@ -148,9 +155,17 @@ impl Cpu {
     }
     /// `fuel`: what the row costs, as it is added to the time.
     fn go_for(mut self, next: Lin, frame: Lin, fuel: Lin) -> Chip {
-        let step = &self.on.shl(TICK.ilog2() as usize) ^ &fuel;
+        let later = self.later(&fuel);
+        self.go_at(next, frame, later)
+    }
+    /// The time after a row that costs so much.
+    fn later(&mut self, fuel: &Lin) -> Lin {
+        let step = &self.on.shl(TICK.ilog2() as usize) ^ fuel;
         let (later, over) = self.c.add_carries(&self.time, &step, &Lin::default());
         self.c.assert_zero(&over.shr(63));
+        later
+    }
+    fn go_at(mut self, next: Lin, frame: Lin, later: Lin) -> Chip {
         self.c.flush(
             false,
             tag::STATE,
@@ -163,7 +178,8 @@ impl Cpu {
     }
     /// The program is over here, though it didn't exit.
     fn ends(self, how: Ended) -> Chip {
-        let (next, frame) = (when(&self.on, how.line() as u64), self.frame.clone());
+        let next = self.here(&when(&self.on, how.line() as u64));
+        let frame = self.frame.clone();
         self.go(next, frame)
     }
     fn on(self) -> Chip {
@@ -180,6 +196,11 @@ impl Cpu {
         self.write(self.slot(1), v);
         self.on()
     }
+}
+
+/// Where the lines of the module begin that this one is of.
+fn module_of(pc: &Lin) -> Lin {
+    pc.shr(LINE_BITS as usize).shl(LINE_BITS as usize)
 }
 
 /// `x`, moved by `step << i` for every bit `i` of `by` that is set.
@@ -381,7 +402,7 @@ fn chip(class: Class) -> Chip {
                 (m.next(), m.k[1].clone())
             } else {
                 let v = m.a();
-                (v.bits(0, 24), v.shr(40))
+                (m.here(&v.bits(0, LINE_BITS as usize)), v.shr(40))
             };
             let frame = m.c.add(&m.frame, &step);
             let back = m.k[0].clone();
@@ -395,7 +416,8 @@ fn chip(class: Class) -> Chip {
             let mut m = Cpu::new(class, "return", 1);
             let back = m.a();
             let frame = m.c.add(&m.frame, &m.k[0]);
-            m.go(back.bits(0, 24), frame)
+            let next = m.here(&back.bits(0, LINE_BITS as usize));
+            m.go(next, frame)
         }
         Show => {
             let mut m = Cpu::new(class, "show", 0);
@@ -429,11 +451,31 @@ fn chip(class: Class) -> Chip {
             let (next, frame) = (m.next(), m.frame.clone());
             m.go_for(next, frame, a.shl(FUEL_BIT as usize))
         }
+        Due => {
+            // Constants: the cell that says when, where to go then, and what it costs beside
+            let mut m = Cpu::new(class, "due", 3);
+            let due = m.read(m.k[0].clone());
+            let fuel = &m.fields.shr(60).shl(FUEL_BIT as usize) ^ &m.k[2];
+            let later = m.later(&fuel);
+            let reached = m.c.add_carries(&later, &(&due ^ u64::MAX), &Lin::constant(1)).1;
+            let change = m.c.and(&reached.top(), &m.k[1]);
+            let (next, frame) = (&m.next() ^ &change, m.frame.clone());
+            m.go_at(next, frame, later)
+        }
         Go => {
             // Only the system has such lines: it goes to a program, or on where it was itself
             let mut m = Cpu::new(class, "go", 0);
             let (a, b) = (m.a(), m.b());
             m.go(a, b)
+        }
+        Claim => {
+            // Only the system has such lines, for whose words the lowest bits of the address are zero
+            let mut m = Cpu::new(class, "claim", 0);
+            let (kind, at) = (m.a(), m.b());
+            let words: Vec<Lin> = (0..8).map(|i| m.read(&at.shr(3) ^ i)).collect();
+            let what = [kind].into_iter().chain(words).collect();
+            m.c.flush(true, tag::CLAIM, &m.on, what);
+            m.on()
         }
         Bear => {
             // Only the system has such lines, and each region begins once
@@ -462,8 +504,8 @@ fn chip(class: Class) -> Chip {
             for (i, v) in left.iter().enumerate() {
                 m.write(Lin::constant(SLOTS | i as u64), v);
             }
-            let next = m.next();
-            m.go(next, zero)
+            // To the first line of all: what the line says is left out, and the module that it is in too
+            m.go(zero.clone(), zero)
         }
         Halt => {
             let mut m = Cpu::new(class, "halt", 0);
@@ -782,8 +824,9 @@ fn stopped() -> Chip {
     c.assert_zero(&on.shr(1));
     c.assert_eq(&frame.bits(PROGRAM.ilog2() as usize, 1), &on);
     let later = c.add(&time, &on.shl(TICK.ilog2() as usize));
+    let module = module_of(&pc);
     c.flush(false, tag::STATE, &on, vec![pc, frame.clone(), time]);
-    let next = when(&on, Ended::Stopped.line() as u64);
+    let next = &module ^ &when(&on, Ended::Stopped.line() as u64);
     c.flush(true, tag::STATE, &on, vec![next, frame, later]);
     c
 }
@@ -953,7 +996,7 @@ pub struct KnownLines {
     /// Of what is pinned.
     pub hash: [u8; 32],
     /// The first line and how many there are, of each module.
-    units: Vec<(u32, usize)>,
+    units: Vec<(u64, usize)>,
 }
 impl KnownLines {
     /// What is pinned, as a power of two of words. The tables beside it have to take as much.
@@ -965,8 +1008,8 @@ impl KnownLines {
         let mut words: Vec<u64> = vec![];
         let mut units = vec![];
         for unit in program.known() {
-            units.push((unit.first_line, unit.lines.len()));
-            for (line, i) in (unit.first_line..).zip(&unit.lines) {
+            units.push((unit.first_line(), unit.lines.len()));
+            for (line, i) in (unit.first_line()..).zip(&unit.lines) {
                 words.extend(&i.tuple(line, 0)[..6]);
             }
         }
@@ -1000,7 +1043,7 @@ impl KnownLines {
         for line in lines {
             let mut before = 0;
             for (first, n) in &self.units {
-                let at = (line as usize).wrapping_sub(*first as usize);
+                let at = line.wrapping_sub(*first) as usize;
                 if at < *n {
                     let at = before + at;
                     read[at / PER_ROW] |= 1 << (at % PER_ROW);
@@ -1036,7 +1079,7 @@ fn hidden_lines() -> Chip {
         c.flush(true, tag::IMAGE, &on, vec![at, w.clone()]);
     }
     let [fields, class, k0, k1, k2] = words;
-    let line = c.add(&n, &when(&on, GUEST_LINES as u64));
+    let line = c.add(&n, &when(&on, GUEST_LINES));
     let next = c.add(&n, &on);
     c.flush(false, tag::FILE, &on, vec![n]);
     c.flush(true, tag::FILE, &on, vec![next]);
@@ -1209,16 +1252,18 @@ struct Birth {
 /// Which cells are read for others, and when, in the order of time. A run finds out what it inherits as it goes, and then these reads belong to where it was before: so it runs twice.
 type Plan = std::sync::Arc<Vec<(u64, Vec<u64>)>>;
 
-/// For tests: how a prover would begin one cell of a region, against what the region's line says. All else in its rows fits to that.
+/// For tests: a prover that goes against one row. All else in its rows fits to that.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lie {
     /// Without this chunk of the first program's file in the list.
     LeftOut(u32),
-    /// With what the other region has there when this one first uses it.
+    /// The cell of a region begins with what the other one has there when this one first uses it.
     Late(u64),
-    /// As if nobody had ever used it.
+    /// It begins as if nobody had ever used it.
     Fresh(u64),
+    /// This one of all places that end turns, by their order in the run, does the opposite.
+    Turn(usize),
     /// Regions may be born again.
     Twice,
 }
@@ -1226,6 +1271,9 @@ pub enum Lie {
 #[derive(Clone)]
 pub struct Run {
     pub shown: Shown,
+    /// What it takes from other proofs, in the order in which it asked: of what kind (1: as `zk_verify` takes them), four words of the image, and four of the name of the run that has to be shown. Each is a tuple
+    /// [`CLAIMED`] that nothing here takes, so that only a proof into which those others are folded holds.
+    pub claims: Vec<[u64; 9]>,
     pub steps: u64,
     /// What the time says that it cost.
     pub fuel: u64,
@@ -1245,7 +1293,7 @@ struct Long {
     before: Vec<Vec<usize>>,
     /// How many each has in all.
     rows: Vec<usize>,
-    lines_read: Vec<u32>,
+    lines_read: Vec<u64>,
     end: State,
     past: Past,
     /// The rows of the end, if there aren't too many to keep.
@@ -1279,12 +1327,15 @@ struct State {
     /// The rows of births. Each says how often it's looked up, which is known at the end, so none is made again.
     bears: Vec<u64>,
     shown: Shown,
+    claims: Vec<[u64; 9]>,
     point: Point,
 }
 #[derive(Clone, Copy)]
 struct Point {
     unit: usize,
-    pc: u32,
+    pc: u64,
+    /// How often it was asked whether a turn is over.
+    turns: usize,
     frame: u64,
     now: u64,
     before: u64,
@@ -1311,8 +1362,8 @@ struct Snap {
     point: Point,
     lineage: [u64; 4],
     over: Vec<usize>,
-    /// How much there was of what only grows: blocks, births, begun cells, pages, rows of births, shown values.
-    lens: [usize; 6],
+    /// How much there was of what only grows: blocks, births, begun cells, pages, rows of births, shown values, claims.
+    lens: [usize; 7],
     /// What these blocks, by their places, and these parts of `reads` had before anything after this changed them. The first of a place counts.
     blocks: Vec<(usize, Box<[Cell; BLOCK]>)>,
     reads: Vec<([usize; 2], Vec<u64>)>,
@@ -1353,7 +1404,7 @@ impl Past {
             point: state.point,
             lineage: m.lineage,
             over: m.over.clone(),
-            lens: [m.blocks.len(), m.births.len(), m.begun.len(), state.born.len(), state.bears.len(), state.shown.values.len()],
+            lens: [m.blocks.len(), m.births.len(), m.begun.len(), state.born.len(), state.bears.len(), state.shown.values.len(), state.claims.len()],
             blocks: vec![],
             reads: vec![],
         });
@@ -1383,7 +1434,7 @@ impl Past {
     /// The state then, from how the run ended.
     fn state(&self, n: usize, end: &State) -> State {
         let snap = &self.snaps[n];
-        let [blocks, births, begun, born, bears, shown] = snap.lens;
+        let [blocks, births, begun, born, bears, shown, claims] = snap.lens;
         let mut was: Vec<&[Cell; BLOCK]> = end.m.blocks[..blocks].iter().map(|b| &**b).collect();
         let mut reads = end.reads.clone();
         for snap in self.snaps[n..].iter().rev() {
@@ -1420,7 +1471,8 @@ impl Past {
             reads,
             born,
             bears: end.bears[..bears].to_vec(),
-            shown: Shown { values: end.shown.values[..shown].to_vec() },
+            shown: Shown { values: end.shown.values[..shown].to_vec(), listed: None },
+            claims: end.claims[..claims].to_vec(),
             point: snap.point,
         }
     }
@@ -1704,16 +1756,16 @@ impl Runs for Program {
         let known: Vec<&Unit> = self.known().collect();
         let closed = self.hidden || self.guest.is_some();
         let (line, frame) = if let Some(line) = self.first.system {
-            (line, self.first.first_frame())
+            (line as u64, self.first.first_frame())
         } else if closed {
             (GUEST_LINES, ALONE | GUEST_STACK.0)
         } else {
-            (self.first.first_line, self.first.first_frame())
+            (self.first.first_line(), self.first.first_frame())
         };
-        b.push.push((tag::STATE, vec![line as u64, frame, START]));
+        b.push.push((tag::STATE, vec![line, frame, START]));
         b.pull.push((tag::END, vec![]));
         let listed = shown.listed.as_deref();
-        let mut give = |line: u32, i: &Inst| {
+        let mut give = |line: u64, i: &Inst| {
             b.push.push((tag::ROM, i.tuple(line, 0)));
             b.pull.push((tag::ROM, i.tuple(line, TAKEN)));
         };
@@ -1721,7 +1773,7 @@ impl Runs for Program {
             listed.lines.iter().for_each(|(line, i)| give(*line, i));
         } else if !self.pinned {
             for unit in &known {
-                (unit.first_line..).zip(&unit.lines).for_each(|(line, i)| give(line, i));
+                (unit.first_line()..).zip(&unit.lines).for_each(|(line, i)| give(line, i));
             }
         }
         if self.first.system.is_some() {
@@ -1813,9 +1865,11 @@ impl Pieces for Program {
             born: vec![],
             bears: vec![],
             shown: Shown::default(),
+            claims: vec![],
             point: Point {
                 unit,
-                pc: begin.system.unwrap_or(begin.first_line),
+                pc: begin.system.map_or(begin.first_line(), u64::from),
+                turns: 0,
                 frame: begin.first_frame(),
                 now: START,
                 before: 0,
@@ -1837,8 +1891,8 @@ impl Pieces for Program {
                 FIRST_GLOBAL
             } as u64;
         let system = self.first.system.is_some();
-        let State { m, reads, born, bears, shown, point } = state;
-        let Point { mut unit, mut pc, mut frame, mut now, mut before, mut steps, mut stopped, mut ended } = *point;
+        let State { m, reads, born, bears, shown, claims, point } = state;
+        let Point { mut unit, mut pc, mut turns, mut frame, mut now, mut before, mut steps, mut stopped, mut ended } = *point;
         let max_steps = steps.saturating_add(n);
         while !ended && steps < max_steps {
             if now < std::mem::replace(&mut before, now) {
@@ -1853,37 +1907,28 @@ impl Pieces for Program {
                 };
                 if (now >> FUEL_BIT).saturating_add(calls) > most {
                     stopped = true;
-                    rows[STOPPED].extend([1, pc as u64, frame, now]);
-                    (pc, now) = (Ended::Stopped.line(), now + TICK);
+                    rows[STOPPED].extend([1, pc, frame, now]);
+                    (pc, now) = (pc & !LINE_MASK | Ended::Stopped.line() as u64, now + TICK);
                 }
             }
-            let within = |u: usize| pc.wrapping_sub(units[u].first_line) as usize;
-            if units[unit].lines.get(within(unit)).is_none() {
-                if pc == 0 {
-                    // The program has settled
-                    (unit, stopped) = (0, false);
-                } else if pc >= GUEST_LINES {
-                    let has = |u: &&Unit| u.lines.get(pc.wrapping_sub(u.first_line) as usize).is_some();
-                    unit = units.iter().position(has).unwrap_or(unit);
-                }
-            }
-            let Some(i) = units[unit].lines.get(within(unit)) else {
+            let line = (pc & LINE_MASK) as usize;
+            let Some(i) = units[unit].lines.get(line) else {
                 let why = units[unit]
                     .missing
                     .iter()
-                    .find(|(at, _)| *at == pc)
+                    .find(|(at, _)| *at as usize == line)
                     .map_or("a trap", |(_, why)| why);
                 return Err(Stop::Trap(why.into()));
             };
             steps += 1;
-            let line = within(unit);
             let seen = reads[unit][line];
             reads[unit][line] += 1;
             let mut later = now + TICK + (i.fuel << FUEL_BIT);
-            let head = [1, pc as u64, frame, now, i.fields(), seen];
+            let head = [1, pc, frame, now, i.fields(), seen];
             let slot = |n: u32| SLOTS | frame & SLOT_MASK | n as u64;
             let [k0, k1, k2] = i.c;
             let mut next = i.next;
+            let module = pc & !LINE_MASK;
             let mut next_frame = frame;
             macro_rules! row { ($chip:expr, $($part:expr),*) => { let r = &mut rows[$chip]; r.extend(head); $(r.extend($part);)* }; }
             let class = i.class as usize;
@@ -1895,9 +1940,9 @@ impl Pieces for Program {
                 let frames = i.fields() >> DEEPER.start & ((1 << DEEPER.len()) - 1);
                 if place(frame) + frames * FRAME >= GUEST_STACK.1 {
                     let r = &mut rows[TOO_DEEP];
-                    r.extend([1, pc as u64, frame, now, i.fields(), seen, k0, k1]);
+                    r.extend([1, pc, frame, now, i.fields(), seen, k0, k1]);
                     r.extend(kinds.map(u64::from));
-                    (pc, now) = (Ended::TooDeep.line(), later);
+                    (pc, now) = (module | Ended::TooDeep.line() as u64, later);
                     continue;
                 }
             }
@@ -2070,7 +2115,7 @@ impl Pieces for Program {
                 }
                 Class::Ret => {
                     let a = m.read(slot(i.a), now);
-                    next = a[0] as u32;
+                    next = a[0] as u32 & LINE_MASK as u32;
                     next_frame = frame.wrapping_add(k0);
                     row!(class, [k0], a);
                 }
@@ -2150,15 +2195,32 @@ impl Pieces for Program {
                     }
                     later = now + TICK + (a[0] << FUEL_BIT);
                 }
+                Class::Due => {
+                    let due = m.read(k0, now);
+                    row!(class, i.c, due);
+                    later += k2;
+                    if (later >= due[0]) != (m.lie == Some(Lie::Turn(turns))) {
+                        next ^= k1 as u32;
+                    }
+                    turns += 1;
+                }
                 Class::Go => {
                     let a = m.read(slot(i.a), now);
                     let b = m.read(slot(i.b), now + 1);
                     row!(class, a, b);
-                    next = a[0] as u32;
-                    next_frame = b[0];
-                    if a[0] >> 24 != 0 {
+                    (pc, frame, now) = (a[0], b[0], later);
+                    unit = (pc >> LINE_BITS) as usize;
+                    if unit >= units.len() {
                         return Err(Stop::Trap("a line that there isn't".into()));
                     }
+                    continue;
+                }
+                Class::Claim => {
+                    let (a, b) = (m.read(slot(i.a), now), m.read(slot(i.b), now + 1));
+                    let words: [[u64; 2]; 8] =
+                        std::array::from_fn(|i| m.read(b[0] >> 3 ^ i as u64, now + 2 + i as u64));
+                    row!(class, a, b, words.concat());
+                    claims.push(std::array::from_fn(|i| if i == 0 { a[0] } else { words[i - 1][0] }));
                 }
                 Class::Bear => {
                     let (a, b) = (m.read(slot(i.a), now), m.read(slot(i.b), now + 1));
@@ -2171,10 +2233,12 @@ impl Pieces for Program {
                 }
                 Class::Settle => {
                     row!(class, [0u64; 0]);
-                    for (k, v) in (0..).zip([now, pc as u64, frame]) {
+                    for (k, v) in (0..).zip([now, pc, frame]) {
                         rows[class].extend(m.write(SLOTS | k, now + k, v));
                     }
-                    next_frame = 0;
+                    // Whoever closes the run goes on
+                    (pc, frame, now, unit, stopped) = (0, 0, later, 0, false);
+                    continue;
                 }
                 Class::Halt => {
                     row!(class, [0u64; 0]);
@@ -2197,7 +2261,7 @@ impl Pieces for Program {
                     if beyond && i.fields() >> mark & 1 == 1 {
                         let pages = m.read(pages_at | frame & MEMORY_MASK, now + 1);
                         row!(FAULT, i.c, [store as u64], a, pages);
-                        (pc, now) = (Ended::Trapped.line(), later);
+                        (pc, now) = (module | Ended::Trapped.line() as u64, later);
                         continue;
                     }
                     if beyond || at >> 56 == Space::OwnMemory as u64 && at + last >= own_end << 3 {
@@ -2233,9 +2297,9 @@ impl Pieces for Program {
                     }
                 }
             }
-            (pc, frame, now) = (next, next_frame, later);
+            (pc, frame, now) = (module | next as u64, next_frame, later);
         }
-        *point = Point { unit, pc, frame, now, before, steps, stopped, ended };
+        *point = Point { unit, pc, turns, frame, now, before, steps, stopped, ended };
         Ok(())
     }
 
@@ -2249,7 +2313,7 @@ impl Pieces for Program {
         for (k, (unit, reads)) in units.iter().zip(reads).enumerate() {
             let hidden = self.hidden && k == 1;
             let all = !(self.pinned || hidden || listed.is_some());
-            for (line, (i, reads)) in (unit.first_line..).zip(unit.lines.iter().zip(reads)) {
+            for (line, (i, reads)) in (unit.first_line()..).zip(unit.lines.iter().zip(reads)) {
                 // Where the verifier gives the lines it takes all of them
                 if *reads > 0 || all {
                     let mut words = [1; 8];
@@ -2364,10 +2428,11 @@ impl Passes for Program {
         if !quiet && !self.files.is_empty() {
             state.shown.listed = Some(self.listed_by(&state)?.into());
         }
-        let (shown, steps, fuel) = (state.shown.clone(), state.point.steps, state.point.now >> FUEL_BIT);
+        let (shown, claims) = (state.shown.clone(), state.claims.clone());
+        let (steps, fuel) = (state.point.steps, state.point.now >> FUEL_BIT);
         if quiet {
             let logs = vec![None; N_CHIPS];
-            return Ok((Run { shown, steps, fuel, rows, long: None, logs }, wanted));
+            return Ok((Run { shown, claims, steps, fuel, rows, long: None, logs }, wanted));
         }
         past.flush(&mut state);
         let mut n = count(&rows, &gone);
@@ -2381,7 +2446,7 @@ impl Passes for Program {
                 return;
             }
             if chip == LINES {
-                lines_read.push(words[1] as u32);
+                lines_read.push(words[1]);
             }
             size += words.len();
             last = last.take().filter(|_| size <= kept.rows);
@@ -2403,7 +2468,7 @@ impl Passes for Program {
             last,
         });
         let long = long.map(Into::into);
-        Ok((Run { shown, steps, fuel, rows, long, logs }, wanted))
+        Ok((Run { shown, claims, steps, fuel, rows, long, logs }, wanted))
     }
 }
 
@@ -2423,7 +2488,7 @@ impl Spaces for Program {
         let each = self.units().into_iter().zip(&state.reads).zip(self.files.iter());
         let mut used: Vec<_> = each
             .map(|((unit, reads), file)| {
-                let read = |line: u32| reads[(line - unit.first_line) as usize] > 0;
+                let read = |line: u64| reads[(line - unit.first_line()) as usize] > 0;
                 used::chunks_of(file, &unit.place(), read, &touched)
             })
             .collect();
@@ -2794,12 +2859,12 @@ impl Run {
             None => self.rows[chip].len() / chips()[chip].n_inputs,
         }
     }
-    fn lines_read(&self) -> Vec<u32> {
+    fn lines_read(&self) -> Vec<u64> {
         match &self.long {
             Some(long) => long.lines_read.clone(),
             None => {
                 let rows = self.rows[LINES].chunks(8);
-                rows.filter(|r| r[0] == 1).map(|r| r[1] as u32).collect()
+                rows.filter(|r| r[0] == 1).map(|r| r[1]).collect()
             }
         }
     }

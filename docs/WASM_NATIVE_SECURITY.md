@@ -34,6 +34,8 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 - each public claim: we checked every one, and each follows from the challenges and the sizes. With several shards, each ratio is blinded by 256 random bits (`blind`);
 - the opened lane symbols: these are uniform by the pad of `q` rows, and the combined codeword `C = M + Σ w·L` is uniform by the full mask `M`.
 
+**A proof that lists what it used hides nothing about the run.** It shows which lines ran and which parts of memory were touched. So only runs without a salt have one: the facts that the verifier gives to the system say that there is a list (`NAMED`), and the system then refuses any salt but zero.
+
 **The step that needed a salt.** A Merkle opening carries the sibling leaf's hash. FRI opens `C` on that sibling's coset, so whoever can predict all rows can solve the pad, recompute
 the sibling leaf, and confirm the guess. Name proofs were safe even before, because their rows always hold a 256-bit secret (the run's salt, or a hidden program's). `System` with `hiding` alone was not.
 **Fixed in `ab86c0fb2`:** a random salt of 128 bits in each leaf, hashed and never combined (`wide.rs` `a_leaf_beside_an_opened_one_tells_nothing`), for about 4 KB per proof.

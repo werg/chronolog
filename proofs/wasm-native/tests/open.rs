@@ -35,7 +35,6 @@ fn everything(name: &str, module: &[u8]) -> bool {
     );
     let beside = At {
         number: 77,
-        line: 3_000_001,
         entries: 0,
     };
     let all = [
@@ -65,7 +64,7 @@ fn same_lines(name: &str, unit: &Unit, place: &Place, chunks: &[&[u8]]) {
         .iter()
         .flat_map(|c| Lines::read(c).unwrap().at(place));
     let mut n = 0;
-    for (got, (line, i)) in all.zip((unit.first_line..).zip(&unit.lines)) {
+    for (got, (line, i)) in all.zip((unit.first_line()..).zip(&unit.lines)) {
         assert_eq!(got, Ok((line, *i)), "{name}");
         n += 1;
     }
@@ -135,7 +134,8 @@ fn any_bytes_can_be_read() {
     use rand::{Rng, SeedableRng, rngs::StdRng};
     let mut rng = StdRng::seed_from_u64(5);
     let place = Place {
-        first_line: 1 << 20,
+        first_line: 1 << 24,
+        entry: 0,
         who: lower::who(1),
         globals: 1 << 40,
         memory: 1 << 41,

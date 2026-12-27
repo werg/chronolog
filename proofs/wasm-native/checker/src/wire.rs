@@ -45,8 +45,17 @@ pub fn write(with: With, shards: &Shards) -> Vec<u8> {
     out
 }
 
-/// None unless these are all the bytes of a proof, written as [`write`] and [`write_opened`] do. The last part is what it used, and empty for the other kinds.
-pub fn read(bytes: &[u8]) -> Option<(With, Shards, Vec<u8>)> {
+/// None unless these are all the bytes of a proof, written as [`write`] does.
+pub fn read(bytes: &[u8]) -> Option<(With, Shards)> {
+    let (with, shards, rest) = parts(bytes)?;
+    (with != With::Files && rest.is_empty()).then_some((with, shards))
+}
+/// The same for [`write_opened`]: the shards, and what the run used.
+pub fn read_opened(bytes: &[u8]) -> Option<(Shards, &[u8])> {
+    let (with, shards, used) = parts(bytes)?;
+    (with == With::Files).then_some((shards, used))
+}
+fn parts(bytes: &[u8]) -> Option<(With, Shards, &[u8])> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -79,8 +88,7 @@ pub fn read(bytes: &[u8]) -> Option<(With, Shards, Vec<u8>)> {
         let len = number(&mut rest)?;
         proofs.push(take(&mut rest, len)?.to_vec());
     }
-    let whole = with == With::Files || rest.is_empty();
-    whole.then(|| (with, Shards { sizes, proofs }, rest.to_vec()))
+    Some((with, Shards { sizes, proofs }, rest))
 }
 
 fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {

@@ -13,7 +13,7 @@ use crate::{
     lower::{
         self, At,
         open::{Head, file},
-        program::{NAMED, NOWHERE, Space},
+        program::{NAMED, Space},
     },
     machine::{Program, Runs, Unit},
     stated::{self, BEGINS, Setup, Shards},
@@ -22,7 +22,8 @@ use crate::{
 
 /// The open file of a module. Its hash is all that a verifier has to know of it.
 pub fn file_of(module: &[u8]) -> Result<Vec<u8>, Error> {
-    let (unit, mut facts) = stated::known_at(module, Some(At::default()))?;
+    // Any place will do, but at the first one a module without lines is an error
+    let (unit, mut facts) = stated::known_at(module, Some(At { number: 2, ..Default::default() }))?;
     facts[BEGINS].fill(0);
     Ok(match unit {
         Some(unit) => file(&unit, &facts),
@@ -78,6 +79,9 @@ pub fn prove(
         return Err("a run with a secret can't name what it used".into());
     }
     let (run, name) = stated::run_process(program, module, of, max_steps)?;
+    if !run.claims.is_empty() {
+        return Err("a run that takes other proofs has one only with them folded into it".into());
+    }
     let listed = run
         .shown
         .listed
@@ -161,7 +165,6 @@ fn outline(files: &[Opened]) -> Option<Program> {
     }
     let mut facts = vec![files.len() as u64 | NAMED];
     let mut units: Vec<Unit> = vec![];
-    let mut missing = 0;
     let hash = |f: &Opened| {
         Some(
             f.head
@@ -190,22 +193,13 @@ fn outline(files: &[Opened]) -> Option<Program> {
         if n > 0 && units.is_empty() {
             *flags &= !stated::HAS_LINES;
         } else if head.lines > 0 {
-            let at = units.last().map_or(At::default(), |u| At {
-                number: units.len() as u64 + 1,
-                line: u.first_line,
-                entries: units.iter().map(|u| u.table_len).sum(),
-            });
-            let line = units.last().map_or(at.line, |_| end_of(files, units.len()));
-            let unit = lower::outline(head, At { line, ..at });
-            of.get_mut(BEGINS)?
-                .copy_from_slice(&[unit.first_line as u64, unit.first_frame()]);
-            missing = missing.max(head.missing);
+            let entries = units.iter().map(|u| u.table_len).sum();
+            let number = units.len() as u64 + 1;
+            let unit = lower::outline(head, At { number, entries });
+            of.get_mut(BEGINS)?.copy_from_slice(&[unit.first_line(), unit.first_frame()]);
             units.push(unit);
         }
         facts.extend(of);
-    }
-    if end_of(files, units.len()) as u64 + missing as u64 + 1 >= NOWHERE as u64 {
-        return None;
     }
     let mut units = units.into_iter();
     let cells = (Space::Facts.first_cell()..)
@@ -219,16 +213,6 @@ fn outline(files: &[Opened]) -> Option<Program> {
         ..Default::default()
     })
 }
-/// The line after the first `n` programs that have any.
-fn end_of(files: &[Opened], n: usize) -> u32 {
-    let lines = files
-        .iter()
-        .map(|f| f.head.lines)
-        .filter(|n| *n > 0)
-        .take(n);
-    lines.fold(At::default().line, u32::saturating_add)
-}
-
 /// The hash by which a verifier knows a file.
 pub fn hash_of(file: &[u8]) -> Digest {
     *blake3::hash(file).as_bytes()

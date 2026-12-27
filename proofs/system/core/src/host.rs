@@ -10,14 +10,12 @@
 //! through [`Spawner`], exactly as the runtime runs it.
 //!
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
-//! different program): files inside `/pkg/<name>`, the log as files (`/src` and the like, and
-//! `/dev/chronolog`), `cas_get`/`cas_put`, `deflate_raw`/`inflate_raw`,
-//! sockets, `map_shared`, `poll_oneoff`, spawning a CAS program by reference, and JSON numbers that are
-//! not safe integers.
+//! different program): the log as files (`/src` and the like), `deflate_raw`/`inflate_raw`, and JSON numbers that are not
+//! safe integers.
 
-use crate::content::Content;
+use crate::content::{Content, Hash};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
-use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule};
+use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
 use crate::sockets::{self, Passed, Endpoint, EndpointKind, Net};
 use crate::vfs::{self, NodeKind, Stat, Vfs};
@@ -82,6 +80,8 @@ pub trait Instance {
     fn memory(&mut self) -> &mut [u8];
     fn fuel(&mut self) -> i64;
     fn set_fuel(&mut self, value: i64);
+    /// The program asks whether its turn is over (`Shared::turn_over`) at the next place for it once no more fuel than this is left.
+    fn set_turn_end(&mut self, _fuel: i64) {}
     /// Whether the program can start threads (`docs/THREADS.md`), on an engine that knows them.
     fn has_threads(&mut self) -> Result<bool, Stop> {
         unsupported("wasi_ext.thread_start (the reference image proves runs with threads)")
@@ -250,6 +250,8 @@ pub enum FdKind {
     File,
     Dir,
     Device,
+    /// `/dev/chronolog`: `data` is the answer that it gives, `request` what was written of the next request.
+    Chronolog,
 }
 
 /// The descriptor by which a program's libc reaches every absolute path.
@@ -277,11 +279,12 @@ pub struct OpenFd {
     file: usize,
     /// The file was removed or replaced: what is written now shows in no path.
     detached: bool,
+    request: Vec<u8>,
 }
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: data.into(), base: false, package_dir: None, file: 0, detached: false }
+        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: data.into(), base: false, package_dir: None, file: 0, detached: false, request: Vec::new() }
     }
     /// The root directory, which a program has open at 3 when it starts.
     fn root() -> OpenFd {
@@ -391,6 +394,8 @@ pub struct Shared {
     pub(crate) proven: Option<(crate::statement::Proven, [u8; 32])>,
     /// The proofs that the run took, each once: the image and the SHA-256 of the journal.
     pub(crate) given: Vec<([u8; 32], [u8; 32])>,
+    /// The content that the run has heard of (`admittedCas`): what its question names, then what answers and the content it reads name, and what it makes.
+    pub(crate) heard: BTreeSet<Hash>,
 }
 
 impl Shared {
@@ -559,6 +564,21 @@ impl Shared {
     pub fn sync_to(&mut self, inst: &mut dyn Instance) {
         inst.set_fuel(self.left() as i64);
     }
+    /// `beginTurn`: a process has a whole turn from here on, once it has paid for what it takes (`take_shared`).
+    pub fn begin_turn(&mut self, inst: &mut dyn Instance) {
+        let left = inst.fuel();
+        inst.set_turn_end(if left > PROCESS_TURN_FUEL as i64 { left - PROCESS_TURN_FUEL as i64 } else { -1 });
+    }
+    /// `poll`: `pid`, which is at a place where it may stop, has used its turn. Whether it stops, since others wait for theirs.
+    pub fn turn_over(&mut self, pid: u32, inst: &mut dyn Instance) -> bool {
+        if !self.schedule.contended() {
+            self.begin_turn(inst);
+            return false;
+        }
+        self.sync_from(inst).expect("no more used than was there");
+        self.schedule.pass(pid);
+        true
+    }
     /// `chargeUnits`: a charge within the running budget.
     fn charge_units(&mut self, units: u64) -> Result<(), Stop> {
         let left = self.left();
@@ -572,6 +592,18 @@ impl Shared {
     }
     pub(crate) fn charge_host(&mut self, inst: &mut dyn Instance, bytes: u64) -> Result<(), Stop> {
         self.charge_call(inst, bytes, 0)
+    }
+
+    /// `dl_param_counts` of a program without libraries: how many entries its table has from one on, and for each that fits that nothing is known of it, since it is the program's own (`dylink.rs`).
+    pub fn param_counts_of_none(&mut self, inst: &mut dyn Instance, table: u32, args: &[u64]) -> HostResult {
+        let [from, count, out] = [0, 1, 2].map(|i| args.get(i).map_or(0, |&v| v as u32));
+        let there = table.saturating_sub(from);
+        let length = count.min(there);
+        self.charge_host(inst, u64::from(length))?;
+        let to = out as usize..out as usize + length as usize;
+        let Some(counts) = inst.memory().get_mut(to) else { return Ok(0) };
+        counts.fill(255);
+        Ok(there)
     }
 
     /// Read a file from the VFS for `dlopen` (`DynamicLinkHost.readFile`), recording VFS reads and
@@ -632,6 +664,10 @@ impl Shared {
 
     pub fn sink_output(&self, sink: usize) -> (&[u8], &[u8]) {
         (&self.sinks[sink].stdout, &self.sinks[sink].stderr)
+    }
+    /// Whether more was written to one of them than the runtime takes.
+    pub fn sink_overflows(&self, sink: usize) -> bool {
+        self.sinks[sink].stdout_total.max(self.sinks[sink].stderr_total) > MAX_STDIO_BYTES
     }
 
     fn package_ref(&self, name: &str) -> Option<&str> {
@@ -932,9 +968,9 @@ impl Shared {
         }
     }
 
-    /// Pull changes made by other processes (or file writes) into `pid`'s linear memory.
-    pub fn take_shared(&mut self, pid: i32, inst: &mut dyn Instance) -> Result<(), Stop> {
-        let Some(pm) = self.all_maps.get_mut(&pid) else { return Ok(()) };
+    /// Pull changes made by other processes (or file writes) into `pid`'s linear memory. Says where they went.
+    pub fn take_shared(&mut self, pid: i32, inst: &mut dyn Instance) -> Result<Vec<core::ops::Range<usize>>, Stop> {
+        let Some(pm) = self.all_maps.get_mut(&pid) else { return Ok(Vec::new()) };
         let mut todo: Vec<(u32, u64, SharedTarget, u64, u64)> = Vec::new();
         for m in pm.maps.values_mut() {
             let Some((b_from, b_to)) = m.behind.take() else { continue };
@@ -944,6 +980,7 @@ impl Shared {
                 todo.push((m.addr, m.offset, m.target, from, to));
             }
         }
+        let mut taken = Vec::new();
         for (addr, offset, target, from, to) in todo {
             self.charge_host(inst, to - from)?;
             let at = (u64::from(addr) + (from - offset)) as usize;
@@ -957,8 +994,9 @@ impl Shared {
             if there < len {
                 mem[at + there..at + len].fill(0);
             }
+            taken.push(at..at + len);
         }
-        Ok(())
+        Ok(taken)
     }
 
     /// Flush writable `MAP_SHARED` changes from `pid`'s linear memory back to backing files/buffers.
@@ -1075,8 +1113,20 @@ impl Shared {
         self.staged.iter().any(|(t, _)| t == topic)
     }
 
+    /// What was written to `/dev/chronolog` of a request that isn't whole yet.
+    pub(crate) fn device_request(&mut self, desc: usize) -> &mut Vec<u8> {
+        &mut self.descs[desc].request
+    }
+    /// What `/dev/chronolog` gives from now on.
+    pub(crate) fn device_answers(&mut self, desc: usize, answer: Vec<u8>) {
+        if self.posix_processes {
+            self.vfs.held += answer.len() as u64;
+        }
+        (self.descs[desc].data, self.descs[desc].offset) = (answer.into(), 0);
+    }
+
     /// `askTopic(topic, query)`.
-    fn ask_topic(&mut self, topic: &str, query: Json) -> Result<Json, Stop> {
+    pub(crate) fn ask_topic(&mut self, topic: &str, query: Json) -> Result<Json, Stop> {
         let error = |e: &str| Json::Object(alloc::vec![(String::from("error"), Json::Str(String::from(e)))]);
         if !self.queries_log {
             return Ok(error("PROC_LOG_QUERY_DISABLED"));
@@ -1092,12 +1142,21 @@ impl Shared {
             if self.log_seen.len() > PROVEN_QUERIES {
                 return unsupported("more than 255 questions to the log");
             }
-            let digest = vfs::digest_str(&ans.canonical_string());
+            // The program gets the answer as it is written and the statement names it in canonical order: they are to be one
+            let said = ans.canonical_string();
+            if ans.stringify_string() != said {
+                return Err(Stop::Fault(alloc::format!("WITNESS_FORGED: an answer of {topic} in another order")));
+            }
+            let digest = vfs::digest_str(&said);
             self.log_reads.push(Json::Object(alloc::vec![
                 (String::from("topic"), Json::Str(String::from(topic))),
                 (String::from("query"), query),
                 (String::from("answer"), Json::Str(digest)),
             ]));
+            // The same answer names nothing new another time
+            if let Some(value) = ans.get("value") {
+                content_named(value, &mut self.heard);
+            }
         }
         Ok(ans)
     }
@@ -1129,7 +1188,7 @@ impl Shared {
         self.posix_processes && self.vfs.held + (24 << 20) > self.max_memory_bytes + (1 << 30)
     }
 
-    fn stage(&mut self, topic: &str, entry: Json) {
+    pub(crate) fn stage(&mut self, topic: &str, entry: Json) {
         if self.posix_processes {
             self.vfs.held += json_bytes(&entry) + 2 * topic.len() as u64;
         }
@@ -1166,7 +1225,7 @@ fn canonical_limits(text: &str) -> Result<(), Stop> {
 }
 
 /// `guestJson(text)`: text that is no JSON is refused.
-fn parse_json(text: &str) -> Result<Json, Stop> {
+pub(crate) fn parse_json(text: &str) -> Result<Json, Stop> {
     if json_depth(text) > PROVEN_JSON_DEPTH {
         return unsupported("deeply nested JSON");
     }
@@ -1216,7 +1275,7 @@ fn json_depth(text: &str) -> usize {
 }
 
 /// `String(v)` for the JSON values this profile reproduces.
-fn js_string(v: &Json) -> Result<String, Stop> {
+pub(crate) fn js_string(v: &Json) -> Result<String, Stop> {
     Ok(match v {
         Json::Null => String::from("null"),
         Json::Bool(b) => String::from(if *b { "true" } else { "false" }),
@@ -1557,6 +1616,9 @@ impl Process {
         (self.next_fd, self.rng_counter) = (was.next_fd, was.rng_counter);
     }
 
+    pub fn pid(&self) -> i32 {
+        self.table.pid
+    }
     pub fn table_mut(&mut self) -> &mut Table {
         &mut self.table
     }
@@ -1839,7 +1901,7 @@ impl Process {
                 }
                 let Some(e) = self.entry(sh, s(0)) else { return Ok(ERRNO_BADF) };
                 let ft = match e.kind {
-                    FdKind::Device | FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => FILETYPE_CHARACTER_DEVICE,
+                    FdKind::Device | FdKind::Chronolog | FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => FILETYPE_CHARACTER_DEVICE,
                     FdKind::Preopen | FdKind::Dir => FILETYPE_DIRECTORY,
                     FdKind::File => FILETYPE_REGULAR_FILE,
                 };
@@ -2285,22 +2347,7 @@ impl Process {
                 let text = read_str(inst.memory(), u(2), u(3))?;
                 let req = if sql { parse_object(&text)? } else { parse_json(&text)? };
                 sh.charge_host(inst, u64::from(u(1)) + u64::from(u(3)))?;
-                let query = if sql {
-                    let text = match req.get("sql") {
-                        None | Some(Json::Null) => String::new(),
-                        Some(v) => js_string(v)?,
-                    };
-                    let params = match req.get("params") {
-                        Some(Json::Array(p)) => Json::Array(p.clone()),
-                        _ => Json::Array(Vec::new()),
-                    };
-                    Json::Object(alloc::vec![
-                        (String::from("query"), Json::Str(String::from("sql"))),
-                        (String::from("arguments"), Json::Object(alloc::vec![(String::from("sql"), Json::Str(text)), (String::from("params"), params)])),
-                    ])
-                } else {
-                    req
-                };
+                let query = if sql { sql_topic_query(&req)? } else { req };
                 let ans = sh.ask_topic(&topic, query)?;
                 self.write_out(inst, answer_bytes(&ans), u(4), u(5))
             }
@@ -2360,7 +2407,41 @@ impl Process {
                 sh.take_proof(image, journal);
                 Ok(1)
             }
-            ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") | ("chronolog_proc", "cas_get") | ("chronolog_proc", "cas_put") => {
+            ("chronolog_proc", "cas_get") => {
+                let name = read_str(inst.memory(), u(0), u(1))?;
+                let Some(hash) = vfs::parse_cas_ref(&name).or_else(|| vfs::parse_hex32(&name)) else { return Ok(-2i32 as u32) };
+                if !sh.heard.contains(&hash) {
+                    return Ok(-3i32 as u32);
+                }
+                // The runtime has it or gives no answer, and so it is with the witness
+                let node = sh.vfs.packages.nodes.get(&hash)?.clone();
+                sh.heard.extend(&node.links);
+                sh.charge_host(inst, node.bytes.len() as u64)?;
+                self.write_out(inst, node.bytes.clone(), u(2), u(3))
+            }
+            ("chronolog_proc", "cas_put") => {
+                let bytes = read_mem(inst.memory(), u(0), u(1))?.to_vec();
+                let links = if s(3) > 0 { parse_json(&read_str(inst.memory(), u(2), u(3))?)? } else { Json::Array(Vec::new()) };
+                let links = match &links {
+                    Json::Array(links) => links.iter().map(|link| link.as_str().and_then(vfs::parse_hex32)).collect::<Option<Vec<Hash>>>(),
+                    _ => None,
+                };
+                let Some(mut links) = links else { return Ok(-2i32 as u32) };
+                if links.iter().any(|link| !sh.heard.contains(link)) {
+                    return Ok(-3i32 as u32);
+                }
+                if bytes.len() > MAX_NODE_BYTES {
+                    return Ok(-2i32 as u32);
+                }
+                sh.charge_host(inst, bytes.len() as u64)?;
+                links.sort_unstable();
+                links.dedup();
+                let hash = crate::cas::cas_node_hash(&bytes, &links);
+                sh.heard.insert(hash);
+                set_bytes(inst.memory(), crate::cas::hex(&hash).as_bytes(), u64::from(u(4)))?;
+                Ok(64)
+            }
+            ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") => {
                 Err(Stop::Unsupported(alloc::format!("chronolog_proc.{field}")))
             }
             ("wasi_ext", "pipe") => {
@@ -2714,7 +2795,7 @@ impl Process {
     fn fd_read(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, iovs: u32, iovs_len: u32, nread: u32, at: Option<i64>) -> HostResult {
         let Some(&i) = self.table.files.get(&fd) else { return Ok(ERRNO_BADF) };
         let kind = sh.descs[i].kind;
-        if !matches!(kind, FdKind::Stdin | FdKind::File | FdKind::Device) {
+        if !matches!(kind, FdKind::Stdin | FdKind::File | FdKind::Device | FdKind::Chronolog) {
             return Ok(if at.is_none() && kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
         }
         if sh.descs[i].write_only {
@@ -2814,6 +2895,9 @@ impl Process {
                 for part in parts {
                     if matches!(kind, FdKind::Stdout | FdKind::Stderr) {
                         sh.output(self.sink, kind == FdKind::Stdout, &inst.memory()[part]);
+                    } else if kind == FdKind::Chronolog {
+                        let chunk = inst.memory()[part].to_vec();
+                        crate::device::write(sh, inst, i, &chunk)?;
                     }
                 }
             }
@@ -2955,11 +3039,13 @@ impl Process {
                 "/dev/stdin" => Some(0),
                 "/dev/stdout" => Some(1),
                 "/dev/stderr" => Some(2),
-                "/dev/chronolog" => return unsupported("/dev/chronolog"),
                 _ => None,
             };
             match target {
-                None => self.install(sh, fd, OpenFd::new(FdKind::Device, &full, true, false, Vec::new())),
+                None => {
+                    let kind = if full == "/dev/chronolog" { FdKind::Chronolog } else { FdKind::Device };
+                    self.install(sh, fd, OpenFd::new(kind, &full, true, false, Vec::new()));
+                }
                 Some(t) => {
                     let Some(&desc) = self.table.files.get(&t) else { return Ok(ERRNO_BADF) };
                     sh.descs[desc].refs += 1;
@@ -4486,12 +4572,17 @@ impl Process {
         let package = req.get("package").and_then(Json::as_str).map(String::from);
         let target = match &package {
             Some(p) => sh.package_ref(p).map(String::from),
-            None => {
-                if req.get("program").is_some_and(|p| p.as_str().is_some()) {
-                    return unsupported("chronolog_proc.spawn of a CAS program by reference");
+            None => match req.get("program").and_then(Json::as_str).and_then(|named| vfs::parse_cas_ref(named).or_else(|| vfs::parse_hex32(named))) {
+                Some(hash) if sh.heard.contains(&hash) => {
+                    let named = crate::cas::cas_ref(&hash);
+                    // The statement says of the programs of packages what they are, and of no others
+                    if !sh.packages.iter().any(|(_, package)| *package == named) {
+                        return unsupported("program_by_reference: chronolog_proc.spawn of a program that is no package of the run");
+                    }
+                    Some(named)
                 }
-                None
-            }
+                _ => None,
+            },
         };
         let Some(target) = target else {
             return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:unknown_package\"}".to_vec(), out_ptr, out_cap);
@@ -4502,7 +4593,13 @@ impl Process {
             _ => alloc::vec![package.clone().unwrap_or_else(|| String::from("child"))],
         };
         let bin = package.clone().unwrap_or_else(|| args.first().cloned().unwrap_or_default());
-        let exe = sh.resolve(&target, &bin)?;
+        let mounted = sh.packages.iter().find(|(name, at)| package.as_ref().map_or(*at == target, |package| package == name)).map(|(name, _)| name.clone());
+        let exe = match (sh.resolve(&target, &bin), mounted) {
+            (Err(_), Some(name)) if sh.vfs.packages.only_files(&name)? => {
+                return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:not_executable\"}".to_vec(), out_ptr, out_cap);
+            }
+            (exe, _) => exe?,
+        };
         let stdin = match (req.get("stdinBase64"), req.get("stdin")) {
             (Some(Json::Str(b)), _) => base64_decode(b).ok_or(Stop::Refused { errno: ERRNO_ILSEQ, read: 0 })?,
             (_, Some(Json::Str(t))) => t.as_bytes().to_vec(),
@@ -4586,7 +4683,23 @@ fn package_command(path: &str) -> Option<&str> {
     (ok && name != "." && name != "..").then_some(name)
 }
 
-fn topic_ok(topic: &str, base: &str) -> bool {
+/// `sqlTopicQuery`.
+pub(crate) fn sql_topic_query(request: &Json) -> Result<Json, Stop> {
+    let text = match request.get("sql") {
+        None | Some(Json::Null) => String::new(),
+        Some(v) => js_string(v)?,
+    };
+    let params = match request.get("params") {
+        Some(Json::Array(p)) => Json::Array(p.clone()),
+        _ => Json::Array(Vec::new()),
+    };
+    Ok(Json::Object(alloc::vec![
+        (String::from("query"), Json::Str(String::from("sql"))),
+        (String::from("arguments"), Json::Object(alloc::vec![(String::from("sql"), Json::Str(text)), (String::from("params"), params)])),
+    ]))
+}
+
+pub(crate) fn topic_ok(topic: &str, base: &str) -> bool {
     match topic.strip_prefix(base) {
         Some("") => true,
         Some(rest) => rest.strip_prefix('/').is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))),
@@ -4594,11 +4707,40 @@ fn topic_ok(topic: &str, base: &str) -> bool {
     }
 }
 
-fn write_entry(command: &str, arguments: Json) -> Json {
+pub(crate) fn write_entry(command: &str, arguments: Json) -> Json {
     Json::Object(alloc::vec![(String::from("command"), Json::Str(String::from(command))), (String::from("arguments"), arguments)])
 }
 
 /// `JSON.stringify(ans.error !== undefined ? {ok: false, error} : {ok: true, value: value ?? null})`.
+/// `DEFAULT_CAS_MAX_CHUNK_BYTES`.
+const MAX_NODE_BYTES: usize = 4 * 1024 * 1024;
+
+/// `contentResourceHashes`: the content that a value names, in references and in descriptors.
+pub(crate) fn content_named(value: &Json, names: &mut BTreeSet<Hash>) {
+    match value {
+        Json::Str(text) => names.extend(vfs::parse_cas_ref(text)),
+        Json::Array(items) => items.iter().for_each(|item| content_named(item, names)),
+        Json::Object(fields) => {
+            names.extend(described(value, fields));
+            fields.iter().for_each(|(_, field)| content_named(field, names));
+        }
+        _ => {}
+    }
+}
+/// `contentHash` of an object: a small one with one of three profiles.
+fn described(value: &Json, fields: &[(String, Json)]) -> Option<Hash> {
+    let hash = |name| value.get(name).and_then(Json::as_str).and_then(vfs::parse_hex32);
+    let named = match value.get("profile")?.as_str()? {
+        "authored-content-v1" => hash("applicationId").and(hash("id")),
+        "chronolog-blob-v2" | "chronolog-content-map/v1" => hash("hash"),
+        _ => None,
+    }?;
+    let len16 = |text: &str| text.encode_utf16().count();
+    let characters: usize = fields.iter().map(|(name, field)| len16(name) + field.as_str().map_or(0, len16)).sum();
+    let plain = fields.iter().all(|(_, field)| !matches!(field, Json::Array(_) | Json::Object(_)));
+    (plain && fields.len() <= 16 && characters <= 1024).then_some(named)
+}
+
 fn answer_bytes(ans: &Json) -> Vec<u8> {
     let mut out = String::new();
     match ans.get("error") {

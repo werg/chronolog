@@ -22,7 +22,8 @@ fn main() {
     let bytes: usize = files.iter().map(|f| f.len()).sum();
     println!("{} files of {bytes} bytes, {:?}", files.len(), start.elapsed());
     let start = Instant::now();
-    let (run, _) = stated::run_process(&program, &module, of.clone(), MOST_STEPS).expect("a run");
+    let again = || request::read(&text, Path::new(&args[2])).expect("a request").0;
+    let (run, _) = stated::run_process(&program, &module, again(), MOST_STEPS).expect("a run");
     let listed = run.shown.listed.as_ref().expect("a list");
     for (n, (file, used)) in program.files.iter().zip(&listed.used).enumerate() {
         let cells = used.iter().filter(|u| u.lines.is_empty()).count();

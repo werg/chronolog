@@ -10,7 +10,7 @@ use chronolog_wasm_native::{
         open::{CHUNK, Cells, Head, Kind, Used},
         program::{GUEST_LINES, NAMED, Space},
     },
-    machine::{Lie, Passes, Program, Run, Runs, Shown, chips},
+    machine::{Keep, Lie, Passes, Program, Run, Runs, Shown, chips},
     opened::{self, Proof, hash_of, system_file},
     stated,
     used::{self, Opened, Why},
@@ -133,12 +133,13 @@ fn case(name: &str) -> (Vec<u8>, Invocation) {
 fn programs_that_start_others_name_the_files_of_all() {
     for name in ["pipe", "limits-child-memory"] {
         let (module, of) = case(name);
+        let again = || case(name).1;
         let others: Vec<&[u8]> = of.executables.iter().map(|e| &e.module[..]).collect();
         let program = opened::process(&module, &others).unwrap();
         let files = &program.files[1..];
         assert!(files.len() > 1, "{name}");
-        let proof = opened::prove(&program, &module, of.clone(), MOST, WORDS, rng()).unwrap();
-        assert_eq!(proof.run, by_reference(&module, of), "{name}");
+        let proof = opened::prove(&program, &module, again(), MOST, WORDS, rng()).unwrap();
+        assert_eq!(proof.run, by_reference(&module, again()), "{name}");
         let supplied = supply(files, &proof);
         println!("{name}: list: {} bytes, chunks: {}", proof.used.len(), supplied.len());
         assert_eq!(verify(files, &proof, &supplied), Ok(()), "{name}");
@@ -354,7 +355,7 @@ fn a_cell_beside_a_listed_chunk_is_no_zero() {
                 Some(0) => drop(guest.image.remove(at)),
                 Some(value) => guest.image[at].1 = value,
             }
-            let run = other.passes(&asked, MOST, u64::MAX, Some(Lie::LeftOut(left_out)), usize::MAX);
+            let run = other.passes(&asked, MOST, u64::MAX, Some(Lie::LeftOut(left_out)), Keep::default());
             let run = run.unwrap();
             assert_eq!(run.shown.listed.as_ref().unwrap().used, fewer, "{name}");
             assert_eq!(left(&program, &run), [MEM], "{name} {value:?}");
@@ -368,7 +369,7 @@ fn a_cell_beside_a_listed_chunk_is_no_zero() {
 fn programs_begin_where_their_file_says() {
     let module = module("(call $exit (i32.const 7))");
     let program = opened::process(&module, &[]).unwrap();
-    assert_eq!(program.guest.as_ref().unwrap().first_line, GUEST_LINES);
+    assert_eq!(program.guest.as_ref().unwrap().first_line(), GUEST_LINES);
     let proof = opened::prove(&program, &module, asked(), MOST, WORDS, rng()).unwrap();
     // The system in place of the program, and the program in place of the system
     let mut turned = program.files.to_vec();

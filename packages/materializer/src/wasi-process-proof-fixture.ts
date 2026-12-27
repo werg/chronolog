@@ -45,6 +45,10 @@ export interface Scenario {
   readonly cwd?: string
   readonly stdin?: string
   readonly stdinBase64?: string
+  /** Give `stdin` by reference (`inputs.stdinRef`). */
+  readonly stdinStored?: boolean
+  /** Further inputs, of which a statement says nothing. */
+  readonly unstated?: Readonly<Record<string, JsonValue>>
   readonly timeMs: number
   readonly intentId: string
   readonly maxFuel: number
@@ -183,7 +187,9 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
   const inputs: Record<string, JsonValue> = { args: [...s.args], timeMs: s.timeMs, intentId: s.intentId }
   if (s.env !== undefined) inputs.env = { ...s.env }
   if (s.cwd !== undefined) inputs.cwd = s.cwd
-  if (s.stdin !== undefined) inputs.stdin = s.stdin
+  Object.assign(inputs, s.unstated)
+  if (s.stdinStored === true) inputs.stdinRef = casRef((await putBlobDag(cas, utf8(s.stdin!), 'public')).hash)
+  else if (s.stdin !== undefined) inputs.stdin = s.stdin
   if (s.stdinBase64 !== undefined) inputs.stdinBase64 = s.stdinBase64
   if (s.packageInodes === true) inputs.packageInodes = 'path-v1'
   if (s.writes !== undefined) inputs.writes = [...s.writes]

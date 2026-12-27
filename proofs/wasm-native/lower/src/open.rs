@@ -5,7 +5,7 @@
 //! [`Lines::at`] and [`Cells::at`] give both their numbers.
 //!
 //! ```text
-//! head    words: FORMAT, 1 for the system itself and else 0, where the system begins, chunks of the head, of lines, of cells, how many lines, how many that can't be proved; pages, most pages, table; the program's globals of its memory and of itself; how many facts, facts
+//! head    words: FORMAT, 1 for the system itself and else 0, where the system begins, chunks of the head, of lines, of cells, how many lines; pages, most pages, table; the program's globals of its memory and of itself; how many facts, facts
 //! lines   first line u32, how many u16, 0 u16; the lines
 //! cells   kind u8, 0 u8, runs u16, from u32, to u32; runs: how many zeros u32, how many values u16, the values
 //! ```
@@ -13,7 +13,7 @@
 //! which have a line in their lowest bits.
 
 use crate::program::{
-    Class, Ended, FIRST_GLOBAL, GLOBALS, Inst, LINE_FUEL, MEMORY_MASK, OWNER_MASK, Unit,
+    Class, Ended, FIRST_GLOBAL, GLOBALS, Inst, LINE_BITS, LINE_FUEL, MEMORY_MASK, OWNER_MASK, Unit,
     floats::sum::WHERE,
 };
 
@@ -21,7 +21,7 @@ pub const CHUNK: usize = 1024;
 /// The first word. It changes with whatever changes the file.
 pub const FORMAT: u64 = u64::from_le_bytes(*b"wn-open1");
 /// Words of the head before the facts.
-const HEAD: usize = 14;
+const HEAD: usize = 13;
 const LINES_HEAD: usize = 8;
 const CELLS_HEAD: usize = 12;
 /// Of how many values a run has: they are entries.
@@ -35,21 +35,24 @@ type Read<T> = Result<T, Broken>;
 /// Where a program lies in a run: its first line, and the first cells of its globals, of its memory and of its tables.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
-    pub first_line: u32,
+    pub first_line: u64,
     /// Its owner and its memory, as in a frame's word.
     pub who: u64,
     pub globals: u64,
     pub memory: u64,
     pub table: u64,
+    /// What its own entries of tables have besides what the file says.
+    pub entry: u64,
 }
 impl Unit {
     pub fn place(&self) -> Place {
         Place {
-            first_line: self.first_line,
+            first_line: self.first_line(),
             who: self.who,
             globals: GLOBALS + (self.first_global + FIRST_GLOBAL) as u64,
             memory: self.first_cell(),
             table: self.first_entry,
+            entry: 0,
         }
     }
 }
@@ -96,7 +99,7 @@ fn led(from: u32, way: u64) -> Read<u32> {
     };
     u32::try_from(to)
         .ok()
-        .filter(|t| *t < 1 << 26)
+        .filter(|t| *t < 1 << LINE_BITS)
         .ok_or(Broken)
 }
 
@@ -232,14 +235,14 @@ impl<'a> Lines<'a> {
         let (first, count) = (rest.number(4)? as u32, rest.number(4)?);
         let count = u16::try_from(count)
             .ok()
-            .filter(|n| *n > 0 && first < 1 << 26)
+            .filter(|n| *n > 0 && first < 1 << LINE_BITS)
             .ok_or(Broken)?;
         Ok(Self { first, count, rest })
     }
     /// Each line with its number, for a program that lies there.
-    pub fn at(mut self, at: &Place) -> impl Iterator<Item = Read<(u32, Inst)>> + use<'a> {
-        let first = at.first_line + self.first;
-        (0..self.count as u32).map(move |i| Ok((first + i, self.rest.line(first + i)?)))
+    pub fn at(mut self, at: &Place) -> impl Iterator<Item = Read<(u64, Inst)>> + use<'a> {
+        let (own, first) = (at.first_line, self.first);
+        (first..first + self.count as u32).map(move |i| Ok((own + i as u64, self.rest.line(i)?)))
     }
 }
 
@@ -271,19 +274,19 @@ impl<'a> Cells<'a> {
     }
     /// Every cell that isn't zero, in order, for a program that lies there.
     pub fn at(mut self, of_memory: u64, at: &Place) -> Read<Vec<(u64, u64)>> {
-        let (first, line) = (self.kind.first(of_memory, at), at.first_line as u64);
+        let first = self.kind.first(of_memory, at);
         let mut cell = self.from as u64;
         let mut all = vec![];
         for _ in 0..self.runs {
             cell += self.rest.number(4)?;
             let count = self.rest.number(2)?;
-            let line = if count & ENTRIES != 0 { line } else { 0 };
+            let more = if count & ENTRIES != 0 { at.entry } else { 0 };
             for _ in 0..count & !ENTRIES {
                 let v = self.rest.number(8)?;
                 if v == 0 || cell >= self.to as u64 {
                     return Err(Broken);
                 }
-                all.push((first + cell, v.checked_add(line).ok_or(Broken)?));
+                all.push((first + cell, v.checked_add(more).ok_or(Broken)?));
                 cell += 1;
             }
         }
@@ -299,8 +302,6 @@ pub struct Head {
     /// Chunks of the head, of lines and of cells.
     pub chunks: [u32; 3],
     pub lines: u32,
-    /// Lines that aren't there have numbers too, from above. Nobody else's may be among them.
-    pub missing: u32,
     pub memory_pages: u32,
     pub max_pages: u32,
     pub table_len: u64,
@@ -322,7 +323,6 @@ impl Head {
             lines,
             cells,
             self.lines as u64,
-            self.missing as u64,
             self.memory_pages as u64,
             self.max_pages as u64,
             self.table_len,
@@ -356,14 +356,13 @@ impl Head {
         let which = [rest.number(8)?, rest.number(8)?];
         let mut small = || u32::try_from(rest.number(8)?).map_err(|_| Broken);
         let chunks = [small()?, small()?, small()?];
-        let [lines, missing] = [small()?, small()?];
+        let lines = small()?;
         let [memory_pages, max_pages, table_len] = [small()?, small()?, small()?];
         let globals = [small()?, small()?];
         let n = small()? as usize;
         if n > rest.0.len() / 8
             || lines >= 1 << 26
             || memory_pages > max_pages
-            || missing >= 1 << 20
         {
             return Err(Broken);
         }
@@ -377,7 +376,6 @@ impl Head {
             system,
             chunks,
             lines,
-            missing,
             memory_pages,
             max_pages,
             table_len: table_len as u64,
@@ -401,7 +399,7 @@ impl Head {
 
 /// The whole file. `facts`: what the system has to know of the module, where it lies left out.
 pub fn file(unit: &Unit, facts: &[u64]) -> Vec<u8> {
-    let own = unit.first_line..unit.first_line + unit.lines.len() as u32;
+    let own = 0..unit.lines.len() as u32;
     let mut lines: Vec<u8> = vec![];
     let (mut chunk, mut first, mut one) = (vec![], 0u32, vec![]);
     let mut count = 0u32;
@@ -413,7 +411,7 @@ pub fn file(unit: &Unit, facts: &[u64]) -> Vec<u8> {
     };
     for (n, i) in (0..).zip(&unit.lines) {
         one.clear();
-        pack(i, own.start + n, &own, &mut one);
+        pack(i, n, &own, &mut one);
         if LINES_HEAD + chunk.len() + one.len() > CHUNK {
             close(&mut chunk, first, count);
             (first, count) = (n, 0);
@@ -458,8 +456,8 @@ pub fn file(unit: &Unit, facts: &[u64]) -> Vec<u8> {
                 if !joins {
                     runs.push(((at - cell) as u32, entry, vec![]));
                 }
-                let line = if entry { own.start as u64 } else { 0 };
-                runs.last_mut().unwrap().2.push(v - line);
+                let more = if entry { place.entry } else { 0 };
+                runs.last_mut().unwrap().2.push(v - more);
                 cell = at + 1;
                 all.next();
             }
@@ -488,7 +486,6 @@ pub fn file(unit: &Unit, facts: &[u64]) -> Vec<u8> {
             (cells.len() / CHUNK) as u32,
         ],
         lines: unit.lines.len() as u32,
-        missing: unit.missing.len() as u32,
         memory_pages: unit.memory_pages,
         max_pages: unit.max_pages,
         table_len: unit.table_len,
@@ -507,7 +504,7 @@ pub struct Listed {
     /// The chunks by each file, the system's first.
     pub used: Vec<Vec<Used>>,
     /// The lines that were read, and the cells that aren't zero at first in the chunks that were used.
-    pub lines: Vec<(u32, Inst)>,
+    pub lines: Vec<(u64, Inst)>,
     pub cells: Vec<(u64, u64)>,
     /// The cells that other chunks speak for, from and to, in order. The run has none of them.
     pub closed: Vec<[u64; 2]>,
