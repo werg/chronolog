@@ -3194,7 +3194,9 @@ export class LogService {
       if (domains.some(([, at]: [string, Partial<DomainReached> | null]) => typeof at?.entries !== 'string' || typeof at.votes !== 'string')) throw new Error('PULL_CURSOR_INVALID')
       // Whoever pulls learns that too
       if (log.restored) return domains.map(([domain]) => domain)
-      const reads = options?.reader !== undefined && (await this.#checkRequest(log, options.reader, 'read', 'read')).ok
+      const checked = options?.reader === undefined ? null : await this.#checkRequest(log, options.reader, 'read', 'read'), reads = checked?.ok === true
+      // Whose clock is wrong hears the time, as from a pull
+      if (checked?.ok === false && checked.reason.startsWith('REQUEST_STALE:')) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
       const news = await Promise.all(domains.map(async ([domain, { entries, votes, head }]) => {
         if (domainRecordOf(log.authority.began, domain) === undefined || (!reads && !isOpen(log.authority.began, domain))) return true
         if ((await this.#entryPage(log, domain, entries, 1)).entries.length > 0 || (await this.#votePage(log, domain, votes, 1, false)).entries.length > 0) return true

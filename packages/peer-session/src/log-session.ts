@@ -7901,18 +7901,19 @@ export class LogSession {
     while (at.unsure && host !== null && at.restored === null) {
       at.unsure = false
       const reached: Record<string, DomainReached> = {}
-      let reader: LogReader = {}
+      let read: string | undefined
       for (const [domain, entries] of at.cursors) {
         const tip = at.tips.get(domain)
-        if (at.atEnd.has(domain) || this.#heldForCheckpoint.has(domain) || (tip === undefined && this.#laneSegments(domain) !== null)) continue
+        // Where this device handed something in there is something past its cursor: that is read without asking
+        if (at.atEnd.has(domain) || at.handedIn.has(domain) || this.#heldForCheckpoint.has(domain) || (tip === undefined && this.#laneSegments(domain) !== null)) continue
         reached[domain] = { entries, votes: at.voteCursors.get(domain) ?? '', ...(tip == null ? {} : { head: tip.head }) }
-        if (reader.reader === undefined) reader = this.#reader(domain)
+        if (this.#reader(domain).reader !== undefined) read = domain
         // What is said of it from here on counts, the answer may be older
         at.atEnd.add(domain)
       }
       if (Object.keys(reached).length === 0) return
       // Without an answer each domain is asked, and says why
-      try { for (const domain of await this.#withHostClock(() => host.newsSince(this.logId, reached, reader))) at.atEnd.delete(domain) } catch (error) {
+      try { for (const domain of await this.#withHostClock(() => host.newsSince(this.logId, reached, read === undefined ? {} : this.#reader(read)))) at.atEnd.delete(domain) } catch (error) {
         throwHostFault(error)
         at.atEnd.clear()
       }

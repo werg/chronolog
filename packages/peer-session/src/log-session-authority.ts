@@ -252,7 +252,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       return [domain, page] as const
     }))
     // Whoever comes back has the entries now. Votes came with none of them, and most domains have no new ones
-    await session.askNews()
+    if (pages.some(([domain, page]) => page === undefined && cursors[domain] !== undefined)) await session.askNews()
     await Promise.all(pages.map(([domain, page]) => session.pullDomain(domain, page, true)))
     await statements
     return { response, unwrappedLockboxCount }

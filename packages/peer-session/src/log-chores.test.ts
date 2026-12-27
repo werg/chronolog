@@ -119,13 +119,15 @@ describe.each([1, 5, 20])('with %i domains', count => {
     expect(entry.reads).toEqual({})
     const own = await p.during(5 * MINUTE, () => p.until(app.write(p.topics[0]!, 'add', 'mine')))
     expect(own.reads).toEqual({})
-    // After an hour it makes sure, in one request, that its connection told it everything. It pulls where it wrote since, or voted
+    // After an hour it makes sure, in one request at most, that its connection told it everything. Where it wrote since, or voted, it pulls without
+    // asking, and with one domain that is everywhere
+    const asks = count === 1 ? 0 : 1
     await p.pass(HOUR)
     const rare = await p.during(5 * MINUTE, () => p.until(app.write(p.topics[0]!, 'add', 'again')))
-    expect(rare.reads.newsSince).toBe(1)
+    expect(rare.reads.newsSince ?? 0).toBe(asks)
     expect(rare.pulled.length).toBeLessThanOrEqual(3)
     const again = await p.during(5 * MINUTE, () => { p.drop() })
-    expect(again.reads).toMatchObject({ watchSignals: 1, newsSince: 1 })
+    expect([again.reads.watchSignals, again.reads.newsSince ?? 0]).toEqual([1, asks])
     expect(again.pulled.length).toBeLessThanOrEqual(2)
     const before = p.topics.map(topic => app.topic(topic))
     await p.until(app.close())
@@ -181,6 +183,8 @@ describe('nothing is missed', () => {
   it('an entry that comes while the device is asking, or was not told of', async () => {
     const p = await page(kinds), app = await p.device(), w = await p.other()
     await p.pass(p.settled)
+    // It has its own votes back
+    await p.until(app.sync())
     // As the answer that names no news is on its way, somebody writes
     let written: Promise<unknown> | null = null
     p.line.before = method => method === 'newsSince' && written === null ? written = p.write(w, 'p/list', 'meanwhile') : undefined
