@@ -41,7 +41,7 @@ import { watchedCalls } from './wasi-watch.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU } from './process-signals.js'
 import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
-import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
+import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet, type RunMount } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
@@ -2307,6 +2307,8 @@ export interface ExecuteWasiProcV3Options {
   readonly expect?: string
   /** The step is one of a live process (`openLiveProcess`). */
   readonly live?: LiveSlot
+  /** Tests: what the first process of a new resident job sees of the files (`ExecuteWasiProcV3QuantumOptions.mounts`). */
+  readonly mounts?: readonly RunMount[]
   /** Fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
   /** Fetch from the log what this device lacks for the run, which waits for it. */
@@ -4326,6 +4328,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       given,
       ...(options.expect !== undefined ? { expect: options.expect } : {}),
       ...(options.live !== undefined ? { live: options.live } : {}),
+      ...(options.mounts !== undefined ? { mounts: options.mounts } : {}),
       repeat: async (step, checkpointRoot, expect) => {
         const { context = null, ...inputs } = step.rest
         const { drvHash: _drvHash, onQuantumObservations: _observations, live: _live, ...how } = options
