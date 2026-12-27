@@ -42,15 +42,13 @@ fn elem(w: u64) -> B128 {
 struct Stack {
     log_len: usize,
     at: [Vec<Vec<usize>>; 2],
-    /// How many tuples each side has, those without a tag included.
-    tuples: [usize; 2],
 }
 
 impl Stack {
     fn new(chips: &[(&Chip, usize)]) -> Self {
         let mut order: Vec<usize> = (0..chips.len()).collect();
         order.sort_by_key(|i| std::cmp::Reverse(chips[*i].1));
-        let mut tuples: Vec<usize> = vec![];
+        let mut longest = 2usize;
         let at = [true, false].map(|push| {
             let mut next = 0;
             let mut at = vec![vec![]; chips.len()];
@@ -60,13 +58,12 @@ impl Stack {
                     next += 1 << chips[i].1;
                 }
             }
-            tuples.push(next);
+            longest = longest.max(next);
             at
         });
         Self {
-            log_len: tuples[0].max(tuples[1]).max(2).next_power_of_two().ilog2() as usize,
+            log_len: longest.next_power_of_two().ilog2() as usize,
             at,
-            tuples: [tuples[0], tuples[1]],
         }
     }
 }
@@ -107,13 +104,12 @@ pub fn leftovers(
         .collect()
 }
 
-/// Only the chips decide how many numbers are drawn.
-/// Tuples on the longer side of one shard, those without a tag included.
-pub fn tuples(chips: &[(&Chip, usize)]) -> usize {
-    let t = Stack::new(chips).tuples;
-    t[0].max(t[1])
+/// How many tuples one shard pushes and pulls, those without a tag included.
+pub fn tuples(chips: &[(&Chip, usize)]) -> [u64; 2] {
+    [true, false].map(|push| chips.iter().map(|(chip, log_rows)| (side(chip, push).count() as u64) << log_rows).sum())
 }
 
+/// Only the chips decide how many numbers are drawn.
 pub fn n_gammas(chips: &[(&Chip, usize)]) -> usize {
     1 + chips
         .iter()
@@ -278,9 +274,10 @@ fn weight_at<E: FieldOps<Scalar = B128> + From<B128>>(
 }
 
 /// Whether all shards together with the boundary push what they pull. `ratios` has what each shard's pulled tuples come to, over its pushed ones. A tuple of zeros is worth `beta`: rows that say nothing
-/// push and pull such tuples, not equally many of both.
+/// push and pull such tuples, not equally many of both. `tuples`: of all shards together ([`tuples`]).
 pub fn balanced(
     chips: &[(&Chip, usize)],
+    tuples: [u64; 2],
     boundary: &Boundary,
     beta: B128,
     gammas: &[B128],
@@ -290,7 +287,7 @@ pub fn balanced(
     if all.any(|(_, words)| words.len() >= n_gammas(chips)) {
         return Err("a tuple that no chip could take".into());
     }
-    if excess(chips, &boundary.numbers(|n| n), &beta, gammas, ratios) == B128::ZERO {
+    if excess(tuples, &boundary.numbers(|n| n), &beta, gammas, ratios) == B128::ZERO {
         Ok(())
     } else {
         Err("the proof is not about this program and this output".into())
@@ -299,7 +296,7 @@ pub fn balanced(
 
 /// Zero if all shards together with the boundary push what they pull.
 pub fn excess<E>(
-    chips: &[(&Chip, usize)],
+    tuples: [u64; 2],
     [push, pull]: &[Tuples<E>; 2],
     beta: &E,
     gammas: &[E],
@@ -308,13 +305,7 @@ pub fn excess<E>(
 where
     E: FieldOps<Scalar = B128> + From<B128>,
 {
-    let stack = Stack::new(chips);
-    let [pushed, pulled] = [
-        (stack.tuples[0], push.len()),
-        (stack.tuples[1], pull.len()),
-    ]
-    // Of all shards, which can be more than a number of 32 bits holds
-    .map(|(each, open)| each as u64 * ratios.len() as u64 + open as u64);
+    let [pushed, pulled] = [tuples[0] + push.len() as u64, tuples[1] + pull.len() as u64];
     let [push, pull] = [push, pull].map(|side| product_of(side, beta, gammas));
     let push = push * power(beta, pulled.saturating_sub(pushed));
     let pull = pull * power(beta, pushed.saturating_sub(pulled));

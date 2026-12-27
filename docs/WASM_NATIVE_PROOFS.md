@@ -20,7 +20,7 @@ With both, a name is about a real module, though nobody but the prover knows whi
 
 A run may also trap, run out of fuel, or have too many calls in each other. Its name then says which of these it was and all that it had cost (its limit, if the fuel ran out in an instruction or a call), and has no output, as by the reference. How much of the fuel was for instructions only an exit says.
 
-**Runs with files** have proofs ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)), which a device checks by the roots of the modules that the run knew. The certificate names these modules (`modules`). A proof that isn't folded has at most 2 MiB, which is one shard; longer runs of this kind have to be folded ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)).
+**Runs with files** have proofs ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)), which a device checks by the roots of the modules that the run knew. The certificate names these modules (`modules`). A proof that isn't folded has at most 2 MiB, which is one shard. Longer runs go into one folded proof ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)), with up to 16 modules: programs that start others, and libraries.
 
 What has no proof yet is refused, and never proved differently: `table.set` in a program that runs beside the system, programs of more than 16.7 million lines (of ours only clang and llvm, with 22.6 and 19.4 million), and, without the system, every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
@@ -36,7 +36,7 @@ through the same functions and options as for the other profiles. A Worker gives
 - **Folded, both of these have one proof whatever number of shards they take** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)), and it is smaller than one that isn't folded. A certificate looks the same. Inside, a known program is a hidden one with a salt that everybody has, and the checker
   makes its commitment from the module. That is no way around `trustedJetImages`: as a hidden program's image, this commitment is as unknown to a device as any other. A folded translation has one proof, too, and `chronolog_zk_verify_translation` checks it; certificates don't have it yet.
 - **Nothing in a proof or its certificate chooses what is trusted.** The closing module, the chips, the classes of sizes, the rate and the number of queries are in the checker, and so are the circuits of folded proofs (`folded.pins`). A proof says only how large its tables are.
-- **The verdict** says `hiding: 'own-claim'`: we say why it hides, and nobody else has checked that. Of a run with secrets a proof shows its class and its number of shards. A folded one shows one of seven sizes, which are such pairs in steps of two, so never more. The proofs inside of it don't hide, and never leave the prover.
+- **The verdict** says `hiding: 'own-claim'`: we say why it hides, and nobody else has checked that. Of a run with secrets a proof shows its class and its number of shards. A folded one shows one of a few sizes, which are such pairs in steps of two, so never more. The proofs inside of it don't hide, and never leave the prover.
 
 The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof, and with whether the system is a part of it. A proof of another version is refused.
 
@@ -65,7 +65,7 @@ What programs with private state need and don't have yet:
 
 1. **Translations of hidden programs in a certificate**, folded to the size of one proof. Until then a hidden program is taken only by who checked its translation elsewhere. Programs that all may know, with hidden runs, don't need it.
 2. **Proofs inside of runs** (`given`). `private-history` checks another proof, and has no proof here. It needs folding, and a proof of a run that asks `zk_verify_module`.
-3. **Checks of runs with files**, and proofs of runs that start other programs.
+3. **Runs with more than 16 modules** in a folded proof: one more set of places.
 4. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it. The list of circuits, too, is of one source, and changes with the chips, the classes and the modules inside.
 
 ## How it works
@@ -124,9 +124,9 @@ An independent reading of the code (2026-12-27) and our own found seven ways to 
 
 The checker has its own tests:
 
-- `checker/tests/refusals.rs`: these proofs hold (`fixtures/`): a public run, a hidden one and a hidden program of `private-balance`, a public run of `private-notes`, two folded runs of `private-balance` with a folded translation, and one proof for a list of folded ones. Refused are: each with another run's name or another's proof; another program, also one that differs only in a section that does
+- `checker/tests/refusals.rs`: these proofs hold (`fixtures/`): a public run, a hidden one and a hidden program of `private-balance`, a public run of `private-notes`, two folded runs of `private-balance` with a folded translation, one proof for a list of folded ones, and a folded command that starts another program. Refused are: each with another run's name or another's proof; another program, also one that differs only in a section that does
   nothing; a known program shown as a hidden one and the reverse; another commitment; every byte before the proof itself and 136 places in the proofs changed, by two bits each; cut, longer, and with another number of shards; each table larger, smaller, missing or added; every other class; another version. Of
-  folded ones: each with another name, program or commitment, of another size, with a byte changed, cut or longer; a known program's commitment as a hidden one; a proof for a list with another list, another order, or one entry less.
+  folded ones: each with another name, program or commitment, of another size, with a byte changed, cut or longer; a known program's commitment as a hidden one; a proof for a list with another list, another order, or one entry less; and the command with one module less, more, twice, in the other order, or with roots for proofs that aren't folded.
 - `packages/materializer/src/wasi-process-wasm-native.test.ts`: the same as certificates, and as answers to derivations by a device without any option.
 - `node tools/test-receipt-verifier.ts`: the same verdict and fuel in Node, Chromium and workerd.
 - `node tools/make-wasm-native-proofs.ts` makes the fixtures again. A proof has random numbers in it, so its bytes differ each time.

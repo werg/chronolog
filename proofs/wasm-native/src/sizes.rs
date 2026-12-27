@@ -6,6 +6,10 @@
 //! The lists are fitted to measured runs of the shared cases (`proofs/system/cases.json`), from programs that filter text, spend private notes and work on a drive to loops that do one thing only:
 //! for known programs to 94, for hidden ones to the 40 that such a program can run. A hidden program hashes its own lines, two rows of BLAKE3 for three of them, and nothing else has such rows. Whatever does much more of one thing
 //! than these pays with a larger class or more shards.
+//!
+//! What runs beside the system is another kind of program, so it has a list of its own: fitted to 132 commands as people give them in the sandbox (files, git, archives, node, shell scripts), and to the shared cases with half the
+//! weight. `examples/cases.rs` with ROWS says how many rows each takes. Five of six of these commands take 4 or 8 shards of 2^24 words by it, and few more than 32. It leaves room for the tables of a module (`folded::TABLES`):
+//! each table lies at a place of its own size, so what fits by the sum of its words may take twice the room.
 
 use crate::{
     Error,
@@ -22,74 +26,84 @@ pub enum Sizes {
 /// What a proof is about, as far as everybody knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// A run of a program that is known, alone.
     Known,
+    /// The same beside the system.
+    Beside,
     Hidden,
     Translation,
+}
+
+impl Kind {
+    /// Whether everybody knows the program, and could run it again.
+    pub fn is_known(self) -> bool {
+        matches!(self, Self::Known | Self::Beside)
+    }
 }
 
 /// The largest is as large as a code can be (`system::Soundness`).
 pub const CLASSES: std::ops::RangeInclusive<usize> = 20..=29;
 /// The class that the lists are for. Each table has twice the rows in the next one.
 const LISTED: usize = 24;
-/// Rows as a power of two: in a run of a program that is known, of a hidden one, and in a translation. Of what happens once there are always the fewest.
-const ROWS: [(&str, usize, usize, usize); 50] = [
-    ("alu imm", 17, 17, 17),
-    ("alu", 16, 16, 16),
-    ("branch imm", 16, 15, 16),
-    ("branch", 14, 12, 14),
-    ("compare imm", 13, 11, 14),
-    ("compare", 13, 11, 13),
-    ("shift imm", 15, 16, 15),
-    ("shift", 11, 11, 11),
-    ("mul", 12, 13, 13),
-    ("div", 11, 10, 9),
-    ("mov", 14, 14, 14),
-    ("const", 16, 15, 16),
-    ("select", 13, 11, 13),
-    ("load", 16, 15, 17),
-    ("store", 16, 16, 16),
-    ("put", 15, 15, 14),
-    ("get", 13, 13, 12),
-    ("call", 13, 15, 12),
-    ("call indirect", 12, 13, 8),
-    ("return", 13, 13, 12),
-    ("show", 10, 11, 3),
-    ("grow", 10, 10, 3),
-    ("sha256", 9, 10, 5),
-    ("blake3", 4, 12, 7),
-    ("look", 13, 13, 3),
-    ("pay", 10, 10, 3),
-    ("due", 11, 11, 3),
-    ("go", 10, 12, 3),
-    ("bear", 6, 6, 3),
-    ("rest", 3, 3, 3),
-    ("claim", 3, 3, 3),
-    ("settle", 10, 11, 3),
-    ("halt", ONCE, ONCE, ONCE),
-    ("float sum", 10, 11, 3),
-    ("float product", 9, 9, 3),
-    ("inherited", 11, 11, 3),
-    ("hidden lines", 0, 13, 0),
-    ("hidden cells", 0, 12, 0),
-    ("hidden ends", 0, ONCE, 0),
-    ("blind", ONCE, ONCE, ONCE),
-    ("grown cells", 11, 11, 3),
-    ("pages", 12, 12, 3),
-    ("cells", 16, 16, 13),
-    ("lines", 17, 16, 14),
-    ("input", 13, 13, 6),
-    ("load over", 12, 10, 11),
-    ("store over", 12, 10, 11),
-    ("fault", ONCE, ONCE, ONCE),
-    ("too deep", ONCE, ONCE, ONCE),
-    ("stopped", ONCE, ONCE, ONCE),
+/// Rows as a power of two: in a run of a program that is known, of one beside the system, of a hidden one, and in a translation. Of what happens once there are always the fewest.
+const ROWS: [(&str, usize, usize, usize, usize); 50] = [
+    ("alu imm", 17, 17, 17, 17),
+    ("alu", 16, 16, 16, 16),
+    ("branch imm", 16, 16, 15, 16),
+    ("branch", 14, 15, 12, 14),
+    ("compare imm", 13, 14, 11, 14),
+    ("compare", 13, 13, 11, 13),
+    ("shift imm", 15, 15, 16, 15),
+    ("shift", 11, 12, 11, 11),
+    ("mul", 12, 12, 13, 13),
+    ("div", 11, 11, 10, 9),
+    ("mov", 14, 15, 14, 14),
+    ("const", 16, 15, 15, 16),
+    ("select", 13, 13, 11, 13),
+    ("load", 16, 16, 15, 17),
+    ("store", 16, 15, 16, 16),
+    ("put", 15, 15, 15, 14),
+    ("get", 13, 13, 13, 12),
+    ("call", 13, 13, 15, 12),
+    ("call indirect", 12, 12, 13, 8),
+    ("return", 13, 13, 13, 12),
+    ("show", 10, 11, 11, 3),
+    ("grow", 10, 12, 10, 3),
+    ("sha256", 9, 9, 10, 5),
+    ("blake3", 4, 3, 12, 7),
+    ("look", 13, 13, 13, 3),
+    ("pay", 10, 10, 10, 3),
+    ("due", 11, 15, 11, 3),
+    ("go", 10, 10, 12, 3),
+    ("bear", 6, 9, 6, 3),
+    ("rest", 3, 8, 3, 3),
+    ("claim", 3, 6, 3, 3),
+    ("settle", 10, 9, 11, 3),
+    ("halt", ONCE, ONCE, ONCE, ONCE),
+    ("float sum", 10, 11, 11, 3),
+    ("float product", 9, 11, 9, 3),
+    ("inherited", 11, 13, 11, 3),
+    ("hidden lines", 0, 0, 13, 0),
+    ("hidden cells", 0, 0, 12, 0),
+    ("hidden ends", 0, 0, ONCE, 0),
+    ("blind", ONCE, ONCE, ONCE, ONCE),
+    ("grown cells", 11, 13, 11, 3),
+    ("pages", 12, 12, 12, 3),
+    ("cells", 16, 15, 16, 13),
+    ("lines", 17, 16, 16, 14),
+    ("input", 13, 13, 13, 6),
+    ("load over", 12, 13, 10, 11),
+    ("store over", 12, 11, 10, 11),
+    ("fault", ONCE, ONCE, ONCE, ONCE),
+    ("too deep", ONCE, ONCE, ONCE, ONCE),
+    ("stopped", ONCE, ONCE, ONCE, ONCE),
 ];
 const ONCE: usize = usize::MAX;
 
 /// The tables of a class, chip by chip.
 pub fn of_class(kind: Kind, class: usize, shards: usize) -> Vec<Option<usize>> {
     let rows = ROWS.iter().enumerate();
-    rows.map(|(k, (_, known, hidden, translation))| {
+    rows.map(|(k, (_, known, beside, hidden, translation))| {
         let there = match k {
             BLIND => shards > 1,
             k if HIDDEN.contains(&k) => kind == Kind::Hidden,
@@ -97,6 +111,7 @@ pub fn of_class(kind: Kind, class: usize, shards: usize) -> Vec<Option<usize>> {
         };
         let listed = match kind {
             Kind::Known => *known,
+            Kind::Beside => *beside,
             Kind::Hidden => *hidden,
             Kind::Translation => *translation,
         };
@@ -151,7 +166,7 @@ mod tests {
                 .map(|(name, _)| *name)
                 .eq(ROWS.map(|(name, ..)| name))
         );
-        for kind in [Kind::Known, Kind::Hidden, Kind::Translation] {
+        for kind in [Kind::Known, Kind::Beside, Kind::Hidden, Kind::Translation] {
             for class in CLASSES {
                 for shards in [1, 2] {
                     let tables = all.iter().zip(of_class(kind, class, shards));
@@ -170,7 +185,7 @@ mod tests {
     fn a_class_has_room_for_the_rows() {
         let rows = |n: usize| -> Vec<usize> {
             let each = ROWS.iter().enumerate();
-            each.map(|(k, (_, _, listed, _))| match k {
+            each.map(|(k, (_, _, _, listed, _))| match k {
                 BLIND => 0,
                 _ if *listed == ONCE => n.min(1),
                 _ => n,

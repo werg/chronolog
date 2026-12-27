@@ -327,7 +327,7 @@ fn joined_parts_say_what_one_part_would() {
             shards: 2,
             proof: Some((&of.0, &of.1)),
         });
-        tape(&|| fold::whole(&system, None, &boundary.numbers(Num::public), &parts, Some(&[])))
+        tape(&|| fold::whole(&system, &boundary.numbers(Num::public), &parts, Some(&[])))
     };
     let [a, b] = &halves;
     assert_eq!(whole(&boundary, [a, b]).unwrap().wrong(), None);
@@ -450,7 +450,7 @@ fn the_whole_looks_at_the_work() {
             shards: 1,
             proof: Some((own, proof)),
         });
-        let check = || fold::whole(&system, None, &boundary.numbers(Num::public), &parts, work);
+        let check = || fold::whole(&system, &boundary.numbers(Num::public), &parts, work);
         let (out, tape) = if lies { record_lie(check) } else { record(check) };
         out.map(|()| tape)
     };
@@ -507,7 +507,7 @@ fn folds_of_parts_come_to_the_whole() {
                 proof: all.map(|all| (&all[i].0[..], &all[i].1[..])),
             })
             .collect();
-        let (out, tape) = record(|| fold::whole(&system, None, &boundary.numbers(Num::public), &parts, all.map(|_| &[][..])));
+        let (out, tape) = record(|| fold::whole(&system, &boundary.numbers(Num::public), &parts, all.map(|_| &[][..])));
         out.map(|()| tape)
     };
     let dry = whole(&boundary, None).unwrap();

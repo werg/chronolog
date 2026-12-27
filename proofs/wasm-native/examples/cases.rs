@@ -4,6 +4,8 @@
 //!
 //! With HIDE set, next to REQUESTS, the runs are hidden ones, and so are their proofs.
 //!
+//! With ROWS set it says how many rows each chip has.
+//!
 //! PART=i/n takes every n-th case from the i-th on, for several machines or processes.
 
 use std::{collections::BTreeMap, path::Path, time::Instant};
@@ -113,6 +115,11 @@ fn one(
     );
     if hex(&said) != journal[..64] {
         return Err("ANOTHER NAME".into());
+    }
+    // What the lists of sizes are fitted to (src/sizes.rs)
+    if std::env::var_os("ROWS").is_some() {
+        let (run, _) = stated::run_process(&program, &module, read()?.0, 1 << most).map_err(|e| e.to_string())?;
+        println!("rows {name} {:?}", run.n_rows());
     }
     if !prove {
         if std::env::var_os("LEFT").is_some() {

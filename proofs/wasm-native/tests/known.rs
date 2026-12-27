@@ -5,13 +5,13 @@ use binius_verifier::config::B128;
 use chronolog_wasm_native::{
     Error,
     bus::{Boundary, leftovers},
-    chip::{Chip, Columns},
+    chip::{Chip, Columns, Lin},
     fold::{self, Fold, Part},
     known::{CELLS, Cell, ENTRY_MODULE, LINE_BITS, Module, Of, Span},
-    listed::{self, Beside, Entry, Form, List, Shown},
+    listed::{self, Beside, Entry, Form, List},
     machine::{GLOBALS, MEMORY, OWNER, memory_of},
     record::{Num, Tape, record},
-    system::System,
+    system::{Pair, System},
 };
 use rand::{SeedableRng, rng, rngs::StdRng};
 
@@ -149,12 +149,12 @@ fn a_row_of_cells_cant_be_kept_back() {
     let lines = [in_place(module_lines(9, 1)[0], 1)];
         let whole = Tables::of(&[(1, &one)], &[0], &[true]);
     assert!(whole.even(&boundary(&[(1, &one)], &[9], &lines, &given)));
-    // Its spaces are in the first three rows, and its cells in the first nine
-    for back in [0, 3, 8, 15] {
+    // Its spaces are in the first three rows, and its cells in all nine
+    for back in [0, 3, 8] {
         let mut on = vec![1; 1 << one.log_rows[1]];
-        on[back] = 0;
+        on[one.row(back)] = 0;
         let mut tables = Tables::of(&[(1, &one)], &[0], &[true]);
-        tables.shards[0][1] = tables.chips[1].fill_pinned(&one.pins[1], &on, one.log_rows[1]);
+        tables.shards[0][1] = tables.chips[1].fill_pinned(&one.table(1), &on, one.log_rows[1]);
         let left = given.chunks(CELLS).enumerate().filter(|(row, _)| *row != back);
         let left: Vec<_> = left.flat_map(|(_, cells)| cells.to_vec()).collect();
         assert!(tables.rows_hold());
@@ -262,176 +262,277 @@ fn a_proof_is_of_the_modules_with_these_roots() {
     }
 }
 
-/// Runs of two modules in some shards, whatever modules they are, and folds of their proofs.
-struct Folds {
-    shards: usize,
-    any: System,
-    form: Form,
-    /// The fold of one shard, if there are several.
-    part: Option<Fold>,
+/// A table of a run that reads lines, one in each row, and has nothing of a module.
+fn reader() -> Chip {
+    let mut c = Chip::new("reader");
+    let on = c.input();
+    c.assert_zero(&on.shr(1));
+    let every = on.mask(0);
+    let line: Vec<Lin> = (0..6).map(|_| c.input()).collect();
+    let line: Vec<Lin> = line.iter().map(|w| c.and(&every, w)).collect();
+    for (push, reads) in [(false, Lin::default()), (true, on.shl(63))] {
+        c.flush(push, ROM, &on, line.iter().cloned().chain([reads]).collect());
+    }
+    c
 }
-struct Proved {
-    boundary: Boundary,
-    /// Of all shards, or of their folds, with what these say.
-    proofs: Vec<(Vec<B128>, Vec<u8>)>,
+/// The same with lines that it gives itself, as no table of a run may.
+fn giver() -> Chip {
+    let mut c = Chip::new("giver");
+    let on = c.input();
+    c.assert_zero(&on.shr(1));
+    let every = on.mask(0);
+    let line: Vec<Lin> = (0..6).map(|_| c.input()).collect();
+    let line: Vec<Lin> = line.iter().map(|w| c.and(&every, w)).collect();
+    for (push, reads) in [(true, Lin::default()), (false, on.shl(63))] {
+        c.flush(push, ROM, &on, line.iter().cloned().chain([reads]).collect());
+    }
+    c
 }
+const ROWS: usize = 4;
+fn rows(chip: &Chip, lines: &[[u64; 6]]) -> Columns {
+    let mut all: Vec<u64> = lines.iter().flat_map(|line| [&[1][..], line].concat()).collect();
+    all.resize(7 << ROWS, 0);
+    chip.fill(&all, ROWS)
+}
+
+/// A run in some shards that knows two modules and has a third place empty, whose modules have a proof of their own.
+struct Knows {
+    of: [u64; 2],
+    modules: [Module; 3],
+}
+impl Knows {
+    fn new(of: [u64; 2]) -> Self {
+        let empty = Module::within(&[], &[], &[], module(0, 100, 3).log_rows).unwrap();
+        Self { of, modules: [module(of[0], 100, 3), module(of[1], 100, 3), empty] }
+    }
+    fn places(&self) -> impl Iterator<Item = (u64, &Module)> {
+        (1..).zip(&self.modules)
+    }
+    fn pair(&self, chips: &[Chip], shards: usize) -> Result<Pair, Error> {
+        let arrays = (0..3).flat_map(|i| [i; 2]).collect();
+        let modules = self.places().flat_map(|(n, m)| m.chips(n)).collect();
+        let pair = Pair::new(chips.iter().map(|c| (c.clone(), ROWS)).collect(), shards, (modules, arrays), 1)?;
+        Ok(pair.with_roots(self.modules.iter().map(|m| m.root(1)).collect()))
+    }
+    fn line(&self, place: usize, line: usize) -> [u64; 6] {
+        in_place(module_lines(self.of[place - 1], 100)[line], place as u64)
+    }
+    /// What is outside of all tables: first cells and spaces. The lines are the shards' to read.
+    fn boundary(&self) -> Boundary {
+        let cells: Vec<_> = (1..).zip(self.of).flat_map(|(n, of)| module_cells(of, 3).iter().map(move |c| c.in_place(n)).collect::<Vec<_>>()).collect();
+        let all: Vec<_> = self.places().collect();
+        boundary(&all, &self.of, &[], &cells)
+    }
+    /// `read`: which line of which place each shard reads. `counted`: which ones the modules' proof says that somebody read.
+    fn prove(&self, read: &[[usize; 2]], counted: &[[usize; 2]]) -> Vec<Vec<u8>> {
+        let chip = reader();
+        let pinned: Vec<_> = self.modules.iter().map(|m| m.pin(1)).collect();
+        let columns = |shard: usize| vec![rows(&chip, &[self.line(read[shard][0], read[shard][1])])];
+        let of_modules = || {
+            let one = |(n, m): (u64, &Module)| m.columns(n, counted.iter().filter(|[at, _]| *at as u64 == n).map(|[_, line]| *line), true);
+            self.places().flat_map(one).collect()
+        };
+        self.pair(&[reader()], read.len()).unwrap().prove(&pinned.iter().collect::<Vec<_>>(), &self.boundary(), columns, of_modules, StdRng::seed_from_u64(1))
+    }
+    fn holds(&self, proof: &[Vec<u8>]) -> Result<(), Error> {
+        self.pair(&[reader()], proof.len() - 1)?.verify(&self.boundary(), proof)
+    }
+}
+
+#[test]
+fn modules_have_one_proof_beside_the_shards() {
+    let run = Knows::new([1, 2]);
+    for read in [&[[1, 7]][..], &[[1, 7], [2, 7]], &[[1, 0], [1, 1], [2, 99], [2, 5]]] {
+        let proof = run.prove(read, read);
+        assert_eq!(proof.len(), read.len() + 1);
+        run.holds(&proof).unwrap();
+        // It is of these modules in these places, and what it is known by is among what all proofs are about
+        assert!(Knows::new([2, 1]).holds(&proof).is_err() && Knows::new([1, 3]).holds(&proof).is_err());
+        // There is one, and it is the last
+        assert!(run.holds(&proof[..read.len()]).is_err());
+        let mut two = proof.clone();
+        two.push(proof[read.len()].clone());
+        assert!(run.holds(&two).is_err());
+        let mut instead = proof.clone();
+        instead[0] = proof[read.len()].clone();
+        assert!(run.holds(&instead).is_err());
+        instead = proof.clone();
+        instead[read.len()] = proof[0].clone();
+        assert!(run.holds(&instead).is_err());
+        // Every byte counts, also of its commitment
+        for (at, byte) in [(0, 0), (read.len(), 0), (read.len(), 31), (read.len(), 5000)] {
+            let mut other = proof.clone();
+            other[at][byte] ^= 1;
+            assert!(run.holds(&other).is_err());
+        }
+    }
+    // Lines that nobody read, and one that a shard read and the modules' proof doesn't know of
+    let read = [[1, 7], [2, 7]];
+    for counted in [&[[1, 7]][..], &[], &[[1, 7], [2, 8]], &[[1, 7], [2, 7], [2, 8]]] {
+        assert!(run.holds(&run.prove(&read, counted)).is_err(), "{counted:?}");
+    }
+}
+
+/// The random numbers of the bus come after all commitments. So nobody says how often a line was read, or what a shard did, once they are known.
+#[test]
+fn nothing_changes_after_the_numbers_are_drawn() {
+    let run = Knows::new([1, 2]);
+    let (here, there) = ([[1, 7], [2, 7]], [[1, 7], [2, 8]]);
+    let (a, b) = (run.prove(&here, &here), run.prove(&there, &there));
+    run.holds(&a).unwrap();
+    run.holds(&b).unwrap();
+    // The first shards are alike in both, down to what hides them. All else hangs on numbers of its own
+    for at in 0..3 {
+        let mut mixed = a.clone();
+        mixed[at] = b[at].clone();
+        assert!(run.holds(&mixed).is_err(), "{at}");
+        // Only what comes after the commitment, and only the commitment
+        let mut mixed = a.clone();
+        mixed[at][32..].copy_from_slice(&b[at][32..]);
+        assert!(run.holds(&mixed).is_err(), "{at}");
+    }
+}
+
+/// What a module says is in its own proof alone: no table of a shard has a place for it, and one that has isn't one of a run.
+#[test]
+fn no_shard_gives_lines() {
+    let run = Knows::new([1, 2]);
+    let refused = run.pair(&run.modules[0].chips(1).map(|(c, _)| c), 2).err().unwrap();
+    assert!(refused.to_string().contains("lines of a module in a shard"), "{refused}");
+    // A line that no module has, by a table which gives it. By their own system these proofs hold
+    let forged = [1 << LINE_BITS | 5, 3, 77, 77, 1, 0];
+    let chips = [reader(), giver()];
+    let pinned: Vec<_> = run.modules.iter().map(|m| m.pin(1)).collect();
+    let columns = |_: usize| chips.iter().map(|c| rows(c, &[forged])).collect::<Vec<_>>();
+    let of_modules = || run.places().flat_map(|(n, m)| m.columns(n, [], true)).collect::<Vec<_>>();
+    let theirs = run.pair(&chips, 2).unwrap();
+    let proof = theirs.prove(&pinned.iter().collect::<Vec<_>>(), &run.boundary(), columns, of_modules, rng());
+    theirs.verify(&run.boundary(), &proof).unwrap();
+    assert!(run.holds(&proof).is_err());
+}
+
 fn numbers(tape: &Tape) -> Vec<B128> {
     tape.public.iter().map(|c| tape.values[*c as usize]).collect()
 }
-fn half(of: &[u8; 32], at: usize) -> B128 {
-    B128::new(u128::from_le_bytes(of.as_chunks::<16>().0[at]))
+fn cells(of: &[u8; 32]) -> [B128; 2] {
+    [0, 1].map(|at| B128::new(u128::from_le_bytes(of.as_chunks::<16>().0[at])))
 }
+/// The same in folds: of each shard, of the modules, and of both, as `folded` puts them together. It says the list of the modules and the boundary.
+struct Folds {
+    shard: Fold,
+    modules: Fold,
+}
+type Said = Vec<(Vec<B128>, Vec<u8>)>;
 impl Folds {
-    fn new(shards: usize) -> Self {
-        let like = module(0, 100, 3);
-        let chips = [1, 2].into_iter().flat_map(|n| like.chips(n)).collect();
-        let any = System::of_arrays(chips, vec![0, 0, 1, 1], 1, false, shards, 0).with_roots(vec![[0; 32]; 2]);
-        let form = Form { beside: Beside::System, log_rows: like.log_rows, log_inverse_rate: 1 };
-        let mut this = Self { shards, any, form, part: None };
-        if shards > 1 {
-            let (_, _, common) = this.run([1, 2]);
-            let zeros = vec![B128::ZERO; common.len()];
-            let (out, dry) = record(|| fold::part(&this.any, &zeros, 0, 1, None));
+    fn new(run: &Knows, shards: usize) -> Self {
+        let pair = run.pair(&[reader()], shards).unwrap();
+        let dry = |of: &System, more: usize| {
+            let zeros = vec![B128::ZERO; pair.in_common(&run.boundary(), &run.prove(&vec![[1, 7]; shards], &[])).unwrap().len()];
+            let zeros = [&zeros[..of.n_in_common()], &vec![B128::ZERO; more]].concat();
+            let (out, dry) = record(|| fold::part(of, &zeros, 0, 1, None));
             out.unwrap();
-            this.part = Some(Fold::new(&dry, 1, false));
-        }
-        this
-    }
-    /// The proofs of the shards, and what the folds of them have in common.
-    fn run(&self, of: [u64; 2]) -> (Boundary, Vec<Vec<u8>>, Vec<B128>) {
-        let modules = of.map(|of| module(of, 100, 3));
-        let places = [(1, &modules[0]), (2, &modules[1])];
-        let lines = [0, 1].map(|i| in_place(module_lines(of[i], 100)[7], i as u64 + 1));
-        let cells = [0, 1].map(|i| module_cells(of[i], 3).iter().map(|c| c.in_place(i as u64 + 1)).collect::<Vec<_>>());
-        let boundary = boundary(&places, &of, &lines, &cells.concat());
-        let pinned = modules.each_ref().map(|m| m.pin(1));
-        let system = self.any.clone().with_roots(pinned.iter().map(|p| p.root).collect());
-        let columns = |shard: usize| {
-            let read = (shard == 0).then_some(7);
-            places.iter().flat_map(|(n, m)| m.columns(*n, read, shard == 0)).collect()
+            Fold::new(&dry, 1, false)
         };
-        let proof = system.prove_pinned(&pinned.each_ref(), &[], &boundary, columns, StdRng::seed_from_u64(1));
-        system.verify(&[], &boundary, &proof).unwrap();
-        let mut common = vec![];
-        if self.shards > 1 {
-            common = system.in_common(&[], &boundary, &proof).unwrap();
-            common.extend(pinned.iter().flat_map(|p| [half(&p.root, 0), half(&p.root, 1)]));
-        }
-        (boundary, proof, common)
+        Self { shard: dry(&pair.shards, 0), modules: dry(&pair.modules, 6) }
     }
-    fn prove(&self, of: [u64; 2]) -> Proved {
-        let (boundary, proof, common) = self.run(of);
-        let proofs = match &self.part {
-            None => proof.into_iter().map(|p| (vec![], p)).collect(),
-            Some(fold) => (0..self.shards)
-                .map(|at| {
-                    let (out, tape) = record(|| fold::part(&self.any, &common, at, 1, Some(&proof[at..][..1])));
-                    out.unwrap();
-                    (numbers(&tape), fold.prove(&tape, StdRng::seed_from_u64(2)).unwrap())
-                })
-                .collect(),
+    /// The parts of a run's proof. `common`: what they are made to believe that all have in common, if it isn't what this proof says.
+    fn parts(&self, run: &Knows, proof: &[Vec<u8>], common: Option<&[B128]>) -> Result<Said, Error> {
+        let shards = proof.len() - 1;
+        let pair = run.pair(&[reader()], shards)?;
+        let own = pair.in_common(&run.boundary(), proof)?;
+        let common = common.unwrap_or(&own);
+        let roots: Vec<B128> = run.modules.iter().flat_map(|m| cells(&m.root(1))).collect();
+        let of_modules = [&common[..pair.modules.n_in_common()], &roots].concat();
+        let one = |at: usize| {
+            let (of, fold, common) = if at < shards { (&pair.shards, &self.shard, common) } else { (&pair.modules, &self.modules, &of_modules[..]) };
+            let (out, tape) = record(|| fold::part(of, common, at, 1, Some(&proof[at..][..1])));
+            out?;
+            Ok((numbers(&tape), fold.prove(&tape, StdRng::seed_from_u64(2))?))
         };
-        Proved { boundary, proofs }
+        (0..=shards).map(one).collect()
     }
-    /// The check of all: it says the list's digest and the boundary.
-    fn check(&self, digest: [B128; 2], of: &Proved, shown: Option<&[Shown]>) -> Result<Tape, Error> {
+    fn whole(&self, run: &Knows, form: Form, said: &Said, real: bool) -> Result<Tape, Error> {
+        let pair = run.pair(&[reader()], said.len() - 1)?;
         let (out, tape) = record(|| {
-            let digest = digest.map(Num::public);
-            let one = |i: usize| Ok(listed::record(&digest, self.form, shown.map(|s| &s[i]))?.root);
-            let known = (0..2).map(one).collect::<Result<Vec<_>, Error>>()?;
-            let boundary = of.boundary.numbers(Num::public);
-            let Some(fold) = &self.part else {
-                let proofs: Vec<_> = of.proofs.iter().map(|p| p.1.clone()).collect();
-                return self.any.record_by(&known, &[], &boundary, shown.map(|_| &proofs[..]));
-            };
-            let checker = fold.checker();
-            let parts = of.proofs.iter().map(|(says, proof)| Part {
-                fold: &checker,
-                shards: 1,
-                proof: shown.map(|_| (&says[..], &proof[..])),
-            });
-            let parts: Vec<_> = parts.collect();
-            fold::whole(&self.any, Some(&known), &boundary, &parts, shown.map(|_| &[][..]))
+            let known: Vec<_> = run.modules.iter().map(|m| cells(&m.root(1)).map(Num::said)).collect();
+            listed::record([form; 3].into_iter(), &known).iter().for_each(|n| Num::public(n.value()).equals(n));
+            let boundary = run.boundary().numbers(Num::public);
+            let (shard, modules) = (self.shard.checker(), self.modules.checker());
+            let part = |fold, (says, proof): &'_ (Vec<B128>, Vec<u8>)| (fold, says.clone(), proof.clone());
+            let all: Vec<_> = said.iter().enumerate().map(|(i, one)| part(if i + 1 < said.len() { &shard } else { &modules }, one)).collect();
+            let parts: Vec<_> = all.iter().map(|(fold, says, proof)| Part { fold, shards: 1, proof: real.then_some((&says[..], &proof[..])) }).collect();
+            let (last, first) = parts.split_last().unwrap();
+            fold::whole_run(&pair, &known, &boundary, first, last, real.then_some(&[][..]))
         });
         out.map(|()| tape)
     }
 }
 
 #[test]
-fn a_fold_takes_all_modules_of_a_list_and_no_others() {
-    let hash = |of: u64| [of as u8; 32];
-    let entry = |of: u64| Entry::new(hash(of), Beside::System, &module(of, 100, 3), 1);
-    let form = entry(1).form;
-    // One is there with another rate, too, and the last one has other sizes
-    let other_rate = Entry::new(hash(1), Beside::System, &module(1, 100, 3), 2);
-    let larger = Entry::new(hash(4), Beside::System, &module(4, 1000, 3), 1);
-    assert_ne!(larger.form, form);
-    let list = List::new(vec![entry(1), entry(2), other_rate, entry(3), larger]).unwrap();
-    let at = |of: u64| list.find(form, &entry(of).root).unwrap();
-    assert_eq!((at(1), at(2), at(3), list.find(form, &larger.root)), (0, 1, 3, None));
-    let show = |of: [u64; 2]| list.show(&of.map(at)).unwrap();
-    assert!(list.show(&[5]).is_err());
-
-    for shards in [1, 2] {
-        let folds = Folds::new(shards);
-        let first = folds.prove([1, 2]);
-        let dry = folds.check([B128::ZERO; 2], &first, None).unwrap();
-        // The same circuit, whichever they are
-        let pairs = [[1, 2], [2, 1], [3, 3]].map(|of| (of, folds.prove(of)));
-        for (of, proved) in &pairs {
-            let real = folds.check(list.digest(), proved, Some(&show(*of))).unwrap();
-            assert_eq!(real.wrong(), None, "{of:?}");
-            assert_eq!(dry.steps, real.steps);
-            assert_eq!(dry.constants, real.constants);
-        }
-        let fold = Fold::new(&dry, 1, false);
-        let real = folds.check(list.digest(), &first, Some(&show([1, 2]))).unwrap();
-        let outer = fold.prove(&real, StdRng::seed_from_u64(3)).unwrap();
-        let said = numbers(&real);
-        fold.verify(&said, &outer).unwrap();
-        for i in [0, 1] {
-            assert_eq!(said[i], list.digest()[i]);
-            let mut other = said.clone();
-            other[i] += B128::ONE;
-            assert!(fold.verify(&other, &outer).is_err());
-        }
-
-        let refused = |digest: [B128; 2], of: &Proved, shown: &[Shown], what: &str| {
-            let tape = folds.check(digest, of, Some(shown));
-            let Ok(tape) = tape else { return };
-            assert!(tape.wrong().is_some(), "{shards} {what}");
-        };
-        refused(list.digest(), &first, &show([2, 1]), "in each other's places");
-        refused(list.digest(), &first, &show([1, 3]), "another one of the list");
-        for change in 0..4 {
-            let mut shown = show([1, 2]);
-            match change {
-                0 => shown[1].entry.module[31] ^= 1,
-                1 => shown[1].entry.root[0] ^= 1,
-                2 => shown[1].place ^= 1,
-                _ => shown[1].others[listed::LEVELS - 1][0] += B128::ONE,
-            }
-            refused(list.digest(), &first, &shown, &format!("change {change}"));
-        }
-        // Its root is right, but the list has it for another form, and the circuit says which it is of
-        for other in [other_rate.form, Form { beside: Beside::Slices, ..form }, larger.form] {
-            let same = Entry { form: other, ..entry(1) };
-            let wrong_form = List::new(vec![same, entry(2)]).unwrap();
-            refused(wrong_form.digest(), &first, &wrong_form.show(&[0, 1]).unwrap(), "another form");
-        }
-
-        // A module that isn't on the list. Its run holds, and a list that has it is taken, but it has another digest
-        let forged = folds.prove([1, 9]);
-        let own = List::new(vec![entry(1), entry(9)]).unwrap();
-        let shown = own.show(&[0, 1]).unwrap();
-        assert_eq!(folds.check(own.digest(), &forged, Some(&shown)).unwrap().wrong(), None);
-        let mut lie = folds.check(list.digest(), &forged, Some(&shown)).unwrap();
-        assert!(lie.wrong().is_some());
-        let outer = fold.prove_unchecked(&lie, StdRng::seed_from_u64(3));
-        assert!(fold.verify(&numbers(&lie), &outer).is_err());
-        // The digest is the one thing that is wrong, once for each of the two
-        let is = lie.equal.len();
-        lie.equal.retain(|[a, b]| lie.values[*a as usize] == lie.values[*b as usize]);
-        assert_eq!((lie.equal.len(), lie.wrong()), (is - 4, None));
+fn a_fold_says_which_modules_its_run_has() {
+    let run = Knows::new([1, 2]);
+    let form = Form { beside: Beside::System, log_rows: run.modules[0].log_rows, log_inverse_rate: 1 };
+    let list = |run: &Knows| List(run.modules.iter().map(|m| Entry::new(Beside::System, m, 1)).collect());
+    let folds = Folds::new(&run, 2);
+    let read = [[1, 7], [2, 7]];
+    let proof = run.prove(&read, &read);
+    let parts = folds.parts(&run, &proof, None).unwrap();
+    let dry = folds.whole(&run, form, &parts, false).unwrap();
+    // The same circuit, whichever modules they are
+    for of in [[1, 2], [2, 1], [3, 3]] {
+        let run = Knows::new(of);
+        let real = folds.whole(&run, form, &folds.parts(&run, &run.prove(&read, &read), None).unwrap(), true).unwrap();
+        assert_eq!(real.wrong(), None, "{of:?}");
+        assert_eq!((&dry.steps, &dry.constants), (&real.steps, &real.constants));
+        assert_eq!(numbers(&real)[..2], cells(&list(&run).known_by()));
     }
+    let fold = Fold::new(&dry, 1, false);
+    let real = folds.whole(&run, form, &parts, true).unwrap();
+    let outer = fold.prove(&real, StdRng::seed_from_u64(3)).unwrap();
+    let said = numbers(&real);
+    fold.verify(&said, &outer).unwrap();
+    for other in [Knows::new([2, 1]), Knows::new([1, 3])] {
+        let mut lie = said.clone();
+        lie[..2].copy_from_slice(&cells(&list(&other).known_by()));
+        assert!(fold.verify(&lie, &outer).is_err());
+        // The modules' own part says their roots, and the rest goes by the same ones
+        let tape = folds.whole(&other, form, &parts, true);
+        assert!(tape.map_or(true, |tape| tape.wrong().is_some()));
+    }
+
+    // Each part of another proof holds by itself, for what that one has in common. Together with those of this one it doesn't
+    let there = [[1, 7], [2, 8]];
+    let other = run.prove(&there, &there);
+    let theirs = folds.parts(&run, &other, None).unwrap();
+    for at in 0..3 {
+        let mut mixed = parts.clone();
+        mixed[at] = theirs[at].clone();
+        let tape = folds.whole(&run, form, &mixed, true);
+        assert!(tape.map_or(true, |tape| tape.wrong().is_some()), "{at}");
+    }
+    // Nor is there a part for numbers that aren't its proof's
+    let pair = run.pair(&[reader()], 2).unwrap();
+    let common = pair.in_common(&run.boundary(), &proof).unwrap();
+    assert!(folds.parts(&run, &other, Some(&common)).is_err());
+}
+
+/// The list has its entries in the order of the places, and nothing about any of them is left open.
+#[test]
+fn a_list_is_of_its_places() {
+    let of = |n: u64| Entry::new(Beside::System, &module(n, 100, 3), 1);
+    let own = List(vec![of(1), of(2), of(3)]);
+    let mut all = vec![own.clone(), List(vec![of(2), of(1), of(3)]), List(vec![of(1), of(2)]), List(vec![of(1), of(2), of(3), of(3)]), List(vec![])];
+    for change in 0..4 {
+        let mut other = own.clone();
+        let entry = &mut other.0[1];
+        match change {
+            0 => entry.root[31] ^= 1,
+            1 => entry.form.log_rows[1] += 1,
+            2 => entry.form.log_inverse_rate += 1,
+            _ => entry.form.beside = Beside::Slices,
+        }
+        all.push(other);
+    }
+    let known: std::collections::BTreeSet<_> = all.iter().map(List::known_by).collect();
+    assert_eq!(known.len(), all.len());
 }

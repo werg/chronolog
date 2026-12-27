@@ -8,6 +8,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Wasm-native proofs of runs with files and with several programs are folded, too** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): such a run becomes one proof of 0.74 MB, whatever its length, and its check takes a fifth of a second.
+  A device takes it by the roots of its programs. It makes these itself for programs of up to 1 MB, once for each, and has those of larger ones from its list (`moduleRoots`).
+- **Breaking: Wasm-native proofs made with 0.11.0 aren't taken any more.** Make them again.
+
 ### On-log modules
 
 ## [0.11.0] - 2026-12-27

@@ -75,12 +75,16 @@ impl std::fmt::Display for Soundness {
 impl Soundness {
     /// `log_domain`: of the longest code.
     pub fn of(chips: &[(&Chip, usize)], shards: usize, log_inverse_rate: usize, log_domain: usize) -> Self {
+        Self::by(bus::tuples(chips).map(|n| n * shards as u64), shards, log_inverse_rate, log_domain)
+    }
+    /// `tuples`: what all proofs of one bus push and pull together, of whatever kinds they are.
+    fn by(tuples: [u64; 2], shards: usize, log_inverse_rate: usize, log_domain: usize) -> Self {
         let rate = (-(log_inverse_rate as f64)).exp2();
         let queries = n_queries(log_inverse_rate) as f64;
         Self {
             queries: queries * ((1.0 + rate) / 2.0).log2(),
             code: 3.0 + log_domain as f64 - 128.0,
-            bus: 1.0 + (bus::tuples(chips) as f64 * shards as f64).log2() - 128.0,
+            bus: 1.0 + (tuples[0].max(tuples[1]) as f64).log2() - 128.0,
             work: 0,
             shards,
         }
@@ -146,8 +150,8 @@ pub fn pin(chips: &[(&Chip, usize)], pins: &[Vec<u64>], log_inverse_rate: usize)
     places.pin(&columns, &ntt(places.log_domain()))
 }
 
-/// Only the root of the same, with room for hardly more than what is given.
-pub fn root(chips: &[(&Chip, usize)], pins: &[Vec<u64>], log_inverse_rate: usize) -> Root {
+/// Only the root of the same, with room for hardly more than what is given: all rows that have something. They are the last ones of each `2^gap` rows of the code, and `nth` says which of those in `pins` a row is.
+pub fn root(chips: &[(&Chip, usize)], pins: &[Vec<u64>], nth: impl Fn(usize) -> usize + Sync, gap: usize, log_inverse_rate: usize) -> Root {
     assert_eq!(pins.len(), chips.len());
     let of: Vec<(usize, usize)> = chips.iter().map(|(c, n)| (c.pinned_words().0, *n)).collect();
     for ((n, log), pins) in of.iter().zip(pins) {
@@ -158,9 +162,9 @@ pub fn root(chips: &[(&Chip, usize)], pins: &[Vec<u64>], log_inverse_rate: usize
     // They are given row by row
     let word = |t: usize, at: usize| {
         let (n, log) = of[t];
-        pins[t].get((at & ((1 << log) - 1)) * n + (at >> log)).copied().unwrap_or(0)
+        pins[t].get(nth(at & ((1 << log) - 1)) * n + (at >> log)).copied().unwrap_or(0)
     };
-    places.root::<Packed, _>(word, &ntt(places.log_domain()))
+    places.root::<Packed, _>(word, gap, &ntt(places.log_domain() - gap))
 }
 
 fn ntt(log_domain: usize) -> NeighborsLastMultiThread<GaoMateerPreExpanded<B128>> {
@@ -218,8 +222,10 @@ pub struct Made {
     wide: Shape,
     /// For each chip by which root its pinned columns are known.
     arrays: Vec<usize>,
-    /// How many proofs of this kind make one. If the bus needs work (`soundness`), what shows it comes after them.
+    /// How many proofs make one: all of this kind, or some with one of another ([`Pair`]). If the bus needs work (`soundness`), what shows it comes after them.
     shards: usize,
+    /// How many tuples all of them push and pull.
+    tuples: [u64; 2],
     compiler: BaseFoldVerifierCompiler<B128>,
     /// For hiding: the proof around the proof.
     outer: Option<Around>,
@@ -287,6 +293,19 @@ impl System {
         shards: usize,
         work: usize,
     ) -> Self {
+        let of: Vec<_> = chips.iter().map(|(c, n)| (c, *n)).collect();
+        let tuples = bus::tuples(&of).map(|n| n * shards as u64);
+        Self::with_tuples(chips, arrays, log_inverse_rate, hiding, shards, work, tuples)
+    }
+    fn with_tuples(
+        chips: Vec<(Chip, usize)>,
+        arrays: Vec<usize>,
+        log_inverse_rate: usize,
+        hiding: bool,
+        shards: usize,
+        work: usize,
+        tuples: [u64; 2],
+    ) -> Self {
         assert!(shards > 0 && work <= if shards > 1 { MOST_WORK } else { 0 });
         assert_eq!(arrays.len(), chips.len());
         let setups: Vec<_> = chips
@@ -342,10 +361,9 @@ impl System {
             n_queries(log_inverse_rate),
         );
         let log_domain = compiler.max_log_domain_size().max(wide.log_domain());
-        let of: Vec<_> = chips.iter().map(|(c, n)| (c, *n)).collect();
         let soundness = Soundness {
             work,
-            ..Soundness::of(&of, shards, log_inverse_rate, log_domain)
+            ..Soundness::by(tuples, shards, log_inverse_rate, log_domain)
         };
         // Nobody gets a system that is less sound: whoever makes proofs larger says so first, with `Soundness::before`
         soundness.holds().unwrap_or_else(|e| panic!("{e}"));
@@ -357,6 +375,7 @@ impl System {
             wide,
             arrays,
             shards,
+            tuples,
             compiler,
             outer,
         };
@@ -431,9 +450,11 @@ impl System {
     /// All that a proof is about. The random numbers are drawn after it, so nobody can look for a claim that fits to them.
     fn about(&self, statement: &[u64], boundary: &Boundary) -> About {
         let sides = boundary.numbers(|n| n);
+        self.about_by(&[self.form(statement.len(), &sides)], &self.roots, statement, &sides)
+    }
+    fn about_by(&self, forms: &[[u8; 32]], roots: &[Root], statement: &[u64], sides: &[Tuples<B128>; 2]) -> About {
         let mut all = Drawn::default();
-        all.observer().put_slice(&self.form(statement.len(), &sides));
-        self.roots.iter().for_each(|root| all.observer().put_slice(root));
+        forms.iter().chain(roots).for_each(|of| all.observer().put_slice(of));
         let words = sides.iter().flatten().flat_map(|(_, words)| words);
         let words = statement.iter().map(|w| field(*w, 0)).chain(words.copied());
         words.for_each(|w| all.observer().put_u128_le(w.into()));
@@ -515,8 +536,10 @@ impl System {
         self.common_by(statement, boundary, proof, false)
     }
     fn common_by(&self, statement: &[u64], boundary: &Boundary, proof: &[Vec<u8>], checked: bool) -> Result<Vec<B128>, Error> {
+        self.common_of(self.about(statement, boundary), proof, checked)
+    }
+    fn common_of(&self, about: About, proof: &[Vec<u8>], checked: bool) -> Result<Vec<B128>, Error> {
         let (proof, work) = self.parts_of(proof)?;
-        let about = self.about(statement, boundary);
         let roots: Vec<_> = proof.iter().map(|p| &p[..ROOT]).collect();
         let (by_roots, numbers, enough) = self.shared_by(about, &roots, work)?;
         if checked && !enough {
@@ -551,7 +574,7 @@ impl System {
         }
         let first = &shown[0].0[..n];
         let ratios: Vec<_> = shown.iter().map(|s| s.1).collect();
-        bus::balanced(&self.chips(), boundary, first[0], &first[1..], &ratios)
+        bus::balanced(&self.chips(), self.tuples, boundary, first[0], &first[1..], &ratios)
     }
 
     /// `verify` once more, over numbers that write down what is done with them (`record`): in all of a check nothing else decides. Without a proof, the same steps over zeros. Whoever calls it has the
@@ -603,9 +626,11 @@ impl System {
         boundary: &[Tuples<Num>; 2],
         known: &[[Num; 2]],
     ) -> [Num; 2] {
+        Self::record_about_by(&[self.form(statement.len(), boundary)], statement, boundary, known)
+    }
+    fn record_about_by(forms: &[[u8; 32]], statement: &[Num], boundary: &[Tuples<Num>; 2], known: &[[Num; 2]]) -> [Num; 2] {
         let mut said = Said::default();
-        let form = self.form(statement.len(), boundary);
-        for half in form.as_chunks::<16>().0 {
+        for half in forms.as_flattened().as_chunks::<16>().0 {
             said.say(B128::new(u128::from_le_bytes(*half)).into());
         }
         known.iter().flatten().for_each(|n| said.say(*n));
@@ -648,7 +673,7 @@ impl System {
     }
 
     /// How many numbers `in_common` has.
-    pub(crate) fn n_in_common(&self) -> usize {
+    pub fn n_in_common(&self) -> usize {
         4 + self.n_shared()
     }
 
@@ -708,12 +733,9 @@ impl System {
 
     /// That the bus comes out even over the boundary and all shards. `ratios` can be of several shards each.
     pub(crate) fn record_balance(&self, boundary: &[Tuples<Num>; 2], numbers: &[Num], ratios: &[Num]) {
-        // As many as there are shards, since tables of different heights are filled up by shard
-        let mut ratios = ratios.to_vec();
         assert!(ratios.len() <= self.shards);
-        ratios.resize(self.shards, Num::from(B128::new(1)));
         let excess = time("balance", || {
-            bus::excess(&self.chips(), boundary, &numbers[0], &numbers[1..], &ratios)
+            bus::excess(self.tuples, boundary, &numbers[0], &numbers[1..], ratios)
         });
         excess.equals(&Num::from(B128::new(0)));
     }
@@ -823,48 +845,8 @@ impl System {
         work: Option<&dyn Fn(&dyn Fn(usize) -> Vec<u8>) -> Vec<u8>>,
         mut rng: impl CryptoRng,
     ) -> Vec<Vec<u8>> {
-        assert!(pinned.iter().map(|p| p.root).eq(self.roots.iter().copied()), "the columns that are pinned");
-        let ntt = ntt((self.compiler.max_log_domain_size()).max(self.wide.log_domain()));
-        let compiler = Compiler::from_verifier_compiler(&self.compiler, ntt);
-        let all = self.about(statement, boundary);
-        let about = |shard| all.of(shard, None);
-        // Buffers are used again from shard to shard. A pool never gives any back, so what is only needed for a while has pools of its own
-        let pool = BufferPool::new();
-        if self.shards == 1 {
-            let go_on = Some(None);
-            return vec![self.prove_one(&compiler, pinned, about(0), columns(0), go_on, &pool, &mut rng)];
-        }
-        let seeds: Vec<[u8; 32]> = (0..self.shards)
-            .map(|_| {
-                let mut seed = [0; 32];
-                rng.fill_bytes(&mut seed);
-                seed
-            })
-            .collect();
-        let one = |shard: usize, go_on: Option<Option<&[B128]>>, about: About| {
-            // The same numbers hide a table both times that it is committed
-            let mut rng = StdRng::from_seed(seeds[shard]);
-            self.prove_one(&compiler, pinned, about, columns(shard), go_on, &pool, &mut rng)
-        };
-        let roots: Vec<Vec<u8>> = (0..self.shards).map(|i| one(i, None, about(i))).collect();
-        assert!(roots.iter().all(|r| r.len() == ROOT), "one commitment");
-        let own: Vec<_> = roots.iter().map(|r| &r[..]).collect();
-        let work = match work {
-            None => self.work(all, &own),
-            Some(other) => other(&|shards| self.work(all, &own[..shards])),
-        };
-        let (by_roots, numbers, _) = self.shared_by(all, &own, &work).expect("work of this length");
-        let mut proofs: Vec<_> = (0..self.shards)
-            .map(|i| {
-                let proof = one(i, Some(Some(&numbers)), all.of(i, Some(by_roots)));
-                assert_eq!(proof[..ROOT], roots[i], "the same tables again");
-                proof
-            })
-            .collect();
-        if self.soundness.work > 0 {
-            proofs.push(work);
-        }
-        proofs
+        let own = Own { system: self, pinned, n: self.shards, columns: &columns };
+        prove_all(&[own], self.about(statement, boundary), work, &mut rng)
     }
 
     /// `go_on`: with what first random numbers, if they come from outside. None: only commits.
@@ -950,6 +932,178 @@ impl System {
             committed.open(&self.wide, pinned, &at, &mut transcript, ntt, &&BufferPool::new())
         });
         transcript.finalize()
+    }
+}
+
+/// Some of the proofs that have one bus: `n` by one system, whose tables `columns` gives by their place among these.
+struct Own<'a> {
+    system: &'a System,
+    pinned: &'a [&'a Pinned<Packed>],
+    n: usize,
+    columns: &'a dyn Fn(usize) -> Vec<Columns>,
+}
+
+/// All proofs that have one bus, one kind after the other, and the work that the first kind says. All tables are committed before anything is proved.
+fn prove_all(
+    kinds: &[Own],
+    all: About,
+    work: Option<&dyn Fn(&dyn Fn(usize) -> Vec<u8>) -> Vec<u8>>,
+    rng: &mut impl CryptoRng,
+) -> Vec<Vec<u8>> {
+    let compilers: Vec<Compiler> = kinds
+        .iter()
+        .map(|Own { system, pinned, .. }| {
+            assert!(pinned.iter().map(|p| p.root).eq(system.roots.iter().copied()), "the columns that are pinned");
+            let ntt = ntt(system.compiler.max_log_domain_size().max(system.wide.log_domain()));
+            Compiler::from_verifier_compiler(&system.compiler, ntt)
+        })
+        .collect();
+    let each: Vec<(usize, usize)> = kinds.iter().enumerate().flat_map(|(k, own)| (0..own.n).map(move |i| (k, i))).collect();
+    let first = kinds[0].system;
+    assert!(kinds.iter().all(|own| own.system.shards == each.len()), "systems for another number of proofs");
+    // Buffers are used again from shard to shard. A pool never gives any back, so what is only needed for a while has pools of its own
+    let pool = BufferPool::new();
+    if let [(0, 0)] = each[..] {
+        let go_on = Some(None);
+        return vec![first.prove_one(&compilers[0], kinds[0].pinned, all.of(0, None), (kinds[0].columns)(0), go_on, &pool, rng)];
+    }
+    let seeds: Vec<[u8; 32]> = each
+        .iter()
+        .map(|_| {
+            let mut seed = [0; 32];
+            rng.fill_bytes(&mut seed);
+            seed
+        })
+        .collect();
+    let one = |at: usize, go_on: Option<&[B128]>, about: About| {
+        let (k, i) = each[at];
+        let Own { system, pinned, columns, .. } = &kinds[k];
+        // The same numbers hide a table both times that it is committed
+        let mut rng = StdRng::from_seed(seeds[at]);
+        let go_on = go_on.map(|numbers| Some(&numbers[..system.n_shared()]));
+        system.prove_one(&compilers[k], pinned, about, columns(i), go_on, &pool, &mut rng)
+    };
+    let roots: Vec<Vec<u8>> = (0..each.len()).map(|i| one(i, None, all.of(i, None))).collect();
+    assert!(roots.iter().all(|r| r.len() == ROOT), "one commitment");
+    let own: Vec<_> = roots.iter().map(|r| &r[..]).collect();
+    let work = match work {
+        None => first.work(all, &own),
+        Some(other) => other(&|shards| first.work(all, &own[..shards])),
+    };
+    let (by_roots, numbers, _) = first.shared_by(all, &own, &work).expect("work of this length");
+    let mut proofs: Vec<_> = (0..each.len())
+        .map(|i| {
+            let proof = one(i, Some(&numbers), all.of(i, Some(by_roots)));
+            assert_eq!(proof[..ROOT], roots[i], "the same tables again");
+            proof
+        })
+        .collect();
+    if first.soundness.work > 0 {
+        proofs.push(work);
+    }
+    proofs
+}
+
+/// The shards of a run, and one proof more of another kind on the same bus: that of its modules. Which lines a run reads and what its cells have at first is on the bus once for all shards, so no shard has a table
+/// of a module, and how many modules there are and how large they are costs a run once.
+///
+/// All proofs draw their first random numbers from the commitments of all, after the work: also how often which line is read is among them. There is just one proof of the second kind, and it is the last one.
+#[derive(Clone)]
+pub struct Pair {
+    pub shards: System,
+    pub modules: System,
+}
+impl Pair {
+    /// `chips` with their rows in each of `n` shards, which have nothing pinned, and those of the proof beside them, with what array each has its pinned columns in ([`System::of_arrays`]).
+    pub fn new(
+        chips: Vec<(Chip, usize)>,
+        n: usize,
+        (others, arrays): (Vec<(Chip, usize)>, Vec<usize>),
+        log_inverse_rate: usize,
+    ) -> Result<Self, Error> {
+        let of = |chips: &[(Chip, usize)]| bus::tuples(&chips.iter().map(|(c, n)| (c, *n)).collect::<Vec<_>>());
+        let (own, beside) = (of(&chips), of(&others));
+        let tuples = [0, 1].map(|side| own[side] * n as u64 + beside[side]);
+        if !has_places(&chips) || !has_places(&others) || chips.iter().any(|(c, _)| c.pinned_words().0 > 0) {
+            return Err("tables too large to be checked, or lines of a module in a shard".into());
+        }
+        // The bus is one, so its work is, too
+        let sound = |chips: &[(Chip, usize)]| Soundness {
+            bus: Soundness::by(tuples, n + 1, log_inverse_rate, 0).bus,
+            ..Soundness::before(chips, n + 1, log_inverse_rate)
+        }
+        .with_work();
+        let work = sound(&chips).work;
+        for all in [&chips, &others] {
+            sound(all).holds()?;
+        }
+        let none = vec![0; chips.len()];
+        let shards = System::with_tuples(chips, none, log_inverse_rate, false, n + 1, work, tuples);
+        let modules = System::with_tuples(others, arrays, log_inverse_rate, false, n + 1, work, tuples);
+        if modules.n_shared() > shards.n_shared() {
+            return Err("tuples that no shard could take".into());
+        }
+        Ok(Self { shards, modules })
+    }
+    pub fn with_roots(mut self, roots: Vec<Root>) -> Self {
+        self.modules = self.modules.with_roots(roots);
+        self
+    }
+    /// How many shards a run has, without the proof beside them.
+    pub fn n_shards(&self) -> usize {
+        self.shards.shards - 1
+    }
+
+    fn forms(&self, boundary: &[Tuples<impl Clone>; 2]) -> [[u8; 32]; 2] {
+        [&self.shards, &self.modules].map(|of| of.form(0, boundary))
+    }
+    /// What all of these proofs are about: both kinds, the roots of the modules, and the boundary.
+    fn about(&self, boundary: &Boundary) -> About {
+        let sides = boundary.numbers(|n| n);
+        self.shards.about_by(&self.forms(&sides), &self.modules.roots, &[], &sides)
+    }
+    /// The same in cells. `known`: the roots of the modules.
+    pub(crate) fn record_about(&self, boundary: &[Tuples<Num>; 2], known: &[[Num; 2]]) -> [Num; 2] {
+        System::record_about_by(&self.forms(boundary), &[], boundary, known)
+    }
+
+    /// The proofs of the shards, that of the modules, and the work, if there is any.
+    pub fn prove(
+        &self,
+        pinned: &[&Pinned<Packed>],
+        boundary: &Boundary,
+        columns: impl Fn(usize) -> Vec<Columns>,
+        of_modules: impl Fn() -> Vec<Columns>,
+        mut rng: impl CryptoRng,
+    ) -> Vec<Vec<u8>> {
+        let of_modules = |_| of_modules();
+        let shards = Own { system: &self.shards, pinned: &[], n: self.n_shards(), columns: &columns };
+        let modules = Own { system: &self.modules, pinned, n: 1, columns: &of_modules };
+        prove_all(&[shards, modules], self.about(boundary), None, &mut rng)
+    }
+
+    /// What the checks of all of these proofs have in common ([`System::in_common`]).
+    pub fn in_common(&self, boundary: &Boundary, proof: &[Vec<u8>]) -> Result<Vec<B128>, Error> {
+        self.shards.common_of(self.about(boundary), proof, true)
+    }
+
+    /// The check of all of them, as a fold makes it ([`crate::fold::whole_run`]).
+    pub fn verify(&self, boundary: &Boundary, proof: &[Vec<u8>]) -> Result<(), Error> {
+        let (proof, work) = self.shards.parts_of(proof)?;
+        let all = self.about(boundary);
+        let roots: Vec<_> = proof.iter().map(|p| &p[..ROOT]).collect();
+        let (roots, numbers) = self.shards.shared(all, &roots, work)?;
+        let mut ratios = vec![];
+        for (i, proof) in proof.iter().enumerate() {
+            let system = if i < self.n_shards() { &self.shards } else { &self.modules };
+            let (first, ratio) = system.verify_one(all.of(i, Some(roots)), proof)?;
+            if first != numbers[..system.n_shared()] {
+                return Err("other random numbers than those of all shards".into());
+            }
+            ratios.push(ratio);
+        }
+        let of = &self.shards;
+        bus::balanced(&of.chips(), of.tuples, boundary, numbers[0], &numbers[1..], &ratios)
     }
 }
 

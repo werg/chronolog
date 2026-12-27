@@ -51,6 +51,11 @@ for (const dir of readdirSync(fixtures).sort()) {
   const proof = read(at('proof.bin')), what = `${dir}, ${proof.length} bytes`
   if (has('list.bin')) await ask(what, 'chronolog_zk_verify_batch', [proof, read(at('list.bin'))])
   else if (has('program.bin')) await ask(what, 'chronolog_zk_verify_image', [proof, read(at('run.bin')), read(at('program.bin'))])
+  else if (dir === 'spawn-program-folded') {
+    const known: Uint8Array[] = []
+    for (const module of ['wasi/fixtures/wat/content', 'system/fixtures/tool']) known.push(await ask(`${dir}, the root of ${module}`, 'chronolog_zk_root', [read(`${root}proofs/${module}.wasm`), 4, 0], 35))
+    await ask(`${what}, by the roots that were made here`, 'chronolog_zk_verify_roots', [proof, read(at('run.bin')), Buffer.concat(known)])
+  }
   // Of many modules, whose roots are from a list
   else if (has('roots.bin')) await ask(what, 'chronolog_zk_verify_roots', [proof, read(at('run.bin')), read(at('roots.bin'))])
   else {
