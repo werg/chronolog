@@ -3,6 +3,6 @@ export const WASM_NATIVE_CHECKER_CAS_REF = 'cas:sha256-25f318a6326e4f83173cfc17e
 export const WASM_NATIVE_CHECKER_SHA256 = '4965dcb591957ebca0fd094b12888a71f76f867b4ffc6f8914836a90f6a53d85'
 export const WASM_NATIVE_CHECKER_METERED_SHA256 = 'e8918ffb306636e3e9a53d5c61cfda97726ed567a2ec94157792f8db98e810d5'
 /** assets/wasi-process-zk.wasm: the command that the OS installs as /pkg/zk. */
-export const WASI_PROCESS_ZK_COMMAND_SHA256 = '100f200ba4f94a39ee0b603d09b1eb31294021a613af178db4fbc7b6ea33bdc2'
+export const WASI_PROCESS_ZK_COMMAND_SHA256 = '5e3b2d3cded7c8adec34c927ea1a1dde80ec620b756aab4dca1c7776c9c2226b'
 /** What the checker was built from (tools/lib/wasm-native-checker-inputs.ts). */
 export const WASM_NATIVE_CHECKER_SOURCES_SHA256 = 'ae31249162f4f2d224099e5e8fed9cd92002896e8aa9ffc3e9c24d0118e20832'
