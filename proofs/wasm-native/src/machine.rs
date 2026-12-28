@@ -6,6 +6,7 @@
 pub use chronolog_wasm_lower::program::*;
 use std::sync::LazyLock;
 
+use chronolog_wasi_proof_core::fit;
 use rand::CryptoRng;
 
 use crate::{
@@ -2509,14 +2510,14 @@ impl Spaces for Program {
             if none {
                 return Err(wrong());
             }
-            let read = |line: u64| reads.get((line - unit.first_line()) as usize).is_some_and(|r| *r > 0);
+            let read = |line: u64| reads.get(fit(line - unit.first_line())).is_some_and(|r| *r > 0);
             used[n as usize] = used::chunks_of(file, n, read, &touched);
             places.push(n);
         }
         if let (Some(Lie::LeftOut(chunk)), Some(first)) = (state.m.lie, used.get_mut(1)) {
             first.retain(|u| u.chunk != chunk);
         }
-        let opened = places.into_iter().map(|n| Ok((Opened::of(&self.files[n as usize], &used[n as usize])?, n)));
+        let opened = places.into_iter().map(|n| Ok((Opened::of(&self.files[fit(n)], &used[fit(n)])?, n)));
         let opened = opened.collect::<Result<Vec<_>, _>>();
         let listed = opened.and_then(|files| used::listed(&files, used.clone()));
         listed.map_err(|_| wrong())

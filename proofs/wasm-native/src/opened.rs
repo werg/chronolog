@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 
 use chronolog_run_statement::Digest;
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, statement::Invocation};
+use chronolog_wasi_proof_core::{cas::blob_dag_hash, fit, statement::Invocation};
 use rand::CryptoRng;
 
 use crate::{
@@ -183,7 +183,7 @@ pub fn verify(
     for (n, file) in (0..).zip(opened) {
         if lined.contains(&n) {
             all.push((file, n));
-        } else if !used[n as usize].is_empty() {
+        } else if !used[fit(n)].is_empty() {
             return Err(Why::Refused);
         }
     }

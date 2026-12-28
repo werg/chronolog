@@ -12,6 +12,8 @@
 //! A chunk of cells speaks for those of one space of the module from `from` to `to`, by how far they are from its first one. Those that no run names are zero, and the chunks of one space follow on each
 //! other without a gap. A run whose number has the highest bit is of entries of tables, which have the module's number in them, too.
 
+use chronolog_wasi_proof_core::fit;
+
 use crate::program::{Class, Ended, GUEST_ROOM, Inst, LINE_BITS, LINE_FUEL, NOWHERE, floats::sum::WHERE};
 
 pub const CHUNK: usize = 1024;
@@ -132,14 +134,14 @@ impl<'a> Bytes<'a> {
     }
     fn line(&mut self, line: u32) -> Read<Inst> {
         let [head, kinds] = [self.number(1)?, self.number(1)?];
-        let class = *Class::ALL.get(head as usize & 63).ok_or(Broken)?;
+        let class = *Class::ALL.get(fit(head & 63)).ok_or(Broken)?;
         let mut slots = [0; 3];
         for (i, s) in slots.iter_mut().enumerate() {
-            *s = self.number(kinds as usize >> (2 * i) & 3)? as u32;
+            *s = self.number(fit(kinds >> (2 * i) & 3))? as u32;
         }
         let mut c = [0; 3];
         if kinds >> 6 & 1 == 1 {
-            let n = self.number(2)? as usize;
+            let n = fit(self.number(2)?);
             for (i, c) in c.iter_mut().enumerate() {
                 *c = self.number(n >> (4 * i) & 15)?;
             }
@@ -151,7 +153,7 @@ impl<'a> Bytes<'a> {
         };
         let next = match head >> 6 {
             0 => line + 1,
-            n => led(line, self.number([0, 1, 2, 4][n as usize])?)?,
+            n => led(line, self.number([0, 1, 2, 4][fit(n)])?)?,
         };
         match class {
             Class::BrI | Class::BrR | Class::Due => c[1] = (led(line, c[1])? ^ next) as u64,
@@ -218,7 +220,7 @@ pub struct Cells<'a> {
 impl<'a> Cells<'a> {
     pub fn read(chunk: &'a [u8]) -> Read<Self> {
         let mut rest = Bytes(chunk);
-        let space = rest.number(2)? as usize;
+        let space = fit(rest.number(2)?);
         let runs = rest.number(2)? as u16;
         let [from, to] = [rest.number(4)? as u32, rest.number(4)? as u32];
         if from >= to {
