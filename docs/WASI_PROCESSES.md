@@ -1179,6 +1179,10 @@ need no other build. The step starts again from its checkpoint, as before:
 A program that starts another pauses in that call to find its file. What the new process's program lacks after that is
 loaded between two turns, while no process runs.
 
+A question to the log from one of these calls (a file of `/sys` or `/src`) is waited for in the same way: the call is made
+again with the answer, is counted as one question, and gives back what it charged. `wasi-proc-v3.query-pause` counts these,
+and `wasi-proc-v3.query-restart` the steps that start again for one, as for a request written to `/dev/chronolog`.
+
 A `dlopen` pauses likewise for each library whose build is not loaded or not compiled yet
 (`wasi-proc-v3.compile-pause` counts these), so a program that imports many libraries runs once.
 

@@ -815,6 +815,7 @@ function takeWarmInstance(
   hasDynamicLinking: boolean,
   link: Uint8Array | undefined,
   allowedModules: readonly WebAssembly.Module[],
+  threads: boolean,
 ): WarmContinuationInstance | undefined {
   const entry = warmInstances.get(key)
   if (entry === undefined) return undefined
@@ -825,8 +826,8 @@ function takeWarmInstance(
   if (
     !allowedModules.includes(entry.module) ||
     entry.commitment !== commitment ||
-    entry.entryName !== entryName ||
-    !equalBytes(entry.argsImage, argsImage) ||
+    // Of a program with threads another one may go on than the one that stopped: its globals are put back
+    (!threads && (entry.entryName !== entryName || !equalBytes(entry.argsImage, argsImage))) ||
     entry.fuelPolicy !== fuelPolicy ||
     entry.maxFuel !== maxFuel ||
     entry.imageBytes !== imageBytes ||
@@ -1471,7 +1472,7 @@ export async function runContinuationParts(
     ? takeWarmInstance(
         `${commitment}:${options.warmCheckpointKey}`,
         commitment, entryName, argsImage, fuelPolicy, maxFuel, imageBytes, linking !== undefined, previous.link,
-        allowedWarmModules,
+        allowedWarmModules, options.thread !== undefined,
       )
     : undefined
   // A guarded lazy resume without `preferUnguardedWarm` must not reuse an unguarded instance (it tracks absentPages).
