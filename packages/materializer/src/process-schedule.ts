@@ -94,6 +94,18 @@ export const SIGTTOU = 22
 /** Whether that signal stops a process that does not take it itself. */
 export const isStop = (signal: number): boolean => signal >= SIGSTOP && signal <= SIGTTOU
 
+/** One process as the others see it. */
+export interface ProcessAbout {
+  readonly parent: number
+  readonly group: number
+  readonly session: number
+  readonly threads: number
+  readonly memory: number
+  readonly end: ProcessEnd | null
+  /** Runs or could, waits, is stopped, or has ended. */
+  readonly state: 'R' | 'S' | 'T' | 'Z'
+}
+
 interface Thread {
   readonly tid: number
   readonly of: Scheduled
@@ -361,6 +373,15 @@ export class ProcessSchedule {
   live(pid: number): boolean { return this.#procs.get(pid)?.end === null }
   /** Whether nothing of `pid` can go on now. */
   waits(pid: number): boolean { return this.live(pid) && [...this.#procs.get(pid)!.threads.values()].every(t => t.state === 'waiting') }
+  /** All of them, those too that ended and nobody has asked about. */
+  get pids(): number[] { return [...this.#procs.keys()].sort(byPid) }
+  /** What `/proc` says of `pid`, by its thread `tid`. */
+  about(pid: number, tid = pid): ProcessAbout | undefined {
+    const p = this.#procs.get(pid), thread = p?.threads.get(tid)
+    if (p === undefined || thread === undefined && tid !== pid) return undefined
+    const { parent, group, session, threads, memory, end, stopped } = p, asked = thread === undefined ? [...threads.values()] : [thread]
+    return { parent, group, session, threads: threads.size, memory, end, state: end !== null ? 'Z' : stopped !== 0 ? 'T' : asked.some(t => t.state !== 'waiting') ? 'R' : 'S' }
+  }
   /** The threads of `pid`, by their IDs. */
   threadsOf(pid: number): number[] { return [...this.#procs.get(pid)?.threads.keys() ?? []].sort(byPid) }
 

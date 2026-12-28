@@ -59,6 +59,7 @@ import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, Pendi
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { baseDirectory, type Directory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, openingRights, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import { programOf, SCRIPT_HEAD, startsAnother } from './script-line.js'
+import { ALL_MOUNTS, commandPath, isProc, type ProcessLaunch, ProcFs, type ProcTree } from './proc-fs.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
@@ -1607,7 +1608,10 @@ export class DemandVfs {
     return ns === 'tmp' ? parentOf(sub) === '/' : sub === '/'
   }
 
-  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
+  /** `/proc` as the process sees it whose turn it is, where a job has one. */
+  proc: ProcTree | null = null
+
+  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev' | 'proc' | 'chronolog'; readonly sub: string } | null {
     const p = normPath(rawPath)
     if (p === null) return null
     if (p === '/') return { ns: 'root', sub: '/' }
@@ -1618,6 +1622,7 @@ export class DemandVfs {
     if (p.startsWith('/dev/')) return { ns: 'dev', sub: p.slice(4) }
     if (p === '/tmp' || p.startsWith('/tmp/')) return { ns: 'tmp', sub: p }
     if (this.#posix && (p === '/nix' || p.startsWith('/nix/'))) return { ns: 'tmp', sub: p }
+    if (this.#posix && isProc(p)) return { ns: 'proc', sub: p }
     if (this.#chronologFs !== null && ChronologFs.split(p) !== null) return { ns: 'chronolog', sub: p }
     return null
   }
@@ -1630,13 +1635,14 @@ export class DemandVfs {
     return false
   }
 
-  stat(rawPath: string): { readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly size: number; readonly mode: number; readonly updatedAtMs: number; readonly mtimeNs?: bigint; readonly target?: string; readonly readOnly: boolean } | null {
+  stat(rawPath: string): { readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly size: number; readonly mode: number; readonly updatedAtMs: number; readonly dev?: number; readonly mtimeNs?: bigint; readonly target?: string; readonly readOnly: boolean } | null {
     const s = this.#split(rawPath)
     if (s === null) return null
     if (s.ns === 'chronolog') {
       const node = this.#chronologFs?.stat(s.sub) ?? null
       return node === null ? null : { ...node, updatedAtMs: node.updatedAtMs ?? this.#timeMs }
     }
+    if (s.ns === 'proc') return this.proc?.stat(s.sub) ?? null
     if (s.ns === 'root') return { kind: 'dir', ino: 1, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
     if (s.ns === 'dev') {
       if (s.sub === '/') return { kind: 'dir', ino: 20, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
@@ -1677,11 +1683,12 @@ export class DemandVfs {
     const s = this.#split(rawPath)
     if (s === null) return null
     if (s.ns === 'chronolog') return this.#chronologFs?.readdir(s.sub) ?? null
+    if (s.ns === 'proc') return this.proc?.readdir(s.sub) ?? null
     if (s.ns === 'root') {
       const base: { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly mode?: number }[] = [
         { name: 'dev', kind: 'dir', ino: 20 },
         { name: 'mnt', kind: 'dir', ino: 1 },
-        ...(this.#posix ? [{ name: 'nix', kind: 'dir' as const, ino: 23 }] : []),
+        ...(this.#posix ? [{ name: 'nix', kind: 'dir' as const, ino: 23 }, { name: 'proc', kind: 'dir' as const, ino: 1 }] : []),
         { name: 'pkg', kind: 'dir', ino: 3 },
         { name: 'tmp', kind: 'dir', ino: 2 },
       ]
@@ -2537,10 +2544,6 @@ function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue
   return ans
 }
 
-interface ProcessLaunch {
-  readonly args: readonly string[]
-  readonly env: Readonly<Record<string, string>>
-}
 
 /** What a process has besides its memory. A fork starts with a copy. */
 interface ProcessState {
@@ -2973,6 +2976,19 @@ function buildProcessHost(
     const excl = (oflags & 4) !== 0
     const trunc = (oflags & 8) !== 0
     const append = (fdflags & 1) !== 0
+    if (posixProcesses && isProc(full)) {
+      const st = shared.vfs.stat(full)
+      if (st === null) return ERRNO_NOENT
+      if (creat && excl) return ERRNO_EXIST
+      if (st.kind === 'symlink') return ERRNO_LOOP
+      if (st.kind === 'dir' && (creat || trunc)) return ERRNO_ISDIR
+      if (st.kind === 'file' && wantDir) return ERRNO_NOTDIR
+      if (st.kind === 'file' && (trunc || (rightsBase & 64n) !== 0n)) return ERRNO_ACCES
+      const text = st.kind === 'dir' ? null : shared.vfs.proc!.read(full)
+      if (text !== null) chargeHost(text.length)
+      fds.set(fd, { kind: st.kind, path: full, writable: false, append: false, offset: 0, data: new Uint8Array(0), ...(text === null ? {} : { content: shared.vfs.file(text) }) })
+      return ERRNO_SUCCESS
+    }
     const cfs = shared.vfs.chronologFs
     if (cfs !== null && ChronologFs.split(full) !== null) {
       const opened = openChronologVirtualPath(cfs, full, oflags)
@@ -3359,7 +3375,7 @@ function buildProcessHost(
       const st = shared.vfs.stat(full)
       if (st === null) return ERRNO_NOENT
       if (st.kind !== 'symlink' || st.target === undefined) return ERRNO_INVAL
-      const tb = utf8(st.target)
+      const tb = utf8(posixProcesses && isProc(full) ? shared.vfs.proc?.says(full) ?? '' : st.target)
       const n = Math.min(tb.byteLength, bufLen >>> 0)
       u8().set(tb.subarray(0, n), bufPtr >>> 0)
       dv().setUint32(outPtr >>> 0, n, true)
@@ -3578,6 +3594,7 @@ interface JobThread { readonly entry: ThreadEntry; readonly frames: Uint8Array |
 
 /** One process of a job (`runJob`). */
 interface JobProcess {
+  readonly tree: ProcTree | null
   readonly pid: number
   readonly program: ResolvedProgram
   readonly launch: ProcessLaunch
@@ -3708,10 +3725,10 @@ function* runJob(
         start(named, args, child, options, replaces) {
           const found = host.startOf(child.cwd, named, args)
           if (typeof found === 'number') return found
-          const { program: started } = found
+          const { program: started, place: { path, command } } = found
           if (started.mod.stoppable === undefined && stackFull(shared)) return ERRNO_AGAIN
           host.started()
-          const launch = { args: found.args, env: { ...started.defaults, ...(options.env ?? given.env) } }
+          const launch = { args: found.args, env: { ...started.defaults, ...(options.env ?? given.env) }, exe: command === null ? path : commandPath(command) }
           const its = within(budget, leastFuel(started.maxFuel, options.maxFuel))
           if (replaces) {
             turn.replacement = { program: started, launch, budget: its, table: child }
@@ -3754,8 +3771,14 @@ function* runJob(
       signals, ...(halts === undefined ? {} : { halts }),
     })
     const host = buildProcessHost(shared, own, given, level, budget, state, turn)
+    const tree: ProcTree | null = !posixProcesses ? null : new ProcFs({
+      table, schedule, parts: net.parts, halts, isTerminal: () => false, mounts: () => ALL_MOUNTS,
+      tables: () => [...procs.values()].map(p => p.state.table), launchOf: at => procs.get(at)?.launch, isCommand: name => Object.hasOwn(shared.packages, name),
+      memory: () => host.runtime.memory?.buffer.byteLength ?? 0, memoryLimit: own.memory,
+      clock: () => ({ now: shared.time.ns, busy: shared.time.workNs }), beganMs: () => shared.timeMs, bootId: () => shared.intentId.slice(0, 32).padStart(32, '0'),
+    })
     if (own.mod.stoppable === undefined || own.mod.dynamic) letOthersRun(host.imports, turn, () => { others(proc) })
-    const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, libraries: from?.libraries ?? new Map<string, OpenLibrary>(), frames: null, image: null, away: null, asked: null, callsAway: 0, pauses: 'no', staysFor: 0, staysNext: 4, tid: pid, threads: new Map(), entry: from?.entry ?? FIRST_THREAD }
+    const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, tree, live: null, libraries: from?.libraries ?? new Map<string, OpenLibrary>(), frames: null, image: null, away: null, asked: null, callsAway: 0, pauses: 'no', staysFor: 0, staysNext: 4, tid: pid, threads: new Map(), entry: from?.entry ?? FIRST_THREAD }
     return proc
   }
 
@@ -4182,6 +4205,7 @@ function* runJob(
     runFor(shared, proc.budget)
     shared.syncFuel = proc.host.syncFuelToWasm
     shared.charge = proc.host.chargeHost
+    shared.vfs.proc = proc.tree
     let end: ProcessEnd | null
     try {
       let exitCode: number | null
@@ -4225,7 +4249,7 @@ function* runJob(
   /** `proc` cannot stop where it waits: the others go on from inside its call. */
   const others = (proc: JobProcess): void => {
     unprovable('wait')
-    const { host } = proc, { syncFuel, charge } = shared
+    const { host } = proc, { syncFuel, charge, vfs: { proc: tree } } = shared
     host.syncFuelFromWasm()
     shares(proc, true)
     measure(proc)
@@ -4236,6 +4260,7 @@ function* runJob(
       shared.stacked.pop()
       shared.syncFuel = syncFuel
       shared.charge = charge
+      shared.vfs.proc = tree
     }
     runFor(shared, proc.budget)
     if (done !== null || !schedule.live(proc.pid)) throw new EndedProcessError()

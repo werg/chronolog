@@ -61,11 +61,18 @@ export const POSIX_SPAWN_LIMITS: ExtSpawnLimits = { argBytes: 2 * 1024 * 1024, a
  * numbers its processes from one counter.
  */
 const PID_MAX = 4_194_304
-interface FileDescription {
+/** What a job's kernel holds to, as `/proc/sys` says it. */
+export const JOB_LIMITS = { files: MAX_FDS, pid: PID_MAX, backlog: MAX_BACKLOG } as const
+export interface FileDescription {
   readonly kind: string
   /** Where it is open. */
   readonly path: string
   readonly writable: boolean
+  /** The name it was opened by, where that is another. */
+  readonly name?: string
+  readonly offset?: number
+  readonly append?: boolean
+  readonly writeOnly?: true
   /** Its file has no path any more. */
   readonly detached?: boolean
   /** A file's content. */
@@ -463,6 +470,12 @@ export class LocalNetwork implements PipeBell {
   /** The terminal of a session. */
   terminalOf(session: number): Terminal | undefined {
     for (const terminal of this.terminals()) if (terminal.session === session) return terminal
+    return undefined
+  }
+  /** The number of a session's terminal, as in `/dev/pts`, and the process group in its foreground. That of a long-running job has one behind those. */
+  ttyOf(session: number): readonly [number: number, foreground: number] | undefined {
+    if (this.outside?.session === session) return [4095, this.outside.group]
+    for (const [n, { terminal }] of this.ptys) if (terminal.session === session) return [n, terminal.group]
     return undefined
   }
   /** What is at `path`, for a process of `session`, where that is of terminals or the outside. */

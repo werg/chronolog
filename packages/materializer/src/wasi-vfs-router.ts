@@ -31,6 +31,8 @@ const FILETYPE_REGULAR_FILE = 4
 const FILETYPE_SYMBOLIC_LINK = 7
 
 export interface WasiFilestatLike {
+  /** The file system; 1 where none is said. */
+  readonly dev?: number
   readonly kind: 'file' | 'dir' | 'symlink' | 'device'
   readonly ino?: number
   readonly mode?: number
@@ -57,7 +59,7 @@ export function wasiFileType(kind: 'file' | 'dir' | 'symlink' | 'device', mode?:
 export function writeWasiFilestat(mem: Uint8Array, view: DataView, outPtr: number, st: WasiFilestatLike): void {
   const p = outPtr >>> 0
   mem.fill(0, p, p + 64)
-  view.setBigUint64(p, 1n, true) // dev
+  view.setBigUint64(p, BigInt(st.dev ?? 1), true)
   view.setBigUint64(p + 8, BigInt(st.ino ?? 10), true) // ino
   view.setUint8(p + 16, wasiFileType(st.kind, st.mode))
   view.setBigUint64(p + 24, 1n, true) // nlink

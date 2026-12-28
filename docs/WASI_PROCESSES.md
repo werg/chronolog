@@ -447,6 +447,21 @@ A file that begins with `#!` starts the program that its first line names, by Li
   path among them. The interpreter has to be a command of the run's packages. `wasiRunCommand` (`@chronolog/materializer`) says what a descriptor and its inputs come to; whoever starts a long-running job by a
   command's name asks it which program to take.
 
+### /proc
+
+With `posix-processes-v1`, and in every long-running job, `/proc` shows a process its own job, in Linux's format (`proc-fs.ts`; the names and texts are in `rust/kernel-parts`).
+
+- **Of each process** `/proc/<pid>` has `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd`, `fdinfo`, `maps`, `mountinfo`, `mounts`, `stat`, `statm`, `status`, `task` and what containers ask for (`cgroup`, `gid_map`, `ns`, `setgroups`,
+  `uid_map`). `self` and `thread-self` lead to who looks. One that has ended and that nobody has waited for is a zombie without arguments, descriptors or a directory.
+- **Of the job** there are `cpuinfo`, `loadavg`, `meminfo`, `stat`, `uptime`, `version` and `sys/…`, whose limits are those that the kernel holds to. It is Linux 6.8 on `wasm32` with one processor. A job is a boot: `boot_id` is
+  made of the operation that first asked, and stays.
+- **A link in `fd`** says what Linux's does (`pipe:[3]`, `socket:[4]`, `anon_inode:[eventfd]`). To open one's own is a new description of a file by its path, and for all that has none the same description, as `/dev/fd/<n>` is.
+- **A text is made when its file is opened**, and that open reads the same from then on. Nobody writes here (`ACCES`). What a process has used is not kept for each, and reads as 0.
+- **What is looked at counts as seen**: `uptime` and `stat` tell the time, and `boot_id` the operation, so a start that everybody shares does not read them. The others tell nothing that is not in the job.
+- No run that looks at `/proc` is proved yet (`WASI_PROCESS_NOT_PROVABLE`).
+
+The processes of the OS, each of which is a job of its own, are in `/sys/procs/<number>`, with `status.json`, `cmdline` and `stdout`.
+
 ## Shared memory
 
 Each process has a memory of its own, and one runs at a time (`wasi-shared-maps.ts`). What processes share is therefore the content of a file, which memory without a file (`fd` -1) has too, under no path, and a map is a copy of it in the memory of a process:
@@ -630,8 +645,8 @@ and files with modes and times.
   pipes included, as a shell's `<(command)` needs.
 - **`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom`** are in every run, also a long-running one, which
   adds `/dev/tty`. The random ones draw from the run's own bytes, as `random_get` does.
-- **Descriptor numbers.** A new descriptor gets the lowest number that is free, as POSIX has it. 3 stays the
-  root directory's, also when a program closed it. In the other runs `path_open` counts upwards.
+- **Descriptor numbers.** A new descriptor gets the lowest number that is free, as POSIX has it, also in a long-running job. 3 stays the
+  root directory's, also when a program closed it. In a one-shot run without the field `path_open` counts upwards.
 - **Hard links.** There are none, on the drive or in `/tmp`, in any run: `path_link` is `EPERM`, as on a file system
   without them. A drive keeps a file under its path, so a second name would be a second file, and a write to one would
   not show in the other. A program falls back on a rename or a copy.

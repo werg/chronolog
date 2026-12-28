@@ -8,6 +8,7 @@ import {
   madeWith, posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SHARED_MEMORY_PATH, WasiExt, type StoredEndpoints, type StoredWasiExt, type DeviceNode,
 } from './wasi-ext.js'
 import { programOf, SCRIPT_HEAD, startsAnother } from './script-line.js'
+import { ALL_MOUNTS, commandPath, isProc, type ProcessLaunch, ProcFs } from './proc-fs.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGNALS_NOT_ENDING, SIGSEGV, SIGWINCH, SIGXCPU } from './process-signals.js'
 import {
   DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
@@ -245,6 +246,8 @@ const writesFit = (writes: TopicWrites, limits: typeof STEP_WRITES_LIMITS): bool
 
 interface StoredWasiHostState {
   readonly httpResultBase64?: string
+  /** What `/proc/sys/kernel/random/boot_id` said, once it was asked. */
+  readonly bootId?: string
   readonly args: readonly string[]
   readonly env: Readonly<Record<string, string>>
   readonly stdinBase64: string
@@ -272,7 +275,6 @@ interface StoredWasiHostState {
   readonly openFds?: readonly StoredOpenFd[]
   readonly ext?: StoredWasiExt
   readonly aliases?: readonly (readonly [number, number])[]
-  readonly nextFd?: number
   readonly tty?: ProcTtySpec
   /** The guest's terminal mode, its unfinished canonical line and end-of-file marks in `stdinBase64`. */
   readonly terminal?: StoredTerminal
@@ -376,8 +378,8 @@ function assertStorable({ streams, ...rest }: HostState): void {
   }
 }
 
-/** What a process was started with. */
-interface ProcessLaunch { readonly args: readonly string[]; readonly env: Readonly<Record<string, string>> }
+/** That of a process which this step has not looked at: it is with its memory. */
+const NOT_LOOKED_AT: ProcessLaunch = { args: [], env: {} }
 /** What a process starts: a command of a package, a program file that is one's (its stored continuation program), or the bytes of another. */
 type ChildProgram = { readonly command: string } | { readonly programRef: string } | { readonly bytes: Uint8Array; /** Where a package has it. */ readonly file?: string }
 
@@ -425,7 +427,6 @@ interface HostProcess extends HostThread {
   hasThreads: boolean
   /** It was alone, and has several threads from its next stop on: a turn begins there. */
   parts: boolean
-  nextFd: number
   rngCounter: number
   /** The call it is in stops it. */
   stopped: boolean
@@ -451,7 +452,6 @@ interface StoredJobProcess {
   readonly name: string
   /** Its files, by the numbers of their open descriptions (`openFds`). */
   readonly fds: readonly (readonly [fd: number, id: number])[]
-  readonly nextFd: number
   readonly ext?: StoredWasiExt
   readonly rng?: number
   readonly result?: string
@@ -520,6 +520,8 @@ interface StoredProcess extends StoredImage, ProcessLaunch {
   /** What its counter showed when it was copied (`fork`). */
   readonly base?: string
 }
+
+const launchIn = ({ args, env, exe }: StoredProcess): ProcessLaunch => ({ args, env, ...(exe === undefined ? {} : { exe }) })
 
 /** A package's command, or its file `/pkg/…`, and the SHA-256 of that program. */
 type PackagedProgram = { readonly source: string } & ({ readonly command: string } | { readonly file: string })
@@ -2143,6 +2145,8 @@ function buildQuantumWasiHost(init: {
   readonly job: StoredJob | undefined
   /** Whether there is a package command of this name. */
   readonly commands: (name: string) => boolean
+  /** What a process was started with that this step has not looked at. */
+  readonly launchOf: (pid: number) => ProcessLaunch
   /** The stored continuation program of the command whose program is the file `/pkg/<path>`, if it has one. */
   readonly programFile: (path: string) => string | undefined
   /** The stored continuation program of a command, if its package has one. */
@@ -2593,7 +2597,7 @@ function buildQuantumWasiHost(init: {
       // A package or Chronolog virtual file is reopened from content, which the checkpoint does not copy.
       const pkgNode = pkg === null || saved.directory ? null : init.packages.at(pkg)
       const cfsNode = inChronolog && !saved.directory && saved.content === undefined ? chronologFs.stat(saved.path) : null
-      if (saved.builtin || pkg !== null || inChronolog || tmpSub(saved.path) !== null || allowed(saved.path)) {
+      if (saved.builtin || pkg !== null || inChronolog || tmpSub(saved.path) !== null || isProc(saved.path) || allowed(saved.path)) {
         const place = saved.content !== undefined || saved.contentOf !== undefined || saved.builtin || saved.directory ? undefined
           : pkgNode?.kind === 'file' ? pkgNode.reader : cfsNode?.kind === 'file' ? chronologFileContent(cfsNode) : undefined
         const content = saved.contentOf !== undefined ? open.get(saved.contentOf)?.content
@@ -2820,6 +2824,7 @@ function buildQuantumWasiHost(init: {
   /** What is at the place `full`: undefined where the step may not look. */
   const kindOf = (full: string): string | null | undefined => {
     if (ROOT_DIRS.has(full)) return 'dir'
+    if (isProc(full)) return procFs.stat(full)?.kind ?? null
     if (deviceInode(full) !== undefined) return 'device'
     const pkg = packaged(full), inTmp = tmpSub(full)
     if (pkg !== null) return init.packages.at(pkg)?.kind ?? null
@@ -2881,6 +2886,7 @@ function buildQuantumWasiHost(init: {
   /** Where the symbolic link `name` leads, which is one. */
   const targetOf = (name: string): string => {
     const full = placeOf(name) as string, inTmp = tmpSub(full)
+    if (isProc(full)) return procFs.stat(full)?.target ?? ''
     return (inTmp !== null ? tmpStat(inTmp) : stat(stripMnt(full)!))?.target ?? ''
   }
   /**
@@ -3081,11 +3087,10 @@ function buildQuantumWasiHost(init: {
   }
   /** `path_open` of the FIFO at `full`. */
   const openFifo = (full: string, rights: bigint, fdflags: number, outFdPtr: number, readOnly: boolean): number => {
-    const fd = me.ext.table.openSlot(me.nextFd)
+    const fd = me.ext.table.free()
     if (fd < 0) return 33
     const rc = me.ext.openFifo(full, fd, opensToRead(rights), opensToWrite(rights), (fdflags & 4) !== 0, readOnly)
     if (rc !== 0) return rc
-    me.nextFd = fd + 1
     dv().setUint32(outFdPtr >>> 0, fd, true)
     return 0
   }
@@ -3203,9 +3208,9 @@ function buildQuantumWasiHost(init: {
         start(named, args, child, options, replaces) {
           const found = startOf(child.cwd, named, args)
           if (typeof found === 'number') return found
-          const { program } = found
+          const { program, place: { path, command } } = found
           pay(PROCESS_START_FUEL)
-          const launch = { args: found.args, env: options.env ?? me.launch.env }
+          const launch = { args: found.args, env: options.env ?? me.launch.env, exe: command === null ? path : commandPath(command) }
           const most = options.maxFuel === undefined ? {} : { maxFuel: options.maxFuel }
           if (replaces) {
             me.starts = { pid: me.pid, program, ...most, replaces: { launch, table: child } }
@@ -3222,7 +3227,7 @@ function buildQuantumWasiHost(init: {
     })
   }
   /** What a process starts by the name `named`, which counts from `base`, with `args`, as in a one-shot run. */
-  function startOf(base: Directory, named: string, args: readonly string[]): { readonly program: ChildProgram; readonly args: readonly string[] } | number {
+  function startOf(base: Directory, named: string, args: readonly string[]) {
     const commandAt = (path: string): string | null => packageCommand(path.replace(/^(?:\/usr)?\/bin\//u, '/pkg/'))
     return programOf<{ readonly path: string; readonly called: string; readonly command: string | null }, ChildProgram>(named, args, {
       find(called, interpreter) {
@@ -3322,7 +3327,7 @@ function buildQuantumWasiHost(init: {
   function addProcess(pid: number, launch: ProcessLaunch, table: ExtDescriptors<QuantumFd>, view: FileView | undefined, name = (launch.args[0] ?? '').slice(0, 256)): HostProcess {
     const proc: HostProcess = {
       pid, name, guest: new ResidentGuestMemory(), fuel: restoring, turnStart: 0n, usedBefore: 0n, taken: 0, stopNext: () => undefined, asksSignals: false, takesEvents: false,
-      ext: makeExt(table), nextFd: 4, ...launched(launch), rngCounter: 0, ...newThread(), tid: pid, threads: new Map(), begun: [], globals: () => NOTHING, parts: false, hasThreads: false,
+      ext: makeExt(table), ...launched(launch), rngCounter: 0, ...newThread(), tid: pid, threads: new Map(), begun: [], globals: () => NOTHING, parts: false, hasThreads: false,
       stopped: false, wants: null, yields: false, starts: null, replaced: false, view,
     }
     processes.set(pid, proc)
@@ -3366,7 +3371,7 @@ function buildQuantumWasiHost(init: {
     if (holder !== undefined) net.locks.held.set(holder, exclusive)
   }
   const restored: readonly StoredJobProcess[] = init.job?.processes ?? [{
-    pid: 1, name: init.state.args[0] ?? '', fds: [...[...open.keys()].filter(fd => fd >= 0).map(fd => [fd, fd] as const), ...init.state.aliases ?? []], nextFd: init.state.nextFd ?? 4,
+    pid: 1, name: init.state.args[0] ?? '', fds: [...[...open.keys()].filter(fd => fd >= 0).map(fd => [fd, fd] as const), ...init.state.aliases ?? []],
     ...(init.state.ext === undefined ? {} : { ext: init.state.ext }), rng: init.state.rngCounter,
     ...(init.state.httpResultBase64 === undefined ? {} : { result: init.state.httpResultBase64 }),
     ...(init.state.pollSince === undefined ? {} : { pollSince: init.state.pollSince }),
@@ -3375,11 +3380,10 @@ function buildQuantumWasiHost(init: {
   if (init.mounts !== undefined) views.push(mounted(init.mounts))
   if (privateRoots(views).some(root => !tmp.dirs.has(root))) invalidView()
   for (const p of restored) {
-    const table = new ExtDescriptors<QuantumFd>(new Map(p.fds.flatMap(([fd, id]) => { const file = open.get(id); return file === undefined ? [] : [[fd, file] as const] })), net, p.pid, p.parent ?? 0)
+    const table = new ExtDescriptors<QuantumFd>(new Map(p.fds.flatMap(([fd, id]) => { const file = open.get(id); return file === undefined ? [] : [[fd, file] as const] })), net, p.pid, p.parent ?? 0, 0)
     // Another process's arguments come with its memory (`launch`)
-    const proc = addProcess(p.pid, p.pid === 1 ? init.state : { args: [], env: {} }, table, init.mounts !== undefined ? views[0] : p.view === undefined ? undefined : views[p.view] ?? invalidView(), p.name)
+    const proc = addProcess(p.pid, p.pid === 1 ? { args: init.state.args, env: init.state.env } : NOT_LOOKED_AT, table, init.mounts !== undefined ? views[0] : p.view === undefined ? undefined : views[p.view] ?? invalidView(), p.name)
     if (p.ext !== undefined) proc.ext.restore(p.ext, id => open.get(id))
-    proc.nextFd = Number.isSafeInteger(p.nextFd) && p.nextFd >= 4 ? p.nextFd : 4
     proc.rngCounter = p.rng ?? 0
     proc.started = p.started
     proc.asksSignals = p.asksSignals === true
@@ -3403,6 +3407,21 @@ function buildQuantumWasiHost(init: {
     const root = foundAt('/')
     if (typeof root === 'object') me.ext.table.cwd = { path: root.path, ...(root.name === undefined ? {} : { name: root.name }) }
   }
+  /** `/proc` as the process sees it that runs. */
+  const procFs = new ProcFs<QuantumFd>({
+    get table() { return me.ext.table }, schedule, parts: net.parts, isTerminal: file => tty !== undefined && isStdio(file),
+    tables: () => [...processes.values()].map(({ ext }) => ext.table), isCommand: init.commands,
+    launchOf: pid => {
+      const launch = processes.get(pid)?.launch
+      return launch === NOT_LOOKED_AT ? init.launchOf(pid) : launch
+    },
+    mounts: () => me.view === undefined ? ALL_MOUNTS : me.view.mounts(),
+    memory: () => u8().byteLength, memoryLimit: init.tmpCap,
+    clock: () => ({ now: clockNs(1), busy: workNs(init.fuel.used + stepFuel()) }), beganMs: () => init.timeMs - init.elapsedMs,
+    // The operation that first asked gives it, for the rest of the job
+    bootId: () => bootId ??= init.intentId.slice(0, 32).padStart(32, '0'),
+  })
+  let { bootId } = init.state
   const deviceStat = (outPtr: number, ino: number, extended: boolean): number => {
     const p = outPtr >>> 0
     u8().fill(0, p, p + 64)
@@ -3437,6 +3456,12 @@ function buildQuantumWasiHost(init: {
     if (isStdio(entry) || entry?.kind === 'chronolog' || entry?.kind === 'device') return deviceStat(outPtr, entry!.kind === 'device' ? deviceInode(entry!.path)! : 0, extended)
     if (entry === undefined) return 8
     const path = directoryOf(entry)
+    if (isProc(path)) {
+      const node = procFs.stat(path) ?? { kind: entry.kind === 'file' ? 'file' : 'dir', mode: entry.kind === 'file' ? 0o444 : 0o555, dev: 2 } as const
+      if (extended) writePosixMode(dv(), outPtr, node)
+      writeWasiFilestat(u8(), dv(), outPtr, { ...node, size: fdSize(entry) })
+      return 0
+    }
     const pkg = packaged(path)
     const node = pkg === null ? null : init.packages.at(pkg)
     const inTmp = tmpSub(path)
@@ -3483,6 +3508,13 @@ function buildQuantumWasiHost(init: {
       writeFilestat(outPtr, entry)
       return 0
     }
+    if (isProc(full)) {
+      const node = procFs.stat(full)
+      if (node === null) return 44
+      if (extended) writePosixMode(dv(), outPtr, node)
+      writeWasiFilestat(u8(), dv(), outPtr, node)
+      return 0
+    }
     if (chronologFs !== null && ChronologFs.split(full) !== null) {
       const node = chronologFs.stat(full)
       if (node === null) return 44
@@ -3505,6 +3537,12 @@ function buildQuantumWasiHost(init: {
     return 0
   }
   const posixStat = posixStatImports(u8, fdStat, pathStat)
+  const saysLink = (text: string, bufPtr: number, bufLen: number, outPtr: number): number => {
+    const target = utf8(text), n = Math.min(target.byteLength, bufLen >>> 0)
+    u8().set(target.subarray(0, n), bufPtr >>> 0)
+    dv().setUint32(outPtr >>> 0, n, true)
+    return 0
+  }
   const pathOpen = (dirFd: number, lookup: number, pathPtr: number, pathLen: number, oflags: number, rights: bigint, fdflags: number, outFdPtr: number): number => {
     // `O_CREAT` of a directory's name makes nothing
     const name = resolveName(dirFd, pathPtr, pathLen, (lookup & 1) !== 0 && (oflags & 5) !== 5, (oflags & 1) === 0 ? 'lookup' : full => {
@@ -3520,22 +3558,20 @@ function buildQuantumWasiHost(init: {
     if (terminal?.kind === 'device') {
       if ((oflags & 2) !== 0) return 54 // ENOTDIR
       if ((oflags & 5) === 5) return 20 // EEXIST
-      const fd = me.ext.table.openSlot(me.nextFd)
+      const fd = me.ext.table.free()
       if (fd < 0) return 33
       const rc = me.ext.openDevice(full, fd, opensToRead(rights), opensToWrite(rights), (fdflags & 4) !== 0)
       if (rc !== undefined && rc !== 0) return rc
       // Another description of the terminal that the job is at
       if (rc === undefined) me.ext.table.files.set(fd, { kind: 'stdin', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
-      me.nextFd = fd + 1
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     }
     const own = namedDescriptor(full)
     if (own !== undefined) {
-      const fd = me.ext.table.openSlot(me.nextFd)
+      const fd = me.ext.table.free()
       if (fd < 0) return 33
       if (me.ext.table.dup2(own, fd) !== 0) return 44
-      me.nextFd = fd + 1
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     }
@@ -3543,10 +3579,9 @@ function buildQuantumWasiHost(init: {
       // A character device: every open is a new description, with nothing to create or truncate.
       if (oflags & 2) return 54 // ENOTDIR
       if ((oflags & 5) === 5) return 20 // EEXIST
-      const fd = me.ext.table.openSlot(me.nextFd)
+      const fd = me.ext.table.free()
       if (fd < 0) return 33
       me.ext.table.files.set(fd, { kind: full === CHRONOLOG_DEVICE ? 'chronolog' : 'device', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
-      me.nextFd = fd + 1
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     }
@@ -3555,6 +3590,22 @@ function buildQuantumWasiHost(init: {
     const exclusive = (oflags & 4) !== 0
     const trunc = (oflags & 8) !== 0
     const append = (fdflags & 1) !== 0
+    if (isProc(full)) {
+      const kind = procFs.stat(full)?.kind
+      if (kind === undefined) return 44
+      if (creat && exclusive) return 20
+      if (kind === 'symlink') return 32
+      if (kind === 'dir' && (creat || trunc)) return 31
+      if (kind === 'file' && directory) return 54
+      if (kind === 'file' && (trunc || (rights & 64n) !== 0n)) return 2
+      const fd = me.ext.table.free()
+      if (fd < 0) return 33
+      const text = kind === 'dir' ? null : procFs.read(full)
+      if (text !== null) charge(text.length)
+      me.ext.table.files.set(fd, { kind, path: full, ...seen, data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false, ...(text === null ? {} : { content: PagedFile.over(text, pageStore) }) })
+      dv().setUint32(outFdPtr >>> 0, fd, true)
+      return 0
+    }
     if (readOnly && creat && !directory && kindOf(full) === null) return kindAt(parentOf(name)) === null ? 44 : 69
     /** The errno of opening to write what is there, if the program may not. */
     const keptBy = (entry: VfsEntry | null): number => readOnly && entry?.kind === 'file' && !isFifo(entry) ? 69 : keptFromWriting(entry) ? 2 : 0
@@ -3567,9 +3618,8 @@ function buildQuantumWasiHost(init: {
       if (directory && node.kind !== 'dir') return 54
       if (node.kind === 'dir' && (creat || trunc)) return 31
       if (trunc) return 69
-      const fd = me.ext.table.openSlot(me.nextFd)
+      const fd = me.ext.table.free()
       if (fd < 0) return 33
-      me.nextFd = fd + 1
       me.ext.table.files.set(fd, {
         kind: node.kind, path: full, ...seen, data: new Uint8Array(0), offset: 0, writable: false, ...(!opensToRead(rights) && { writeOnly: true }), append: false, dirty: false,
         ...(node.kind === 'file' ? { content: PagedFile.over(node.reader, pageStore), inPlace: true } : {}),
@@ -3589,7 +3639,7 @@ function buildQuantumWasiHost(init: {
       const sealed = keptBy(existing)
       if (sealed !== 0 && (trunc || (rights & 64n) !== 0n)) return sealed
       if (isFifo(existing)) return openFifo(full, rights, fdflags, outFdPtr, readOnly)
-      const fd = me.ext.table.openSlot(me.nextFd)
+      const fd = me.ext.table.free()
       if (fd < 0) return 33
       const kind = existing?.kind === 'dir' ? 'dir' : 'file'
       // Those who have the file open see what is written through this descriptor, and it sees what they write
@@ -3599,7 +3649,6 @@ function buildQuantumWasiHost(init: {
         tmpPut(inTmp, content!)
         if (existing === null && mode !== undefined) setMode(full, mode)
       }
-      me.nextFd = fd + 1
       me.ext.table.files.set(fd, { kind, path: full, ...seen, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && sealed === 0 && opensToWrite(rights), ...(!opensToRead(rights) && { writeOnly: true }), append, dirty: false })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
@@ -3608,9 +3657,8 @@ function buildQuantumWasiHost(init: {
       if (readOnly && !directory && !(creat && exclusive) && (trunc || (rights & 64n) !== 0n) && chronologFs.stat(full)?.kind === 'file') return 69
       const opened = openChronologVirtualPath(chronologFs, full, oflags)
       if (!opened.ok) return opened.errno
-      const fd = me.ext.table.openSlot(me.nextFd)
+      const fd = me.ext.table.free()
       if (fd < 0) return 33
-      me.nextFd = fd + 1
       const now = PagedFile.over(opened.content, pageStore)
       const held = opened.writable && opened.control === undefined ? openContent(full, trunc ? undefined : () => now) : undefined
       if (trunc) held?.truncate(0)
@@ -3631,15 +3679,14 @@ function buildQuantumWasiHost(init: {
       if (!ROOT_DIRS.has(full)) return creat ? 69 : 44
       if (creat && exclusive) return 20
       if (creat || trunc) return 31 // EISDIR
-      const fd = me.ext.table.openSlot(me.nextFd)
+      const fd = me.ext.table.free()
       if (fd < 0) return 33
-      me.nextFd = fd + 1
       me.ext.table.files.set(fd, { kind: 'dir', path: full, ...seen, data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     }
     if (!allowed(full)) return ERRNO_NOTCAPABLE
-    const fd = me.ext.table.openSlot(me.nextFd)
+    const fd = me.ext.table.free()
     if (fd < 0) return 33
     const existing = stat(sub)
     if (existing === null && (!creat || directory)) return 44 // ENOENT
@@ -3660,7 +3707,6 @@ function buildQuantumWasiHost(init: {
       deleted.delete(sub)
       if (existing === null && mode !== undefined) setMode(full, mode)
     }
-    me.nextFd = fd + 1
     me.ext.table.files.set(fd, { kind, path: full, ...seen, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && sealed === 0 && opensToWrite(rights), ...(!opensToRead(rights) && { writeOnly: true }), append, dirty })
     dv().setUint32(outFdPtr >>> 0, fd, true)
     return 0
@@ -3972,7 +4018,7 @@ function buildQuantumWasiHost(init: {
     fd_filestat_get: fdStat,
     path_open: (dirFd: number, lookup: number, pathPtr: number, pathLen: number, oflags: number, rights: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
       const rc = pathOpen(dirFd, lookup, pathPtr, pathLen, oflags, rights, fdflags, outFdPtr)
-      if (rc === 0) me.ext.made(me.nextFd - 1, fdflags)
+      if (rc === 0) me.ext.made(dv().getUint32(outFdPtr >>> 0, true), fdflags)
       return rc
     },
     path_filestat_get: pathStat,
@@ -3984,16 +4030,16 @@ function buildQuantumWasiHost(init: {
       if (chronologFs !== null && ChronologFs.split(full) !== null) return chronologFs.stat(full) === null ? 44 : 28
       const sub = stripMnt(full)
       const inTmp = tmpSub(full)
+      if (isProc(full)) {
+        const says = procFs.says(full)
+        return says === null ? kindOf(full) === null ? 44 : 28 : saysLink(says, bufPtr, bufLen, outPtr)
+      }
       if (sub === null && inTmp === null) return full === '/' ? 28 : 44
       if (inTmp === null && !allowed(full)) return ERRNO_NOTCAPABLE
       const entry = inTmp !== null ? tmpStat(inTmp) : stat(sub!)
       if (entry === null) return 44
       if (entry.kind !== 'symlink' || entry.target === undefined) return 28 // EINVAL: not a link
-      const target = new TextEncoder().encode(entry.target)
-      const n = Math.min(target.byteLength, bufLen >>> 0)
-      u8().set(target.subarray(0, n), bufPtr >>> 0)
-      dv().setUint32(outPtr >>> 0, n, true)
-      return 0
+      return saysLink(entry.target, bufPtr, bufLen, outPtr)
     },
     path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       const full = placeOf(resolveName(dirFd, pathPtr, pathLen, false, full => full), 'make'), mode = madeWith(me.ext.table.umask, 0o777)
@@ -4205,7 +4251,7 @@ function buildQuantumWasiHost(init: {
       const pkg = packaged(path)
       const inTmp = tmpSub(path)
       const inChronolog = chronologFs !== null && ChronologFs.split(path) !== null
-      if (pkg === null && inTmp === null && !inChronolog && !allowed(path)) return ERRNO_NOTCAPABLE
+      if (pkg === null && inTmp === null && !inChronolog && !isProc(path) && !allowed(path)) return ERRNO_NOTCAPABLE
       if (entry.kind !== 'dir' && entry.kind !== 'preopen') return 54
       if (cookie < 0n) return 28
       if (name === undefined) return 44
@@ -4222,6 +4268,10 @@ function buildQuantumWasiHost(init: {
         const listed = init.packages.list(pkg)
         if (listed === null) return 44
         for (const item of listed) items.set(item.name, { kind: item.kind, path: item.name, ino: item.ino })
+      } else if (isProc(path)) {
+        const listed = procFs.readdir(path)
+        if (listed === null) return 44
+        for (const { name, kind, ino } of listed) items.set(name, { kind, path: name, ino })
       } else if (inChronolog) {
         const listed = chronologFs.readdir(path)
         if (listed === null) return 44
@@ -4233,7 +4283,7 @@ function buildQuantumWasiHost(init: {
         for (const { name, ...item } of net.devicesIn(path, 0)) items.set(name, item)
       } else if (sub === null) {
         const dirs = [
-          ...SYSTEM_DIRS, { name: 'dev', ino: DEV_DIR_INO }, { name: 'mnt', ino: 1 }, ...(pkgMounted ? [{ name: 'pkg', ino: 3 }] : []), { name: 'tmp', ino: TMP_ROOT_INO },
+          ...SYSTEM_DIRS, { name: 'dev', ino: DEV_DIR_INO }, { name: 'mnt', ino: 1 }, { name: 'proc', ino: 1 }, ...(pkgMounted ? [{ name: 'pkg', ino: 3 }] : []), { name: 'tmp', ino: TMP_ROOT_INO },
         ].map(dir => ({ ...dir, kind: 'dir' as const }))
         // By name, as a one-shot run lists them
         for (const { name, kind, ino } of [...dirs, ...chronologFs?.rootEntries() ?? []].sort((a, b) => a.name < b.name ? -1 : 1)) items.set(name, { kind, path: '/', ino })
@@ -4726,7 +4776,6 @@ function buildQuantumWasiHost(init: {
       if (typeof pid === 'string') return pid === 'EAGAIN' ? 6 : 48
       const child = addProcess(pid, from.launch, from.ext.table.forked(pid, from.tid), from.view)
       child.ext.adopt(from.ext)
-      child.nextFd = from.nextFd
       child.keepResult = from.keepResult
       child.lastOut = from.lastOut
       child.asksSignals = from.asksSignals
@@ -4746,7 +4795,7 @@ function buildQuantumWasiHost(init: {
       schedule.holds(pid, 0)
       schedule.alone(pid)
       const proc = addProcess(pid, launch, table, was.view)
-      Object.assign(proc, { nextFd: was.nextFd, rngCounter: was.rngCounter, replaced: true })
+      Object.assign(proc, { rngCounter: was.rngCounter, replaced: true })
       me = proc
       for (const file of new Set(was.ext.table.files.values())) if (!kept.has(file)) net.dropped(file)
       signals.look(pid)
@@ -4822,7 +4871,7 @@ function buildQuantumWasiHost(init: {
           return Object.keys(has).length === 0 ? [] : [{ tid, ...has }]
         })
         return {
-          pid: p.pid, ...(parent === 0 ? {} : { parent }), name: p.name, fds, nextFd: p.nextFd,
+          pid: p.pid, ...(parent === 0 ? {} : { parent }), name: p.name, fds,
           ...(p.ext.table.plain ? {} : { ext: p.ext.snapshot(save) }),
           ...(p.rngCounter > 0 ? { rng: p.rngCounter } : {}), ...stored(known.get(p.pid) ?? newThread()), ...(threads.length > 0 ? { threads } : {}),
           ...(p.asksSignals ? { asksSignals: true as const } : {}),
@@ -4845,6 +4894,7 @@ function buildQuantumWasiHost(init: {
         ...(several || result === undefined ? {} : { httpResultBase64: result }),
         args: init.state.args,
         env: init.state.env,
+        ...(bootId === undefined ? {} : { bootId }),
         rngCounter: several ? 0 : one!.rng ?? 0,
         inbox: [...inbox],
         overlayFiles,
@@ -4854,7 +4904,7 @@ function buildQuantumWasiHost(init: {
         ...(treeRoot === null && flushedPaths.size > 0 ? { flushedPaths: [...flushedPaths].sort() } : {}),
         ...(treeRoot === null && overlayDirs.size > 0 ? { overlayDirs: [...overlayDirs].sort() } : {}),
         ...(treeRoot === null && symlinks.size > 0 ? { symlinks: Object.fromEntries([...symlinks].sort(([a], [b]) => (a < b ? -1 : 1))) } : {}),
-        ...(several ? { openFds } : openFds.length > 0 || extUsed ? { openFds, nextFd: one!.nextFd } : {}),
+        ...(several ? { openFds } : openFds.length > 0 || extUsed ? { openFds } : {}),
         ...(extUsed && !several ? { ext: one!.ext ?? { handles: [], mappings: [] }, aliases } : {}),
         ...(seen.length > 0 ? { views: seen.map(view => view.text()) } : {}),
         ...(net.endpoints.size > 0 ? { endpoints } : {}),
@@ -6133,6 +6183,10 @@ async function runStep(
       schedule,
       job: baseState.job,
       commands: options.isCommand,
+      launchOf(pid) {
+        const hash = parseCasRef(nodes.get(pid)!.ref), node = cas.getSyncView(hash, readPart)
+        return node === null ? missingInTree(hash)(hash) : launchIn(JSON.parse(decodeUtf8(node.bytes)) as StoredProcess)
+      },
       programFile: options.programFile,
       programRefOf: name => options.programOf(name)?.programRef,
       vfs,
@@ -6221,7 +6275,7 @@ async function runStep(
     if (saved.format !== WASM_PROCESS_FORMAT || !CAS_REF_RE.test(saved.program)) invalid()
     // The first process has its launch from the job, unless another program has taken its place
     const own = pid === 1 && saved.replaced !== true
-    if (!own) host!.launch(pid, { args: saved.args, env: saved.env })
+    if (!own) host!.launch(pid, launchIn(saved))
     const { of } = saved
     if (of !== undefined && !isPackagedProgram(of)) invalid()
     const its = saved.program === programRef ? program : of === undefined ? await readContinuationProgram(cas, saved.program, readPart, true) : await again(saved.program, of)
@@ -6236,7 +6290,7 @@ async function runStep(
     const { pid, start: { source, base } } = proc, { image, links, ...memory } = await proc.save(), launch = host!.launchOf(pid)
     const node: StoredProcess = {
       format: WASM_PROCESS_FORMAT, program: source.ref, ...(source.of === undefined ? {} : { of: source.of }),
-      ...(pid === 1 && !host!.replaced(1) ? { args: [], env: {} } : { args: launch.args, env: launch.env }),
+      ...(pid === 1 && !host!.replaced(1) ? { args: [], env: {} } : { args: launch.args, env: launch.env, ...(launch.exe === undefined ? {} : { exe: launch.exe }) }),
       ...(pid === 1 && host!.replaced(1) ? { replaced: true as const } : {}),
       ...(base > 0n ? { base: base.toString() } : {}), ...storeImage(image),
     }

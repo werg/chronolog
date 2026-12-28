@@ -131,7 +131,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(fs.stat(`/sys/cas/${secret.hash}`)).toBeNull()
   })
 
-  it('has in /proc the processes that the OS lists, and reads nothing of them for any other name', () => {
+  it('has in /sys/procs the processes that the OS lists, and reads nothing of them for any other name', () => {
     const asked: string[] = [], game = { pid: 'life-1', argv: ['life', '--seats', '4'], stdout: 'hi\n', status: 'waiting' }
     const fs = new ChronologFs({
       cas: createMemoryCas(), partition: 'public', timeMs: 1_700_000_000_000, queriesLog: true, osTopic: 'os/desktop',
@@ -145,12 +145,12 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
       canWrite: () => false, stageWrites: () => 0, charge: () => {}, isAdmittedCas: () => false,
     })
     const text = (path: string): string => decodeUtf8(fs.stat(path)!.bytes!)
-    expect([fs.stat('/proc/meminfo'), fs.stat('/proc/cpuinfo'), fs.stat('/proc/1234567/maps'), fs.stat('/proc/self')?.kind, asked]).toEqual([null, null, null, 'dir', []])
-    expect(fs.readdir('/proc')!.map(entry => entry.name)).toEqual(['self', '1234567'])
+    expect([fs.stat('/proc/self'), fs.stat('/sys/procs/self'), fs.stat('/sys/procs/1234567/maps'), fs.stat('/sys/procs')?.kind, asked]).toEqual([null, null, null, 'dir', []])
+    expect(fs.readdir('/sys/procs')!.map(entry => entry.name)).toEqual(['1234567'])
     expect(asked).toEqual(['$topics', 'os/desktop processes'])
-    expect([text('/proc/1234567/cmdline'), text('/proc/1234567/stdout')]).toEqual(['life\0--seats\x004\0', 'hi\n'])
-    expect(JSON.parse(text('/proc/1234567/status.json'))).toEqual({ topic: 'proc-tree/life-1', ...game })
-    expect([fs.stat('/proc/life-1'), fs.stat('/proc/7'), fs.readdir('/proc/7')]).toEqual([null, null, null])
+    expect([text('/sys/procs/1234567/cmdline'), text('/sys/procs/1234567/stdout')]).toEqual(['life\0--seats\x004\0', 'hi\n'])
+    expect(JSON.parse(text('/sys/procs/1234567/status.json'))).toEqual({ topic: 'proc-tree/life-1', ...game })
+    expect([fs.stat('/sys/procs/life-1'), fs.stat('/sys/procs/7'), fs.readdir('/sys/procs/7')]).toEqual([null, null, null])
     // The list once, and of the trees only that of the process whose file it is
     expect(asked.slice(2)).toEqual(Array<string>(3).fill('proc-tree/life-1 get'))
   })
