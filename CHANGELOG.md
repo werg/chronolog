@@ -8,9 +8,23 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
-- A program's start reads what its packages say once while the store holds them. It decoded them again at each start, 1.2 MB of CBOR for every command of an OS.
+### On-log modules
+
+## [0.13.0] - 2026-12-28
+
+### Outer shell
+
 - **Breaking: rights.wasm is another.** Under a quorum, a person takes back their own keyring at once, and a keyring takes itself back: it counts as its person, so that is no voice taken. A new keyring that owns still takes the quorum.
 - A `wasmModule` that isn't this version's build of QuickJS is a host fault that says so. Reducers waited for it for ever.
+- A wait at an epoll that watches an eventfd reports the other descriptors again. It lost their events, so a program with an event loop never heard of what arrived on a pipe or a socket.
+- **Breaking: one Rust version of what prepares and schedules a program.** The lowering of exceptions and threads, the fuel meter, the pausing of jobs and whose turn it is are one module that the runtime and the proofs share, `@chronolog/materializer/wasm-passes.wasm`. Who serves the package's files one by one serves this one too.
+- **Breaking: a call that moves no byte costs a job what it costs a one-shot run**, so fuel of jobs differs from before.
+- **Breaking: the word of a proof that says where a frame lies is divided anew** ([WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md)). A run can load 510 libraries (was 30), of which a folded proof still has places for 32 modules, and it has a proof with some 4,000 processes and threads at most; one with more is refused by name. A folded proof has a new place for modules of up to 2,752,000 lines, as two of numpy's large ones are. No proof of a numpy run has been made yet. Proofs of 0.12.0 are not taken.
+- **Proofs of steps of a job with files and libraries, and one proof for a chain of them** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)). The checker takes them; no shipped prover makes them yet.
+- `checkWasmNative(asked)` says whether a session's prover has a proof of a run, without making it.
+- **Breaking: `zk verify` takes proofs of runs with the system, of several modules, and of lists of runs.** It was refusing them all. Each module's root costs the caller 20 M fuel. A module too large for the verifier still can't be checked from inside.
+- `@chronolog/materializer/native-prover` is in the published package; 0.12.0 didn't have it.
+- A program's start reads what its packages say once while the store holds them. It decoded them again at each start, 1.2 MB of CBOR for every command of an OS.
 
 ### On-log modules
 
