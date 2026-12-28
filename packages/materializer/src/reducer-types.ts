@@ -53,6 +53,10 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly intent?: string
   readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
   /**
+   * What the topics above this one say to the write, the highest first: those whose program has `config.phases` with `admit` in it and gave something (`given` in its result).
+   */
+  readonly above?: readonly { readonly topic: string; readonly given: ReducerJsonValue }[]
+  /**
    * Rows of other logs that the write shows (docs/SHOWN.md), checked before the command runs: each `root` is what `by` says, and the rows stand under it. `of` is the
    * name of a source of this domain, `[log, domain]` for one that introduced itself, or null: then `by` is null too, and only `root` says what it is.
    * Bytes are lowercase hex. A row that is `taken` was taken by nobody before.

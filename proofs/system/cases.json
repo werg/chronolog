@@ -15223,7 +15223,7 @@
    "answers": [],
    "users": []
   },
-  "run": "0f8e3d0283580beb8119a8d881af1831552cc0ae64d6b346e46414a81a9820ea",
+  "run": "3baeeb3f6084da43c6fcddb97f0d2e6f6d22fd062b0e776fd0d7a9a626d34601",
   "leaves": [
    "053b50ebfa0aaa71c21e29099ba72a422de73eff2c397a723466a42593bfdc1e",
    "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
@@ -15234,18 +15234,18 @@
    "e6e170b81365c4a65e10137167731e3598e6b995ef3ba8ffe8c1c92d0bed9e5e",
    "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
    "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
-   "18f65bd6fcc59519f22a5e278156a2ef808a793c6be16c2f743b260c68b1c73b",
+   "5b8a0e4405bc71098fe2b3a2e0d1998e624eacc50f5e520faa8ced37614a9f95",
    "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
    "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
    "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
    "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
-   "f994bb0e819d3ef5eddf57e62e94e26466178e6f72217a1b2c3cac06bde451f2",
+   "f3d3ba1a038da2dd1773a0c0c073360e702f1fa62cc88c2c5c05447b604a3f20",
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
-  "hidden": "46d87ab24e700ac8074f6721ad237502a5a894820ba5024152eed8b46118efcc",
+  "hidden": "969d1f0e5f61bc0fe3bb9f3290108e8ed08e25a139b1f25c7119846933717f42",
   "output": {
    "exitCode": 0,
-   "stdout": "0 bin 3 22 dev 3 20 mnt 3 1 nix 3 23 pkg 3 3 tmp 3 2 usr 3 21 \n0 3 0 22 \n0 files 4 314673755203087 tool 4 435846052174056 two 4 466158756663812 \n0 4 212 412580940148936 \n0 4 10 286954526836636 \n44 \n44 \n44 \n0 bin 3 22 include 3 24 lib 3 25 share 3 26 \n0 deep 3 428539634829411 more 4 304824544293358 note 4 371870621540064 \n0 a note\n\n0 more\n\n0 own.txt 4 317282435290893 \n0 the library's\n\n44 \n0 h.h 4 286954526836636 \n44 \n44 \n0 4 4320008 397885019719178 \n0 the last\n0 data 4 397885019719178 include 3 449542083403024 share 3 291597897335476 \n"
+   "stdout": "0 bin 3 22 dev 3 20 mnt 3 1 nix 3 23 pkg 3 3 proc 3 1 tmp 3 2 usr 3 21 \n0 3 0 22 \n0 files 4 314673755203087 tool 4 435846052174056 two 4 466158756663812 \n0 4 212 412580940148936 \n0 4 10 286954526836636 \n44 \n44 \n44 \n0 bin 3 22 include 3 24 lib 3 25 share 3 26 \n0 deep 3 428539634829411 more 4 304824544293358 note 4 371870621540064 \n0 a note\n\n0 more\n\n0 own.txt 4 317282435290893 \n0 the library's\n\n44 \n0 h.h 4 286954526836636 \n44 \n44 \n0 4 4320008 397885019719178 \n0 the last\n0 data 4 397885019719178 include 3 449542083403024 share 3 291597897335476 \n"
   }
  },
  {
@@ -20883,7 +20883,7 @@
    ],
    "users": []
   },
-  "run": "ca0837bf1252ce3dece3a186b8d71386bc78285508bd01b8d6393461e5418786",
+  "run": "e826c59af392dc35b6f38dbbf6eaf3457979caade4823232e8c13d675214e31a",
   "leaves": [
    "f464517c0e04577a6a8a4993067d14df17ce18221e9db4f08ae5b390b97848cb",
    "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
@@ -20894,17 +20894,17 @@
    "c58bd11b65ace2f174ce8224aa3883cfdcca51744a48a155f7010a7ff508bbcd",
    "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
    "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
-   "72798cd9c58b589abe5abdd248983ed6fb0c7dd5e7e954b09c001a79000fa2e4",
+   "189168158f20e3cd67a6260fed205901da333c2ec95d12df4482d062703f2f01",
    "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
    "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
    "1a9c0b61625f0b620f3f66ce730331e283ab76c45ca9cb46a61a15f0882958c6",
    "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
-   "60cb53c58f9ce48b05b2bf2f2e9ef4e0df623d55ebd8dbce25cbbb2dce6cb711",
+   "91b3ef790d6f8912a8cc0de82536ce4e85cf73691a69a9fa6371a5b5556a7bae",
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
-  "hidden": "e519e890f52973db65e5fe1843b2633f9665a9ebffa93c5dca01fc80eaa64c88",
+  "hidden": "2cb354ece6c2134f3eeca666e1d7b8f040125e86bcff5c05807f6816693abf80",
   "output": {
-   "stdout": "d      0 1765584000000 db\nd      0 0 dev\nd      0 0 mnt\nd      0 0 pkg\nd      0 1765584000000 proc\nd      0 1765584000000 src\nd      0 1765584000000 sys\nd      0 1765584000000 tmp\nd      0 1765584000000 www\n"
+   "stdout": "d      0 1765584000000 db\nd      0 0 dev\nd      0 0 mnt\nd      0 0 pkg\nd      0 1765584000000 src\nd      0 1765584000000 sys\nd      0 1765584000000 tmp\nd      0 1765584000000 www\n"
   }
  },
  {
@@ -23002,6 +23002,14 @@
      "answerJson": "{\"value\":[\"source\",\"db\",\"os/desktop\",\"os\",\"db/notes\"]}"
     },
     {
+     "key": "[\"db\",{\"arguments\":{},\"query\":\"schema\"}]",
+     "answerJson": "{\"value\":{\"dbRoot\":\"cas:sha256-6f8b32ee1c06e5aea3fff90edd1f9ee9f255c346f3862cc47b0015668cb636c7\",\"objects\":[{\"name\":\"t\",\"sql\":\" CREATE TABLE t(a, b) \"},{\"name\":\"_rls_t\",\"sql\":\"hidden\"},{\"name\":\"i\",\"sql\":\"CREATE INDEX i ON t(a);\"}],\"policies\":{},\"schemaVersion\":3,\"tables\":[{\"name\":\"t\"}]}}"
+    },
+    {
+     "key": "[\"db/notes\",{\"arguments\":{},\"query\":\"schema\"}]",
+     "answerJson": "{\"error\":\"not_found\"}"
+    },
+    {
      "key": "[\"os\",null]",
      "answerJson": "{\"value\":{\"apps\":[],\"n\":{}}}"
     },
@@ -23020,7 +23028,7 @@
    ],
    "users": []
   },
-  "run": "2ff3fd94e1fc5ac831fbab432f9d82f497dc52601c06a55829ed531955d917d9",
+  "run": "873413a2affb4dd4d8db3441ed30251aa3be3594cd0c4ecc242edca4d4a4f930",
   "leaves": [
    "f464517c0e04577a6a8a4993067d14df17ce18221e9db4f08ae5b390b97848cb",
    "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
@@ -23031,17 +23039,17 @@
    "c58bd11b65ace2f174ce8224aa3883cfdcca51744a48a155f7010a7ff508bbcd",
    "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
    "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
-   "bd4792b7269c4b1f0be8e9de51d7c0d6aeede4106ac8f7398040eb6f178898c6",
+   "5ba1c323bdc72b79989b78e7cc072f7582788e36a48e324ba42a3f256ee13aad",
    "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
    "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
-   "fa4e96ccd5a56289653d7204a2334ebb9a4850cf074f1f92fcb72d9f3d563684",
+   "7f2267806d9660a6975ca56a02431d7362c4ae23dc2bda315c8a185bceddbf11",
    "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
-   "a24eaf16f37a13522417e26e6e6718063dcc53e84f325848b95341b0b19d00fe",
+   "9f15eeb6ee8709b506e7059832be9797c36325e679bf525c5c69cf253e26a5c7",
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
-  "hidden": "21e09be3675daf2cb46e6e08e4fdf236311c54be8f0e80cb4ea4895fb9036fca",
+  "hidden": "58a8d8192f81b419474099a457d01d211ed0e6ea9372c078f981a402b5395ac4",
   "output": {
-   "stdout": "d      0 1765584000000 cas\nd      0 1765584000000 log\nd      0 1765584000000 topics\n[\n  \"db\",\n  \"db/notes\",\n  \"os\",\n  \"os/desktop\",\n  \"source\"\n]\n{\n  \"apps\": [],\n  \"n\": {}\n}\n\"up\"\nd      0 1765584000000 db\n-      5 1765584000000 db.json\nd      0 1765584000000 os\n-     28 1765584000000 os.json\nd      0 1765584000000 source\n-      5 1765584000000 source.json\n-      0 1765584000000 ctl\nd      0 1765584000000 desktop\n-      5 1765584000000 desktop.json\n-     28 1765584000000 state.json\n/sys/topics/no.json: No such file or directory (os error 44)\n"
+   "stdout": "d      0 1765584000000 cas\n-    122 1765584000000 info.json\nd      0 1765584000000 log\nd      0 1765584000000 procs\nd      0 1765584000000 topics\n[\n  \"db\",\n  \"db/notes\",\n  \"os\",\n  \"os/desktop\",\n  \"source\"\n]\n{\n  \"apps\": [],\n  \"n\": {}\n}\n\"up\"\nd      0 1765584000000 db\n-      5 1765584000000 db.json\nd      0 1765584000000 os\n-     28 1765584000000 os.json\nd      0 1765584000000 source\n-      5 1765584000000 source.json\n-      0 1765584000000 ctl\nd      0 1765584000000 desktop\n-      5 1765584000000 desktop.json\n-     28 1765584000000 state.json\n/sys/topics/no.json: No such file or directory (os error 44)\n"
   }
  },
  {
@@ -24425,7 +24433,7 @@
    "args": [
     "tool",
     "ls",
-    "/proc"
+    "/sys/procs"
    ]
   },
   "input": {
@@ -24434,7 +24442,7 @@
    "args": [
     "tool",
     "ls",
-    "/proc"
+    "/sys/procs"
    ],
    "env": {},
    "stdinBase64": "",
@@ -24465,26 +24473,26 @@
    "answers": [],
    "users": []
   },
-  "run": "68286d08d3f74ea24e58273c015b15ea7cc4ab7cac8a96e34f91e6680eb3b65b",
+  "run": "fb8394ce73388d11f815fb91b520d425d1809a1445d7d926fd710ece3159a7ad",
   "leaves": [
    "f464517c0e04577a6a8a4993067d14df17ce18221e9db4f08ae5b390b97848cb",
    "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
-   "6ee5c46432697f376033ee8ef81e7756b5572a4a953574dfb4ff85206defde2f",
+   "4bfc53d3306f850fcadc61bc1b378e7627c61f18eccde9ad7c40f873a990182d",
    "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
    "d1fdce8301a3bc8ba2016be9bf276307734ba31b6c552352fff21d92cf34091a",
    "1d01bbf4ac6091efa821d9e8a6499350e2afa3182b0be9c5f702b74bf44ca7c4",
    "c58bd11b65ace2f174ce8224aa3883cfdcca51744a48a155f7010a7ff508bbcd",
    "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
    "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
-   "23c7c353ff7d1e475bc123f9fc688bfab2c7e0445da1762947aba9ae004dcf66",
+   "f3cad6683709df5890ab7362daa9780906efa11f67d21b8027debed8c493fbbf",
    "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
    "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
    "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
    "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
-   "28e68996944eb93579e62b2ed79334e8e7ef2734fedc65fda9c7a9319d6ce798",
+   "07b3e34a5c6d93f9cbb64f0c3ac1c7b3a54ff8d25dc3c4c2ceda215060344a08",
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
-  "hidden": "e28907fe29e8c537d96b0fc3ff512e09230d8e84a4049b0a3d98002e3a7a8101",
+  "hidden": "cf814126308ce4cfbf9c5b039ef227ce16aac7c24d986c81a1543426691f7947",
   "refused": "the log as files (/proc)"
  },
  {

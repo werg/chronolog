@@ -235,7 +235,7 @@ Such a run is refused by name, and never proved differently. What the prover its
 - **With `processes`:** `chronolog_proc.spawn`, a start
   of a program that cannot start, a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. Each page that
   is written counts as a new one, so 16,000 writes to one file may be too many.
-- **`/proc`**, of [the log as files](../proofs/system/README.md#the-log-as-files).
+- **`/proc`**, and of [the log as files](../proofs/system/README.md#the-log-as-files) `/sys/procs` and `/sys/info.json`.
 - **Libraries.** A run in which a library is refused for what it holds, but for one that waits or wakes by itself
   (`refused (WASM_MODULE_REJECTED:side_atomic_wait)`), or in which one takes a function for one of another type: the runtime may load such a library, or say something else in `dlerror`. Nor
   one in which a constructor waits or starts a process, asks for its children while another process or thread could run, or calls deeper than 504 units,

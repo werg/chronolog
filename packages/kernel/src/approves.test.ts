@@ -1,12 +1,14 @@
+import { openRules } from './log-rules.fixture.js'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { describe, expect, it } from 'vitest'
-import { DomainFoldEngine, type AuthorityOracle, type DomainProgram, type FoldRow } from './domain-fold.js'
+import { DomainFoldEngine, type DomainProgram, type FoldRow } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 import { entryBy } from './entry.fixture.js'
 import { readEntry, signDrafts, type LogEntry } from './log-entry.js'
 
 const LOG = 'a1'.repeat(32), OTHER = 'a2'.repeat(32), PLAIN = 'b1'.repeat(32), ASKS = 'b2'.repeat(32), seed = new Uint8Array(32).fill(7)
-const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }) }
+const authority: LogRules = openRules()
 /** Counts its commands. `send` sends one to `asks`. */
 const counts = (hash: string, calls: string[], more: Partial<DomainProgram> = {}): DomainProgram => ({
   hash, ...more,
@@ -20,7 +22,7 @@ function device() {
   e.registerProgram(counts(PLAIN, calls)); e.registerProgram(counts(ASKS, calls, { approves: true, takesFrom: ['plain'], instanceCommands: ['add'] }))
   e.bindInitial('plain', PLAIN, {}); e.bindInitial('asks', ASKS, {}); e.bindTemplate('each/*', ASKS)
   let at = 1_000
-  const fold = async (...entries: LogEntry[]) => (await e.fold(entries.map((entry): FoldRow => ({ entry, authority, authorityPosition: entry.head.at! })))).map(o => o.reason ?? o.status)
+  const fold = async (...entries: LogEntry[]) => (await e.fold(entries.map((entry): FoldRow => ({ entry, rules: authority })))).map(o => o.reason ?? o.status)
   const says = (approved: boolean, ...of: [string, string][]) => entryBy(seed, at++, { log: LOG, approved, commands: of.map(([topic, command]) => ({ topic, command, input: {} })) })
   return { e, calls, fold, says }
 }

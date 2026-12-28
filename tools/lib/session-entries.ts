@@ -17,16 +17,21 @@ export const pureExternals: string[] = [
 ]
 
 // `./live-view` is for pages that show a session of their own and need nothing else of `./browser`,
-// `./passkey` for any page, also one without a log, `./approval` for one that asks its owner, and `./approval-window` is the window they see.
-const browserThreadNames = new Set(['browser', 'live-view', 'passkey', 'approval', 'approval-window'])
+// `./rtc-connections` is what `./browser` loads when it serves connections, `./passkey` for any page, also one without a log, `./approval` for one that asks its owner, and `./approval-window` is the window they see.
+const browserThreadNames = new Set(['browser', 'live-view', 'rtc-connections', 'passkey', 'approval', 'approval-window'])
 
-/** `./browser` takes the live view from `./live-view`'s file: a page that uses both holds it once. */
-export const LIVE_VIEW = './live-view.mjs'
-const liveViewFile: Plugin = {
-  name: 'live-view-file',
+/**
+ * What `./browser`, which is one file, takes from files of their own: the live view, which a page that uses both entries holds once,
+ * and the connections, which a tab needs only after its first script.
+ */
+export const BESIDE_BROWSER: readonly string[] = ['./live-view.mjs', './rtc-connections.mjs']
+const besideBrowser: Plugin = {
+  name: 'beside-browser',
   setup(b) {
-    b.onResolve({ filter: /^\.\/live-view\.js$/ }, args =>
-      (args.kind === 'entry-point' ? undefined : { path: LIVE_VIEW, external: true, sideEffects: false }))
+    b.onResolve({ filter: /^\.\/[\w-]+\.js$/ }, ({ kind, path }) => {
+      const file = path.replace(/\.js$/u, '.mjs')
+      return kind === 'entry-point' || !BESIDE_BROWSER.includes(file) ? undefined : { path: file, external: true, sideEffects: false }
+    })
   },
 }
 
@@ -96,7 +101,7 @@ export async function bundlePortableEntries(
     external: pureExternals,
     outExtension: { '.js': '.mjs' },
     chunkNames: browserThread ? 'chunks/browser-[name]-[hash]' : 'chunks/[name]-[hash]',
-    plugins: browserThread ? [liveViewFile, lazyWasm] : [lazyWasm],
+    plugins: browserThread ? [besideBrowser, lazyWasm] : [lazyWasm],
   })
   const [bundled, browserBundled] = await Promise.all([bundle(false), bundle(true)])
   return { bundled, browserBundled }

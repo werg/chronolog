@@ -54,6 +54,7 @@ const CALLS = `
   (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_filestat_get" (func $filestat (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_filestat_get" (func $path_stat (param i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_readlink" (func $readlink (param i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
@@ -178,8 +179,8 @@ export function program(body: string, extra = '', imports = ''): Uint8Array {
     at += chars.length
     return `(i32.const ${from}) (i32.const ${chars.length})`
   })
-  const main = texts(body), functions = texts(FUNCTIONS)
-  return wat(`(module ${CALLS} ${imports} (memory (export "memory") 2) ${data.join('\n')} ${extra} ${functions}
+  const main = texts(body), functions = texts(FUNCTIONS), more = texts(extra)
+  return wat(`(module ${CALLS} ${imports} (memory (export "memory") 2) ${data.join('\n')} ${more} ${functions}
     (func (export "_start") (local $pid i32) (local $m i32) (local $s i32) (local $n i32) ${main}))`)
 }
 

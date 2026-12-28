@@ -274,6 +274,10 @@ declare module 'chronolog/reducer' {
     readonly logId?: string
     readonly visibility?: 'public' | 'encrypted'
     readonly updateIndex?: number
+    /**
+     * What the topics above this one say to the write, the highest first: those whose program has `config.phases` with `admit` in it and gave something (`given` in its result).
+     */
+    readonly above?: readonly { readonly topic: string; readonly given: unknown }[]
   }
   export interface ReducerContext<TConfig = unknown> {
     readonly logId: string | null

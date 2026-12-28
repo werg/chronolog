@@ -367,7 +367,7 @@ it('syncs what is open, and answers EBADF for what is not', async () => {
   }
 })
 
-it('answers for /proc where the OS and its process table are topics nothing was written to', async () => {
+it('answers for /sys/procs where the OS and its process table are topics nothing was written to', async () => {
   const d = await device()
   const look = async (path: string, topics: Record<string, unknown>) => {
     const wasm = program([['open', path]])
@@ -375,10 +375,10 @@ it('answers for /proc where the OS and its process table are topics nothing was 
     return ((await d.table(fn)({}, { topics, imports: {} } as never, { CHRONOLOG_OS_TOPIC: 'os' })).known.output as { stdout: string }).stdout
   }
   const listed = [{ number: 7, topic: 'procs', pid: 'x' }]
-  expect(await look('proc/self/exe', { os: undefined, procs: undefined })).toBe('44 ')
-  expect(await look('proc/7/cmdline', { os: undefined, procs: undefined })).toBe('44 ')
-  expect(await look('proc/7/cmdline', { os: listed, procs: undefined })).toBe('44 ')
-  expect(await look('proc/7/cmdline', { os: listed, procs: { argv: ['x'] } })).toBe('00 ')
+  expect(await look('sys/info/exe', { os: undefined, procs: undefined })).toBe('44 ')
+  expect(await look('sys/procs/7/cmdline', { os: undefined, procs: undefined })).toBe('44 ')
+  expect(await look('sys/procs/7/cmdline', { os: listed, procs: undefined })).toBe('44 ')
+  expect(await look('sys/procs/7/cmdline', { os: listed, procs: { argv: ['x'] } })).toBe('00 ')
 })
 
 it('makes no second name of a file, and says so as a file system without hard links does', async () => {

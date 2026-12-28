@@ -1,6 +1,8 @@
+import { openRules } from './log-rules.fixture.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { type AuthorityOracle, type DomainProgram, DomainFoldEngine, type FoldRow, ProgramRejectedError, type ShownCheck } from './domain-fold.js'
+import { type DomainProgram, DomainFoldEngine, type FoldRow, ProgramRejectedError, type ShownCheck } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 import { entryBy } from './entry.fixture.js'
 import type { EntryDraft, LogEntry } from './log-entry.js'
 import type { ShownRows } from './shown.js'
@@ -30,8 +32,8 @@ const show = (n: number, word: boolean, more: Partial<ShownRows> = {}): ShownRow
 interface Rule { readonly rule: number | null }
 const rule = (rule: number | null = 1): Rule => ({ rule })
 
-const oracle = (may: (action: string, resource: string, who: string) => boolean = () => true): AuthorityOracle =>
-  ({ can: (who, action, resource) => may(action, resource, who), isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }) })
+const oracle = (may: (action: string, resource: string, who: string) => boolean = () => true): LogRules =>
+  openRules({ admit: ({ by }, topic) => (may('write', topic, by) ? {} : null), can: (who, action, resource) => may(action, resource, who) })
 function engine(parallel = true) {
   const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG, shown: check })
   const program: DomainProgram = { hash: PROG, parallel, reduce: async (state, command, _input, ctx) => {
@@ -51,8 +53,8 @@ function rows(facts: readonly (LogEntry | Rule)[], base = oracle(), from: number
   let now = from
   return facts.flatMap(f => {
     if ('rule' in f) { now = f.rule; return [] }
-    const at = now, authority: AuthorityOracle = { ...base, source: (domain, name) => (at === null || domain !== 'app' || name !== 'shop' ? null : { name, rule: at }) }
-    return [{ entry: f, authority, authorityPosition: 0 }]
+    const at = now, authority: LogRules = { ...base, source: name => (at === null || name !== 'shop' ? null : { name, rule: at }) }
+    return [{ entry: f, rules: authority }]
   })
 }
 const said = (outcomes: readonly { readonly topic: string; readonly status: string; readonly reason?: string }[]) => outcomes.map(o => o.reason ?? o.status)
