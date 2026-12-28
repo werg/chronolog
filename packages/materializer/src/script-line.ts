@@ -74,7 +74,7 @@ export interface ProgramFiles<Place, Program extends object> {
  * The program that a process starts by `named` with `args`, and the arguments that it gets, or an errno: `#!` and ELF files are done here (docs/WASI_PROCESSES.md, "Scripts").
  * What is wrong with a script comes before what is wrong with its interpreter, and that before their number, as on Linux.
  */
-export function programOf<Place, Program extends object>(named: string, args: readonly string[], { find, read }: ProgramFiles<Place, Program>): { readonly program: Program; readonly args: readonly string[] } | number {
+export function programOf<Place, Program extends object>(named: string, args: readonly string[], { find, read }: ProgramFiles<Place, Program>): { readonly program: Program; readonly place: Place; readonly args: readonly string[] } | number {
   for (let scripts = 0, elf = false; ; scripts++) {
     // No name at all is the directory, as Linux finds the interpreter of a file that is `#!` and no more
     const place = scripts > 0 && named === '' ? ACCES : find(named, scripts > 0)
@@ -83,7 +83,7 @@ export function programOf<Place, Program extends object>(named: string, args: re
     if (scripts > MAX_SCRIPTS) return LOOP
     const found = read(place)
     if (typeof found === 'number') return found
-    if ('program' in found) return { program: found.program, args }
+    if ('program' in found) return { program: found.program, place, args }
     elf = isElf(found.head)
     if (elf) {
       args = [ELF_LOADER, '--argv0', args[0] ?? found.path, found.path, ...args.slice(1)]

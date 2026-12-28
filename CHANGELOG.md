@@ -33,6 +33,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   `EPOLLEXCLUSIVE`, epolls in epolls). They watch all that a job has but files. A wait costs by what has changed and not by what is watched.
 - **An ELF file starts the command `/bin/ld.so`** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#scripts)), as a script starts its interpreter. A package by that name says what becomes of Linux executables.
   Without one, starting such a file stays `NOEXEC`.
+- **`/proc` is a program's own job** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#proc)), with Linux's names and texts: each process's `status`, `cmdline`, `fd`, `exe`, `maps` and more, and `meminfo`, `cpuinfo`, `uptime`, `sys/…` of the
+  job. **Breaking:** what `/proc/<number>` had of the OS's processes is in `/sys/procs/<number>`, and `/proc/self/info.json` is `/sys/info.json`.
+- A long-running program's new descriptor gets the lowest free number, as in a one-shot run: `close(0)` and `open` give 0.
 
 ### On-log modules
 
