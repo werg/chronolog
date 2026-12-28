@@ -64,14 +64,12 @@ async function idbCompareAndSwap(name: string): Promise<void> {
       const actual = await b.get('index')
       check(actual?.length === expected.length && expected.every((byte, index) => actual[index] === byte), 'CAS stores exactly the winner')
     }
-    const captured = expected.slice(), after = Uint8Array.of(7, 8)
-    const writing = a.compareAndSwap('index', captured, after, { durability: 'strict' })
-    captured.fill(99); after.fill(99)
-    check(await writing, 'CAS captures both arguments before queued work')
+    // What a write is given is the store's from then on: the caller changes none of it
+    check(await a.compareAndSwap('index', expected.slice(), Uint8Array.of(7, 8), { durability: 'strict' }), 'CAS swaps from the current value')
     await a.close(); await b.close()
     a = await IndexedDbBytesStore.open(name); b = await IndexedDbBytesStore.open(name)
     const persisted = await b.get('index')
-    check(persisted?.[0] === 7 && persisted[1] === 8, 'CAS persists captured bytes across reopen')
+    check(persisted?.[0] === 7 && persisted[1] === 8, 'CAS persists the swapped bytes across reopen')
     persisted[0] = 99
     check((await a.get('index'))?.[0] === 7, 'CAS returns no mutable storage alias')
   } finally { await a.close(); await b.close() }

@@ -17,7 +17,7 @@ import {
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
-import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBodyAsync, isCompressedCasBody, NATIVE_POOLED_DEFLATE_MIN_BYTES, NATIVE_STREAM_MIN_BYTES, type CasCompression } from './cas-body-encoding.js'
+import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBodyAsync, isCompressedCasBody, NATIVE_STREAM_MIN_BYTES, type CasCompression } from './cas-body-encoding.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -68,15 +68,13 @@ function preparedData(prepared: PreparedCasNode): PreparedNodeData {
 export function preparedCasBytes(prepared: PreparedCasNode): Uint8Array { return preparedData(prepared).node.bytes }
 
 export interface CasOffload {
+  /** The hashes of canonical CAS node encodings, found off-thread; `items` stay the caller's. `null`: hash them here. */
+  hashNodes?(items: readonly Uint8Array[]): Promise<readonly string[] | null>
   /**
-   * Hash canonical CAS node encodings off-thread. `buffers` are the bytes hashed, at the same indices.
-   * Return `null` to fall back to the calling thread; `items` stay usable either way.
+   * `encodeCasBodyAsync` of one encoding off-thread, batched with those asked for alongside it: what is
+   * worth a batch is the offload's to say. `undefined`: not one it takes.
    */
-  hashNodes?(items: readonly Uint8Array[]): Promise<{ readonly hashes: readonly string[]; readonly buffers: readonly Uint8Array[] } | null>
-  /**
-   * Compress canonical CAS node encodings off-thread (`encodeCasBody`). Return `null` to fall back.
-   */
-  compressNodes?(items: readonly Uint8Array[], compression: CasCompression): Promise<readonly Uint8Array[] | null>
+  encode?(plain: Uint8Array, compression: CasCompression): Promise<Uint8Array> | undefined
 }
 
 export interface CasOptions {
@@ -191,11 +189,9 @@ const CAS_GET_MANY_CHUNK = 128
 export const CAS_NODES_AT_ONCE = CAS_READS_AT_ONCE * CAS_GET_MANY_CHUNK
 /** Most bytes of nodes from elsewhere that are read from memory while the store takes them in (`putManyVerified` with `soon`): from there on whoever brings more waits. */
 export const CAS_ARRIVED_BYTES = 32 * 1024 * 1024
-/** Minimum total bytes for offloading a CAS hash or compression batch to a worker thread. */
-const CAS_OFFLOAD_MIN_BYTES = 32 * 1024
 
 /** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. `own`: as `hashAgainstExpected`'s. */
-async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[], own = false): Promise<void> {
+async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[], own = false, offload?: CasOffload): Promise<void> {
   const toHash: { readonly hash: string; readonly raw: Uint8Array }[] = []
   for (const item of items) {
     const known = verifiedNodes.get(item.hash)
@@ -207,9 +203,14 @@ async function assertCasHashesMatch(items: readonly { readonly hash: string; rea
     toHash.push(item)
   }
   if (toHash.length === 0) return
-  const actual = await hashEncodings(toHash.map(item => item.raw), own)
+  const raws = toHash.map(item => item.raw)
+  const away = own ? await offload?.hashNodes?.(raws).catch(() => null) : undefined
+  if (away) countHash(raws.length)
+  const actual = away ?? await hashEncodings(raws, own)
   for (let i = 0; i < toHash.length; i++) {
     if (actual[i] !== toHash[i]!.hash) throw new Error(`CAS_CORRUPT: ${toHash[i]!.hash}`)
+    // As hashing here remembers it
+    if (away) rememberVerifiedBytes(toHash[i]!.hash, raws[i]!)
   }
 }
 
@@ -649,37 +650,6 @@ export class ContentAddressedStore {
   /** Attach or clear an off-thread worker offload for CAS hashing and compression. */
   setOffload(offload: CasOffload | undefined): void { this.#offload = offload }
 
-  /** Verify a batch of stored canonical node encodings, offloading large owned batches when configured. */
-  async #verifyCasHashes(items: { readonly hash: string; raw: Uint8Array }[], own = false): Promise<void> {
-    const toHash: { readonly hash: string; raw: Uint8Array }[] = []
-    let totalBytes = 0
-    for (const item of items) {
-      const known = verifiedNodes.get(item.hash)
-      if (known !== undefined && equalBytes(known, item.raw)) {
-        verifiedNodes.delete(item.hash)
-        verifiedNodes.set(item.hash, known)
-        continue
-      }
-      toHash.push(item)
-      totalBytes += item.raw.byteLength
-    }
-    if (toHash.length === 0) return
-    if (own && this.#offload?.hashNodes !== undefined && (totalBytes >= CAS_OFFLOAD_MIN_BYTES || toHash.length >= 8)) {
-      const offloaded = await this.#offload.hashNodes(toHash.map(item => item.raw)).catch(() => null)
-      if (offloaded !== null && offloaded.hashes.length === toHash.length && offloaded.buffers.length === toHash.length) {
-        countHash(toHash.length)
-        for (let i = 0; i < toHash.length; i++) {
-          const item = toHash[i]!, raw = offloaded.buffers[i]!
-          item.raw = raw
-          if (offloaded.hashes[i] !== item.hash) throw new Error(`CAS_CORRUPT: ${item.hash}`)
-          if (raw.byteLength <= MAX_VERIFIED_NODE_BYTES) rememberVerifiedBytes(item.hash, raw)
-        }
-        return
-      }
-    }
-    await assertCasHashesMatch(toHash, own)
-  }
-
   /** Monotonic sweep epoch incremented whenever nodes are deleted by GC or `deleteNodes`. */
   get sweepEpoch(): bigint {
     return this.#sweepEpoch
@@ -915,9 +885,14 @@ export class ContentAddressedStore {
   /** The store below packs what it writes (`BytesStore.packsValues`): nodes the size of a memory's pages lie there as they are, and are compressed when they are sent. */
   get packsValues(): boolean { return this.#store.packsValues === true }
 
+  /** `encodeCasBodyAsync`, on the offload where it takes it. */
+  #encode(plain: Uint8Array): Promise<Uint8Array> {
+    return this.#offload?.encode?.(plain, this.#compression) ?? encodeCasBodyAsync(plain, this.#compression)
+  }
+
   async #encodeBody(node: WriteNode): Promise<Uint8Array> {
     return node.body !== undefined && this.#compression === 'deflate-raw' ? node.body
-      : this.#compressWrites && !(this.packsValues && node.encoded.byteLength < NATIVE_STREAM_MIN_BYTES) ? await encodeCasBodyAsync(node.encoded, this.#compression) : node.encoded
+      : this.#compressWrites && !(this.packsValues && node.encoded.byteLength < NATIVE_STREAM_MIN_BYTES) ? await this.#encode(node.encoded) : node.encoded
   }
 
   #nodeOf(entry: CacheEntry): CasNode {
@@ -1252,20 +1227,8 @@ export class ContentAddressedStore {
         // Compressed before the guard is read, so a commit's window holds no compression.
         const bodies = new Map<WriteNode, Uint8Array>()
         const toWrite = chunk.filter(node => node.force === true || !this.#persisted(node.hash, node.partition))
-        if (this.#offload?.compressNodes !== undefined && this.#compressWrites && this.#compression !== 'none') {
-          const toCompress = toWrite.filter(node => node.body === undefined && node.encoded.byteLength >= CAS_COMPRESSION_MIN_BYTES && node.encoded.byteLength < NATIVE_POOLED_DEFLATE_MIN_BYTES && !(this.packsValues && node.encoded.byteLength < NATIVE_STREAM_MIN_BYTES))
-          const compressBytes = toCompress.reduce((sum, node) => sum + node.encoded.byteLength, 0)
-          const minNodes = NATIVE_POOLED_DEFLATE_MIN_BYTES === Infinity ? 4 : 16
-          const minBytes = NATIVE_POOLED_DEFLATE_MIN_BYTES === Infinity ? CAS_OFFLOAD_MIN_BYTES : 128 * 1024
-          if (toCompress.length >= minNodes && compressBytes >= minBytes) {
-            const compressed = await this.#offload.compressNodes(toCompress.map(node => node.encoded), this.#compression).catch(() => null)
-            if (compressed !== null && compressed.length === toCompress.length) {
-              for (let i = 0; i < toCompress.length; i++) bodies.set(toCompress[i]!, compressed[i]!)
-            }
-          }
-        }
         await Promise.all(toWrite.map(async node => {
-          if (!bodies.has(node)) bodies.set(node, await this.#encodeBody(node))
+          bodies.set(node, await this.#encodeBody(node))
         }))
         const done = await this.retention.commitGuarded(async revision => {
           this.#observeRevision(revision)
@@ -2037,7 +2000,7 @@ export class ContentAddressedStore {
         return raw === null ? null : { hash, partition, raw }
       }))
       const held = read.filter(item => item !== null)
-      await this.#verifyCasHashes(held, true)
+      await assertCasHashesMatch(held, true, this.#offload)
       for (const { hash, partition, raw } of held) {
         const node = checkedNodeView(raw)
         this.#learn(hash, partition, node)
@@ -2191,12 +2154,11 @@ export class ContentAddressedStore {
       if (stored === null) continue
       const raw = await this.#readBodyAsync(stored, partition, hash)
       if (raw === null) continue
-      const checked = { hash, raw }
-      await this.#verifyCasHashes([checked], true)
+      await assertCasHashesMatch([{ hash, raw }], true, this.#offload)
       if (epoch !== this.#sweepEpoch) return this.get(hash, allowedPartition, options)
-      const node = checkedNodeView(checked.raw)
+      const node = checkedNodeView(raw)
       this.#learn(hash, partition, node)
-      if (options.cache !== false) this.#touchCache(hash, checked.raw, partition)
+      if (options.cache !== false) this.#touchCache(hash, raw, partition)
       return { bytes: copyBytes(node.bytes), links: [...node.links] }
     }
     return null
@@ -2235,7 +2197,7 @@ export class ContentAddressedStore {
     if (missingHashes.length === 0) return out
     const epoch = this.#sweepEpoch
     const partitions: readonly CasPartition[] = allowedPartition === 'any' ? ['public', 'private'] : [allowedPartition]
-    const fetched: { readonly hash: string; readonly partition: CasPartition; raw: Uint8Array }[] = []
+    const fetched: { readonly hash: string; readonly partition: CasPartition; readonly raw: Uint8Array }[] = []
     let remaining = missingHashes
     for (const partition of partitions) {
       if (remaining.length === 0) break
@@ -2250,7 +2212,7 @@ export class ContentAddressedStore {
       remaining = nextRemaining
     }
     if (fetched.length > 0) {
-      await this.#verifyCasHashes(fetched, true)
+      await assertCasHashesMatch(fetched, true, this.#offload)
       if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
       for (const { hash, partition, raw } of fetched) {
         const node = checkedNodeView(raw)
@@ -2332,7 +2294,7 @@ export class ContentAddressedStore {
     }
     if (missingIndices.length === 0) return out
     const epoch = this.#sweepEpoch
-    const fetched: { readonly hash: string; readonly partition: CasPartition; raw: Uint8Array }[] = []
+    const fetched: { readonly hash: string; readonly partition: CasPartition; readonly raw: Uint8Array }[] = []
     const byPublic = new Map<string, Uint8Array>()
     const byPrivate = new Map<string, Uint8Array>()
     for (const [from, found] of [['public', byPublic], ['private', byPrivate]] as const) {
@@ -2348,7 +2310,7 @@ export class ContentAddressedStore {
       })
     }
     if (fetched.length > 0) {
-      await this.#verifyCasHashes(fetched, true)
+      await assertCasHashesMatch(fetched, true, this.#offload)
       if (epoch !== this.#sweepEpoch) return this.#readMany(requests, asStored)
       for (const { hash, partition, raw } of fetched) {
         ;(partition === 'public' ? byPublic : byPrivate).set(hash, raw)
@@ -2437,20 +2399,6 @@ export class ContentAddressedStore {
       handed.add(bytes)
       return bytes
     }
-    // Batch off-thread compression of plain stored bodies for `packsValues` stores on `unread: true`
-    const precompressed = new Map<string, Uint8Array>()
-    if (options.unread === true && options.links !== true && this.packsValues && this.#compression !== 'none' && this.#offload?.compressNodes !== undefined) {
-      const settledRaws = await Promise.all(read.map(async hash => [hash, await (stored.get(hash)?.catch(() => null) ?? null)] as const))
-      const toPack = settledRaws.filter((entry): entry is readonly [string, Uint8Array] =>
-        entry[1] !== null && !isCompressedCasBody(entry[1]) && entry[1].byteLength >= CAS_COMPRESSION_MIN_BYTES && entry[1].byteLength < NATIVE_POOLED_DEFLATE_MIN_BYTES && entry[1].byteLength < NATIVE_STREAM_MIN_BYTES)
-      const packBytes = toPack.reduce((sum, [, raw]) => sum + raw.byteLength, 0)
-      if (toPack.length >= 4 && packBytes >= CAS_OFFLOAD_MIN_BYTES) {
-        const compressed = await this.#offload.compressNodes(toPack.map(([, raw]) => raw), this.#compression).catch(() => null)
-        if (compressed !== null && compressed.length === toPack.length) {
-          for (let i = 0; i < toPack.length; i++) precompressed.set(toPack[i]![0], compressed[i]!)
-        }
-      }
-    }
     return Promise.all(hashes.map(hash => settle(async () => {
       const raw = await stored.get(hash)
       if (options.unread === true && options.links !== true && raw != null) {
@@ -2458,7 +2406,7 @@ export class ContentAddressedStore {
         if (plainByteLength !== null) return { body: ownOut(raw), plainByteLength }
         if (!isCompressedCasBody(raw)) {
           if (this.packsValues && this.#compression !== 'none' && raw.byteLength < NATIVE_STREAM_MIN_BYTES) {
-            const body = precompressed.get(hash) ?? await encodeCasBodyAsync(raw, this.#compression)
+            const body = await this.#encode(raw)
             return { body: body === raw ? ownOut(raw) : ownOut(body), plainByteLength: raw.byteLength }
           }
           return { body: ownOut(raw), plainByteLength: raw.byteLength }
@@ -2491,13 +2439,13 @@ export class ContentAddressedStore {
     if (stored === null) {
       const held = this.#staged.get(hash) ?? this.#cache.get(hash)
       if (held === undefined || !held.partitions.has('public')) return null
-      const plain = copyBytes(held.encoded), body = this.#staged.get(hash)?.body ?? (this.#compressWrites ? await encodeCasBodyAsync(plain, this.#compression) : plain)
+      const plain = copyBytes(held.encoded), body = this.#staged.get(hash)?.body ?? (this.#compressWrites ? await this.#encode(plain) : plain)
       return body === plain || !isCompressedCasBody(body) ? plain : { plain, body: copyBytes(body) }
     }
     if (!isCompressedCasBody(stored)) {
       const raw = this.#storedRaw(hash, 'public', stored)
       if (raw === null || !this.packsValues || this.#compression === 'none' || raw.byteLength >= NATIVE_STREAM_MIN_BYTES) return raw
-      const body = await encodeCasBodyAsync(raw, this.#compression)
+      const body = await this.#encode(raw)
       return body === raw ? raw : { plain: raw, body }
     }
     const epoch = this.#sweepEpoch, plain = (await this.#readBodyAsync(stored, 'public', hash))!

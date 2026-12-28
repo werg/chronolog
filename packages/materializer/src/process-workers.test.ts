@@ -384,7 +384,7 @@ describe('processes in workers', () => {
     const expected = fresh.map(b => hashCasNode(b))
     resetPerfCounters()
     const hashed = await w.hashCas(fresh)
-    expect(hashed?.hashes).toEqual(expected)
+    expect(hashed).toEqual(expected)
     expect(perfCounters()['cas.hash.offloaded']).toBe(40)
   })
 })

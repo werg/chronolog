@@ -7,7 +7,7 @@
  * has workers, and how fast they are, shows in no result.
  */
 import { bytesToHex, hashDomainSync, instantiateWasm, perfCount } from '@chronolog/canonical'
-import { encodeCasBody, type CasCompression, type CasOffload } from '@chronolog/records'
+import { CAS_COMPRESSION_MIN_BYTES, encodeCasBody, encodeCasBodyAsync, NATIVE_POOLED_DEFLATE_MIN_BYTES, type CasCompression, type CasOffload } from '@chronolog/records'
 import { computePoolCap, type ComputeEnvironment } from '@chronolog/kernel'
 import { PROCESS_TURN_FUEL } from './process-schedule.js'
 import { copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
@@ -40,7 +40,7 @@ export type AwayMessage = { readonly used: bigint; readonly size: number } & (
 type FromWorker = AwayMessage
   | { readonly t: 'emitted'; readonly part: PausingPart | null }
   | { readonly t: 'emittedModule'; readonly id: number; readonly bytes: Uint8Array<ArrayBuffer> | null }
-  | { readonly t: 'hashedCas'; readonly id: number; readonly hashes: readonly string[]; readonly buffers: readonly Uint8Array[] }
+  | { readonly t: 'hashedCas'; readonly id: number; readonly hashes: readonly string[] }
   | { readonly t: 'compressedCas'; readonly id: number; readonly packed: Uint8Array; readonly lengths: readonly number[] }
   | { readonly t: 'ready' }
   | { readonly t: 'free' }
@@ -139,7 +139,7 @@ export interface ProcessWorkers {
   /** Emit a complete continuation module variant off-thread (Part B/C). Returns null when no worker is available. */
   emitModule(prepared: Uint8Array, variant: { readonly pages: boolean; readonly exactTrap: boolean; readonly importMemory: boolean }): Promise<Uint8Array<ArrayBuffer> | null>
   /** Hash canonical CAS node encodings off-thread with zero-copy buffer handoff. Returns null when no worker is available. */
-  hashCas(items: readonly Uint8Array[]): Promise<{ readonly hashes: readonly string[]; readonly buffers: readonly Uint8Array[] } | null>
+  hashCas(items: readonly Uint8Array[]): Promise<readonly string[] | null>
   /** Compress canonical CAS node encodings off-thread with transferable buffers. Returns null when no worker is available. */
   compressCas(items: readonly Uint8Array[], compression: CasCompression): Promise<readonly Uint8Array[] | null>
   /** A `CasOffload` adapter backed by this worker pool. */
@@ -400,7 +400,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
         )
         if (reply === null || reply.hashes.length !== items.length) return null
         perfCount('cas.hash.offloaded', items.length)
-        return { hashes: reply.hashes, buffers: items }
+        return reply.hashes
       }
       const chunk = Math.ceil(items.length / shards)
       const slices: Uint8Array[][] = []
@@ -411,7 +411,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       )))
       if (parts.some((reply, i) => reply === null || reply.hashes.length !== slices[i]!.length)) return null
       perfCount('cas.hash.offloaded', items.length)
-      return { hashes: parts.flatMap(reply => reply!.hashes), buffers: items }
+      return parts.flatMap(reply => reply!.hashes)
     },
     async compressCas(items, compression) {
       if (closed || room <= 0 || items.length === 0) return null
@@ -455,9 +455,36 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       return parts.flat() as Uint8Array[]
     },
     casOffload() {
+      // Below this a message costs more than the work
+      const worth = (count: number, bytes: number): boolean => count >= 8 || bytes >= 32 * 1024
+      type Asked = { readonly plain: Uint8Array; readonly done: (body: Uint8Array) => void; readonly failed: (error: unknown) => void }
+      const asked = new Map<CasCompression, Asked[]>()
+      const send = async (compression: CasCompression): Promise<void> => {
+        const batch = asked.get(compression)!
+        asked.delete(compression)
+        const plains = batch.map(one => one.plain)
+        const bodies = worth(batch.length, plains.reduce((sum, plain) => sum + plain.byteLength, 0))
+          ? await workers.compressCas(plains, compression).catch(() => null) : null
+        batch.forEach(({ plain, done, failed }, i) => {
+          if (bodies !== null) done(bodies[i]!)
+          else encodeCasBodyAsync(plain, compression).then(done, failed)
+        })
+      }
       return {
-        hashNodes: items => workers.hashCas(items),
-        compressNodes: (items, compression) => workers.compressCas(items, compression),
+        hashNodes: async items => worth(items.length, items.reduce((sum, item) => sum + item.byteLength, 0)) ? workers.hashCas(items) : null,
+        encode: (plain, compression) => {
+          // Larger ones have a thread of their own already (`encodeCasBodyAsync`), smaller ones are not compressed
+          if (compression === 'none' || plain.byteLength < CAS_COMPRESSION_MIN_BYTES || plain.byteLength >= NATIVE_POOLED_DEFLATE_MIN_BYTES) return undefined
+          return new Promise((done, failed) => {
+            let batch = asked.get(compression)
+            if (batch === undefined) {
+              asked.set(compression, batch = [])
+              // After whoever asks alongside: the callers that one read of a store wakes run on before this
+              setTimeout(() => void send(compression), 0)
+            }
+            batch.push({ plain, done, failed })
+          })
+        },
       }
     },
     close() {
@@ -599,14 +626,7 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
     }
     if (message.t === 'hashCas') {
       const hashes = message.buffers.map(buf => bytesToHex(hashDomainSync('cas', buf)))
-      const seen = new Set<ArrayBuffer>(), transfer: ArrayBuffer[] = []
-      for (const buf of message.buffers) {
-        if (buf.buffer instanceof ArrayBuffer && buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength && !seen.has(buf.buffer)) {
-          seen.add(buf.buffer)
-          transfer.push(buf.buffer)
-        }
-      }
-      post({ t: 'hashedCas', id: message.id, hashes, buffers: message.buffers }, transfer)
+      post({ t: 'hashedCas', id: message.id, hashes })
       return
     }
     if (message.t === 'compressCas') {
