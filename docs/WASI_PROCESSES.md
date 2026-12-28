@@ -1463,6 +1463,31 @@ shared terminal spawned with `deliver: 'writers'` becomes read-only for guests w
 `setPermissions { pid, permissions: { deliver: 'members', signal: 'members' } }`, while members go
 on typing. Test: `proc-tree-history.test.ts`.
 
+### Whose writes a step sends
+
+A step's writes go out as its author's, with that member's rights. So a process of a proc-tree job writes only in steps that a
+device of its **account** signs: the account of whoever spawned the job, and from when the process reads what another typed
+(`deliver { kind: 'stdin' }`) or takes another's message, that one's. `fork`, `posix_spawn` and `proc_exec` keep it; a `fork` of
+the whole job is its forker's. Signals do not change it. Permissions say who may act on a process; they lend nobody's rights.
+
+Anybody who may `compute` computes the job as far as that goes. Where a process comes to write for another account than the
+step's, the step is made again from where it began without that process (without its parent, where the step itself started it),
+and it waits for that account: `waitsFor` in the record names the accounts that processes wait for, and `waitReason` is
+`writer` where nothing else goes on. A `step` of such an account moves it, with no input needed; one by anybody else is
+`proc:input_pending` where nothing else waits. A step that nothing of the job has a saved place to stop at, a first step, is
+refused as `proc:wasi:another_writer`. What a killed or left-over process of another account had not sent is dropped.
+
+What is typed keeps who typed it: a read has one account's input, and a line that one account began is dropped when another
+types. What `/src` was changed lands when the job ends, so only the starter's account changes it (`EACCES` for others), and only
+a step of the starter commits it.
+
+Accounts go with processes, not with what passes between them: whatever one process takes from another through a pipe, a
+socket, a terminal of the job's own, shared memory or `/tmp`, it writes as its own account. A job that types another's input
+on to a shell of its own runs it as itself, and a program that shows a member a prompt has that member's rights for what they
+type at it. An HTTP request is not a write to the log: the owner's device answers it, as before.
+
+Model: [ProcessAccounts](../specs/tla/ProcessAccounts.tla). Tests: `proc-tree-accounts.test.ts`.
+
 ## Waits of resident programs
 
 Quanta of resident programs support [fenced HTTP waits and timers](PROC_HTTP.md).

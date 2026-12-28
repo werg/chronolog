@@ -42,6 +42,9 @@ import { getOwn } from '../../../../canonical/src/own-key.ts';
  *   and whatever else the job does (docs/PROC_HTTP.md).
  * - A job that waits to hear of changes to the drive says in `watching` which paths (`paths`, one that ends in `/` with all below it) and what tree the drive
  *   had when it looked (`drive`). Whoever sees another one there sends `step { wake: 'drive' }`. Where the job has seen that tree by then, nothing happens.
+ * - A step's writes go out as its author's, so a process of a job writes only in steps that a device of its account signs: the
+ *   account of who started the job, and from when the process reads what another typed or sent, that one's. In other steps it
+ *   goes on up to its first write. `waitsFor` names the accounts that some wait for, whose `step` moves them.
  * - A process that waits for an HTTP response names its request (`httpRequest`). Where another
  *   process of its job waits for something else, that is the row's `waitReason`, and the job can be
  *   stepped meanwhile.
@@ -308,6 +311,7 @@ function computeProcRoot(p) {
     httpRequest: p.httpRequest,
     ...(p.exchanges ? { exchanges: p.exchanges } : {}),
     ...(p.watching ? { watching: p.watching } : {}),
+    ...(p.waitsFor ? { waitsFor: p.waitsFor } : {}),
     capabilities: p.capabilities,
     ...(p.packages ? { packages: p.packages } : {}),
   }));
@@ -585,7 +589,7 @@ function queueSignal(proc, sig, tx, nowMs) {
 }
 
 function killProc(proc, sig, signo, nowMs) {
-  const { processes, leader, exchanges, watching, ...existing } = proc;
+  const { processes, leader, exchanges, watching, waitsFor, ...existing } = proc;
   const killed = {
     ...existing,
     status: 'killed',
@@ -660,6 +664,9 @@ function stepInputs(cur, proc, quantumFuel, tx) {
       ...(proc.forked ? { forked: true } : {}),
       // And one that was forked keeps what its files in /src were then.
       ...(proc.forks ? { forks: proc.forks } : {}),
+      // Who started the job, and whose writes this step sends.
+      owner: proc.owner,
+      signer: principalOf(tx),
     },
     // The packages are inputs: a replay or a fork reads the same `/pkg` bytes.
     ...(proc.packages ? { packages: proc.packages } : {}),
@@ -682,7 +689,12 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   const context = driveState != null ? { drive: driveState } : {};
   const inputs = stepInputs(cur, proc, quantumFuel, tx);
   const { deliveries, left } = takeInbox(inputs, proc.inbox);
-  const run = withDeliveries(inputs, deliveries);
+  let run = withDeliveries(inputs, deliveries);
+  // Where the starter alone has any part in a first step, it says nothing of accounts
+  if (proc.checkpointRoot === null && principalOf(tx) === proc.owner && deliveries.every(d => d.author === undefined || d.author === proc.owner)) {
+    const { owner: _owner, signer: _signer, ...quantum } = run.quantum;
+    run = { ...run, quantum };
+  }
   // A start is asked for without the time and the id, so that it is one run for everybody who starts the program like this,
   // and with them only for a program that looks at either
   const { timeMs: _time, intentId: _id, elapsedMs: _elapsed, ...start } = run;
@@ -698,7 +710,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   // Checkpoint rewind restores memory, not the process capability's fuel ledger.
   const fuelUsed = actual > accounted ? actual : accounted;
   if (budget !== undefined && fuelUsed > BigInt(budget)) return { ok: false, code: 'proc:fuel_budget' };
-  const { stdoutBytes, stderrBytes, forked, forks, processes, leader, exchanges, watching, ...kept } = proc;
+  const { stdoutBytes, stderrBytes, forked, forks, processes, leader, exchanges, watching, waitsFor, ...kept } = proc;
   const wholeStdout = typeof out.stdout === 'string' ? wholeBytes(out.stdoutBytes) : stdoutBytes;
   const wholeStderr = typeof out.stderr === 'string' ? wholeBytes(out.stderrBytes) : stderrBytes;
   const next = {
@@ -734,7 +746,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
       return { ok: false, code: 'proc:halt_budget_exceeded' };
     }
     const http = out.httpRequest ?? null;
-    const waitReason = (http !== null && out.waitReason === 'http:' + http.id) || out.waitReason === 'stdin' || out.waitReason === 'input' ? out.waitReason : 'quantum';
+    const waitReason = (http !== null && out.waitReason === 'http:' + http.id) || out.waitReason === 'stdin' || out.waitReason === 'input' || out.waitReason === 'writer' ? out.waitReason : 'quantum';
     const wakeAtMs = Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
       ? nowMs + out.waitTimeoutMs
       : http === null && Number.isSafeInteger(opts?.wakeAtMs) ? opts.wakeAtMs : null;
@@ -746,6 +758,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     if (out.leader !== undefined) next.leader = out.leader;
     if (Array.isArray(out.exchanges)) next.exchanges = withWaitingAnswers(out.exchanges, left);
     if (out.watching !== undefined) next.watching = out.watching;
+    if (Array.isArray(out.waitsFor)) next.waitsFor = out.waitsFor;
     next.checkpointRoot = out.checkpointRoot;
     next.nextDeadlineMs = wakeAtMs;
     next.pendingContinuation = {
@@ -976,7 +989,9 @@ export const procTreeComponent = {
       if (refused) return refused;
       let proc = { ...existing, consumedSteps: { ...existing.consumedSteps } };
       // A signal ends any wait
-      if (onlyHttp(proc) && !proc.inbox.some(d => d.kind === 'signal')) return { ok: false, code: 'proc:http_pending' };
+      // Whoever processes of the job wait for to write for them has something to do without any input
+      const awaited = proc.waitsFor?.includes(principalOf(tx)) === true;
+      if (onlyHttp(proc) && !awaited && !proc.inbox.some(d => d.kind === 'signal')) return { ok: false, code: 'proc:http_pending' };
       if (input.deadlineMs !== undefined) {
         if (!matchesFence(proc, input.fence)) return { ok: false, code: 'proc:continuation_fenced' };
         if (!Number.isSafeInteger(input.deadlineMs) || input.deadlineMs !== proc.nextDeadlineMs || nowMs < input.deadlineMs) {
@@ -985,7 +1000,7 @@ export const procTreeComponent = {
         if (proc.waitReason === 'input') {
           proc.inbox = [...proc.inbox, { kind: 'timer', timestampMs: nowMs, deadlineMs: input.deadlineMs }];
         }
-      } else if (proc.status === 'waiting' && proc.inbox.length === 0 && input.wake === undefined) {
+      } else if (proc.status === 'waiting' && proc.inbox.length === 0 && input.wake === undefined && !awaited) {
         return { ok: false, code: 'proc:input_pending' };
       }
       if (input.fence && typeof input.fence === 'object') {
@@ -1122,8 +1137,8 @@ export const procTreeComponent = {
         return { ok: false, code: 'proc:invalid_checkpoint_selector' };
       }
       // The answers to what the process asked for are its own: its copy hears that nobody knows how they ended, in a step of its own
-      const { exchanges, watching: _watching, ...alone } = existing;
-      let source = exchanges ? { ...alone, status: 'yielded', waitReason: null, nextDeadlineMs: null } : existing, here = true;
+      const { exchanges, watching: _watching, waitsFor: _waitsFor, ...alone } = existing;
+      let source = exchanges || existing.waitsFor ? { ...alone, status: 'yielded', waitReason: null, nextDeadlineMs: null } : existing, here = true;
       if (historical) {
         const records = existing.stepHistory;
         /** @type {typeof existing | null} */
@@ -1141,7 +1156,7 @@ export const procTreeComponent = {
             (input.fromCheckpointRoot === undefined || input.fromCheckpointRoot === existing.checkpointRoot)) selected = existing;
         if (!selected) return { ok: false, code: 'proc:unknown_checkpoint' };
         if (selected.step !== existing.step || selected.checkpointRoot !== existing.checkpointRoot) {
-          const { stdoutBytes: _stdout, stdoutDeltaBytes: _delta, stdoutDeltaRef: _ref, processes: _processes, leader: _leader, exchanges: _exchanges, watching: _seen, ...past } = existing;
+          const { stdoutBytes: _stdout, stdoutDeltaBytes: _delta, stdoutDeltaRef: _ref, processes: _processes, leader: _leader, exchanges: _exchanges, watching: _seen, waitsFor: _awaited, ...past } = existing;
           here = false;
           source = { ...past, step: selected.step, checkpointRoot: selected.checkpointRoot, ramRoot: selected.ramRoot,
             frame: selected.frame, stdout: typeof selected.stdout === 'string' ? selected.stdout : '',
@@ -1217,6 +1232,7 @@ export const procTreeComponent = {
         waitReason: p.waitReason,
         ...(p.processes ? { processes: p.processes } : {}),
         ...(p.leader ? { leader: p.leader } : {}),
+        ...(p.waitsFor ? { waitsFor: p.waitsFor } : {}),
         ...(p.signal != null ? { signal: p.signal } : {}),
         step: p.step,
         exitCode: p.exitCode,

@@ -309,6 +309,11 @@ interface StoredWasiHostState {
   readonly views?: readonly string[]
   /** Of several processes, what each of them has; `openFds` has the open descriptions of them all. */
   readonly job?: StoredJob
+  /** Of one process by itself: `StoredJobProcess.writer` and `needs`. */
+  readonly writer?: string
+  readonly needs?: string
+  /** Who typed what waits to be read, in runs of so many bytes, and the unfinished line. Absent, and `null`: the job's starter. */
+  readonly typed?: { readonly unread: readonly (readonly [bytes: number, account: string | null])[]; readonly line?: string }
 }
 
 const FILE_KINDS: ReadonlySet<string> = new Set<FileKind>(['file', 'dir', 'symlink', 'device'])
@@ -453,6 +458,9 @@ interface HostProcess extends HostThread {
   replaced: boolean
   /** What it sees of the files, where that is not all of them as they are. Its children see the same. */
   readonly view: FileView | undefined
+  /** As `StoredJobProcess`: what `proc_exec` leaves it, and its children begin with. */
+  writer: string | undefined
+  needs: string | undefined
 }
 
 /** What a checkpoint of several processes has of the host's part of one. */
@@ -470,6 +478,10 @@ interface StoredJobProcess {
   readonly asksSignals?: true
   readonly replaced?: true
   readonly view?: number
+  /** The account that it writes for, where that is not the job's starter (`AnotherWriter`). */
+  readonly writer?: string
+  /** It waits for a step that a device of this account signs, and runs in no other. */
+  readonly needs?: string
   /** What is above of its first thread, for the others that have any of it. */
   readonly threads?: readonly ({ readonly tid: number } & Pick<StoredJobProcess, 'result' | 'pollSince' | 'started'>)[]
 }
@@ -555,7 +567,9 @@ export interface StoredMerkleCheckpoint extends Partial<StoredImage> {
 export interface WasiProcV3QuantumOutput {
   readonly status: 'suspended' | 'exited'
   /** What the job waits for as a whole: `quantum` when one of its processes can go on. `http:<id>`: only for answers. */
-  readonly waitReason?: 'quantum' | 'input' | 'stdin' | `http:${string}`
+  readonly waitReason?: 'quantum' | 'input' | 'stdin' | 'writer' | `http:${string}`
+  /** The accounts whose step some of its processes wait for, to write for them. */
+  readonly waitsFor?: readonly string[]
   /** The request that a process waits for the answer of; others may go on meanwhile. */
   readonly httpRequest?: Readonly<Record<string, JsonValue>>
   /** How the first process ended while others of its job go on. */
@@ -2164,8 +2178,13 @@ function buildQuantumWasiHost(init: {
   readonly programFile: (path: string) => string | undefined
   /** The stored continuation program of a command, if its package has one. */
   readonly programRefOf: (command: string) => string | undefined
+  /** The accounts that started the job and that sign this step. Without them nobody's writes are told apart. */
+  readonly owner: string | undefined
+  readonly signer: string | undefined
+  /** Processes that this step runs no further, because they came to write for another account than `signer`. */
+  readonly held: ReadonlyMap<number, string>
   /** Terminal input delivered since the checkpoint, processed by the line discipline on arrival, and the signals. */
-  readonly input: Uint8Array
+  readonly input: readonly { readonly bytes: Uint8Array; readonly account: string | null }[]
   readonly signals: readonly ProcInboxDelivery[]
   /** Parts of the answers of its exchanges. */
   readonly answers: readonly ExchangeAnswer[]
@@ -2341,7 +2360,18 @@ function buildQuantumWasiHost(init: {
   const writes: TopicWrites = Object.create(null) as TopicWrites
   let writtenEnough = false, changedEnough = false
   const stopNext = (): void => { me.stopNext() }
+  // A step's writes go out as its signer's. So a process writes only in steps that a device of its account signs: the account of
+  // whoever started it, and once it reads what another typed, that one's. In any other step it goes on up to here
+  const accountOf = (proc: HostProcess): string | undefined => proc.writer ?? init.owner
+  const foreign = (): boolean => init.signer !== undefined && (accountOf(me) ?? init.signer) !== init.signer
+  /** Which of those that the step began with each process comes from. */
+  const born = new Map<number, number>()
+  let stopped: AnotherWriter | undefined, committing = false, lastExit: number | undefined
+  const mayWrite = (): void => {
+    if (!committing && foreign()) throw stopped = new AnotherWriter(born.get(me.pid) ?? me.pid, accountOf(me)!)
+  }
   const stageWrites = (topic: string, list: readonly TopicWrite[], ended: boolean): number => {
+    mayWrite()
     const all = [...writes[topic] ?? [], ...list]
     if (!ended && !writesFit({ ...writes, [topic]: all }, STEP_WRITES_LIMITS)) {
       return writesFit({ [topic]: [...list] }, STEP_WRITES_LIMITS) ? ERRNO_NOSPC : ERRNO_FBIG
@@ -2367,15 +2397,23 @@ function buildQuantumWasiHost(init: {
   net.opened = () => liveFds()
   // The terminal that the job is at. One without a stored mode starts in the mode the spawner chose (`raw`), and input arrives
   // through the mode in force when it is delivered. A job without a terminal has its signals by this too
+  // Who typed what is unread, and the unfinished line. A fork has all of it from whoever forked
+  const kept = init.forked ? undefined : init.state.typed
+  const runs: [bytes: number, account: string | null][] = kept?.unread.map(([bytes, account]) => [bytes, account]) ?? (stdinBuf.byteLength > 0 ? [[stdinBuf.byteLength, null]] : [])
+  let lineOf: string | null = kept?.line ?? null, typing: string | null | undefined
   const outside = new Terminal({
     get length() { return stdinBuf.byteLength - stdinOff },
     chunks: () => [stdinBuf.subarray(stdinOff)],
     put(bytes) {
       stdinBuf = concatBytes(stdinBuf.subarray(stdinOff), bytes)
       stdinOff = 0
+      // What no typing brought here is the line that a change of mode made readable
+      const account = typing === undefined ? lineOf : typing, last = runs.at(-1)
+      if (last?.[1] === account) last[0] += bytes.byteLength
+      else if (bytes.byteLength > 0) runs.push([bytes.byteLength, account])
       net.typed()
     },
-    clear() { stdinOff = stdinBuf.byteLength },
+    clear() { stdinOff = stdinBuf.byteLength; runs.length = 0 },
     changed: () => { net.typed() },
   }, tty?.cols ?? 0, tty?.rows ?? 0, init.state.terminal ?? (tty?.raw === true ? { termios: rawTermios() } : {}))
   if (tty !== undefined) net.outside = outside
@@ -2606,6 +2644,8 @@ function buildQuantumWasiHost(init: {
     queriesLog: true,
     askTopic,
     canWrite: topic => init.topicWrites.includes(topic),
+    // `/src` lands later, at once, as the writes of the job's starter
+    ownsSource: () => accountOf(me) === init.owner,
     stageWrites,
     isAdmittedCas: isAdmitted,
     ...(init.chronologFsHints?.sourceTopic !== undefined ? { sourceTopic: init.chronologFsHints.sourceTopic } : {}),
@@ -2737,6 +2777,7 @@ function buildQuantumWasiHost(init: {
   }
   /** Take the file or link at `sub` off the drive: a `delete` is staged when it was there as the phase began. */
   const driveRemoveFile = (sub: string): void => {
+    mayWrite()
     const link = plainStat(sub)?.kind === 'symlink'
     overlay.delete(sub)
     symlinks.delete(sub)
@@ -3025,6 +3066,7 @@ function buildQuantumWasiHost(init: {
   }
   /** Make a symbolic link at `sub` on the drive, where nothing is. */
   const putSymlink = (sub: string, target: string): void => {
+    mayWrite()
     symlinks.set(sub, target)
     quantumSymlinks.add(sub)
     times.set(sub, String(nextTime()))
@@ -3033,6 +3075,7 @@ function buildQuantumWasiHost(init: {
   }
   /** `file` is the one at `sub` on the drive, changed now. It is staged when it is flushed. */
   const written = (sub: string, file: PagedFile): void => {
+    mayWrite()
     listed = undefined
     if (!overlay.has(sub)) {
       // Written whole, it keeps its mode
@@ -3090,6 +3133,7 @@ function buildQuantumWasiHost(init: {
     if (sub === null || sub === '/') return kindOf(full) === null ? 44 : 69
     if (!allowed(full)) return ERRNO_NOTCAPABLE
     if (stat(sub) === null) return 44
+    mayWrite()
     // It is told of a file on the drive: what was written of it goes there first
     for (const fd of liveFds()) if (fd.path === full && fd.dirty) flush(fd)
     times.set(sub, String(mtimeNs))
@@ -3149,6 +3193,7 @@ function buildQuantumWasiHost(init: {
     }
     if (!entry.dirty || entry.detached || entry.kind !== 'file' || !allowed(entry.path)) return 0
     const sub = stripMnt(entry.path)!
+    mayWrite()
     const file = entry.content!.snapshot()
     overlay.set(sub, file)
     quantumWritten.set(sub, file)
@@ -3255,7 +3300,8 @@ function buildQuantumWasiHost(init: {
           const pid = schedule.start(me.pid, { ends: child.pipeEnds() })
           if (typeof pid === 'string') return pid === 'EAGAIN' ? 6 : 48
           if (options.group !== undefined) schedule.startsIn(pid, options.group)
-          addProcess(pid, launch, child, me.view)
+          addProcess(pid, launch, child, me.view).writer = me.writer
+          born.set(pid, born.get(me.pid) ?? me.pid)
           me.starts = { pid, program, ...most }
           return 0
         },
@@ -3364,7 +3410,7 @@ function buildQuantumWasiHost(init: {
     const proc: HostProcess = {
       pid, name, guest: new ResidentGuestMemory(), fuel: restoring, turnStart: 0n, usedBefore: 0n, taken: 0, stopNext: () => undefined, asksSignals: false, takesEvents: false,
       ext: makeExt(table), ...launched(launch), rngCounter: 0, ...newThread(), tid: pid, threads: new Map(), begun: [], globals: () => NOTHING, parts: false, hasThreads: false,
-      stopped: false, wants: null, yields: false, starts: null, replaced: false, view,
+      stopped: false, wants: null, yields: false, starts: null, replaced: false, view, writer: undefined, needs: undefined,
     }
     processes.set(pid, proc)
     return proc
@@ -3411,6 +3457,7 @@ function buildQuantumWasiHost(init: {
     ...(init.state.ext === undefined ? {} : { ext: init.state.ext }), rng: init.state.rngCounter,
     ...(init.state.httpResultBase64 === undefined ? {} : { result: init.state.httpResultBase64 }),
     ...(init.state.pollSince === undefined ? {} : { pollSince: init.state.pollSince }),
+    ...(init.state.writer === undefined ? {} : { writer: init.state.writer }), ...(init.state.needs === undefined ? {} : { needs: init.state.needs }),
   }]
   const views = (init.state.views ?? []).map(text => viewsOf().read(text) ?? invalidView())
   if (init.mounts !== undefined) views.push(mounted(init.mounts))
@@ -3424,11 +3471,16 @@ function buildQuantumWasiHost(init: {
     proc.started = p.started
     proc.asksSignals = p.asksSignals === true
     proc.replaced = p.replaced === true
+    // Every process of a fork is its forker's
+    if (!init.forked) proc.writer = p.writer
+    proc.needs = init.held.get(p.pid) ?? (init.forked || p.needs === init.signer || (p.writer ?? init.owner) === init.signer ? undefined : p.needs)
     if (p.pollSince !== undefined) proc.pollSince = p.pollSince
     if (p.result !== undefined) { proc.keepResult = true; proc.lastOut = base64ToBytes(p.result) }
     for (const { tid, pollSince, started, result } of p.threads ?? []) proc.threads.set(tid, { pollSince, started, keepResult: result !== undefined, lastOut: base64ToBytes(result ?? '') })
   }
   me = processes.get(1) ?? [...processes.values()][0]!
+  // Which are held is settled as the step begins, and they start no threads
+  const heldThreads: ReadonlySet<number> = new Set([...processes.values()].flatMap(p => p.needs === undefined ? [] : schedule.threadsOf(p.pid)))
 
   /** Terminals, and `/dev/http`. */
   const deviceAt = (path: string): DeviceNode | undefined => path.startsWith('/dev/') ? net.deviceAt(path, schedule.placeOf(me.pid)!.session) : undefined
@@ -3871,13 +3923,19 @@ function buildQuantumWasiHost(init: {
         const refused = tty === undefined ? 0 : me.ext.inForeground(outside, SIGTTIN)
         if (refused !== 0) return me.ext.stopped(refused)
         const ready = tty !== undefined ? outside.readable() : { count: stdinBuf.byteLength - stdinOff, eof: false }
-        const { parts, total, asked } = me.guest.pieces(iovsPtr, iovsLen, ready.eof ? 0 : ready.count, pay)
+        // A read has what one account typed, and takes that account on
+        const [run] = runs
+        const { parts, total, asked } = me.guest.pieces(iovsPtr, iovsLen, ready.eof ? 0 : Math.min(ready.count, run?.[0] ?? 0), pay)
         chargeCall(total)
         for (const part of parts) {
           part.set(stdinBuf.subarray(stdinOff, stdinOff + part.byteLength))
           stdinOff += part.byteLength
         }
         dv().setUint32(nreadPtr >>> 0, total, true)
+        if (run !== undefined && total > 0) {
+          me.writer = run[1] ?? undefined
+          if ((run[0] -= total) === 0) runs.shift()
+        }
         if (tty !== undefined) outside.took(ready.eof ? null : total)
         if (ready.eof) return 0
         // Raw mode with VMIN 0 never waits. Otherwise an empty terminal read suspends the guest.
@@ -4116,6 +4174,7 @@ function buildQuantumWasiHost(init: {
         if (entry === null) return 44
         if (entry.kind !== 'dir') return 54
       }
+      mayWrite()
       overlayDirs.add(sub)
       quantumDirs.add(sub)
       times.set(sub, String(nextTime()))
@@ -4178,6 +4237,7 @@ function buildQuantumWasiHost(init: {
       // Children outside a narrowed scope count too: the directory is not empty
       const prefix = sub + '/'
       if (driveNames(sub).some(name => stat(prefix + name) !== null)) return ERRNO_NOTEMPTY
+      mayWrite()
       overlayDirs.delete(sub)
       quantumDirs.delete(sub)
       forget(sub)
@@ -4251,6 +4311,7 @@ function buildQuantumWasiHost(init: {
         if (entry === null) return 44
         if (entry.kind !== 'dir') return 54
       }
+      mayWrite()
       const phaseOwns = quantumWritten.has(fromSub) || quantumSymlinks.has(fromSub) || quantumDeleted.has(fromSub) || (linked.get(fromSub)?.group ?? -1) >= phaseLinks
       if (src.kind === 'dir' || (treeRoot !== null && !phaseOwns && atPhaseStart(fromSub))) {
         // A directory moves with all it holds, in one step. One that holds more than a step may change
@@ -4499,6 +4560,7 @@ function buildQuantumWasiHost(init: {
       changedNames.add(p)
       if (made) net.watches.created(mountPath(p), true)
     }
+    mayWrite()
     for (const p of missing) makeDir(p)
     const group = links.push(base) - 1
     for (const file of files) {
@@ -4591,6 +4653,8 @@ function buildQuantumWasiHost(init: {
     poll_event: (outPtr: number, outCap: number) => {
       if (inbox.length === 0) return 0
       const ev = inbox.shift()!
+      // As who reads what another typed: a message makes its reader write for who sent it
+      if (ev.kind === 'message') me.writer = ev.author === init.owner || init.owner === undefined ? undefined : ev.author
       const bytes = utf8(JSON.stringify(ev))
       return writeOut(bytes, outPtr, outCap)
     },
@@ -4695,7 +4759,9 @@ function buildQuantumWasiHost(init: {
   /** `pid` ended: what it wrote is on the drive, and its descriptors are closed. */
   const end = (pid: number, how: ProcessEnd): void => {
     me = processes.get(pid)!
-    for (const file of me.ext.table.files.values()) flush(file, true)
+    // One that exits waits with what it has not sent. What a killed one of another account had not sent is dropped
+    if (how.signal === null || !foreign()) for (const file of me.ext.table.files.values()) flush(file, true)
+    if (how.signal === null) lastExit = born.get(pid) ?? pid
     const parent = schedule.parentOf(pid), { session } = schedule.placeOf(pid)!, orphans = schedule.end(pid, how)
     signals.child(pid, parent)
     me.ext.table.closeHandles()
@@ -4719,11 +4785,20 @@ function buildQuantumWasiHost(init: {
     for (const pid of now) if (schedule.live(pid)) signals.send(pid, signal)
   }
   for (const d of init.signals) raise(d)
-  if (init.input.length > 0 && tty === undefined) outside.input.put(init.input)
-  else if (init.input.length > 0) {
-    const { echo, signals: typed } = outside.arrive(init.input)
-    if (echo.length > 0) stdout.push(echo)
-    for (const signo of [...typed].reverse()) raise({ kind: 'signal', signo })
+  for (const { bytes, account } of init.input) {
+    if (bytes.length === 0) continue
+    typing = account
+    if (tty === undefined) outside.input.put(bytes)
+    else {
+      // Nobody ends a line that another has begun
+      const dropped = outside.unfinished && lineOf !== account ? outside.discardLine() : undefined
+      if (dropped !== undefined && dropped.length > 0) stdout.push(dropped)
+      const { echo, signals: typed } = outside.arrive(bytes)
+      if (echo.length > 0) stdout.push(echo)
+      lineOf = outside.unfinished ? account : null
+      for (const signo of [...typed].reverse()) raise({ kind: 'signal', signo })
+    }
+    typing = undefined
   }
   net.exchanges.arrive(init.answers, schedule, (ref, size) => storedBytes(ref, size, 0, size, pageStore))
   // It wakes those that wait for it
@@ -4741,6 +4816,23 @@ function buildQuantumWasiHost(init: {
   return {
     schedule, net,
     imports: (pid: number): WebAssembly.Imports => callsOf(processes.get(pid)!.ext),
+    /** The write that stopped the turn, if one did: also where the program caught what that threw. */
+    stoppedWriter: (): AnotherWriter | undefined => stopped,
+    held: (pid: number): boolean => processes.get(pid)?.needs !== undefined,
+    /** The threads that are not to run. */
+    heldThreads: (): ReadonlySet<number> => heldThreads,
+    waitsFor: (): readonly string[] => [...new Set([...processes.values()].flatMap(p => p.needs ?? []))].sort(),
+    /** At the job's end: what `/src` was changed lands as its starter's. In a step of another, the last to exit waits for one of theirs, and after none it is dropped. */
+    commitSource: (blobs: StagedContent[]): void => {
+      if (chronologFs === null || !chronologFs.sourceChanged) return
+      if (init.signer !== init.owner) {
+        if (lastExit !== undefined) throw new AnotherWriter(lastExit, init.owner!)
+        return
+      }
+      committing = true
+      chronologFs.flushWrites(blobs)
+      committing = false
+    },
     /** The turn of the thread `tid` of `pid` begins, which used `used` so far; `base` of that before it was copied. `hasThreads`: its program can have some. */
     begin: (pid: number, tid: number, used: bigint, base: bigint, hasThreads: boolean, taken: number): void => {
       me = processes.get(pid)!
@@ -4841,6 +4933,8 @@ function buildQuantumWasiHost(init: {
       child.lastOut = from.lastOut
       child.asksSignals = from.asksSignals
       child.replaced = from.replaced
+      child.writer = from.writer
+      born.set(pid, born.get(of) ?? of)
       child.started = { pid: 0 }
       return { pid }
     },
@@ -4856,7 +4950,7 @@ function buildQuantumWasiHost(init: {
       schedule.holds(pid, 0)
       schedule.alone(pid)
       const proc = addProcess(pid, launch, table, was.view)
-      Object.assign(proc, { rngCounter: was.rngCounter, replaced: true })
+      Object.assign(proc, { rngCounter: was.rngCounter, replaced: true, writer: was.writer })
       me = proc
       for (const file of new Set(was.ext.table.files.values())) if (!kept.has(file)) net.dropped(file)
       signals.look(pid)
@@ -4941,6 +5035,8 @@ function buildQuantumWasiHost(init: {
           ...(p.asksSignals ? { asksSignals: true as const } : {}),
           ...(p.replaced ? { replaced: true as const } : {}),
           ...(p.view === undefined ? {} : { view: seen.indexOf(p.view) }),
+          ...(p.writer === undefined ? {} : { writer: p.writer }),
+          ...(p.needs === undefined ? {} : { needs: p.needs }),
         }
       })
       const endpoints = net.snapshot(save)
@@ -4978,6 +5074,9 @@ function buildQuantumWasiHost(init: {
         ...(heard.length > 0 ? { admitted: heard } : {}),
         ...(!several && nextPid > 2 ? { nextPid } : {}),
         ...(!several && since !== undefined ? { pollSince: since } : {}),
+        ...(several || one!.writer === undefined ? {} : { writer: one!.writer }),
+        ...(several || one!.needs === undefined ? {} : { needs: one!.needs }),
+        ...(lineOf !== null || runs.some(([, account]) => account !== null) ? { typed: { unread: runs, ...(lineOf === null ? {} : { line: lineOf }) } } : {}),
         ...(tty !== undefined ? { tty } : {}),
         ...(tty !== undefined ? { terminal: outside.snapshot() } : {}),
         ...(!described && first?.ext.table.files.get(0)?.nonblock ? { stdinNonblock: true as const } : {}),
@@ -4989,7 +5088,6 @@ function buildQuantumWasiHost(init: {
     /** What of the drive the job wants to hear of while it waits; undefined where nobody does. */
     watching: () => schedule.outside().some(({ outside }) => outside.news === true) ? watchedDrive.watching() : undefined,
     stateContent: () => ({ blobs: stateBlobs, links: stateLinks }),
-    flushChronologWrites: (blobs: StagedContent[]) => { chronologFs?.flushWrites(blobs) },
     stagedCommands: (source: readonly StagedContent[]) => {
       const blobs = [...source, ...sealedBlobs]
       const last = phaseCommands(blobs)
@@ -5217,6 +5315,8 @@ const OPENING_NODES = 4096
 /** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
 interface QuantumAttempts {
   lazyRestarts: number
+  /** The processes that the step leaves where they are, with the account each came to write for. */
+  readonly held: Map<number, string>
   /** It goes on in a kept program, whose other pages are in an image that no checkpoint names. */
   unnamed: boolean
   /** Such an image has lost parts: the steps are made again. */
@@ -5256,6 +5356,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   let paused = '', compilePauses = 0
   const attempts: QuantumAttempts = {
     lazyRestarts: 0,
+    held: new Map(),
     unnamed: false,
     madeAgain: false,
     traps: new Map(),
@@ -5328,6 +5429,14 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       try {
         return await runQuantum(options, { cas, partition: readPart, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, queries, attempts)
       } catch (error) {
+        // What the step did up to that write is left: it is made again, without the process that came to it
+        if (error instanceof AnotherWriter) {
+          if (options.live !== undefined) throw new LiveProcessRefusedError('writes')
+          if (attempts.held.has(error.pid)) throw new Error('WASI_PROC_V3_WRITER', { cause: error })
+          perfCount('wasi-proc-v3.writer-restart')
+          attempts.held.set(error.pid, error.account)
+          continue
+        }
         if (error instanceof PendingContentError) { perfCount('wasi-proc-v3.query-restart'); await error.fetch(); continue }
         if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); stops++; continue }
         if (error instanceof WasmContinuationTrapReplayError) {
@@ -6056,6 +6165,10 @@ const MAX_STEP_MEMORY = 1024 * 1024 * 1024
 /** What a step answers that was asked for without the operation's time and id, once its program looks at one. */
 export const NEEDS_TIME_AND_ID = 'wasi:needs_time_and_id'
 class NeedsTimeAndId extends Error {}
+/** The process `pid`, one that the step began with, came to write for `account`, which does not sign the step. */
+class AnotherWriter extends Error {
+  constructor(readonly pid: number, readonly account: string) { super('WASI_PROC_V3_ANOTHER_WRITER') }
+}
 const needsTimeAndId = (): never => { throw new NeedsTimeAndId(NEEDS_TIME_AND_ID) }
 
 async function runQuantum(
@@ -6064,7 +6177,7 @@ async function runQuantum(
   try { return await runStep(options, vfs, queries, attempts) } catch (error) {
     if (error instanceof InvalidCheckpointError) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads: vfs.reads }
     if (error instanceof NeedsTimeAndId || error instanceof RunError && error.cause instanceof NeedsTimeAndId) return { output: { rejected: NEEDS_TIME_AND_ID }, reads: vfs.reads }
-    if (error instanceof MissingDependencyError || error instanceof PendingProcQueryError || error instanceof PendingWasmCompileError ||
+    if (error instanceof MissingDependencyError || error instanceof PendingProcQueryError || error instanceof PendingWasmCompileError || error instanceof AnotherWriter ||
         error instanceof PendingContentError || error instanceof WasmContinuationTrapReplayError || error instanceof WasmContinuationPagesMissingError) throw error
     if (!(error instanceof RunError)) throw error
     const { cause } = error
@@ -6237,12 +6350,17 @@ async function runStep(
       throw error
     }
     const deliveries = Array.isArray(quantum.deliveries) ? (quantum.deliveries as ProcInboxDelivery[]) : []
-    // Input typed before the first quantum arrives through the terminal like later deliveries.
-    const extraStdin: Uint8Array[] = state !== undefined ? [] : [typeof quantum.stdinBase64 === 'string'
-      ? base64ToBytes(quantum.stdinBase64) : typeof quantum.stdin === 'string' ? utf8(quantum.stdin) : NOTHING]
+    const owner = typeof quantum.owner === 'string' ? quantum.owner : undefined, signer = typeof quantum.signer === 'string' ? quantum.signer : undefined
+    // Input typed before the first quantum arrives through the terminal like later deliveries. In runs of one account each
+    const typed: { account: string | null; readonly chunks: Uint8Array[] }[] = state !== undefined ? [] : [{ account: null, chunks: [typeof quantum.stdinBase64 === 'string'
+      ? base64ToBytes(quantum.stdinBase64) : typeof quantum.stdin === 'string' ? utf8(quantum.stdin) : NOTHING] }]
+    const typedBy = (account: string | null, bytes: Uint8Array): void => {
+      if (typed.at(-1)?.account === account) typed.at(-1)!.chunks.push(bytes)
+      else typed.push({ account, chunks: [bytes] })
+    }
     const inbox: ProcInboxDelivery[] = [...baseState.inbox], signals: ProcInboxDelivery[] = [], answers: ExchangeAnswer[] = []
     for (const d of deliveries) {
-      if (d.kind === 'stdin' && typeof d.data === 'string') extraStdin.push(utf8(d.data))
+      if (d.kind === 'stdin' && typeof d.data === 'string') typedBy(owner === undefined || d.author === owner ? null : d.author ?? null, utf8(d.data))
       else if (d.kind === 'signal') signals.push(d)
       else if (d.kind === 'http' && d.requestId === undefined) answers.push(...JSON.parse(d.data ?? '[]') as ExchangeAnswer[])
       else inbox.push(d)
@@ -6286,7 +6404,8 @@ async function runStep(
           }
         : {}),
       state: { ...baseState, inbox, ...(tty !== undefined ? { tty } : {}) },
-      input: joinBytes(extraStdin), signals, answers,
+      owner, signer, held: attempts.held,
+      input: typed.map(({ account, chunks }) => ({ account, bytes: joinBytes(chunks) })), signals, answers,
       packages: new PackageMounts({ cas, partition: readPart, packages: options.packages ?? {}, pathInodes: true }),
       // `/tmp` holds at most what the process's memory may: the descriptor's cap
       tmp: tmp ?? emptyTmp(),
@@ -6471,6 +6590,8 @@ async function runStep(
     const proc = await load(pid)
     let res: TurnResult
     try { res = await proc.run(tid, fuel, taken) } catch (error) {
+      const another = host?.stoppedWriter()
+      if (another !== undefined) throw another
       if (error instanceof WasmContinuationPagesMissingError || error instanceof WasmContinuationTrapReplayError || error instanceof MissingDependencyError ||
           error instanceof PendingProcQueryError || error instanceof PendingWasmCompileError || error instanceof PendingContentError || host === null) throw host === null ? new RunError(error) : error
       const how = crash(pid, error), used = Number((error as WasmContinuationFailure).fuelUsed ?? host.turnUsed())
@@ -6480,6 +6601,7 @@ async function runStep(
       if (host.schedule.live(pid)) end(pid, how)
       return null
     }
+    if (host?.stoppedWriter() !== undefined) throw host.stoppedWriter()!
     pay(pid, res.quantumFuelUsed)
     if (host === null) return res
     reap()
@@ -6536,6 +6658,14 @@ async function runStep(
     }
   } else {
     const { schedule } = host
+    // One by itself that this step holds back keeps the memory it had, as a process among several does
+    if (host.held(1) && !nodes.has(1) && schedule.live(1)) {
+      const image = at?.image
+      if (image === undefined) return { output: { rejected: 'wasi:another_writer' }, reads }
+      const parts = [image.memoryRoot, image.stackRoot, ...(image.linkRoot === undefined ? [] : [image.linkRoot]), ...(image.threads ?? []).map(t => t.stackRoot)]
+      const node: StoredProcess = { format: WASM_PROCESS_FORMAT, program: programRef, args: [], env: {}, ...storeImage(image) }
+      nodes.set(1, { ref: casRef(await cas.put(utf8(canonicalJson(node as unknown as JsonValue)), [...new Set(parts.map(parseCasRef))], partition)), used: at!.used.toString() })
+    }
     // What a signal that has come has ended
     reap()
     for (;;) {
@@ -6545,7 +6675,7 @@ async function runStep(
         if (fuelPolicy === 'lifetime' && BigInt(stepUsed) + usedBefore >= BigInt(maxFuel)) exhausted()
         break
       }
-      const pick = schedule.next()
+      const pick = schedule.next(host.heldThreads())
       if (pick.kind !== 'run') break
       const single = (): boolean => schedule.single() && schedule.threadsOf(schedule.living()[0]!).length === 1
       const { pid, tid } = pick, taken = schedule.taken(pid), alone = single(), jobLeft = maxFuel - (fuelPolicy === 'lifetime' ? Number(usedBefore) : 0) - stepUsed
@@ -6603,7 +6733,7 @@ async function runStep(
     if (host!.stagedCommands([]).commands.length > 0 || Object.keys(host!.writes).length > 0) refuse('writes')
     if (res?.status !== 'suspended' || host!.schedule.nextPid !== (state?.nextPid ?? 2) || !host!.schedule.single() || host!.schedule.threadsOf(1).length !== 1) return refuse('processes')
     if (res.row[12] instanceof Uint8Array) refuse('libraries')
-    const { waitReason, waitTimeoutMs, httpRequest } = waitOf(host!.schedule, options.elapsedMs ?? 0, id => host!.requestOf(id))
+    const { waitReason, waitTimeoutMs, httpRequest } = waitOf(host!.schedule, host!.heldThreads(), options.elapsedMs ?? 0, id => host!.requestOf(id))
     if (httpRequest !== undefined || host!.net.exchanges.listed(host!.schedule).length > 0) refuse('http')
     const tmpRoot = await writeProcTmp(cas, host!.tmp(), partition)
     if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
@@ -6626,7 +6756,7 @@ async function runStep(
   if (!jobGoesOn) {
     host?.endAll()
     const source: StagedContent[] = []
-    host?.flushChronologWrites(source)
+    host?.commitSource(source)
     const staged = host?.stagedCommands(source), { exitCode, signal, value, memoryRoot } = leader!
     const output: WasiProcV3QuantumOutput = {
       status: 'exited',
@@ -6653,7 +6783,7 @@ async function runStep(
   if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
   const snapshot = host?.snapshotState(live.get(1)?.result !== undefined), content = host?.stateContent()
   const staged = host?.stagedCommands([]), commands = staged?.commands ?? []
-  const waiting = host === null ? { waitReason: 'quantum' as const, waitTimeoutMs: null } : waitOf(host.schedule, options.elapsedMs ?? 0, id => host.requestOf(id))
+  const waiting = host === null ? { waitReason: 'quantum' as const, waitTimeoutMs: null } : waitOf(host.schedule, host.heldThreads(), options.elapsedMs ?? 0, id => host.requestOf(id))
   const exchanges = host?.net.exchanges.listed(host.schedule) ?? [], watching = host?.watching()
   const plain = snapshot?.processes === undefined
   let checkpointRoot: string, memoryRoot: string | undefined, park: () => void
@@ -6743,6 +6873,7 @@ async function runStep(
     ...(host !== null && Object.keys(host.writes).length > 0 ? { writes: host.writes } : {}),
     ...(quantum.inspect === true && host !== null && host.schedule.live(1) ? { openFds: host.openFds() } : {}),
     ...waiting,
+    ...(host === null || host.waitsFor().length === 0 ? {} : { waitsFor: host.waitsFor() }),
     ...(exchanges.length === 0 ? {} : { exchanges }),
     ...(watching === undefined ? {} : { watching }),
     ...(leader === undefined ? {} : { leader: { exitCode: leader.exitCode, ...(leader.signal === undefined ? {} : { signal: leader.signal }) } }),
@@ -6767,10 +6898,12 @@ const isOver = (schedule: ProcessSchedule): boolean => schedule.ready.length ===
 const MAX_LISTED_PROCESSES = 64
 
 /** What the job waits for as a whole. */
-function waitOf(schedule: ProcessSchedule, elapsedMs: number, requestOf: (id: string) => Readonly<Record<string, JsonValue>> | undefined): Pick<WasiProcV3QuantumOutput, 'waitReason' | 'waitTimeoutMs' | 'httpRequest'> {
-  const waits = schedule.outside().filter(({ pid, outside }) => schedule.stoppedBy(pid) === 0 || outside.http !== undefined).map(({ outside }) => outside), id = waits.find(({ http }) => http !== undefined)?.http
+function waitOf(schedule: ProcessSchedule, held: ReadonlySet<number>, elapsedMs: number, requestOf: (id: string) => Readonly<Record<string, JsonValue>> | undefined): Pick<WasiProcV3QuantumOutput, 'waitReason' | 'waitTimeoutMs' | 'httpRequest'> {
+  const waits = schedule.outside().filter(({ pid, tid, outside }) => !held.has(tid) && (schedule.stoppedBy(pid) === 0 || outside.http !== undefined)).map(({ outside }) => outside), id = waits.find(({ http }) => http !== undefined)?.http
   const request = id === undefined ? undefined : requestOf(id), httpRequest = request === undefined ? {} : { httpRequest: request }
-  if (schedule.ready.length > 0) return { waitReason: 'quantum', waitTimeoutMs: null, ...httpRequest }
+  if (schedule.ready.some(tid => !held.has(tid))) return { waitReason: 'quantum', waitTimeoutMs: null, ...httpRequest }
+  // Nothing but a step of an account that some wait for moves them
+  if (held.size > 0 && waits.length === 0) return { waitReason: 'writer', waitTimeoutMs: null }
   if (id !== undefined && waits.every(({ http }) => http !== undefined)) return { waitReason: `http:${id}`, waitTimeoutMs: null, ...httpRequest }
   const until = Math.min(...waits.map(wait => wait.until ?? Infinity)), others = waits.filter(({ fed, news, stdin }) => (fed !== true && news !== true) || stdin === true)
   return {

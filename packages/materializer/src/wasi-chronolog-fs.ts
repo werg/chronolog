@@ -255,6 +255,8 @@ export interface ChronologFsHost {
   readonly queriesLog: boolean
   readonly askTopic: (topic: string, query: JsonValue) => { readonly value?: JsonValue; readonly error?: string }
   readonly canWrite: (topic: string) => boolean
+  /** Whether the process writes for the account that `/src` lands as. Where this is not told, it does. */
+  readonly ownsSource?: () => boolean
   /**
    * Take all of `writes`, or none and say why: NOSPC when a later step has room, FBIG when none has.
    * With `ended` the program is gone and cannot be told: they are taken whatever their size.
@@ -1274,10 +1276,16 @@ export class ChronologFs {
     return s.ns === 'src' ? this.#putSrc(s.sub, PagedFile.over(bytes.slice(), this.#store), mode) : ERRNO_ROFS
   }
 
+  /** Whether `/src` of `topic` is the running process's to change. */
+  #mayChange(topic: string): boolean { return this.#host.canWrite(topic) && this.#host.ownsSource?.() !== false }
+
+  /** Whether there is a change of `/src` that `flushWrites` would commit. */
+  get sourceChanged(): boolean { return this.#srcChanged && (this.#srcOverlay.size > 0 || this.#srcDeleted.size > 0) }
+
   #putSrc(sub: string, content: SrcOverlayFile['content'], mode: number): number {
     const base = this.#ensureSrcBase()
     if (base === null) return ERRNO_ROFS
-    if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
+    if (!this.#mayChange(base.topic)) return ERRNO_ACCES
     if (sub === '/' || sub === '/.meta.json' || sub === '/.branches' || sub.startsWith('/.branches/')) return ERRNO_ROFS
     const parent = this.#srcKind(base, parentPath(sub))
     if (parent !== 'dir') return parent === null ? ERRNO_NOENT : ERRNO_NOTDIR
@@ -1341,7 +1349,7 @@ export class ChronologFs {
     if (s.ns !== 'src') return ERRNO_ROFS
     const base = this.#ensureSrcBase()
     if (base === null) return ERRNO_ROFS
-    if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
+    if (!this.#mayChange(base.topic)) return ERRNO_ACCES
     if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
     if (this.#srcKind(base, s.sub) !== null) return ERRNO_EXIST
     const parent = this.#srcKind(base, parentPath(s.sub))
@@ -1356,7 +1364,7 @@ export class ChronologFs {
     if (s.ns !== 'src') return ERRNO_ROFS
     const base = this.#ensureSrcBase()
     if (base === null) return ERRNO_ROFS
-    if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
+    if (!this.#mayChange(base.topic)) return ERRNO_ACCES
     if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
     const kind = this.#srcKind(base, s.sub)
     if (kind !== 'file') return kind === null ? ERRNO_NOENT : ERRNO_ISDIR
@@ -1372,7 +1380,7 @@ export class ChronologFs {
     if (s.ns !== 'src') return ERRNO_ROFS
     const base = this.#ensureSrcBase()
     if (base === null) return ERRNO_ROFS
-    if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
+    if (!this.#mayChange(base.topic)) return ERRNO_ACCES
     if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
     const kind = this.#srcKind(base, s.sub)
     if (kind !== 'dir') return kind === null ? ERRNO_NOENT : ERRNO_NOTDIR

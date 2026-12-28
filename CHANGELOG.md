@@ -20,6 +20,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- **Breaking: a step of a job sends only its signer's writes** (`chronolog/proc-tree` release 19, [WASI_PROCESSES.md](docs/WASI_PROCESSES.md#whose-writes-a-step-sends)). A member who stepped another's job sent its writes with their own rights: with rights the job's starter did not have, recorded as theirs. Now a process writes for the account that started the job, or that typed what it last read, and only a device of that account sends it. Others compute the job up to there; the record says in `waitsFor` whom it waits for, and `waitReason` may be `writer`. A first step of another that would write at once is refused (`proc:wasi:another_writer`), a line that one account began is dropped when another types, and only the starter's account changes `/src`. Whoever schedules steps sends one for an account only if `waitsFor` or input says it has something to do.
+
 ## [0.14.0] - 2026-12-28
 
 ### Outer shell
