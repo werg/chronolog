@@ -14,6 +14,9 @@
 \* Endorsements count distinct approver accounts (`account:<id>`, else the device key), among
 \* endorsers still eligible when the proposal settles; a proposal applies atomically in the fact
 \* that reaches the threshold, or that fact is refused (a lockout).
+\* Where the quorum says so (`renewOwnKeyrings`, itself set by a proposal), a person's key puts the
+\* spare in the place of a key of its account without the others: same account, no more capabilities
+\* (rust/core/rights/src/gained.rs, `heirs`).
 
 EXTENDS Naturals, FiniteSets
 
@@ -22,7 +25,7 @@ CONSTANTS
   Spare,             \* "s": a fresh key the administrator x generates
   ApproverAccounts,  \* {"x", "y", "z"}: the accounts in the quorum's approver group
   SpareAccounts,     \* {"none", "w", "y", "z"}: what a day-to-day admission may bind s to
-  Payloads,          \* {"route", "raise", "revokeY", "off"}
+  Payloads,          \* {"route", "raise", "revokeY", "renew", "off"}
   MaxTime
 
 VARIABLES
@@ -30,8 +33,10 @@ VARIABLES
   revoked,       \* devices this log removed (never eligible again in this model)
   acctS,         \* the account the spare key is bound to
   roleS,         \* the role the spare key is granted
+  ctlS,          \* who holds the spare key: x, who generated it, or whoever put it in the place of a key of their own
   threshold,     \* quorum threshold
   quorumOn,      \* whether governance is under the quorum
+  renewOn,       \* whether a person renews a key of theirs alone
   now,           \* authority time
   pStatus,       \* "none" | "pending" (one proposal slot, reused)
   pPayload,      \* the gated change it carries
@@ -41,16 +46,17 @@ VARIABLES
   badCount,      \* ghost: a proposal applied below threshold distinct eligible accounts
   badPersons,    \* ghost: a proposal applied with fewer distinct people than threshold
   badExpired,    \* ghost: a proposal applied after it lapsed
-  bypass         \* ghost: a gated change applied directly while the quorum was on
+  bypass,        \* ghost: a gated change applied directly while the quorum was on
+  badRenew       \* ghost: a renewal made an approver who was none, or gave a capability the old key had not
 
-vars == <<members, revoked, acctS, roleS, threshold, quorumOn, now, pStatus, pPayload, pEndorsers,
-          pExpires, pProposerKey, badCount, badPersons, badExpired, bypass>>
+vars == <<members, revoked, acctS, roleS, ctlS, threshold, quorumOn, renewOn, now, pStatus, pPayload, pEndorsers,
+          pExpires, pProposerKey, badCount, badPersons, badExpired, bypass, badRenew>>
 proposal == <<pStatus, pPayload, pEndorsers, pExpires, pProposerKey>>
-ghosts == <<badCount, badPersons, badExpired, bypass>>
+ghosts == <<badCount, badPersons, badExpired, bypass, badRenew>>
 
 Acct(d) == IF d = Spare THEN acctS ELSE IF d \in {"d1", "d2"} THEN "x" ELSE IF d = "d3" THEN "y" ELSE "z"
-\* Who really holds the key: the administrator generated the spare.
-Ctl(d) == IF d = Spare THEN "x" ELSE Acct(d)
+\* Who really holds the key.
+Ctl(d) == IF d = Spare THEN ctlS ELSE Acct(d)
 Role(d) == IF d = Spare THEN roleS ELSE IF d \in {"d1", "d2"} THEN "owner" ELSE "writer"
 RoleCaps(r) ==
   CASE r = "owner" -> {"read", "write", "admit", "govern"}
@@ -83,6 +89,7 @@ LockoutOK(Mbefore, Mafter, onAfter, Tafter, quorumChanged) ==
 NextMembers(pl) == IF pl = "revokeY" THEN members \ {"d3"} ELSE members
 NextThreshold(pl) == IF pl = "raise" THEN 3 ELSE threshold
 NextOn(pl) == IF pl = "off" THEN FALSE ELSE quorumOn
+NextRenew(pl) == IF pl = "renew" THEN TRUE ELSE IF pl = "off" THEN FALSE ELSE renewOn
 
 ClearProposal ==
   /\ pStatus' = "none" /\ pPayload' = "-" /\ pEndorsers' = {} /\ pExpires' = 0 /\ pProposerKey' = "-"
@@ -95,13 +102,14 @@ Settle(E, pl, exp, key) ==
        /\ revoked' = IF pl = "revokeY" THEN revoked \cup {"d3"} ELSE revoked
        /\ threshold' = NextThreshold(pl)
        /\ quorumOn' = NextOn(pl)
+       /\ renewOn' = NextRenew(pl)
        /\ ClearProposal
        /\ badCount' = (badCount \/ Count(members, E) < threshold)
        /\ badPersons' = (badPersons \/ Cardinality({Ctl(d) : d \in Counted(members, E)}) < threshold)
        /\ badExpired' = (badExpired \/ now > exp)
-       /\ UNCHANGED <<acctS, roleS, now, bypass>>
+       /\ UNCHANGED <<acctS, roleS, ctlS, now, bypass, badRenew>>
   ELSE /\ pStatus' = "pending" /\ pPayload' = pl /\ pEndorsers' = E /\ pExpires' = exp /\ pProposerKey' = key
-       /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn, now>>
+       /\ UNCHANGED <<members, revoked, acctS, roleS, ctlS, threshold, quorumOn, renewOn, now>>
        /\ UNCHANGED ghosts
 
 TypeOK ==
@@ -111,6 +119,8 @@ TypeOK ==
   /\ roleS \in {"none", "writer", "owner"}
   /\ threshold \in {2, 3}
   /\ quorumOn \in BOOLEAN
+  /\ renewOn \in BOOLEAN /\ badRenew \in BOOLEAN
+  /\ ctlS \in ApproverAccounts
   /\ now \in 0..MaxTime
   /\ pStatus \in {"none", "pending"}
   /\ pPayload \in Payloads \cup {"-"}
@@ -123,8 +133,11 @@ Init ==
   /\ revoked = {}
   /\ acctS = "none"
   /\ roleS = "none"
+  /\ ctlS = "x"
   /\ threshold = 2
   /\ quorumOn = TRUE
+  /\ renewOn = FALSE
+  /\ badRenew = FALSE
   /\ now = 0
   /\ pStatus = "none" /\ pPayload = "-" /\ pEndorsers = {} /\ pExpires = 0 /\ pProposerKey = "-"
   /\ badCount = FALSE /\ badPersons = FALSE /\ badExpired = FALSE /\ bypass = FALSE
@@ -151,7 +164,7 @@ Withdraw(d) ==
   /\ d \in members
   /\ Key(d) = pProposerKey
   /\ ClearProposal
-  /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn, now>>
+  /\ UNCHANGED <<members, revoked, acctS, roleS, ctlS, threshold, quorumOn, renewOn, now>>
   /\ UNCHANGED ghosts
 
 \* A lapsed proposal is dropped.
@@ -159,13 +172,13 @@ Lapse ==
   /\ pStatus = "pending"
   /\ now > pExpires
   /\ ClearProposal
-  /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn, now>>
+  /\ UNCHANGED <<members, revoked, acctS, roleS, ctlS, threshold, quorumOn, renewOn, now>>
   /\ UNCHANGED ghosts
 
 Tick ==
   /\ now < MaxTime
   /\ now' = now + 1
-  /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn>>
+  /\ UNCHANGED <<members, revoked, acctS, roleS, ctlS, threshold, quorumOn, renewOn>>
   /\ UNCHANGED proposal
   /\ UNCHANGED ghosts
 
@@ -176,7 +189,7 @@ Depart(d) ==
   /\ (quorumOn => LockoutOK(members, members \ {d}, TRUE, threshold, FALSE))
   /\ members' = members \ {d}
   /\ revoked' = revoked \cup {d}
-  /\ UNCHANGED <<acctS, roleS, threshold, quorumOn, now>>
+  /\ UNCHANGED <<acctS, roleS, ctlS, threshold, quorumOn, renewOn, now>>
   /\ UNCHANGED proposal
   /\ UNCHANGED ghosts
 
@@ -197,7 +210,8 @@ AdmitSpare(a, r) ==
   /\ members' = members \cup {Spare}
   /\ acctS' = a
   /\ roleS' = r
-  /\ UNCHANGED <<revoked, threshold, quorumOn, now>>
+  /\ ctlS' = "x"
+  /\ UNCHANGED <<revoked, threshold, quorumOn, renewOn, now>>
   /\ UNCHANGED proposal
   /\ UNCHANGED ghosts
 
@@ -209,13 +223,32 @@ DirectGovernance(d) ==
   /\ Governs(d)
   /\ DirectAllowed
   /\ bypass' = (bypass \/ quorumOn)
-  /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn, now, badCount, badPersons, badExpired>>
+  /\ UNCHANGED <<members, revoked, acctS, roleS, ctlS, threshold, quorumOn, renewOn, now, badCount, badPersons, badExpired, badRenew>>
+  /\ UNCHANGED proposal
+
+\* A key d puts the spare in the place of key k of its own account (k itself may be d), with account a and role r.
+RenewAllowed(d, k, a, r) == renewOn /\ Acct(d) = Acct(k) /\ a = Acct(k) /\ RoleCaps(r) \subseteq Caps(k)
+
+Renew(d, k, a, r) ==
+  /\ d \in members /\ k \in members
+  /\ Spare \notin members \cup revoked
+  /\ Acct(d) # "none"
+  /\ RenewAllowed(d, k, a, r)
+  /\ members' = (members \ {k}) \cup {Spare}
+  /\ revoked' = revoked \cup {k}
+  /\ acctS' = a
+  /\ roleS' = r
+  /\ ctlS' = Ctl(d)
+  /\ badRenew' = (badRenew \/ ~(RoleCaps(r) \subseteq Caps(k))
+                  \/ (a \in ApproverAccounts /\ a \notin ApproverKeys(members)))
+  /\ UNCHANGED <<threshold, quorumOn, renewOn, now, badCount, badPersons, badExpired, bypass>>
   /\ UNCHANGED proposal
 
 Next ==
   \/ \E d \in Devices, pl \in Payloads : Propose(d, pl)
   \/ \E d \in Devices : Endorse(d) \/ Withdraw(d) \/ Depart(d) \/ DirectGovernance(d)
   \/ \E a \in SpareAccounts, r \in {"writer", "owner"} : AdmitSpare(a, r)
+  \/ \E d, k \in Devices, a \in SpareAccounts, r \in {"writer", "owner"} : Renew(d, k, a, r)
   \/ Lapse
   \/ Tick
 
@@ -236,5 +269,9 @@ NoDirectGovernanceUnderQuorum == ~bypass
 
 \* 5. No single person reaches the threshold alone (no approver minted without the quorum).
 NoUnilateralGovernance == ~badPersons
+
+\* 6. What a person does alone to renew a key makes no approver and gives nothing the old key had not. (1 holds through it: nobody
+\*    is one approver less.)
+RenewalGainsNothing == ~badRenew
 
 ====

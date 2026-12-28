@@ -3784,7 +3784,9 @@ export class LogApplicationSession {
   #mayStart(group: string): boolean { return this.holdsGroup(group) && this.session.getGroupKey(group) !== null }
 
   /** One authority fact starting the next epoch of `groups`, sealed to their entitled members. */
-  async #startEpochs(groups: readonly string[], { removed = NO_ONE, before = [], added = NO_ONE, ...rest }: {
+  async #startEpochs(groups: readonly string[], { removed = NO_ONE, before = [], added = NO_ONE, heir, ...rest }: {
+    /** The keyring that takes this one's place in the same entry: every key this one holds goes to it with the entry. */
+    readonly heir?: { readonly principalHex: PrincipalId; readonly wrapKeyHex: string }
     readonly removed?: ReadonlySet<string>
     readonly before?: readonly AuthorityAssertion[]
     readonly added?: ReadonlySet<string>
@@ -3802,22 +3804,36 @@ export class LogApplicationSession {
       const key = generateEpochKey()
       const recipients = this.#recipients(group, removed, null, added)
       const hidden = g !== undefined && (g.pseudonyms.get(g.currentEpoch)?.size ?? 0) > 0
+      const to = recipients.map(r => ({ principalHex: r.principalHex, wrapKeyHex: at.registers.wrapKeys.get(r.principalHex)!, writes: this.session.authority!.writes(r.principalHex) }))
+      // (the keyring that takes this one's place is no member yet: it gets what this one gets)
+      if (heir !== undefined && !isCircle(group) && this.holdsGroup(group)) to.push({ ...heir, writes: this.session.authority!.writes(this.id) })
       // A pseudonym is a right to write without a name: only writers get one (a reader holding one
       // could write unseen), this device included when it may write
-      const seeds = new Map(recipients.map(r => [r.principalHex, hidden && this.session.authority!.writes(r.principalHex) ? createPseudonym() : null]))
+      const seeds = new Map(to.map(r => [r.principalHex, hidden && r.writes ? createPseudonym() : null]))
       const mine = seeds.get(this.id), own = mine !== undefined ? mine : hidden && this.session.authority!.writes(this.id) ? createPseudonym() : null
       // Whoever comes in by this very entry stands or falls with it
       const pending = recipients.filter(m => !added.has(m.principalHex) && !this.#finallyAdmitted(group, m.principalHex)).map(m => m.principalHex)
       const spec = groupEpoch(group, key, [...new Set([...seeds.values(), own])].flatMap(p => (p === null ? [] : [p.publicKey])))
       assertions.push({ relation: 'group_epoch', ...spec, ...(pending.length > 0 ? { pending } : {}) })
-      for (const r of recipients) {
-        const pseudonym = seeds.get(r.principalHex), wrapKeyHex = at.registers.wrapKeys.get(r.principalHex)!
-        const lockbox = await this.#seal(group, key, r.principalHex, wrapKeyHex, pseudonym?.seed)
+      for (const { principalHex, wrapKeyHex } of to) {
+        const pseudonym = seeds.get(principalHex)
+        const lockbox = await this.#seal(group, key, principalHex, wrapKeyHex, pseudonym?.seed)
         if (lockbox === null) continue
         lockboxes.push(lockbox)
-        ids.push(owedKeyId(group, lockbox.epoch, r.principalHex, wrapKeyHex))
+        ids.push(owedKeyId(group, lockbox.epoch, principalHex, wrapKeyHex))
       }
       started.push({ group, key, ...(own !== null ? { pseudonymSeed: own.seed } : {}) })
+    }
+    // Its earlier keys go after the new ones: what doesn't fit the entry comes from whoever else holds them
+    if (heir !== undefined) {
+      for (const [group, g] of at.registers.groups) {
+        if (isCircle(group) || !this.holdsGroup(group)) continue
+        for (const epoch of g.epochs.keys()) {
+          const held = this.session.getGroupKey(group, epoch)
+          const lockbox = held === null ? null : await this.#seal(group, held.key, heir.principalHex, heir.wrapKeyHex)
+          if (lockbox !== null) lockboxes.push(lockbox)
+        }
+      }
     }
     // The session holds each key from the fold that shows its epoch (never after: a reader would see
     // this device's own epoch without its key), and not at all when the fact is refused
@@ -5248,9 +5264,12 @@ export class LogApplicationSession {
    * service in reach is enrolled all the same, and the answer says that none has it yet (`sent`).
    *
    * The keyring signs the entry that lets it in (`keyringOwner.agreed`). `insteadOf` names one that goes in the same entry, with
-   * everybody it let in, also those this device knows of: the page gets new keys, and no moment has both or neither.
+   * everybody it let in, also those this device knows of: the page gets new keys, and no moment has both or neither. `keep` leaves in
+   * whom this device knows it let in, as `revokeKeyring` does. A keyring may name itself in `insteadOf`, to put another in its own
+   * place: the page's keys that it holds go to the new one with the entry. Under a quorum with `renewOwnKeyrings`, a person does this
+   * alone where the new keyring is theirs and no more than the old one (docs/AUTHORITY_MODEL.md §2.8).
    */
-  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
+  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string; readonly keep?: boolean; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
     return (await devices()).enrollKeyring(this.#devicesDesk, keyring, options)
   }
 

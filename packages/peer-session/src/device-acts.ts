@@ -226,7 +226,7 @@ async function affirmStep(desk: DeviceActsDesk, { registers: regs }: Now): Promi
 }
 
 /** `LogApplicationSession.enrollKeyring`. */
-export async function enrollKeyring(desk: DeviceActsDesk, keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
+export async function enrollKeyring(desk: DeviceActsDesk, keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string; readonly keep?: boolean; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
   const { app } = desk
   // A keyring is labelled by its scope, never by an account (`keyring:<scope>` names none)
   if (typeof (options as unknown) === 'string') throw keyringError('KEYRING_SCOPE_REQUIRED', 'enrollKeyring takes { scope, role?, insteadOf? }, not an account label')
@@ -238,11 +238,13 @@ export async function enrollKeyring(desk: DeviceActsDesk, keyring: LogPrincipalI
   let repaired = false
   if (existing === undefined) {
     const admitted: AuthorityAssertion[] = [...admitKeyringAs(principalHex, options.role ?? 'reader', options.scope, options.hostHeld), { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine }]
-    const removal = options.insteadOf === undefined ? null : desk.takesBack(options.insteadOf, false), gone = removal === null ? NO_ONE : desk.goneBy(removal)
+    const removal = options.insteadOf === undefined ? null : desk.takesBack(options.insteadOf, options.keep === true), gone = removal === null ? NO_ONE : desk.goneBy(removal)
+    // A keyring that puts another in its own place is out with this entry, and can't hand on keys afterwards: they go with it
+    const heir = removal?.relation === 'revoke_keyring' && removal.principalHex === app.id ? { principalHex, wrapKeyHex: mine } : undefined
     const { sent } = removal === null ? await desk.authority(admitted, { along: [keyring] })
-      : await desk.startEpochs(desk.keyedWithout(gone), { removed: gone, before: [...admitted, removal], along: [keyring] })
+      : await desk.startEpochs(desk.keyedWithout(gone), { removed: heir === undefined ? gone : new Set([...gone, app.id]), before: [...admitted, removal], along: [keyring], ...(heir === undefined ? {} : { heir }) })
     // Its keys follow with the first sync that reaches a service
-    if (!sent) return { created, repaired, sent, accountId: owner() }
+    if (!sent || heir !== undefined) return { created, repaired, sent, accountId: owner() }
   } else if (existing.accountId !== undefined) {
     throw keyringError('KEYRING_ACCOUNT_CONFLICT', `the keyring's key is a member as ${existing.accountId}, not a keyring`)
   } else if (existing.keyringScope !== options.scope) {
@@ -250,7 +252,7 @@ export async function enrollKeyring(desk: DeviceActsDesk, keyring: LogPrincipalI
       ? "the keyring's key is a member, not a keyring"
       : `the keyring is kept for ${existing.keyringScope}, not ${options.scope}`)
   } else if (options.insteadOf !== undefined && app.members().some(m => m.principalHex === principalOf(options.insteadOf!))) {
-    await desk.remove(desk.takesBack(options.insteadOf, false))
+    await desk.remove(desk.takesBack(options.insteadOf, options.keep === true))
   }
   const onLog = app.session.authority?.latest().registers.wrapKeys.get(principalHex)
   if (onLog === undefined) {

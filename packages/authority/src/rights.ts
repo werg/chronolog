@@ -16,6 +16,8 @@ export const EVERYBODY = 1, SIGNED = 2, VISITORS = 3, ORGS = 4, INVITEES = 5
 export const FIRST_SET = 16, FIRST_WORD = 32
 /** Words of the runtime that no role gives: to say who somebody is, and to come in by oneself. */
 export const VOUCH = 11, ENTER = 12
+/** The kind of a rule of the page's quorum under which a person puts a keyring of theirs in the place of another alone, like for like (`gained.rs`). */
+export const RENEWS = 2
 
 const WORDS: ReadonlyMap<string, number> = new Map(RUNTIME_CAPABILITIES.map((cap, i) => [cap, i]))
 export const runtimeWord = (cap: string): number | undefined => WORDS.get(cap)

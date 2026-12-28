@@ -334,8 +334,24 @@ the keyring asks for `agreed` before believing that a page is theirs.
 
 **One in the place of another.** `enrollKeyring(keyring, { scope, role, insteadOf })` enrolls one keyring and takes back another in the same entry, with everybody that one let in and
 new keys for the page's groups. So there is no moment with both or with neither. The new one is given like any other: where a quorum gates what its
-role holds, it takes the quorum, also one's own with the role of the old one. Taking the old one back takes nobody else. The scope says what a keyring is for: what stands before its colon is the kind. One that isn't confirmed yet
+role holds, it takes the quorum, also one's own with the role of the old one, unless the page lets people renew their keyrings alone (below). Taking the old one back takes nobody else.
+`keep: true` leaves in whom the old one let in, as `revokeKeyring` does. A keyring may name itself in `insteadOf`: the keys of the page's groups that it holds go to the new one with
+the entry, those from before too, and the new one is not among those the old one let in. The scope says what a keyring is for: what stands before its colon is the kind. One that isn't confirmed yet
 has its own scope (`home:unconfirmed`), and the confirmed one takes its place under `home`. Neither signs for the lists that other pages follow.
+
+**A person renews their own keyring.** A quorum may say so: `setQuorum({ ..., renewOwnKeyrings: true })`, left out by default. It is part of the rule, so saying it, and no longer saying it, takes the
+quorum. Then one entry that takes a keyring back and enrolls another takes no voice but the person's own, where all of this holds (the rights law judges it, whoever writes the client):
+
+- the new keyring is new on the page, and its owner is the old one's person;
+- the person says so: a confirmed device of theirs writes the entry, or the old keyring does;
+- it is no more than the old one: no word, place, app, group or scope that the old one hadn't, nothing for longer, everything that held the old one back (`hostHeld`, unconfirmed),
+  and what goes with another keyring of theirs goes on doing so;
+- one for one: each keyring that goes makes room for one that comes.
+
+Anything else in the entry is judged as ever. A greater role, somebody else's keyring, a keyring beside the others, and an unconfirmed device take the quorum as before. The person counts
+once before and after, so nothing is gained by renewing often, and a renewal that would leave fewer who decide than the quorum asks for is refused (`AUTHORITY_QUORUM_LOCKOUT`). A quorum
+with `noticeMs` cannot say this: there, changes of the rules wait for everybody. What the setting costs: whoever holds a person's confirmed device, or their keyring, puts a keyring of their own
+in its place without anybody else agreeing: it stays when that device is removed, and holds that person's one voice until it is taken back, as any keyring of theirs is.
 
 **A number to compare.** Two devices that hear of each other only through a service can't tell whether it changed what they said. `@chronolog/peer-session/short-number` gives both the same
 four digits, and a person compares them. It takes three messages: the asking device sends a commitment to its words and a random value (`NumberAsker.commitment`), the other answers with its own

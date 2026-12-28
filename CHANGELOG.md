@@ -8,6 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: rights.wasm is another.** A quorum may let people renew their own keyrings: `setQuorum({ ..., renewOwnKeyrings: true })`. Then `enrollKeyring(next, { scope, role, insteadOf })` takes no voice but the person's where the new keyring is theirs and no more than the old one. Left out, it takes the quorum as before; setting it takes the quorum. Not with `noticeMs`.
+- `enrollKeyring` takes `keep`, as `revokeKeyring` does: whom the old keyring let in stays.
+- A keyring can put another in its own place (`insteadOf` its own id). The new one was taken out again with what the old one had let in, and got no keys.
+- A change that puts out its own author is reported as sent. The session asked the service for more, was refused as no reader, and said the change hadn't arrived.
+
 ### On-log modules
 
 ## [0.13.0] - 2026-12-28
