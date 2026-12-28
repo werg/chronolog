@@ -667,10 +667,11 @@ fn owner_limit_refuses_too_many_processes_or_threads() {
     )
     .unwrap();
     let mut of = asked(&[]);
-    of.max_fuel = 100_000_000;
+    // Some 4,100 forks have to run before the numbers give out: each takes about 385,000 steps, and fuel by the million
+    of.max_fuel = 8_000_000_000;
     let prog = program(&parent, &of);
-    let err = match stated::run_process(&prog, &parent, of, 1 << 28) {
-        Ok(_) => panic!("expected owner limit refusal"),
+    let err = match stated::look_at_process(&prog, &parent, of, 1 << 32) {
+        Ok((steps, _)) => panic!("expected owner limit refusal, ran {steps} steps"),
         Err(e) => e.to_string(),
     };
     assert!(err.contains("too many processes or threads for a proof"), "unexpected error: {err}");

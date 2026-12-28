@@ -785,7 +785,7 @@ impl Shared {
         self.descs.push(OpenFd::new(FdKind::Dir, "/", true, false, Vec::new()));
         self.nets.push(Net::new());
         let files = (0..4).map(|fd| (fd, base + fd as usize)).collect();
-        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), cloexec: BTreeSet::new(), cwd: base + 4, umask: FIRST_UMASK, begins: Begins::default(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes || self.vfs.tmp_next_ino.is_some() { 0 } else { 4 } }
+        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), cloexec: BTreeSet::new(), cwd: base + 4, umask: FIRST_UMASK, begins: Begins::default(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes { 0 } else { 4 } }
     }
 
     /// `FileLocks.take`: flock's operations on the description `desc`; with 16, whether it could be taken.
@@ -1901,6 +1901,11 @@ impl Process {
         }
     }
 
+    /// A long-running job gives a new descriptor the lowest free number, as the runtime does: it counts none up.
+    pub(crate) fn takes_lowest_free(&mut self) {
+        self.table.first = 0;
+    }
+
     /// Restores this process's host-side state from a canonical `HostProcessState` and verified `HostRestoreData`.
     /// Refuses any unsupported field by name; verifies every content blob against its `ContentRef.hash`
     /// and `/tmp` against its `chronolog-proc-tmp/v4` `tmp_root`.
@@ -2086,8 +2091,8 @@ impl Process {
         sh.wrote_before(self.sink, state.written);
         self.rng_counter = state.rng_counter;
         self.next_fd = if state.next_fd == 0 { 4 } else { state.next_fd as i32 };
-        // A saved state is a long-running job's, which takes the lowest free number
-        self.table.first = 0;
+        // A saved state is a long-running job's
+        self.takes_lowest_free();
         self.table.umask = state.umask as i32;
         self.table.nonblock = state.nonblock.iter().map(|&f| f as i32).collect();
         if state.stdin_nonblock {
