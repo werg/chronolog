@@ -1,4 +1,4 @@
-import { equalBytes, bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
+import { equalBytes, bytesToHex, decodeUtf8, hexToBytes, takeOldest, utf8 } from '@chronolog/canonical'
 import { CAS_NODES_AT_ONCE, computeCasHash, encodeCasNode, hashCasNodes, prepareCasNode, preparedCasBytes, type CasNode, type CasPartition, type ContentAddressedStore, type PreparedCasNode } from './cas.js'
 import { CasContentInvalidError, CasMissingNodeError } from './cas-errors.js'
 
@@ -482,10 +482,7 @@ export class MerklePageFile {
       named = child === null || known.has(child)
     }
     if (!named) throw new CasContentInvalidError('MERKLE_PAGE_INTERIOR_CORRUPT')
-    if (this.#interiorCache.size >= MAX_CACHED_INTERIOR_NODES) {
-      const oldest = this.#interiorCache.keys().next().value
-      if (oldest !== undefined) this.#interiorCache.delete(oldest)
-    }
+    if (this.#interiorCache.size >= MAX_CACHED_INTERIOR_NODES) takeOldest(this.#interiorCache)
     this.#interiorCache.set(hash, bytes)
     return bytes
   }
@@ -495,8 +492,7 @@ export class MerklePageFile {
     if (this.#cleanPageCache.has(pageIndex)) {
       this.#cleanPageCache.delete(pageIndex)
     } else if (this.#cleanPageCache.size >= this.#maxCachedPages) {
-      const oldest = this.#cleanPageCache.keys().next().value
-      if (oldest !== undefined) this.#cleanPageCache.delete(oldest)
+      takeOldest(this.#cleanPageCache)
     }
     this.#cleanPageCache.set(pageIndex, page)
   }

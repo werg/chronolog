@@ -1,4 +1,4 @@
-import { bytesToHex, equalBytes, perfCount, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, perfCount, sha256Sync, takeOldest } from '@chronolog/canonical'
 import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify } from './mldsa65.js'
 export { installMLDSA65Module, mldsa65ForgetKeys, preloadMLDSA65 } from './mldsa65.js'
 
@@ -246,7 +246,7 @@ function remember(at: string, publicKey: Uint8Array, message: Uint8Array, signat
     publicKey: ownKey(publicKey), signature: new Uint8Array(signature), messageLength: message.length,
     message: message.length > MESSAGE_KEPT_BYTES ? sha256Sync(message) : new Uint8Array(message),
   })
-  if (memo.size > (ok ? VERIFY_MEMO_ENTRIES : REFUSED_MEMO_ENTRIES)) memo.delete(memo.keys().next().value!)
+  if (memo.size > (ok ? VERIFY_MEMO_ENTRIES : REFUSED_MEMO_ENTRIES)) takeOldest(memo)
 }
 /** A signature's name between tiers: a digest of all three (hashed only where receipts are in use). */
 const receiptOf = (publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): string =>
