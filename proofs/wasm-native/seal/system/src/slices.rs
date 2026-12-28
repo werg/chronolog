@@ -1,19 +1,21 @@
 //! One slice of a job (docs/WASM_NATIVE_JOBS.md): from the state that is named to the next one, or to the job's end. The program itself says where a slice may end and writes its frames
-//! (`lower/src/slices.rs`). Here its calls are walked, its memory is put in place and named, and the whole becomes the name of a state.
+//! (`lower/src/slices.rs`). Here its calls are walked, its memory and full host state (files, `/tmp`, `/mnt`, libraries, signals, locks, mappings) are put in place and named, and the whole becomes the name of a state.
 //!
 //! What is brought along of the state before is believed only for the name that it hashes to. Of its memory only those pages are brought that the slice uses. For all others the machine shows that nobody opens them
 //! (`runtime::rest`), and so they keep the hash that they have in the tree.
 
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use chronolog_wasi_proof_core::host::Process;
-use chronolog_wasi_proof_core::slices::{conclude, is_plain, Asked, How, NOTHING};
+use chronolog_wasi_proof_core::host::{HostRestoreData, Process};
+use chronolog_wasi_proof_core::slices::{conclude, Asked, How, NOTHING};
+use chronolog_wasi_proof_core::state_format::{ended_state, HostProcessState, ProcessState};
 use chronolog_wasi_proof_core::statement::sha256;
-use chronolog_wasm_lower::program::{GUEST_LINES, NOWHERE};
+use chronolog_wasm_lower::program::NOWHERE;
 use chronolog_wasm_lower::slices::{at_border, sites, FULL};
 use runtime::{refuse, rest, Message};
-use state::{follow, is_zero, put_page, Children, Digest, Nodes, Page, Pages, State, HOLE, PAGE, PAGE_AT, PAGE_END, PAGE_HEAD, PAGE_WORDS};
+use state::{follow, is_zero, put_page, Children, Digest, Nodes, Page, Pages, HOLE, PAGE, PAGE_AT, PAGE_END, PAGE_HEAD, PAGE_WORDS};
 
 use super::*;
 
@@ -44,6 +46,10 @@ impl Brought {
         let out = bytes(Space::Request, self.0, n);
         self.0 += (n as u32).next_multiple_of(8);
         out
+    }
+    fn sized(&mut self) -> Vec<u8> {
+        let n = self.word();
+        self.bytes(n)
     }
     fn digest(&mut self) -> Digest {
         self.bytes(32).try_into().unwrap_or_else(|_| no())
@@ -127,14 +133,14 @@ impl Looked {
         self.all.iter().map(one).collect()
     }
     /// Shows that no other page of a memory with so many is opened by anybody in the whole run. `first`: how many pages it began with. Those that were added later are in a chain of their own.
-    fn nothing_else(&self, first: u32, pages: u32) {
+    fn nothing_else(&self, owner: u32, first: u32, pages: u32) {
         let first = first.min(pages);
         let mut from = 0;
         for to in self.all.iter().map(|(number, ..)| *number).chain([pages]) {
             must(from <= to && to <= pages);
             for (part, added) in [(from.min(first)..to.min(first), false), (from.max(first)..to.max(first), true)] {
                 if !part.is_empty() {
-                    rest(FIRST, part, added);
+                    rest(owner, part, added);
                 }
             }
             from = to + (to < pages) as u32;
@@ -146,8 +152,6 @@ fn data() -> core::ops::Range<u32> {
     let data = site(sites::DATA);
     low(data)..high(data)
 }
-/// The memory of a program that runs alone.
-const FIRST: u32 = 1;
 fn page_at(bytes: &[u8], at: usize) -> &[u8; PAGE] {
     bytes[at..][..PAGE].try_into().unwrap_or_else(|_| no())
 }
@@ -170,6 +174,7 @@ fn same(a: &[u8; PAGE], b: &[u8; PAGE]) -> bool {
 struct Stopped {
     live: LiveInstance,
     first_frame: u64,
+    main_lines: u64,
 }
 impl Stopped {
     /// The lines from `line` on in `frame`, until they come back. They cost nothing. `at` is for those that read or write something.
@@ -177,7 +182,7 @@ impl Stopped {
         must(line != 0 && line < NOWHERE);
         // SAFETY: there is one thread
         let used = unsafe { USED };
-        give(Border::Line, &[GUEST_LINES | line as u64, frame]);
+        give(Border::Line, &[self.main_lines | line as u64, frame]);
         give(Border::Allowed, &[used, u64::MAX]);
         put_border(at_border::TO, at);
         put_border(at_border::FROM, at);
@@ -204,7 +209,7 @@ impl Stopped {
             unsafe { out.set_len(out.len() + size) };
             frame -= step;
             // A line of the program, as its calls leave it
-            let back = back ^ GUEST_LINES;
+            let back = back ^ self.main_lines;
             must(back < NOWHERE as u64);
             match site(sites::BACK + back as u32) {
                 sites::FIRST => break,
@@ -251,7 +256,7 @@ impl Stopped {
                 // Only a program that stands between two instructions goes on by itself
                 must(high(about) as u64 == sites::BETWEEN);
                 put_border(at_border::FROM, from);
-                self.live.thread.at = Some([GUEST_LINES | low(load) as u64, frame]);
+                self.live.thread.at = Some([self.main_lines | low(load) as u64, frame]);
                 return;
             }
             must(high(about) as u64 == sites::CALL);
@@ -272,25 +277,44 @@ struct Before {
     globals: Vec<u8>,
     slices: u64,
     fuel: u64,
-    written: [u64; 2],
+    host_state: HostProcessState,
+    host_restore: HostRestoreData,
 }
 impl Before {
     fn read(from: &mut Brought) -> Self {
         let salt = from.digest();
-        let [slices, fuel, out, err] = [(); 4].map(|()| from.word());
-        let n = from.word();
-        let frames = from.bytes(n);
-        let n = from.word();
-        let globals = from.bytes(n);
+        let [slices, fuel] = [(); 2].map(|()| from.word());
+        let frames = from.sized();
+        let globals = from.sized();
         let bytes = from.word();
         let memory = Pages { bytes, root: from.digest() };
-        Self { salt, memory, frames, globals, slices, fuel, written: [out, err] }
+        let host_bytes = from.sized();
+        let host_state = HostProcessState::decode(&host_bytes).unwrap_or_else(|why| refuse(why));
+        let restore_bytes = from.sized();
+        let host_restore = HostRestoreData::decode(&restore_bytes).unwrap_or_else(|why| refuse(why));
+        Self { salt, memory, frames, globals, slices, fuel, host_state, host_restore }
     }
 }
 
+/// Says the slice's run name, its starting state, and its ending state (96 bytes total).
+/// For an ended slice, `to` is `ended_state(run_name)` so it can never splice with `NOTHING` in `SliceChain`.
+fn close_slice(name: Digest, from: Digest, to: Digest) {
+    let [a, b] = LAST_NUMBERS;
+    bear(a as u32, b as u32, None);
+    let mut out = Vec::with_capacity(96);
+    out.extend_from_slice(&name);
+    out.extend_from_slice(&from);
+    out.extend_from_slice(&to);
+    say(out);
+}
+
 pub fn main() {
-    // Of one program for now
-    must(number(Space::Facts, 0) == 1);
+    let last = number(Space::Facts, 0);
+    if last == 0 || last >= MODULES {
+        refuse(&format!("a module in too high a place: a run can have modules in places 1 to {}", MODULES - 1));
+    }
+    // SAFETY: there is one thread
+    unsafe { LAST = last as u32 };
     let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default(), counters: Default::default() });
     let size = number(Space::Request, 8);
     let (inv, module) = Invocation::decode(&bytes(Space::Request, 16, size)).unwrap_or_else(|| no());
@@ -299,8 +323,7 @@ pub fn main() {
     must(quantum > 0 && quantum <= FULL);
     let next_salt = brought.digest();
     let begins = brought.word() == 0;
-    // Nothing that a slice of such a job doesn't have
-    must(inv.program_limits.max_fuel.is_none() && inv.processes.is_none());
+    let arrived_extra = if begins { Vec::new() } else { brought.sized() };
 
     let root = |hash: &[u8]| Digest::try_from(hash).unwrap_or_else(|_| no());
     let id = ModuleIdentity { module: root(&module) };
@@ -308,21 +331,36 @@ pub fn main() {
     let mut asked = Asked { from: NOTHING, quantum, arrived: vec![] };
     if begins {
         asked.arrived = inv.stdin.clone();
+    } else {
+        asked.arrived = arrived_extra;
     }
-    let (header, mut sh, launch, stdin) = setup_by(inv, &root).unwrap_or_else(|why| refuse(&why));
+    let (header, mut sh, mut launch, stdin) = setup_by(inv, &root).unwrap_or_else(|why| refuse(&why));
+    if !launch.env.iter().any(|(k, _)| k == "HOME") {
+        launch.env.push((String::from("HOME"), String::from("/tmp")));
+    }
+    sh.vfs.tmp_next_ino = Some(1 << 30);
     let program = ctx.compile(&module, most_memory, false).unwrap_or_else(|_| no());
     let mut process: Process = root_process(&mut sh, launch, stdin);
     let sink = process.sink;
     let Ok(live) = LiveInstance::instantiate(program) else { no() };
     let Some([_, first_frame]) = live.thread.at else { no() };
-    let mut it = Stopped { live, first_frame };
+    let main_place = live.number;
+    let main_lines = (main_place as u64) << LINE_BITS;
+    put_border(at_border::MAIN_LINES, main_lines);
+    let mut it = Stopped { live, first_frame, main_lines };
 
     let mut before = (0, 0);
     let mut memory = Pages { bytes: 0, root: HOLE };
     if !begins {
         let was = Before::read(&mut brought);
         must(sh.went_before(was.fuel).is_ok());
-        sh.wrote_before(sink, was.written);
+        process.restore_host_state(&mut sh, &was.host_state, &was.host_restore).unwrap_or_else(|why| refuse(why));
+        if let Some(ref link_state) = was.host_state.link {
+            sh.sync_to(&mut it.live);
+            let mut host = CoreHost { sh: &mut sh, proc: &mut process, ctx: ctx.clone(), linker: (None, &mut false) };
+            it.live.restore_link_state(&mut host, first_frame, link_state);
+        }
+        process.append_stdin(&mut sh, &asked.arrived);
         memory = was.memory;
         must(memory.bytes.is_multiple_of(PAGE_SIZE));
         it.go(site(sites::GROW) as u32, first_frame, memory.bytes / PAGE_SIZE);
@@ -334,16 +372,17 @@ pub fn main() {
         }
         it.put_frames(&was.frames);
         // From here on it is what it hashes to, whoever brought it
-        asked.from = State {
-            salt: was.salt,
-            memory: memory.name(sha256).unwrap_or_else(|_| no()),
-            frames: &was.frames,
-            globals: &was.globals,
-            slices: was.slices,
-            fuel: was.fuel,
-            host: process.kept(&sh),
-        }
-        .name(sha256);
+        let mem_name = memory.name(sha256).unwrap_or_else(|_| no());
+        let host_digest = was.host_state.digest();
+        asked.from = ProcessState::name_parts(
+            &was.salt,
+            &mem_name,
+            &was.frames,
+            &was.globals,
+            was.slices,
+            was.fuel,
+            &host_digest,
+        );
         must(asked.from != NOTHING && was.slices > 0);
         before = (was.slices, was.fuel);
         // The frames are read when the program goes on
@@ -364,39 +403,51 @@ pub fn main() {
         let end = match it.live.go() {
             _ if it.live.fuel < 0 => End::Trap { depth: 0, grow_refused: false },
             Why::Returned => End::Returned,
+            Why::Asked => continue,
             Why::Saved => {
                 must(sh.sync_from(&mut it.live).is_ok());
                 let Some([_, frame]) = it.live.thread.at else { no() };
                 let frames = it.frames(core::mem::take(&mut frames), frame);
                 let globals = it.globals();
                 let [out, err] = sh.written(sink);
-                let [frames_at, globals_at] = [&frames, &globals].map(|v| [v.as_ptr() as u64, v.len() as u64]);
+                let link_state = it.live.snapshot_link_state(it.first_frame);
+                let host_state = process.snapshot_host_state(&sh, link_state).unwrap_or_else(|why| refuse(why));
+                let host_restore = process.snapshot_restore_data(&sh);
+                let host_state_bytes = host_state.encode();
+                let host_restore_bytes = host_restore.encode();
+                let [frames_at, globals_at, host_at, restore_at] = [&frames, &globals, &host_state_bytes, &host_restore_bytes]
+                    .map(|v| [v.as_ptr() as u64, v.len() as u64]);
                 let left = process.unread(&sh).len() as u64;
-                let words: [u64; at_border::LEFT_WORDS] = [frames_at[0], frames_at[1], globals_at[0], globals_at[1], left, out, err, sh.used()];
+                let words: [u64; at_border::LEFT_WORDS] = [
+                    frames_at[0], frames_at[1],
+                    globals_at[0], globals_at[1],
+                    left, out, err, sh.used(),
+                    host_at[0], host_at[1],
+                    restore_at[0], restore_at[1],
+                ];
                 runtime::give_at(at_border::LEFT, &words);
                 it.live.measure();
                 let pages = looked.changes(Some(it.live.memory()));
                 let is = follow(sha256, &memory, it.live.len as u64, &pages, &mut brought);
-                let next = State {
-                    salt: next_salt,
-                    memory: is.and_then(|is| is.name(sha256)).unwrap_or_else(|_| no()),
-                    frames: &frames,
-                    globals: &globals,
-                    slices: before.0 + 1,
-                    fuel: sh.used(),
-                    host: process.kept(&sh),
-                };
-                let name = next.name(sha256);
+                let mem_name = is.and_then(|is| is.name(sha256)).unwrap_or_else(|_| no());
+                let host_digest = host_state.digest();
+                let name = ProcessState::name_parts(
+                    &next_salt,
+                    &mem_name,
+                    &frames,
+                    &globals,
+                    before.0 + 1,
+                    sh.used(),
+                    &host_digest,
+                );
                 // The prover still reads them
-                core::mem::forget((frames, globals));
+                core::mem::forget((frames, globals, host_state_bytes, host_restore_bytes));
                 break How::Suspended(name);
             }
             Why::Call(import, args) => {
                 let had = it.live.fuel;
                 let imports = it.live.module.clone();
                 let Import { module, field, .. } = &imports.imports[import];
-                must(is_plain(module, field));
-                // Only plain calls come here, and those of the linker are none
                 let mut host = CoreHost { sh: &mut sh, proc: &mut process, ctx: ctx.clone(), linker: (None, &mut false) };
                 match host.call(&mut it.live, module, field, &args) {
                     Ok(value) => {
@@ -405,15 +456,25 @@ pub fn main() {
                         pay((had - it.live.fuel) as u64);
                         continue;
                     }
-                    // It would have to wait
-                    Err(Stop::Turn(_)) => no(),
+                    Err(Stop::Turn(_)) => refuse("a slice of one process cannot wait for another process or thread"),
                     Err(stop) => End::Stopped(stop),
+                }
+            }
+            Why::Link(which, args) => {
+                let had = it.live.fuel;
+                let mut host = CoreHost { sh: &mut sh, proc: &mut process, ctx: ctx.clone(), linker: (None, &mut false) };
+                match it.live.link(&mut host, which, &args) {
+                    Ok(value) => {
+                        it.live.thread.answer = value;
+                        pay((had - it.live.fuel) as u64);
+                        continue;
+                    }
+                    Err(end) => end,
                 }
             }
             Why::Ended(Ended::Trapped) => End::Trap { depth: 0, grow_refused: false },
             Why::Ended(Ended::TooDeep) => End::Trap { depth: WASM_MAX_CALL_DEPTH + 1, grow_refused: false },
-            // It runs alone, and so its lines ask for nobody
-            Why::Asked | Why::Ended(Ended::Stopped) | Why::Link(..) | Why::Done(_) => no(),
+            Why::Ended(Ended::Stopped) | Why::Done(_) => no(),
         };
         break How::Ended(classify(&mut sh, &mut it.live, end));
     };
@@ -429,15 +490,32 @@ pub fn main() {
     }
     if !begins || matches!(how, How::Suspended(_)) {
         let first = it.live.module.first_pages * (PAGE_SIZE / PAGE as u64);
-        looked.nothing_else(fit(first) as u32, (it.live.len / PAGE) as u32);
+        looked.nothing_else(main_place, fit(first) as u32, (it.live.len / PAGE) as u32);
     }
+    let to_suspended = match &how {
+        How::Suspended(s) => Some(*s),
+        How::Ended(_) => None,
+    };
     let (stated, came) = conclude(&header, &id, &mut sh, sink, &asked, before.1, how).unwrap_or_else(|why| refuse(&why));
     let mut outcome = [0; 8];
     outcome[..6].copy_from_slice(&came.outcome);
-    let [out, err] = [&came.stdout, &came.stderr].map(|v| [v.as_ptr() as u64, v.len() as u64]);
-    let words: [u64; at_border::CAME_WORDS] = [u64::from_le_bytes(outcome), came.fuel, came.instructions, out[0], out[1], err[0], err[1]];
+    let reads_bytes = came.reads.unwrap_or_default();
+    let effects_bytes = came.effects.unwrap_or_default();
+    let [out, err, rds, eff] = [&came.stdout, &came.stderr, &reads_bytes, &effects_bytes]
+        .map(|v| [v.as_ptr() as u64, v.len() as u64]);
+    let words: [u64; at_border::CAME_WORDS] = [
+        u64::from_le_bytes(outcome),
+        came.fuel,
+        came.instructions,
+        out[0], out[1],
+        err[0], err[1],
+        rds[0], rds[1],
+        eff[0], eff[1],
+    ];
     runtime::give_at(at_border::CAME, &words);
-    close(stated.names.run);
+    core::mem::forget((came.stdout, came.stderr, reads_bytes, effects_bytes));
+    let to_state = to_suspended.unwrap_or_else(|| ended_state(&stated.names.run));
+    close_slice(stated.names.run, asked.from, to_state);
 }
 
 fn pay(fuel: u64) {

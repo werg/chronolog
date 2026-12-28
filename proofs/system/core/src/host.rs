@@ -279,6 +279,8 @@ pub struct OpenFd {
     data: Content,
     /// A drive file as the run found it, which no write has changed yet: `PagedFile`'s base.
     base: bool,
+    /// Unflushed `/mnt` write pending flush on close (matching `QuantumFd.dirty` in `wasi-proc-v3-quantum.ts`).
+    dirty: bool,
     package_dir: Option<Vec<vfs::DirItem>>,
     /// Which file it is: descriptions with the same number share its content.
     file: usize,
@@ -289,7 +291,7 @@ pub struct OpenFd {
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: data.into(), base: false, package_dir: None, file: 0, detached: false, request: Vec::new() }
+        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: data.into(), base: false, dirty: false, package_dir: None, file: 0, detached: false, request: Vec::new() }
     }
     /// The root directory, which a program has open at 3 when it starts.
     fn root() -> OpenFd {
@@ -419,6 +421,11 @@ pub struct Shared {
     pub(crate) proven: Option<(crate::statement::Proven, [u8; 32])>,
     /// The proofs that the run took, each once: the image and the SHA-256 of the journal.
     pub(crate) given: Vec<([u8; 32], [u8; 32])>,
+    /// Optional slice fuel floor for quantum-stepped execution: when set, `turn_over` stops the slice
+    /// as soon as `inst.fuel() <= floor`.
+    pub quantum_floor: Option<i64>,
+    /// Set to `true` by `turn_over` when the slice reached `quantum_floor`.
+    pub slice_stopped: bool,
 }
 
 impl Shared {
@@ -427,6 +434,42 @@ impl Shared {
         let taken = (image, crate::statement::sha256(&[journal]));
         if !self.given.contains(&taken) {
             self.given.push(taken);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn open_file_for_test(&mut self, path: &str, bytes: Vec<u8>) -> usize {
+        let idx = self.descs.len();
+        self.descs.push(OpenFd {
+            refs: 1,
+            kind: FdKind::File,
+            path: String::from(path),
+            writable: true,
+            write_only: false,
+            append: false,
+            offset: 0,
+            data: Content::from(bytes),
+            base: false,
+            dirty: false,
+            package_dir: None,
+            file: idx,
+            detached: false,
+            request: Vec::new(),
+        });
+        idx
+    }
+
+    #[doc(hidden)]
+    pub fn insert_maps_for_test(&mut self, pid: i32, pm: ProcessMaps) {
+        self.all_maps.insert(pid, pm);
+    }
+
+    #[doc(hidden)]
+    pub fn mapping_file_desc_for_test(&self, pid: i32, addr: u32) -> Option<usize> {
+        let pm = self.all_maps.get(&pid)?;
+        match pm.maps.get(&addr)?.target {
+            SharedTarget::File { desc, .. } => Some(desc),
+            SharedTarget::Anon(_) => None,
         }
     }
     pub fn used(&self) -> u64 {
@@ -590,10 +633,19 @@ impl Shared {
     /// `beginTurn`: a process has a whole turn from here on, once it has paid for what it takes (`take_shared`).
     pub fn begin_turn(&mut self, inst: &mut dyn Instance) {
         let left = inst.fuel();
-        inst.set_turn_end(if left > PROCESS_TURN_FUEL as i64 { left - PROCESS_TURN_FUEL as i64 } else { -1 });
+        let regular = if left > PROCESS_TURN_FUEL as i64 { left - PROCESS_TURN_FUEL as i64 } else { -1 };
+        let floor = self.quantum_floor.map_or(regular, |q| regular.max(q));
+        inst.set_turn_end(floor);
     }
     /// `poll`: `pid`, which is at a place where it may stop, has used its turn. Whether it stops, since others wait for theirs.
     pub fn turn_over(&mut self, pid: u32, inst: &mut dyn Instance) -> bool {
+        if let Some(q) = self.quantum_floor {
+            if inst.fuel() <= q {
+                self.sync_from(inst).expect("no more used than was there");
+                self.slice_stopped = true;
+                return true;
+            }
+        }
         if !self.schedule.contended() {
             self.begin_turn(inst);
             return false;
@@ -686,6 +738,11 @@ impl Shared {
     pub fn sink_output(&self, sink: usize) -> (&[u8], &[u8]) {
         (&self.sinks[sink].stdout, &self.sinks[sink].stderr)
     }
+    /// Takes stdout/stderr written during the current slice while preserving cumulative totals.
+    pub fn take_sink_delta(&mut self, sink: usize) -> (Vec<u8>, Vec<u8>) {
+        let s = &mut self.sinks[sink];
+        (core::mem::take(&mut s.stdout), core::mem::take(&mut s.stderr))
+    }
     /// Whether more was written to one of them than the runtime takes.
     pub fn sink_overflows(&self, sink: usize) -> bool {
         self.sinks[sink].stdout_total.max(self.sinks[sink].stderr_total) > MAX_STDIO_BYTES
@@ -727,7 +784,7 @@ impl Shared {
         self.descs.push(OpenFd::new(FdKind::Dir, "/", true, false, Vec::new()));
         self.nets.push(Net::new());
         let files = (0..4).map(|fd| (fd, base + fd as usize)).collect();
-        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), cloexec: BTreeSet::new(), cwd: base + 4, umask: FIRST_UMASK, begins: Begins::default(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes { 0 } else { 4 } }
+        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), cloexec: BTreeSet::new(), cwd: base + 4, umask: FIRST_UMASK, begins: Begins::default(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes && self.vfs.tmp_next_ino.is_none() { 0 } else { 4 } }
     }
 
     /// `FileLocks.take`: flock's operations on the description `desc`; with 16, whether it could be taken.
@@ -777,6 +834,15 @@ impl Shared {
             }
             None => {
                 if let Some(desc) = table.files.remove(&fd) {
+                    let d = &mut self.descs[desc];
+                    if d.dirty && !d.detached && d.kind == FdKind::File {
+                        if let Some((false, sub)) = overlay_slot(&d.path) {
+                            if !self.vfs.drive.mounted {
+                                self.vfs.flushed_paths.insert(sub);
+                            }
+                        }
+                        d.dirty = false;
+                    }
                     self.let_go(table.net, Passed::File(desc), false);
                     ERRNO_SUCCESS
                 } else {
@@ -1540,7 +1606,858 @@ pub struct Process {
     sent: BTreeMap<u32, u64>,
 }
 
+/// First `/tmp` inode allocated in sliced/quantum jobs (matches `TMP_FIRST_INO = 2 ** 30` in `wasi-proc-v3-quantum.ts`).
+pub const TMP_FIRST_INO: i64 = 1 << 30;
+const BLOB_FILE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Computes the exact `chronolog-proc-tmp/v4` CAS node hash matching `writeProcTmp` in `wasi-proc-v3-quantum.ts`.
+/// Returns `Ok(None)` when `/tmp` holds no files, directories, or symlinks (ignoring `"/"`).
+pub fn compute_tmp_root(
+    tmp_next_ino: i64,
+    nodes: &BTreeMap<String, crate::vfs::OverlayNode>,
+) -> Result<Option<[u8; 32]>, &'static str> {
+    use crate::cas::{blob_dag_hash, cas_node_hash, cas_ref};
+    use crate::json::Json;
+    use crate::vfs::NodeKind;
+
+    let mut dirs: Vec<Json> = Vec::new();
+    let mut files: Vec<Json> = Vec::new();
+    let mut symlinks: Vec<Json> = Vec::new();
+    let mut links: Vec<[u8; 32]> = Vec::new();
+
+    for (path, node) in nodes {
+        if path == "/" {
+            continue;
+        }
+        let mtime_str = alloc::format!(
+            "{}",
+            node.mtime_ns.unwrap_or_else(|| (i128::from(node.updated_at_ms) * 1_000_000) as u64)
+        );
+        match node.kind {
+            NodeKind::Dir => {
+                dirs.push(Json::Array(alloc::vec![
+                    Json::Str(path.clone()),
+                    Json::Int(node.ino),
+                    Json::Int(node.mode),
+                    Json::Str(mtime_str),
+                ]));
+            }
+            NodeKind::File => {
+                let bytes = node.bytes.start(u64::MAX).map_err(|_| "tmp_file_read")?;
+                if bytes.len() > BLOB_FILE_MAX_BYTES {
+                    return Err("unsupported_large_tmp_file");
+                }
+                let hash = blob_dag_hash(&bytes);
+                let len = bytes.len() as i64;
+                let mode_json = if node.unset {
+                    if node.program {
+                        Json::Str(String::from("program"))
+                    } else {
+                        Json::Null
+                    }
+                } else {
+                    Json::Int(node.mode)
+                };
+                files.push(Json::Array(alloc::vec![
+                    Json::Str(path.clone()),
+                    Json::Int(node.ino),
+                    Json::Str(cas_ref(&hash)),
+                    Json::Int(len),
+                    Json::Int(len),
+                    mode_json,
+                    Json::Str(mtime_str),
+                ]));
+                links.push(hash);
+            }
+            NodeKind::Symlink => {
+                let target = node.target.as_ref().ok_or("tmp_symlink_missing_target")?;
+                symlinks.push(Json::Array(alloc::vec![
+                    Json::Str(path.clone()),
+                    Json::Int(node.ino),
+                    Json::Str(target.clone()),
+                    Json::Str(mtime_str),
+                ]));
+            }
+            NodeKind::Device => return Err("unsupported_tmp_device"),
+        }
+    }
+
+    if dirs.is_empty() && files.is_empty() && symlinks.is_empty() {
+        return Ok(None);
+    }
+
+    links.sort();
+    links.dedup();
+    let doc = Json::Object(alloc::vec![
+        (String::from("dirs"), Json::Array(dirs)),
+        (String::from("files"), Json::Array(files)),
+        (String::from("format"), Json::Str(String::from("chronolog-proc-tmp/v4"))),
+        (String::from("nextIno"), Json::Int(tmp_next_ino)),
+        (String::from("symlinks"), Json::Array(symlinks)),
+    ]);
+    let bytes = doc.canonical_string().into_bytes();
+    Ok(Some(cas_node_hash(&bytes, &links)))
+}
+
+/// One `/tmp` node supplied by the prover to restore `Vfs::tmp_nodes`, verified against `tmp_root` (`chronolog-proc-tmp/v4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TmpNodeSnapshot {
+    pub path: String,
+    pub kind: u8,
+    pub ino: i64,
+    pub mode: i64,
+    pub mtime_ns: u64,
+    pub unset: bool,
+    pub program: bool,
+    pub bytes: Vec<u8>,
+    pub target: Option<String>,
+}
+
+/// Content blobs and `/tmp` nodes brought by the prover to restore a `HostProcessState`.
+/// Every content blob is verified against its `ContentRef.hash`, and `tmp_nodes` + `tmp_next_ino` against `tmp_root` (`chronolog-proc-tmp/v4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRestoreData {
+    pub blobs: BTreeMap<[u8; 32], Vec<u8>>,
+    pub tmp_next_ino: i64,
+    pub tmp_nodes: Vec<TmpNodeSnapshot>,
+}
+
+impl Default for HostRestoreData {
+    fn default() -> Self {
+        Self {
+            blobs: BTreeMap::new(),
+            tmp_next_ino: TMP_FIRST_INO,
+            tmp_nodes: Vec::new(),
+        }
+    }
+}
+
+impl HostRestoreData {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.blobs.len() as u32).to_le_bytes());
+        for (hash, bytes) in &self.blobs {
+            out.extend_from_slice(hash);
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out.extend_from_slice(&self.tmp_next_ino.to_le_bytes());
+        out.extend_from_slice(&(self.tmp_nodes.len() as u32).to_le_bytes());
+        for node in &self.tmp_nodes {
+            out.extend_from_slice(&(node.path.len() as u32).to_le_bytes());
+            out.extend_from_slice(node.path.as_bytes());
+            out.push(node.kind);
+            out.extend_from_slice(&node.ino.to_le_bytes());
+            out.extend_from_slice(&node.mode.to_le_bytes());
+            out.extend_from_slice(&node.mtime_ns.to_le_bytes());
+            out.push(u8::from(node.unset) | (u8::from(node.program) << 1));
+            out.extend_from_slice(&(node.bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&node.bytes);
+            match &node.target {
+                None => out.push(0),
+                Some(t) => {
+                    out.push(1);
+                    out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+                    out.extend_from_slice(t.as_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode(mut bytes: &[u8]) -> Result<Self, &'static str> {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8], &'static str> {
+            let (h, t) = b.split_at_checked(n).ok_or("host_restore_eof")?;
+            *b = t;
+            Ok(h)
+        }
+        let u32_le = |b: &mut &[u8]| -> Result<u32, &'static str> {
+            Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()))
+        };
+        let u64_le = |b: &mut &[u8]| -> Result<u64, &'static str> {
+            Ok(u64::from_le_bytes(take(b, 8)?.try_into().unwrap()))
+        };
+        let i64_le = |b: &mut &[u8]| -> Result<i64, &'static str> {
+            Ok(i64::from_le_bytes(take(b, 8)?.try_into().unwrap()))
+        };
+        let n_blobs = u32_le(&mut bytes)? as usize;
+        let mut blobs = BTreeMap::new();
+        for _ in 0..n_blobs {
+            let hash: [u8; 32] = take(&mut bytes, 32)?.try_into().unwrap();
+            let len = u32_le(&mut bytes)? as usize;
+            let data = take(&mut bytes, len)?.to_vec();
+            blobs.insert(hash, data);
+        }
+        let tmp_next_ino = i64_le(&mut bytes)?;
+        let n_tmp = u32_le(&mut bytes)? as usize;
+        let mut tmp_nodes = Vec::with_capacity(n_tmp.min(4096));
+        for _ in 0..n_tmp {
+            let plen = u32_le(&mut bytes)? as usize;
+            let path = String::from_utf8(take(&mut bytes, plen)?.to_vec()).map_err(|_| "host_restore_utf8")?;
+            let kind = take(&mut bytes, 1)?[0];
+            let ino = i64_le(&mut bytes)?;
+            let mode = i64_le(&mut bytes)?;
+            let mtime_ns = u64_le(&mut bytes)?;
+            let flags = take(&mut bytes, 1)?[0];
+            if flags & !3 != 0 {
+                return Err("host_restore_flags");
+            }
+            let blen = u32_le(&mut bytes)? as usize;
+            let data = take(&mut bytes, blen)?.to_vec();
+            let target = match take(&mut bytes, 1)?[0] {
+                0 => None,
+                1 => {
+                    let tlen = u32_le(&mut bytes)? as usize;
+                    Some(String::from_utf8(take(&mut bytes, tlen)?.to_vec()).map_err(|_| "host_restore_utf8")?)
+                }
+                _ => return Err("host_restore_tag"),
+            };
+            tmp_nodes.push(TmpNodeSnapshot {
+                path,
+                kind,
+                ino,
+                mode,
+                mtime_ns,
+                unset: flags & 1 != 0,
+                program: flags & 2 != 0,
+                bytes: data,
+                target,
+            });
+        }
+        if !bytes.is_empty() {
+            return Err("host_restore_trailing");
+        }
+        Ok(Self { blobs, tmp_next_ino, tmp_nodes })
+    }
+}
+
 impl Process {
+    /// Captures the content blobs and `/tmp` nodes needed to restore a `snapshot_host_state` checkpoint.
+    pub fn snapshot_restore_data(&self, sh: &Shared) -> HostRestoreData {
+        use crate::cas::blob_dag_hash;
+        use crate::vfs::NodeKind;
+        let mut blobs = BTreeMap::new();
+        for (&fd, &desc_idx) in &self.table.files {
+            if fd < 0 { continue; }
+            let d = &sh.descs[desc_idx];
+            if d.kind == FdKind::File {
+                let bytes = d.data.start(u64::MAX).unwrap_or_default();
+                let hash = blob_dag_hash(&bytes);
+                blobs.entry(hash).or_insert(bytes);
+            }
+        }
+        if let Some(pm) = sh.all_maps.get(&self.table.pid) {
+            for m in pm.maps.values() {
+                if let crate::shared_maps::SharedTarget::File { desc, .. } = m.target {
+                    if let Some(d) = sh.descs.get(desc) {
+                        if d.kind == FdKind::File {
+                            let bytes = d.data.start(u64::MAX).unwrap_or_default();
+                            let hash = blob_dag_hash(&bytes);
+                            blobs.entry(hash).or_insert(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        for node in sh.vfs.mnt_overlay.values() {
+            if node.kind == NodeKind::File {
+                let bytes = node.bytes.start(u64::MAX).unwrap_or_default();
+                let hash = blob_dag_hash(&bytes);
+                blobs.entry(hash).or_insert(bytes);
+            }
+        }
+        let mut tmp_nodes = Vec::new();
+        for (path, node) in &sh.vfs.tmp_nodes {
+            if path == "/" {
+                continue;
+            }
+            let bytes = if node.kind == NodeKind::File {
+                node.bytes.start(u64::MAX).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            tmp_nodes.push(TmpNodeSnapshot {
+                path: path.clone(),
+                kind: node.kind as u8,
+                ino: node.ino,
+                mode: node.mode,
+                mtime_ns: node.mtime_ns.unwrap_or_else(|| (i128::from(node.updated_at_ms) * 1_000_000) as u64),
+                unset: node.unset,
+                program: node.program,
+                bytes,
+                target: node.target.clone(),
+            });
+        }
+        HostRestoreData {
+            blobs,
+            tmp_next_ino: sh.vfs.tmp_next_ino.unwrap_or(TMP_FIRST_INO),
+            tmp_nodes,
+        }
+    }
+
+    /// Restores this process's host-side state from a canonical `HostProcessState` and verified `HostRestoreData`.
+    /// Refuses any unsupported field by name; verifies every content blob against its `ContentRef.hash`
+    /// and `/tmp` against its `chronolog-proc-tmp/v4` `tmp_root`.
+    pub fn restore_host_state(
+        &mut self,
+        sh: &mut Shared,
+        state: &crate::state_format::HostProcessState,
+        data: &HostRestoreData,
+    ) -> Result<(), &'static str> {
+        use crate::cas::blob_dag_hash;
+        use crate::state_format::BuiltinFd;
+        use crate::vfs::{NodeKind, OverlayNode};
+
+        if state.terminal.is_some() {
+            return Err("unsupported_terminal_state");
+        }
+        if !state.locks.is_empty() {
+            return Err("unsupported_locks_state");
+        }
+        if state.poll_since.is_some() {
+            return Err("unsupported_poll_since_state");
+        }
+        if state.cwd_name.is_some() {
+            return Err("unsupported_cwd_name_state");
+        }
+        sh.vfs.flushed_paths = state.flushed_paths.iter().cloned().collect();
+
+        // 1. Verify and restore /tmp nodes against exact `chronolog-proc-tmp/v4` tmp_root
+        sh.vfs.tmp_nodes.clear();
+        sh.vfs.tmp_nodes.insert(
+            String::from("/"),
+            OverlayNode {
+                kind: NodeKind::Dir,
+                ino: 2,
+                mode: 0o777,
+                bytes: Content::default(),
+                base: false,
+                target: None,
+                updated_at_ms: sh.time_ms,
+                mtime_ns: None,
+                unset: false,
+                program: false,
+                phase: None,
+            },
+        );
+        sh.vfs.tmp_next_ino = Some(data.tmp_next_ino);
+        let mut prev_path: Option<&str> = None;
+        for node in &data.tmp_nodes {
+            if node.path == "/" {
+                return Err("tmp_root_invalid_entry");
+            }
+            if prev_path.is_some_and(|p| p >= node.path.as_str()) {
+                return Err("tmp_nodes_unsorted");
+            }
+            prev_path = Some(&node.path);
+            let kind = match node.kind {
+                0 => NodeKind::File,
+                1 => NodeKind::Dir,
+                2 => NodeKind::Symlink,
+                _ => return Err("tmp_node_kind"),
+            };
+            sh.vfs.tmp_nodes.insert(
+                node.path.clone(),
+                OverlayNode {
+                    kind,
+                    ino: node.ino,
+                    mode: node.mode,
+                    bytes: Content::from(node.bytes.clone()),
+                    base: false,
+                    target: node.target.clone(),
+                    updated_at_ms: sh.time_ms,
+                    mtime_ns: Some(node.mtime_ns),
+                    unset: node.unset,
+                    program: node.program,
+                    phase: None,
+                },
+            );
+        }
+        let computed_tmp_root = compute_tmp_root(data.tmp_next_ino, &sh.vfs.tmp_nodes)?;
+        if computed_tmp_root != state.tmp_root {
+            return Err("tmp_root_mismatch");
+        }
+
+        // 2. Verify and restore /mnt overlay files, dirs, symlinks, modes, times, and deletes
+        let fetch_blob = |cref: &crate::state_format::ContentRef| -> Result<Vec<u8>, &'static str> {
+            if cref.paged {
+                return Err("unsupported_paged_content_ref");
+            }
+            let bytes = data.blobs.get(&cref.hash).ok_or("missing_content_blob")?;
+            if bytes.len() as u64 != cref.size || blob_dag_hash(bytes) != cref.hash {
+                return Err("content_blob_hash_mismatch");
+            }
+            Ok(bytes.clone())
+        };
+        sh.vfs.mnt_overlay.clear();
+        sh.vfs.mnt_deleted.clear();
+        sh.vfs.modes.clear();
+        sh.vfs.times.clear();
+        for (p, m) in &state.modes {
+            sh.vfs.modes.insert(p.clone(), i64::from(*m));
+        }
+        for (p, t) in &state.times {
+            sh.vfs.times.insert(p.clone(), *t);
+        }
+        match state.changed_ns {
+            Some(ns) => {
+                sh.vfs.shown_ns = ns;
+                sh.vfs.changed = true;
+            }
+            None => {
+                sh.vfs.changed = false;
+            }
+        }
+        let mut next_ino = 1000i64;
+        for (path, cref) in &state.overlay_files {
+            let bytes = fetch_blob(cref)?;
+            let mode = sh.vfs.modes.get(path).copied();
+            let mtime_ns = sh.vfs.times.get(path).copied();
+            sh.vfs.mnt_overlay.insert(
+                path.clone(),
+                OverlayNode {
+                    kind: NodeKind::File,
+                    ino: next_ino,
+                    mode: mode.unwrap_or(if cref.program { 0o755 } else { 0o644 }),
+                    bytes: Content::from(bytes),
+                    base: false,
+                    target: None,
+                    updated_at_ms: sh.time_ms,
+                    mtime_ns,
+                    unset: mode.is_none(),
+                    program: cref.program,
+                    phase: Some(0),
+                },
+            );
+            next_ino += 1;
+        }
+        for path in &state.overlay_dirs {
+            let mode = sh.vfs.modes.get(path).copied().unwrap_or(0o755);
+            let mtime_ns = sh.vfs.times.get(path).copied();
+            sh.vfs.mnt_overlay.insert(
+                path.clone(),
+                OverlayNode {
+                    kind: NodeKind::Dir,
+                    ino: next_ino,
+                    mode,
+                    bytes: Content::from(Vec::new()),
+                    base: false,
+                    target: None,
+                    updated_at_ms: sh.time_ms,
+                    mtime_ns,
+                    unset: false,
+                    program: false,
+                    phase: Some(0),
+                },
+            );
+            next_ino += 1;
+        }
+        for (path, target) in &state.symlinks {
+            let mtime_ns = sh.vfs.times.get(path).copied();
+            sh.vfs.mnt_overlay.insert(
+                path.clone(),
+                OverlayNode {
+                    kind: NodeKind::Symlink,
+                    ino: next_ino,
+                    mode: 0o777,
+                    bytes: Content::from(Vec::new()),
+                    base: false,
+                    target: Some(target.clone()),
+                    updated_at_ms: sh.time_ms,
+                    mtime_ns,
+                    unset: false,
+                    program: false,
+                    phase: Some(0),
+                },
+            );
+            next_ino += 1;
+        }
+        for path in &state.deleted_paths {
+            sh.vfs.mnt_deleted.insert(path.clone());
+        }
+
+        // 3. Streams, counters, cwd, umask, nonblock, cloexec
+        sh.wrote_before(self.sink, state.written);
+        self.rng_counter = state.rng_counter;
+        self.next_fd = if state.next_fd == 0 { 4 } else { state.next_fd as i32 };
+        self.table.umask = state.umask as i32;
+        self.table.nonblock = state.nonblock.iter().map(|&f| f as i32).collect();
+        if state.stdin_nonblock {
+            self.table.nonblock.insert(0);
+        }
+        self.table.cloexec = state.cloexec.iter().map(|&f| f as i32).collect();
+        if let Some(cwd_desc) = sh.descs.get_mut(self.table.cwd) {
+            match &state.cwd {
+                Some(path) => {
+                    cwd_desc.path = path.clone();
+                    cwd_desc.detached = false;
+                }
+                None => {
+                    cwd_desc.detached = true;
+                }
+            }
+        }
+
+        // 4. Open file descriptors and aliases
+        // When `state.open_fds` has no builtin 0..=3 entries (plain non-ext snapshot), keep fresh stdio/preopen 0..=3
+        // with `state.unread` on stdin, and add any extra `fd > 3` or negative backing fds.
+        let has_builtins = state.open_fds.iter().any(|f| f.fd >= 0 && f.fd <= 3);
+        let mut fd_to_desc: BTreeMap<i32, usize> = BTreeMap::new();
+        if has_builtins {
+            self.table.files.clear();
+        } else {
+            // Update fd 0 with unread stdin and keep 0..=3, clearing any higher fds
+            self.table.files.retain(|&fd, _| (0..=3).contains(&fd));
+            if let Some(&stdin_idx) = self.table.files.get(&0) {
+                sh.descs[stdin_idx].data = Content::from(state.unread.clone());
+                sh.descs[stdin_idx].offset = 0;
+            }
+            for (&fd, &desc_idx) in &self.table.files {
+                fd_to_desc.insert(fd, desc_idx);
+            }
+        }
+        for f in &state.open_fds {
+            let (kind, bytes) = match f.builtin {
+                BuiltinFd::Stdin => (FdKind::Stdin, state.unread.clone()),
+                BuiltinFd::Stdout => (FdKind::Stdout, Vec::new()),
+                BuiltinFd::Stderr => (FdKind::Stderr, Vec::new()),
+                BuiltinFd::Preopen => (FdKind::Preopen, Vec::new()),
+                BuiltinFd::Chronolog => (FdKind::Chronolog, Vec::new()),
+                BuiltinFd::Device => (FdKind::Device, Vec::new()),
+                BuiltinFd::None if f.directory => (FdKind::Dir, Vec::new()),
+                BuiltinFd::None => {
+                    if let Some(prior_fd) = f.content_of {
+                        let &prior_idx = fd_to_desc.get(&prior_fd).ok_or("invalid_content_of_fd")?;
+                        let b = sh.descs[prior_idx].data.start(u64::MAX).map_err(|_| "content_of_read")?;
+                        (FdKind::File, b)
+                    } else if let Some(cref) = f.content.as_ref() {
+                        (FdKind::File, fetch_blob(cref)?)
+                    } else if f.path.starts_with("/pkg/") {
+                        // Read-only package files are stored in-place (`inPlace: true` in TS): reopen from packages.
+                        let c = sh.vfs.open_stored(&f.path).map_err(|_| "missing_pkg_open_fd")?.ok_or("missing_pkg_open_fd")?;
+                        let b = c.start(u64::MAX).map_err(|_| "pkg_open_fd_read")?;
+                        (FdKind::File, b)
+                    } else {
+                        return Err("missing_open_fd_content");
+                    }
+                }
+            };
+            let desc_idx = sh.descs.len();
+            sh.descs.push(OpenFd {
+                refs: 1,
+                kind,
+                path: f.path.clone(),
+                writable: f.writable,
+                write_only: f.write_only,
+                append: f.append,
+                offset: if f.builtin == BuiltinFd::Stdin { 0 } else { f.offset as i64 },
+                data: Content::from(bytes),
+                base: !f.dirty && kind == FdKind::File,
+                dirty: f.dirty,
+                package_dir: None,
+                file: desc_idx,
+                detached: f.detached,
+                request: Vec::new(),
+            });
+            if f.fd >= 0 {
+                self.table.files.insert(f.fd, desc_idx);
+            }
+            fd_to_desc.insert(f.fd, desc_idx);
+        }
+        for &(alias_fd, target_fd) in &state.aliases {
+            let &desc_idx = fd_to_desc.get(&(target_fd as i32)).ok_or("invalid_fd_alias")?;
+            sh.descs[desc_idx].refs += 1;
+            self.table.files.insert(alias_fd as i32, desc_idx);
+        }
+
+        // 5. Signals
+        match &state.signals {
+            Some(sigs) => {
+                sh.signals.insert(self.table.pid, Signals::from_state(sigs));
+            }
+            None => {
+                sh.signals.remove(&self.table.pid);
+            }
+        }
+
+        // 6. Shared memory mappings — resolve every `m.shared_fd` through `fd_to_desc` (never raw old internal indices)
+        if state.mappings.is_empty() {
+            sh.all_maps.remove(&self.table.pid);
+        } else {
+            let mut pm = ProcessMaps::default();
+            for m in &state.mappings {
+                let &desc = fd_to_desc.get(&m.shared_fd).ok_or("invalid_mapping_shared_fd")?;
+                pm.maps.insert(
+                    m.addr,
+                    SharedMap {
+                        addr: m.addr,
+                        len: m.len,
+                        prot: m.prot,
+                        offset: m.offset,
+                        target: SharedTarget::File { desc, file_id: desc },
+                        writable: (m.prot & 2) != 0,
+                        region: m.region,
+                        behind: m.behind,
+                    },
+                );
+            }
+            sh.all_maps.insert(self.table.pid, pm);
+        }
+
+        Ok(())
+    }
+
+    /// Snapshots this process's host-side state into canonical `HostProcessState` for slice checkpoints.
+    /// Refuses with a named error if any live state cannot be represented faithfully in the format.
+    pub fn snapshot_host_state(
+        &self,
+        sh: &Shared,
+        link: Option<crate::state_format::LinkState>,
+    ) -> Result<crate::state_format::HostProcessState, &'static str> {
+        use crate::cas::blob_dag_hash;
+        use crate::state_format::{BuiltinFd, ContentRef, HostProcessState, OpenFdState, SharedMapState};
+        use crate::vfs::NodeKind;
+
+        // Refuse any live state that the binary format cannot represent faithfully
+        if !sh.vfs.moves.is_empty() {
+            return Err("unsupported_drive_moves");
+        }
+        if !sh.vfs.sealed.is_empty() {
+            return Err("unsupported_sealed_phases");
+        }
+        if sh.vfs.nix_nodes.keys().any(|k| k != "/") {
+            return Err("unsupported_nix_nodes");
+        }
+        if !sh.anon_buffers.is_empty() {
+            return Err("unsupported_anon_shared_maps");
+        }
+        if !self.sent.is_empty() {
+            return Err("unsupported_pending_pipe_write");
+        }
+        if !self.table.handles.is_empty() {
+            return Err("unsupported_ext_handles");
+        }
+
+        let content_ref = |c: &crate::content::Content, program: bool| -> Result<ContentRef, &'static str> {
+            let bytes = c.start(u64::MAX).map_err(|_| "content_read_failed")?;
+            if bytes.len() > BLOB_FILE_MAX_BYTES {
+                return Err("unsupported_paged_file_in_slice_state");
+            }
+            let hash = blob_dag_hash(&bytes);
+            Ok(ContentRef {
+                hash,
+                size: bytes.len() as u64,
+                stored: bytes.len() as u64,
+                paged: false,
+                program,
+            })
+        };
+
+        let cwd = self.cwd(sh).map(String::from);
+        let signals = sh.signals.get(&self.table.pid).map(|s| s.to_state());
+        let has_maps = sh.all_maps.get(&self.table.pid).is_some_and(|pm| !pm.maps.is_empty());
+        let stdin_nonblock = self.table.nonblock.contains(&0);
+        let nonblock: Vec<u32> = self.table.nonblock.iter().filter(|&&f| f >= 0).map(|&f| f as u32).collect();
+        let cloexec: Vec<u32> = self.table.cloexec.iter().filter(|&&f| f >= 0).map(|&f| f as u32).collect();
+
+        // Check whether any default 0..=3 descriptor was altered/closed/aliased or any ext feature was used
+        let standard_stdio = (0..=3i32).all(|fd| {
+            self.table.files.get(&fd).is_some_and(|&i| match fd {
+                0 => sh.descs[i].kind == FdKind::Stdin,
+                1 => sh.descs[i].kind == FdKind::Stdout,
+                2 => sh.descs[i].kind == FdKind::Stderr,
+                3 => sh.descs[i].kind == FdKind::Preopen,
+                _ => false,
+            })
+        });
+        let has_aliases = {
+            let mut seen = alloc::collections::BTreeSet::new();
+            self.table.files.values().any(|&idx| !seen.insert(idx))
+        };
+        let ext_used = sh.posix_processes
+            || !standard_stdio
+            || has_aliases
+            || !nonblock.is_empty()
+            || !cloexec.is_empty()
+            || cwd.as_deref() != Some("/")
+            || self.table.umask != 0o022
+            || signals.is_some()
+            || has_maps;
+
+        let mut open_fds = Vec::new();
+        let mut seen_desc: BTreeMap<usize, i32> = BTreeMap::new();
+        let mut aliases = Vec::new();
+        let push_desc = |fd_num: i32,
+                         desc_idx: usize,
+                         open_fds: &mut Vec<OpenFdState>,
+                         seen_desc: &mut BTreeMap<usize, i32>|
+         -> Result<(), &'static str> {
+            let d = &sh.descs[desc_idx];
+            if !d.request.is_empty() {
+                return Err("unsupported_chronolog_request");
+            }
+            if d.package_dir.is_some() {
+                return Err("unsupported_package_dir_fd");
+            }
+            seen_desc.insert(desc_idx, fd_num);
+            let builtin = match d.kind {
+                FdKind::Stdin => BuiltinFd::Stdin,
+                FdKind::Stdout => BuiltinFd::Stdout,
+                FdKind::Stderr => BuiltinFd::Stderr,
+                FdKind::Preopen => BuiltinFd::Preopen,
+                FdKind::Chronolog => BuiltinFd::Chronolog,
+                FdKind::Device => BuiltinFd::Device,
+                FdKind::File | FdKind::Dir => BuiltinFd::None,
+            };
+            let is_dir = d.kind == FdKind::Dir;
+            // Read-only `/pkg/...` files are saved in-place (`inPlace: true` in TS), with `content: None`.
+            let in_place = d.kind == FdKind::File && d.path.starts_with("/pkg/");
+            let content = if d.kind == FdKind::File && !in_place {
+                Some(content_ref(&d.data, false)?)
+            } else {
+                None
+            };
+            open_fds.push(OpenFdState {
+                fd: fd_num,
+                builtin,
+                path: d.path.clone(),
+                name: None,
+                read_only: false,
+                writable: d.writable,
+                write_only: d.write_only,
+                append: d.append,
+                dirty: d.dirty,
+                directory: is_dir,
+                detached: d.detached,
+                offset: d.offset.max(0) as u64,
+                content,
+                content_of: None,
+            });
+            Ok(())
+        };
+
+        for (&fd, &desc_idx) in &self.table.files {
+            if fd < 0 {
+                continue;
+            }
+            if !ext_used && fd <= 3 {
+                continue;
+            }
+            if let Some(&first_fd) = seen_desc.get(&desc_idx) {
+                aliases.push((fd as u32, first_fd as u32));
+                continue;
+            }
+            push_desc(fd, desc_idx, &mut open_fds, &mut seen_desc)?;
+        }
+
+        // Snapshot shared memory mappings via `seen_desc`, adding negative backing fds for closed-after-mmap files
+        let mut mappings = Vec::new();
+        if let Some(pm) = sh.all_maps.get(&self.table.pid) {
+            for m in pm.maps.values() {
+                let shared_fd = match m.target {
+                    crate::shared_maps::SharedTarget::Anon(_) => return Err("unsupported_anon_shared_maps"),
+                    crate::shared_maps::SharedTarget::File { desc, .. } => {
+                        if let Some(&existing) = seen_desc.get(&desc) {
+                            existing
+                        } else {
+                            let neg_fd = -1 - open_fds.len() as i32;
+                            push_desc(neg_fd, desc, &mut open_fds, &mut seen_desc)?;
+                            neg_fd
+                        }
+                    }
+                };
+                mappings.push(SharedMapState {
+                    addr: m.addr,
+                    len: m.len,
+                    prot: m.prot,
+                    offset: m.offset,
+                    shared_fd,
+                    region: m.region,
+                    behind: m.behind,
+                });
+            }
+        }
+        // Keep open_fds sorted by fd ascending (matching TS `encodeCheckpointProcessState`)
+        open_fds.sort_by_key(|f| f.fd);
+
+        let mut overlay_files = Vec::new();
+        let mut overlay_dirs = Vec::new();
+        let mut symlinks = Vec::new();
+        for (path, node) in &sh.vfs.mnt_overlay {
+            match node.kind {
+                NodeKind::File => overlay_files.push((path.clone(), content_ref(&node.bytes, node.program)?)),
+                NodeKind::Dir => overlay_dirs.push(path.clone()),
+                NodeKind::Symlink => {
+                    if let Some(target) = &node.target {
+                        symlinks.push((path.clone(), target.clone()));
+                    }
+                }
+                NodeKind::Device => return Err("unsupported_mnt_device"),
+            }
+        }
+        let deleted_paths: Vec<String> = sh.vfs.mnt_deleted.iter().cloned().collect();
+        let tmp_root = compute_tmp_root(sh.vfs.tmp_next_ino.unwrap_or(TMP_FIRST_INO), &sh.vfs.tmp_nodes)?;
+
+        let mut modes_map: BTreeMap<String, u32> = sh
+            .vfs
+            .modes
+            .iter()
+            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p))
+            .map(|(p, &m)| (p.clone(), m as u32))
+            .collect();
+        for (p, node) in &sh.vfs.mnt_overlay {
+            if !node.unset && node.kind == NodeKind::File {
+                modes_map.insert(p.clone(), node.mode as u32);
+            }
+        }
+        let modes: Vec<(String, u32)> = modes_map.into_iter().collect();
+        let times: Vec<(String, u64)> = sh
+            .vfs
+            .times
+            .iter()
+            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p))
+            .map(|(p, &t)| (p.clone(), t))
+            .collect();
+        let flushed_paths: Vec<String> = sh.vfs.flushed_paths.iter().cloned().collect();
+        let changed_ns = sh.vfs.changed.then_some(sh.vfs.shown_ns);
+
+        let next_fd = if open_fds.is_empty() && !ext_used {
+            0
+        } else {
+            self.next_fd.max(0) as u32
+        };
+
+        Ok(HostProcessState {
+            unread: self.unread(sh).to_vec(),
+            written: sh.written(self.sink),
+            stdin_nonblock,
+            terminal: None,
+            link,
+            cwd,
+            cwd_name: None,
+            umask: self.table.umask as u32,
+            next_fd,
+            aliases,
+            nonblock,
+            cloexec,
+            open_fds,
+            overlay_files,
+            deleted_paths,
+            overlay_dirs,
+            flushed_paths,
+            modes,
+            times,
+            symlinks,
+            tmp_root,
+            locks: Vec::new(),
+            changed_ns,
+            rng_counter: self.rng_counter,
+            poll_since: None,
+            signals,
+            mappings,
+        })
+    }
+
     /// The path of its directory, if that was not removed.
     pub fn cwd<'a>(&self, sh: &'a Shared) -> Option<&'a str> {
         let dir = &sh.descs[self.table.cwd];
@@ -1594,6 +2511,16 @@ impl Process {
     pub fn pid(&self) -> i32 {
         self.table.pid
     }
+    #[doc(hidden)]
+    pub fn insert_fd_for_test(&mut self, fd: i32, desc: usize) {
+        self.table.files.insert(fd, desc);
+    }
+
+    #[doc(hidden)]
+    pub fn get_fd_for_test(&self, fd: i32) -> Option<usize> {
+        self.table.files.get(&fd).copied()
+    }
+
     pub fn table_mut(&mut self) -> &mut Table {
         &mut self.table
     }
@@ -1611,6 +2538,21 @@ impl Process {
             Some((Content::Held(bytes), at)) => bytes.get(crate::fit(at.max(0) as u64)..).unwrap_or(&[]),
             // Of a job in slices neither is so
             _ => unreachable!("input that isn't held"),
+        }
+    }
+
+    /// Appends newly arrived bytes to stdin (fd 0) when resuming a slice with additional input.
+    pub fn append_stdin(&self, sh: &mut Shared, more: &[u8]) {
+        if more.is_empty() {
+            return;
+        }
+        if let Some(&idx) = self.table.files.get(&0) {
+            let desc = &mut sh.descs[idx];
+            if let Content::Held(bytes) = &desc.data {
+                let mut next = bytes.as_ref().to_vec();
+                next.extend_from_slice(more);
+                desc.data = Content::from(next);
+            }
         }
     }
 
@@ -1775,13 +2717,20 @@ impl Process {
                 }
             }
         }
+        let is_mnt = matches!(overlay_slot(&path), Some((false, _)));
         let d = &mut sh.descs[index];
         f(d.data.to_change(keep)?);
         d.base = false;
+        if is_mnt {
+            d.dirty = true;
+        }
         let data = d.data.clone();
         for i in sharers {
             sh.descs[i].data = data.clone();
             sh.descs[i].base = false;
+            if is_mnt {
+                sh.descs[i].dirty = true;
+            }
         }
         Ok(())
     }
@@ -3293,7 +4242,7 @@ impl Process {
                 None => sh.vfs.read_overlay(&full),
             },
         };
-        if trunc {
+        if trunc && !is_new {
             for d in sh.descs.iter_mut().filter(|d| d.opens(&full)) {
                 d.data = data.clone();
                 d.base = false;
@@ -3306,7 +4255,8 @@ impl Process {
         }
         let writable = !st.read_only && !sealed && writes;
         let file = shared.map_or(sh.descs.len(), |i| sh.descs[i].file);
-        let desc = OpenFd { data, base, file, write_only: !reads, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
+        let dirty = (is_new || trunc) && matches!(overlay_slot(&full), Some((false, _)));
+        let desc = OpenFd { data, base, dirty, file, write_only: !reads, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
         self.install(sh, fd, desc);
         Ok(ERRNO_SUCCESS)
     }

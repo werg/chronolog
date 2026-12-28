@@ -14,6 +14,7 @@ export const standInVerifier = (real: typeof Verifier): typeof Verifier => {
       if (bytesToHex(proof) !== bytesToHex(standInProof(run, image))) throw new Error('WASI_PROCESS_PROOF_INVALID')
     },
     verifyBatch: () => { throw new Error('WASI_PROCESS_PROOF_INVALID') },
+    verifySliceChain: () => { throw new Error('WASI_PROCESS_PROOF_INVALID') },
     knownBy: () => { throw new Error('WASI_PROCESS_PROOF_MODULE_REFUSED') },
     root: () => { throw new Error('WASI_PROCESS_PROOF_MODULE_REFUSED') },
   }

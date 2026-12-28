@@ -81,11 +81,14 @@ pub struct Came {
     /// What was written in this slice.
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Encoded `Field::Reads` of this step (None = empty reads).
+    pub reads: Option<Vec<u8>>,
+    /// Encoded `Field::Effects` of this step (None = empty effects).
+    pub effects: Option<Vec<u8>>,
 }
 
 /// The names of a slice. The guest says them, and whoever checks a chain makes them again from what they were told.
 pub fn state_slice(header: &Header, id: &ModuleIdentity, asked: &Asked, came: &Came) -> Stated {
-    // Such a job reads nothing but its input and has no effects
     let of = |stdout, stderr| RunResult {
         outcome: Outcome::Exit(0),
         signal: None,
@@ -110,6 +113,12 @@ pub fn state_slice(header: &Header, id: &ModuleIdentity, asked: &Asked, came: &C
     ] {
         leaves[field as usize] = run::leaf(sha256, &run::key(sha256, &header.salt, field), field, bytes);
     }
+    if let Some(reads) = &came.reads {
+        leaves[Field::Reads as usize] = run::leaf(sha256, &run::key(sha256, &header.salt, Field::Reads), Field::Reads, reads);
+    }
+    if let Some(effects) = &came.effects {
+        leaves[Field::Effects as usize] = run::leaf(sha256, &run::key(sha256, &header.salt, Field::Effects), Field::Effects, effects);
+    }
     Stated { leaves, names: run::names(sha256, &leaves) }
 }
 
@@ -133,6 +142,8 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, sink: usi
     };
     let exited = matches!(r.outcome, Outcome::Exit(_));
     let (stdout, stderr) = if exited { sh.sink_output(sink) } else { (&[][..], &[][..]) };
+    let reads_bytes = crate::statement::reads(&r);
+    let effects_bytes = if exited { crate::statement::effects(&r) } else { Vec::new() };
     let came = Came {
         outcome,
         state,
@@ -140,12 +151,13 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, sink: usi
         instructions: if exited { r.wasm_ops } else { 0 },
         stdout: stdout.to_vec(),
         stderr: stderr.to_vec(),
+        reads: Some(reads_bytes),
+        effects: Some(effects_bytes),
     };
     let stated = state_slice(header, id, asked, &came);
-    // What was read or done beside that has no place in a slice yet
     for field in [Field::Reads, Field::Effects, Field::Given] {
         if stated.leaves[field as usize] != done.stated.leaves[field as usize] {
-            return Err(String::from("a slice that read or did something else"));
+            return Err(String::from("a slice whose reads, effects, or given proofs diverge from the reference"));
         }
     }
     Ok((stated, came))

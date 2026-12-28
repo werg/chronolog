@@ -24,24 +24,24 @@ pub const GUEST_CALLS: u32 = GUEST_GLOBALS + 6;
 /// So many numbers of globals are the machine's, before those of a program.
 pub const FIRST_GLOBAL: u32 = 8;
 
-/// The word that says where a frame lies: its place in 30 bits, whose slots and globals it uses in the next 14, whose memory in 14 more, and whether it is a frame of a program at all. Only lines of
+/// The word that says where a frame lies: its place in 30 bits, whose slots and globals it uses in the next 12, whose memory in 12 more, and whether it is a frame of a program at all. Only lines of
 /// the system change more of it than the place.
 pub const PLACE: u32 = 30;
 pub const OWNER: u32 = 30;
-pub const MEMORY: u32 = 44;
-/// Numbers of owners and of memories are smaller.
-pub const NUMBERS: u64 = 1 << 14;
+pub const MEMORY: u32 = 42;
+/// Numbers of owners and of memories are smaller (up to 4,096 owners/memories together).
+pub const NUMBERS: u64 = 1 << 12;
 pub const OWNER_MASK: u64 = (NUMBERS - 1) << OWNER;
 pub const MEMORY_MASK: u64 = (NUMBERS - 1) << MEMORY;
 /// What of it says where a slot is.
 pub const SLOT_MASK: u64 = (1 << MEMORY) - 1;
 /// A frame of a program. Without this bit it is one of the module that closes runs.
-pub const PROGRAM: u64 = 1 << 58;
+pub const PROGRAM: u64 = 1 << 54;
 /// Where a line's module stands beside the frame's word, for whom a mask picks from both ([`Class::Put`], [`Class::Get`]), and where among a memory's globals those of a module begin that isn't its program. All threads of a process share them.
-pub const MODULE: u32 = 59;
+pub const MODULE: u32 = 55;
 pub const MODULE_GLOBALS: u32 = 20;
-/// Numbers of libraries that a run loads are smaller. Whoever proves gives the places and a module's root says nothing of them, so the linker sees to it (`Linkable::file` in `seal/system`).
-pub const MODULES: u64 = 32;
+/// Numbers of libraries that a run loads are smaller (9 bits = 512 modules, matching `MOST_MODULES` = 510 libraries/modules). Whoever proves gives the places and a module's root says nothing of them, so the linker sees to it (`Linkable::file` in `seal/system`).
+pub const MODULES: u64 = 512;
 pub const MODULE_MASK: u64 = (MODULES - 1) << MODULE;
 /// Globals that a memory can have: its own, and those of its libraries.
 pub const MEMORY_ROOM: u64 = (MODULES << MODULE_GLOBALS) - GUEST_GLOBALS as u64;

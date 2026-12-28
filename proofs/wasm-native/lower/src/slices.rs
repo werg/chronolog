@@ -21,12 +21,15 @@ pub mod at_border {
     pub const STEP: u32 = TO + 2;
     pub const BACK: u32 = TO + 3;
     pub const FROM: u32 = TO + 4;
-    /// Only for whoever makes the proof, and the next slice's: where the frames lie and how many bytes they have, the same of the globals, how much of the input is left, how long the outputs are, and the job's fuel so far.
-    pub const LEFT: u32 = TO + 5;
-    pub const LEFT_WORDS: usize = 8;
-    /// And what it says that the slice came to: the outcome, its fuel and instructions, where the outputs lie and how long they are.
+    /// Placed after `Border::Back = 35` so slices with dynamic linking never collide with `Border::Entry..Back` (32..=35) or `Border::Refused` (62..=63).
+    /// Only for whoever makes the proof, and the next slice's: where the frames lie and how many bytes they have, the same of the globals, how much of the input is left, how long the outputs are, the job's fuel so far, and where the encoded `HostProcessState` and `HostRestoreData` lie.
+    pub const LEFT: u32 = 36;
+    pub const LEFT_WORDS: usize = 12;
+    /// And what it says that the slice came to: the outcome, its fuel and instructions, where the outputs, reads and effects lie and how long they are.
     pub const CAME: u32 = LEFT + LEFT_WORDS as u32;
-    pub const CAME_WORDS: usize = 7;
+    pub const CAME_WORDS: usize = 11;
+    /// `(main_place << LINE_BITS)` so `unit_of_slices_at` lines are independent of which place the main program occupies.
+    pub const MAIN_LINES: u32 = CAME + CAME_WORDS as u32;
 }
 
 /// Words of [`Space::Sites`].
@@ -200,7 +203,8 @@ impl Fun {
                 let line = self.reg();
                 self.i(I::Line(line, on));
                 // As a call leaves it there, with its module
-                let line = self.alu(Alu::Or, true, R(line), K(GUEST_LINES));
+                let main_lines = self.at_border(at_border::MAIN_LINES);
+                let line = self.alu(Alu::Or, true, R(line), main_lines);
                 self.i(I::Put(line, Far::Frame(step, RETURN, false)));
                 self.end(End::Settle);
             }
@@ -241,10 +245,9 @@ impl Lower<'_> {
             g.mark(g.at, mark);
         };
         part(&mut g, Mark::Begin);
-        g.i(I::Put(
-            K(GUEST_LINES | 1),
-            Far::Frame(self.step(start), RETURN, false),
-        ));
+        let main_lines = g.at_border(at_border::MAIN_LINES);
+        let first = g.alu(Alu::Or, true, main_lines, K(1));
+        g.i(I::Put(first, Far::Frame(self.step(start), RETURN, false)));
         g.end(End::Settle);
         for (mark, save) in [(Mark::SaveGlobals, true), (Mark::LoadGlobals, false)] {
             part(&mut g, mark);
@@ -445,7 +448,14 @@ impl Out {
         self.put(Class::Put, BRIDGE, 0, 0, border(at_border::STEP));
         self.settle();
         self.marks.push((Mark::BridgeLoad(f), self.here()));
-        self.put(Class::Li, 0, BRIDGE, 0, [GUEST_LINES | back as u64, 0, 0]);
+        self.put(Class::Get, 0, BRIDGE, 0, border(at_border::MAIN_LINES));
+        self.put(
+            Class::AluI,
+            BRIDGE,
+            BRIDGE,
+            0,
+            [alu::flags(true, true, true, false, false), back as u64, 0],
+        );
         self.put(Class::Put, BRIDGE, 0, 0, slot(step));
         self.settle();
     }
@@ -453,5 +463,14 @@ impl Out {
 
 /// Lowers a program whose runs can be cut into slices, where the runtime has these stops.
 pub fn unit_of_slices(m: &CompiledModule, stops: &Stops) -> Result<Unit, String> {
-    super::build(m, None, Role::Run, BRIDGE, 1, Some(Slices::new(m, stops)?))
+    unit_of_slices_at(m, stops, 1)
+}
+
+/// The same at any module place `number` (1..512), keeping its lowered lines place-independent.
+pub fn unit_of_slices_at(
+    m: &CompiledModule,
+    stops: &Stops,
+    number: u64,
+) -> Result<Unit, String> {
+    super::build(m, None, Role::Run, BRIDGE, number, Some(Slices::new(m, stops)?))
 }

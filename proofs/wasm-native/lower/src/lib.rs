@@ -2926,12 +2926,22 @@ fn build<'m>(m: &'m CompiledModule, lib: Option<&CompiledLibrary>, role: Role, r
             Some(_) => m.imported_globals.iter().any(|(_, name)| name == dylink::WASM_EXCEPTION_GLOBAL),
             None => m.exports.iter().any(|e| !e.function && e.name == dylink::WASM_EXCEPTION_GLOBAL),
         };
-        let mut links = Links { exports, deep: l.table_deep.iter().all(|deep| *deep), exceptions, setup: 0, wanted: vec![] };
+        let mut links = Links { exports, deep: l.table_deep.iter().all(|deep| *deep), exceptions, setup: 0, save_globals: 0, load_globals: 0, globals_bytes: 0, wanted: vec![] };
         if let Some(lib) = lib {
             let wanted = linking::wanted(lib, &l.types, &l.globals);
             let mut setup = linking::setup(lib, place, &l.globals, &uppers, &wanted, |f| entry_of(&mut out, FRAME, f))?;
             links.setup = out.here();
             out.function(&mut setup, &mut vec![], &mut vec![], &[])?;
+            let (changing, globals_bytes) = linking::library_changing(&lib.module)?;
+            links.globals_bytes = globals_bytes;
+            if globals_bytes > 0 {
+                let mut save = linking::library_globals_fn(&lib.module, place, &l.globals, &changing, true);
+                links.save_globals = out.here();
+                out.function(&mut save, &mut vec![], &mut vec![], &[])?;
+                let mut load = linking::library_globals_fn(&lib.module, place, &l.globals, &changing, false);
+                links.load_globals = out.here();
+                out.function(&mut load, &mut vec![], &mut vec![], &[])?;
+            }
             links.wanted = wanted.into_iter().map(|(want, _)| want).collect();
         }
         Some(links)

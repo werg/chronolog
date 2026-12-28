@@ -21,7 +21,7 @@ use chronolog_wasi_proof_core::meter::{DL_FUNCTIONS, WASM_MAX_CALL_DEPTH};
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, fit, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINE_MASK, LINKER, MEMORY, MEMORY_MASK, MOST_ARGUMENTS, OWNER, OWNER_MASK};
+use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINE_MASK, LINKER, MEMORY, MEMORY_MASK, MODULES, MOST_ARGUMENTS, OWNER, OWNER_MASK};
 use linker::{File, Linkable, Linker};
 use runtime::{bear, bytes, claim, enter, give, must, no, number, refuse, room, say, see};
 
@@ -270,7 +270,9 @@ fn born(from: u32, first: bool) -> u32 {
         LAST += 1;
         LAST
     };
-    must((number as u64) < LAST_NUMBERS[0]);
+    if (number as u64) >= LAST_NUMBERS[0] {
+        refuse("too many processes or threads for a proof");
+    }
     // Times before the run are as many as there are numbers, so each has one that nobody else reads at
     bear(from, number, first.then_some(number));
     number
@@ -578,8 +580,12 @@ pub extern "C" fn _start() {
 /// A whole run, with all that the reference has for it.
 #[cfg_attr(feature = "slices", allow(dead_code))]
 fn whole() {
+    let last = number(Space::Facts, 0);
+    if last >= MODULES {
+        refuse(&format!("a module in too high a place: a run can have modules in places 1 to {}", MODULES - 1));
+    }
     // SAFETY: there is one thread
-    unsafe { LAST = number(Space::Facts, 0) as u32 };
+    unsafe { LAST = last as u32 };
     let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default(), counters: Default::default() });
     let asked = bytes(Space::Request, 8, number(Space::Request, 0));
     let (mut inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());

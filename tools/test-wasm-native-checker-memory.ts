@@ -41,11 +41,17 @@ for (const dir of readdirSync(fixtures).sort()) {
   // Its run is of no program: only what a check takes counts, and the checker's own tests have its refusal
   if (dir.endsWith('last-slice')) continue
   if (has('slices.json')) {
-    const { slices } = JSON.parse(readFileSync(at('slices.json'), 'utf8')) as { slices: { run: string }[] }, known = await ask(`${dir}, the root`, 'chronolog_zk_root', [module, 3, 0], 35)
-    for (const [i, { run }] of slices.entries()) {
+    const { slices } = JSON.parse(readFileSync(at('slices.json'), 'utf8')) as { slices: { run: string; statement?: string }[] }, known = await ask(`${dir}, the root`, 'chronolog_zk_root', [module, 3, 0], 35)
+    for (const [i, { run, statement }] of slices.entries()) {
       const proof = read(at(`proof-${i}.bin`))
-      await ask(`${dir} ${i}, ${proof.length} bytes, by the root`, 'chronolog_zk_verify_roots', [proof, hex(run), known])
+      await ask(`${dir} ${i}, ${proof.length} bytes, by the root`, 'chronolog_zk_verify_roots', [proof, hex(statement ?? run), known])
     }
+    continue
+  }
+  if (has('meta.json') && has('statement.bin')) {
+    const { stepCount, size } = JSON.parse(readFileSync(at('meta.json'), 'utf8')) as { stepCount: number; size: number }
+    const proof = read(at('proof.bin'))
+    await ask(`${dir}, ${proof.length} bytes (${stepCount} steps)`, 'chronolog_zk_verify_slice_chain', [proof, read(at('statement.bin')), stepCount, size, read(at('roots.bin'))])
     continue
   }
   const proof = read(at('proof.bin')), what = `${dir}, ${proof.length} bytes`

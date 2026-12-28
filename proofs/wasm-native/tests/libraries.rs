@@ -519,27 +519,61 @@ fn libraries_in_far_places_dont_share_their_globals() {
     let by = stated::checked_by(Beside::System, &roots);
     assert_eq!(stated::checked(&far).unwrap(), by);
 
-    match far.run(&asked, MOST) {
-        Err(e) => assert!(format!("{e:?}").contains("too high a place"), "{e:?}"),
-        Ok(run) => {
-            let name: [u8; 32] = lower::output(&run.shown, 0).try_into().unwrap();
-            let is_theirs = name == theirs.stated.names.run;
-            println!("a run, and its name is the reference's: {is_theirs}");
-            if !is_theirs && sound(&far, &run) {
-                let shards = stated::prove_run(&far, &run, true, 1 << 24, rng()).unwrap();
-                let proof = stated::Proof { run: name, program: None, shards };
-                panic!("a proof of a run that there isn't, and what a checker says of it: {:?}", stated::verify_by(&by, &proof));
-            }
-        }
-    }
+    let run = far.run(&asked, MOST).unwrap();
+    let name: [u8; 32] = lower::output(&run.shown, 0).try_into().unwrap();
+    assert_eq!(name, theirs.stated.names.run);
+    assert!(sound(&far, &run));
 
-    // One that no run loads may stand there, and has its own root there, too
-    let many: Vec<Vec<u8>> = (0..31).map(lib).collect();
-    let many: Vec<&[u8]> = many.iter().map(|m| &m[..]).collect();
-    let all = [(&module[..], false)].into_iter().chain(stated::in_order(&module, &many));
-    let roots: Vec<_> = all.map(root).collect();
-    assert_eq!(roots.len(), 32);
-    assert_eq!(stated::checked(&stated::process(&module, &many).unwrap()).unwrap(), stated::checked_by(Beside::System, &roots));
+    // Beyond the 9-bit module limit (512), a library in too high a place is refused by name
+    const TOO_FAR: u64 = lower::program::MODULES + 2;
+    let mut too_far = near.clone();
+    too_far.others.truncate(1);
+    too_far.facts.retain(|(at, _)| (at - base) / room <= 2);
+    too_far.facts.iter_mut().find(|(at, _)| *at == base).unwrap().1 = TOO_FAR;
+    (3..TOO_FAR).for_each(|to| in_place(&mut too_far, 4, to));
+    in_place(&mut too_far, 3, TOO_FAR);
+    let err = too_far.run(&asked, MOST).err().expect("expected refusal for module beyond 9-bit limit");
+    assert!(format!("{err:?}").contains("too high a place"), "{err:?}");
+
+    // 31+ libraries (also beside a program of the other exception kind) have a valid proof,
+    // and more than MOST_MODULES (510) is refused by name.
+    let many_libs: Vec<Vec<u8>> = (0..31u32).map(lib).collect();
+    let mut all_others: Vec<&[u8]> = many_libs.iter().map(|m| &m[..]).collect();
+    // Add a lowered exception-using executable that loads libraries (exports __chronolog_exn) so each
+    // library is lowered in BOTH exception forms (> 60 modules total!).
+    let exc_prog = wat::parse_str(r#"(module
+        (import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+        (memory (export "memory") 1)
+        (global (export "__chronolog_exn") (mut i64) (i64.const 0))
+        (func (export "_start")
+            (drop (call $dlopen (i32.const 0) (i32.const 2)))
+            (call $exit (i32.const 0))
+        )
+    )"#).unwrap();
+    all_others.push(&exc_prog);
+    let ordered = stated::in_order(&module, &all_others);
+    assert!(ordered.len() > 60, "expected both exception forms (> 60 modules), got {}", ordered.len());
+    let lib_names: Vec<String> = (0..many_libs.len()).map(|i| if i == 0 { "one.so".into() } else if i == 1 { "two.so".into() } else { format!("lib{i}.so") }).collect();
+    let lib_files: Vec<(&str, &[u8])> = lib_names.iter().zip(&many_libs).map(|(n, m)| (n.as_str(), m.as_slice())).collect();
+    let make_of_many = || {
+        let mut of_many = crate::asked(&lib_files);
+        of_many.executables.push(Executable { module: exc_prog.clone(), ..Default::default() });
+        of_many
+    };
+    let expected_many = reference::run(make_of_many(), &module).unwrap();
+    let prog_many = stated::process(&module, &all_others).unwrap();
+    let (run_many, name_many) = stated::run_process(&prog_many, &module, make_of_many(), MOST).unwrap();
+    assert_eq!(name_many, expected_many.stated.names.run);
+    assert!(sound(&prog_many, &run_many));
+    let all_roots: Vec<_> = [(&module[..], false)].into_iter().chain(ordered).map(root).collect();
+    assert_eq!(stated::checked(&prog_many).unwrap(), stated::checked_by(Beside::System, &all_roots));
+
+    // Exceeding MOST_MODULES (510) is refused by name
+    let too_many_mods: Vec<Vec<u8>> = (0..515u32).map(lib).collect();
+    let too_many_refs: Vec<&[u8]> = too_many_mods.iter().map(|m| &m[..]).collect();
+    let too_many_err = stated::process(&module, &too_many_refs).unwrap_err();
+    assert!(format!("{too_many_err}").contains("too many"), "{too_many_err}");
 }
 
 /// Nobody but the lines that all agree on says which module goes on.
@@ -608,4 +642,36 @@ fn modules_call_each_other_only_by_their_entries() {
         }
     }
     assert!(n >= 2, "{n} calls between modules");
+}
+
+/// Spawning/forking more processes than `LAST_NUMBERS[0]` (4094) in a single proof must refuse cleanly
+/// with "too many processes or threads for a proof" instead of wrapping or colliding owner IDs.
+#[test]
+fn owner_limit_refuses_too_many_processes_or_threads() {
+    let parent = wat::parse_str(
+        r#"(module
+          (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+          (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1)
+          (func (export "_start")
+            (local $i i32)
+            (loop $L
+              (if (call $fork (i32.const 0) (i32.const 16)) (then (call $exit (i32.const 99))))
+              (if (i32.eqz (i32.load (i32.const 16))) (then (call $exit (i32.const 0))))
+              (drop (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $L (i32.lt_u (local.get $i) (i32.const 4100)))
+            )
+            (call $exit (i32.const 0))))"#,
+    )
+    .unwrap();
+    let mut of = asked(&[]);
+    of.max_fuel = 100_000_000;
+    let prog = program(&parent, &of);
+    let err = match stated::run_process(&prog, &parent, of, 1 << 28) {
+        Ok(_) => panic!("expected owner limit refusal"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("too many processes or threads for a proof"), "unexpected error: {err}");
 }

@@ -966,7 +966,7 @@ interface Checkpoint {
 export const MAX_LINK_BYTES = 1 << 22
 
 /** The loaded set, each module's program commitment and each module's mutable globals, as CBOR. */
-function encodeLinkRow(state: DynamicLinkState, commitments: readonly string[], globals: readonly Uint8Array[]): Uint8Array {
+export function encodeLinkRow(state: DynamicLinkState, commitments: readonly string[], globals: readonly Uint8Array[]): Uint8Array {
   return encodeCanonicalCbor([
     state.modules.map((m, i) => [
       m.path, m.hash, commitments[i]!, m.global, BigInt(m.refs), BigInt(m.memoryBase), BigInt(m.tableBase),
@@ -976,7 +976,7 @@ function encodeLinkRow(state: DynamicLinkState, commitments: readonly string[], 
     BigInt(state.tableSize), BigInt(state.errorBuffer), state.error,
   ])
 }
-function decodeLinkRow(bytes: Uint8Array): { state: DynamicLinkState; commitments: string[]; globals: Uint8Array[] } {
+export function decodeLinkRow(bytes: Uint8Array): { state: DynamicLinkState; commitments: string[]; globals: Uint8Array[] } {
   const row = assertCanonicalCbor(bytes, { ...DEFAULT_DECODE_LIMITS, maxBytes: MAX_LINK_BYTES, maxBlobBytes: MAX_LINK_BYTES })
   const int = (value: CborValue | undefined, min = 0n): number => {
     if (typeof value !== 'bigint' || value < min || value >= 2n ** 32n) return fail('CHECKPOINT_LINK')

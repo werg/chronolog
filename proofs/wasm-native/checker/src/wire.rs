@@ -64,6 +64,8 @@ const FOLDED_RUN: u8 = 2;
 const FOLDED_TRANSLATION: u8 = 4;
 const BATCH: u8 = 5;
 const FOLDED_PROCESS: u8 = 7;
+const FOLDED_SLICE: u8 = 8;
+const SLICE_CHAIN: u8 = 9;
 
 /// One proof for all shards. Which circuit checks it is found by its size in the checker's own list, so there is nothing about that here.
 pub fn write_folded(what: What, of: &Folded) -> Vec<u8> {
@@ -71,6 +73,7 @@ pub fn write_folded(what: What, of: &Folded) -> Vec<u8> {
         What::Run => FOLDED_RUN,
         What::Translation => FOLDED_TRANSLATION,
         What::Process => FOLDED_PROCESS,
+        What::Slice => FOLDED_SLICE,
     };
     [FORMAT, &[what, of.size], &of.proof].concat()
 }
@@ -80,12 +83,18 @@ pub fn write_batch(proof: &[u8]) -> Vec<u8> {
     [FORMAT, &[BATCH], proof].concat()
 }
 
+/// One proof of a chain of folded slice proofs (`slice_chain`).
+pub fn write_slice_chain(proof: &[u8]) -> Vec<u8> {
+    [FORMAT, &[SLICE_CHAIN], proof].concat()
+}
+
 /// What the bytes of a proof can be.
 #[derive(Clone, Debug)]
 pub enum Read {
     Shards(With, Shards),
     Folded(What, Folded),
     Batch(Vec<u8>),
+    SliceChain(Vec<u8>),
 }
 
 /// None unless these are all the bytes of a proof, written as [`write`] or [`write_folded`] does.
@@ -94,10 +103,11 @@ pub fn read(bytes: &[u8]) -> Option<Read> {
         return None;
     }
     let mut rest = bytes.strip_prefix(FORMAT)?;
-    if let [what @ (FOLDED_RUN | FOLDED_TRANSLATION | FOLDED_PROCESS), size, proof @ ..] = rest {
+    if let [what @ (FOLDED_RUN | FOLDED_TRANSLATION | FOLDED_PROCESS | FOLDED_SLICE), size, proof @ ..] = rest {
         let what = match *what {
             FOLDED_RUN => What::Run,
             FOLDED_PROCESS => What::Process,
+            FOLDED_SLICE => What::Slice,
             _ => What::Translation,
         };
         let (size, proof) = (*size, proof.to_vec());
@@ -105,6 +115,9 @@ pub fn read(bytes: &[u8]) -> Option<Read> {
     }
     if let [BATCH, proof @ ..] = rest {
         return Some(Read::Batch(proof.to_vec()));
+    }
+    if let [SLICE_CHAIN, proof @ ..] = rest {
+        return Some(Read::SliceChain(proof.to_vec()));
     }
     let [with, kind, n] = *take(&mut rest, 3)? else {
         return None;
@@ -191,6 +204,7 @@ pub fn read_roots(bytes: &[u8]) -> Option<Vec<Listed>> {
             2 => Beside::System,
             3 => Beside::Slices,
             4 => Beside::Folded,
+            5 => Beside::FoldedSlice,
             _ => return None,
         };
         let log_rows = [*lines as usize, *cells as usize];

@@ -13,11 +13,12 @@ use chronolog_wasm_native::{
     listed::Beside,
     machine::{Program, Run},
     modules,
+    slice_chain::{self, SliceChain, Step},
     slices::{self, FULL, Kept, Slice},
     stated::{self, Question},
 };
 use chronolog_wasm_native_checker::{
-    By, Listed, all_hold, holds, translated,
+    By, Listed, all_hold, holds, slice_chain_holds, translated,
     wire::{self, With},
 };
 use rand::rng;
@@ -180,6 +181,9 @@ fn main() {
                 many_modules(public, &module, n.parse().expect("a number"), Path::new(&out));
             }
             job(public, &module, &Path::new(&out).join("private-balance-job"));
+            if std::env::var_os("UNFOLDED").is_none() {
+                slice_chain_fixture(public, &module, &Path::new(&out).join("private-balance-slice-chain"));
+            }
         }
     }
 }
@@ -274,18 +278,23 @@ fn job(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     let (mut from, mut told): (Option<Kept>, _) = (None, vec![]);
     loop {
         let start = std::time::Instant::now();
+        let from_state = from.as_ref().map_or(slices::NOTHING, Kept::name);
         let slice = Slice { from: from.as_ref(), quantum: QUANTUM, salt: [0; 32] };
         let (run, name, came, next) = slices::run(&program, module, asked(), &slice, MOST_STEPS).expect("a slice");
+        let shown = slices::shows(&name, &from_state, next.as_ref().map(Kept::name).as_ref());
         let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
         let bytes = wire::hand_out(With::Slice, &shards).expect("a proof that a device takes");
-        assert!(holds(&bytes, &name, By::Roots(&roots)) && holds(&bytes, &name, By::Module(module)));
+        assert!(holds(&bytes, &shown, By::Roots(&roots)) && holds(&bytes, &shown, By::Module(module)));
         std::fs::write(dir.join(format!("proof-{}.bin", told.len())), &bytes).expect("written");
         println!("private-balance slice {}: {} steps, {} bytes, {:?}", told.len(), run.steps, bytes.len(), start.elapsed());
         told.push(json!({
-            "run": hex(&name), "outcome": hex(&came.outcome), "fuel": came.fuel, "instructions": came.instructions, "stdout": hex(&came.stdout), "stderr": hex(&came.stderr),
+            "run": hex(&name), "from": hex(&from_state), "to": hex(&shown[64..96]), "statement": hex(&shown),
+            "outcome": hex(&came.outcome), "fuel": came.fuel, "instructions": came.instructions, "stdout": hex(&came.stdout), "stderr": hex(&came.stderr),
+            "reads": came.reads.as_ref().map(|b| hex(b)), "effects": came.effects.as_ref().map(|b| hex(b)),
             "state": next.as_ref().map(|n| json!({
                 "bytes": n.pages().bytes, "root": hex(&n.pages().root),
                 "frames": hex(&n.frames), "globals": hex(&n.globals), "unread": n.unread.len(),
+                "host": hex(&n.host.encode()),
             })),
         }));
         match next {
@@ -296,6 +305,58 @@ fn job(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     assert_eq!(told.len(), 3, "another quantum");
     let all = json!({ "quantum": QUANTUM, "slices": told });
     std::fs::write(dir.join("slices.json"), format!("{all:#}\n")).expect("written");
+}
+
+/// Compact `SliceChain` proof over all 3 folded `What::Slice` steps of `private-balance`, verified by `slice_chain_holds`.
+fn slice_chain_fixture(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
+    let start = std::time::Instant::now();
+    let mods = folded::modules(module, &[]);
+    let program = folded::slice_process(&mods).expect("a folded slice program");
+    let roots: Vec<_> = mods.iter().map(|(m, exn)| folded::rooted_slice(m, *exn).expect("a slice root")).collect();
+    let listed: Vec<Listed> = roots.iter().map(|&root| Listed { beside: Beside::FoldedSlice, root }).collect();
+    let listed_bytes: Vec<u8> = listed.iter().flat_map(wire::write_root).collect();
+    let mut from: Option<Kept> = None;
+    let mut steps_data = vec![];
+    let mut size_used = None;
+    loop {
+        let from_state = from.as_ref().map_or(slices::NOTHING, Kept::name);
+        let slice = Slice { from: from.as_ref(), quantum: QUANTUM, salt: [0; 32] };
+        let (run, name, _came, next) = slices::run(&program, module, asked(), &slice, MOST_STEPS).expect("a slice");
+        let to_state = next.as_ref().map_or_else(|| slices::slice_ended_state(&name), Kept::name);
+        let shown = slices::shows(&name, &from_state, next.as_ref().map(Kept::name).as_ref());
+        let size = What::Slice.size_for(&program, &run).expect("a slice size");
+        size_used.get_or_insert(size);
+        let with = SetUp::new(What::Slice, size).expect("a slice circuit in the list");
+        let proof = with.prove_slice(&program, run, &shown, rng()).expect("a folded slice proof");
+        steps_data.push((name, from_state, to_state, proof));
+        match next {
+            Some(next) => from = Some(next),
+            None => break,
+        }
+    }
+    let size = size_used.expect("non-empty chain");
+    let list_hash = folded::slice_list(size, &roots).expect("a slice list").known_by();
+    let chain = SliceChain::new().expect("slice chain prover");
+    let steps: Vec<Step<'_>> = steps_data.iter().map(|(r, f, t, p)| Step { run_name: *r, from: *f, to: *t, proof: p }).collect();
+    let raw_proof = chain.prove(&steps, &list_hash, rng()).expect("a slice chain proof");
+    let wire_proof = wire::write_slice_chain(&raw_proof);
+    let runs: Vec<[u8; 32]> = steps_data.iter().map(|s| s.0).collect();
+    let runs_root = slice_chain::runs_root(&runs).expect("runs root");
+    let first_from = slices::NOTHING;
+    let last_to = steps_data.last().expect("last step").2;
+    let statement: Vec<u8> = [runs_root, first_from, last_to].concat();
+    assert!(slice_chain_holds(&wire_proof, &statement, steps.len() as u32, size as u8, &listed), "slice chain must verify");
+    std::fs::create_dir_all(dir).expect("a directory");
+    std::fs::write(dir.join("proof.bin"), &wire_proof).expect("written");
+    std::fs::write(dir.join("statement.bin"), &statement).expect("written");
+    std::fs::write(dir.join("roots.bin"), &listed_bytes).expect("written");
+    let meta = json!({
+        "stepCount": steps.len(), "size": size,
+        "runs": runs.iter().map(|r| hex(r)).collect::<Vec<_>>(),
+        "runsRoot": hex(&runs_root), "from": hex(&first_from), "to": hex(&last_to),
+    });
+    std::fs::write(dir.join("meta.json"), format!("{meta:#}\n")).expect("written");
+    println!("private-balance slice-chain ({} steps): {} bytes, {:?}", steps.len(), wire_proof.len(), start.elapsed());
 }
 
 /// What the balance is to become. The case takes 30 from 100.
@@ -354,7 +415,9 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
         program: None,
         shards,
     };
-    stated::verify(&program, &proof).expect("as a slice it holds");
+    let shown_bytes = slices::shows(&proof.run, &from.name(), None);
+    let checked = stated::checked(&program).expect("checked");
+    stated::verify_slice_by(&checked, &shown_bytes, &proof.shards).expect("as a slice it holds");
     let bytes = wire::hand_out(With::Names, &proof.shards).expect("a proof that a device takes");
     assert!(
         !holds(&bytes, &proof.run, By::Module(module)),
@@ -373,6 +436,7 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     std::fs::create_dir_all(dir).expect("a directory");
     std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
     std::fs::write(dir.join("run.bin"), proof.run).expect("written");
+    std::fs::write(dir.join("shown.bin"), shown_bytes).expect("written");
     std::fs::write(dir.join("slice.json"), format!("{shown:#}\n")).expect("written");
     println!(
         "private-balance last slice: {} bytes, {:?}",

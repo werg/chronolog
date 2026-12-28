@@ -36,9 +36,10 @@ const proofs = (await Promise.all((await readdir(fixtures)).sort().map(async (na
   if (there('list.bin')) return [{ name, proof: await base64(`${dir}/proof.bin`), run: '', list: await base64(`${dir}/list.bin`) }]
   const command = cases.find(c => `${c.name}-folded` === name), at = (module: string) => resolve(root, 'proofs/system/fixtures', module)
   const of = there('program.bin') ? { name, image: await base64(`${dir}/program.bin`) } : { name, module: await base64(command === undefined ? `${root}packages/peer-session/wasm/${name.split('-', 2).join('-')}.wasm` : at(command.input.module)) }
+  if (there('meta.json') && there('statement.bin')) return []
   if (there('slices.json')) {
-    const { slices } = JSON.parse(await readFile(`${dir}/slices.json`, 'utf8')) as { readonly slices: readonly { readonly run: string }[] }
-    return Promise.all(slices.map(async ({ run }, i) => ({ ...of, name: `${name}-${i}`, beside: 3 as const, proof: await base64(`${dir}/proof-${i}.bin`), run: Buffer.from(run, 'hex').toString('base64') })))
+    const { slices } = JSON.parse(await readFile(`${dir}/slices.json`, 'utf8')) as { readonly slices: readonly { readonly run: string; readonly statement?: string }[] }
+    return Promise.all(slices.map(async ({ run, statement }, i) => ({ ...of, name: `${name}-${i}`, beside: 3 as const, proof: await base64(`${dir}/proof-${i}.bin`), run: Buffer.from(statement ?? run, 'hex').toString('base64') })))
   }
   return [{
     ...of, ...(name === 'private-balance-last-slice' ? { noRun: true as const } : {}),

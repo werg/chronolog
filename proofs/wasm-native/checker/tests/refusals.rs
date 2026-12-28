@@ -9,7 +9,7 @@ use chronolog_wasm_native::{
     stated::{self, Shards},
 };
 use chronolog_wasm_native_checker::{
-    By, Listed, all_hold, holds, known_by, translated,
+    By, Listed, all_hold, holds, known_by, slice_chain_holds, translated,
     wire::{self, Read, With},
 };
 
@@ -84,16 +84,13 @@ fn each_holds_for_its_run_and_its_program() {
 fn the_last_slice_of_a_job_is_no_run() {
     quiet();
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/private-balance-last-slice");
-    let [proof, run] = ["proof.bin", "run.bin"].map(|f| std::fs::read(here.join(f)).unwrap());
+    let [proof, run, shown] = ["proof.bin", "run.bin", "shown.bin"].map(|f| std::fs::read(here.join(f)).unwrap());
     let module = module("private-balance");
     let slices = chronolog_wasm_native::slices::program(&module).unwrap();
+    let checked = chronolog_wasm_native::stated::checked(&slices).unwrap();
     let (_, shards) = read(&proof);
-    let as_slice = chronolog_wasm_native::stated::Proof {
-        run: run[..].try_into().unwrap(),
-        program: None,
-        shards,
-    };
-    chronolog_wasm_native::stated::verify(&slices, &as_slice).unwrap();
+    let shown: [u8; 96] = shown.try_into().unwrap();
+    chronolog_wasm_native::stated::verify_slice_by(&checked, &shown, &shards).unwrap();
     assert!(!takes(&proof, &run, By::Module(&module)));
     let whole = fixture(PUBLIC);
     assert!(!takes(&proof, &whole.run, By::Module(&module)));
@@ -110,8 +107,8 @@ fn roots_are_taken_for_what_they_are_of() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
     let file = |name: &str| std::fs::read(here.join(name)).unwrap();
     let slices: serde_json::Value = serde_json::from_slice(&file("private-balance-job/slices.json")).unwrap();
-    let hex = slices["slices"][1]["run"].as_str().unwrap();
-    let slice: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..][..2], 16).unwrap()).collect();
+    let hex = slices["slices"][1]["statement"].as_str().unwrap();
+    let slice: Vec<u8> = (0..96).map(|i| u8::from_str_radix(&hex[2 * i..][..2], 16).unwrap()).collect();
     let (module, other) = (module("private-balance"), module("private-notes"));
     let listed = |beside, module: &[u8]| Listed { beside, root: stated::rooted(beside, module, false).unwrap() };
     for (beside, proof, run) in [
@@ -153,12 +150,51 @@ fn roots_are_taken_for_what_they_are_of() {
         let bytes = wire::write_root(&root);
         assert_eq!(wire::read_roots(&[bytes, bytes].concat()), Some(vec![root, root]));
         assert!(wire::read_roots(&bytes[1..]).is_none());
-        for (at, wrong) in [(0, 0), (0, 5), (1, 2), (1, 25), (2, 2), (2, 25)] {
+        for (at, wrong) in [(0, 0), (0, 6), (1, 2), (1, 25), (2, 2), (2, 25)] {
             let mut bytes = bytes;
             bytes[at] = wrong;
             assert!(wire::read_roots(&bytes).is_none(), "{at} {wrong}");
         }
     }
+}
+
+#[test]
+fn slice_chain_holds_and_refuses_tampering() {
+    quiet();
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/private-balance-slice-chain");
+    let proof = std::fs::read(here.join("proof.bin")).unwrap();
+    let statement = std::fs::read(here.join("statement.bin")).unwrap();
+    let roots_bytes = std::fs::read(here.join("roots.bin")).unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(here.join("meta.json")).unwrap()).unwrap();
+    let step_count = meta["stepCount"].as_u64().unwrap() as u32;
+    let size = meta["size"].as_u64().unwrap() as u8;
+    let roots = wire::read_roots(&roots_bytes).unwrap();
+    let check = |p: &[u8], s: &[u8], n: u32, sz: u8, r: &[Listed]| {
+        std::panic::catch_unwind(AssertUnwindSafe(|| slice_chain_holds(p, s, n, sz, r))).unwrap_or(false)
+    };
+    assert!(check(&proof, &statement, step_count, size, &roots), "honest slice chain must hold");
+    // Wrong statement fields (runs_root, from_state, to_state)
+    for at in [0, 31, 32, 63, 64, 95] {
+        let mut bad = statement.clone();
+        bad[at] ^= 1;
+        assert!(!check(&proof, &bad, step_count, size, &roots), "tampered statement byte {at} refused");
+    }
+    // Wrong statement length
+    assert!(!check(&proof, &statement[..32], step_count, size, &roots));
+    // Wrong step count
+    assert!(!check(&proof, &statement, 0, size, &roots));
+    assert!(!check(&proof, &statement, step_count - 1, size, &roots));
+    assert!(!check(&proof, &statement, step_count + 1, size, &roots));
+    // Wrong roots / flipped proof byte / truncated proof
+    let mut bad_roots = roots.clone();
+    bad_roots[0].root.root[0] ^= 1;
+    assert!(!check(&proof, &statement, step_count, size, &bad_roots));
+    for at in [0, 15, 16, proof.len() / 2, proof.len() - 1] {
+        let mut bad = proof.clone();
+        bad[at] ^= 1;
+        assert!(!check(&bad, &statement, step_count, size, &roots), "flipped proof byte {at} refused");
+    }
+    assert!(!check(&proof[..proof.len() - 1], &statement, step_count, size, &roots));
 }
 
 /// A command by a folded proof: only by the roots of its modules as folded proofs have them, and by no others, none more and none less.

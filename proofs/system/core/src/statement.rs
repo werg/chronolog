@@ -610,7 +610,7 @@ fn output_value(r: &RunResult) -> Json {
 }
 
 /// `effects`.
-fn effects(r: &RunResult) -> Vec<u8> {
+pub fn effects(r: &RunResult) -> Vec<u8> {
     let mut entries = Vec::new();
     if !r.commands.is_empty() {
         entries.push(("commands", Json::Array(r.commands.clone())));
@@ -630,7 +630,7 @@ fn effects(r: &RunResult) -> Vec<u8> {
 }
 
 /// `reads`: the observed read set without `pure`, which an empty field says.
-fn reads(r: &RunResult) -> Vec<u8> {
+pub fn reads(r: &RunResult) -> Vec<u8> {
     match &r.reads {
         Json::Object(entries) if !entries.iter().any(|(k, v)| k == "pure" && matches!(v, Json::Bool(true))) => {
             Json::Object(entries.iter().filter(|(k, _)| k != "pure").cloned().collect()).canonical_string().into_bytes()

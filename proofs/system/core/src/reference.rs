@@ -559,6 +559,125 @@ pub fn run(inv: Invocation, module: &[u8]) -> Result<crate::Finished, String> {
     conclude(&header, &id, &mut sh, Some(sink), result)
 }
 
+/// One step of a sliced job executed by the reference engine (`run_slices`).
+#[derive(Clone, Debug)]
+pub struct ReferenceSlice {
+    pub index: u64,
+    pub fuel: u64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub suspended: bool,
+    pub exit_code: Option<i32>,
+    pub host_state: Option<crate::state_format::HostProcessState>,
+    pub memory_bytes: u64,
+}
+
+/// Executes a single-process job step by step across `quantum_fuel` boundaries using the exact
+/// `stops::asks` stop sites and `WASM_TURN_END_GLOBAL_EXPORT` check, returning every slice's
+/// delta outputs, fuel, and canonical `HostProcessState`.
+pub fn run_slices(inv: Invocation, module: &[u8], quantum_fuel: u64) -> Result<Vec<ReferenceSlice>, String> {
+    if quantum_fuel == 0 {
+        return Err(String::from("quantum_fuel must be positive"));
+    }
+    let max_memory = inv.program_memory();
+    let (_header, mut sh, mut launch, stdin) = setup(inv)?;
+    if !launch.env.iter().any(|(k, _)| k == "HOME") {
+        launch.env.push((String::from("HOME"), String::from("/tmp")));
+    }
+    let ctx = Rc::new(Ctx { engine: Engine::new(&config()), programs: RefCell::new(BTreeMap::new()) });
+    // Lower Wasm exceptions first (matching `compileWasmContinuation` / `wasi-proc-v3.ts`), then admit + instrument with stop sites.
+    let is_dyn = crate::admission::is_dynamic_main(module);
+    let init_linking = if is_dyn { crate::meter::LinkingMode::Main } else { crate::meter::LinkingMode::None };
+    let lowered_exn = crate::exceptions::lower_exceptions(module, init_linking)
+        .map_err(|Rejected(why)| alloc::format!("LOWER_EXN: {why}"))?;
+    let module = lowered_exn.as_ref();
+    let admitted = crate::admission::admit(module, max_memory).map_err(|s| alloc::format!("{s:?}"))?;
+    let linking = if admitted.dynamic { crate::meter::LinkingMode::Main } else { crate::meter::LinkingMode::None };
+    let asks = crate::stops::asks_job(module).map_err(|why| alloc::format!("STOPS: {why}"))?;
+    let metered = crate::meter::instrument_asking(module, max_memory, linking, &asks)
+        .map_err(|Rejected(why)| alloc::format!("ASKS: {why}"))?
+        .bytes;
+    let compiled_mod = Module::new(&ctx.engine, &metered).map_err(|e| alloc::format!("ENGINE_COMPILE: {e}"))?;
+    let program = Rc::new(Program {
+        module: compiled_mod,
+        segments_fit: admitted.segments_fit,
+        dynamic: admitted.dynamic,
+        max_memory_bytes: max_memory,
+        whole: false,
+        forks: false,
+        globals: Vec::new(),
+    });
+
+    sh.vfs.tmp_next_ino = Some(crate::host::TMP_FIRST_INO);
+    let root = crate::root_process(&mut sh, launch, stdin);
+    let sink = root.sink;
+    sh.schedule = ProcessSchedule::default();
+    let mut job = Job { ctx: ctx.clone(), sh, procs: BTreeMap::from([(1, JobProcess::new(program, None, root))]), caller: None };
+    let mut slices = Vec::new();
+    let mut index = 0u64;
+
+    loop {
+        let fuel_before = job.sh.used();
+        let left_now = job.sh.remaining() as i64;
+        job.sh.quantum_floor = Some((left_now - quantum_fuel as i64).max(0));
+        job.sh.slice_stopped = false;
+
+        let ended = loop {
+            match job.sh.next() {
+                Pick::Done(end) => break Some(Ok(end)),
+                Pick::Deadlock => break Some(Err(Stop::Deadlock)),
+                Pick::Run(pid, tid) => {
+                    if let Err(stop) = job.turn(pid, tid) {
+                        break Some(Err(stop));
+                    }
+                    if job.sh.slice_stopped {
+                        break None;
+                    }
+                }
+            }
+        };
+
+        index += 1;
+        let fuel_used = job.sh.used().saturating_sub(fuel_before);
+        let (stdout, stderr) = job.sh.take_sink_delta(sink);
+        match ended {
+            None => {
+                // Suspended cleanly at a quantum stop boundary: snapshot canonical host state
+                let proc = job.procs.get_mut(&1).ok_or("root process missing at slice stop")?;
+                let live = proc.live.as_mut().ok_or("root live instance missing")?;
+                let memory_bytes = live.memory_bytes();
+                let link_state = live.store.data().dylink.as_ref().and_then(|dl| dl.snapshot_link_state(&live.store));
+                let host_state = live.process().snapshot_host_state(&job.sh, link_state).map_err(String::from)?;
+                slices.push(ReferenceSlice {
+                    index,
+                    fuel: fuel_used,
+                    stdout,
+                    stderr,
+                    suspended: true,
+                    exit_code: None,
+                    host_state: Some(host_state),
+                    memory_bytes,
+                });
+            }
+            Some(Ok(end)) => {
+                slices.push(ReferenceSlice {
+                    index,
+                    fuel: fuel_used,
+                    stdout,
+                    stderr,
+                    suspended: false,
+                    exit_code: Some(end.signal.map_or(end.exit_code, |s| 128 + s)),
+                    host_state: None,
+                    memory_bytes: 0,
+                });
+                break;
+            }
+            Some(Err(stop)) => return Err(alloc::format!("slice {index} failed: {stop:?}")),
+        }
+    }
+    Ok(slices)
+}
+
 /// One process of a job.
 struct JobProcess {
     program: Rc<Program>,

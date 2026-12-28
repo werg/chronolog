@@ -221,24 +221,72 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
         facts: facts.cells,
     })
 }
-/// The same for one slice of a job ([`crate::slices`]).
-pub(crate) fn of_slices(module: &[u8]) -> Result<Program, Error> {
+fn slices_unit() -> Unit {
     static ONCE: OnceLock<Unit> = OnceLock::new();
-    let first = ONCE.get_or_init(|| unit(SLICES, Role::System).expect("a module of our own"));
-    let (guest, facts) = in_slices(module)?;
+    ONCE.get_or_init(|| unit(SLICES, Role::System).expect("a module of our own")).clone()
+}
+
+/// The slices system with these modules in places 1, 2 and so on, with `main_at` lowered for slicing.
+pub fn in_places_slices(places: &[Option<(&[u8], bool)>], main_at: Option<usize>) -> Result<Program, Error> {
+    if places.len() > MOST_MODULES {
+        return Err("too many programs".into());
+    }
+    let mut facts = Facts::of(places.len());
+    let mut others = vec![];
+    for (idx, one) in places.iter().enumerate() {
+        let place_num = facts.said + 1;
+        match one {
+            None => facts.said += 1,
+            Some((module, exceptions)) => {
+                if main_at == Some(idx) {
+                    let runs = |m: &CompiledModule| {
+                        lower::slices::unit_of_slices_at(m, &lower::stops::stops(module)?, place_num)
+                    };
+                    others.extend(facts.say(module, Some(Place::InSlices(&runs)), false)?);
+                } else {
+                    others.extend(facts.say(module, Some(Place::Beside(place_num)), *exceptions)?);
+                }
+            }
+        }
+    }
+    Ok(Program { first: slices_unit(), others, facts: facts.cells, ..Default::default() })
+}
+
+/// The same for one slice of a job ([`crate::slices`]), single module.
+pub(crate) fn of_slices(module: &[u8]) -> Result<Program, Error> {
+    of_slices_with(module, &[])
+}
+
+/// The same for one slice of a job with libraries and/or other modules.
+pub(crate) fn of_slices_with(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
+    let all = in_order(module, others);
+    if all.len() >= MOST_MODULES {
+        return Err("too many programs".into());
+    }
+    let runs = |m: &CompiledModule| lower::slices::unit_of_slices_at(m, &lower::stops::stops(module)?, 1);
+    let mut facts = Facts::of(all.len() + 1);
+    let guest = facts
+        .say(module, Some(Place::InSlices(&runs)), false)?
+        .ok_or("a program that doesn't begin has no slices")?;
+    let mut units: Vec<Unit> = vec![];
+    for (n, (one, exceptions)) in all.into_iter().enumerate() {
+        let at = Place::Beside(n as u64 + 2);
+        units.extend(facts.say(one, Some(at), exceptions)?);
+    }
     Ok(Program {
-        first: first.clone(),
+        first: slices_unit(),
         guest: Some(guest),
-        others: vec![],
+        others: units,
         hidden: false,
         facts: facts.cells,
     })
 }
 
-fn in_slices(module: &[u8]) -> Result<(Unit, Facts), Error> {
+fn in_slices_at(module: &[u8], number: u64) -> Result<(Unit, Facts), Error> {
     // Only of a module that the rules take in: `stops` knows nothing of others
-    let runs = |m: &CompiledModule| lower::slices::unit_of_slices(m, &lower::stops::stops(module)?);
-    let mut facts = Facts::of(1);
+    let runs = |m: &CompiledModule| lower::slices::unit_of_slices_at(m, &lower::stops::stops(module)?, number);
+    let mut facts = Facts::of(number as usize);
+    facts.said = number - 1;
     let guest = facts.say(module, Some(Place::InSlices(&runs)), false)?;
     Ok((guest.ok_or("a program that doesn't begin has no slices")?, facts))
 }
@@ -248,13 +296,14 @@ fn in_slices(module: &[u8]) -> Result<(Unit, Facts), Error> {
 pub fn rooted(beside: Beside, module: &[u8], exceptions: bool) -> Result<Rooted, Error> {
     match beside {
         Beside::Folded => folded::rooted(module, exceptions),
+        Beside::FoldedSlice => folded::rooted_slice(module, exceptions),
         _ => Rooted::of(alone(beside, module, exceptions)?, RATE),
     }
 }
 /// The tables of a module by itself, as [`rooted`].
 pub fn alone(beside: Beside, module: &[u8], exceptions: bool) -> Result<Parts, Error> {
     // Any place but the first will do. There only a module can be that has lines, and this has to be the root of others, too
-    let n = if matches!(beside, Beside::System | Beside::Folded) { 2 } else { 1 };
+    let n = if matches!(beside, Beside::System | Beside::Folded | Beside::FoldedSlice) { 2 } else { 1 };
     let (unit, facts) = match beside {
         Beside::Nothing => (Some(unit(module, Role::Guest)?), lower::facts(Some(&blob_dag_hash(module)))),
         Beside::System | Beside::Folded => {
@@ -263,11 +312,28 @@ pub fn alone(beside: Beside, module: &[u8], exceptions: bool) -> Result<Parts, E
             (facts.say(module, Some(Place::Beside(n as u64)), exceptions)?, facts.cells)
         }
         Beside::Slices => {
-            let (unit, facts) = in_slices(module)?;
-            (Some(unit), facts.cells)
+            if is_library(module) {
+                let mut facts = Facts::of(2);
+                facts.said = 1;
+                (facts.say(module, Some(Place::Beside(2)), exceptions)?, facts.cells)
+            } else {
+                let (unit, facts) = in_slices_at(module, 1)?;
+                (Some(unit), facts.cells)
+            }
+        }
+        Beside::FoldedSlice => {
+            if is_library(module) {
+                let mut facts = Facts::of(n);
+                facts.said = n as u64 - 1;
+                (facts.say(module, Some(Place::Beside(n as u64)), exceptions)?, facts.cells)
+            } else {
+                let (unit, facts) = in_slices_at(module, n as u64)?;
+                (Some(unit), facts.cells)
+            }
         }
     };
-    Ok(modules::one(unit.as_ref(), n as u64, &facts, beside != Beside::Nothing))
+    let place = if beside == Beside::Slices && is_library(module) { 2 } else { n as u64 };
+    Ok(modules::one(unit.as_ref(), place, &facts, beside != Beside::Nothing))
 }
 
 /// The first cells of [`Space::Facts`]: how many modules there are, and then room of the same size for each.
@@ -336,6 +402,9 @@ impl Words {
         self.text(why);
         self.exports(&links.exports);
         self.word(links.setup as u64);
+        self.word(links.save_globals as u64);
+        self.word(links.load_globals as u64);
+        self.word(links.globals_bytes as u64);
         self.0.extend([side.dylink.mem_size, side.dylink.mem_align, side.dylink.table_size, side.dylink.table_align].map(u64::from));
         self.word(side.dylink.needed.len() as u64);
         side.dylink.needed.iter().for_each(|name| self.text(name));
@@ -752,7 +821,15 @@ pub(crate) struct Proved {
 }
 impl Apart {
     pub(crate) fn new(class: usize, shards: usize, modules: &'static [[usize; 2]], log_inverse_rate: usize) -> Result<Self, Error> {
-        let (outline, Modules(all)) = Modules::within(&in_places(&vec![None; modules.len()])?, modules)?;
+        Self::new_beside(Beside::Folded, class, shards, modules, log_inverse_rate)
+    }
+
+    pub(crate) fn new_beside(beside: Beside, class: usize, shards: usize, modules: &'static [[usize; 2]], log_inverse_rate: usize) -> Result<Self, Error> {
+        let empty_prog = match beside {
+            Beside::FoldedSlice => in_places_slices(&vec![None; modules.len()], None)?,
+            _ => in_places(&vec![None; modules.len()])?,
+        };
+        let (outline, Modules(all)) = Modules::within(&empty_prog, modules)?;
         let sizes = of_class(outline.kind(), class, shards);
         if steps(&sizes, &[], shards) >= MOST_STEPS - START / TICK {
             return Err("more steps than the time has room for".into());
@@ -1044,7 +1121,7 @@ pub fn checked_by(beside: Beside, modules: &[Rooted]) -> Checked {
     let (first, whose) = match beside {
         Beside::Nothing => (own_root("seal"), Whose::Program),
         Beside::System | Beside::Folded => (own_root("system"), Whose::System(modules.len() as u64)),
-        Beside::Slices => (own_root("slices"), Whose::System(modules.len() as u64)),
+        Beside::Slices | Beside::FoldedSlice => (own_root("slices"), Whose::System(modules.len() as u64)),
     };
     first.with(whose, modules)
 }
@@ -1116,6 +1193,14 @@ pub fn verify_by(checked: &Checked, proof: &Proof) -> Result<(), Error> {
         return Err("a proof about a hidden program".into());
     }
     holds(checked, &proof.run, &proof.shards)
+}
+
+/// Verifies an unfolded slice proof, whose closing module shows 96 bytes `[run_name, from_state, to_state]`.
+pub fn verify_slice_by(checked: &Checked, shows: &[u8; 96], shards: &Shards) -> Result<(), Error> {
+    if !checked.outline.kind().is_known() {
+        return Err("a proof about a hidden program".into());
+    }
+    holds(checked, shows, shards)
 }
 
 /// Whether the program of this translation has a run with this name. The translation holds for every run, so its check is one of its own ([`verify_translation`]), done once.
