@@ -3,7 +3,7 @@
  * (`loadInterpreter`). Both run the same way from there on.
  */
 import { newQuickJSWASMModuleFromVariant, newVariant, type CustomizeVariantOptions, type QuickJSSyncVariant, type QuickJSWASMModule } from 'quickjs-emscripten-core'
-import { compileWasm } from '@chronolog/canonical'
+import { compileWasm, instantiateWasm } from '@chronolog/canonical'
 import { computeBlobDagHash, parseCasRef, readBlobDag, CasContentInvalidError, CasMissingNodeError, type ContentAddressedStore } from '@chronolog/records'
 import { QUICKJS_INTERPRETER_REF } from './quickjs-interpreter-artifact.js'
 import { DETERMINISM_PRELUDE } from './quickjs-prelude.js'
@@ -23,9 +23,27 @@ const base: QuickJSSyncVariant = {
  */
 export const QUICKJS_MEMORY = { initial: 64, maximum: 32_768 }
 
-/** A new instance. Only `VmImageSlot` runs programs in one. */
-export const newInstance = (options: CustomizeVariantOptions): Promise<QuickJSWASMModule> =>
-  newQuickJSWASMModuleFromVariant(newVariant(base, { wasmMemory: new WebAssembly.Memory(QUICKJS_MEMORY), ...options }))
+/**
+ * A new instance. Only `VmImageSlot` runs programs in one.
+ *
+ * A `wasmModule` is instantiated here: left to the glue, one that doesn't fit is an unhandled rejection, and whoever waits for the instance waits for
+ * ever. It is this device that can't run, so a `HostFaultError` says so, and nothing of it is a verdict on a program.
+ */
+export const newInstance = ({ wasmModule, ...options }: CustomizeVariantOptions): Promise<QuickJSWASMModule> => {
+  const given = wasmModule === undefined ? {} : {
+    emscriptenModule: {
+      instantiateWasm: (imports: WebAssembly.Imports, done: (instance: { readonly exports: WebAssembly.Exports }) => void) => {
+        let instance: WebAssembly.Instance
+        try { instance = instantiateWasm(wasmModule, imports) } catch (cause) {
+          throw new HostFaultError('quickjs: the wasmModule given is not this version\'s build of QuickJS (wasm/quickjs.wasm)', { cause })
+        }
+        done({ exports: instance.exports })
+        return instance.exports
+      },
+    },
+  }
+  return newQuickJSWASMModuleFromVariant(newVariant(base, { wasmMemory: new WebAssembly.Memory(QUICKJS_MEMORY), ...options, ...given }))
+}
 
 /** Where the WebAssembly of this version's own build lies. A bundled Cloudflare Worker has no such place: there the host brings it compiled. */
 const ownUrl = (): URL => new URL('../wasm/quickjs.wasm', import.meta.url)
