@@ -1,15 +1,19 @@
 //! One proof of a chain of folded slice proofs (`What::Slice`), of any length, proving that a job stepped
 //! sequentially from `from_state` to `to_state` in `step_count` slices using only modules in `list_known_by`
-//! (docs/WASM_NATIVE_NEXT.md, Part 3.6).
+//! (docs/WASM_NATIVE_FOLDING.md, "Long runs").
+//!
+//! It says what whoever checks a whole job has at hand: the job (`core::slices::job_digest`), the state before the
+//! first slice and after the last one, the number of slices, and one digest of the list of what each was given and
+//! gave (`core::slices::gave_digest`). No state in between is said.
 //!
 //! Built on the same `Family` recursion primitive as `batch.rs`:
-//! - Leaf members verify a `What::Slice` folded proof (which shows `[run_name, from_state, to_state, list_known_by]`)
-//!   against the Merkle tree of pinned `What::Slice` circuits, and commit to `(from_state, to_state, 1, list_known_by)`.
-//! - The Join member verifies two partial `SliceChain` proofs in-circuit, enforcing `left.to_state == right.from_state`
-//!   and `left.list_known_by == right.list_known_by`, computes `count = left.count + right.count` via exact non-overflowing
-//!   32-bit addition (`record::add_u32`), and commits to `(left.from_state, right.to_state, count, list_known_by)`.
-//! - Because ended slices set `to_state = sha256("chronolog-wasm-ended/v2\0" || run_name)` (domain-separated from both
-//!   `NOTHING` and suspended states), an ended slice can never be spliced onto a fresh initial slice.
+//! - Leaf members verify a `What::Slice` folded proof (which shows `[run_name, from_state, to_state, job, gave, list_known_by]`)
+//!   against the Merkle tree of pinned `What::Slice` circuits, and commit to `(job, from_state, to_state, gave, 1, list_known_by)`.
+//! - The Join member verifies two partial `SliceChain` proofs in-circuit, enforcing `left.to_state == right.from_state`,
+//!   `left.job == right.job` and `left.list_known_by == right.list_known_by`, computes `count = left.count + right.count`
+//!   by exact non-overflowing 32-bit addition (`record::add_u32`), and joins the two lists' digests.
+//!   The job is needed: two jobs that differ only in what their program hasn't looked at yet go through the same states.
+//! - A slice in which a job ends has `ended_state(job)` as its `to_state`, which no state is, so nothing is joined after it.
 
 use binius_verifier::config::B128;
 use rand::CryptoRng;
@@ -20,41 +24,40 @@ use crate::{
     fold::{Checker, Fold, Form},
     folded::{self, Folded, LAST, MIDDLE, Pin, What},
     record::{self, Num},
+    slices::SHOWS,
 };
 
 /// Domain separator for `SliceChain` statement digests (1..5 are used by `batch.rs` and `listed.rs`).
 const SLICE_CHAIN_LABEL: u128 = 6;
-/// Domain separator for internal Merkle nodes combining `left.runs_root` and `right.runs_root`.
-const SLICE_RUNS_NODE_LABEL: u128 = 7;
+/// Domain separator for the nodes of the tree over what the slices gave.
+const SLICE_GAVE_NODE_LABEL: u128 = 7;
 
 fn cells(of: &[u8]) -> Vec<B128> {
     let all = of.as_chunks::<16>().0.iter();
     all.map(|c| B128::new(u128::from_le_bytes(*c))).collect()
 }
 
-/// Combines two child `runs_root` digests in the exact same order as `SliceChain::join`:
-/// `blake3(SLICE_RUNS_NODE_LABEL(16 B LE) || left(32 B) || right(32 B))`.
-pub fn combine_runs(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+/// Two neighbouring parts of the list, in the same order as `SliceChain::join`:
+/// `blake3(SLICE_GAVE_NODE_LABEL(16 B LE) || left(32 B) || right(32 B))`.
+pub fn combine_gave(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut msg = Vec::with_capacity(16 + 32 + 32);
-    msg.extend_from_slice(&SLICE_RUNS_NODE_LABEL.to_le_bytes());
+    msg.extend_from_slice(&SLICE_GAVE_NODE_LABEL.to_le_bytes());
     msg.extend_from_slice(left);
     msg.extend_from_slice(right);
     blake3::hash(&msg).into()
 }
 
-/// Canonical tree hash of the ordered sequence of slice `run_name`s (matching `SliceChain::prove`'s pairwise folding).
-/// Every slice's `run_name` commits to its full job invocation (args, env, time, intent, packages, writes),
-/// arrived stdin, reads, effects, stdout, stderr, fuel, outcome, `from_state`, and `to_state`.
-pub fn runs_root(run_names: &[[u8; 32]]) -> Result<[u8; 32], Error> {
-    if run_names.is_empty() {
+/// The digest of the list of what the slices were given and gave, in their order: the tree that `SliceChain::prove` makes by folding neighbours.
+pub fn gave_root(gave: &[[u8; 32]]) -> Result<[u8; 32], Error> {
+    if gave.is_empty() {
         return Err("an empty slice chain".into());
     }
-    let mut level: Vec<[u8; 32]> = run_names.to_vec();
+    let mut level: Vec<[u8; 32]> = gave.to_vec();
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for chunk in level.chunks(2) {
             match chunk {
-                [a, b] => next.push(combine_runs(a, b)),
+                [a, b] => next.push(combine_gave(a, b)),
                 [only] => next.push(*only),
                 _ => unreachable!(),
             }
@@ -65,21 +68,21 @@ pub fn runs_root(run_names: &[[u8; 32]]) -> Result<[u8; 32], Error> {
 }
 
 /// Public statement digest committed to by a `SliceChain` proof:
-/// `blake3(SLICE_CHAIN_LABEL(16 B) || runs_root(32 B) || from(32 B) || to(32 B) || count(16 B LE) || list(32 B))`.
-pub fn digest(runs: &[u8; 32], from: &[u8; 32], to: &[u8; 32], step_count: u32, list_known_by: &[u8; 32]) -> [u8; 32] {
-    let mut msg = Vec::with_capacity(16 + 32 + 32 + 32 + 16 + 32);
+/// `blake3(SLICE_CHAIN_LABEL(16 B) || job(32 B) || from(32 B) || to(32 B) || gave(32 B) || count(16 B LE) || list(32 B))`.
+pub fn digest(job: &[u8; 32], from: &[u8; 32], to: &[u8; 32], gave: &[u8; 32], step_count: u32, list_known_by: &[u8; 32]) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(16 + 4 * 32 + 16 + 32);
     msg.extend_from_slice(&SLICE_CHAIN_LABEL.to_le_bytes());
-    msg.extend_from_slice(runs);
-    msg.extend_from_slice(from);
-    msg.extend_from_slice(to);
+    for part in [job, from, to, gave] {
+        msg.extend_from_slice(part);
+    }
     msg.extend_from_slice(&(step_count as u128).to_le_bytes());
     msg.extend_from_slice(list_known_by);
     blake3::hash(&msg).into()
 }
 
-fn record_combine_runs(left: &[Num; 2], right: &[Num; 2]) -> [Num; 2] {
+fn record_combine_gave(left: &[Num; 2], right: &[Num; 2]) -> [Num; 2] {
     record::hash_of(&[
-        Num::from(B128::new(SLICE_RUNS_NODE_LABEL)),
+        Num::from(B128::new(SLICE_GAVE_NODE_LABEL)),
         left[0],
         left[1],
         right[0],
@@ -87,15 +90,17 @@ fn record_combine_runs(left: &[Num; 2], right: &[Num; 2]) -> [Num; 2] {
     ])
 }
 
-fn record_chain_digest(runs: &[Num; 2], from: &[Num; 2], to: &[Num; 2], count: Num, list: &[Num; 2]) -> [Num; 2] {
+fn record_chain_digest(job: &[Num; 2], from: &[Num; 2], to: &[Num; 2], gave: &[Num; 2], count: Num, list: &[Num; 2]) -> [Num; 2] {
     record::hash_of(&[
         Num::from(B128::new(SLICE_CHAIN_LABEL)),
-        runs[0],
-        runs[1],
+        job[0],
+        job[1],
         from[0],
         from[1],
         to[0],
         to[1],
+        gave[0],
+        gave[1],
         count,
         list[0],
         list[1],
@@ -113,11 +118,11 @@ struct Alike {
 }
 
 impl Alike {
-    /// Verifies one `What::Slice` proof (`says` = `[run_name(32), from(32), to(32), list(32)]` = 128 B)
-    /// and emits `chain_digest(from, to, 1, list)`.
+    /// Verifies one `What::Slice` proof (`says` = `[run_name, from, to, job, gave, list]`, 32 bytes each)
+    /// and emits `chain_digest(job, from, to, gave, 1, list)`.
     fn take(&self, says: &[u8], proof: Option<(usize, &[u8])>) -> Result<(), Error> {
         let says: Vec<Num> = cells(says).into_iter().map(Num::said).collect();
-        assert_eq!(says.len(), 8);
+        assert_eq!(says.len(), (SHOWS + 32) / 16);
         let words: Vec<Num> = says.iter().flat_map(Num::halves).collect();
         let at = proof.map_or(0, |p| p.0);
         let root = self.roots[at].map(Num::said);
@@ -128,24 +133,23 @@ impl Alike {
         let boundary = self.any.form.boundary_of(&words);
         let proof = proof.map(|p| [p.1.to_vec()]);
         (self.any.system).record_by(&[root], &[], &boundary, proof.as_ref().map(|p| &p[..]))?;
-        let run_name = [says[0], says[1]];
-        let from = [says[2], says[3]];
-        let to = [says[4], says[5]];
-        let list = [says[6], says[7]];
-        let out = record_chain_digest(&run_name, &from, &to, Num::from(B128::new(1)), &list);
+        // The run's name is of no chain: what it says is the states, the job and what was given and gave
+        let [from, to, job, gave, list] = std::array::from_fn(|i| [says[2 * i + 2], says[2 * i + 3]]);
+        let out = record_chain_digest(&job, &from, &to, &gave, Num::from(B128::new(1)), &list);
         publish_digest(out);
         Ok(())
     }
 }
 
 struct JoinWitness<'a> {
-    left_runs: &'a [u8; 32],
-    right_runs: &'a [u8; 32],
+    left_gave: &'a [u8; 32],
+    right_gave: &'a [u8; 32],
     from: &'a [u8; 32],
     mid: &'a [u8; 32],
     to: &'a [u8; 32],
     left_count: u32,
     right_count: u32,
+    job: &'a [u8; 32],
     list: &'a [u8; 32],
 }
 
@@ -154,24 +158,25 @@ fn join_step(kin: &Kin, w: JoinWitness<'_>, proofs: Option<[&Taken; 2]>) -> Resu
         let c = cells(b);
         [Num::said(c[0]), Num::said(c[1])]
     };
-    let left_runs = to_pair(w.left_runs);
-    let right_runs = to_pair(w.right_runs);
+    let left_gave = to_pair(w.left_gave);
+    let right_gave = to_pair(w.right_gave);
     let from = to_pair(w.from);
     let mid = to_pair(w.mid);
     let to = to_pair(w.to);
+    let job = to_pair(w.job);
     let list = to_pair(w.list);
     let left_count = Num::said(B128::new(w.left_count as u128));
     let right_count = Num::said(B128::new(w.right_count as u128));
 
-    // Shared `mid` enforces `left.to_state == right.from_state`; shared `list` enforces `left.list == right.list`
-    let left_digest = record_chain_digest(&left_runs, &from, &mid, left_count, &list);
-    let right_digest = record_chain_digest(&right_runs, &mid, &to, right_count, &list);
+    // Shared `mid` enforces `left.to_state == right.from_state`; shared `job` and `list`, that both are of one job
+    let left_digest = record_chain_digest(&job, &from, &mid, &left_gave, left_count, &list);
+    let right_digest = record_chain_digest(&job, &mid, &to, &right_gave, right_count, &list);
     kin.take(&left_digest, proofs.map(|p| p[0]))?;
     kin.take(&right_digest, proofs.map(|p| p[1]))?;
 
-    let combined_runs = record_combine_runs(&left_runs, &right_runs);
+    let gave = record_combine_gave(&left_gave, &right_gave);
     let total_count = record::add_u32(left_count, right_count);
-    let out = record_chain_digest(&combined_runs, &from, &to, total_count, &list);
+    let out = record_chain_digest(&job, &from, &to, &gave, total_count, &list);
     publish_digest(out);
     Ok(())
 }
@@ -186,9 +191,11 @@ pub struct SliceChain {
 /// Proof of a contiguous sub-chain of slices.
 #[derive(Clone)]
 pub struct Partial {
-    pub runs: [u8; 32],
+    pub job: [u8; 32],
     pub from: [u8; 32],
     pub to: [u8; 32],
+    /// The digest of the list of what its slices were given and gave.
+    pub gave: [u8; 32],
     pub count: u32,
     pub list: [u8; 32],
     proof: Taken,
@@ -196,10 +203,30 @@ pub struct Partial {
 
 /// One folded slice step in a chain.
 pub struct Step<'a> {
-    pub run_name: [u8; 32],
-    pub from: [u8; 32],
-    pub to: [u8; 32],
+    /// What the slice showed (`slices::shown`).
+    pub shows: [u8; SHOWS],
     pub proof: &'a Folded,
+}
+impl Step<'_> {
+    /// The `n`th of the 32 bytes that it shows.
+    fn part(&self, n: usize) -> [u8; 32] {
+        self.shows[32 * n..][..32].try_into().expect("32 bytes")
+    }
+    pub fn run_name(&self) -> [u8; 32] {
+        self.part(0)
+    }
+    pub fn from(&self) -> [u8; 32] {
+        self.part(1)
+    }
+    pub fn to(&self) -> [u8; 32] {
+        self.part(2)
+    }
+    pub fn job(&self) -> [u8; 32] {
+        self.part(3)
+    }
+    pub fn gave(&self) -> [u8; 32] {
+        self.part(4)
+    }
 }
 
 impl SliceChain {
@@ -230,20 +257,21 @@ impl SliceChain {
             return Err("no What::Slice circuits pinned".into());
         }
         let family = {
-            let take = alike.iter().map(|a| move |_: &Kin| a.take(&[0u8; 128], None));
+            let take = alike.iter().map(|a| move |_: &Kin| a.take(&[0u8; SHOWS + 32], None));
             let take: Vec<_> = take.collect();
             let zero = [0u8; 32];
             let join = |kin: &Kin| {
                 join_step(
                     kin,
                     JoinWitness {
-                        left_runs: &zero,
-                        right_runs: &zero,
+                        left_gave: &zero,
+                        right_gave: &zero,
                         from: &zero,
                         mid: &zero,
                         to: &zero,
                         left_count: 1,
                         right_count: 1,
+                        job: &zero,
                         list: &zero,
                     },
                     None,
@@ -269,11 +297,7 @@ impl SliceChain {
 
     /// Takes in one folded slice proof (`What::Slice`). Refuses if it does not verify.
     pub fn take(&self, step: &Step<'_>, list: &[u8; 32], rng: impl CryptoRng) -> Result<Partial, Error> {
-        let mut says = Vec::with_capacity(128);
-        says.extend_from_slice(&step.run_name);
-        says.extend_from_slice(&step.from);
-        says.extend_from_slice(&step.to);
-        says.extend_from_slice(list);
+        let says = [&step.shows[..], list].concat();
         folded::verify(What::Slice, &says, step.proof)?;
         let pin = folded::pin(What::Slice, step.proof.size).ok_or("a size that there isn't")?;
         let root = cells(&pin.root);
@@ -285,16 +309,17 @@ impl SliceChain {
         let (member, a, at) = found.ok_or("a circuit that isn't in the list")?;
         let check = |_: &Kin| a.take(&says, Some((at, &step.proof.proof)));
         Ok(Partial {
-            runs: step.run_name,
-            from: step.from,
-            to: step.to,
+            job: step.job(),
+            from: step.from(),
+            to: step.to(),
+            gave: step.gave(),
             count: 1,
             list: *list,
             proof: self.family.prove(member, check, rng)?,
         })
     }
 
-    /// Joins two adjacent partial chains where `a.to == b.from` and `a.list == b.list`.
+    /// Joins two adjacent partial chains of one job, where `a.to == b.from` and `a.list == b.list`.
     pub fn join(&self, a: &Partial, b: &Partial, rng: impl CryptoRng) -> Result<Partial, Error> {
         if a.to != b.from {
             return Err("disjoint slices: left.to_state != right.from_state".into());
@@ -302,28 +327,33 @@ impl SliceChain {
         if a.list != b.list {
             return Err("slices of different module lists".into());
         }
+        if a.job != b.job {
+            return Err("slices of different jobs".into());
+        }
         let count = a.count.checked_add(b.count).ok_or("slice count overflow")?;
         let both = Some([&a.proof, &b.proof]);
         let check = |kin: &Kin| {
             join_step(
                 kin,
                 JoinWitness {
-                    left_runs: &a.runs,
-                    right_runs: &b.runs,
+                    left_gave: &a.gave,
+                    right_gave: &b.gave,
                     from: &a.from,
                     mid: &a.to,
                     to: &b.to,
                     left_count: a.count,
                     right_count: b.count,
+                    job: &a.job,
                     list: &a.list,
                 },
                 both,
             )
         };
         Ok(Partial {
-            runs: combine_runs(&a.runs, &b.runs),
+            job: a.job,
             from: a.from,
             to: b.to,
+            gave: combine_gave(&a.gave, &b.gave),
             count,
             list: a.list,
             proof: self.family.prove(self.alike.len(), check, rng)?,
@@ -332,7 +362,7 @@ impl SliceChain {
 
     /// Produces the final compact proof (~0.75 MB) that leaves the prover.
     pub fn finish(&self, of: &Partial, rng: impl CryptoRng) -> Result<Vec<u8>, Error> {
-        let d = digest(&of.runs, &of.from, &of.to, of.count, &of.list);
+        let d = digest(&of.job, &of.from, &of.to, &of.gave, of.count, &of.list);
         let tape = self.family.last(&cells(&d), Some(&of.proof))?;
         self.last.prove(&tape, rng)
     }
@@ -350,10 +380,11 @@ impl SliceChain {
         from: &[u8; 32],
         mid: &[u8; 32],
         to: &[u8; 32],
-        left_runs: &[u8; 32],
-        right_runs: &[u8; 32],
+        left_gave: &[u8; 32],
+        right_gave: &[u8; 32],
         left_count: u32,
         right_count: u32,
+        job: &[u8; 32],
         list: &[u8; 32],
         mut rng: impl CryptoRng,
     ) -> Result<(bool, Vec<u8>), Error> {
@@ -362,13 +393,14 @@ impl SliceChain {
             join_step(
                 kin,
                 JoinWitness {
-                    left_runs,
-                    right_runs,
+                    left_gave,
+                    right_gave,
                     from,
                     mid,
                     to,
                     left_count,
                     right_count,
+                    job,
                     list,
                 },
                 both,
@@ -380,9 +412,9 @@ impl SliceChain {
         let forged_join = self
             .family
             .prove_unchecked(self.alike.len(), self.family.name(), check, &mut rng)?;
-        let runs = combine_runs(left_runs, right_runs);
+        let gave = combine_gave(left_gave, right_gave);
         let total_count = left_count.wrapping_add(right_count);
-        let d = digest(&runs, from, to, total_count, list);
+        let d = digest(job, from, to, &gave, total_count, list);
         let tape = self.family.last(&cells(&d), Some(&forged_join))?;
         let forged_final = self.last.prove_unchecked(&tape, &mut rng);
         Ok((circuit_rejected, forged_final))
@@ -397,11 +429,7 @@ impl SliceChain {
         list: &[u8; 32],
         mut rng: impl CryptoRng,
     ) -> Result<(bool, Vec<u8>), Error> {
-        let mut says = Vec::with_capacity(128);
-        says.extend_from_slice(&step.run_name);
-        says.extend_from_slice(&step.from);
-        says.extend_from_slice(&step.to);
-        says.extend_from_slice(list);
+        let says = [&step.shows[..], list].concat();
         let pin = folded::pin(What::Slice, step.proof.size).ok_or("a size that there isn't")?;
         let root = cells(&pin.root);
         let found = self.alike.iter().enumerate().find_map(|(i, a)| {
@@ -413,7 +441,7 @@ impl SliceChain {
         let check = |_: &Kin| a.take(&says, Some((at, &step.proof.proof)));
         let circuit_rejected = self.family.prove(member, check, &mut rng).is_err();
         let forged_take = self.family.prove_unchecked(member, self.family.name(), check, &mut rng)?;
-        let d = digest(&step.run_name, &step.from, &step.to, 1, list);
+        let d = digest(&step.job(), &step.from(), &step.to(), &step.gave(), 1, list);
         let tape = self.family.last(&cells(&d), Some(&forged_take))?;
         let forged_final = self.last.prove_unchecked(&tape, &mut rng);
         Ok((circuit_rejected, forged_final))
@@ -443,11 +471,12 @@ impl SliceChain {
     }
 }
 
-/// Verifies a `SliceChain` proof for `(runs_root, from_state, to_state, step_count, list_known_by)`.
+/// Verifies a `SliceChain` proof for `(job, from_state, to_state, gave, step_count, list_known_by)`.
 pub fn verify(
-    runs: &[u8; 32],
+    job: &[u8; 32],
     from: &[u8; 32],
     to: &[u8; 32],
+    gave: &[u8; 32],
     step_count: u32,
     list_known_by: &[u8; 32],
     proof: &[u8],
@@ -455,7 +484,7 @@ pub fn verify(
     if step_count == 0 {
         return Err("a slice chain must have at least one step".into());
     }
-    let d = digest(runs, from, to, step_count, list_known_by);
+    let d = digest(job, from, to, gave, step_count, list_known_by);
     let pin = folded::slice_chain_pin().ok_or("this checker has no circuit for slice chains in its list")?;
     let checker = Checker::new(pin.form.clone(), pin.root, LAST, true);
     checker

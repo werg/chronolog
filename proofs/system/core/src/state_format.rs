@@ -5,7 +5,7 @@
 //! - frames and globals (main program and each loaded library)
 //! - loaded libraries (load order, paths, hashes, RTLD_GLOBAL, refs, memory/table bases, needed, bindings, slots, dlerror)
 //! - streams (unread stdin, stdout/stderr written counts, stdin O_NONBLOCK, terminal mode & unfinished canonical line)
-//! - files & VFS (open fds/positions/flags, aliases, nonblock, cloexec, next_fd, cwd, umask, overlay files/dirs/deletes/flushed/modes/times/symlinks, `/tmp` root, advisory locks)
+//! - files & VFS (open fds/positions/flags, aliases, nonblock, cloexec, next_fd, cwd, umask, overlay files/dirs/deletes/flushed/modes/times/symlinks/inodes, `/tmp` root, advisory locks)
 //! - time & chance (changed_ns, rng_counter, poll_since)
 //! - signals (caught, ignored, blocked masks, pending queue)
 //! - shared memory mappings (addr, len, prot, offset, shared_fd, region, behind)
@@ -22,12 +22,12 @@ pub type Digest = [u8; 32];
 pub const PROCESS_STATE_VERSION: u8 = 2;
 pub const HOST_STATE_DOMAIN: &[u8] = b"chronolog-wasm-host-state/v2\0";
 pub const PROCESS_STATE_DOMAIN: &[u8] = b"chronolog-wasm-state/v2\0";
-pub const ENDED_STATE_DOMAIN: &[u8] = b"chronolog-wasm-ended/v2\0";
+pub const ENDED_STATE_DOMAIN: &[u8] = b"chronolog-wasm-ended/v3\0";
 
-/// Domain-separated terminal state digest for a slice that ended (never equal to `NOTHING` and never
-/// colliding with any suspended `ProcessState::name()`, preventing ended->initial splicing in `SliceChain`).
-pub fn ended_state(run_name: &Digest) -> Digest {
-    sha256(&[ENDED_STATE_DOMAIN, run_name])
+/// What stands for the state after a slice in which the job with this digest (`slices::job_digest`) ended: never equal to `NOTHING` and never colliding with any
+/// suspended `ProcessState::name()`, so nothing goes on from it in a `SliceChain`. How it ended is in what the slice gave (`slices::gave_digest`).
+pub fn ended_state(job: &Digest) -> Digest {
+    sha256(&[ENDED_STATE_DOMAIN, job])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +173,8 @@ pub struct HostProcessState {
     pub modes: Vec<(String, u32)>,
     pub times: Vec<(String, u64)>,
     pub symlinks: Vec<(String, String)>,
+    /// The inodes that the job chose for what it made on the drive, by path: a program may have seen one, so it stays.
+    pub inodes: Vec<(String, u64)>,
     pub tmp_root: Option<Digest>,
     pub locks: Vec<(u32, bool)>,
     // Time & chance
@@ -208,6 +210,7 @@ impl Default for HostProcessState {
             modes: Vec::new(),
             times: Vec::new(),
             symlinks: Vec::new(),
+            inodes: Vec::new(),
             tmp_root: None,
             locks: Vec::new(),
             changed_ns: None,
@@ -469,6 +472,8 @@ impl HostProcessState {
         for (p, t) in &self.times { w.str(p); w.u64(*t); }
         w.u32(u32::try_from(self.symlinks.len()).expect("symlinks len"));
         for (p, target) in &self.symlinks { w.str(p); w.str(target); }
+        w.u32(u32::try_from(self.inodes.len()).expect("inodes len"));
+        for (p, ino) in &self.inodes { w.str(p); w.u64(*ino); }
         w.opt_digest(&self.tmp_root);
         w.u32(u32::try_from(self.locks.len()).expect("locks len"));
         for &(fd, excl) in &self.locks { w.u32(fd); w.bool(excl); }
@@ -617,6 +622,9 @@ impl HostProcessState {
         let n_sym = r.u32()? as usize;
         let mut symlinks = Vec::with_capacity(n_sym.min(4096));
         for _ in 0..n_sym { symlinks.push((r.str()?, r.str()?)); }
+        let n_inodes = r.u32()? as usize;
+        let mut inodes = Vec::with_capacity(n_inodes.min(4096));
+        for _ in 0..n_inodes { inodes.push((r.str()?, r.u64()?)); }
         let tmp_root = r.opt_digest()?;
         let n_locks = r.u32()? as usize;
         let mut locks = Vec::with_capacity(n_locks.min(1024));
@@ -657,7 +665,7 @@ impl HostProcessState {
         Ok(Self {
             unread, written, stdin_nonblock, terminal, link, cwd, cwd_name, umask, next_fd,
             aliases, nonblock, cloexec, open_fds, overlay_files, deleted_paths, overlay_dirs,
-            flushed_paths, modes, times, symlinks, tmp_root, locks, changed_ns, rng_counter,
+            flushed_paths, modes, times, symlinks, inodes, tmp_root, locks, changed_ns, rng_counter,
             poll_since, signals, mappings,
         })
     }
@@ -810,6 +818,7 @@ mod tests {
                 modes: alloc::vec![("/data.bin".to_string(), 0o600)],
                 times: alloc::vec![("/data.bin".to_string(), 1_700_000_000_000_000_000)],
                 symlinks: alloc::vec![("/link".to_string(), "/data.bin".to_string())],
+                inodes: alloc::vec![("/data.bin".to_string(), 0x1_2345_6789_abcd)],
                 tmp_root: Some([0x55; 32]),
                 locks: alloc::vec![(5, true)],
                 changed_ns: Some(1_700_000_000_000_000_000),

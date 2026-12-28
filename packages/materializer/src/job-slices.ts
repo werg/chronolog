@@ -2,7 +2,7 @@
  * Slices of a long job that were proved (docs/WASM_NATIVE_JOBS.md): what a device makes of them without running anything. For now of one process without files, which has nothing open but its streams.
  * `proofs/wasm-native/src/slices.rs` gives the same names. Whether a slice is true, `holds` says (`slicesHold`), for a name that is made here from the state that the device already has.
  */
-import { base64ToBytes, blake3Sync, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, runFuel, sha256Sync, type SLICE_ENDS, SLICE_RULES, sliceOutcome, type StatedRun, stateRun, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, blake3Sync, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, RUN_FIELDS, runFuel, sha256Sync, type SLICE_ENDS, SLICE_RULES, sliceOutcome, type StatedRun, stateRun, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { type CasPartition, casRef, computeCasHash, type ContentAddressedStore, decodeTreeNode, parseCasRef, readBlobDag, readMerklePageFile, tryDecodeMerklePageManifest } from '@chronolog/records'
 import { decodeHostProcessState, encodeCheckpointProcessState, encodePlainHostProcessState, processStateNameV2, putLinkRoot } from './job-state-format.js'
@@ -21,25 +21,27 @@ const NONE = new Uint8Array()
 const NOTHING = new Uint8Array(32)
 /** Behind a program's own globals the runtime keeps how much fuel is left, and 8 bytes that such a job never sets. */
 const RUNTIME_GLOBALS = 16
-/** Domain separator matching `proofs/system/core/src/state_format.rs` (`ENDED_STATE_DOMAIN`). */
-const ENDED_STATE_DOMAIN = utf8('chronolog-wasm-ended/v2\0')
-/** Domain separator matching `proofs/wasm-native/src/slice_chain.rs` (`SLICE_RUNS_NODE_LABEL = 7`). */
-const SLICE_RUNS_NODE_LABEL = new Uint8Array([7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+/** Domain separators matching `proofs/system/core/src/state_format.rs` (`ENDED_STATE_DOMAIN`) and `slices.rs` (`JOB_DOMAIN`, `GAVE_DOMAIN`). */
+const ENDED_STATE_DOMAIN = utf8('chronolog-wasm-ended/v3\0')
+const JOB_DOMAIN = utf8('chronolog-wasm-job/v1\0')
+const GAVE_DOMAIN = utf8('chronolog-wasm-gave/v1\0')
+/** Domain separator matching `proofs/wasm-native/src/slice_chain.rs` (`SLICE_GAVE_NODE_LABEL = 7`). */
+const SLICE_GAVE_NODE_LABEL = new Uint8Array([7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
-/** Terminal state digest of an ended slice (`ended_state` in `proofs/system/core/src/state_format.rs`). */
-export function endedState(runName: Uint8Array): Uint8Array {
-  return sha256Sync(concatBytes(ENDED_STATE_DOMAIN, runName))
+/** What stands for the state after a slice in which the job with this digest ended (`ended_state` in `proofs/system/core/src/state_format.rs`). */
+export function endedState(job: Uint8Array): Uint8Array {
+  return sha256Sync(concatBytes(ENDED_STATE_DOMAIN, job))
 }
 
-/** Canonical Merkle tree root of an ordered sequence of slice `run_name`s (matches `slice_chain::runs_root`). */
-export function sliceRunsRoot(runNames: readonly Uint8Array[]): Uint8Array {
-  if (runNames.length === 0) return no('EMPTY_CHAIN')
-  let level: Uint8Array[] = [...runNames]
+/** The digest of the list of what slices were given and gave, in their order (`slice_chain::gave_root`). */
+export function sliceGaveRoot(gave: readonly Uint8Array[]): Uint8Array {
+  if (gave.length === 0) return no('EMPTY_CHAIN')
+  let level: Uint8Array[] = [...gave]
   while (level.length > 1) {
     const next: Uint8Array[] = []
     for (let i = 0; i < level.length; i += 2) {
       const a = level[i]!, b = level[i + 1]
-      next.push(b === undefined ? a : blake3Sync(concatBytes(SLICE_RUNS_NODE_LABEL, a, b)))
+      next.push(b === undefined ? a : blake3Sync(concatBytes(SLICE_GAVE_NODE_LABEL, a, b)))
     }
     level = next
   }
@@ -146,75 +148,94 @@ export function jobStateName(s: JobState): Uint8Array {
   })
 }
 
-/** The run that a slice from `from` is, what the job has done after it, and what it goes on from, if it goes on. */
-export function jobSlice(job: SlicedJob, from: JobState | null, told: ToldSlice): { readonly run: StatedRun; readonly done: JobDone; readonly state: JobState | null } {
-  if ((told.end === 'suspended') !== (told.state !== undefined)) no('END')
-  const before = from ?? { slices: 0, fuel: 0, unread: job.of.stdin, stdout: { bytes: NONE, dropped: 0 }, stderr: { bytes: NONE, dropped: 0 } }
-  const arrived = told.arrived ?? (from === null ? job.of.stdin : NONE)
-  const done: JobDone = { slices: before.slices + 1, fuel: before.fuel + told.fuel, stdout: kept(before.stdout, told.stdout), stderr: kept(before.stderr, told.stderr) }
-  let state: JobState | null = null
-  if (told.state !== undefined) {
-    const { unread, salt = NOTHING, memory, frames, globals, hostState } = told.state
-    const available = from === null ? before.unread : concatBytes(before.unread, arrived)
-    const read = available.length - unread
-    if (!Number.isSafeInteger(unread) || unread < 0 || read < 0) no('INPUT')
-    state = {
-      ...done, memory, frames, globals, salt, unread: available.slice(read),
-      ...(hostState === undefined ? {} : { hostState }),
-    }
-    if (hostState !== undefined) assertHostStateMatchesJobState(state, decodeHostProcessState(hostState))
-  }
-  const run = stateRun(job.of.salt, {
-    ...wasiProcessQuestion(job.module, job.of, job.place ?? NONE), rules: utf8(SLICE_RULES),
-    input: concatBytes(from === null ? NOTHING : jobStateName(from), u64(told.quantumFuel), arrived),
-    outcome: sliceOutcome(told.end, told.code), stdout: told.stdout, stderr: told.stderr,
-    ...(told.reads === undefined ? {} : { reads: told.reads }),
-    ...(told.effects === undefined ? {} : { effects: told.effects }),
-    state: state === null ? NONE : jobStateName(state), fuel: runFuel(told.fuel, told.instructions),
-  })
-  return { run, done, state }
+/** The fields of a run that are the same in all slices of a job. */
+const asked = (job: SlicedJob) => ({ ...wasiProcessQuestion(job.module, job.of, job.place ?? NONE), rules: utf8(SLICE_RULES) })
+/** The fields by which a slice answers. */
+const answered = (told: ToldSlice) => ({
+  outcome: sliceOutcome(told.end, told.code), stdout: told.stdout, stderr: told.stderr,
+  ...(told.reads === undefined ? {} : { reads: told.reads }),
+  ...(told.effects === undefined ? {} : { effects: told.effects }),
+  fuel: runFuel(told.fuel, told.instructions),
+})
+/** What all slices of the job have in common (`core::slices::job_digest`). A chain of slices is of one job only. */
+export function jobDigest(job: SlicedJob): Uint8Array {
+  const { leaves } = stateRun(job.of.salt, asked(job))
+  return sha256Sync(concatBytes(JOB_DOMAIN, ...(['program', 'rules', 'args', 'environment', 'grants', 'limits', 'place'] as const).map(name => leaves[RUN_FIELDS.indexOf(name)]!)))
+}
+/** What one slice was given and gave, without the states that it went between (`core::slices::gave_digest`). `arrived`: the input that came with it. */
+function gaveDigest(job: SlicedJob, told: ToldSlice, arrived: Uint8Array): Uint8Array {
+  const { leaves } = stateRun(job.of.salt, answered(told))
+  return sha256Sync(concatBytes(GAVE_DOMAIN, u64(told.quantumFuel), sha256Sync(arrived),
+    ...(['outcome', 'stdout', 'stderr', 'effects', 'reads', 'fuel', 'given'] as const).map(name => leaves[RUN_FIELDS.indexOf(name)]!)))
 }
 
-/** Goes from `from` (null: from the beginning) through slices, each by a name that is made from the end of the one before. What the job goes on from then, or null if it ended. */
-export async function followJobSlices(
-  job: SlicedJob,
-  from: JobState | null,
-  slices: readonly ToldSlice[],
-  holds: (run: Uint8Array, index: number, fromState: Uint8Array, toState: Uint8Array) => Promise<void>,
-): Promise<JobState | null> {
+/** The input that comes with a slice: a job's first has the input that the job begins with, and nobody has to say so. */
+const arrivedWith = (job: SlicedJob, begins: boolean, told: ToldSlice): Uint8Array => told.arrived ?? (begins ? job.of.stdin : NONE)
+/** What a job has done before it began. */
+const beginning = (job: SlicedJob) => ({ slices: 0, fuel: 0, unread: job.of.stdin, stdout: { bytes: NONE, dropped: 0 }, stderr: { bytes: NONE, dropped: 0 } })
+const after = (before: JobDone, told: ToldSlice): JobDone =>
+  ({ slices: before.slices + 1, fuel: before.fuel + told.fuel, stdout: kept(before.stdout, told.stdout), stderr: kept(before.stderr, told.stderr) })
+/** What a job goes on from after it stopped as told. `available`: all input that it has had and not read before this stretch. */
+function stoppedAt(done: JobDone, available: Uint8Array, told: NonNullable<ToldSlice['state']>): JobState {
+  const { unread, salt = NOTHING, memory, frames, globals, hostState } = told
+  const read = available.length - unread
+  if (!Number.isSafeInteger(unread) || unread < 0 || read < 0) no('INPUT')
+  const state = {
+    ...done, memory, frames, globals, salt, unread: available.slice(read),
+    ...(hostState === undefined ? {} : { hostState }),
+  }
+  if (hostState !== undefined) assertHostStateMatchesJobState(state, decodeHostProcessState(hostState))
+  return state
+}
+
+/** The run that a slice from `from` is, what the job has done after it, what it goes on from, if it goes on, and what a proof of the slice shows: `[run, from, to, job, gave]`. */
+export function jobSlice(job: SlicedJob, from: JobState | null, told: ToldSlice): { readonly run: StatedRun; readonly done: JobDone; readonly state: JobState | null; readonly shows: Uint8Array } {
+  if ((told.end === 'suspended') !== (told.state !== undefined)) no('END')
+  const before = from ?? beginning(job), arrived = arrivedWith(job, from === null, told), done = after(before, told)
+  const state = told.state === undefined ? null : stoppedAt(done, from === null ? before.unread : concatBytes(before.unread, arrived), told.state)
+  const fromState = from === null ? NOTHING : jobStateName(from), toState = state === null ? null : jobStateName(state), digest = jobDigest(job)
+  const run = stateRun(job.of.salt, { ...asked(job), ...answered(told), input: concatBytes(fromState, u64(told.quantumFuel), arrived), state: toState ?? NONE })
+  return { run, done, state, shows: concatBytes(run.run, fromState, toState ?? endedState(digest), digest, gaveDigest(job, told, arrived)) }
+}
+
+/** Whether there is a proof of a slice that shows just these bytes. `run`: the first 32 of them. */
+export type SliceHolds = (run: Uint8Array, index: number, shows: Uint8Array) => Promise<void>
+
+/** Goes from `from` (null: from the beginning) through slices, each by what its proof has to show, which is made from the end of the one before. What the job goes on from then, or null if it ended. */
+export async function followJobSlices(job: SlicedJob, from: JobState | null, slices: readonly ToldSlice[], holds: SliceHolds): Promise<JobState | null> {
   let state = from
   for (const [i, told] of slices.entries()) {
     if (i > 0 && state === null) no('AFTER_THE_END')
-    const fromState = state === null ? NOTHING : jobStateName(state)
     const next = jobSlice(job, state, told)
-    const toState = next.state === null ? endedState(next.run.run) : jobStateName(next.state)
-    await holds(next.run.run, i, fromState, toState)
+    await holds(next.run.run, i, next.shows)
     ;({ state } = next)
   }
   return state
 }
 
 /** `holds` for slices of which each has a proof of its own (`With::Slice` = 6 or `What::Slice` = 8), in this order. */
-export function slicesHold(cas: ContentAddressedStore, job: SlicedJob, proofs: readonly Uint8Array[], options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter } = {}): (run: Uint8Array, index: number, fromState: Uint8Array, toState: Uint8Array) => Promise<void> {
+export function slicesHold(cas: ContentAddressedStore, job: SlicedJob, proofs: readonly Uint8Array[], options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter } = {}): SliceHolds {
   const { fuel = new FuelMeter(8_000_000 * Math.max(1, proofs.length)) } = options
   const mods: readonly RunModule[] = job.modules ?? [{ module: job.module }]
   let shardRoots: Promise<Uint8Array> | undefined
   let foldedRoots: Promise<Uint8Array> | undefined
-  return async (run, index, fromState, toState) => {
+  return async (_run, index, shows) => {
     const proof = proofs[index]
     const tag = proof?.[15]
     // `With::Slice` (6) or `What::Slice` (8) in proofs/wasm-native/checker/src/wire.rs.
-    // Both verify the 96-byte `[run_name, from_state, to_state]` statement so an ended slice can never be mistaken for a whole run or spliced with a fresh job.
+    // Both show the same bytes, which no proof of a whole run does, so an ended slice can never be mistaken for one or spliced with a fresh job.
     if (proof === undefined || (tag !== 6 && tag !== 8)) return no('PROOF')
-    const statement = concatBytes(run, fromState, toState)
     const by = tag === 8
       ? await (foldedRoots ??= moduleRoots(cas, mods, 5, { ...options, fuel }))
       : await (shardRoots ??= moduleRoots(cas, mods, 3, { ...options, fuel }))
-    ;(await processProofVerifier()).verify({ proof, run: statement, roots: by }, fuel)
+    ;(await processProofVerifier()).verify({ proof, run: shows, roots: by }, fuel)
   }
 }
 
-/** Verifies a single compact `SliceChain` proof covering all `slices` from `from`, returning the final `JobState` (or null if ended). */
+/**
+ * Checks one `SliceChain` proof for all of `slices` from `from`, and returns what the job goes on from after them, or null if it ended. Of the states only the first (`from`) and the last one (the
+ * `state` of the last slice) are needed: the others aren't looked at. Each slice tells what it was given and gave, from which the outputs are kept.
+ */
 export async function followJobSliceChain(
   cas: ContentAddressedStore,
   job: SlicedJob,
@@ -228,18 +249,20 @@ export async function followJobSliceChain(
   if (chainProof[15] !== 9) return no('PROOF')
   const { fuel = new FuelMeter(8_000_000) } = options
   const mods: readonly RunModule[] = job.modules ?? [{ module: job.module }]
-  const runNames: Uint8Array[] = []
-  let state = from
-  const firstFrom = state === null ? NOTHING : jobStateName(state)
-  let lastTo: Uint8Array = NOTHING
+  const before = from ?? beginning(job), gave: Uint8Array[] = []
+  let done: JobDone = before, available = before.unread
   for (const [i, told] of slices.entries()) {
-    if (i > 0 && state === null) no('AFTER_THE_END')
-    const next = jobSlice(job, state, told)
-    runNames.push(next.run.run)
-    lastTo = next.state === null ? endedState(next.run.run) : jobStateName(next.state)
-    ;({ state } = next)
+    if (i < slices.length - 1 && told.end !== 'suspended') no('AFTER_THE_END')
+    const begins = i === 0 && from === null, arrived = arrivedWith(job, begins, told)
+    gave.push(gaveDigest(job, told, arrived))
+    done = after(done, told)
+    if (!begins) available = concatBytes(available, arrived)
   }
-  const statement = concatBytes(sliceRunsRoot(runNames), firstFrom, lastTo)
+  const last = slices.at(-1)!
+  if ((last.end === 'suspended') !== (last.state !== undefined)) no('END')
+  const state = last.state === undefined ? null : stoppedAt(done, available, last.state)
+  const digest = jobDigest(job)
+  const statement = concatBytes(digest, from === null ? NOTHING : jobStateName(from), state === null ? endedState(digest) : jobStateName(state), sliceGaveRoot(gave))
   const by = await moduleRoots(cas, mods, 5, { ...options, fuel })
   ;(await processProofVerifier()).verifySliceChain({ proof: chainProof, statement, stepCount: slices.length, size, roots: by }, fuel)
   return state
@@ -410,6 +433,7 @@ export async function putJobState(cas: ContentAddressedStore, job: SlicedJob, st
         ...(h.overlayDirs.length > 0 ? { overlayDirs: [...h.overlayDirs] } : {}),
         ...(h.flushedPaths.length > 0 ? { flushedPaths: [...h.flushedPaths] } : {}),
         ...(Object.keys(h.modes).length > 0 ? { modes: h.modes } : {}),
+        ...(Object.keys(h.inodes).length > 0 ? { inodes: h.inodes } : {}),
         ...(Object.keys(h.times).length > 0 ? { times: h.times } : {}),
         ...(h.changedNs !== undefined ? { changedNs: h.changedNs } : {}),
         ...(h.openFds.length > 0 ? { openFds: [...h.openFds] } : {}),

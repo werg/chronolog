@@ -8,9 +8,9 @@ use chronolog_wasi_proof_core::{
     cas::blob_dag_hash,
     fit,
     host::HostRestoreData,
-    slices::state_slice,
-    state_format::{HostProcessState, ProcessState, ended_state},
-    statement::{Invocation, ModuleIdentity, sha256},
+    slices::{self, state_slice},
+    state_format::{HostProcessState, ProcessState},
+    statement::{Invocation, ModuleIdentity, Stated, sha256},
 };
 use rand::CryptoRng;
 use state::{Children, HOLE, Nodes, Page, Pages};
@@ -25,7 +25,7 @@ use crate::{
     stated::{self, Proof},
 };
 
-pub use chronolog_wasi_proof_core::slices::{Asked, Came, NOTHING, RULES};
+pub use chronolog_wasi_proof_core::slices::{Asked, Came, NOTHING, RULES, SHOWS};
 pub use chronolog_wasi_proof_core::state_format::ended_state as slice_ended_state;
 pub use chronolog_wasm_lower::slices::FULL;
 
@@ -298,25 +298,18 @@ fn run_looking_with_arrived(
     let run = program
         .run_within(&given, max_steps, u64::MAX)
         .map_err(|e| format!("no proof: {e:?}"))?;
-    let shown = lower::output(&run.shown, 0);
-    if shown.len() != 96 {
-        return Err(format!("a slice showed {} bytes instead of 96", shown.len()).into());
-    }
-    let name: Digest = shown[0..32].try_into().map_err(|_| "a slice without a name")?;
+    let name: Digest = shown(&run)?[0..32].try_into().map_err(|_| "a slice without a name")?;
     let kept = left(&run, who, slice, looked)?;
     let mut came = came(&run);
     came.state = kept.as_ref().map(Kept::name);
     Ok((run, name, came, kept))
 }
 
-/// The 96 bytes that `slices.wasm` shows publicly: `[run_name, from_state, to_state]`.
-pub fn shows(run_name: &Digest, from: &Digest, to: Option<&Digest>) -> [u8; 96] {
-    let to_state = to.copied().unwrap_or_else(|| ended_state(run_name));
-    let mut out = [0u8; 96];
-    out[0..32].copy_from_slice(run_name);
-    out[32..64].copy_from_slice(from);
-    out[64..96].copy_from_slice(&to_state);
-    out
+/// The bytes that a run of `slices.wasm` showed, which a proof of it says: `[run_name, from_state, to_state, job, gave]` (`core::slices::shows`).
+pub fn shown(run: &Run) -> Result<[u8; SHOWS], Error> {
+    let shown = lower::output(&run.shown, 0);
+    let len = shown.len();
+    shown.try_into().map_err(|_| format!("a slice showed {len} bytes instead of {SHOWS}").into())
 }
 
 fn at_the_border(run: &Run, word: u32) -> u64 {
@@ -422,6 +415,23 @@ pub fn prove(
     ))
 }
 
+/// The statement of a slice of the job `of`, made from what somebody tells of it. `arrived`: input that came with it, if not that which the job begins with.
+fn told(module: &[u8], of: &Invocation, from: Digest, quantum: u64, arrived: Option<&[u8]>, came: &Came) -> Result<(Stated, Asked), Error> {
+    let by = |bytes: &[u8]| blob_dag_hash(bytes);
+    let id = ModuleIdentity { module: by(module) };
+    let arrived = match arrived {
+        Some(a) => a.to_vec(),
+        None if from == NOTHING => of.stdin.clone(),
+        None => vec![],
+    };
+    let asked = Asked {
+        from,
+        quantum,
+        arrived,
+    };
+    Ok((state_slice(&of.header_by(&by)?, &id, &asked, came), asked))
+}
+
 /// The name of a slice of the job `of` that goes on from the state `from`, or [`NOTHING`].
 pub fn name(
     module: &[u8],
@@ -439,24 +449,23 @@ pub fn name_with_arrived(
     of: &Invocation,
     from: Digest,
     quantum: u64,
-    arrived_override: Option<&[u8]>,
+    arrived: Option<&[u8]>,
     came: &Came,
 ) -> Result<Digest, Error> {
-    let by = |bytes: &[u8]| blob_dag_hash(bytes);
-    let id = ModuleIdentity { module: by(module) };
-    let arrived = match arrived_override {
-        Some(a) => a.to_vec(),
-        None if from == NOTHING => of.stdin.clone(),
-        None => vec![],
-    };
-    let asked = Asked {
-        from,
-        quantum,
-        arrived,
-    };
-    Ok(state_slice(&of.header_by(&by)?, &id, &asked, came)
-        .names
-        .run)
+    Ok(told(module, of, from, quantum, arrived, came)?.0.names.run)
+}
+
+/// What a proof of that slice has to show ([`shown`]).
+pub fn shows(
+    module: &[u8],
+    of: &Invocation,
+    from: Digest,
+    quantum: u64,
+    arrived: Option<&[u8]>,
+    came: &Came,
+) -> Result<[u8; SHOWS], Error> {
+    let (stated, asked) = told(module, of, from, quantum, arrived, came)?;
+    Ok(slices::shows(&stated, &asked, came.state.as_ref()))
 }
 
 /// What a job came to, by the slices up to here.
@@ -470,12 +479,12 @@ pub struct Job {
     pub stderr: Vec<u8>,
 }
 
-/// Checks slices from the first on by their names, each made here from the end of the one before, and by `holds`, which has to say whether there is a proof of the name.
+/// Checks slices from the first on by what their proofs have to show, each made here from the end of the one before, and by `holds`, which has to say whether there is a proof that shows just that.
 pub fn follow<'a>(
     module: &[u8],
     of: &Invocation,
     slices: impl IntoIterator<Item = (u64, &'a Came)>,
-    mut holds: impl FnMut(&Digest, usize) -> Result<(), Error>,
+    mut holds: impl FnMut(&[u8; SHOWS], usize) -> Result<(), Error>,
 ) -> Result<Job, Error> {
     let mut job = Job {
         now: Ok(NOTHING),
@@ -490,7 +499,7 @@ pub fn follow<'a>(
         if suspended != came.state.is_some() || came.state == Some(NOTHING) {
             return Err("a slice that ends and goes on".into());
         }
-        holds(&name(module, of, from, quantum, came)?, i)?;
+        holds(&shows(module, of, from, quantum, None, came)?, i)?;
         job.now = came.state.ok_or(came.outcome);
         job.slices += 1;
         job.fuel += came.fuel;
@@ -508,18 +517,12 @@ pub fn verify(
     slices: &[Told],
 ) -> Result<Job, Error> {
     let checked = stated::checked(program)?;
-    let mut from_state = NOTHING;
     let all = slices.iter().map(|t| (t.quantum, &t.came));
-    follow(module, of, all, |run_name, i| {
+    follow(module, of, all, |shown, i| {
         let proof = &slices[i].proof;
-        if proof.run != *run_name {
+        if proof.run[..] != shown[..32] {
             return Err("a proof about another slice".into());
         }
-        let shown = shows(run_name, &from_state, slices[i].came.state.as_ref());
-        stated::verify_slice_by(&checked, &shown, &proof.shards)?;
-        if let Some(next) = slices[i].came.state {
-            from_state = next;
-        }
-        Ok(())
+        stated::verify_slice_by(&checked, shown, &proof.shards)
     })
 }

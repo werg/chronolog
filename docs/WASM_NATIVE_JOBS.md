@@ -206,4 +206,13 @@ It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about 
 2. **The state.** Built.
 3. **One process without files.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. A slice looks only at the pages that it uses: built. The pinned checker takes a slice by the root of the job's module, and `slicesHold` gives `ContinuationChain.advanceFromSlices` that check: built.
 4. **Files and processes**, with the trusted system.
-5. **One proof for many slices** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)): the names of the first state, the last one and the number of slices, whose check is the chain's.
+5. **One proof for many slices** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)): built (`proofs/wasm-native/src/slice_chain.rs`, `followJobSliceChain`). Its statement is 128 bytes and the number of slices:
+
+| Bytes | What |
+| --- | --- |
+| the job | what all slices have in common: SHA-256 over `chronolog-wasm-job/v1\0` and the run statement's leaves of `program`, `rules`, `args`, `environment`, `grants`, `limits` and `place` |
+| the state before | zero for a job's beginning |
+| the state after | or, for a job that ended, SHA-256 over `chronolog-wasm-ended/v3\0` and the job |
+| what they were given and gave | the root (BLAKE3) of the list, in order, of each slice's SHA-256 over `chronolog-wasm-gave/v1\0`, `quantumFuel`, the hash of the input that arrived, and the leaves of `outcome`, `stdout`, `stderr`, `effects`, `reads`, `fuel` and `given` |
+
+   The trusted system says the job and the last digest of its own slice beside the run's name and the two states (`slices::shows`, 160 bytes), so a chain's circuit only compares them, and slices of two jobs can't be joined even where they go through the same states. Whoever checks makes the job's digest and the list from what they are told, and needs no state between the first and the last.

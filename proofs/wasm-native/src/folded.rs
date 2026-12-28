@@ -26,6 +26,7 @@ use crate::{
     record::{Num, Tape, record},
     sizes::{Kind, of_class},
     slice_chain::SliceChain,
+    slices::SHOWS,
     stated::{self, Apart, Class},
     system::{self, System},
     wide::Root,
@@ -41,7 +42,7 @@ pub enum What {
     /// A run beside the system ([`process`]), which has whatever the reference has for one. It says the run's name, then the digest of the list of its modules ([`List::known_by`]). The device makes that list, from the
     /// modules that a run is said to have.
     Process,
-    /// One slice of a job beside `slices.wasm` ([`slice_process`]). It says `[run_name(32), from_state(32), to_state(32), list_known_by(32)]` (128 bytes total).
+    /// One slice of a job beside `slices.wasm` ([`slice_process`]). It says what the slice shows (`slices::shown`, 160 bytes), then the digest of the list of its modules.
     Slice,
 }
 impl What {
@@ -63,7 +64,7 @@ impl What {
         match self {
             Self::Run | Self::Process => 64,
             Self::Translation => 32,
-            Self::Slice => 128,
+            Self::Slice => SHOWS + 32,
         }
     }
     /// How many of them the run itself shows.
@@ -71,7 +72,7 @@ impl What {
         match self {
             Self::Run => 64,
             Self::Translation | Self::Process => 32,
-            Self::Slice => 96,
+            Self::Slice => SHOWS,
         }
     }
     /// From the smallest to the largest. A proof has the number of its size here.
@@ -653,8 +654,8 @@ impl SetUp {
         }
         self.prove_by(program, run, name, rng)
     }
-    /// The same of a [`What::Slice`]: `shows` is the 96 bytes `[run_name, from_state, to_state]`. The proof says `[shows, slice_list]`.
-    pub fn prove_slice(&self, program: &Program, run: impl Borrow<Run>, shows: &[u8; 96], rng: impl CryptoRng) -> Result<Folded, Error> {
+    /// The same of a [`What::Slice`]: `shows` is what the run showed (`slices::shown`). The proof says `[shows, slice_list]`.
+    pub fn prove_slice(&self, program: &Program, run: impl Borrow<Run>, shows: &[u8; SHOWS], rng: impl CryptoRng) -> Result<Folded, Error> {
         if self.shards.what != What::Slice {
             return Err("a proof that is not a slice".into());
         }
