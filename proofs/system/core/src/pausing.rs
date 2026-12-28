@@ -1032,7 +1032,7 @@ fn weight_of(source: &Source, fn_idx: u32, summary: &BodySummary) -> u32 {
     for &p in &source.types[source.functions[fn_idx as usize] as usize].params {
         param_weight += if p == V128 { 4 } else { 1 };
     }
-    1 + ((param_weight + summary.locals + 3) / WASM_LOCALS_PER_DEPTH_UNIT as usize) as u32
+    1 + ((param_weight + summary.locals + 3) / crate::fit(WASM_LOCALS_PER_DEPTH_UNIT)) as u32
 }
 
 fn find_heights(source: &Source) -> Result<Vec<u32>, Rejected> {

@@ -285,7 +285,7 @@ pub(crate) fn of_slices_with(module: &[u8], others: &[&[u8]]) -> Result<Program,
 fn in_slices_at(module: &[u8], number: u64) -> Result<(Unit, Facts), Error> {
     // Only of a module that the rules take in: `stops` knows nothing of others
     let runs = |m: &CompiledModule| lower::slices::unit_of_slices_at(m, &lower::stops::stops(module)?, number);
-    let mut facts = Facts::of(number as usize);
+    let mut facts = Facts::of(chronolog_wasi_proof_core::fit(number));
     facts.said = number - 1;
     let guest = facts.say(module, Some(Place::InSlices(&runs)), false)?;
     Ok((guest.ok_or("a program that doesn't begin has no slices")?, facts))

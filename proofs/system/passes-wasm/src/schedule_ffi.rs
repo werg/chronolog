@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use chronolog_wasi_proof_core::fit;
 use chronolog_wasi_proof_core::schedule::{
     Blocked, End, FutexWord, OutsideWait, PickExt, PipeEnd, ProcessEnd, ProcessSchedule,
     ProcessSnapshot, ReapOutcome, Refused, ScheduleSnapshot, ThreadSnapshot, Wait, ANY_CHILD,
@@ -309,11 +310,11 @@ pub fn exec(store: &mut ScheduleStore, h: u32, op: u32, a: u32, b: u32, c: u32, 
         13 => { s.leave((a, end_of(b))); 0 }
         14 => { s.shut((a, end_of(b))); 0 }
         15 => { s.feed(a, b as u8); 0 }
-        16 => { s.put_len(a, d as usize); 0 }
+        16 => { s.put_len(a, fit(d)); 0 }
         17 => { s.empty(a); 0 }
         18 => { s.stir(a); 0 }
-        19 => match s.try_wait_for_room(a, b, d as usize) { Ok(()) => 0, Err(m) => err(out, &m) },
-        20 => { s.read_commit(a, d as usize); 0 }
+        19 => match s.try_wait_for_room(a, b, fit(d)) { Ok(()) => 0, Err(m) => err(out, &m) },
+        20 => { s.read_commit(a, fit(d)); 0 }
         21 => { s.awake(a); 0 }
         // may_write_ext(pid=a, pipe=b, flags=c (bit0=wait, bit1=stays), bytes=d) -> -2 EPIPE, 0 waits, >0 allowed
         22 => match s.may_write_ext(a, b, d, (c & 1) != 0, (c & 2) != 0) {
@@ -322,7 +323,7 @@ pub fn exec(store: &mut ScheduleStore, h: u32, op: u32, a: u32, b: u32, c: u32, 
             Ok(Err(Blocked::BrokenPipe)) => -2,
             Err(m) => err(out, &m),
         },
-        23 => { s.replace_len(a, d as usize); 0 }
+        23 => { s.replace_len(a, fit(d)); 0 }
         _ => err(out, "PROCESS_SCHEDULE_UNKNOWN_OP"),
     }
 }

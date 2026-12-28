@@ -654,6 +654,38 @@ fn a_first_slice_looks_at_what_the_program_begins_with() {
     assert_eq!(looked.into_iter().collect::<Vec<_>>(), [0, 2]);
 }
 
+/// The runtime's job takes the lowest free descriptor, and a run in one piece counts up where the program asked for no POSIX processes.
+/// The first slice has to number as the job does, not only one that goes on from a saved state.
+#[test]
+fn a_first_slice_takes_the_lowest_free_descriptor() {
+    // Opens two files, closes the first, opens a third, and ends with how far the third's number is from the first's
+    let module = wat::parse_str(
+        r#"(module
+          (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 64) "tmp/a")
+          (data (i32.const 80) "tmp/b")
+          (data (i32.const 96) "tmp/c")
+          (func $make (param $path i32) (param $at i32)
+            (drop (call $open (i32.const 3) (i32.const 0) (local.get $path) (i32.const 5) (i32.const 9) (i64.const 64) (i64.const 0) (i32.const 0) (local.get $at))))
+          (func (export "_start")
+            (call $make (i32.const 64) (i32.const 16))
+            (call $make (i32.const 80) (i32.const 20))
+            (drop (call $close (i32.load (i32.const 16))))
+            (call $make (i32.const 96) (i32.const 24))
+            (call $exit (i32.sub (i32.load (i32.const 24)) (i32.load (i32.const 16))))))"#,
+    )
+    .unwrap();
+    let whole = exec::run(asked(b""), &module).unwrap().result;
+    assert_eq!(whole.outcome, chronolog_wasi_proof_core::statement::Outcome::Exit(2));
+    let program = slices::program(&module).unwrap();
+    let slice = Slice { from: None, quantum: 1 << 20, salt: [1; 32] };
+    let (_, _, came, _) = slices::run(&program, &module, asked(b""), &slice, MOST).unwrap();
+    assert_eq!(hex(&came.outcome), hex(&slice_outcome(SliceEnd::Ended(End::Exit), 0, 0)));
+}
+
 /// Helper: builds a valid side module with a `dylink.0` custom section.
 fn dylink_library(memory: u8, table: u8, rest: &str) -> Vec<u8> {
     let module = wat::parse_str(format!(r#"(module (import "env" "memory" (memory 0)) {rest})"#)).unwrap();

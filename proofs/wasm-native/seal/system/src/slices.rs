@@ -341,6 +341,8 @@ pub fn main() {
     sh.vfs.tmp_next_ino = Some(1 << 30);
     let program = ctx.compile(&module, most_memory, false).unwrap_or_else(|_| no());
     let mut process: Process = root_process(&mut sh, launch, stdin);
+    // A slice is a long-running job's from its first step on, not only when it goes on from a saved state
+    process.takes_lowest_free();
     let sink = process.sink;
     let Ok(live) = LiveInstance::instantiate(program) else { no() };
     let Some([_, first_frame]) = live.thread.at else { no() };

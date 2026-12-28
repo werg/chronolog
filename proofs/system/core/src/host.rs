@@ -1902,7 +1902,7 @@ impl Process {
     }
 
     /// A long-running job gives a new descriptor the lowest free number, as the runtime does: it counts none up.
-    pub(crate) fn takes_lowest_free(&mut self) {
+    pub fn takes_lowest_free(&mut self) {
         self.table.first = 0;
     }
 
