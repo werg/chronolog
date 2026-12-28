@@ -7,6 +7,9 @@
 //!    That is enough for everybody: somebody who got a right got it along a chain of sets, and the first of them whose row changed got it too.
 //! 3. *Voices*: who counts where several have to agree. To let somebody in among them or to take somebody out is a change of the rule, and takes what it asks.
 //!
+//! Where the page's rule says so (`RENEWS`), a keyring that takes the place of one of the same person, and is no more than it, gives nothing and is no
+//! new voice (`heirs`).
+//!
 //! The author is always judged by the rows and rules from before the change, so nothing that it does helps it along. A right that a rule holds back from
 //! its author until others agree is none that they can give.
 use crate::index::{empty, untaken, silenced, kept_back, go_through, signs_in, voter, IN};
@@ -78,6 +81,8 @@ struct Judge<'a> {
     signed: Vec<(Who, Reach)>,
     /// Limits given out of the author's own, to be weighed against what they gave up.
     shares: Vec<Power>,
+    /// Keyrings that stand in the place of one which goes by this change, each with how that one came in.
+    heirs: Vec<(Who, Option<([u8; 32], i64)>)>,
 }
 
 /// Whether the author may make this change. An error names the first thing found that they may not do.
@@ -100,7 +105,7 @@ pub fn gained(state: &dyn State, c: &Change) -> Result<(), Refusal> {
             }
         }
     }
-    let mut j = Judge { c, before, after, me, signed, shares: Vec::new() };
+    let mut j = Judge { c, before, after, me, signed, shares: Vec::new(), heirs: Vec::new() };
     let (mut who, mut places) = (Vec::new(), Vec::new());
     for key in c.edits.keys() {
         if let Some(w) = Who::read(key) {
@@ -109,6 +114,7 @@ pub fn gained(state: &dyn State, c: &Change) -> Result<(), Refusal> {
             places.push(&key[1..])
         }
     }
+    j.heirs = j.heirs(&who);
     for name in c.edits.keys().filter(|k| k[0] == TOPIC) {
         j.topic(&name[1..])?
     }
@@ -119,12 +125,27 @@ pub fn gained(state: &dyn State, c: &Change) -> Result<(), Refusal> {
         j.row(w)?
     }
     j.split()?;
+    who.retain(|w| !j.heirs.iter().any(|h| h.0 == *w));
     j.voices(&who)?;
     j.receivers(&who, &places)?;
     match crate::index::shuts_out(state, &c.edits, c.at) {
         Some((why, place)) => no(why, None, GOVERN, &place),
         None => Ok(()),
     }
+}
+
+/// Whether a keyring with the row `new` is the same person's and no more than one with the row `old`: nothing given that the old one hadn't,
+/// or for longer, in no set that it wasn't in (also not one of another scope), held back at least as much, and standing no higher.
+fn like(new: &Row, old: &Row) -> bool {
+    let mut may = old.may.clone();
+    new.whose == old.whose
+        // Whatever holds the old one back holds the new one back
+        && old.flags & !new.flags == 0
+        && new.flags & !old.flags & !(KEPT | UNCONFIRMED) == 0
+        // What goes with a keyring of theirs goes on doing so
+        && (old.came.is_none() || new.came == old.came)
+        && new.sets.iter().all(|s| old.sets.iter().any(|o| o.0 == s.0 && o.1 >= s.1))
+        && new.may.iter().all(|p| may.iter().position(|o| o.same_but_end(p) && o.until >= p.until).map(|i| may.swap_remove(i)).is_some())
 }
 
 fn changed_in(old: &Row, new: &Row) -> u16 {
@@ -356,7 +377,9 @@ impl Judge<'_> {
             }
             false
         };
-        if new.came != old.came && new.came.is_some_and(|c| (c.1 > at || !through(&c.0) || !new_here) && !passed_on(c)) {
+        let heir = self.heirs.iter().find(|h| h.0 == *who);
+        // (an heir may stand where the one before it stood)
+        if !heir.is_some_and(|h| h.1 == new.came) && new.came != old.came && new.came.is_some_and(|c| (c.1 > at || !through(&c.0) || !new_here) && !passed_on(c)) {
             return no(Why::Theirs, Some(who), ADMIT, ROOT);
         }
         // A key that works for a person speaks in their name: they let it in themselves, it shows that they signed in with it, or it is let in by who
@@ -376,6 +399,10 @@ impl Judge<'_> {
         let out = |p: &[u8; 32]| self.after.row(&Who::Person(*p)).flags & (GONE | BANNED) != 0;
         if new.whose != old.whose && !ends && new.whose.is_some_and(|p| out(&p) || self.after.row(&Who::Person(p)).whose.is_some_and(|p| out(&p))) {
             return no(Why::Door, Some(who), ADMIT, ROOT);
+        }
+        // It holds nothing that the keyring it replaces didn't: nothing of what follows is new
+        if heir.is_some() {
+            return self.enter(who, &is, vouched || asked);
         }
 
         // Whether the author may touch it at all
@@ -523,6 +550,39 @@ impl Judge<'_> {
                 if Some(who) == self.me.person.as_ref() || evidence || p.each().all(|w| self.give(w, &p.place) >= at) { Ok(()) } else { no(Why::Takes, Some(who), p.each().next().unwrap_or(0), &p.place) }
             },
         )
+    }
+
+    /// The keyrings of this change that take the place of another one of their person's, like for like, where the page's quorum leaves that to the
+    /// person: each new one with one that goes, which nothing else in the change takes the place of. The person says so with a confirmed device of
+    /// theirs, or with the keyring that goes. A new one that holds anything more, or that was here before, is judged like any other.
+    fn heirs(&self, changed: &[Who]) -> Vec<(Who, Option<([u8; 32], i64)>)> {
+        let mut heirs = Vec::new();
+        if !self.before.rules(ROOT).iter().any(|r| r.kind == RENEWS && r.counts()) {
+            return heirs;
+        }
+        let ring = |r: &Row| r.flags & (KEYRING | JOINED | GONE | BANNED) == KEYRING | JOINED;
+        let confirmed = self.me.flags & UNCONFIRMED == 0;
+        let mut gone: Vec<(&Who, alloc::rc::Rc<Row>)> = changed
+            .iter()
+            .filter_map(|w| match w {
+                Who::Key(k) => {
+                    let old = self.before.row(w);
+                    let by = *k == self.c.author || (confirmed && self.is_mine(old.whose));
+                    (by && old.whose.is_some() && ring(&old) && self.after.row(w).flags & GONE != 0).then_some((w, old))
+                }
+                _ => None,
+            })
+            .collect();
+        for who in changed.iter().filter(|w| matches!(w, Who::Key(_))) {
+            let new = self.after.row(who);
+            if *self.before.row(who) != Row::default() || !ring(&new) {
+                continue;
+            }
+            if let Some(i) = gone.iter().position(|(_, old)| like(&new, old)) {
+                heirs.push((who.clone(), gone.swap_remove(i).1.came));
+            }
+        }
+        heirs
     }
 
     /// Whether a rule holds back whoever comes in.
@@ -728,8 +788,11 @@ impl Judge<'_> {
                     let (was, is) = (self.before.reach(who), self.after.reach(who));
                     // A person counts once, whichever key speaks: a key that goes takes no voice away, and one that is made theirs has one
                     let same = matches!(who, Who::Key(_)) && was.person == is.person;
-                    // Everybody may leave. Whether there are enough without them is looked at at the end
-                    let leaves = self.me.person.as_ref() == Some(who);
+                    // Everybody may leave, and take back their own keyring, which counts as they do (`voter`); so may the keyring itself. Whether
+                    // there are enough without them is looked at at the end
+                    let row = self.before.row(who);
+                    let ring = row.flags & KEYRING != 0 && (*who == Who::Key(self.c.author) || (self.me.flags & UNCONFIRMED == 0 && self.is_mine(row.whose)));
+                    let leaves = self.me.person.as_ref() == Some(who) || ring;
                     if evidence || (leaves && is.gone) || (same && !matches!(was.person, Some(Who::Key(_)))) || (is.gone && is.flags & ACTS != 0) {
                         continue;
                     }

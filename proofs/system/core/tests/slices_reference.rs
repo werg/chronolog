@@ -114,6 +114,8 @@ fn host_state_restore_round_trips_and_refuses_tampering() {
     sh.set_limit(1_000_000);
     sh.vfs.tmp_next_ino = Some(TMP_FIRST_INO + 1);
     let mut proc = Process::root(&mut sh, Launch { args: vec!["p".into()], env: vec![] }, b"unread-bytes".to_vec());
+    // A saved state is a job's, which takes the lowest free descriptor
+    proc.takes_lowest_free();
     sh.wrote_before(proc.sink, [123, 45]);
     sh.vfs.tmp_nodes.insert("/hello.txt".into(), OverlayNode {
         kind: NodeKind::File,

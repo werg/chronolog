@@ -290,6 +290,39 @@ fn a_person_counts_once() {
     assert_eq!(two(&m), OK);
 }
 
+/// A keyring counts as its person, so its person takes it back though several have to agree. Nobody else does that alone.
+#[test]
+fn a_person_takes_back_their_own_keyring_under_a_quorum() {
+    let ring = |words, flags| Row { flags, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(words, "/", NEVER)]) };
+    // Two who govern have to agree: on governing itself, or on something that the keyring hasn't got
+    for (gated, words, another) in [(GOVERN, ALL, Why::Theirs), (MODERATE, 1 << READ | 1 << GOVERN, Why::Voice)] {
+        let mut m = page();
+        m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)])), (key(30), ring(words, KEYRING | JOINED))]));
+        m.put(rule("/", vec![plain(1 << gated, vec![Way::Holders { word: GOVERN, need: 2, of: 0, wait: 0 }])]));
+        let gone = || to(vec![(key(30), ring(words, KEYRING | JOINED | GONE))]);
+        assert_eq!(m.change(OWNER, vec![], gone()), OK);
+        assert_eq!(m.change(ANN, vec![], gone()), Err(another));
+        // Nor a key of the owner's that nobody has confirmed yet
+        m.put(to(vec![(key(31), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) })]));
+        assert_ne!(m.change(31, vec![], gone()), OK);
+    }
+}
+
+/// Under a quorum on governing, a keyring may go by its own word. A new one that governs is given, and that takes the others, whoever's it is.
+#[test]
+fn a_keyring_goes_by_its_own_word_and_a_new_one_that_governs_takes_the_quorum() {
+    let ring = |words, flags| Row { flags, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(words, "/", NEVER)]) };
+    let mut m = page();
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)])), (key(30), ring(ALL, KEYRING | JOINED))]));
+    m.put(rule("/", vec![plain(1 << GOVERN, vec![Way::Holders { word: GOVERN, need: 2, of: 0, wait: 0 }])]));
+    let new = |words| to(vec![(key(31), ring(words, KEYRING | JOINED))]);
+    for by in [30, OWNER] {
+        assert_eq!(m.change(by, vec![], new(ALL)), Err(Why::Gives));
+        assert_eq!(m.change(by, vec![], new(LETS)), OK);
+    }
+    assert_eq!(m.change(30, vec![], to(vec![(key(30), ring(ALL, KEYRING | JOINED | GONE))])), OK);
+}
+
 /// An organization in a set within the set that gets something: neither half alone opens the page.
 #[test]
 fn a_rule_about_every_organization_finds_it_inside_other_sets() {
@@ -758,4 +791,171 @@ fn whoever_is_about_to_come_in_is_judged_as_if_they_were_there() {
     let is = |sets, may| named(&side, &row(sets, may), NOW);
     assert!(is(vec![(TEAM, NOW)], vec![]) && is(vec![], vec![gives(EDIT, "shop", NOW)]));
     assert!(!is(vec![(TEAM, NOW - 1)], vec![]) && !is(vec![(SIGNED_IN, NEVER)], vec![]) && !is(vec![], vec![gives(1 << WRITE, "/", NEVER)]));
+}
+
+/// Two govern and both have to agree. `kind`: whether each may put a keyring of theirs in the place of another alone.
+fn two_of_two(kind: u8) -> (Map, Vec<Rule>) {
+    let mut m = page();
+    let rules = vec![Rule { kind, ..plain(1 << GOVERN, vec![Way::Holders { word: GOVERN, need: 2, of: 0, wait: 0 }]) }];
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)])), (key(30), ring_of(OWNER, &owns()))]));
+    m.put(rule("/", rules.clone()));
+    (m, rules)
+}
+fn owns() -> Row {
+    has(&[(TEAM, 5000)], vec![gives(ALL, "/", NEVER)])
+}
+fn ring_of(n: u8, what: &Row) -> Row {
+    Row { flags: KEYRING | JOINED | what.flags, whose: Some([100 + n; 32]), ..what.clone() }
+}
+/// The keyring `old` of `n`'s goes, and `new` comes, with these rows.
+fn renews(old: u8, was: &Row, new: u8, is: &Row) -> Edits {
+    to(vec![(key(old), Row { flags: was.flags | GONE, ..was.clone() }), (key(new), is.clone())])
+}
+
+/// A person puts a keyring of theirs in the place of another alone where the page's rule says so: a confirmed device of theirs does, or the old one.
+#[test]
+fn a_person_renews_their_keyring_alone_where_the_rule_says_so() {
+    let (m, _) = two_of_two(RENEWS);
+    let old = ring_of(OWNER, &owns());
+    for by in [OWNER, 30] {
+        assert_eq!(m.change(by, vec![], renews(30, &old, 31, &old)), OK);
+    }
+    // With less in it too, which keeps enough who agree
+    let less = ring_of(OWNER, &has(&[], vec![gives(ALL, "/", 5000)]));
+    assert_eq!(m.change(OWNER, vec![], renews(30, &old, 31, &less)), OK);
+    let kept = Row { flags: old.flags | KEPT, ..old.clone() };
+    assert_eq!(m.change(OWNER, vec![], renews(30, &old, 31, &kept)), OK);
+    // Off, it takes the other one, as before
+    let (off, _) = two_of_two(PLAIN);
+    for by in [OWNER, 30] {
+        assert_eq!(off.change(by, vec![], renews(30, &old, 31, &old)), Err(Why::Gives));
+    }
+}
+
+/// The nearest changes to a renewal, each refused alone.
+#[test]
+fn what_is_no_renewal_takes_the_quorum() {
+    let (mut m, _) = two_of_two(RENEWS);
+    let old = ring_of(OWNER, &owns());
+    let is = |m: &Map, new: Row| m.change(OWNER, vec![], renews(30, &old, 31, &new));
+    // More than the old one: a word, for longer, a set it wasn't in (another scope is another set), at another place
+    assert_eq!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5000)], vec![gives(ALL, "/", NEVER), gives(1 << MODERATE | 1 << VOUCH, "/", NEVER)]))), Err(Why::Gives));
+    assert_ne!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5001)], old.may.clone()))), OK);
+    assert_ne!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5000), (VOTERS, NEVER)], old.may.clone()))), OK);
+    // A keyring that acts for its person besides, or that made the page
+    for flag in [ACTS, FOUNDER, LENT] {
+        assert_ne!(is(&m, Row { flags: old.flags | flag, ..old.clone() }), OK, "{flag}");
+    }
+    // Somebody else's, and nobody's
+    assert_ne!(is(&m, ring_of(ANN, &owns())), OK);
+    assert_ne!(is(&m, Row { whose: None, ..old.clone() }), OK);
+    // An addition: the old one stays; or one goes and two come
+    assert_eq!(m.change(OWNER, vec![], to(vec![(key(31), old.clone())])), Err(Why::Gives));
+    let mut two = renews(30, &old, 31, &old);
+    two.extend(to(vec![(key(32), old.clone())]));
+    assert_eq!(m.change(OWNER, vec![], two), Err(Why::Gives));
+    // The old one stays, changed: that is an addition too
+    let mut narrowed = to(vec![(key(30), ring_of(OWNER, &has(&[], vec![gives(ALL, "/", NEVER)]))), (key(31), old.clone())]);
+    assert_ne!(m.change(OWNER, vec![], narrowed.clone()), OK);
+    narrowed.remove(&key(31).key());
+    assert_eq!(m.change(OWNER, vec![], narrowed), OK);
+    // An unconfirmed device of theirs, a key that works for them, another person, another keyring of theirs
+    m.put(to(vec![
+        (key(40), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) }),
+        (key(41), Row { flags: LENT | JOINED, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(ALL, "/", NEVER)]) }),
+        (key(42), ring_of(OWNER, &has(&[], vec![gives(LETS, "/", NEVER)]))),
+    ]));
+    for by in [40, 41, ANN, 42] {
+        assert_ne!(m.change(by, vec![], renews(30, &old, 31, &old)), OK, "{by}");
+    }
+    // Another's keyring taken back with one of one's own
+    let mut theirs = m.clone();
+    theirs.put(to(vec![(key(33), ring_of(ANN, &owns()))]));
+    assert_ne!(theirs.change(OWNER, vec![], renews(33, &ring_of(ANN, &owns()), 31, &old)), OK);
+    // One that was taken back already, or that was here before
+    let mut gone = m.clone();
+    gone.put(to(vec![(key(30), Row { flags: old.flags | GONE, ..old.clone() })]));
+    assert_ne!(gone.change(OWNER, vec![], to(vec![(key(31), old.clone())])), OK);
+    let mut there = m.clone();
+    there.put(to(vec![(key(31), ring_of(OWNER, &has(&[], vec![gives(1, "/", NEVER)])))]));
+    assert_ne!(there.change(OWNER, vec![], renews(30, &old, 31, &old)), OK);
+}
+
+/// Whoever else may take a keyring back puts none in its place: they only need to hold now what they take, and would give it for good.
+#[test]
+fn only_its_person_renews_a_keyring() {
+    let mut m = page();
+    let old = ring_of(ANN, &has(&[], vec![gives(LETS, "/", NEVER)]));
+    // Ben lets in and governs until 5000, and the quorum is about something that nobody here does with it
+    m.put(to(vec![(person(BEN), has(&[], vec![gives(LETS | 1 << GOVERN, "/", 5000)])), (person(ANN), has(&[], vec![gives(LETS, "/", NEVER)])), (key(30), old.clone())]));
+    m.put(rule("/", vec![Rule { kind: RENEWS, ..plain(1 << MODERATE, vec![Way::Holders { word: GOVERN, need: 1, of: 0, wait: 0 }]) }]));
+    assert_eq!(m.change(BEN, vec![], to(vec![(key(30), Row { flags: old.flags | GONE, ..old.clone() })])), OK);
+    assert_eq!(m.change(BEN, vec![], renews(30, &old, 31, &old)), Err(Why::Gives));
+    assert_eq!(m.change(ANN, vec![], renews(30, &old, 31, &old)), OK);
+    // Not for longer than the old one had it
+    let ends = ring_of(ANN, &has(&[], vec![gives(LETS, "/", 5000)]));
+    m.put(to(vec![(key(30), ends.clone())]));
+    let (mut two, _) = two_of_two(RENEWS);
+    two.put(to(vec![(key(30), ring_of(OWNER, &has(&[], vec![gives(ALL, "/", 5000)])))]));
+    let was = ring_of(OWNER, &has(&[], vec![gives(ALL, "/", 5000)]));
+    assert_ne!(two.change(OWNER, vec![], renews(30, &was, 31, &ring_of(OWNER, &has(&[], vec![gives(ALL, "/", 5001)])))), OK);
+    assert_eq!(two.change(OWNER, vec![], renews(30, &was, 31, &was)), OK);
+}
+
+/// A device nobody confirmed takes back a keyring nobody confirmed, and puts none in its place.
+#[test]
+fn an_unconfirmed_device_renews_nothing() {
+    let mut m = page();
+    m.put(rule("/", vec![Rule { kind: RENEWS, ..plain(1 << MODERATE, vec![Way::Holders { word: GOVERN, need: 1, of: 0, wait: 0 }]) }]));
+    let old = Row { flags: KEYRING | JOINED | UNCONFIRMED, ..ring_of(OWNER, &has(&[], vec![gives(LETS, "/", NEVER)])) };
+    m.put(to(vec![(key(30), old.clone()), (key(40), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) })]));
+    assert_eq!(m.change(40, vec![], to(vec![(key(30), Row { flags: old.flags | GONE, ..old.clone() })])), OK);
+    assert_ne!(m.change(40, vec![], renews(30, &old, 31, &old)), OK);
+    assert_eq!(m.change(OWNER, vec![], renews(30, &old, 31, &old)), OK);
+}
+
+/// Whatever held the old keyring back holds the new one back, and it stands no higher.
+#[test]
+fn a_renewal_gets_out_of_nothing() {
+    let (mut m, _) = two_of_two(RENEWS);
+    let kept = Row { flags: KEYRING | JOINED | KEPT, ..ring_of(OWNER, &owns()) };
+    m.put(to(vec![(key(30), kept.clone())]));
+    assert_ne!(m.change(OWNER, vec![], renews(30, &kept, 31, &ring_of(OWNER, &owns()))), OK);
+    assert_eq!(m.change(OWNER, vec![], renews(30, &kept, 31, &kept)), OK);
+    let higher = Row { came: Some(([9; 32], 900)), ..kept.clone() };
+    assert_ne!(m.change(OWNER, vec![], renews(30, &kept, 31, &higher)), OK);
+    // Who came in by a keyring lets in by it, as ever: the new one then goes with that one
+    m.put(to(vec![(key(OWNER), Row { flags: ACTS | JOINED, came: Some(([9; 32], 400)), ..acts(OWNER) })]));
+    let along = Row { came: Some(([9; 32], 400)), ..kept.clone() };
+    assert_eq!(m.change(OWNER, vec![], renews(30, &kept, 31, &along)), OK);
+    // One that came back stands above the older devices as before: they don't renew it, and it does itself
+    let came = Row { came: Some(([9; 32], 500)), ..kept.clone() };
+    m.put(to(vec![(key(30), came.clone())]));
+    // What goes with a keyring of theirs goes on doing so
+    assert_ne!(m.change(30, vec![], renews(30, &came, 31, &kept)), OK);
+    assert_eq!(m.change(OWNER, vec![], renews(30, &came, 31, &came)), Err(Why::Theirs));
+    assert_eq!(m.change(30, vec![], renews(30, &came, 31, &came)), OK);
+}
+
+/// The rule is the quorum's: nobody turns it on alone, also not together with the renewal; who counts stays as many.
+#[test]
+fn renewing_changes_who_counts_by_nobody() {
+    let (off, rules) = two_of_two(PLAIN);
+    let on = rule("/", vec![Rule { kind: RENEWS, ..rules[0].clone() }]);
+    assert_eq!(off.change(OWNER, vec![], on.clone()), Err(Why::Door));
+    assert_eq!(off.change(OWNER, vec![Fact::Agreed { place: b"/".to_vec() }], on.clone()), OK);
+    let old = ring_of(OWNER, &owns());
+    let mut both = on;
+    both.extend(renews(30, &old, 31, &old));
+    assert_ne!(off.change(OWNER, vec![], both), OK);
+    // The keyring is all that its person has here: in its place one that doesn't govern would leave one of the two
+    let (mut m, _) = two_of_two(RENEWS);
+    m.put(to(vec![(person(OWNER), Row::default())]));
+    let reads = ring_of(OWNER, &has(&[], vec![gives(1, "/", NEVER)]));
+    assert_eq!(m.change(30, vec![], renews(30, &old, 31, &reads)), Err(Why::Few));
+    assert_eq!(m.change(30, vec![], renews(30, &old, 31, &old)), OK);
+    // Nor does the new one agree beside the person's other keys: a person counts once
+    m.put(renews(30, &old, 31, &old));
+    let along = Change { author: [31; 32], at: NOW, along: vec![[31; 32]], facts: vec![], edits: rule("/", vec![]) };
+    assert!(gained(&m, &along).is_err());
 }

@@ -19,6 +19,8 @@ export default tseslint.config(
       "packages/sqlite-cas/vendor/**",
       // Historical pre-refactor prototype spikes (graduated into packages/; previously // @ts-nocheck)
       "spikes/shown/host/**",
+      // A measurement, run by its own scripts: nothing builds or ships it
+      "spikes/root-program/**",
     ],
   },
   eslint.configs.recommended,

@@ -466,7 +466,9 @@ function estimateMemoBytes(result: WasiProcV3RunResult, roots: readonly string[]
 }
 
 export function lookupPureWasiProcV3Memo(drvHash: string): WasiProcV3RunResult | undefined {
-  return pureMemo(drvHash)?.result
+  const result = pureMemo(drvHash)?.result
+  // Only what holds wherever it is asked: whoever has more to check asks by running it
+  return result?.reads.pure === true ? result : undefined
 }
 
 function pureMemo(drvHash: string): PureMemo | undefined {
@@ -480,7 +482,6 @@ function pureMemo(drvHash: string): PureMemo | undefined {
 
 /** Remember a pure run's answer. On a public domain another log of this process may take it (`holdMemoContent`). */
 async function storePureWasiProcV3Memo(drvHash: string, result: WasiProcV3RunResult, cas: ContentAddressedStore, partition: CasPartition, writes: RunWrites | undefined): Promise<void> {
-  if (!result.reads.pure) return
   // Of a private run only an answer without content of its own is remembered. A text may look like a
   // reference: only what the store has counts.
   const named = partition === 'public' ? contentResourceHashes([result.output]) : []
@@ -519,6 +520,13 @@ export function clearCompiledWasiProcV3Modules(): void {
  * name (a page it never touched): the log has it or can fetch it, and it is copied only below a
  * node that is.
  */
+/**
+ * Whether a run read nothing but its drive's root, if that: every run in a directory of a drive goes
+ * there, and drives are alike in it. Such a result is kept, and given where its reads hold.
+ */
+const readsNoMoreThanRoot = ({ entries, dirs, trees, log, users }: WasiProcV3Reads): boolean =>
+  Object.keys(entries).every(path => path === '/') && Object.keys(dirs).length === 0 && trees === undefined && log.length === 0 && users === undefined
+
 async function holdMemoContent(cas: ContentAddressedStore, memo: PureMemo): Promise<boolean> {
   const from = memo.from.deref(), store = cas.readCacheIdentity
   const known = memo.holders.has(store)
@@ -4425,7 +4433,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     : undefined
   if (memoKey !== undefined) {
     const memo = pureMemo(memoKey)
-    if (memo !== undefined && await holdMemoContent(cas, memo)) { perfCount('wasi-proc-v3.memo-hit'); return memo.result }
+    if (memo !== undefined && (memo.result.reads.pure || await validateWasiProcV3Reads(cas, readPart, context, memo.result.reads as unknown as JsonValue)) && await holdMemoContent(cas, memo)) { perfCount('wasi-proc-v3.memo-hit'); return memo.result }
   }
 
   if (!isRecord(inputs)) {
@@ -4796,7 +4804,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const result = { output: output as unknown as JsonValue, reads }
           // A candidate must never enter the shared cache before audit. For private groups, memoize only
           // blob-free pure runs so a cache hit never references uncopied private CAS nodes.
-          if (memoKey !== undefined && instantiate === undefined && reads.pure && (partition === 'public' || blobs.length === 0)) {
+          if (memoKey !== undefined && instantiate === undefined && readsNoMoreThanRoot(reads) && (partition === 'public' || blobs.length === 0)) {
             await storePureWasiProcV3Memo(memoKey, result, cas, partition, writes)
           }
           return result

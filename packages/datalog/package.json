@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/datalog",
-  "version": "0.12.0",
+  "version": "0.13.2",
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {

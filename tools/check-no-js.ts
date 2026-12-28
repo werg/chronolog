@@ -22,6 +22,7 @@ export const ALLOWED_GLUE: ReadonlyMap<string, string> = new Map([
   ['packages/materializer/wasm/quickjs-ffi.mjs', 'the interface of quickjs-emscripten 0.32.0, as its package has it (tools/pin-quickjs.ts)'],
   ['test/fixtures/registry/b73a4cd.mjs', 'historical released registry program fixture, kept byte-for-byte'],
   ['eslint.config.mjs', 'ESLint flat config glue'],
+  ['spikes/root-program/edge/worker.js', 'a measurement under workerd, run by its own script (spikes/root-program)'],
 ])
 
 /** Return repository-relative JS files outside the QuickJS program project and explicit glue allowlist. */

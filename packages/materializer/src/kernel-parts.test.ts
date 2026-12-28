@@ -86,3 +86,15 @@ it('says what is in /proc', () => {
   expect(text(parts.procJob('sys/kernel/random/boot_id', job))).toBe('00112233-4455-6677-8899-aabbccddeeff\n')
   expect(text(parts.procJob('sys/fs/inotify/max_user_watches', job))).toBe('7\n')
 })
+
+// The runtime asks the parts how an eventfd stands while it says how the descriptions of a wait stand
+it('reports every description that is due when saying how one stands asks the parts', () => {
+  const parts = new KernelParts(), rang = { came: 0, room: 0, shut: 0 }
+  const side = (description: number): Side => description === 3 ? { kind: SIDE.reader, filled: true, closed: true, rang }
+    : { kind: SIDE.counter, filled: parts.countReady(eight(1)) % 2 === 1, rang }
+  expect(parts.epollOpen(5)).toBe(0)
+  expect(parts.epollCtl(5, ADD, 4, 6, true, IN, 6, 0)).toBe(0)
+  expect(parts.epollCtl(5, ADD, 0, 3, true, IN, 3, 0)).toBe(0)
+  const due = parts.epollWait(5, 8, side), words = new Uint32Array(due.buffer, due.byteOffset, due.byteLength / 4)
+  expect([...words]).toEqual([IN, 0, 6, 0, IN | 0x10, 0, 3, 0])
+})

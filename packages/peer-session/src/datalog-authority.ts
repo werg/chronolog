@@ -1169,6 +1169,11 @@ export interface QuorumConfig extends Partial<DecidingRules> {
   readonly fallback?: readonly string[]
   /** The rule by which signers make their steps, if it is to be another than now: a step changes these three to this and to nothing else. */
   readonly signers?: Pick<Signers, 'need' | 'by' | 'waitMs'>
+  /**
+   * A person puts a keyring of theirs in the place of another alone, like for like (`enrollKeyring` with `insteadOf`, docs/AUTHORITY_MODEL.md §2.8).
+   * Left out, the new one takes the quorum. Not with `noticeMs`.
+   */
+  readonly renewOwnKeyrings?: true
 }
 /** Whether it takes more than the voices of so many: then `authority-decides.ts` is needed, and is loaded with the first entry that says so. */
 export const decidesMore = (q: QuorumConfig | null): boolean =>
@@ -3767,6 +3772,12 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     /** Whether the author has all that somebody has, for good or for now. */
     const equals = (subject: string, forGood = false): boolean => lacksOf(before, subject, at, (cap, target) => (can(before, me, cap, target, at) || holds(cap, target)) && (!forGood || rightUntil(before, me, cap, target) === NEVER)) === null
     const domainOf = (name: string): string => next.domainOf(name)
+    /** The keyrings that this entry puts in the place of one of the same scope that it takes back: new here (whose each is, the rights law looks at). */
+    const replacing = new Set(list.flatMap(a => (a.relation === 'revoke_keyring' ? [regs.keyringScopes.get(a.principalHex)] : [])))
+    const heirs = list.flatMap(a => (a.relation === 'admit' && a.keyringScope !== undefined && replacing.has(a.keyringScope) && !regs.devices.has(a.principalHex) && !regs.revoked.has(a.principalHex) ? [a.principalHex] : []))
+    /** Whether the author may let in `key`: where a person renews their keyring alone, its new one takes no quorum here, and the rights law judges it. */
+    const letting = (key: PrincipalId, what: string): AuthorityRejected | null =>
+      regs.quorum?.renewOwnKeyrings === true && heirs.includes(key) && can(before, me, 'admit', PAGE, at) ? null : need('admit', PAGE, what)
     const mayBind = (topics: readonly string[]): AuthorityRejected | null => {
       for (const t of topics) {
         const refused = need('bind', topicTarget(t), `binding ${t}`)
@@ -3850,7 +3861,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
             evidence.push({ kind: 'vouched', device: a.principalHex, account: a.accountId })
             break
           }
-          const refused = need('admit', PAGE, 'admitting a key')
+          const refused = letting(a.principalHex, 'admitting a key')
           if (refused !== null) return refused
           if (a.keyringScope !== undefined && a.hostHeld !== false && a.principalHex in next.signers.proofs) return reject('SIGNERS_BY_STEP', "one of the owner's proofs is no key that the service has too")
           const removed = next.revoked.has(a.principalHex)
@@ -3963,8 +3974,16 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
         case 'revoke_keyring': {
           if (!next.keyringScopes.has(a.principalHex)) return reject('AUTHORITY_MALFORMED', 'no such keyring')
           const keeps = new Set(a.keeps)
+          // One that this entry put in its place is not one that it let in: it stays, and stands where the old one stood
+          const scope = next.keyringScopes.get(a.principalHex), whose = next.keyringOwners.get(a.principalHex)?.accountId, stood = next.returned.get(a.principalHex)
+          const inPlace = heirs.filter(heir => whose !== undefined && next.keyringScopes.get(heir) === scope && next.keyringOwners.get(heir)?.accountId === whose)
+          for (const heir of inPlace) {
+            const itself = next.returned.get(heir)?.keyringHex === a.principalHex
+            if (stood !== undefined && (itself || regs.quorum?.renewOwnKeyrings === true)) next.returned.set(heir, stood)
+            else if (itself) next.returned.delete(heir)
+          }
           // What came in through a keyring that is kept stays with it
-          const gone = cameInThrough(next.returned, a.principalHex, device => device === author || keeps.has(deviceSubjectOf(device).slice(4)))
+          const gone = cameInThrough(next.returned, a.principalHex, device => device === author || inPlace.includes(device) || keeps.has(deviceSubjectOf(device).slice(4)))
           for (const device of [a.principalHex, ...gone]) removeDevice(device)
           break
         }
@@ -4350,7 +4369,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           break
         }
         case 'member_wrap_key': {
-          const refused = need('admit', PAGE, "stating a member's wrap key")
+          const refused = letting(a.principalHex, "stating a member's wrap key")
           if (refused !== null) return refused
           if (isKeyring(a.principalHex)) return reject('AUTHORITY_RECOVERY_KEYRING', 'only guardians change the recovery keyring')
           if (!next.devices.has(a.principalHex) || next.revoked.has(a.principalHex)) return reject('AUTHORITY_MALFORMED', 'the wrap key must name a current member')

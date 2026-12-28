@@ -333,8 +333,25 @@ Then `KeyringOwner.agreed` is true. Without it an entry only shows that somebody
 the keyring asks for `agreed` before believing that a page is theirs.
 
 **One in the place of another.** `enrollKeyring(keyring, { scope, role, insteadOf })` enrolls one keyring and takes back another in the same entry, with everybody that one let in and
-new keys for the page's groups. So there is no moment with both or with neither. The scope says what a keyring is for: what stands before its colon is the kind. One that isn't confirmed yet
+new keys for the page's groups. So there is no moment with both or with neither. The new one is given like any other: where a quorum gates what its
+role holds, it takes the quorum, also one's own with the role of the old one, unless the page lets people renew their keyrings alone (below). Taking the old one back takes nobody else.
+`keep: true` leaves in whom the old one let in, as `revokeKeyring` does. A keyring may name itself in `insteadOf`: the keys of the page's groups that it holds go to the new one with
+the entry, those from before too, and the new one is not among those the old one let in. The scope says what a keyring is for: what stands before its colon is the kind. One that isn't confirmed yet
 has its own scope (`home:unconfirmed`), and the confirmed one takes its place under `home`. Neither signs for the lists that other pages follow.
+
+**A person renews their own keyring.** A quorum may say so: `setQuorum({ ..., renewOwnKeyrings: true })`, left out by default. It is part of the rule, so saying it, and no longer saying it, takes the
+quorum. Then one entry that takes a keyring back and enrolls another takes no voice but the person's own, where all of this holds (the rights law judges it, whoever writes the client):
+
+- the new keyring is new on the page, and its owner is the old one's person;
+- the person says so: a confirmed device of theirs writes the entry, or the old keyring does;
+- it is no more than the old one: no word, place, app, group or scope that the old one hadn't, nothing for longer, everything that held the old one back (`hostHeld`, unconfirmed),
+  and what goes with another keyring of theirs goes on doing so;
+- one for one: each keyring that goes makes room for one that comes.
+
+Anything else in the entry is judged as ever. A greater role, somebody else's keyring, a keyring beside the others, and an unconfirmed device take the quorum as before. The person counts
+once before and after, so nothing is gained by renewing often, and a renewal that would leave fewer who decide than the quorum asks for is refused (`AUTHORITY_QUORUM_LOCKOUT`). A quorum
+with `noticeMs` cannot say this: there, changes of the rules wait for everybody. What the setting costs: whoever holds a person's confirmed device, or their keyring, puts a keyring of their own
+in its place without anybody else agreeing: it stays when that device is removed, and holds that person's one voice until it is taken back, as any keyring of theirs is.
 
 **A number to compare.** Two devices that hear of each other only through a service can't tell whether it changed what they said. `@chronolog/peer-session/short-number` gives both the same
 four digits, and a person compares them. It takes three messages: the asking device sends a commitment to its words and a random value (`NumberAsker.commitment`), the other answers with its own
@@ -347,8 +364,9 @@ same value each time. Recovery by helpers does it so, with the messages on the l
   device that signed in as that person, with no role but the one the request would get anyway. It needs
   `admit` on the page, and its person has to be an approver. So somebody who lost every device comes back
   (`approveJoinWith`), alone where they are the only approver, and otherwise with the others' endorsement.
-- Its person takes it back (`revoke_keyring`, `revokeKeyring`) from a device the page approved, and so
-  does a holder of `govern`, and a keyring takes back one it let in. One that may let nobody in (no `admit`, the
+- Its person takes it back (`revoke_keyring`, `revokeKeyring`) from a device the page approved, at once also
+  while a quorum gates what it holds: it counts as them, so that is giving up their own, and so may the keyring
+  itself. So does a holder of `govern` (not alone for one that holds what a quorum gates), and a keyring takes back one it let in. One that may let nobody in (no `admit`, the
   host's keyring for example) goes like any key: whoever may admit and holds what it holds removes it. Everybody that came in through it goes
   with it, also through a keyring it let in, except those the fact names: the ones the revoking device knew of. An approval it signed earlier and that arrives later lets nobody in.
 - It stays when the device that enrolled it is removed, and after it was used. It goes when its person is banned.
@@ -373,8 +391,9 @@ back without naming the phone, which then goes too. So whoever comes back remove
 If the keyring went before it let the new device in, it no longer helps: then another recovery code does, or another owner.
 
 **The device that made the page** is one of its person's devices. Where a sign-in lets devices in, any admitting
-device of the account the genesis names removes it, and so does the Home keyring that such a device enrolled; elsewhere a device
-the page approved for that account does. Other owners do not, and nobody else admits the key again. The account
+device of the account the genesis names removes it; elsewhere a device the page approved for that account does. Its keyrings do not,
+Home's neither: the one a service has governs nothing, and could take away the last device that says no to a lying service. Other
+owners do not, and nobody else admits the key again. The account
 keeps its owner grant and is never banned. While the key is in, only it changes that grant; once it is out, the
 account's devices that hold `govern` do. A removed key neither opens nor drops a restore of the page.
 

@@ -195,10 +195,12 @@ export class KernelParts {
   }
   /** `side` says how each description stands that is asked for. */
   #tell(epoll: number, side: (description: number) => Side): number {
-    const { asked } = this.#look(epoll), { buffer, byteOffset } = this.#input(asked.length * 40)
+    // All of them first: saying how an eventfd stands asks the parts, which takes their input
+    const { asked } = this.#look(epoll), sides = asked.map(description => side(description))
+    const { buffer, byteOffset } = this.#input(asked.length * 40)
     const words = new Uint32Array(buffer, byteOffset, asked.length * 10), numbers = new Float64Array(buffer, byteOffset, asked.length * 5)
     asked.forEach((description, n) => {
-      const { kind, filled, room, ended, closed, broken, rang } = side(description)
+      const { kind, filled, room, ended, closed, broken, rang } = sides[n]!
       words[10 * n] = description
       words[10 * n + 1] = kind
       words[10 * n + 2] = Number(filled ?? 0) | Number(room ?? 0) << 1 | Number(ended ?? 0) << 2 | Number(closed ?? 0) << 3 | Number(broken ?? 0) << 4

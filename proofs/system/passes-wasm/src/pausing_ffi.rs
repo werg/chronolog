@@ -29,11 +29,8 @@ impl PausingStore {
         let key = self.next_key;
         self.next_key += 1;
         let est_bytes = code.size.max(1);
-        if est_bytes > MAX_CACHE_BYTES {
-            // Too large to pin in Wasm memory: return a key not in cache so subsequent
-            // operations transparently reopen from source on demand without bloating linear memory.
-            return key;
-        }
+        // The newest is kept whatever its size: the caller's next call asks about it, and opening it
+        // has already grown the memory to hold it
         while self.cached.len() >= MAX_CACHED_PROGRAMS
             || (!self.cached.is_empty() && self.total_bytes + est_bytes > MAX_CACHE_BYTES)
         {

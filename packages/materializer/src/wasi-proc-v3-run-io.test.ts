@@ -11,7 +11,7 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import {
-  executeWasiProcV3, validateWasiProcV3Descriptor, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  clearPureWasiProcV3Memo, executeWasiProcV3, validateWasiProcV3Descriptor, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 
@@ -48,8 +48,8 @@ function strings(values: readonly string[]): { readonly data: string; readonly a
 
 const MEMORY = 4 * 1024 * 1024
 
-function drive(cas: ContentAddressedStore, files: Readonly<Record<string, Uint8Array>>, dirs: readonly string[] = []) {
-  const entries: Record<string, JsonValue>[] = [{ path: '/', kind: 'dir' }, ...dirs.map(path => ({ path, kind: 'dir' }))]
+function drive(cas: ContentAddressedStore, files: Readonly<Record<string, Uint8Array>>, dirs: readonly string[] = [], mode?: number) {
+  const entries: Record<string, JsonValue>[] = [{ path: '/', kind: 'dir', ...(mode === undefined ? {} : { mode }) }, ...dirs.map(path => ({ path, kind: 'dir' }))]
   for (const [path, bytes] of Object.entries(files)) {
     const file = new MerklePageFile({
       dbRoot: null, cas, partition: 'public', pageSize: 4096, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') },
@@ -76,12 +76,36 @@ async function both(cas: ContentAddressedStore, bytes: Uint8Array, packages?: Re
   const resident = { ...oneShot, program }
   const context = (treeRoot?: { treeRoot: string }) => treeRoot === undefined ? {} : { drive: treeRoot }
   return {
-    once: (mounted?: { treeRoot: string }) =>
-      executeWasiProcV3({ cas, descriptor: oneShot, partition: 'public', context: context(mounted), inputs: { args: ['parent'] } }),
+    /** `drvHash`: the name of this run, under which its result may be kept. */
+    once: (mounted?: { treeRoot: string }, drvHash?: string) =>
+      executeWasiProcV3({ cas, descriptor: oneShot, partition: 'public', context: context(mounted), inputs: { args: ['parent'] }, ...(drvHash === undefined ? {} : { drvHash }) }),
     resident: (mounted?: { treeRoot: string }, quantum: Record<string, JsonValue> = {}) =>
       executeWasiProcV3({ cas, descriptor: resident, partition: 'public', context: context(mounted), inputs: { quantum: { entry: '_start', ...quantum } } }),
   }
 }
+
+describe('a one-shot run that goes to the drive\'s root', () => {
+  it('is reused where that root is the same, on whatever else the drive holds, and not where it is not', async () => {
+    const paths = strings(['/mnt'])
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const run = await both(cas, wasm(`(module
+      (import "wasi_ext" "proc_chdir" (func $chdir (param i32 i32 i32) (result i32)))
+      ${printer}
+      (memory (export "memory") 1)
+      ${paths.data}
+      (func (export "_start") (call $num (call $chdir (i32.const -100) ${paths.at(0)}))))`))
+    clearPureWasiProcV3Memo()
+    const first = await run.once(drive(cas, {}, []), 'there')
+    expect(first.output).toMatchObject({ exitCode: 0, stdout: '00 ' })
+    // It did read the root, and says so
+    expect(Object.keys(first.reads.entries)).toEqual(['/'])
+    expect(await run.once(drive(cas, { '/other': utf8('x') }, []), 'there')).toBe(first)
+    const changed = drive(cas, {}, [], 0o700)
+    const there = await run.once(changed, 'there')
+    expect(there).not.toBe(first)
+    expect(there.reads.entries['/']).not.toBe(first.reads.entries['/'])
+  })
+})
 
 describe('paths outside the drive', () => {
   it('answers ENOENT for a missing path a program probes, EROFS only for a create, in both hosts', async () => {

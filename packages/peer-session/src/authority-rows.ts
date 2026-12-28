@@ -7,7 +7,7 @@ import {
 } from '@chronolog/authority'
 import {
   ACTS, ALL_WORDS, BANNED, ELSEWHERE, ENTER, EVERYBODY, FIRST_SET, FIRST_WORD, FOUNDER, GONE, INVITATION, INVITEES, JOINED, KEPT, KEYRING, keyParty, LENT, maskOf, NOT_HELD, ORG, ORGS, packRow, packRules,
-  personId, personParty, placeOf, runtimeWord, setParty, setPlace, SIGNED, UNCONFIRMED, VISITORS, type Party, type PartyRow, type Power, type RightsRows, type Rule, type Way,
+  personId, personParty, placeOf, RENEWS, runtimeWord, setParty, setPlace, SIGNED, UNCONFIRMED, VISITORS, type Party, type PartyRow, type Power, type RightsRows, type Rule, type Way,
 } from '@chronolog/authority/rights'
 import type { PrincipalId } from '@chronolog/canonical'
 import { decidedCaps, deviceSubjectOf, isGatedSubject, principalOfSubject } from './authority-values.js'
@@ -397,8 +397,8 @@ function votesOf(regs: AuthorityRegisters): { readonly voters: ReadonlyMap<strin
   const members = set === 'signers' ? new Set(Object.keys(regs.signers.devices).map(k => speaker(`pid:${k}`))) : set === 'approvers' ? new Set(listed.map(speaker)) : []
   for (const who of members) voters.set(who, [SETS.of(set)])
   const ways: Way[] = [...holders.map((h): Way => [5, wordOf(h.slice(8)), n, of, 1]), ...(listed.length > 0 ? [[4, SETS.of(set), n, of, 1] as const] : [])], caps = decidedCaps(quorum)
-  const put = (place: string, words: number): void => { votes.set(place, [...votes.get(place) ?? [], { kind: 0, words, apps: false, ways }]) }
-  if (caps.length > 0) put('/', maskOf(caps))
+  const put = (place: string, words: number, kind = 0): void => { votes.set(place, [...votes.get(place) ?? [], { kind, words, apps: false, ways }]) }
+  if (caps.length > 0) put('/', maskOf(caps), quorum.renewOwnKeyrings === true ? RENEWS : 0)
   for (const s of quorum.gated.filter(isGatedSubject)) for (const name of s === SIGNED_IN ? [s, UNNAMED] : [s]) put(setPlace(SETS.of(name)), maskOf(['admit']))
   return { voters, votes }
 }

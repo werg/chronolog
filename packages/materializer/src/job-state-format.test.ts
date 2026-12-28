@@ -337,8 +337,9 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
     ).toThrow('JOB_SLICE_HOST_STATE_STDOUT_MISMATCH')
   })
 
-  it('produces byte-for-byte identical HostProcessState and tmpRoot across TS executeWasiProcV3 and Rust reference::run_slices', async () => {
-    // Always run incremental `cargo build` so the test never runs against a stale binary.
+  // The release's Windows runners have no Rust; the Linux ones compare the two
+  it.skipIf(process.platform === 'win32')('produces byte-for-byte identical HostProcessState and tmpRoot across TS executeWasiProcV3 and Rust reference::run_slices', async () => {
+    // Always run incremental `cargo build` so the test never runs against a stale binary. The build is most of the time limit.
     execFileSync('cargo', ['build', '--quiet', '--manifest-path', 'proofs/system/Cargo.toml', '-p', 'chronolog-wasi-proof-core', '--features', 'reference', '--example', 'slice_state_dump'], {
       cwd: new URL('../../..', import.meta.url).pathname,
     })
@@ -426,9 +427,10 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
       }
       expect(r.hostHex, `slice ${i + 1} canonical HostProcessState bytes`).toBe(t.hostHex)
     }
-  })
+  }, 300_000)
 
-  it('produces byte-for-byte identical HostProcessState across TS and Rust with mmap, signals, chmod, symlink, unlink, umask, and dynamic libraries', async () => {
+  // The release's Windows runners have no Rust; the Linux ones compare the two
+  it.skipIf(process.platform === 'win32')('produces byte-for-byte identical HostProcessState across TS and Rust with mmap, signals, chmod, symlink, unlink, umask, and dynamic libraries', async () => {
     execFileSync('cargo', ['build', '--quiet', '--manifest-path', 'proofs/system/Cargo.toml', '-p', 'chronolog-wasi-proof-core', '--features', 'reference', '--example', 'slice_state_dump'], {
       cwd: new URL('../../..', import.meta.url).pathname,
     })

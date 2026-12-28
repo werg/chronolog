@@ -160,6 +160,8 @@ impl Way {
 pub const PLAIN: u8 = 0;
 /// A topic with a history of its own begins here: what is given between it and the page stops.
 pub const BEGINS: u8 = 1;
+/// A rule of the page's quorum under which a person puts a keyring of theirs in the place of another, like for like, without the others.
+pub const RENEWS: u8 = 2;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Rule {
