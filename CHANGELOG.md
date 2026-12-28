@@ -8,6 +8,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.13.1] - 2026-12-28
+
+### Outer shell
+
+- A program over 16 MiB runs as a job again. In 0.13.0 it was refused as `pausing_cache_miss`.
 - **Breaking: rights.wasm is another.** A quorum may let people renew their own keyrings: `setQuorum({ ..., renewOwnKeyrings: true })`. Then `enrollKeyring(next, { scope, role, insteadOf })` takes no voice but the person's where the new keyring is theirs and no more than the old one. Left out, it takes the quorum as before; setting it takes the quorum. Not with `noticeMs`.
 - `enrollKeyring` takes `keep`, as `revokeKeyring` does: whom the old keyring let in stays.
 - A keyring can put another in its own place (`insteadOf` its own id). The new one was taken out again with what the old one had let in, and got no keys.
