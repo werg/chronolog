@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Steps of a job whose program takes signals are proved, CPython among them. A step of a job with POSIX processes is refused.
 - A proof of a large program that the device has no root for is refused as `WASI_PROCESS_MODULE_NOT_LISTED`, not as a broken proof.
 - A list of module roots (`checker/examples/roots`) lists a program that throws or catches, has threads or loads libraries by the module a proof names, which is its lowered one. Its line named the file's own bytes, or there was none.
 
