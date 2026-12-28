@@ -647,6 +647,8 @@ const typedInto = (schedule: ProcessSchedule, input: number): TerminalInput => (
   chunks: () => schedule.chunks(input) as readonly Uint8Array[], put: bytes => { schedule.put(input, bytes) }, clear: () => { schedule.empty(input) }, changed: () => { schedule.stir(input) },
 })
 
+/** A socket that is not connected, or one that listens. */
+const unconnected = (ep: Endpoint): boolean => ep.kind === 'socket' && ep.peerAddress === undefined
 /** Whether a poll asks of a pipe's end what the other end is for. All it can hear is that nobody has that any more. */
 const turned = ({ kind }: Endpoint, write: boolean): boolean => kind === (write ? 'read' : 'write')
 
@@ -1121,13 +1123,20 @@ export class WasiExt<F extends FileDescription> {
     const read = ep.reads === undefined ? undefined : schedule.events(ep.reads), written = to === undefined ? undefined : schedule.events(to)
     const rang = { came: read?.came ?? 0, room: (ep.kind === 'write' ? written?.again : (written ?? read)?.room) ?? 0, shut: Math.max(read?.shut ?? 0, written?.shut ?? 0, ep.changed ?? 0) }
     if (ep.counter !== undefined) return { kind: SIDE.counter, filled, room, rang }
-    if (ep.kind === 'read') return { kind: SIDE.reader, filled, closed: (mask & POLLHUP) !== 0, rang }
-    if (ep.kind === 'write') return { kind: SIDE.writer, room, closed: (mask & POLLERR) !== 0, rang }
-    if (ep.kind === 'socket' && ep.peerAddress === undefined && ep.pty === undefined) return { kind: SIDE.stream, filled, room, rang }
+    const { ended, closed } = this.ends(ep, mask)
+    if (ep.kind === 'read') return { kind: SIDE.reader, filled, closed, rang }
+    if (ep.kind === 'write') return { kind: SIDE.writer, room, closed, rang }
+    return { kind: SIDE.stream, filled, room, ended, closed, broken: ep.broken === true, rang }
+  }
+
+  /** Whether nothing more comes, and whether that is a hang-up: that nothing more goes out, either. What has no halves is only the second. */
+  private ends(ep: Endpoint, mask: number): { ended: boolean; closed: boolean } {
+    // Of a pipe and of a terminal there is no half: one that has ended hangs up, and no more
+    if (ep.kind === 'read' || ep.kind === 'write' || ep.pty !== undefined) return { ended: false, closed: (mask & (POLLHUP | POLLERR)) !== 0 }
+    if (unconnected(ep)) return { ended: false, closed: ep.type === STREAM && ep.backlog === undefined }
     // Over TCP nobody knows that the other side is gone before something was sent to it
     const ended = (mask & POLLHUP) !== 0 || (ep.reads === undefined && ep.kind === 'socket' && ep.type === STREAM)
-    const closed = ended && (ep.writes === undefined ? ep.exchange === undefined : ep.domain === INET ? ep.lost === true : !schedule.state(ep.writes).readers)
-    return { kind: SIDE.stream, filled, room, ended, closed, broken: ep.broken === true, rang }
+    return { ended, closed: ended && (ep.writes === undefined ? ep.exchange === undefined : ep.domain === INET ? ep.lost === true : !this.host.scheduler.schedule.state(ep.writes).readers) }
   }
 
   /** What a wait at the epoll is for outside the job: whatever it watches may come from there. */
@@ -1745,7 +1754,8 @@ export class WasiExt<F extends FileDescription> {
           if (mask & (POLLERR | POLLHUP)) events.push({ userdata, error: PIPE, type, nbytes: 0n, hangup: true })
         } else if (mask & (write ? POLLOUT | POLLERR : POLLIN | POLLHUP)) {
           const nbytes = BigInt(write ? this.host.scheduler.schedule.state(ep.writes ?? 0).room : this.waiting(ep, ep.reads))
-          events.push({ userdata, error: ep.broken === true ? CONNRESET : mask & POLLERR ? PIPE : 0, type, nbytes, hangup: (mask & (POLLHUP | POLLERR)) !== 0 })
+          const { closed } = this.ends(ep, mask)
+          events.push({ userdata, error: ep.broken === true ? CONNRESET : mask & POLLERR ? PIPE : closed && unconnected(ep) ? NOTCONN : 0, type, nbytes, hangup: closed || (mask & POLLERR) !== 0 })
         }
         continue
       }

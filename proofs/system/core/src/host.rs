@@ -3520,6 +3520,26 @@ impl Process {
         mask
     }
 
+    /// Whether nothing more comes, and whether that is a hang-up: that nothing more goes out, either. What has no halves is only the second.
+    fn ends(sh: &Shared, ep: &sockets::Endpoint, mask: u32) -> (bool, bool) {
+        const POLLERR: u32 = 8;
+        const POLLHUP: u32 = 16;
+        let stream = ep.kind == EndpointKind::Socket && ep.sock_type == sockets::STREAM;
+        if matches!(ep.kind, EndpointKind::Read | EndpointKind::Write) {
+            return (false, mask & (POLLHUP | POLLERR) != 0);
+        }
+        if ep.kind == EndpointKind::Socket && ep.peer_address.is_none() {
+            return (false, stream && ep.backlog.is_none());
+        }
+        let ended = mask & POLLHUP != 0 || ep.reads.is_none() && stream;
+        let closed = match ep.writes {
+            None => true,
+            Some(_) if ep.domain == sockets::INET => ep.lost,
+            Some(wp) => !sh.schedule.state(wp).2,
+        };
+        (ended, ended && closed)
+    }
+
     /// `WasiExt.poll`, once that much time more has passed: the events, or that none is there yet.
     fn poll(&mut self, sh: &mut Shared, inst: &mut dyn Instance, [subscriptions, out, count, events_out]: [i32; 4], elapse: u128) -> Result<Polled, Stop> {
         const POLLIN: u32 = 1;
@@ -3594,7 +3614,17 @@ impl Process {
                             let pipe_id = if write { ep.writes } else { ep.reads }.unwrap_or(0);
                             let (len, room, _, _) = sh.schedule.state(pipe_id);
                             let nbytes = if write { room as u64 } else { len as u64 };
-                            events.push(event(if ep.broken { ERRNO_CONNRESET } else if mask & POLLERR != 0 { ERRNO_PIPE } else { 0 }, nbytes, mask & (POLLHUP | POLLERR) != 0));
+                            let (_, closed) = Self::ends(sh, &ep, mask);
+                            let error = if ep.broken {
+                                ERRNO_CONNRESET
+                            } else if mask & POLLERR != 0 {
+                                ERRNO_PIPE
+                            } else if closed && ep.peer_address.is_none() && ep.kind == EndpointKind::Socket {
+                                ERRNO_NOTCONN
+                            } else {
+                                0
+                            };
+                            events.push(event(error, nbytes, closed || mask & POLLERR != 0));
                         }
                     } else {
                         events.push(match self.entry(sh, fd) {

@@ -46,8 +46,8 @@ pub enum Kind {
     Reader,
     /// The end that writes. `room`: `PIPE_BUF` bytes would not wait; `closed`: nobody can read any more.
     Writer,
-    /// A stream socket. `ended`: nothing more comes, by its own `shutdown` or the other's; `closed`: nothing more goes out, either; `broken`: the other
-    /// side broke the connection off, and nobody was told yet.
+    /// A stream socket. `ended`: nothing more comes, by its own `shutdown` or the other's; `closed`: nothing more goes out, either, or it has no
+    /// connection; `broken`: the other side broke the connection off, and nobody was told yet.
     Stream,
     /// An eventfd: `filled` and `room` as [`crate::count::ready`] has them.
     Counter,
@@ -76,7 +76,7 @@ impl Side {
             Kind::Reader => Now { ready: when(filled, READ) | when(closed, HUP), any, of: [(READ, rang.came), (0, 0)] },
             Kind::Writer => Now { ready: when(room, WRITE) | when(closed, ERR), any, of: [(WRITE, rang.room), (0, 0)] },
             Kind::Stream => Now {
-                ready: when(filled || ended, READ) | when(ended, RDHUP) | when(room, WRITE | WRBAND) | when(ended && closed, HUP) | when(broken, ERR),
+                ready: when(filled || ended, READ) | when(ended, RDHUP) | when(room, WRITE | WRBAND) | when(closed, HUP) | when(broken, ERR),
                 any,
                 of: [(READ | PRI | RDBAND, rang.came), (WRITE | WRBAND, rang.room)],
             },

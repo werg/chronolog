@@ -83,7 +83,7 @@ impl Played {
             What::Stream(i, o) => {
                 let (i, o) = (&self.pipes[i], &self.pipes[o]);
                 let rang = Rang { came: i.rang.came, room: o.rang.room, shut: i.rang.shut.max(o.rang.shut) };
-                Side { kind: Kind::Stream, filled: i.bytes > 0, room: o.room, ended: i.ended, closed: o.ended, broken: false }.now(rang)
+                Side { kind: Kind::Stream, filled: i.bytes > 0, room: o.room, ended: i.ended, closed: i.ended && o.ended, broken: false }.now(rang)
             }
             What::Counter(p) => {
                 let ready = count::ready(self.pipes[p].count);
