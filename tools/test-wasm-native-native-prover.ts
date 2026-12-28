@@ -53,7 +53,7 @@ const { recorded: many } = await ran('pipe')
 const [first] = many.input.executables
 assert(first !== undefined)
 const module = Buffer.from(first.module.slice('base64:'.length), 'base64')
-const executables = Array.from({ length: 20 }, (_, i) => {
+const executables = Array.from({ length: 40 }, (_, i) => {
   // The same program with a section of its own, which makes it another module
   const marked = Buffer.concat([module, Buffer.from([0, 3, 1, 0x78, i])])
   return { ...first, bin: `other-${i}`, module: `base64:${marked.toString('base64')}` }
