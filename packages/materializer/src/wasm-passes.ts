@@ -11,7 +11,7 @@
  *   (for schedules) its epoch is incremented so stale handles from the trapped instance can never access
  *   a fresh instance's handle table.
  */
-import { compileWasmSync, decodeUtf8, instantiateWasm, unpack, utf8 } from '@chronolog/canonical'
+import { compileWasmSync, decodeUtf8, instantiateShipped, unpack, utf8 } from '@chronolog/canonical'
 import { WASM_PASSES_WASM } from './wasm-passes-wasm.js'
 
 interface PassExports {
@@ -66,7 +66,7 @@ function moduleOf(): WebAssembly.Module {
 }
 
 function withPassInstance<T>(fn: (p: PassExports) => T): T {
-  const p = passInstance ??= instantiateWasm(moduleOf()).exports as unknown as PassExports
+  const p = passInstance ??= instantiateShipped(moduleOf(), 'wasm-passes').exports as unknown as PassExports
   try {
     return fn(p)
   } catch (err) {
@@ -78,7 +78,7 @@ function withPassInstance<T>(fn: (p: PassExports) => T): T {
 }
 
 function getSchedInstance(): { readonly p: PassExports; readonly epoch: number } {
-  const p = schedInstance ??= instantiateWasm(moduleOf()).exports as unknown as PassExports
+  const p = schedInstance ??= instantiateShipped(moduleOf(), 'wasm-passes').exports as unknown as PassExports
   return { p, epoch: schedEpoch }
 }
 

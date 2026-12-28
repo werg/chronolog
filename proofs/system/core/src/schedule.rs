@@ -1169,30 +1169,20 @@ impl ProcessSchedule {
     }
 
     /// Close a side of a stream pipe for all holders (`sock_shutdown`).
-    pub fn shut(&mut self, (pipe, end): PipeEnd) {
+    pub fn shut(&mut self, at: PipeEnd) {
+        let (pipe, end) = at;
         let Some(p) = self.pipes.get_mut(&pipe) else { return };
-        let holders: Vec<u32> = match end {
-            End::Read => {
-                if !p.has_readers() {
-                    return;
-                }
-                p.kept_read = 0;
-                core::mem::take(&mut p.readers).into_iter().collect()
-            }
-            End::Write => {
-                if !p.has_writers() {
-                    return;
-                }
-                p.kept_write = 0;
-                core::mem::take(&mut p.writers).into_iter().collect()
-            }
-        };
-        let gone = !p.has_readers() && !p.has_writers();
-        for pid in holders {
-            if let Some(proc) = self.procs.get_mut(&pid) {
-                proc.ends.remove(&(pipe, end));
+        let (holders, kept) = if end == End::Read { (&mut p.readers, &mut p.kept_read) } else { (&mut p.writers, &mut p.kept_write) };
+        if holders.is_empty() && *kept == 0 {
+            return;
+        }
+        *kept = 0;
+        for pid in core::mem::take(holders) {
+            if let Some(process) = self.procs.get_mut(&pid) {
+                process.ends.remove(&at);
             }
         }
+        let gone = !p.has_readers() && !p.has_writers();
         self.changed(pipe);
         if gone {
             self.pipes.remove(&pipe);

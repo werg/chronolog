@@ -2,7 +2,7 @@
  * What a process sees of the files: its table from names to places (docs/WASI_PROCESSES.md, "What a process sees of the files"). The rules are
  * in `rust/file-view`, for every host and for proofs; this is how the hosts here call them.
  */
-import { compileWasmSync, instantiateWasm, unpack } from '@chronolog/canonical'
+import { compileWasmSync, instantiateShipped, unpack } from '@chronolog/canonical'
 import { FILE_VIEW_WASM } from './file-view-wasm.js'
 
 interface Exports {
@@ -37,7 +37,7 @@ const ROOM = 16_384
 
 /** The views of one job. */
 export class FileViews {
-  readonly #calls = instantiateWasm(compiled ??= compileWasmSync(unpack(FILE_VIEW_WASM), 'file-view')).exports as unknown as Exports
+  readonly #calls = instantiateShipped(compiled ??= compileWasmSync(unpack(FILE_VIEW_WASM), 'file-view'), 'file-view').exports as unknown as Exports
   #room = 0
   #input = new Uint8Array(0)
 

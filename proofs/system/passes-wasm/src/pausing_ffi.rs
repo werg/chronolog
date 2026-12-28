@@ -150,14 +150,15 @@ fn write_meta(out: &mut Vec<u8>, key: u64, code: &PausingCode) {
     }
     // entries
     push_u32(out, code.entries.len() as u32);
-    for (name, sig) in &code.entries {
+    // In the module's order, which is part of a program's commitment
+    for (name, sig) in code.export_names().filter_map(|name| Some((name, code.entries.get(name)?))) {
         push_str(out, name);
         push_bytes(out, &sig.params);
         push_bytes(out, &sig.results);
     }
     // exported
     push_u32(out, code.exported.len() as u32);
-    for (name, item) in &code.exported {
+    for (name, item) in code.export_names().filter_map(|name| Some((name, code.exported.get(name)?))) {
         push_str(out, name);
         match item {
             ExportedItem::Slot(s) => {

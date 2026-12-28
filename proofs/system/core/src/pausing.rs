@@ -2446,6 +2446,11 @@ impl PausingCode {
         })
     }
 
+    /// The names of the module's exports, in the order in which it declares them.
+    pub fn export_names(&self) -> impl Iterator<Item = &str> {
+        self.source.exports.iter().map(|e| e.name.as_str())
+    }
+
     fn stays(&self, e: &ExportDef) -> bool {
         self.source.linking != LinkingMode::Main
             || if e.kind == 0 {

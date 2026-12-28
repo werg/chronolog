@@ -957,10 +957,10 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
         match res {
             // In-circuit `Kin::take` / `System::record_by` rejected the forged witness directly (no Rust pre-checks exist in `forge_*`).
             Err(e) => {
-                let msg = e.to_string();
+                let msg = e.to_string().to_ascii_lowercase();
                 assert!(
-                    msg.contains("Verification") || msg.contains("InvalidAssert") || msg.contains("not proved") || msg.contains("bus"),
-                    "{label}: expected Binius circuit verification failure, got: {msg}",
+                    msg.contains("verification") || msg.contains("invalid assert") || msg.contains("not proved") || msg.contains("bus"),
+                    "{label}: expected Binius circuit verification failure, got: {e}",
                 );
             }
             Ok((circuit_rejected, forged)) => {
