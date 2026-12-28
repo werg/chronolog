@@ -18,11 +18,11 @@ jobs:
   fast-js:
     # A release runs the same files on Linux and Windows (release.yml) or reuses the parent's green CI
     if: ${{ !(startsWith(github.event.head_commit.message || '', 'release(') || startsWith(github.event.head_commit.message || '', 'release:')) }}
-    name: fast-js (${{ matrix.shard }}/4)
+    name: fast-js (${{ matrix.shard }}/6)
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -38,7 +38,7 @@ jobs:
       # Reducer responsiveness tests spin dedicated workers while checking strict
       # event-loop deadlines. Keep other CPU-heavy suites off those same cores.
       # (no `--` before --shard: pnpm hands it on, and Vitest then takes --shard for a file name)
-      - run: pnpm test:fast --shard=${{ matrix.shard }}/4
+      - run: pnpm test:fast --shard=${{ matrix.shard }}/6
 
   protocols:
     if: ${{ !(startsWith(github.event.head_commit.message || '', 'release(') || startsWith(github.event.head_commit.message || '', 'release:')) }}
