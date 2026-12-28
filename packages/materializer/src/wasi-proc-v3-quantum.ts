@@ -5595,12 +5595,13 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
 
   let pagePauses = 0, pausedAt = -1
   /** Pages this device holds are loaded while the program waits. For others it goes on past them and ends with all it lacks, which are then asked for at once. */
-  const loadPages = (pages: readonly number[]): Promise<void> | null => {
+  const loadPages = (pages: readonly number[]): Promise<readonly number[]> | null => {
     const memory = lazyMemory
     if (memory === undefined || pages[0] === pausedAt) return null
     pausedAt = pages[0]!
     perfCount('wasi-proc-v3.page-pause')
-    return memory.fetch(blocksOf(pages, lazyBlockPages(pagePauses++ >> 1), Math.ceil(memory.byteLength / CHECKPOINT_PAGE_SIZE)), true)
+    const blocks = blocksOf(pages, lazyBlockPages(pagePauses++ >> 1), Math.ceil(memory.byteLength / CHECKPOINT_PAGE_SIZE))
+    return memory.fetch(blocks, true).then(() => blocks)
   }
 
   /** One turn of the thread `tid` of at most about `quantumFuel`, from where it is. */
