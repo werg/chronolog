@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- A list of module roots (`checker/examples/roots`) lists a program that throws or catches, has threads or loads libraries by the module a proof names, which is its lowered one. Its line named the file's own bytes, or there was none.
+
 ### On-log modules
 
 ## [0.14.0] - 2026-12-28
