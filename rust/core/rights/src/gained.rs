@@ -728,8 +728,11 @@ impl Judge<'_> {
                     let (was, is) = (self.before.reach(who), self.after.reach(who));
                     // A person counts once, whichever key speaks: a key that goes takes no voice away, and one that is made theirs has one
                     let same = matches!(who, Who::Key(_)) && was.person == is.person;
-                    // Everybody may leave. Whether there are enough without them is looked at at the end
-                    let leaves = self.me.person.as_ref() == Some(who);
+                    // Everybody may leave, and take back their own keyring, which counts as they do (`voter`); so may the keyring itself. Whether
+                    // there are enough without them is looked at at the end
+                    let row = self.before.row(who);
+                    let ring = row.flags & KEYRING != 0 && (*who == Who::Key(self.c.author) || (self.me.flags & UNCONFIRMED == 0 && self.is_mine(row.whose)));
+                    let leaves = self.me.person.as_ref() == Some(who) || ring;
                     if evidence || (leaves && is.gone) || (same && !matches!(was.person, Some(Who::Key(_)))) || (is.gone && is.flags & ACTS != 0) {
                         continue;
                     }

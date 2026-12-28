@@ -290,6 +290,39 @@ fn a_person_counts_once() {
     assert_eq!(two(&m), OK);
 }
 
+/// A keyring counts as its person, so its person takes it back though several have to agree. Nobody else does that alone.
+#[test]
+fn a_person_takes_back_their_own_keyring_under_a_quorum() {
+    let ring = |words, flags| Row { flags, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(words, "/", NEVER)]) };
+    // Two who govern have to agree: on governing itself, or on something that the keyring hasn't got
+    for (gated, words, another) in [(GOVERN, ALL, Why::Theirs), (MODERATE, 1 << READ | 1 << GOVERN, Why::Voice)] {
+        let mut m = page();
+        m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)])), (key(30), ring(words, KEYRING | JOINED))]));
+        m.put(rule("/", vec![plain(1 << gated, vec![Way::Holders { word: GOVERN, need: 2, of: 0, wait: 0 }])]));
+        let gone = || to(vec![(key(30), ring(words, KEYRING | JOINED | GONE))]);
+        assert_eq!(m.change(OWNER, vec![], gone()), OK);
+        assert_eq!(m.change(ANN, vec![], gone()), Err(another));
+        // Nor a key of the owner's that nobody has confirmed yet
+        m.put(to(vec![(key(31), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) })]));
+        assert_ne!(m.change(31, vec![], gone()), OK);
+    }
+}
+
+/// Under a quorum on governing, a keyring may go by its own word. A new one that governs is given, and that takes the others, whoever's it is.
+#[test]
+fn a_keyring_goes_by_its_own_word_and_a_new_one_that_governs_takes_the_quorum() {
+    let ring = |words, flags| Row { flags, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(words, "/", NEVER)]) };
+    let mut m = page();
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)])), (key(30), ring(ALL, KEYRING | JOINED))]));
+    m.put(rule("/", vec![plain(1 << GOVERN, vec![Way::Holders { word: GOVERN, need: 2, of: 0, wait: 0 }])]));
+    let new = |words| to(vec![(key(31), ring(words, KEYRING | JOINED))]);
+    for by in [30, OWNER] {
+        assert_eq!(m.change(by, vec![], new(ALL)), Err(Why::Gives));
+        assert_eq!(m.change(by, vec![], new(LETS)), OK);
+    }
+    assert_eq!(m.change(30, vec![], to(vec![(key(30), ring(ALL, KEYRING | JOINED | GONE))])), OK);
+}
+
 /// An organization in a set within the set that gets something: neither half alone opens the page.
 #[test]
 fn a_rule_about_every_organization_finds_it_inside_other_sets() {

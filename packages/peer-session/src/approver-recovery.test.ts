@@ -249,6 +249,37 @@ describe('taking a recovery code back', () => {
     await p.close(thief)
   }, 180_000)
 
+  it('its person does at once, also while two have to agree on governing; the other owner alone does not', async () => {
+    const p = await page({ approvers: 'holders:govern', ben: true })
+    await p.a.sync()
+    const ofAda: AuthorityAssertion = { relation: 'revoke_keyring', principalHex: p.adaCode.id, keeps: [] }
+    expect(await p.b.session.submitAuthority([ofAda])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    expect(p.a.keyrings({ accountId: ADA })).toHaveLength(1)
+    await p.a.revokeKeyring(p.adaCode.publicKeyHex)
+    await p.b.sync()
+    expect([p.a.keyrings({ accountId: ADA }), p.b.keyrings({ accountId: ADA })]).toEqual([[], []])
+    // Ada is one of the two as before
+    const { proposalId, applied } = await p.a.propose([change])
+    expect(applied).toBe(false)
+    await p.b.sync()
+    expect((await p.b.endorse(proposalId)).applied).toBe(true)
+    await p.close()
+  }, 180_000)
+
+  it('goes by its own word while two have to agree; a new one that owns takes both', async () => {
+    const p = await page({ approvers: 'holders:govern', ben: true, ordinary: true })
+    const code = await p.open(p.adaCode), next = createLogIdentity()
+    await p.a.sync()
+    // Neither the code nor Ada's device gives a new key what governs without the other owner
+    for (const app of [code, p.a]) expect(await codeOf(app.enrollKeyring(next, { scope: 'recovery', role: 'owner', hostHeld: false }))).toBe('AUTHORITY_QUORUM_REQUIRED')
+    expect(await codeOf(p.a.enrollKeyring(next, { scope: 'recovery', role: 'admin', hostHeld: false }))).toBe('done')
+    await code.sync()
+    await code.revokeKeyring(p.adaCode.publicKeyHex)
+    await p.a.sync()
+    expect(p.a.keyrings({ accountId: ADA }).map(k => k.principalHex)).toEqual([next.id])
+    await p.close(code)
+  }, 180_000)
+
   it('keeps whom it let in and its person knows of', async () => {
     const p = await page({ approvers: 'none' })
     const n = await p.waiting(ADA)

@@ -12,6 +12,6 @@
     "rust/core/rights/src/state.rs",
     "rust/core/rights/src/wasm.rs"
   ],
-  "sourceSha256": "09ab4382f641def4b3eb3247d6d778f53351b3c2cc5405d6eb4f15b3c157f738",
-  "wasmSha256": "7ca7fde759742836c7e71b5dce697a0171c136ef985c044eee5afbb25be8c923"
+  "sourceSha256": "fc06ff0d899407206503515cd14ca26685e6893dd8a32055efbe45ac2a5f7bb4",
+  "wasmSha256": "7522b83bf43ca7bcecaff2e0b0f86997b9e23ad03bac52ae3e550f28c551de1f"
 }
