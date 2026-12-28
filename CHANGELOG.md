@@ -9,6 +9,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - A program's start reads what its packages say once while the store holds them. It decoded them again at each start, 1.2 MB of CBOR for every command of an OS.
+- **Breaking: rights.wasm is another.** Under a quorum, a person takes back their own keyring at once, and a keyring takes itself back: it counts as its person, so that is no voice taken. A new keyring that owns still takes the quorum.
+- A `wasmModule` that isn't this version's build of QuickJS is a host fault that says so. Reducers waited for it for ever.
 
 ### On-log modules
 
