@@ -23,6 +23,8 @@ export const VAL_I64 = 0x7e as const
 export const VAL_F32 = 0x7d as const
 export const VAL_F64 = 0x7c as const
 export const VAL_V128 = 0x7b as const
+export type NumericType = typeof VAL_I32 | typeof VAL_I64 | typeof VAL_F32 | typeof VAL_F64 | typeof VAL_V128
+export interface FunctionType { readonly params: readonly NumericType[]; readonly results: readonly NumericType[] }
 
 export type WasmValueType = typeof VAL_I32 | typeof VAL_I64 | typeof VAL_F32 | typeof VAL_F64 | typeof VAL_V128
 

@@ -88,7 +88,7 @@ Two things in the format cost more than the hash itself:
 The end has to be the runtime's, to the instruction: a replica that runs the slice gets the same checkpoint reference as one that takes the proof.
 
 - **Where.** At the first stop at which `quantumFuel` is used. The trusted code sees that the fuel at the end has reached it. That no earlier stop was passed is shown by the program's lines: each stop is a line, and past the mark it goes to the trusted code and nowhere else.
-- **Frames.** At a stop the slots become canonical frames, and at the start frames become slots. The lowering makes lines for both, for each site and with the values that are live there. So it needs the runtime's numbers of functions and sites and its liveness (`wasm-body-walk.ts`), in Rust. Both are compared on random programs, frame by frame.
+- **Frames.** At a stop the slots become canonical frames, and at the start frames become slots. The lowering makes lines for both, for each site and with the values that are live there. So it needs the runtime's numbers of functions and sites and its liveness (`proofs/system/core/src/pausing.rs`), in Rust. Both are compared on random programs, frame by frame.
 - **A program's fuel** starts at what the state says. The charge of a stretch that was paid before the stop isn't paid again.
 
 ### What the statement says

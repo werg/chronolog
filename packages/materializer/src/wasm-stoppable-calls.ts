@@ -3,7 +3,7 @@
  * frames of a stop until it returns or stops again (docs/OWN_PAUSING.md).
  */
 import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm } from '@chronolog/canonical'
-import { F32, F64, V128 } from './wasm-body-walk.js'
+import { VAL_F32 as F32, VAL_F64 as F64, VAL_V128 as V128 } from './wasm-rules.js'
 import { WASM_DEPTH_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
   framesIn, PAUSE_BASE, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MODULE, PAUSE_RESUMED, PAUSE_ROOM, PAUSE_SHARED,

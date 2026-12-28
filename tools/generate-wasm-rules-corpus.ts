@@ -10,8 +10,7 @@ import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { bytesToBase64, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import { encodeU32, instrumentWasmModule, PROCESS_MAX_CALL_DEPTH, WASM_FUEL_GLOBAL_EXPORT, WasmModuleRejectedError } from '../packages/materializer/src/wasm-instrumentation.js'
-import { F32, F64, I32, I64, V128 } from '../packages/materializer/src/wasm-body-walk.js'
-import { SIMD_OPS, WASM_RULES_VERSION } from '../packages/materializer/src/wasm-rules.js'
+import { SIMD_OPS, WASM_RULES_VERSION, VAL_F32 as F32, VAL_F64 as F64, VAL_I32 as I32, VAL_I64 as I64, VAL_V128 as V128 } from '../packages/materializer/src/wasm-rules.js'
 
 const HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
 const vec = (items: readonly (readonly number[])[]): number[] => [...encodeU32(items.length), ...items.flat()]
