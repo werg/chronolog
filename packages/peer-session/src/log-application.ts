@@ -1566,6 +1566,11 @@ export class LogApplicationSession {
   readonly #due = new DueWork()
   #syncing: Promise<void> | null = null
   #syncAgain = false
+  /** Another cycle is asked for by something that whoever waits for a sync waits for too (`#kick`): not only by a write since (`#wrote`). */
+  #unfinished = false
+  /** The cycles that began, and whether the newest goes on with the work of the one before. */
+  #cycles = 0
+  #goesOn = false
   #lastSyncAtMs: number | null = null
   /** How many syncs the service answered; how many of them in a row left the same waiting (`#waitingFor`). */
   #synced = 0
@@ -4958,7 +4963,13 @@ export class LogApplicationSession {
   /** Install checkpoint candidates (`LogSession.installCheckpoints`) and note what came of each domain. */
   async #installCheckpointCandidates(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], over?: { readonly rebase: ReadonlySet<string>; readonly response: BootResponse }) {
     const res = await this.session.installCheckpoints(candidates, over)
-    for (const r of res.refused) { this.checkpointNotes.set(r.domain, r.reason); perfCount(`session.checkpoint.refused:${r.reason.split(':')[0]}`) }
+    for (const r of res.refused) {
+      // Another round had installed this one, or a later one, meanwhile: the domain starts from it
+      const has = this.session.checkpointBaseOf(r.domain)?.throughMs
+      if (r.reason === 'CHECKPOINT_DOMAIN_NOT_EMPTY' && has !== undefined && candidates.some(({ checkpoint }) => checkpoint.domain === r.domain && checkpoint.throughMs <= has)) { this.checkpointNotes.delete(r.domain); continue }
+      this.checkpointNotes.set(r.domain, r.reason)
+      perfCount(`session.checkpoint.refused:${r.reason.split(':')[0]}`)
+    }
     perfCount('session.checkpoint.installed', res.installed.length)
     for (const d of res.installed) {
       this.checkpointNotes.delete(d)
@@ -5739,7 +5750,7 @@ export class LogApplicationSession {
   /** The service doesn't let this device read the log. Where that is news, and the log was given back, it syncs once more, to add what it holds. */
   #heardOutside(known: boolean): void {
     this.#syncError = null
-    if (!known && this.session.owesRestored) this.#syncAgain = true
+    if (!known && this.session.owesRestored) this.#kick(0)
   }
 
   /** Add what this device holds beyond a log that another copy gave back, once for each time the service lost it; whoever can't add all of it looks again after others wrote. */
@@ -5749,7 +5760,7 @@ export class LogApplicationSession {
     await this.session.addToRestored()
     if (!first || this.session.owesRestored) return
     this.#serviceLostKeys()
-    this.#syncAgain = true
+    this.#kick(0)
   }
 
   onStatus(listener: (status: LogApplicationStatus) => void): () => void {
@@ -5899,8 +5910,11 @@ export class LogApplicationSession {
     if (this.#syncing !== null && this.#bootCycleRunning && this.#reading !== null && this.session.pendingCount === 0) {
       while (this.#syncing !== null) await this.#syncing
     } else {
+      // One cycle that began after this, and what it leaves to the next. Not those that only new writes and other callers ask for:
+      // where somebody writes all the time there is always one more
+      const enough = this.#cycles + 1
       await this.#cycle()
-      while (this.#syncing !== null) await this.#syncing
+      while (this.#syncing !== null && (this.#cycles <= enough || this.#goesOn)) await this.#syncing
     }
     await this.session.foldsHeld()
   }
@@ -5934,6 +5948,9 @@ export class LogApplicationSession {
       return this.#syncing
     }
     this.#due.drop('sync')
+    this.#cycles++
+    this.#goesOn = this.#unfinished
+    this.#unfinished = false
     const boot = this.#needsBoot || this.#checkpointDue()
     this.#bootCycleRunning = boot && this.#needsBoot
     let end!: () => void
@@ -5941,11 +5958,14 @@ export class LogApplicationSession {
     this.#syncing = this.#runSync(boot).finally(async () => {
       end()
       if (this.#reading === reading) this.#reading = null
-      while (this.#foregroundPush !== null) await this.#foregroundPush
+      // What is written from here on goes out with the next cycle
+      this.#cycleEnds = true
+      await this.#foregroundPush
+      this.#cycleEnds = false
       this.#bootCycleRunning = false
       this.#syncing = null
       if (this.#closed) return
-      if (this.#hostGone) { this.#syncAgain = false; return }
+      if (this.#hostGone) { this.#syncAgain = this.#unfinished = false; return }
       this.#scheduleVoteDue()
       this.#scheduleCheckpointDue()
       if (this.#pushed) void this.session.takeOffers().catch(() => undefined)
@@ -6143,6 +6163,12 @@ export class LogApplicationSession {
   /** The service said the log is gone (`LogApplicationStatus.hostGone`): nothing is asked until someone asks. */
   #hostGone = false
 
+  /** Somebody wrote: sync now, or once more. Whoever waits for a sync asked for before doesn't wait for it. */
+  #wrote(): void {
+    this.#waitStreak = 0
+    if (this.#syncing !== null && !this.#closed && !this.#hostGone) { this.#idleStreak = 0; this.#syncAgain = true } else this.#kick(0)
+  }
+
   /** Something may have moved what waits: sync now, and try again soon if it did not. */
   #moved(): void {
     this.#waitStreak = 0
@@ -6244,7 +6270,7 @@ export class LogApplicationSession {
   #atOtherHost(): void {
     this.#serviceLostKeys()
     this.#keysAsked = ''
-    this.#syncAgain = true
+    this.#kick(0)
   }
 
   /** The page or its user asks for the service: also one that said the log is gone is asked again. */
@@ -6296,17 +6322,20 @@ export class LogApplicationSession {
 
   #foregroundPush: Promise<void> | null = null
   #pushAgain = false
+  /** The cycle waits for the writes that are going out, and for none after them. */
+  #cycleEnds = false
 
   /** A slow read must not hold up an accepted write. Keep the normal follow-up
    * cycle for catch-up, key changes and settlement. Only new writes wake a
    * second batch, so a failed submission cannot spin on its own. */
   #publicationDue(): void {
     this.#hostGone = false
-    this.#moved()
+    this.#wrote()
     const from = Date.now(), stream = this.#signalWatchStop
     // Another stream finds out what this one kept back. A voter mustn't close a time over it
     if (this.#pushed) this.#due.in('own notice', OWN_NOTICE_MS, () => { if (this.#heardAt < from && this.session.pendingCount === 0) stream?.abort() })
     if (this.#syncing === null || this.#closed || this.#paused || !this.#wantOnline || this.#needsBoot || this.#retryAt > Date.now()) return
+    if (this.#cycleEnds) { this.#syncAgain = true; return }
     if (this.#foregroundPush !== null) {
       this.#pushAgain = true
       return
@@ -6331,7 +6360,7 @@ export class LogApplicationSession {
     if (this.#closed || this.#hostGone) return
     if (delayMs === 0) this.#idleStreak = 0
     if (this.#syncing !== null) {
-      if (delayMs === 0) this.#syncAgain = true
+      if (delayMs === 0) this.#syncAgain = this.#unfinished = true
       return
     }
     if (delayMs > 0 && this.#due.has('sync')) return
@@ -6462,7 +6491,7 @@ export class LogApplicationSession {
       await this.#ensureWrapKey()
       lookedMs = Date.now()
       // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
-      if (await this.#rotateStale(inTurnOnly && this.session.pendingCount === 0) && this.session.pendingCount > 0) this.#syncAgain = true
+      if (await this.#rotateStale(inTurnOnly && this.session.pendingCount === 0) && this.session.pendingCount > 0) this.#kick(0)
       const delivery = this.#deliverKeys(null, inTurnOnly)
       this.#deliveryAhead = false
       // Keys that do not go out hold up nothing else this sync does
@@ -6484,7 +6513,7 @@ export class LogApplicationSession {
       // member yet has none sealed to it, and one joining gets its first keys in the join's answer:
       // neither asks for any (the join's own sync asks for what the answer did not bring)
       this.#keysAsked = this.#missingKeys().map(k => `${k.group}@${k.epoch}`).join()
-      if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0) { this.#waitStreak = 0; this.#syncAgain = true }
+      if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0) { this.#waitStreak = 0; this.#kick(0) }
       await this.#askToSign()
       const { signersAsks, signers, takeovers } = this.#signersDesk.regs()
       // Without these there is nothing to answer, to count or to say yes to
@@ -7278,7 +7307,7 @@ export class LogApplicationSession {
       if (votes || lacks?.length !== 0) this.session.mayLack(domains)
       // Anything named that no link brought (or a notice that could not say) is fetched now
       // (a domain this member cannot read is not fetched by a sync either)
-      if (votes || (lacks?.some(([domain]) => domain === null || this.#takes(domain)) ?? true)) { this.#moved(); return }
+      if (votes || (lacks?.some(([domain]) => domain === null || this.#takes(domain)) ?? true)) { this.#wrote(); return }
       this.#movedLater()
     })
   }
@@ -7315,7 +7344,7 @@ export class LogApplicationSession {
    */
   #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null, about: readonly string[] | null): void {
     const flagged = isRecordLike(notice) && (notice.votes === true || this.#bringsKeys(notice))
-    if (flagged || named === null) { this.session.mayLack(about ?? undefined); this.#moved(); return }
+    if (flagged || named === null) { this.session.mayLack(about ?? undefined); this.#wrote(); return }
     const lacking = (): boolean => {
       const lacks = named.filter(([, tag]) => !this.session.holdsTag(tag))
       if (lacks.length > 0) this.session.mayLack(about ?? undefined)
@@ -7323,7 +7352,7 @@ export class LogApplicationSession {
     }
     void Promise.all([this.#syncing, this.session.ownWritesSettled()]).catch(() => undefined).then(() => {
       if (this.#closed) return
-      if (lacking()) { this.#moved(); return }
+      if (lacking()) { this.#wrote(); return }
       // What a sync would show of its own writes shows now: an authority they advanced (who may
       // signal, whom to link) and the status
       this.#emitStatus()

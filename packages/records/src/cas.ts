@@ -63,6 +63,9 @@ function preparedData(prepared: PreparedCasNode): PreparedNodeData {
   return data
 }
 
+/** A prepared node's own bytes, never to be written to. */
+export function preparedCasBytes(prepared: PreparedCasNode): Uint8Array { return preparedData(prepared).node.bytes }
+
 export interface CasOptions {
   readonly store: BytesStore
   readonly prefix?: string
@@ -505,12 +508,17 @@ export function computeCasHash(bytes: Uint8Array, links: readonly string[] = [])
   return hashFreshCasNode(encodeCasNode(bytes, links))
 }
 
+/** The node of `bytes`, copied once: its encoding, which the node's own bytes are a part of, and its hash. */
+function freshCasNode(bytes: Uint8Array, links: readonly string[]): { readonly hash: string; readonly node: CasNode; readonly encoded: Uint8Array } {
+  const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
+  const encoded = encodeSortedCasNode(bytes, unique), at = 1 + headBytes(bytes.byteLength)
+  return { hash: hashFreshCasNode(encoded), node: { bytes: encoded.subarray(at, at + bytes.byteLength), links: unique }, encoded }
+}
+
 /** Copy mutable inputs once so callers can safely reuse the same canonical node across writes. */
 export function prepareCasNode(bytes: Uint8Array, links: readonly string[] = []): PreparedCasNode {
-  const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
-  const node: CasNode = { bytes: copyBytes(bytes), links: unique }
-  const encoded = encodeSortedCasNode(node.bytes, node.links)
-  const prepared: PreparedCasNode = Object.freeze({ hash: hashFreshCasNode(encoded), byteLength: node.bytes.byteLength, [PREPARED_NODE]: true as const })
+  const { hash, node, encoded } = freshCasNode(bytes, links)
+  const prepared: PreparedCasNode = Object.freeze({ hash, byteLength: node.bytes.byteLength, [PREPARED_NODE]: true as const })
   preparedNodes.set(prepared, { encoded, node })
   return prepared
 }
@@ -1549,10 +1557,7 @@ export class ContentAddressedStore {
   /** Synchronous put into staged RAM for deterministic reducer execution (committed on flushBatch()). */
   putSync(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private'): string {
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
-    const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
-    const node: CasNode = { bytes: copyBytes(bytes), links: unique }
-    const encoded = encodeSortedCasNode(node.bytes, node.links)
-    const hash = hashFreshCasNode(encoded)
+    const { hash, node, encoded } = freshCasNode(bytes, links)
     this.#stage(hash, node, encoded, partition)
     return hash
   }
@@ -1573,10 +1578,7 @@ export class ContentAddressedStore {
       return this.putSync(bytes, links, partition)
     }
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
-    const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
-    const node: CasNode = { bytes: copyBytes(bytes), links: unique }
-    const encoded = encodeSortedCasNode(node.bytes, node.links)
-    const hash = hashFreshCasNode(encoded)
+    const { hash, node, encoded } = freshCasNode(bytes, links)
     if (options.soon === true && publication === undefined) {
       this.#stageLoose(hash, node, encoded, partition)
       this.#persistLoose()

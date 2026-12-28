@@ -1483,14 +1483,14 @@ interface PreviousMemory {
   readonly byteLength: number
   /** Retained full previous image enabling 64-bit word page comparison with zero subarray allocations. */
   readonly image?: Uint8Array
-  /** An untouched lazy page still holds its original bytes. */
-  readonly unchanged: (offset: number, page: Uint8Array) => boolean
+  /** An untouched lazy page still holds its original bytes. Undefined: compare it with the saved image, whose pages have hashes. */
+  readonly unchanged: (offset: number, page: Uint8Array) => boolean | undefined
 }
 
 /**
  * A resident program's image read page by page (docs/LAZY_MEMORY.md, B): `read` copies a page this
  * device holds, `fetch` brings pages one request per tree level (`prefetchMerklePages`), and `page`
- * reads one for comparing (throwing for a node not held, which `writeDirtyMerkleMemory` loads).
+ * reads one (throwing for a node not held, which `writeDirtyMerkleMemory` loads).
  */
 function lazyMerkleMemory(
   cas: ContentAddressedStore, memoryRootRef: string, memoryBytes: number, partition: CasPartition,
@@ -1499,7 +1499,8 @@ function lazyMerkleMemory(
 ): LazyContinuationMemory & {
   /** `here`: only what this device's store holds. */
   readonly fetch: (indices: readonly number[], here?: boolean) => Promise<void>
-  readonly matches: (index: number, page: Uint8Array) => boolean
+  /** Whether a page is as in the image, where that lies here as one piece; else undefined, for its hash to tell. */
+  readonly matches: (index: number, page: Uint8Array) => boolean | undefined
   readonly page: (index: number) => Uint8Array
 } {
   const rootHash = parseCasRef(memoryRootRef)
@@ -1543,11 +1544,9 @@ function lazyMerkleMemory(
       })
     },
     matches: (index, page) => {
-      if (flatImage !== null) {
-        const at = index * CHECKPOINT_PAGE_SIZE
-        return equalBytes(flatImage.subarray(at, at + page.length), page)
-      }
-      return open().matchesPage(index, page)
+      if (flatImage === null) return undefined
+      const at = index * CHECKPOINT_PAGE_SIZE
+      return equalBytes(flatImage.subarray(at, at + page.length), page)
     },
     page: index => {
       if (flatImage !== null) {
@@ -1630,10 +1629,11 @@ async function writeDirtyMerkleMemory(
           for (let off = 0; off < nextMemory.byteLength; off += CHECKPOINT_PAGE_SIZE) {
             const end = Math.min(off + CHECKPOINT_PAGE_SIZE, nextMemory.byteLength)
             const nextPage = nextMemory.subarray(off, end)
-            if (off >= prevMemory.byteLength || !prevMemory.unchanged(off, nextPage)) {
-              pf.writeFrom(off, nextPage)
-              dirty.push(off / CHECKPOINT_PAGE_SIZE)
-            }
+            const same = off < prevMemory.byteLength && prevMemory.unchanged(off, nextPage)
+            if (same === true) continue
+            if (same === false) pf.writeFrom(off, nextPage)
+            else if (!pf.replacePage(off / CHECKPOINT_PAGE_SIZE, nextPage)) continue
+            dirty.push(off / CHECKPOINT_PAGE_SIZE)
           }
         }
         return { rootRef: casRef(pf.commit()), dirty }
@@ -5555,7 +5555,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     byteLength: image.memoryBytes, ...(snapshot === undefined ? {} : { image: snapshot }),
     unchanged: (offset, page) => {
       const index = offset / CHECKPOINT_PAGE_SIZE
-      const same = touchedBefore !== undefined && touchedBefore[index] !== 1 && (known ? untouched !== undefined && untouched[index] !== 0 : prevMemory!.unchanged(offset, page))
+      const same = touchedBefore !== undefined && touchedBefore[index] !== 1 && (known ? untouched !== undefined && untouched[index] !== 0 : prevMemory!.unchanged(offset, page) === true)
       return same || pages.matches(index, page)
     },
   })

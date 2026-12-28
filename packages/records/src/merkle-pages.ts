@@ -1,5 +1,5 @@
 import { equalBytes, bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
-import { CAS_NODES_AT_ONCE, computeCasHash, encodeCasNode, hashCasNodes, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
+import { CAS_NODES_AT_ONCE, computeCasHash, encodeCasNode, hashCasNodes, prepareCasNode, preparedCasBytes, type CasNode, type CasPartition, type ContentAddressedStore, type PreparedCasNode } from './cas.js'
 import { CasContentInvalidError, CasMissingNodeError } from './cas-errors.js'
 
 export const MERKLE_PAGE_SIZE = 4096
@@ -368,6 +368,8 @@ export class MerklePageFile {
   #baseLivePages = 0
   #byteLength = 0
   #dirtyPages = new Map<number, Uint8Array | null>()
+  /** Dirty pages that are nodes already (`replacePage`): their bytes in `#dirtyPages` are the node's, never written to. */
+  #prepared = new Map<number, PreparedCasNode>()
   #cleanPageCache = new Map<number, Uint8Array>()
   /** Interior nodes read so far, by hash (immutable): a page read walks the tree without the store. */
   #interiorCache = new Map<string, Uint8Array>()
@@ -551,6 +553,44 @@ export class MerklePageFile {
     return equalBytes(bytes, bytes.length === page.length ? page : page.subarray(0, bytes.length))
   }
 
+  /**
+   * Put `bytes` in the place of a whole page of the base, unless it has them already: false then. One hash tells that and
+   * names the page that `commit` stores. For a page the store holds in memory, equal bytes tell it without one.
+   */
+  replacePage(index: number, bytes: Uint8Array): boolean {
+    assertNonNegativeSafeInt(index, 'MERKLE_PAGE_INVALID_OFFSET')
+    const size = this.#pageSize
+    if (bytes.length !== size || index >= this.#baseLivePages || (index + 1) * size > this.#byteLength || this.#dirtyPages.has(index)) {
+      if (this.matchesPage(index, bytes)) return false
+      this.writeFrom(index * size, bytes)
+      return true
+    }
+    const { hash } = this.#leafOf(index)
+    if (isZeroPage(bytes)) {
+      if (hash === null) return false
+      this.#dirtyPages.set(index, null)
+    } else {
+      const held = hash === null ? null : this.#cleanPageCache.get(index) ?? this.#readLeaf?.(hash) ?? this.#heldNode(hash)?.bytes
+      if (held != null && equalBytes(bytes, held)) return false
+      const prepared = prepareCasNode(bytes)
+      if (prepared.hash === hash) return false
+      this.#prepared.set(index, prepared)
+      this.#dirtyPages.set(index, preparedCasBytes(prepared))
+    }
+    this.#cleanPageCache.delete(index)
+    this.#mutated = true
+    return true
+  }
+
+  /** A dirty page that may be written to. */
+  #writablePage(index: number): Uint8Array | null | undefined {
+    const page = this.#dirtyPages.get(index)
+    if (page == null || !this.#prepared.delete(index)) return page
+    const own = page.slice()
+    this.#dirtyPages.set(index, own)
+    return own
+  }
+
   readInto(offset: number, dest: Uint8Array): boolean {
     assertNonNegativeSafeInt(offset, 'MERKLE_PAGE_INVALID_OFFSET')
     const amt = dest.length
@@ -601,7 +641,7 @@ export class MerklePageFile {
       const pageIndex = Math.floor(pos / this.#pageSize)
       const pageOffset = pos % this.#pageSize
       const chunk = Math.min(src.length - written, this.#pageSize - pageOffset)
-      let page = this.#dirtyPages.get(pageIndex)
+      let page = this.#writablePage(pageIndex)
       if (page === undefined || page === null) {
         const fresh = new Uint8Array(this.#pageSize)
         if (page === undefined && chunk < this.#pageSize) {
@@ -632,7 +672,7 @@ export class MerklePageFile {
       const tailOffset = newSize % this.#pageSize
       if (tailOffset !== 0 && newPages > 0) {
         const lastIdx = newPages - 1
-        let lastPage = this.#dirtyPages.get(lastIdx)
+        let lastPage = this.#writablePage(lastIdx)
         if (lastPage === undefined) {
           lastPage = this.#readCleanPage(lastIdx).slice()
           this.#dirtyPages.set(lastIdx, lastPage)
@@ -643,7 +683,10 @@ export class MerklePageFile {
         lastPage.fill(0, tailOffset)
       }
       for (const p of [...this.#dirtyPages.keys()]) {
-        if (p >= newPages) this.#dirtyPages.delete(p)
+        if (p >= newPages) {
+          this.#dirtyPages.delete(p)
+          this.#prepared.delete(p)
+        }
       }
       this.#baseLivePages = Math.min(this.#baseLivePages, newPages)
     }
@@ -694,6 +737,7 @@ export class MerklePageFile {
       this.#baseByteLength = 0
       this.#baseLivePages = 0
       this.#dirtyPages.clear()
+    this.#prepared.clear()
       this.#cleanPageCache.clear()
       this.#mutated = false
       return root
@@ -727,7 +771,8 @@ export class MerklePageFile {
       if (pageIdx >= pageCount || pageBytes === null || isZeroPage(pageBytes)) {
         dirtyLeaves.set(pageIdx, null)
       } else {
-        dirtyLeaves.set(pageIdx, this.#cas.putSync(pageBytes, [], this.#writePartition))
+        const prepared = this.#prepared.get(pageIdx)
+        dirtyLeaves.set(pageIdx, prepared === undefined ? this.#cas.putSync(pageBytes, [], this.#writePartition) : this.#cas.putPreparedSync(prepared, this.#writePartition))
       }
     }
 
@@ -797,6 +842,7 @@ export class MerklePageFile {
     this.#baseByteLength = this.#byteLength
     this.#baseLivePages = pageCount
     this.#dirtyPages.clear()
+    this.#prepared.clear()
     this.#cleanPageCache.clear()
     this.#mutated = false
     return nextRoot
@@ -1194,6 +1240,11 @@ export function createScopedCas(
     },
     putSync(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = options.writePartition ?? 'private'): string {
       return baseCas.putSync(bytes, links, assertWritePartition(partition))
+    },
+    putPreparedSync(prepared: PreparedCasNode, partition: CasPartition = options.writePartition ?? 'private'): string {
+      const part = assertWritePartition(partition)
+      // A store that only counts what is put (`pages-bridge.ts`) knows no prepared nodes
+      return baseCas.putPreparedSync !== undefined ? baseCas.putPreparedSync(prepared, part) : baseCas.putSync(preparedCasBytes(prepared), [], part)
     },
     async put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = options.writePartition ?? 'private'): Promise<string> {
       return baseCas.put(bytes, links, assertWritePartition(partition))
