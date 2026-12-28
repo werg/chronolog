@@ -1092,9 +1092,19 @@ fn find_heights(source: &Source) -> Result<Vec<u32>, Rejected> {
 
 // --- Function emitter (port of emitFunction, rangeCheck, resumesWithin, pausingCode) ---
 
+/// Where a function of the source is in the module being emitted. Not a table of all functions: one is asked for each function,
+/// and a program may have hundreds of thousands.
+#[derive(Clone, Copy)]
+enum Functions<'a> {
+    /// Each one, those after the imports moved by the imports that were added.
+    Shifted { imported: u32, added: u32 },
+    /// Those that a resume module calls; it names no other.
+    Called(&'a BTreeMap<u32, u32>),
+}
+
 struct Names<'a> {
     types: &'a mut Types,
-    fn_map: Vec<u32>,
+    functions: Functions<'a>,
     global_shift_from: Option<usize>,
     global_map: Option<BTreeMap<usize, u32>>,
     stop: u32,
@@ -1119,7 +1129,16 @@ struct Names<'a> {
 
 impl Names<'_> {
     fn fn_idx(&self, index: u32) -> u32 {
-        self.fn_map[index as usize]
+        match self.functions {
+            Functions::Shifted { imported, added } => {
+                if index < imported {
+                    index
+                } else {
+                    index + added
+                }
+            }
+            Functions::Called(map) => map.get(&index).copied().unwrap_or(0),
+        }
     }
     fn global_idx(&self, index: usize) -> u32 {
         if let Some(ref map) = self.global_map {
@@ -2634,18 +2653,13 @@ impl PausingCode {
         let asked = self.asked();
         let asked_len = asked.len() as u32;
         let shift = imported + asked_len;
-        let total = imported as usize + self.source.bodies.len();
         let bodies_end = shift + self.source.bodies.len() as u32;
         let side = self.source.linking == LinkingMode::Side;
         let [fuel, depth, grow, slice, frames_end, limit, deepest, base] = self.own_global_indices();
         let signal_pos = asked.iter().position(|&x| x == "signal").map_or(0, |p| imported + p as u32);
-        let mut fn_map = Vec::with_capacity(total + 2);
-        for i in 0..total as u32 {
-            fn_map.push(if i < imported { i } else { i + asked_len });
-        }
         Names {
             types,
-            fn_map,
+            functions: Functions::Shifted { imported, added: asked_len },
             global_shift_from: if side { Some(self.source.imported_globals.len()) } else { None },
             global_map: None,
             stop: bodies_end,
@@ -3542,13 +3556,11 @@ impl PausingCode {
         }
         let first = (called.len() + ours.len()) as u32;
         let stop = hosts.len() as u32;
-        let total_fns = imported as usize + self.source.bodies.len() + 4;
-        let mut fn_map = vec![0u32; total_fns];
-        for (i, &c) in called.iter().enumerate() {
-            if (c as usize) < fn_map.len() {
-                fn_map[c as usize] = if (i as u32) < stop { i as u32 } else { (i + ours.len()) as u32 };
-            }
-        }
+        let places: BTreeMap<u32, u32> = called
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, if (i as u32) < stop { i as u32 } else { (i + ours.len()) as u32 }))
+            .collect();
         let kept_globals: Vec<u32> = used_globals.into_iter().collect();
         let mut g_map: BTreeMap<usize, u32> = BTreeMap::new();
         for (i, &g) in kept_globals.iter().enumerate() {
@@ -3566,7 +3578,7 @@ impl PausingCode {
             let plan = self.plan_of(num, PageKnowledge::Resumed)?;
             let mut names = Names {
                 types: &mut types,
-                fn_map: fn_map.clone(),
+                functions: Functions::Called(&places),
                 global_shift_from: None,
                 global_map: Some(g_map.clone()),
                 stop,
