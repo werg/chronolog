@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking:** a host request is signed by its SHA-256 (`chronolog/host-request/v5`), so hosts and clients move together. A large upload
+  was run through ML-DSA's SHAKE in JavaScript at both ends: a 32 MB request took 250 ms to sign and as long to verify, now 45 ms.
+
 ### On-log modules
 
 ## [0.13.2] - 2026-12-28
