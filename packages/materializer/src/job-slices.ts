@@ -409,7 +409,8 @@ export async function putJobState(cas: ContentAddressedStore, job: SlicedJob, st
       }
       linkRoot = await putLinkRoot(cas, h.link.state, h.link.moduleGlobals, sideRefs, sideCommitments, partition)
     }
-    const hasExt = h.cwd !== '/' || h.cwdName !== undefined || h.umask !== 0o022 || h.nonblock.length > 0 || h.cloexec.length > 0 || h.signals !== undefined || h.mappings.length > 0
+    // As the runtime writes it: with the first four descriptors listed, what a process has beside them is said too
+    const hasExt = h.openFds.some(f => f.fd >= 0 && f.fd <= 3) || h.cwd !== '/' || h.cwdName !== undefined || h.umask !== 0o022 || h.nonblock.length > 0 || h.cloexec.length > 0 || h.signals !== undefined || h.mappings.length > 0
     const ext = hasExt ? {
       handles: [],
       mappings: h.mappings,
@@ -438,8 +439,7 @@ export async function putJobState(cas: ContentAddressedStore, job: SlicedJob, st
         ...(Object.keys(h.times).length > 0 ? { times: h.times } : {}),
         ...(h.changedNs !== undefined ? { changedNs: h.changedNs } : {}),
         ...(h.openFds.length > 0 ? { openFds: [...h.openFds] } : {}),
-        ...(ext !== undefined ? { ext } : {}),
-        ...(h.aliases.length > 0 ? { aliases: [...h.aliases] } : {}),
+        ...(ext !== undefined ? { ext, aliases: [...h.aliases] } : h.aliases.length > 0 ? { aliases: [...h.aliases] } : {}),
         ...(h.nextFd > 0 ? { nextFd: h.nextFd } : {}),
         ...(h.terminal !== undefined ? { terminal: h.terminal } : {}),
         ...(h.stdinNonblock ? { stdinNonblock: true as const } : {}),
