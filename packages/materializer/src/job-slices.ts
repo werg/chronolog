@@ -434,6 +434,7 @@ export async function putJobState(cas: ContentAddressedStore, job: SlicedJob, st
         ...(h.flushedPaths.length > 0 ? { flushedPaths: [...h.flushedPaths] } : {}),
         ...(Object.keys(h.modes).length > 0 ? { modes: h.modes } : {}),
         ...(Object.keys(h.inodes).length > 0 ? { inodes: h.inodes } : {}),
+        ...(h.inodesChosen > 0 ? { inodesChosen: h.inodesChosen } : {}),
         ...(Object.keys(h.times).length > 0 ? { times: h.times } : {}),
         ...(h.changedNs !== undefined ? { changedNs: h.changedNs } : {}),
         ...(h.openFds.length > 0 ? { openFds: [...h.openFds] } : {}),

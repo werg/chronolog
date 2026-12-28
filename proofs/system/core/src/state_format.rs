@@ -175,6 +175,8 @@ pub struct HostProcessState {
     pub symlinks: Vec<(String, String)>,
     /// The inodes that the job chose for what it made on the drive, by path: a program may have seen one, so it stays.
     pub inodes: Vec<(String, u64)>,
+    /// How many inodes the job has chosen: the next one is another, in whichever slice it is chosen.
+    pub inodes_chosen: u64,
     pub tmp_root: Option<Digest>,
     pub locks: Vec<(u32, bool)>,
     // Time & chance
@@ -211,6 +213,7 @@ impl Default for HostProcessState {
             times: Vec::new(),
             symlinks: Vec::new(),
             inodes: Vec::new(),
+            inodes_chosen: 0,
             tmp_root: None,
             locks: Vec::new(),
             changed_ns: None,
@@ -474,6 +477,7 @@ impl HostProcessState {
         for (p, target) in &self.symlinks { w.str(p); w.str(target); }
         w.u32(u32::try_from(self.inodes.len()).expect("inodes len"));
         for (p, ino) in &self.inodes { w.str(p); w.u64(*ino); }
+        w.u64(self.inodes_chosen);
         w.opt_digest(&self.tmp_root);
         w.u32(u32::try_from(self.locks.len()).expect("locks len"));
         for &(fd, excl) in &self.locks { w.u32(fd); w.bool(excl); }
@@ -625,6 +629,7 @@ impl HostProcessState {
         let n_inodes = r.u32()? as usize;
         let mut inodes = Vec::with_capacity(n_inodes.min(4096));
         for _ in 0..n_inodes { inodes.push((r.str()?, r.u64()?)); }
+        let inodes_chosen = r.u64()?;
         let tmp_root = r.opt_digest()?;
         let n_locks = r.u32()? as usize;
         let mut locks = Vec::with_capacity(n_locks.min(1024));
@@ -665,7 +670,7 @@ impl HostProcessState {
         Ok(Self {
             unread, written, stdin_nonblock, terminal, link, cwd, cwd_name, umask, next_fd,
             aliases, nonblock, cloexec, open_fds, overlay_files, deleted_paths, overlay_dirs,
-            flushed_paths, modes, times, symlinks, inodes, tmp_root, locks, changed_ns, rng_counter,
+            flushed_paths, modes, times, symlinks, inodes, inodes_chosen, tmp_root, locks, changed_ns, rng_counter,
             poll_since, signals, mappings,
         })
     }
@@ -819,6 +824,7 @@ mod tests {
                 times: alloc::vec![("/data.bin".to_string(), 1_700_000_000_000_000_000)],
                 symlinks: alloc::vec![("/link".to_string(), "/data.bin".to_string())],
                 inodes: alloc::vec![("/data.bin".to_string(), 0x1_2345_6789_abcd)],
+                inodes_chosen: 2,
                 tmp_root: Some([0x55; 32]),
                 locks: alloc::vec![(5, true)],
                 changed_ns: Some(1_700_000_000_000_000_000),

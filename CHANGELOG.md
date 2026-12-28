@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Two files that a job makes on the drive in different steps under one operation id no longer get the same inode. The checkpoint says how many the job has chosen (`wasiState.inodesChosen`).
+- **Breaking: the state of a job's step that is proved has that count** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)), so states and their slice proofs from before no longer match.
+
 ### On-log modules
 
 ## [0.13.0] - 2026-12-28

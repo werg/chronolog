@@ -180,7 +180,7 @@ it('a chain goes on by proved slices without running anything, all of them or no
 }, 120_000)
 
 it('a job that made files on the drive has its states, with the inodes that it saw', async () => {
-  const { cas, job, told, checkpoints, out } = await ran(1, '', driven())
+  const { cas, descriptor, job, told, checkpoints, out } = await ran(1, '', driven())
   expect(out).toMatchObject({ exitCode: 3 })
   expect(checkpoints.length).toBeGreaterThan(2)
   const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -194,6 +194,17 @@ it('a job that made files on the drive has its states, with the inodes that it s
   expect(Object.keys(decodeHostProcessState(state!.hostState!).inodes).sort()).toEqual(['/new', '/two'])
   const said = told.map(t => decodeUtf8(t.stdout)).join('').trim().split(' ')
   expect(said.slice(0, 3), 'a file keeps its inode from slice to slice').toEqual([said[0], said[0], said[0]])
+  // The second file's inode is chosen in a later slice than the first's, under the job's one intent
+  expect(said[3], 'two files made in different slices are two files').not.toBe(said[0])
+  // How many were chosen is a count, and the runtime goes on from no checkpoint that has something else there
+  const saved = (await cas.get(parseCasRef(checkpoints.at(-1)!), 'public'))!, node = JSON.parse(decodeUtf8(saved.bytes)) as Record<string, unknown> & { wasiState: { inodesChosen: number } }
+  expect(node.wasiState.inodesChosen).toBeGreaterThan(1)
+  const resumed = async (inodesChosen: unknown) => {
+    const at = casRef(await cas.put(utf8(JSON.stringify({ ...node, wasiState: { ...node.wasiState, inodesChosen } })), saved.links, 'public'))
+    return (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', quantumFuel: QUANTUM, save: true, checkpointRoot: at } } })).output
+  }
+  expect(await resumed(node.wasiState.inodesChosen)).not.toHaveProperty('rejected')
+  for (const bad of [-1, 0.5, '2']) expect(await resumed(bad)).toMatchObject({ rejected: 'wasi:invalid_checkpoint' })
 }, 120_000)
 
 /** A device that has what it was asked to run and nothing else. What it lacks it asks of `from`, which stands for the log, by name. */

@@ -408,7 +408,7 @@ pub struct Vfs {
     /// before the drive has the file, and a file keeps its inode: it is part of the state that a slice leaves.
     pub(crate) intent_id: String,
     pub(crate) inodes: BTreeMap<String, i64>,
-    inodes_chosen: u64,
+    pub(crate) inodes_chosen: u64,
     /// When `Some`, `/tmp` allocates inodes independently from this counter (starting at `1 << 30` in sliced/quantum jobs to match `ProcTmp`).
     pub tmp_next_ino: Option<i64>,
     // A drive rename of a directory, or of a file the drive holds as the phase begins, moves it by
