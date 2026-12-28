@@ -12,7 +12,8 @@ function proofBlobTree(bytes: Uint8Array, links: readonly string[], maxBytes: nu
   })
   if (!(value instanceof Map) || value.size !== 3 || value.get('format') !== 'chronolog-blob/v1') throw new Error('PROOF_DAG_INVALID')
   const size: unknown = value.get('bytes'), children: unknown = value.get('children')
-  if (typeof size !== 'bigint' || size < 0n || size > BigInt(maxBytes) || !Array.isArray(children) || children.length === 0 || children.length > 64) throw new Error('PROOF_DAG_INVALID')
+  if (typeof size !== 'bigint' || size < 0n || !Array.isArray(children) || children.length === 0 || children.length > 64) throw new Error('PROOF_DAG_INVALID')
+  if (size > BigInt(maxBytes)) throw new Error('PROOF_BYTES_INVALID')
   const rows = children.map(child => {
     if (!Array.isArray(child) || child.length !== 2 || typeof child[0] !== 'string' || !/^[0-9a-f]{64}$/.test(child[0]) ||
         typeof child[1] !== 'bigint' || child[1] < 0n || child[1] > size) throw new Error('PROOF_DAG_INVALID')
