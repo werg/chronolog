@@ -9,7 +9,7 @@ import { createLog, createLogIdentity, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import type { RelayedSignal } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
-import { isTagMail, ONE_TAG, openTagMail, packTagMail, sortTagMail, TagMailer, type TagMail } from './tag-mail.js'
+import { decodeTagMail, encodeTagMail, isTagMail, ONE_TAG, openTagMail, packTagMail, sortTagMail, TagMailer, type TagMail } from './tag-mail.js'
 
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
@@ -49,9 +49,7 @@ it('gives each its own part of what the relay carries, and takes a frame only by
   expect(frames.map(f => f.length > 3_309)).toEqual([true, false, false])
   await expect(service.relaySignalFrame(logId, frames[2]!)).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')
   // Nobody else goes on in its name: the step has to hash back
-  const forged = frames[2]!.slice(), step = forged.findIndex((_, i) => i > 100 && forged[i] === 0x02 && forged[i + 1] === 0x58)
-  expect(step).toBeGreaterThan(0)
-  forged[step] = 0x03
+  const last = decodeTagMail(logId, frames[2]!), forged = encodeTagMail(logId, { ...last, step: last.step + 1 })
   await expect(service.relaySignalFrame(logId, forged)).rejects.toThrow('SIGNAL_REQUEST_INVALID')
   // A service that forgot the chain gets another one
   const again = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
