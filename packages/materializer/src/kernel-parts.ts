@@ -2,7 +2,7 @@
  * What the process kernel keeps for eventfd, signalfd and epoll, and the texts of `/proc`. The rules are in `rust/kernel-parts`, for every host
  * and for proofs; this is how the hosts here call them. Errors are WASI's errnos, as numbers above 0. What each call costs stands with it there.
  */
-import { compileWasmSync, instantiateWasm, unpack } from '@chronolog/canonical'
+import { compileWasmSync, instantiateShipped, unpack } from '@chronolog/canonical'
 import { KERNEL_PARTS_WASM } from './kernel-parts-wasm.js'
 
 interface Exports {
@@ -111,7 +111,7 @@ const KINDS = ['directory', 'link', 'file'] as const
 
 /** The parts of one job's kernel: its epolls are in here. */
 export class KernelParts {
-  readonly #calls = instantiateWasm(compiled ??= compileWasmSync(unpack(KERNEL_PARTS_WASM), 'kernel-parts')).exports as unknown as Exports
+  readonly #calls = instantiateShipped(compiled ??= compileWasmSync(unpack(KERNEL_PARTS_WASM), 'kernel-parts'), 'kernel-parts').exports as unknown as Exports
   #room = 0
   #at = 0
   /** What the last epoll that was looked at has to know, until entries come or go. */

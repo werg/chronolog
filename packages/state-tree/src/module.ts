@@ -2,7 +2,7 @@
  * The state tree's WebAssembly module (rust/core/tree-wasm): how calls get in and answers out. Two builds share it. `tree.wasm` has everything;
  * `tree-check.wasm` only opens witnesses and reads them, for a reader that keeps no state.
  */
-import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm, unpack, unpackAhead, type PackedBytes } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, HostFaultError, instantiateShipped, unpack, unpackAhead, type PackedBytes } from '@chronolog/canonical'
 import { Bytes, decodePlain, type Path, type Plain } from './value.js'
 
 /** What a state has at a path. Digests are 32 bytes. */
@@ -66,7 +66,7 @@ export class TreeModule<E extends CheckExports = CheckExports> {
   #lost = false
   /** All of its memory. Once that has grown this has no bytes any more. */
   #view = new Uint8Array(0)
-  constructor(module: WebAssembly.Module) { this.#exports = instantiateWasm(module).exports as unknown as E }
+  constructor(module: WebAssembly.Module) { this.#exports = instantiateShipped(module, 'state tree').exports as unknown as E }
 
   /** Whether the module broke off in the middle of a call. Then nobody knows what its memory holds, and all its trees are gone. */
   get lost(): boolean { return this.#lost }

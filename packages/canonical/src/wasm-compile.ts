@@ -17,6 +17,7 @@
  * were compiled, so nothing here changes an outcome, a fuel count or a receipt.
  */
 import { bytesToHex } from './bytes.js'
+import { HostFaultError } from './host-fault.js'
 import { perfCount } from './perf.js'
 import { sha256Sync } from './sync-hash.js'
 
@@ -228,6 +229,14 @@ export function compileWasmSync(bytes: Uint8Array, site: string): WebAssembly.Mo
 export function instantiateWasm(module: WebAssembly.Module, imports: WebAssembly.Imports = {}): WebAssembly.Instance {
   wasmCompileCounters.instantiations++
   return new WebAssembly.Instance(module, imports)
+}
+
+/**
+ * `instantiateWasm` for a module that this library ships. Nothing that a caller passes in can make it fail, so what fails
+ * is the device (`HostFaultError`), whenever its first use comes.
+ */
+export function instantiateShipped(module: WebAssembly.Module, name: string): WebAssembly.Instance {
+  try { return instantiateWasm(module) } catch (cause) { throw new HostFaultError(`${name}: the engine could not instantiate it`, { cause }) }
 }
 
 /** `instantiateWasm` through `WebAssembly.instantiate` (for hosts that expect a promise). */
