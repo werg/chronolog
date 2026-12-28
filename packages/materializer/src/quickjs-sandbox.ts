@@ -2408,15 +2408,18 @@ export class QuickJsSandbox {
                 }
                 return true
               }
-              const files: Array<readonly [string, string, number, number | undefined, string | undefined]> = []
+              const files: Array<readonly [string, string, number, number | undefined, string | undefined, number | undefined]> = []
               let previous: string | null = null
               const relSet = new Set<string>()
               for (const item of parsedList.files) {
-                if (!Array.isArray(item) || item.length < 3 || item.length > 5) {
+                if (!Array.isArray(item) || item.length < 3 || item.length > 6) {
                   return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
                 }
-                const [rel, blobRef, size, mode, mtimeNs] = item as [unknown, unknown, unknown, unknown, unknown]
-                if ((item.length > 3 && !Number.isSafeInteger(mode)) || (item.length > 4 && (typeof mtimeNs !== 'string' || !/^(?:0|[1-9][0-9]{0,18})$/u.test(mtimeNs)))) {
+                // What is left out before another one is null; the last is never
+                const [rel, blobRef, size, ...more] = item as unknown[]
+                if (more.at(-1) === null) return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+                const [mode, mtimeNs, ino] = more.map(value => value ?? undefined)
+                if ((mode !== undefined && !Number.isSafeInteger(mode)) || (ino !== undefined && !(Number.isSafeInteger(ino) && (ino as number) > 1)) || (mtimeNs !== undefined && (typeof mtimeNs !== 'string' || !/^(?:0|[1-9][0-9]{0,18})$/u.test(mtimeNs)))) {
                   return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
                 }
                 if (typeof rel !== 'string' || !isNormRel(rel)) {
@@ -2435,7 +2438,7 @@ export class QuickJsSandbox {
                 }
                 relSet.add(rel)
                 previous = rel
-                files.push([rel, blobRef, size, mode as number | undefined, mtimeNs as string | undefined])
+                files.push([rel, blobRef, size, mode as number | undefined, mtimeNs, ino as number | undefined])
               }
               // A file the list does not link never came with it
               try { list.check(files.map(([, ref]) => parseCasRef(ref))) } catch { return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' })) }
@@ -2551,7 +2554,7 @@ export class QuickJsSandbox {
               }
 
               dirAt(basePath)
-              for (const [rel, blobRef, size, mode, mtimeNs] of files) {
+              for (const [rel, blobRef, size, mode, mtimeNs, ino] of files) {
                 const target = pathPrefix + rel
                 let existing = getEntry(target)
                 if (existing !== null && existing.kind === 'dir') {
@@ -2577,7 +2580,7 @@ export class QuickJsSandbox {
                   key: utf8(target),
                   value: utf8(JSON.stringify({
                     kind: 'file',
-                    ino: existing !== null && typeof existing.ino === 'number' ? existing.ino : nextIno++,
+                    ino: ino ?? (existing !== null && typeof existing.ino === 'number' ? existing.ino : nextIno++),
                     path: target,
                     ref: blobRef,
                     pageRoot: null,

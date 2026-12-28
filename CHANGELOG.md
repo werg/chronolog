@@ -65,6 +65,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - A long-running program's new descriptor gets the lowest free number, as in a one-shot run: `close(0)` and `open` give 0.
 - A checkpoint with impossible sockets, terminals, watches or epolls is refused (`wasi:invalid_checkpoint`), where its step ended with an error of the runtime.
 - **A connection can break off**: a last close with something unread, or after `sock_shutdown(fd, 4)`, is `CONNRESET` for the other side, as on Linux. It was the end of what is sent, so a cut answer looked whole.
+- **What a job makes on the drive has an inode of its own at once, and keeps it** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md)). All new files of a step had the inode 10, and another one once the drive had them: a program that asks whether two names are one file
+  (`cp`, Bun's `copyFile`, `find`) took them for one, and one that asks whether its file is still there (SQLite) didn't find it. The step chooses the inode when a program asks for it, and `writeFile`, `mkdir`, `symlink` and the rows of a `writeTree` carry it (`ino`, else refused with `vfs:invalid_inode`).
+  A file renamed over another keeps its own. `chronolog/vfs` is release 11, and `chronolog:prolly` has another id.
 - **`poll_oneoff` says that a stream hangs up only where nothing goes either way any more**, as Linux and an epoll do. It said so as soon as the other side had shut its own way down. A stream socket without a connection hangs up too, with `NOTCONN`.
 - The proof of a run with a program that calls `shutdown` and then ends can be made. The prover stopped with an error.
 - **Reads and writes at a position are Linux's in every kind of run**: `/dev/null` and its like take them (they were `BADF`), and a pipe is `SPIPE` in a one-shot run too.

@@ -37,8 +37,15 @@ export const DRIVE_FILE_LIST_FORMAT = 'chronolog-file-list/v1'
 /** The most files one `writeTree` list holds. */
 export const DRIVE_FILE_LIST_MAX_FILES = 65_536
 
-/** A file of a `writeTree`: its path, blob and size, then its mode where that is not 0o644, and its modification time where that is not the operation's. */
-export type DriveTreeFile = readonly [path: string, ref: string, size: number, mode?: number, mtimeNs?: string]
+/**
+ * A file of a `writeTree`: its path, blob and size, then its mode where that is not 0o644, its modification time where that is not the
+ * operation's, and its inode where the run chose one. What is left out before another one is null.
+ */
+export type DriveTreeFile = readonly [path: string, ref: string, size: number, mode?: number | null, mtimeNs?: string | null, ino?: number]
+export function driveTreeFile(path: string, ref: string, size: number, mode?: number, mtimeNs?: string, ino?: number): DriveTreeFile {
+  if (ino !== undefined) return [path, ref, size, mode ?? null, mtimeNs ?? null, ino]
+  return mtimeNs !== undefined ? [path, ref, size, mode ?? null, mtimeNs] : mode !== undefined && mode !== 0o644 ? [path, ref, size, mode] : [path, ref, size]
+}
 
 /** A `chronolog-file-list/v1` blob: `files` sorted by path (as JS compares strings), as ASCII JSON. */
 export function driveFileList(files: readonly DriveTreeFile[]): Uint8Array {
@@ -70,33 +77,34 @@ export function keepContent(contents: StagedContent[], { content }: StagedFile):
  * deepest directory above them all, so a run that writes a thousand files stages one command; a lone
  * file as `writeFile { casRef }`. A `writeTree` carries the time of a file that has its own (`treeTimed`);
  * for a file of any other command that is left to the caller.
- * With `inlineBytes` 0 every file goes by reference.
+ * With `inlineBytes` 0 every file goes by reference. `inodes` has those the run chose, by path.
  * A file stored in pages goes as them, holes and all (`writeFile { pageRoot }`).
  */
 export function stageDriveFiles(
   contents: readonly (readonly [path: string, content: PagedFile, mode: number, mtimeNs?: string | undefined])[], scopes: readonly string[] | undefined, blobs: StagedContent[], inlineBytes = DRIVE_INLINE_WRITE_BYTES,
+  inodes: ReadonlyMap<string, number> = new Map(),
 ): { readonly trees: DriveTree[]; readonly writes: DriveCommand[] } {
   const writes: DriveCommand[] = []
   const groups = new Map<string, DriveTreeFile[]>()
   let inline = 0
   if (contents.length > DRIVE_INLINE_WRITE_FILES) inlineBytes = 0
   for (const [path, content, mode, mtimeNs] of contents) {
-    const size = content.byteLength
+    const size = content.byteLength, ino = inodes.get(path), numbered = ino === undefined ? {} : { ino }
     if (inlineBytes > 0 && inline + size <= inlineBytes) {
       inline += size
-      writes.push({ command: 'writeFile', arguments: { path, base64: bytesToBase64(content.bytes()), mode } })
+      writes.push({ command: 'writeFile', arguments: { path, base64: bytesToBase64(content.bytes()), mode, ...numbered } })
       continue
     }
     const staged = content.staged()
     keepContent(blobs, staged)
     if (staged.pages) {
-      writes.push({ command: 'writeFile', arguments: { path, pageRoot: staged.ref, mode } })
+      writes.push({ command: 'writeFile', arguments: { path, pageRoot: staged.ref, mode, ...numbered } })
       continue
     }
     const scope = scopes?.filter(r => r !== '/' && path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
     const key = scope ?? '/'
     const group = groups.get(key)
-    const file: DriveTreeFile = mtimeNs !== undefined ? [path, staged.ref, size, mode, mtimeNs] : mode !== 0o644 ? [path, staged.ref, size, mode] : [path, staged.ref, size]
+    const file = driveTreeFile(path, staged.ref, size, mode, mtimeNs, ino)
     if (group === undefined) groups.set(key, [file])
     else group.push(file)
   }
@@ -105,7 +113,7 @@ export function stageDriveFiles(
     let dir = group[0]![0].slice(0, group[0]![0].lastIndexOf('/'))
     for (const [p] of group) while (dir !== '' && !p.startsWith(dir + '/')) dir = dir.slice(0, dir.lastIndexOf('/'))
     if (group.length === 1) {
-      for (const [path, ref, , mode = 0o644] of group) writes.push({ command: 'writeFile', arguments: { path, casRef: ref, mode } })
+      for (const [path, ref, , mode, , ino] of group) writes.push({ command: 'writeFile', arguments: { path, casRef: ref, mode: mode ?? 0o644, ...(ino === undefined ? {} : { ino }) } })
     } else {
       trees.push({ path: dir || '/', files: group.map(([p, ...file]) => [p.slice(dir.length + 1), ...file]) })
     }
@@ -252,7 +260,7 @@ export function timeCommands(times: ReadonlyMap<string, string>, scopes: readonl
 
 /** The files whose times their `writeTree` of `trees` carries. */
 export function treeTimed(trees: readonly DriveTree[]): Set<string> {
-  return new Set(trees.flatMap(({ path, files }) => files.filter(file => file[4] !== undefined).map(([p]) => path === '/' ? `/${p}` : `${path}/${p}`)))
+  return new Set(trees.flatMap(({ path, files }) => files.filter(file => typeof file[4] === 'string').map(([p]) => path === '/' ? `/${p}` : `${path}/${p}`)))
 }
 
 /**
@@ -298,8 +306,8 @@ export function driveTreeCommands(trees: readonly DriveTree[], blobs: StagedCont
   const cmds: DriveCommand[] = []
   for (const tree of trees) {
     const sorted = [...tree.files].sort(byFirst)
-    // A file's share of the list: its path, escaped at worst, and its ref and size.
-    const cost = (i: number): number => sorted[i]![0].length * 6 + 120
+    // A file's share of the list: its path, escaped at worst, and its ref, size and inode.
+    const cost = (i: number): number => sorted[i]![0].length * 6 + 140
     for (let start = 0; start < sorted.length;) {
       let end = start + 1, bytes = cost(start)
       while (end < sorted.length && end - start < DRIVE_FILE_LIST_MAX_FILES && bytes + cost(end) <= MAX_DRIVE_FILE_LIST_BYTES) bytes += cost(end++)
