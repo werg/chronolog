@@ -25,7 +25,8 @@ const PAGE = 65_536
 /** What stands before the names that the program gives (`BatchBindingConfig.below`). */
 const prefixOf = (config: unknown): string => { const below = (config as Partial<BatchBindingConfig> | null | undefined)?.below; return typeof below === 'string' ? `${below}/` : '' }
 function configOf({ config }: BindRegister): { readonly program: Uint8Array; readonly limits: BatchLimits } | null {
-  const { program, limits, below } = (config ?? {}) as Partial<BatchBindingConfig>
+  const { program, limits, below, names = [] } = (config ?? {}) as Partial<BatchBindingConfig>
+  if (!Array.isArray(names) || !names.every(name => typeof name === 'string' && MODULE.test(name))) return null
   if (below !== undefined && (typeof below !== 'string' || !isTopicName(below) || isTemplate(below))) return null
   if (typeof program !== 'string' || !/^(?:[0-9a-f]{2})*$/u.test(program) || limits === null || typeof limits !== 'object') return null
   const { maxGuard, memoryBytes, judgeFuel } = limits, whole = (n: unknown, most: number): boolean => Number.isSafeInteger(n) && (n as number) > 0 && (n as number) <= most
@@ -76,11 +77,11 @@ export class BatchModules {
 
   constructor(cas: ContentAddressedStore, access: BatchAccess) { this.#cas = cas; this.access = access }
 
-  /** The file with this hash, or null: this content is no file of a size that is allowed, on any device. What this one lacks says nothing about that, and whoever asked waits for it (`detail`: what that is, for people). */
-  async blob(hash: string, detail?: string): Promise<Uint8Array | null> {
+  /** The file with this hash, for a program of `domain`, or null: this content is no file of a size that is allowed, on any device. What this one lacks says nothing about that, and whoever asked waits for it (`detail`: what that is, for people). */
+  async blob(domain: string, hash: string, detail?: string): Promise<Uint8Array | null> {
     const asked = new Set<string>()
     for (let lacks = hash;;) {
-      try { await this.access.content(lacks) } catch (cause) { throw cause instanceof FoldInterruptedError ? cause : waitsFor(lacks, cause, detail) }
+      try { await this.access.content(domain, lacks) } catch (cause) { throw cause instanceof FoldInterruptedError ? cause : waitsFor(lacks, cause, detail) }
       asked.add(lacks)
       try {
         const bytes = await readBlobDag(this.#cas, hash, 'any', { canonical: true, maxBytes: MAX_CONTENT_BYTES })
@@ -96,12 +97,12 @@ export class BatchModules {
   }
 
   /** The program with this content, or null: it is none that can run, on any device. */
-  load(hash: string, limits: BatchLimits): Promise<BatchProgram | null> {
+  load(domain: string, hash: string, limits: BatchLimits): Promise<BatchProgram | null> {
     const key = `${hash} ${limits.maxGuard} ${limits.memoryBytes} ${limits.judgeFuel}`
     let made = this.#compiled.get(key)
     if (made === undefined) {
       made = (async () => {
-        const [{ loadBatchProgram, BatchProgramError }, bytes] = await Promise.all([batchHost(), this.blob(hash)])
+        const [{ loadBatchProgram, BatchProgramError }, bytes] = await Promise.all([batchHost(), this.blob(domain, hash)])
         const program = bytes === null ? null : await loadBatchProgram(hash, bytes, limits).catch((error: unknown) => { if (error instanceof BatchProgramError) return null; throw error })
         this.#ready.set(key, program)
         return program
@@ -180,7 +181,7 @@ export class BatchBinding implements BatchDomainProgram {
     if (this.#ready !== undefined) return
     await (this.#readying ??= (async () => {
       const config = configOf(this.binding), module = MODULE.exec(this.binding.module)?.[1]
-      const [host, program, creator] = await Promise.all([batchHost(), config === null || module === undefined ? null : this.#modules.load(module, config.limits), this.#access.creator()])
+      const [host, program, creator] = await Promise.all([batchHost(), config === null || module === undefined ? null : this.#modules.load(this.#domain, module, config.limits), this.#access.creator()])
       const place: BatchPlace = { log: hexToBytes(this.#logId), domain: this.#domain, creator }
       this.#ready = program === null ? null : { host, program, context: { config: config!.program, place } }
     })().finally(() => { this.#readying = null }))
@@ -223,7 +224,7 @@ export class BatchBinding implements BatchDomainProgram {
       await this.ready()
       const ready = this.#now(), genesis = MODULE.exec(typeof initialState === 'string' ? initialState : '')?.[1]
       if (ready === null) return { refused: 'module' }
-      const bytes = genesis === undefined ? null : await this.#modules.blob(genesis, detail)
+      const bytes = genesis === undefined ? null : await this.#modules.blob(this.#domain, genesis, detail)
       if (bytes === null) return { refused: 'initialState' }
       const { host: { BatchProgramError, BatchFaultError }, program } = ready
       const started = await this.#call(ready, call => {
@@ -479,13 +480,13 @@ export class BatchBinding implements BatchDomainProgram {
     if (ready === null || at === undefined) return ready
     const held = await this.held(at, stateOf!)
     if (held === null) throw new Error(`BATCH_NO_PROGRAM_BELOW:${at.topic}`)
-    const program = await this.#modules.load(held.program, ready.program.limits)
+    const program = await this.#modules.load(this.#domain, held.program, ready.program.limits)
     return program === null ? null : { host: ready.host, program, context: { config: held.config, place: ready.context.place, at: this.#own(at.topic) } }
   }
   /** What a program says that is to be asked below this one, for whoever writes the ask. */
   async boundBelow({ module, config, input }: { readonly module: string; readonly config: Uint8Array; readonly input: Uint8Array }): Promise<BatchBoundBelow | null> {
     await this.ready()
-    const ready = this.#now(), hash = MODULE.exec(module)?.[1], program = ready === null || hash === undefined ? null : await this.#modules.load(hash, ready.program.limits)
+    const ready = this.#now(), hash = MODULE.exec(module)?.[1], program = ready === null || hash === undefined ? null : await this.#modules.load(this.#domain, hash, ready.program.limits)
     if (ready === null || program === null) return null
     return program.needs({ config, place: ready.context.place }, input)
   }
@@ -524,7 +525,7 @@ export class BatchBinding implements BatchDomainProgram {
     if (!(error instanceof MissingContentNodesError)) throw this.#fault(error)
     const parts = (error as { readonly parts?: readonly unknown[] }).parts, hashes = [...new Set(error.nodes)]
     try {
-      if (parts === undefined || parts.length === 0) { for (const module of hashes) await this.#modules.load(module, limits); return }
+      if (parts === undefined || parts.length === 0) { for (const module of hashes) await this.#modules.load(this.#domain, module, limits); return }
       const nodes = await topics.read(hashes, places => this.#access.parts(this.#domain, places))
       hashes.forEach((hash, i) => { call.read.set(hash, nodes[i]!) })
     } catch (cause) {

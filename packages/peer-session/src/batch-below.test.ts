@@ -8,7 +8,7 @@ import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
   aboveOf, all, cbor, fact, get, key, load, MODULE, NOW, PUBLIC, set, settle, Store, topicOf,
 } from '../../materializer/src/batch-program.test-support.js'
-import { batchConfig, createLog, createLogIdentity, LogService, LogSession, putGenesis } from './index.js'
+import { admitAs, batchConfig, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, putGenesis } from './index.js'
 
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
 const ABOVE_WASM = aboveOf(WASM)
@@ -201,4 +201,31 @@ describe('programs below a batch program, in a log', () => {
     expect(bytesToHex(rowProof.branchRoot!)).toBe(bytesToHex(branch.branchRoot!))
     expect(check(rowProof.branchRoot!, rowProof.path, rowProof.witness)).toMatchObject({ found: 'value' })
   }, 60_000)
+
+  it.each([['public', 'public'], ['private', undefined]] as const)('gets a program that begins below another in a %s domain of a log that is private otherwise', async (_, readers) => {
+    const clock = { t: 1_800_000_000_000 }, now = () => clock.t, owner = createLogIdentity(), other = createLogIdentity(), team = 'a1'.repeat(32), teamKey = generateEpochKey()
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
+    const finality = { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 } as const
+    const genesis = await createLog(service, { creator: owner, finality, settings: { '/': { readers: { group: team } }, open: { order: finality, ...(readers === undefined ? {} : { readers }) } },
+      initialAuthority: admitAs(other.id, 'writer'), initialGroups: [groupEpoch(team, teamKey)] })
+    const device = async (identity: typeof owner) => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), session = new LogSession({ logId: genesis.logId, genesis, identity, host: service, modules: { cas, sandbox }, now })
+      onTestFinished(() => session.close())
+      session.setGroupKey(team, teamKey)
+      await session.bootFromHost()
+      return { cas, session }
+    }
+    const { cas, session } = await device(owner), plain = await cas.put(WASM, [], 'public'), above = await cas.put(ABOVE_WASM, [], 'public')
+    const began = await putGenesis(cas, encodeCanonicalCbor(cbor({ begins: [{ topic: 'book', program: hexToBytes(plain), config: PUBLIC.config, notice: 0n, genesis: encodeCanonicalCbor([]) }] })))
+    await session.publishContent([plain, above, began.slice('cas:sha256-'.length)])
+    expect(await session.bindTopic({ topic: ['open/top', 'open/book'], module: `cas:sha256-${above}`, interpreter: 'batch', config: batchConfig(PUBLIC.config, undefined, 'open', readers === undefined ? [`cas:sha256-${plain}`] : []), initialState: began })).toMatchObject({ ok: true })
+    clock.t += 200
+    await session.syncWithHost()
+    const { factId, provisionalOutcome } = await session.authorCommand({ topic: 'open/top', command: 'entry', input: all('top', {}) })
+    expect(provisionalOutcome?.status).toBe('accepted')
+    await session.syncWithHost()
+    const { session: second } = await device(other)
+    await second.syncWithHost()
+    expect([second.factStatus('open', factId), await second.held('open/book', clock.t)]).toMatchObject(['provisional', { program: plain, ended: false }])
+  })
 })

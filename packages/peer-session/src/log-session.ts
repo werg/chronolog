@@ -1873,7 +1873,12 @@ export class LogSession {
         epoch: (domain, atMs) => this.#states.epochOf(domain, atMs),
         keys: (domain, epoch) => this.#states.topicKeys(domain, epoch),
         declared: async (domain, ids, atMs) => (await this.#ownContent()).declared(modules.cas, domain, ids, atMs, true),
-        content: async hash => { if (await modules.cas.get(hash, 'public') === null) await this.fetchContent([hash]) },
+        content: async (domain, hash) => {
+          if (await modules.cas.get(hash, 'public') !== null) return
+          const isPublic = domainLabel(this.#specOf(domain)) === 'public'
+          if (isPublic) await this.#states.refuseForeign([hash])
+          await this.fetchContent([hash], undefined, { isPublic })
+        },
       }),
       ...(modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: modules.maxMemoryBytes } : {}),
       runs: binding => this.#runOf(binding),

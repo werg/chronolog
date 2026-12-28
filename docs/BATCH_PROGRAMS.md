@@ -170,6 +170,8 @@ await session.authorCommand({ topic: topics[0].name, command: 'entry', input: pa
 await session.query('bank/account/*', { name: 'ledger/read/1', ask })        // also queryFinal and queryAtSnapshot
 ```
 
+- **Programs that begin with it are named too**, with the last argument of `batchConfig` (`names`): the host reads neither the program's own bytes nor its genesis, and a device that starts with nothing, or a
+  service that keeps content, goes by what the log says in the clear. Whatever begins later is declared by the entry that begins it.
 - **It stands anywhere in the tree.** The program names topics from its command's bytes alone, here `account/7f…`. Its binding says below which name it stands (`below: 'bank'`, or nothing for the
   root). The log puts that name and a `/` before every name that the program gives, and takes them away from every name that it tells the program. So calls, rights and states have the topic's one name,
   `bank/account/7f…`, and the program knows nothing of `bank`. All names it is bound to have to be below it (`BATCH_GENESIS_REFUSED`), and it stays there: a new version with another `below` is refused.
