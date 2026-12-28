@@ -8,7 +8,8 @@ import { HostFaultError, QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
-import { LOG_SERVICE_METHODS, LogService, LogSession, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
+import { LOG_SERVICE_METHODS, LogSession, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const HOUR = 3_600_000
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'

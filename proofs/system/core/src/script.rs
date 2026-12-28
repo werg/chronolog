@@ -1,4 +1,4 @@
-//! A file that begins with `#!` starts another program: `script-line.ts` is the other copy of all of this.
+//! A file that begins with `#!`, and an ELF file, start another program: `script-line.ts` is the other copy of all of this.
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -9,7 +9,10 @@ const MAX_SCRIPTS: usize = 5;
 const ACCES: u32 = 2;
 const INVAL: u32 = 28;
 const LOOP: u32 = 32;
+const NOENT: u32 = 44;
 const NOEXEC: u32 = 45;
+/// The command that starts ELF files, with the arguments that glibc's takes.
+const ELF_LOADER: &str = "/bin/ld.so";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ScriptLine {
@@ -20,8 +23,16 @@ pub struct ScriptLine {
 }
 
 /// Whether a file that begins so is a script for the kernel.
-pub fn is_script(head: &[u8]) -> bool {
+fn is_script(head: &[u8]) -> bool {
     head.starts_with(b"#!")
+}
+/// Whether it is one of Linux's executables.
+fn is_elf(head: &[u8]) -> bool {
+    head.starts_with(b"\x7fELF")
+}
+/// Whether a file that begins so has another program started in its place.
+pub fn starts_another(head: &[u8]) -> bool {
+    is_script(head) || is_elf(head)
 }
 
 /// The first line of a script, of which `head` is the first `SCRIPT_HEAD` bytes: Linux's `load_script` (`fs/binfmt_script.c` of 6.8).
@@ -75,10 +86,10 @@ impl<E> From<u32> for Not<E> {
     }
 }
 
-/// What a file that is to run holds: a program, or a script by its head and what it is called by.
+/// What a file that is to run holds: a program, or one that starts another by its head and what it is called by.
 pub enum Holds<P> {
     Program(P),
-    Script { head: Vec<u8>, path: String },
+    Another { head: Vec<u8>, path: String },
 }
 
 /// Where a host looks for what a process starts.
@@ -95,19 +106,30 @@ pub trait ProgramFiles {
 /// What is wrong with a script comes before what is wrong with its interpreter, and that before their number, as on Linux.
 pub fn program_of<F: ProgramFiles>(named: &str, mut args: Vec<String>, files: &mut F) -> Result<(F::Program, Vec<String>), Not<F::Stop>> {
     let mut named = String::from(named);
-    let mut scripts = 0;
+    let (mut scripts, mut elf) = (0, false);
     loop {
         // No name at all is the directory, as Linux finds the interpreter of a file that is `#!` and no more
         if scripts > 0 && named.is_empty() {
             return Err(ACCES.into());
         }
-        let place = files.find(&named, scripts > 0)?;
+        let place = files.find(&named, scripts > 0).map_err(|not| match not {
+            // Without the command, an ELF file is one for another machine
+            Not::Found(NOENT) if elf => NOEXEC.into(),
+            not => not,
+        })?;
         if scripts > MAX_SCRIPTS {
             return Err(LOOP.into());
         }
         match files.read(place)? {
             Holds::Program(program) => return Ok((program, args)),
-            Holds::Script { head, path } => {
+            Holds::Another { head, path } if is_elf(&head) => {
+                elf = true;
+                let first = if args.is_empty() { path.clone() } else { args.remove(0) };
+                args.splice(0..0, [String::from(ELF_LOADER), String::from("--argv0"), first, path]);
+                named = String::from(ELF_LOADER);
+            }
+            Holds::Another { head, path } => {
+                elf = false;
                 let ScriptLine { interpreter, argument } = script_line(&head)?;
                 let rest = args.drain(..).skip(1).collect::<Vec<_>>();
                 args.push(interpreter.clone());

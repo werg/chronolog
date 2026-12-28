@@ -27,6 +27,8 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("sock_connect", "iii"), ("sock_shutdown", "ii"), ("sock_name", "iiiii"), ("sock_send", "iiiiiii"), ("sock_recv", "iiiiiii"), ("sock_send_fds", "iiiiiiiii"), ("sock_recv_fds", "iiiiiiiii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
         ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("proc_group", "ii"), ("setpgid", "ii"), ("tty_group", "ii"), ("tty_set_group", "ii"), ("tty_info", "ii"), ("tty_size_set", "iii"), ("tty_control", "ii"), ("path_chmod", "iiii"), ("fd_chmod", "ii"), ("path_mkfifo", "iiii"), ("fifo_opened", "i"),
         ("proc_kill", "ii"), ("sig_catch", "iiii"), ("sig_mask", "iiii"), ("sig_state", "i"), ("fd_lock", "ii"), ("fd_flags", "iii"), ("proc_chdir", "iii"), ("proc_getcwd", "iii"), ("proc_umask", "ii"),
+        ("watch_open", "ii"), ("watch_add", "iiiiii"), ("watch_remove", "ii"), ("event_open", "iii"), ("sig_open", "iiiii"),
+        ("epoll_open", "ii"), ("epoll_ctl", "iiiiii"), ("epoll_wait", "iiiIi"), ("path_hold", "iiiii"),
         ("thread_start", "i"), ("thread_exit", ""), ("thread_interrupt", "i"), ("futex_wait", "iI"), ("futex_wake", "ii"),
     ]),
 ];

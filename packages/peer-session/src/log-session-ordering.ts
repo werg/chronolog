@@ -5,7 +5,7 @@
  */
 import { hexToBytes, sameStep, templateOf, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
-import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine, type GuestStanding, type LogEntry } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine, type LogEntry, type Standing } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { AtHost } from './at-host.js'
 import { programsRoot, type AuthorityRoots } from './authority-roots.js'
@@ -145,9 +145,9 @@ export class SessionOrdering {
   readonly #appStateListeners = new Set<(domain: string) => void>()
 
   /** By what right the author of `entry` writes `topic`, by the authority's changes up to `placeMs` and those of them that hadn't run out at its date: a guest's, a member's or none. */
-  #rightOn(entry: LogEntry, topic: string, domain: string, placeMs: number): GuestStanding | 'member' | null {
-    const view = this.#s.authorityView!, t = entry.head.at!
-    return view.guest(entry, topic, domain, t, t, placeMs) ?? (view.can(entry.by, 'write', topic, t, placeMs) ? 'member' : null)
+  #rightOn(entry: LogEntry, topic: string, domain: string, placeMs: number): Standing | null {
+    const t = entry.head.at!
+    return this.#s.authorityView!.standing(entry, topic, domain, { position: t, placeMs, dateMs: t })
   }
 
   /** What an entry's author may do on each of its topics by the authority's changes up to `placeMs`: null where not all it asks, or where a topic runs nothing yet. */

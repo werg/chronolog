@@ -311,22 +311,38 @@ export class PrivateContent {
     return names
   }
 
-  /** Brings these copies with all below them here, in as few requests as that takes. */
-  async #bring(domain: string, copies: readonly string[]): Promise<void> {
+  /** Brings these copies with all below them here, in as few requests as that takes (or one bounded `maxBytes` RTT). */
+  async #bring(domain: string, copies: readonly string[], maxBytes?: number): Promise<void> {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), all = Number.MAX_SAFE_INTEGER
-    await this.#at.fetchOpen(cas, copies, true)
+    await this.#at.fetchOpen(cas, copies, true, maxBytes)
+    if (maxBytes !== undefined) {
+      const held: (CasNode & { readonly hash: string })[] = []
+      const seen = new Set<string>()
+      const queue = [...copies]
+      for (let h = queue.pop(); h !== undefined; h = queue.pop()) {
+        if (seen.has(h)) continue
+        seen.add(h)
+        const node = await cas.get(h, 'public')
+        if (node === null) continue
+        held.push({ hash: h, ...node })
+        for (const link of node.links) if (!seen.has(link)) queue.push(link)
+      }
+      if (held.length > 0) this.#states.parts(domain).put(held)
+      return
+    }
     this.#states.parts(domain).put((await cas.collectSubgraph(copies, { allowedPartition: 'public', maxNodes: all, maxBytes: all })).map(({ hash, bytes }) => ({ hash, ...decodeCasNode(bytes) })))
   }
 
   /**
    * Opens into `cas` what lies sealed for the readers of private domains: `hashes`, and with `links` all that is below them, a level with one request, or at once
-   * what is below nodes that name many of which most are lacking (a new package), so that the requests don't grow with their number. The answer is
-   * what lies in the clear: whoever sealed a node said so of what it names, and a node made here names nothing else that isn't here.
+   * what is below nodes that name many of which most are lacking (a new package), so that the requests don't grow with their number. With `maxBytes`, brings one
+   * bounded closure RTT up front and opens only what arrived locally (so a small SQLite DB loads in 1 RTT while a huge DB never over-fetches).
    */
-  async open(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<readonly string[]> {
+  async open(cas: ContentAddressedStore, hashes: readonly string[], links: boolean, maxBytes?: number): Promise<readonly string[]> {
     const open = new Set<string>(), seen = new Set<string>(), came: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[] = []
     let above = new Map<string, readonly string[]>() // copies of the level before
-    for (let level = hashes; level.length > 0;) {
+    let depth = 0
+    for (let level = hashes; level.length > 0; depth++) {
       const wanted = level.filter(hash => !seen.has(hash) && seen.add(hash)), byDomain = new Map<string, [string, string][]>(), next: string[] = []
       for (const hash of wanted) {
         const here = await cas.getRaw(hash, 'private')
@@ -338,11 +354,26 @@ export class PrivateContent {
       const over = above
       above = new Map()
       for (const [domain, asked] of byDomain) {
-        const parents = over.get(domain)
-        if (parents !== undefined && asked.length > MANY) {
-          const copies = await this.#states.here(domain, asked.map(([, at]) => at)), lacking = copies.filter(copy => copy === null).length
-          // Where that fails they are asked for one by one
-          if (lacking > MANY && lacking * 2 > copies.length) await this.#bring(domain, parents).catch(() => undefined)
+        if (maxBytes !== undefined) {
+          if (depth === 0) {
+            await this.#bring(domain, asked.map(([, at]) => at), maxBytes).catch(() => undefined)
+          } else {
+            const copies = await this.#states.here(domain, asked.map(([, at]) => at))
+            const present = asked.filter((_, i) => copies[i] !== null)
+            if (present.length === 0) continue
+            for (const node of await this.openContent(domain, present)) {
+              came.push(node)
+              if (links) next.push(...node.below.map(([link]) => link))
+            }
+            continue
+          }
+        } else {
+          const parents = over.get(domain)
+          if (parents !== undefined && asked.length > MANY) {
+            const copies = await this.#states.here(domain, asked.map(([, at]) => at)), lacking = copies.filter(copy => copy === null).length
+            // Where that fails they are asked for one by one
+            if (lacking > MANY && lacking * 2 > copies.length) await this.#bring(domain, parents).catch(() => undefined)
+          }
         }
         for (const node of await this.openContent(domain, asked)) {
           came.push(node)

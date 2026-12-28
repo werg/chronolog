@@ -12,7 +12,8 @@ import { connectLogApplication, LOG_OWNER_PROTOCOL, serveLogApplication } from '
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { decodeLogValue } from './log-wire.js'
 import { LogStoreKeys, decodeRecord, encodeRecord } from './log-session-storage.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /**
  * Two builds understand each other or say that they do not (`CHRONOLOG_PROTOCOL`): over HTTP, over the signal stream, between a tab and its Worker,
@@ -23,7 +24,7 @@ const cleanups: (() => unknown)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close() })
 
 /** What two builds have to agree on, as recorded for one number. */
-const RECORDED = { protocol: 8, digest: '5c8077bd0e04e308d97895a761cc825114e9d39bdd284b2e72d56f21efd18fd3' }
+const RECORDED = { protocol: 8, digest: '4972d5a4b7e323043b7b11d9a61412fd2954ed1f685a45ae45526fe906aad92c' }
 
 it('has another number once anything two builds must agree on is another', () => {
   const seed = new Uint8Array(32).fill(7)

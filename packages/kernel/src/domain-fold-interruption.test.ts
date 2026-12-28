@@ -1,13 +1,9 @@
+import { openRules } from './log-rules.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { entryBy } from './entry.fixture.js'
 import type { LogEntry } from './log-entry.js'
-import {
-  DomainFoldEngine, type FoldRow,
-  FoldInterruptedError,
-  ProgramRejectedError,
-  type AuthorityOracle,
-  type DomainProgram,
-} from './domain-fold.js'
+import { DomainFoldEngine, type FoldRow, FoldInterruptedError, ProgramRejectedError, type DomainProgram } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
 
 const LOG_ID = 'b'.repeat(64)
@@ -15,7 +11,7 @@ const PROG_HASH = '2'.repeat(64)
 const NODE = 'c'.repeat(64)
 const TREE = 'd'.repeat(64)
 const seed = new Uint8Array(32).fill(21)
-const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
+const oracle: LogRules = openRules({}, 10_000)
 
 /** Faults the next calls of `fault`'s kind raise; `null` folds normally. */
 let fault: 'crash' | 'missing' | 'tree' | 'nodes' | 'prolly' | null = null
@@ -47,7 +43,7 @@ function engine(): DomainFoldEngine {
 
 const fact = (n: number, parts: readonly { topic: string; command: string }[]): LogEntry => entryBy(seed, 1000 + n, { commands: parts.map(p => ({ topic: p.topic, command: p.command, input: { n } })) })
 
-const batch = (facts: readonly LogEntry[]): FoldRow[] => facts.map(entry => ({ entry, authority: oracle, authorityPosition: 0 }))
+const batch = (facts: readonly LogEntry[]): FoldRow[] => facts.map(entry => ({ entry, rules: oracle }))
 
 describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
   const facts = [
@@ -276,12 +272,12 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     }
     // Fact 1 has a whole fact's fuel, which leaves fact 2 its own: 605 + 605, then its third part
     // (budget 1000) would pass 2200 and the fact is refused whole
-    const authority: AuthorityOracle = { ...oracle, fuelBudget: () => ({ mode: 'metered', max: 1000 }) }
+    const authority: LogRules = openRules({}, 1000)
     const req = [
       fact(1, [{ topic: 'a', command: 'inc:900' }]),
       fact(2, [{ topic: 'b', command: 'inc:600' }, { topic: 'c', command: 'inc:600' }, { topic: 'b', command: 'inc:1' }]),
       fact(3, [{ topic: 'a', command: 'inc:900' }, { topic: 'c', command: 'inc:1' }]),
-    ].map(entry => ({ entry, authority, authorityPosition: 0 }))
+    ].map(entry => ({ entry, rules: authority }))
     const par = make(true), ser = make(false)
     const parRes = await par.fold(req)
     const serRes = await ser.fold(req)

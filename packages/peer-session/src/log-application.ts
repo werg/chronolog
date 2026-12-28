@@ -28,9 +28,10 @@ import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogP
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest, OutboxTarget } from '@chronolog/kernel'
-import { SOURCE_TOPICS, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
+import { SOURCE_TOPICS, isComputeRunner, type VerifierJetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, ROOT_TOPIC, type KeyHex, type Path, type PrincipalId, type Step, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
+import { preloadRights } from '@chronolog/authority/rights'
 import { preloadStateTree } from '@chronolog/state-tree'
 import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
 import { heardOf } from './authority-sources.js'
@@ -1093,8 +1094,8 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
+  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'finalityJets', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferSync', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
@@ -1146,14 +1147,12 @@ export interface OpenLogApplicationOptions {
    * `createNodeReducerHostAt(...)` for worker threads in Node.
    */
   readonly reducerHost?: ReducerHost
-  /** Optional local accelerator registry (`JetRegistry`) passed to the sandbox when no custom `sandbox` is supplied. Pass `null` to opt out of any process-wide default registry. */
-  readonly jetRegistry?: JetRegistry | null
-  /** When true, bypass all registered jets and execute canonical WebAssembly modules directly. */
-  readonly auditMode?: boolean
+  /** The registry finality verifier jets are asked from first (`LogSessionOptions.finalityJets`). */
+  readonly finalityJets?: LogSessionOptions['finalityJets']
   /**
-   * The device's heavy builtins (`chronolog:sqlite`, `chronolog:machine`), loaded when a program
+   * The device's heavy builtins (`chronolog:sqlite`), loaded when a program
    * first needs one or a hint asks (docs/PERFORMANCE.md, "Lazy builtins"). Default: the given
-   * sandbox's runtime, else `createBuiltinRuntime({ providers: [machineProvider()] })`.
+   * sandbox's runtime, else `createBuiltinRuntime()`.
    * One runtime may serve every session of a page's worker.
    */
   readonly builtins?: BuiltinRuntime
@@ -1228,6 +1227,12 @@ export interface OpenLogApplicationOptions {
    * anonymous device opening a public page so its initial cold boot uses cacheable GET.
    */
   readonly bootAuthenticated?: boolean
+  /**
+   * When `true`, skip the eager initial `#kick(0)` sync during `open()` (e.g. when the caller
+   * immediately calls `join()` on a private log so it does not fire a doomed pre-join `boot` +
+   * `standing` round-trip before `selfAdmit`).
+   */
+  readonly deferSync?: boolean
   /** The keys that came with this device's join (`LogEntered.lockboxes`), where it joined before it opened the log. */
   readonly lockboxes?: readonly GroupLockbox[]
 }
@@ -1543,8 +1548,8 @@ export class LogApplicationSession {
   #hints: LogBuiltinHints | null = null
   /**
    * The heavy builtins this session's programs load on demand, with their load state and progress
-   * (`state()`, `progress('chronolog:machine')`, `subscribe()`): "Loading the Linux machine (34 of
-   * 52 MB)" instead of a page that looks frozen.
+   * (`state()`, `progress('chronolog:sqlite')`, `subscribe()`): "Loading SQLite (1 of 2 MB)"
+   * instead of a page that looks frozen.
    */
   builtins!: BuiltinRuntime
   readonly #changeListeners = new Set<(change: LogChange) => void>()
@@ -1896,23 +1901,19 @@ export class LogApplicationSession {
     if (options.peers !== undefined) import('./log-peer-mesh.js').catch(() => undefined)
     // Loaded on open: the package's passive entries never pull in the reducer runtime.
     // bench/checks/page-size.check.ts counts these (`ON_OPEN`)
-    const [, , { LogBuiltinHints: Hints }, { machineProvider }] = await Promise.all([
+    const [, , { LogBuiltinHints: Hints }] = await Promise.all([
       import('@chronolog/materializer/reducer-host-local'),
-      Promise.all([preloadMLDSA65(), preloadStateTree()]),
+      Promise.all([preloadMLDSA65(), preloadStateTree(), preloadRights()]),
       import('./log-builtin-hints.js'),
-      import('./machine-provider.js'),
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
-      createBuiltinRuntime({ providers: [machineProvider()] })
-    const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
+      createBuiltinRuntime()
     // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
     const reducerHost = options.reducerHost ?? defaultReducerHost()
     // The one worker pool also runs compute tasks (signature checks of a catch-up) where it has workers
     const computePool = isComputeRunner(reducerHost) && reducerHost.cap > 0 ? reducerHost : null
     const sandbox = options.sandbox ?? reducerHost.sandbox({
       builtins,
-      ...(resolvedJetRegistry !== undefined ? { jetRegistry: resolvedJetRegistry } : {}),
-      ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
     })
     let hints: LogBuiltinHints | null = null
     const prefetchReporter: { report?: (error: unknown) => void } = {}
@@ -1949,7 +1950,7 @@ export class LogApplicationSession {
       ...(computePool !== null ? { computePool } : {}),
       // Finality asks the session's registry first; opted out of the process default, an empty one
       // of its own (the standard verifier jets still answer, from the finality runtime's registry)
-      ...(options.jetRegistry !== undefined ? { finalityJets: options.jetRegistry ?? new JetRegistry() } : {}),
+      ...(options.finalityJets !== undefined ? { finalityJets: options.finalityJets } : {}),
     })
     if (options.lockboxes !== undefined) await session.ingestPeerLockboxes(options.lockboxes)
     const app = new LogApplicationSession(session, options, cas, sandbox)
@@ -1966,7 +1967,6 @@ export class LogApplicationSession {
     if (options.host != null && session.authority?.latest().registers.wrapKeys.has(session.identity.id) !== true) void import('./log-entrance.js').catch(() => undefined)
     hints = app.#hints = new Hints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
-      ...(derive !== undefined ? { derive } : {}),
       ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
     })
     await hints.open()
@@ -1978,7 +1978,7 @@ export class LogApplicationSession {
     app.#watchPeerCheckpoints()
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
-    app.#kick(0)
+    if (options.deferSync !== true) app.#kick(0)
     app.session.tagRelay = app.#tagRelay
     app.session.claimPeers = {
       online: () => app.#signalEngine?.presence.active === true ? new Set(app.#signalEngine.presence.online().map(e => e.device)) : null,
@@ -2110,18 +2110,8 @@ export class LogApplicationSession {
     }
   }
 
-  /** Diagnostics for any `JetRegistry` attached to this session (`null` when no jets are registered). */
-  jetDiagnostics(): { readonly auditMode: boolean; readonly registry: ReturnType<JetRegistry['diagnostics']> | null } {
-    const sb = this.#sandbox as { readonly jetRegistry?: JetRegistry }
-    const registry = sb.jetRegistry ?? (this.#openOptions.jetRegistry === null ? undefined : (this.#openOptions.jetRegistry ?? undefined))
-    return {
-      auditMode: this.#openOptions.auditMode === true,
-      registry: registry?.diagnostics() ?? null,
-    }
-  }
-
   /** The standard finality verifier jets this session's decisions use (`LogSession.finalityJetDiagnostics`). */
-  finalityJetDiagnostics(): ReturnType<JetRegistry['diagnostics']> | null {
+  finalityJetDiagnostics(): ReturnType<VerifierJetRegistry['diagnostics']> | null {
     return this.session.finalityJetDiagnostics()
   }
 
@@ -2611,7 +2601,6 @@ export class LogApplicationSession {
       if (early !== null) this.#operations.delete(early)
       throw error
     }
-    this.#hints?.authored([first, ...rest])
     const record = recordOf(authored.entry), id = authored.entry.request!.id
     this.#operations.set(id, record)
     // Kept by its request's id, its fact's, and those of its commands, which programs see (`tx.opId`)
@@ -3630,7 +3619,7 @@ export class LogApplicationSession {
   /** Whether a reader's `until` passed since `group`'s current epoch started (`epochReaderExpired`): it is rotated before anything is sealed under it. */
   #epochExpired(group: string, at: AuthorityAt): boolean {
     const g = at.registers.groups.get(group)
-    return g !== undefined && epochReaderExpired(() => at.state, at.registers, group, g.currentEpoch, this.#keyTime(at))
+    return g !== undefined && epochReaderExpired(authorityGenesisOf(this.genesis), at.registers, group, g.currentEpoch, this.#keyTime(at))
   }
 
   /** The key group a topic's domain is encrypted under (null for a public topic). */
@@ -4775,10 +4764,17 @@ export class LogApplicationSession {
    * Boot from the host, starting each empty domain it can read from the answer's checkpoint
    * (every boot of the application does: a joining device's first one included).
    */
+  #lastBootAtMs = 0
+  #pendingJoinBoot: BootResponse | undefined = undefined
+  #keepBoxlessOnce = false
+
   #bootFromHost(): ReturnType<LogSession['bootFromHost']> {
     const authenticated = this.#openOptions.bootAuthenticated !== false || this.isMember() || !isOpen(this.genesis)
+    const preloadedBoot = this.#pendingJoinBoot
+    this.#pendingJoinBoot = undefined
     return this.session.bootFromHost({
       authenticated,
+      ...(preloadedBoot !== undefined ? { preloadedBoot } : {}),
       ...(this.#checkpointTrust === 'none'
         ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
         : {
@@ -4798,6 +4794,7 @@ export class LogApplicationSession {
       .then(answer => {
         // The service answered: its checkpoints were tried, the held domains read on from it
         this.#serviceAnswered = true
+        this.#lastBootAtMs = Date.now()
         this.#due.drop('service')
         return answer
       }, (error: unknown) => {
@@ -5256,7 +5253,10 @@ export class LogApplicationSession {
       this.#needsBoot = false
     }
     const gained = await this.session.adoptGroupKeys(keyring)
-    if (gained > 0) await this.sync()
+    if (gained > 0) {
+      this.#keepBoxlessOnce = true
+      await this.sync()
+    }
     return gained
   }
 
@@ -5342,7 +5342,18 @@ export class LogApplicationSession {
     let entered: string
     this.#joining++
     try {
-      const { id, standing, lockboxes } = await this.#atSomeHost(async () => (await this.session.entrance()).join(how, this.session.seatSecrets))
+      const { id, standing, lockboxes, boot } = await this.#atSomeHost(async () => {
+        const bootReq = this.#needsBoot
+          ? await this.session.prepareBootRequest({
+              authenticated: true,
+              ...(this.#checkpointTrust === 'none'
+                ? { checkpoints: false }
+                : { pictures: this.#openOptions.onPictures !== undefined }),
+            })
+          : undefined
+        return (await this.session.entrance()).join(how, this.session.seatSecrets, bootReq)
+      })
+      if (boot !== undefined) this.#pendingJoinBoot = boot
       // The sync brings the rights; keys the service sealed in its answer wait for them
       await this.session.ingestPeerLockboxes(lockboxes)
       this.session.takeStanding(standing)
@@ -6356,6 +6367,23 @@ export class LogApplicationSession {
     })
   }
 
+  /**
+   * True when the recent boot answer already holds checkpoint offers / first-page deltas for every
+   * newly readable held domain (e.g. right after `unlockWith(keyring)`), avoiding a redundant full
+   * `/boot` round trip and re-download of all authority entries and reducer modules.
+   */
+  #canReuseLastBootForCheckpoints(): BootResponse | null {
+    const last = this.session.lastBootResponse
+    if (last === null || this.#lastBootAtMs === 0 || Date.now() - this.#lastBootAtMs > 60_000) return null
+    const due = this.session.peerDomains().map(spec => spec.domain)
+      .filter(domain => this.session.heldForCheckpoint(domain) && this.#takes(domain))
+    if (due.length === 0) return null
+    for (const domain of due) {
+      if (!Object.hasOwn(last.bestCheckpoints, domain)) return null
+    }
+    return last
+  }
+
   async #runSync(boot: boolean): Promise<void> {
     // Manual syncs, queued writes and reconnect kicks must respect the same deadline as timers.
     while (!this.#closed && this.#retryAt > Date.now()) {
@@ -6386,16 +6414,32 @@ export class LogApplicationSession {
       // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
       // explicit syncs and timer polls must still discover writes without a notice.
       let afterBoot: BootResponse | undefined
+      let reusedBoot = false
       if (boot) {
-        const { response } = await this.#bootFromHost()
-        afterBoot = response
-        this.#needsBoot = false
+        const reused = !this.#needsBoot ? this.#canReuseLastBootForCheckpoints() : null
+        if (reused !== null) {
+          reusedBoot = true
+          // Install checkpoints / first-page deltas from the recent boot without re-fetching `/boot`,
+          // leaving `afterBoot` undefined so `syncWithHost` below still pulls any entries written since.
+          const due = this.session.peerDomains().map(spec => spec.domain)
+            .filter(domain => this.session.heldForCheckpoint(domain) && this.#takes(domain))
+          const res = await this.#startFromBootCheckpoints(reused)
+          if (res?.installing === undefined) {
+            await Promise.all(due.filter(domain => !this.session.heldForCheckpoint(domain)).map(domain => this.session.catchUpFromBoot(reused, domain)))
+          }
+        } else {
+          const { response } = await this.#bootFromHost()
+          afterBoot = response
+          this.#needsBoot = false
+        }
       }
       const waited = this.#waitingFor()
       await this.#hearFirst()
       // The stream tells of every change. But a connection can be dead without anybody noticing: now and then all is looked at
       if (asked || !this.#pushed || Date.now() - this.#lookedAt >= CHANGE_SYNC_LINKED_MS) { this.session.mayLack(); this.#lookedAt = Date.now() }
-      let res = await this.session.syncWithHost(afterBoot, { told: true })
+      const keepBoxless = reusedBoot || this.#keepBoxlessOnce || (this.#pushed && !asked)
+      this.#keepBoxlessOnce = false
+      let res = await this.session.syncWithHost(afterBoot, { told: true, keepBoxless })
       if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there. So with those that lack content
@@ -6449,7 +6493,6 @@ export class LogApplicationSession {
       this.#checkSoon()
       this.#silentSinceMs = null
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
-      this.#hints?.afterSync()
       answered = true
       await this.#chooseHosts()
       if (await this.#hosts?.served() === true) this.#atOtherHost()

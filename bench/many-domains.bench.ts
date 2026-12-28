@@ -6,13 +6,14 @@
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
-  AuthorityRegisters, applyAuthorityEntry, createAuthorityEntry, evaluationOf, type AuthorityAssertion,
+  AuthorityRegisters, applyAuthorityEntry, createAuthorityEntry, type AuthorityAssertion,
 } from '../packages/peer-session/src/datalog-authority.js'
 import * as Decides from '../packages/peer-session/src/authority-decides.js'
 import { LogApplicationSession } from '../packages/peer-session/src/log-application.js'
 import { authorityGenesisOf } from '../packages/peer-session/src/log-session-genesis.js'
 import { notaryPolicy } from '../packages/peer-session/src/log-anchors.js'
-import { createLog, createLogIdentity, LogService } from '../packages/peer-session/src/log-session.js'
+import { createLog, createLogIdentity } from '../packages/peer-session/src/log-session.js'
+import { LogService } from '../packages/peer-session/src/log-service-runtime.js'
 import { shownCheck } from '../packages/peer-session/src/shown-check.js'
 
 const LIST = `export default { reduce(state, tx) { return { ok: true, state: [...(state || []), tx.payload] } }, query(state) { return state } }`
@@ -42,13 +43,13 @@ for (const size of asked.length > 0 ? asked : [10, 1_000, 10_000]) {
 
   // The rules alone
   const own = authorityGenesisOf(genesis), rules = { ...own, settings: { ...own.settings, ...Object.fromEntries(names(first, size).map(name => [name, { readers: 'public' as const }])) } }
-  let regs = AuthorityRegisters.initial(rules), evaluation = evaluationOf(rules, regs), t = clock.t + 1_000
+  let regs = AuthorityRegisters.initial(rules), t = clock.t + 1_000
   const fold = async (name: string, says: (i: number) => AuthorityAssertion) => {
     const entries = Array.from({ length: EACH + 2 }, (_, i) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: ++t, assertions: [says(i)] }).said)
     const apply = (i: number) => {
-      const done = applyAuthorityEntry(rules, regs, evaluation, entries[i]!, entries[i]!.head.at!, undefined, check)
+      const done = applyAuthorityEntry(rules, regs, entries[i]!, entries[i]!.head.at!, check)
       if (!done.ok) throw new Error(`${done.code}: ${done.reason}`)
-      ;({ registers: regs, evaluation } = done)
+      regs = done.registers
     }
     // The first two make what is made once
     apply(0)

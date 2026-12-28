@@ -56,8 +56,7 @@ These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL
 | Relation | Sets | Seal action |
 | --- | --- | --- |
 | `settings` | `{ topic, order?, readers?, authorTime?, limits?, allows?, rulesMs? }` | `settings.order` (with `rulesMs`), `settings.readers` (with `authorTime`), `settings.limits`, `settings.allows` |
-| `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality' \| 'rules' \| 'hook', name, ref, profile, body? }` | `registry:<name>` |
-| `authority_rules` | `{ rules: cas ref, source?, hooks? }` (§5) | `authority_rules` |
+| `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality', name, ref, profile, body? }` | `registry:<name>` |
 
 `settings` names a topic that begins a domain, and what it leaves out stays as it is. For another name it begins one ([topics as a tree](TOPIC_TREE.md#domains-that-begin-later)), and then has to come to an order or readers. For a name like `game/*` it
 says what each domain that begins right below goes on from, and `{ topic: 'game/7' }` alone, from whoever may introduce that topic, then begins one. `null` for `rulesMs`, `limits.fuel` or `limits.guests` takes back what the topic said itself, so that what is above counts again. It is one statement, but no one
@@ -73,7 +72,7 @@ Where `settings.order` is sealed, no step changes the domain's either.
 The genesis keeps only what must exist before the first authority fact:
 - the creator;
 - the initial `settings`, the order of the authority domain among them;
-- the initial authority rule set (§5, a CAS ref).
+- the program of rights (§5, a CAS ref).
 
 ## 2. Ordering lanes
 
@@ -448,10 +447,9 @@ signs the batches it commits, so a Raft commit is verifiable evidence.
 
 ### Jets
 
-Every fast path goes through the kernel `JetRegistry` (`packages/kernel/src/contracts.ts`,
-`chronolog-jet-manifest/v1`). There is no second mechanism. A jet is registered under
-`(programHash, profileId)` of the standard verifier program it accelerates:
-- `decideVotes` is the `anchor-quorum` verifier's jet, with a `host-js` abi;
+The one fast path is a verifier jet, a native implementation of a verifier program, held in the
+kernel `VerifierJetRegistry` (`packages/kernel/src/contracts.ts`) under the program's hash:
+- `decideVotes` is the `anchor-quorum` verifier's jet;
 - weighted and `bft-qc` signature-batch jets register the same way, if they are needed.
 
 The runtime asks the registry by the binding's program hash. An unregistered or quarantined
@@ -459,10 +457,7 @@ program always runs in the sandbox. Equivalence is shown two ways:
 - a differential property test over random vote chains, held-fact sets, segments and late
   injections (pinned program against jet, decision for decision);
 - in production, the registry's deterministic audit sampling (`auditSampleRate`), which runs the
-  pinned program beside the jet and quarantines a jet on divergence (`jetDiagnostics`).
-
-The authority fold runs the incremental Datalog engine with no jet: a Rust jet was slower on
-every incremental case ([measured](AUTHORITY_MODEL.md#10-performance)).
+  pinned program beside the jet and quarantines a jet on divergence (`finalityJetDiagnostics`).
 
 ### Malachite and Raft
 
@@ -516,7 +511,7 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   Finality verifiers (zk validity, fraud proofs) and process proofs call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
-`finality`, `rules`, `hook`) for the log's whole life. The genesis seeds every log's registry with
+`finality`) for the log's whole life. The genesis seeds every log's registry with
 the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`) and its interpreter, at the genesis position and in
 the committed registers like any other entry:
 - `anchor-quorum` (finality);
@@ -570,7 +565,7 @@ An interpreter is one body, and its ref is the hash of it (profile `reducer-sand
 
 **What stays with the device** is the host's side: the functions that the build calls and is called by, JSON views, what a tick costs, the memory that an instance begins with, how the heap is measured (setting the limit collects garbage first), and the stack sizes. Its name is `DEFAULT_RUNTIME_MANIFEST.js` (`quickjs-bridge@1`), and changes with any of them. A device whose bridge has another name than the one an interpreter is written for can't judge that interpreter: it waits (`UNSUPPORTED_REDUCER_RUNTIME`) and goes on once its client has that bridge. The shims of `chronolog:` modules stay with the device as well. A binding names each by its own id (`builtins`). Clock, time zone, environment and files answer the same everywhere to a build that is loaded.
 
-**Runs beside the reducers.** The device host of a machine (`chronolog:derive`, profile `riscv-linux-v1`) runs under the interpreter that its descriptor names (`host.interpreter`), so a claim on it says the same everywhere. A converter of a release line runs under the one of the binding that it converts for.
+**Runs beside the reducers.** The host of a host descriptor (`chronolog:derive`, profile `esm-quickjs`) runs under the interpreter that its descriptor names (`host.interpreter`), so a claim on it says the same everywhere. A converter of a release line runs under the one of the binding that it converts for.
 
 **The build that clients come with** is `packages/materializer/wasm/quickjs.wasm`: quickjs-ng 0.19.0 with the interface of quickjs-emscripten 0.32.0, with changes of ours. `packages/materializer/quickjs/` is its recipe: `engine.patch` for quickjs-ng (no random numbers from the system, and five faults with closures and scopes), `interface.patch` for quickjs-emscripten, and `build.sh`, which pins the sources and the compiler by commit and gives the same bytes each time (CI builds them again when any of this changes). `quickjs.manifest.json` beside the build has the hashes, which `pnpm check:quickjs` compares.
 
@@ -587,33 +582,12 @@ To put in another:
 Seals only accumulate. `registry:<name>` on `authority` freezes an entry, `settings.allows` on a domain its
 list, and `settings.order` on a domain its binding.
 
-## 5. Programmable authority
+## 5. The program of rights
 
-The authority domain keeps its Datalog engine and analyzer, but the rule set becomes data:
-- `authority_rules` binds a CAS-pinned rule set; a set other than the standard one carries its
-  source inline;
-- every page starts under the one standard rule set (`STANDARD_AUTHORITY_RULES`,
-  docs/AUTHORITY_MODEL.md §2.6); open, signed-in and invitation-only pages differ in their genesis
-  grants, not their rules;
-- a log can bind its own rule set, which must pass the same analyzer the standard set passes
-  (syntax, safety, stratified negation, bounded recursion, the ingress profile, the runtime input
-  arities and the required outputs `subject_cap/4` and `group_closure/3`). A rule set the analyzer
-  refuses, or under which no one would govern the page, is refused as a fact. Seals, dominance and
-  the creator's ownership are the runtime's to keep, whatever the set derives.
-
-Optional pinned hooks, each a WebAssembly body carried inline in the `authority_rules` fact,
-compiled under the pinned float-free profile and metered by instruction count:
-- `authorize(registers, fact) -> allow | deny`: runs after the rules allow, never instead of them;
-- `post(registersBefore, registersAfter, fact) -> ok | refuse`: post-conditions on authority state.
-
-Running out of instructions, trapping or answering anything but 1 refuses the fact
-(`AUTHORITY_HOOK_REFUSED`) on every replica alike.
-
-Hooks can only narrow what the rules allow. The fold of the authority domain itself stays in
-TypeScript Datalog on the incremental engine (§3 explains why it has no jet).
-
-The rule set's own rotation is governed by the rules in force at the rotating fact's position. A
-log can seal `authority_rules` to freeze its constitution.
+One WebAssembly module answers every question about rights in a log and judges every change of them
+([authority model](AUTHORITY_MODEL.md) §5). The genesis names it by the hash of its content (`rights`), and a genesis that names another
+is refused (`RIGHTS_UNKNOWN`). Open, signed-in and invitation-only pages differ in their first grants, not in the program. A log binding a program
+of rights of its own is to come, as an ordinary registry entry `rights`.
 
 ## 6. Privacy per domain
 

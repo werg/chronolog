@@ -36,7 +36,7 @@ export interface LiveStepOptions {
 }
 
 /** What an ordinary step is given. `inputs.quantum.checkpointRoot` is where it goes on from; without one its first step starts the program. */
-export type OpenLiveProcessOptions = Omit<ExecuteWasiProcV3Options, 'live' | 'expect' | 'memory' | 'drvHash' | 'memoScope' | 'auditMode'>
+export type OpenLiveProcessOptions = Omit<ExecuteWasiProcV3Options, 'live' | 'expect' | 'memory' | 'drvHash' | 'memoScope'>
 
 export async function openLiveProcess(options: OpenLiveProcessOptions): Promise<LiveProcess> {
   const live = new LiveProcess(options)

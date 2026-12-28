@@ -8,6 +8,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: one module says who may do what** ([AUTHORITY_MODEL.md](docs/AUTHORITY_MODEL.md#5-one-module)). `rust/core/rights`, built to `@chronolog/peer-session/rights.wasm`, judges every change of a log's rights and answers every question about them. The Datalog rules
+  are gone, and a log's genesis has `rights` in place of `authorityRules`: logs of before don't open. A Worker that can't compile Wasm at run time gives the module with `installRights`, as it does the one for signatures; elsewhere it loads by itself (`preloadRights` does that ahead).
+  - What an entry costs no longer grows with the number of people in a log.
+  - Several statements in one entry are judged by what they come to together. A change that would give somebody rights through a detour is refused: taking a person out of a role above one's own, or lifting a cut that an open invitation would profit from.
+- **Breaking: a fold asks `LogRules`** instead of an `AuthorityOracle`. A row has `rules`, already bound to the entry's place, and `admit(entry, topic)` says at once with what standing its author writes there: member, guest, by joining, with an approval, as a voice in a vote. Null: not at all.
+- **A program has a say in what is written below its topic** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#what-stands-above-has-a-say)): with `config.phases`, it is asked before a write (`admit`) and after it (`settle`), can refuse it, and can tell the programs below something (`tx.above`).
+- **Breaking: nobody introduces a topic above others that are there** (`REDUCER_ABOVE_OTHERS`), but who holds `bind`.
+- A page's tab starts with 5 KB less code (gzip): that of WebRTC connections comes right after its first script, from `rtc-connections.mjs`. Who serves the package's files one by one serves that one too.
 - **Breaking: Chronolog has one proof system for processes, its own** ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md), [WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md)). It has had no outside review yet.
   Proofs by RISC Zero and SP1 are refused as unknown, and their verifiers, guests, provers and fixtures are gone. What an application changes:
   - `installReceiptVerifierModule(module, profile)` is `installProcessProofVerifier(module)` in `@chronolog/peer-session/proofs`. The file to serve is `wasm-native-checker-metered.wasm`;
@@ -17,12 +25,29 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - The session's option `sp1Prover`, the client of SP1's prover, notes about verifying keys and proofs of compilation are gone, and `advanceFromSp1Chain` of a `ContinuationChain` (`advanceFromSlices` moves it by our own proofs).
   - A batch is a certificate with a list (`batchRef`), and no entry of its own. Its proof is checked once for all runs in it.
   - A run whose program calls `zk_verify` on something that is no proof of ours is told 0.
-- **Breaking: the protocol's number is 8.** A log's registry names the verifier of process proofs `wasm-native`, so a genesis has other facts. `PQ_STARK_PROOF_SYSTEMS` has the names of RISC Zero and SP1 no more.
+- **Breaking: the protocol's number is 8.** A log's registry names the verifier of process proofs `wasm-native`, so a genesis has other facts.
+- **Breaking: removed, with no replacement.** The machine emulator (`chronolog:machine`, `riscv-linux-v1`, `machineProvider`); a host descriptor (`chronolog-host-descriptor/v1`, profile `esm-quickjs`) is what remains of its descriptor, and working sets are `chronolog-hot-pages/v1`. Native engines for whole processes (`jetRegistry`, `auditMode`, `jetDiagnostics`, `runWithEngine`, jets on reducer workers, `runWithJets`, jet manifests). `finality-sovereign`.
+- **Breaking: `JetRegistry` is `VerifierJetRegistry`**, for finality verifier jets alone. A jet's `invoke` returns its answer (no `JetOutcome`), and the application option is `finalityJets`.
+
+- **A run that may be stopped joins one that already computes the same**, instead of running it again: a program launched with a signal while its start ahead still computes runs once. Stopping it ends its own waiting only.
 - **Runs whose libraries share C++ exceptions or `longjmp` with other modules have proofs** ([WASI_DYNAMIC_LINKING.md](docs/WASI_DYNAMIC_LINKING.md#exceptions-across-modules)), as most of numpy, SciPy and matplotlib need it.
 - A folded run has up to 256 parts, for some 200 million steps. `print(1+1)` in Python has 88 million and takes 128.
 - **What a library's constructor does is proved as the runtime does it**: its fuel counts when nobody catches what it throws, it starts no threads, and where it asks for children while others could run, or calls deeper than 504 units, there is no proof.
+- **Breaking for batch programs: a fact pays for the evidence that its step may need** ([The words](docs/BATCH_PROGRAMS.md#the-words)), at the most that others can make of it: 113 units of fuel for each new step of a path, and
+  0.0125 for each byte that stands there. So the fuel of a fact bounds what a judge elsewhere has to be shown, at 80 bytes a unit, and nobody can cheaply make a step that is too large for it. A program has to give more fuel in its `bound`.
 - `buildTry` of `@chronolog/ui` also returns `wasm/quickjs.wasm`, which the page fetches for its new log. A server that had only the other files answered 404. A file can now be bytes (`string | Buffer`).
 - **A draft that only its author can finish** ([DRAFTS.md](docs/DRAFTS.md#when-it-goes-out-and-when-it-ends)): `app.draft({ updates, untilEnd: true })`, for what means nothing before its end, like a shape that is being dragged. A page loads the code of drafts with its first draft.
+- **epoll, eventfd and signalfd** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#waiting-for-many)): `epoll_open`, `epoll_ctl` and `epoll_wait`, `event_open` and `sig_open`, with Linux's numbers and rules (`EPOLLET`, `EPOLLONESHOT`,
+  `EPOLLEXCLUSIVE`, epolls in epolls). They watch all that a job has but files. A wait costs by what has changed and not by what is watched.
+- **An ELF file starts the command `/bin/ld.so`** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#scripts)), as a script starts its interpreter. A package by that name says what becomes of Linux executables.
+  Without one, starting such a file stays `NOEXEC`.
+- **`/proc` is a program's own job** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#proc)), with Linux's names and texts: each process's `status`, `cmdline`, `fd`, `exe`, `maps` and more, and `meminfo`, `cpuinfo`, `uptime`, `sys/…` of the
+  job. **Breaking:** what `/proc/<number>` had of the OS's processes is in `/sys/procs/<number>`, and `/proc/self/info.json` is `/sys/info.json`.
+- A long-running program's new descriptor gets the lowest free number, as in a one-shot run: `close(0)` and `open` give 0.
+- A checkpoint with impossible sockets, terminals, watches or epolls is refused (`wasi:invalid_checkpoint`), where its step ended with an error of the runtime.
+- **A connection can break off**: a last close with something unread, or after `sock_shutdown(fd, 4)`, is `CONNRESET` for the other side, as on Linux. It was the end of what is sent, so a cut answer looked whole.
+- **Reads and writes at a position are Linux's in every kind of run**: `/dev/null` and its like take them (they were `BADF`), and a pipe is `SPIPE` in a one-shot run too.
+- **`path_hold` is Linux's `O_PATH`** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#holding-a-place)): a descriptor for a file, directory or link that is not opened, from which paths go on.
 
 ### On-log modules
 

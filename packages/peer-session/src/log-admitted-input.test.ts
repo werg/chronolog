@@ -3,7 +3,8 @@ import { seedStandardModules } from '@chronolog/materializer'
 import { SIGNED_IN } from '@chronolog/authority'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
-import { LogService, createLog, createLogIdentity } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 
 /** The test log's settlement window: long enough for a write to reach the signer on a loaded machine. */

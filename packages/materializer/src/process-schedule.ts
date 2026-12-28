@@ -97,6 +97,18 @@ export const SIGTTOU = 22
 /** Whether that signal stops a process that does not take it itself. */
 export const isStop = (signal: number): boolean => signal >= SIGSTOP && signal <= SIGTTOU
 
+/** One process as the others see it. */
+export interface ProcessAbout {
+  readonly parent: number
+  readonly group: number
+  readonly session: number
+  readonly threads: number
+  readonly memory: number
+  readonly end: ProcessEnd | null
+  /** Runs or could, waits, is stopped, or has ended. */
+  readonly state: 'R' | 'S' | 'T' | 'Z'
+}
+
 /** Bytes in a pipe that lie in the store: they are read there when somebody takes them. */
 export interface StoredBytes {
   readonly byteLength: number
@@ -105,6 +117,18 @@ export interface StoredBytes {
   readInto(target: Uint8Array): void
 }
 export type PipeBytes = Uint8Array | StoredBytes
+
+/**
+ * The last events at a pipe, by the numbers that a `PipeBell` gave them; 0 for none. `came`: something was written, or can be read now; `room`: something
+ * was read; `again`: that made it writable; `shut`: nobody holds one of its ends any more.
+ */
+export interface PipeEvents { came: number; room: number; again: number; shut: number }
+const NO_EVENTS: Readonly<PipeEvents> = Object.freeze({ came: 0, room: 0, again: 0, shut: 0 })
+/** Who hears of every event at a pipe (`LocalNetwork`, for its epolls). `ring`: the event's number, or 0 while nobody wants to know. */
+export interface PipeBell {
+  ring(): number
+  rang(pipe: number, what: 'came' | 'room' | 'shut', again: boolean): void
+}
 
 export type SchedulePick =
   | { readonly kind: 'run'; readonly pid: number; readonly tid: number }
@@ -148,7 +172,7 @@ export interface ProcessScheduleState {
     readonly ends: readonly { readonly at: PipeEnd; readonly count: number }[]
   }[]
   /** `parts`: in the place of `bytes`, where some of them lie in the store. */
-  readonly pipes: readonly { readonly pipe: number; readonly bytes?: Uint8Array; readonly parts?: readonly PipeBytes[] }[]
+  readonly pipes: readonly { readonly pipe: number; readonly bytes?: Uint8Array; readonly parts?: readonly PipeBytes[]; /** `PipeEvents`, in that order. */ readonly events?: readonly number[] }[]
   /** The ends that no process holds yet or any more, and that stay (`keep`), each as often as it is kept. */
   readonly kept?: readonly PipeEnd[]
 }
@@ -310,6 +334,9 @@ export class ProcessSchedule {
   readonly #sharedToId = new Map<string, number>()
   readonly #idToShared: string[] = ['']
 
+  bell?: PipeBell
+  readonly #events = new Map<number, PipeEvents>()
+
   constructor(
     readonly limits: { readonly memory: number; readonly processes: number } = { memory: DEFAULT_MAX_JOB_MEMORY_BYTES, processes: MAX_JOB_PROCS },
     existingHandle?: RustSchedHandle,
@@ -341,6 +368,7 @@ export class ProcessSchedule {
       return id
     }
     const pipeChunks = new Map<number, PipeBytes[]>()
+    const pipeEvents = new Map<number, PipeEvents>()
     const w = new BinWriter(512)
     w.u32(state.nextPid)
     w.u32(state.nextPipe)
@@ -388,11 +416,16 @@ export class ProcessSchedule {
       }
     }
     w.u32(state.pipes.length)
-    for (const { pipe, bytes, parts = bytes === undefined ? [] : [bytes] } of state.pipes) {
+    for (const { pipe, bytes, parts = bytes === undefined ? [] : [bytes], events } of state.pipes) {
       need(pipe > 0 && pipe < state.nextPipe && !pipeChunks.has(pipe))
       const chunks = parts.filter(part => part.byteLength > 0)
       const len = chunks.reduce((sum, c) => sum + c.byteLength, 0)
       pipeChunks.set(pipe, chunks)
+      if (events !== undefined) {
+        need(events.length === 4 && events.every(n => Number.isSafeInteger(n) && n >= 0) && events.some(n => n > 0))
+        const [came, room, again, shut] = events as [number, number, number, number]
+        pipeEvents.set(pipe, { came, room, again, shut })
+      }
       w.u32(pipe)
       w.u32(len)
     }
@@ -402,6 +435,7 @@ export class ProcessSchedule {
     const handle = rustSchedRestore(limits.memory, limits.processes, w.bytes())
     const s = new ProcessSchedule(limits, handle)
     for (const [pipe, chunks] of pipeChunks) s.#chunks.set(pipe, chunks)
+    for (const [pipe, events] of pipeEvents) s.#events.set(pipe, events)
     for (const [k, v] of sharedToId) s.#sharedToId.set(k, v)
     s.#idToShared.length = 0
     s.#idToShared.push(...idToShared)
@@ -447,7 +481,8 @@ export class ProcessSchedule {
       const pipe = r.u32()
       r.u32() // len
       const parts = joined(this.#chunks.get(pipe) ?? []), [bytes = new Uint8Array(0)] = parts
-      pipes.push(parts.length < 2 && bytes instanceof Uint8Array ? { pipe, bytes } : { pipe, parts })
+      const e = this.#events.get(pipe), events = e === undefined ? {} : { events: [e.came, e.room, e.again, e.shut] }
+      pipes.push(parts.length < 2 && bytes instanceof Uint8Array ? { pipe, bytes, ...events } : { pipe, parts, ...events })
     }
     const nKept = r.u32(), kept: PipeEnd[] = []
     for (let i = 0; i < nKept; i++) kept.push(r.pipeEnd())
@@ -469,6 +504,17 @@ export class ProcessSchedule {
   live(pid: number): boolean { return rustSchedQuery(this.#h, 10, pid) !== 0n }
   waits(pid: number): boolean { return rustSchedQuery(this.#h, 11, pid) !== 0n }
   threadsOf(pid: number): number[] { return new BinReader(rustSchedBuf(this.#h, 7, u32Arg(pid))).u32s() }
+  /** All of them, those too that ended and nobody has asked about. */
+  get pids(): number[] { return new BinReader(rustSchedBuf(this.#h, 21)).u32s() }
+  /** What `/proc` says of `pid`, by its thread `tid`. */
+  about(pid: number, tid = pid): ProcessAbout | undefined {
+    const w = new BinWriter(8)
+    w.u32(pid); w.u32(tid)
+    const r = new BinReader(rustSchedBuf(this.#h, 22, w.bytes()))
+    if (r.u8() === 0) return undefined
+    const parent = r.u32(), group = r.u32(), session = r.u32(), threads = r.u32(), memory = Number(r.u64()), end = r.optEnd()
+    return { parent, group, session, threads, memory, end, state: String.fromCharCode(r.u8()) as ProcessAbout['state'] }
+  }
 
   next(below: ReadonlySet<number> = NOBODY, time?: RunTime): SchedulePick {
     const w = new BinWriter(16 + below.size * 4)
@@ -556,15 +602,22 @@ export class ProcessSchedule {
     w.i32(end.exitCode)
     w.i32(end.signal === null ? -1 : end.signal)
     const groups = new BinReader(rustSchedBuf(this.#h, 2, w.bytes())).u32s()
+    this.#released()
     this.#pruneClosedPipes()
     return groups
   }
 
+  /** Drops what is kept here for a pipe that nobody holds any more. */
+  #forgetClosed(pipe: number): void {
+    const { readers, writers } = this.state(pipe)
+    if (readers || writers) return
+    this.#chunks.delete(pipe)
+    this.#events.delete(pipe)
+  }
   #pruneClosedPipes(): void {
     if (this.#chunks.size > this.pipes) {
       for (const pipe of [...this.#chunks.keys()]) {
-        const st = this.state(pipe)
-        if (!st.readers && !st.writers) this.#chunks.delete(pipe)
+        this.#forgetClosed(pipe)
       }
     }
   }
@@ -577,7 +630,7 @@ export class ProcessSchedule {
   stoppedBy(pid: number): number { return Number(rustSchedQuery(this.#h, 14, pid)) }
   endsLater(pid: number, signal: number): void { rustSchedExec(this.#h, 7, pid, signal) }
   orphaned(group: number): boolean { return rustSchedQuery(this.#h, 15, group) !== 0n }
-  abandon(child: number): void { rustSchedExec(this.#h, 8, child); this.#pruneClosedPipes() }
+  abandon(child: number): void { rustSchedExec(this.#h, 8, child); this.#released(); this.#pruneClosedPipes() }
 
   setsid(pid: number): 'EPERM' | null { return rustSchedQuery(this.#h, 27, pid) === 0n ? null : 'EPERM' }
   setpgid(pid: number, target: number, group: number): 'ESRCH' | 'EPERM' | null {
@@ -630,20 +683,42 @@ export class ProcessSchedule {
   open(pid: number, at: PipeEnd): void { rustSchedExec(this.#h, 10, pid, at.pipe, at.end === 'read' ? 0 : 1) }
   close(pid: number, at: PipeEnd): void {
     rustSchedExec(this.#h, 11, pid, at.pipe, at.end === 'read' ? 0 : 1)
-    const st = this.state(at.pipe)
-    if (!st.readers && !st.writers) this.#chunks.delete(at.pipe)
+    this.#released()
+    this.#forgetClosed(at.pipe)
   }
   keep(at: PipeEnd): void { rustSchedExec(this.#h, 12, at.pipe, at.end === 'read' ? 0 : 1) }
   leave(at: PipeEnd): void {
     rustSchedExec(this.#h, 13, at.pipe, at.end === 'read' ? 0 : 1)
-    const st = this.state(at.pipe)
-    if (!st.readers && !st.writers) this.#chunks.delete(at.pipe)
+    this.#released()
+    this.#forgetClosed(at.pipe)
   }
   shut(at: PipeEnd): void {
     rustSchedExec(this.#h, 14, at.pipe, at.end === 'read' ? 0 : 1)
-    const st = this.state(at.pipe)
-    if (!st.readers && !st.writers) this.#chunks.delete(at.pipe)
+    this.#released()
+    this.#forgetClosed(at.pipe)
   }
+
+  /** Rings for the pipes that the last call left with one end that nobody holds. */
+  #released(): void {
+    if (this.bell === undefined) return
+    for (const pipe of new BinReader(rustSchedBuf(this.#h, 19)).u32s()) this.#rings(pipe, 'shut')
+  }
+
+  /** Tells who wants to know that something has happened at the pipe. */
+  #rings(pipe: number, what: 'came' | 'room' | 'shut', again = false): void {
+    const number = this.bell?.ring() ?? 0
+    if (number === 0) return
+    // A pipe whose other end closed in the same call is gone, and was still heard of
+    let events = this.#events.get(pipe)
+    if (events === undefined) this.#events.set(pipe, events = { ...NO_EVENTS })
+    events[what] = number
+    if (again) events.again = number
+    this.bell!.rang(pipe, what, again)
+  }
+  /** The last events at a pipe. */
+  events(pipe: number): Readonly<PipeEvents> { return this.#events.get(pipe) ?? NO_EVENTS }
+  /** The pipes that somebody waits to read. */
+  awaited(): Set<number> { return new Set(new BinReader(rustSchedBuf(this.#h, 20)).u32s()) }
 
   state(pipe: number): { readonly length: number; readonly room: number; readonly readers: boolean; readonly writers: boolean } {
     const r = new BinReader(rustSchedBuf(this.#h, 14, u32Arg(pipe)))
@@ -657,20 +732,40 @@ export class ProcessSchedule {
   }
   roomFor(pid: number, pipe: number, stays: boolean): number { return Number(rustSchedQuery(this.#h, 23, pid, pipe, stays ? 1 : 0)) }
   feed(pipe: number, fed: boolean | 'news'): void { rustSchedExec(this.#h, 15, pipe, fed === true ? 1 : fed === 'news' ? 2 : 0) }
+  fedAt(pipe: number): boolean | 'news' {
+    const fed = rustSchedBuf(this.#h, 23, u32Arg(pipe))[0]
+    return fed === 1 ? true : fed === 2 ? 'news' : false
+  }
   put(pipe: number, bytes: PipeBytes): void {
     if (bytes.byteLength === 0) return
     const list = this.#chunks.get(pipe)
     if (list !== undefined) list.push(bytes)
     rustSchedExec(this.#h, 16, pipe, 0, 0, BigInt(bytes.byteLength))
+    this.#rings(pipe, 'came')
+  }
+  /** The pipe holds these bytes now in the place of all it did: it is a counter's (`eventfd`). `what`: whether they were written or left by a read. */
+  replace(pipe: number, bytes: Uint8Array, what: 'came' | 'room'): void {
+    this.#chunks.set(pipe, bytes.byteLength === 0 ? [] : [bytes])
+    rustSchedExec(this.#h, 23, pipe, 0, 0, BigInt(bytes.byteLength))
+    this.#rings(pipe, what)
   }
 
   chunks(pipe: number): readonly PipeBytes[] { return this.#chunks.get(pipe) ?? [] }
   empty(pipe: number): void {
+    const { length } = this.state(pipe)
+    if (length === 0) return
+    const full = PROCESS_PIPE_CAPACITY - length < PROCESS_PIPE_ATOMIC
     const list = this.#chunks.get(pipe)
     if (list !== undefined) list.length = 0
     rustSchedExec(this.#h, 17, pipe)
+    this.#rings(pipe, 'room', full)
   }
-  stir(pipe: number): void { rustSchedExec(this.#h, 18, pipe) }
+  stir(pipe: number): void {
+    this.rouseReaders(pipe)
+    if (this.#chunks.has(pipe)) this.#rings(pipe, 'came')
+  }
+  /** Those that wait to read the pipe look again whether they still have to. */
+  rouseReaders(pipe: number): void { rustSchedExec(this.#h, 18, pipe) }
   waitForRoom(pid: number, pipe: number, bytes: number): void { rustSchedExec(this.#h, 19, pid, pipe, 0, BigInt(Math.max(0, Math.trunc(bytes)))) }
 
   read(pid: number, pipe: number, most: number, wait: boolean, keep = false): Uint8Array | null {
@@ -689,8 +784,10 @@ export class ProcessSchedule {
       if (take < head.byteLength && !keep) list[whole] = head.subarray(take); else whole++
     }
     if (keep) return out
+    const full = this.state(pipe).room < PROCESS_PIPE_ATOMIC
     list.splice(0, whole)
     rustSchedExec(this.#h, 20, pipe, 0, 0, BigInt(filled))
+    this.#rings(pipe, 'room', full && this.state(pipe).room >= PROCESS_PIPE_ATOMIC)
     return out
   }
 

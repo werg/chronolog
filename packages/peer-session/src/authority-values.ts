@@ -30,7 +30,6 @@ const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', ...SETTING_NAM
 /** Whether `action` on `resource` is a seal a log may state. */
 export function validSeal(action: string, resource: string): boolean {
   if (action.startsWith('registry:')) return REGISTRY_NAME.test(action.slice('registry:'.length)) && resource === AUTHORITY_DOMAIN
-  if (action === 'authority_rules') return resource === AUTHORITY_DOMAIN
   if (action === 'role') return ROLE_NAME_RE.test(resource)
   if (action === 'grants') return targetKind(resource) !== null
   if (action === 'govern') return resource === PAGE

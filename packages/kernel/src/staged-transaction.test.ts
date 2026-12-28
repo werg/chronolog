@@ -1,17 +1,15 @@
+import { openRules } from './log-rules.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { entryBy } from './entry.fixture.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
-import { DomainFoldEngine, ProgramRejectedError, type AuthorityOracle, type DomainProgram } from './domain-fold.js'
+import { DomainFoldEngine, ProgramRejectedError, type DomainProgram } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 
 const LOG_ID = 'b'.repeat(64)
 const PROG_HASH = '1'.repeat(64)
 
-function makeOracle(): AuthorityOracle {
-  return {
-    can: () => true,
-    isSealed: () => false,
-    fuelBudget: () => ({ mode: 'metered', max: 10_000 }),
-  }
+function makeOracle(): LogRules {
+  return openRules({}, 10_000)
 }
 
 describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () => {
@@ -59,7 +57,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     // 1. Failing 3-part fact: part 0 succeeds in staging, part 1 observes part 0's staged state and fails, part 2 is skipped.
     const failingFact = entryBy(seed, 1000, { commands: [{ topic: 'topicA', command: 'inc', input: { by: 5 } }, { topic: 'topicB', command: 'readA_and_fail', input: {} }, { topic: 'topicC', command: 'inc', input: { by: 99 } }] })
 
-    const failRes = await engine.fold([{ entry: failingFact, authority: makeOracle(), authorityPosition: 1 }])
+    const failRes = await engine.fold([{ entry: failingFact, rules: makeOracle() }])
 
     // Zero state mutations committed from ANY part!
     expect(engine.getTopicState('topicA')).toEqual({ count: 0 })
@@ -78,7 +76,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
 
     // 2. Passing 2-part fact with a note beside it: commits whole, and the program sees the request it answers
     const okFact = entryBy(seed, 2000, { commands: [{ topic: 'topicA', command: 'inc', input: { by: 7 } }, { topic: 'topicB', command: 'readA_and_commit', input: {} }], notes: [{ relation: 'claim', value: { kind: 'execution', result: 'c'.repeat(64) } }] })
-    const okRes = await engine.fold([{ entry: okFact, authority: makeOracle(), authorityPosition: 2 }])
+    const okRes = await engine.fold([{ entry: okFact, rules: makeOracle() }])
 
     expect(okRes).toHaveLength(2)
     expect(okRes[0]?.status).toBe('accepted')
@@ -101,7 +99,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
             expectedCheckpointRoot: 'e'.repeat(64),
             inputCursor: 100,
             consumedStepId: ctx.request.id,
-            kind: 'machine-snapshot',
+            kind: 'interpreter',
             wakeAtMs: 5000,
           },
         }
@@ -117,7 +115,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     engine.bindInitial('vm', PROG_HASH, { step: 0 })
 
     const fact = entryBy(seed, 3000, { commands: [{ topic: 'vm', command: 'step', input: {} }] })
-    const res = await engine.fold([{ entry: fact, authority: makeOracle(), authorityPosition: 1 }])
+    const res = await engine.fold([{ entry: fact, rules: makeOracle() }])
 
     expect(res[0]?.status).toBe('yielded')
     expect(res[0]?.continuation?.expectedCheckpointRoot).toBe('e'.repeat(64))

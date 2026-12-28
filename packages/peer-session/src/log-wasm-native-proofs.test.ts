@@ -7,7 +7,8 @@ import { type Case, FIXTURES, runScenario, scenarioStore } from '../../materiali
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag } from '@chronolog/records'
 import { written } from './entries.fixture.js'
 import { createLogIdentity } from './log-session-identity.js'
-import { createLog, LogService, LogSession } from './log-session.js'
+import { createLog, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const CASES = JSON.parse(readFileSync(`${FIXTURES}/../../system/cases.json`, 'utf8')) as Case[]
 const REDUCER = `

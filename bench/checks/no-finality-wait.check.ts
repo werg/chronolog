@@ -18,7 +18,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
 import { committeePolicy } from '../../packages/peer-session/src/log-anchors.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
+import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { meteredHost, meteredRtcNetwork, newMeter, pushHub, resetMeter, type Meter } from './page-harness.js'
 
 const SECRET = 'c3'.repeat(32)

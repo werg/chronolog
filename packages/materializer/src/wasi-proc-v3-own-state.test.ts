@@ -94,6 +94,35 @@ describe('a copy of a job that may use less', () => {
   })
 })
 
+describe('an ELF file', () => {
+  /** What the job and the one-shot run of a scenario print, which is the same. */
+  const said = async (name: string): Promise<string[]> => {
+    const s = scenario(name), { cas, descriptor, inputs, context } = await scenarioStore(s)
+    const { output } = await executeWasiProcV3({ cas, descriptor, inputs, context, partition: 'public' }), { stdout } = output as unknown as WasiProcV3Output
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(new Uint8Array(own('process-calls.wasm')), { maxMemoryBytes: s.maxMemoryBytes, stackMemoryBytes: 1 << 20, allowWasi: true, residency: true }), 'public')
+    const job = (await executeWasiProcV3({
+      cas, partition: 'public', context, descriptor: { ...descriptor, program, maxFuel: 1_000_000_000 },
+      inputs: { ...inputs, timeMs: 1_000, quantum: { entry: '_start', argv: [...s.args], env: inputs.env ?? {}, quantumFuel: 500_000_000 } },
+    })).output as unknown as WasiProcV3QuantumOutput
+    expect(job).toMatchObject({ status: 'exited', exitCode: 0, stdout })
+    return stdout.trimEnd().split('\n')
+  }
+
+  it('starts `ld.so`, told what it was called, and where it is, and with what', async () => {
+    const loaded = (...args: string[]): string[] => ['--argv0', ...args].map(arg => `told '${arg}'`), lines = await said('calls-elf')
+    expect(lines.slice(0, 24)).toEqual([
+      ...['/bin/greet', '/pkg/greet', '/usr/bin/greet'].flatMap(path => [...loaded('called', path === '/pkg/greet' ? '/bin/greet' : path, 'with', 'two words'), `start ${path}: 0, 0`]),
+      // As the interpreter of a script it is called by its own name
+      ...loaded('/usr/bin/greet', '/usr/bin/greet', '/bin/of-greet', 'with', 'two words').slice(0, 6),
+    ])
+    expect(lines).toEqual(expect.arrayContaining([...loaded('called', '/mnt/run', 'x'), 'start /mnt/run: 0, 0', 'start no-right: 2, 0', 'start s4: 0, 0', 'start s5: 32, 0', 'start bare: 45, 0']))
+  }, 60_000)
+
+  it('is one for another machine without that command', async () => {
+    expect(await said('calls-elf-without-loader')).toEqual(expect.arrayContaining(['start /bin/greet: 45, 0', 'start /bin/of-greet: 45, 0', 'start run: 45, 0', 'start no-right: 2, 0', 'start s4: 45, 0']))
+  }, 60_000)
+})
+
 describe('a script', () => {
   it('has a first line that says what it says on Linux', () => {
     const lines = JSON.parse(own('script-lines.json').toString()) as { file: string; interpreter?: string; argument?: string }[]

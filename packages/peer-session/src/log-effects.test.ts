@@ -6,7 +6,8 @@ import { bindLogEffects, createSessionEffects, readSessionEffects, seedStandardM
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { createTransactionalEffectSink, type EffectSink } from './effect-delivery.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { EFFECTS_PROGRAM_REF, isVerifiedEffectRelease } from './effect-release.js'
 import { notaryPolicy } from './log-anchors.js'
 

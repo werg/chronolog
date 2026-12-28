@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { checkBinding, decodeShownBinding, encodeShownBinding, type ExpectedBinding, type ShownBinding } from './shown-binding.js'
 
 const open: LogApplicationSession[] = []

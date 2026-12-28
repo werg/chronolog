@@ -6,9 +6,9 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { continuationBuildKey, isContinuationBuildOf } from './program-builds.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivationTableOptions, type DerivePolicy } from './derivation-table.js'
-import { parseMachineHotPages } from './machine-hot-pages.js'
+import { parseHotPages } from './hot-pages.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { FoldInterruptedError, type UsageVector } from '@chronolog/kernel'
 import {
@@ -413,8 +413,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000,
     }, 'public')
     const usage: UsageVector[] = []
-    // Audit mode here too: the process-wide memo of pure runs would answer with another test's store's nodes
-    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')), auditMode: true }
+    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')) }
     const t = new DerivationTable({
       cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' },
       onUsage: u => { usage.push(u) },
@@ -424,6 +423,8 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     let checkpoint: JsonValue | undefined
     for (const stdin of [null, 'xy', 'z']) {
       const request = step({ ...(checkpoint !== undefined ? { checkpointRoot: checkpoint } : {}), ...(stdin !== null ? { deliveries: [{ kind: 'stdin', data: stdin }] } : {}) })
+      // The process-wide memo of pure runs would answer with another test's store's nodes
+      clearPureWasiProcV3Memo()
       await t.resolve(request)
       const answer = t.known(request)!
       answers.push(answer)
@@ -445,8 +446,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
       }
     }
     const usage: UsageVector[] = []
-    // Audit mode: the process-wide memo of pure runs must not answer for the replica
-    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')), auditMode: true }
+    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')) }
     const t = new DerivationTable({
       cas, sandbox, allowed: new Set([o.fn]), policy, claims,
       onUsage: u => { usage.push(u) }, fetchClaimNodes: copy, ...hooks,
@@ -454,6 +454,8 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     const resolve = async (request: ReturnType<Origin['step']>): Promise<DerivationAnswer> => {
       for (let i = 0; i < 256; i++) {
         try {
+          // The process-wide memo of pure runs must not answer for the replica
+          clearPureWasiProcV3Memo()
           await t.resolve(request)
           return t.known(request)!
         } catch (err) {
@@ -477,7 +479,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     const o = await origin()
     const second = o.answers[1]!
     expect(second.hotPagesRef ?? 'none').toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
-    const sets = parseMachineHotPages((await o.cas.get(hex(second.hotPagesRef!), 'public'))!.bytes)!
+    const sets = parseHotPages((await o.cas.get(hex(second.hotPagesRef!), 'public'))!.bytes)!
     expect(sets).toHaveLength(1)
     expect(sets[0]!.pages).toEqual(expect.arrayContaining([5, 77, 300, 400, 500, 700, 800]))
     // Advice: nothing a run computes names it

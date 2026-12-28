@@ -15,10 +15,8 @@ import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { checkpointWhole, rootNamed } from './signed-root.js'
 import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
-import {
-  LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey,
-  type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi,
-} from './log-session.js'
+import { LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
 

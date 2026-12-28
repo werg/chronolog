@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { JetRegistry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FuelMeter, instrumentWasmModule, WasmModuleRejectedError, WasmSandbox, type WasmCallHostContext } from './wasm-sandbox.js'
 
@@ -56,17 +55,11 @@ describe('float-free instrumentation', () => {
       cas, readPartition: 'public', writePartition: 'public', readOnly: true, maxMemoryBytes: 131072,
       fuel: new FuelMeter(100), onMissingCas: h => { throw new Error(h) },
     }
-    const jetRegistry = new JetRegistry()
-    const sandbox = new WasmSandbox({ jetRegistry })
+    const sandbox = new WasmSandbox()
     expect(sandbox.invokeNumeric(hash, 'f', [], host)).toBe(7)
     expect(() => sandbox.invokeNumeric(hash, 'f', [], { ...host, ...strict })).toThrow(/float_forbidden/)
     expect(() => new WasmSandbox(strict).invokeNumeric(hash, 'f', [], { ...host, forbidFloats: false })).toThrow(/float_forbidden/)
     expect(sandbox.invokeNumeric(hash, 'f', [], host)).toBe(7)
-    jetRegistry.register({
-      jetId: 'default-only', version: '1', programHash: hash, profileId: 'wasm-pure',
-      invoke() { throw new Error('strict call reached a default jet') },
-    })
-    expect(() => sandbox.invokeNumeric(hash, 'f', [], { ...host, ...strict })).toThrow(/float_forbidden/)
     const integer = await cas.put(fixture([0x41, 7]), [], 'public')
     expect(sandbox.invokeNumeric(integer, 'f', [], { ...host, ...strict })).toBe(7)
     expect(sandbox.invokeNumeric(integer, 'f', [], host)).toBe(7)

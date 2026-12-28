@@ -1,5 +1,6 @@
+import { openRules } from '../../kernel/src/log-rules.fixture.js'
 import { written } from '../../peer-session/src/entries.fixture.js'
-import { DomainFoldEngine, FoldInterruptedError, ProgramRejectedError, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type FoldedFact, type FoldRow, type EntryExpectation } from '@chronolog/kernel'
+import { DomainFoldEngine, FoldInterruptedError, ProgramRejectedError, type LogRules, type CommandOutcomeRecord, type DomainProgram, type FoldedFact, type FoldRow, type EntryExpectation } from '@chronolog/kernel'
 import { principalIdHexSync } from '@chronolog/canonical'
 import { createLogIdentity, stateRootOf, type AuthoredEntry } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -14,7 +15,7 @@ const TOPICS = ['a', 'b', 'c', 's', 'z'] as const
 /** What a topic starts with: one object for every engine, as a binding gives it. */
 const FIRST = { n: 0, log: [] }
 const programOf = (topic: string) => topic === 's' ? ANSWERS : topic === 'z' ? ALONE : PLAIN
-const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }) }
+const oracle: LogRules = openRules()
 const authors = [createLogIdentity(), createLogIdentity()]
 
 type Op =
@@ -127,7 +128,7 @@ function writesOf(random: () => number, count: number): Write[] {
 
 const statesOf = (e: DomainFoldEngine) => Object.fromEntries(TOPICS.map(t => [t, { ...(e.getTopicState(t) as object), rows: e.getTopicResults(t).map(r => r.result) }]))
 const rowsOf = (writes: readonly Write[], shown?: (id: string, outcomes: readonly CommandOutcomeRecord[]) => void): FoldRow[] => writes.map(w => ({
-  entry: w.fact.said, authority: oracle, authorityPosition: 0, ...(shown !== undefined ? { shown: (o: readonly CommandOutcomeRecord[]) => shown(w.id, o) } : {}) }))
+  entry: w.fact.said, rules: oracle, ...(shown !== undefined ? { shown: (o: readonly CommandOutcomeRecord[]) => shown(w.id, o) } : {}) }))
 
 describe('a parallel fold is the fold of its facts one by one', () => {
   it('ends as the model does, shows only folds of what it finished, and gets past faults', async () => {

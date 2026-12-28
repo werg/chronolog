@@ -1,9 +1,11 @@
 import { said } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, admitAs, authorityEvaluationCounters, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
+import { rightsWork } from '@chronolog/authority/rights'
 import { LogAuthorityView } from './log-authority-view.js'
-import { LogService, buildLogGenesis, createLog, createLogIdentity } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { encodeLogWire } from './log-wire.js'
 import type { LogEntry } from '@chronolog/kernel'
 
@@ -22,8 +24,8 @@ describe('the authority view', () => {
     const facts = [...base]
     const view = new LogAuthorityView(genesis)
     view.ingest(base)
-    // The view takes facts the caller verified: the work is the authority evaluations a fold makes
-    const checks = () => authorityEvaluationCounters.evaluations
+    // The view takes facts the caller verified: the work is what a fold asks about rights
+    const checks = () => rightsWork.calls
     const ingestOne = (fact: LogEntry): number => {
       facts.push(fact)
       const before = checks()

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { bytesToHex, perfCounters, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
-import { JetRegistry, setDefaultJetRegistry, type JetDivergenceRecord } from '@chronolog/kernel'
+import { VerifierJetRegistry, setDefaultVerifierJetRegistry, type JetDivergenceRecord } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, STANDARD_FINALITY_JETS } from './finality-anchor-quorum.js'
 import { programRef } from './program-bodies.js'
@@ -38,7 +38,7 @@ type Script = (call: VerifierJetCall<ScriptState, string, null>) => { decision: 
 function harness(options: { fuelBudget?: (n: number) => number } = {}) {
   let script: Script = () => ({ decision: {} })
   let undone = 0
-  const registry = new JetRegistry()
+  const registry = new VerifierJetRegistry()
   // The jet changes the state in place and hands back an undo, like the anchor-quorum jet
   registry.register(verifierJet(SCRIPTED, 'test/scripted', call => {
     const s = script(call)
@@ -232,21 +232,21 @@ const input = (seed: () => readonly VoteEvidence[] = () => evidence) => ({ held:
 describe('the standard jets: a registry of the runtime\'s own, never the shared one', () => {
   it('answers from them and reports divergences to the configured hook; the process default stays as it was', () => {
     const seen: JetDivergenceRecord[] = []
-    const shared = new JetRegistry({ auditSampleRate: 0.5, onDivergence: d => { seen.push(d) } })
-    setDefaultJetRegistry(shared)
+    const shared = new VerifierJetRegistry({ auditSampleRate: 0.5, onDivergence: d => { seen.push(d) } })
+    setDefaultVerifierJetRegistry(shared)
     try {
       const runtime = new FinalityRuntime({ standardJets: STANDARD_FINALITY_JETS, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]) })
       // Before any decision: the standard set is there, and nothing was added to the default
-      expect(shared.list()).toEqual([])
+      expect(shared.diagnostics().registered).toEqual([])
       runtime.evaluate('d', input())
       expect(runtime.record('d').finalThroughMs).toBe(90)
       expect(runtime.standardJets!.diagnostics().hits).toBeGreaterThan(0)
-      expect(shared.list()).toEqual([])
+      expect(shared.diagnostics().registered).toEqual([])
       expect(shared.diagnostics()).toMatchObject({ hits: 0, audits: 0, divergences: [] })
       // A divergence on the runtime's registry reaches the shared registry's hook
       runtime.standardJets!.recordDivergence(STANDARD_FINALITY_JETS[0]!, 'test')
       expect(seen.map(d => d.jetId)).toEqual([STANDARD_FINALITY_JETS[0]!.jetId])
-    } finally { setDefaultJetRegistry(null) }
+    } finally { setDefaultVerifierJetRegistry(null) }
   })
 })
 
@@ -254,7 +254,7 @@ describe('the compile: asynchronous, once per process, never in the way', () => 
   it('a first evaluation before the compile resolves decides through the jet; without a jet it waits, then the program answers the same', async () => {
     const loads = perfCounters()['programs.loads'] ?? 0
     const ready: string[] = []
-    const viaJet = new FinalityRuntime({ jets: new JetRegistry(), standardJets: STANDARD_FINALITY_JETS, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]), onProgramReady: d => ready.push(d) })
+    const viaJet = new FinalityRuntime({ jets: new VerifierJetRegistry(), standardJets: STANDARD_FINALITY_JETS, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]), onProgramReady: d => ready.push(d) })
     viaJet.evaluate('d', input())
     // Binding the program started its compile; the jet did not wait for it
     expect((perfCounters()['programs.loads'] ?? 0) - loads).toBe(0)

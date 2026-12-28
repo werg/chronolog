@@ -3,12 +3,15 @@
  *
  * A word is paid out of the same fuel as the program's own instructions, by what was asked and by the bytes of the answer, and before any more is done. So the price
  * says nothing of how a device keeps the state, and is the same on a warm one and a cold one. What isn't there ends the call (`Lacks`): that decides nothing.
+ *
+ * A fact also pays for the evidence that somebody needs who judges it elsewhere (`shows`), at the most that others can make of it by what they keep beside it. So its
+ * fuel says how large that can get, and nobody can make a step that costs little and is too large to be shown.
  */
 import { decodeUtf8 } from '@chronolog/canonical'
 import { isTreeValue } from '@chronolog/state-tree'
 import { batchCounters } from './batch-counters.js'
 import { Stopped } from './batch-stopped.js'
-import { isAmount, isKey, readPath, tableKey, wholeOf, type TopicNow, type WordPath } from './batch-state.js'
+import { isAmount, isKey, readPath, tableKey, wholeOf, type Place, type TopicNow, type WordPath } from './batch-state.js'
 import { MAX_BATCH_NAME_BYTES } from './batch-types.js'
 import type { PinnedWasmOptions } from './pinned-wasm.js'
 
@@ -22,12 +25,26 @@ export const PRICE = {
   /** What one write makes of the tree above it. */
   write: 50_000,
   signature: 1_000_000,
+  /** A byte of evidence. */
+  evidence: 125,
   /** To start a program that is asked, and to take it in, for each of its bytes. */
   instance: 250_000, moduleByte: 400,
 } as const
 
 /** The most names that one `list` gives. */
 export const MAX_LIST = 1_024
+
+/**
+ * The most that evidence takes for one more step of a path (docs/STATE_TREE.md §8.7): the map, 256 levels with a neighbour beside each, the entry it ends in with what stands there and the
+ * one beside it, and in a private state the key of that place.
+ */
+export const WAY_BYTES = 41 + 256 * 34 + 66 + 97 + 122
+/** The longest text or byte string that stands in the tree as it is (docs/STATE_TREE.md §8.4). */
+const MAX_PLAIN_BYTES = 4_096
+/** For one name of a list. All between two of them is open, so a level beside it is two bytes. Then its entry, closed, and the name is told. */
+const NAME_BYTES = 256 * 2 + 66 + 5
+/** For one item within a value: its place among the others, with its salt. */
+const ITEM_BYTES = 2 * 34 + 97
 
 /** What the words of one call are about. What it throws ends the call. */
 export interface WordHost {
@@ -37,6 +54,8 @@ export interface WordHost {
   read(topic: number): TopicNow
   /** One that it may write. */
   write(topic: number): TopicNow
+  /** Whether somebody elsewhere may have to be shown all that this call looks at. */
+  readonly shows: boolean
   /** The tables of amounts that the program says it has (`tableKey`), and in a conversion those that it takes from the program before. */
   readonly tables: ReadonlySet<string>
   /** Null: this is no conversion. In one amounts are only moved. */
@@ -61,6 +80,8 @@ export interface Speaker {
   pay(instructions: number): void
   /** What the last word gave besides its number, until `answer` fetches it. */
   said: Uint8Array
+  /** What this call has paid the evidence for. */
+  readonly shown: Set<string>
 }
 
 type Word = (speaker: Speaker, host: WordHost, ...args: number[]) => number | void
@@ -97,6 +118,35 @@ function amountAt(speaker: Speaker, at: number, size: number): Uint8Array {
   if (!isTreeValue(value, 0) || !isAmount(value)) throw wrong('it gives something for an amount that is no whole number from 0 to the largest')
   return value
 }
+/** Pays for the way to a place, but for the part of it that this call has paid for. */
+function payWay(speaker: Speaker, host: WordHost, topic: number, { key, ends }: WordPath): void {
+  if (!host.shows) return
+  for (const end of ends) {
+    const at = `${topic} ${key.slice(0, end)}`
+    if (!speaker.shown.has(at)) { speaker.pay(PRICE.evidence * WAY_BYTES); speaker.shown.add(at) }
+  }
+}
+/** And for what stands there, once. */
+function payShown(speaker: Speaker, host: WordHost, topic: number, path: WordPath, bytes: () => number): void {
+  const at = `${topic} ${path.key} is`
+  if (host.shows && !speaker.shown.has(at)) { speaker.pay(PRICE.evidence * bytes()); speaker.shown.add(at) }
+}
+/** What evidence has of a value in CBOR: a short one as it is, all else opened with each item, and told once more. */
+function shownBytes(value: Uint8Array): number {
+  const major = value[0]! >> 5
+  return major === 4 || major === 5 ? 2 * value.length + ITEM_BYTES * itemsIn(value) : value.length
+}
+/** The items of canonical CBOR, those within others too. A map's names count as well, which is more than need be. */
+function itemsIn(bytes: Uint8Array): number {
+  let n = 0
+  for (let at = 0; at < bytes.length; n++) {
+    const major = bytes[at]! >> 5, low = bytes[at]! & 31, head = low < 24 ? 0 : 1 << low - 24
+    let size = low < 24 ? low : 0
+    for (let i = 1; i <= head; i++) size = size * 256 + bytes[at + i]!
+    at += 1 + head + (major === 2 || major === 3 ? size : 0)
+  }
+  return n
+}
 const payWrite = (speaker: Speaker, { ends }: WordPath): void => { speaker.pay(PRICE.write * (ends.length + 2)) }
 /** Hands over an answer of some bytes. Its size, or -1 for null. */
 function say(speaker: Speaker, answer: Uint8Array | null): number {
@@ -107,6 +157,18 @@ function say(speaker: Speaker, answer: Uint8Array | null): number {
 }
 /** A number of 64 bits comes as a `bigint`. */
 const count = (n: number | bigint): number => typeof n === 'bigint' ? Number(BigInt.asUintN(64, n)) : n
+
+/** The longest amount: a whole number up to 2^256 - 1. */
+const AMOUNT_BYTES = 35
+/** What stands at a place. Evidence has a short value there whole, also for somebody who only wants to know whether there is one. */
+function placeAt(speaker: Speaker, host: WordHost, topic: number, path: WordPath): Place {
+  const now = host.read(topic)
+  payWay(speaker, host, topic, path)
+  const place = now.place(path)
+  // Of a long one there is only its digest, also if this device still has it whole
+  payShown(speaker, host, topic, path, () => place.value === undefined || place.size > MAX_PLAIN_BYTES ? 0 : place.value.length)
+  return place
+}
 
 const PATH = [I32, I32, I32]
 const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], results: readonly number[], word: Word]>> = {
@@ -121,7 +183,11 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
   get: [PATH, [I32], (speaker, host, topic, at, size) => {
     const path = pathAt(speaker, at, size)
     if (path.ends.length === 0 || path.is === 'amounts') throw wrong('it reads a whole table of amounts, or a whole topic')
-    return say(speaker, host.read(topic).get(path))
+    const now = host.read(topic)
+    payWay(speaker, host, topic, path)
+    const value = now.get(path)
+    if (value !== null) payShown(speaker, host, topic, path, () => shownBytes(value))
+    return say(speaker, value)
   }],
   answer: [[I32], [], (speaker, _, at) => { speaker.put(at, speaker.said) }],
   soon: [PATH, [], (speaker, host, topic, at, size) => {
@@ -130,15 +196,19 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
   }],
   has: [PATH, [I32], (speaker, host, topic, at, size) => {
     const path = pathAt(speaker, at, size)
-    return host.read(topic).place(path).kind === 'nothing' ? 0 : 1
+    return placeAt(speaker, host, topic, path).kind === 'nothing' ? 0 : 1
   }],
   size: [PATH, [I64], (speaker, host, topic, at, size) => {
-    const path = pathAt(speaker, at, size), place = host.read(topic).place(path)
+    const path = pathAt(speaker, at, size), place = placeAt(speaker, host, topic, path)
     return place.kind === 'nothing' ? -1 : place.size
   }],
   list: [[...PATH, I32, I32, I32], [I32], (speaker, host, topic, at, size, most, after, afterSize) => {
     const path = pathAt(speaker, at, size)
-    return names(speaker, most, after, afterSize, (n, from) => host.read(topic).list(path, n, from))
+    const now = host.read(topic)
+    payWay(speaker, host, topic, path)
+    // Both ends
+    if (host.shows) speaker.pay(2 * PRICE.evidence * WAY_BYTES)
+    return names(speaker, most, after, afterSize, (n, from) => now.list(path, n, from), host.shows ? PRICE.evidence : 0)
   }],
   differ: [[I32, I32, I32, I32, I32], [I32], (speaker, host, at, size, most, after, afterSize) => {
     const path = pathAt(speaker, at, size)
@@ -146,6 +216,7 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
   }],
   set: [[...PATH, I32, I32], [], (speaker, host, topic, at, size, value, valueSize) => {
     const path = writtenAt(speaker, host, at, size), to = host.write(topic)
+    payWay(speaker, host, topic, path)
     if (path.is === 'row') { to.set(path, valueAt(speaker, path, value, valueSize)); return }
     amountOnly(path, 'it sets')
     notConverting(host)
@@ -153,6 +224,7 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
   }],
   drop: [PATH, [], (speaker, host, topic, at, size) => {
     const path = writtenAt(speaker, host, at, size, true), to = host.write(topic)
+    payWay(speaker, host, topic, path)
     if (path.is === 'row') to.set(path, null)
     else if (path.is === 'amounts') to.dropTable(path)
     else { notConverting(host); to.setAmount(path, null) }
@@ -161,17 +233,21 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
     const from = writtenAt(speaker, host, at, size, true), into = writtenAt(speaker, host, to, toSize), now = host.write(topic)
     amountOnly(from, 'it moves')
     amountOnly(into, 'it moves to')
+    for (const path of [from, into]) { payWay(speaker, host, topic, path); payShown(speaker, host, topic, path, () => AMOUNT_BYTES) }
     now.move(from, into)
   }],
   add: [[...PATH, I32, I32], [], (speaker, host, topic, at, size, value, valueSize) => {
     const path = writtenAt(speaker, host, at, size)
     amountOnly(path, 'it adds to')
     notConverting(host)
+    payWay(speaker, host, topic, path)
+    payShown(speaker, host, topic, path, () => AMOUNT_BYTES)
     host.add(topic, path, amountAt(speaker, value, valueSize))
   }],
   offer: [[...PATH, I32, I32], [], (speaker, host, topic, at, size, value, valueSize) => {
     const path = writtenAt(speaker, host, at, size)
     if (path.is !== 'row') throw wrong('it offers an amount')
+    payWay(speaker, host, topic, path)
     const bytes = valueAt(speaker, path, value, valueSize), major = bytes[0]! >> 5
     if (major === 4 || major === 5) throw wrong('it offers a map or a list')
     host.add(topic, path, bytes)
@@ -180,7 +256,7 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
     const path = pathAt(speaker, at, size)
     amountOnly(path, 'it compares')
     const most = wholeOf(amountAt(speaker, value, valueSize))!
-    const { kind, value: held } = host.read(topic).place(path), n = kind === 'nothing' ? 0n : held === undefined ? null : wholeOf(held)
+    const { kind, value: held } = placeAt(speaker, host, topic, path), n = kind === 'nothing' ? 0n : held === undefined ? null : wholeOf(held)
     // It says nothing else of the number, and costs the same for each
     return n !== null && n <= most ? 1 : 0
   }],
@@ -200,7 +276,7 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
   }],
 }
 
-function names(speaker: Speaker, most: number, after: number, afterSize: number, list: (most: number, after: Uint8Array) => Uint8Array | null): number {
+function names(speaker: Speaker, most: number, after: number, afterSize: number, list: (most: number, after: Uint8Array) => Uint8Array | null, shown = 0): number {
   speaker.pay(PRICE.byte * (afterSize >>> 0))
   if (most < 1 || most > MAX_LIST) throw wrong(`a list of ${most} names`)
   const from = speaker.bytes(after, afterSize)
@@ -210,7 +286,7 @@ function names(speaker: Speaker, most: number, after: number, afterSize: number,
   const view = new DataView(answer.buffer, answer.byteOffset, answer.length)
   let n = 0
   for (let at = 0; at < answer.length; at += 4 + view.getUint32(at, true)) n++
-  speaker.pay(PRICE.name * n)
+  speaker.pay(PRICE.name * n + shown * (NAME_BYTES * n + answer.length))
   return say(speaker, answer)
 }
 

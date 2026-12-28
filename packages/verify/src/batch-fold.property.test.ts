@@ -1,5 +1,6 @@
+import { openRules } from '../../kernel/src/log-rules.fixture.js'
 import { written } from '../../peer-session/src/entries.fixture.js'
-import { DomainFoldEngine, ProgramRejectedError, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, TopicTree, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
+import { DomainFoldEngine, ProgramRejectedError, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type LogRules, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, TopicTree, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
 import { createLogIdentity } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -17,7 +18,8 @@ const digestOf = (e: DomainFoldEngine): string => {
 const LOG_ID = 'a9'.repeat(32), LEDGER = 'b9'.repeat(32), OTHER = 'c9'.repeat(32), FEES = 'account/fees'
 const people = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
 const banned = principalIdHexSync(createLogIdentity().publicKey)
-const oracle: AuthorityOracle = { can: principal => principal !== banned, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000 }) }
+const without = (...none: (string | null)[]): LogRules => openRules({ admit: ({ by }) => (none.includes(by) ? null : {}), can: principal => !none.includes(principal) }, 1_000)
+const oracle = without(banned)
 const ACCOUNTS = ['account/1', 'account/2', 'account/3', 'account/4', 'account/5'], OBJECTS = ['object/1', 'object/2', 'object/3']
 
 type Step =
@@ -147,7 +149,7 @@ function entryOf(random: () => number, at: number, before: readonly Entry[]): En
   return { fact, id: fact.id, step, at, assumes, once }
 }
 const held = async (e: DomainFoldEngine, program: Program) => Object.fromEntries((await e.batchTopics()).filter(([, tree]) => tree.state !== null).map(([t, tree]) => [t, program.number(tree.state)]))
-const row = (entry: LogEntry, folded?: FoldedFact, committed?: (f: FoldedFact) => void): FoldRow => ({ entry, authority: oracle, authorityPosition: entry.head.at!, ...(folded ? { folded } : {}), ...(committed ? { committed } : {}) })
+const row = (entry: LogEntry, folded?: FoldedFact, committed?: (f: FoldedFact) => void): FoldRow => ({ entry, rules: oracle, ...(folded ? { folded } : {}), ...(committed ? { committed } : {}) })
 
 describe('a program over several topics', () => {
   it('folds as the entries one by one, whatever arrives late or goes, and runs again only who read something else', async () => {
@@ -254,7 +256,7 @@ describe('a program over several topics', () => {
     e.registerProgram({ hash: OTHER, reduce: state => ({ state }) })
     e.bindInitial('page', OTHER, {})
     const outsider = createLogIdentity()
-    const alone: AuthorityOracle = { ...oracle, can: p => p !== principalIdHexSync(outsider.publicKey) && p !== bytesToHex(outsider.publicKey) }
+    const alone = without(principalIdHexSync(outsider.publicKey))
     const two = written(people[0]!, { logId: LOG_ID, domain: 'd', at: 1009, commands: [{ topic: 'account/1', command: 'do', input: encodeKernelCbor(pay) }, { topic: 'account/2', command: 'do', input: encodeKernelCbor({ ...pay, from: 'account/2', to: 'account/1' }) }] }).said
     const refused: [LogEntry, string][] = [
       [factOf(1001, { odd: 1 }, {}, 'account/1'), 'program:work_limit'],
@@ -265,11 +267,11 @@ describe('a program over several topics', () => {
       [factOf(1010, pay, { expects: [{ topic: 'account/1', entry: 'e'.repeat(64) }] }), 'ASSUMPTION_FAILED:account/1'],
     ]
     const root = digestOf(e)
-    expect((await e.fold(refused.map(([f]) => ({ ...row(f), authority: alone })))).map(o => o.reason)).toEqual(refused.map(([, why]) => why))
+    expect((await e.fold(refused.map(([f]) => ({ ...row(f), rules: alone })))).map(o => o.reason)).toEqual(refused.map(([, why]) => why))
     expect((await e.fold([row(two)])).map(o => o.reason)).toEqual(['ATOMIC_FACT_SKIPPED_AFTER_FAILURE', 'topic:one_command'])
     expect([program.calls, digestOf(e), e.foldHeads().authors.size]).toEqual([0, root, 0])
     // Whoever the log lets write nothing: the program judges them
-    expect(await e.fold([{ ...row(factOf(1011, pay, {}, undefined, outsider)), authority: alone }])).toMatchObject([{ status: 'accepted' }])
+    expect(await e.fold([{ ...row(factOf(1011, pay, {}, undefined, outsider)), rules: alone }])).toMatchObject([{ status: 'accepted' }])
     expect(program.calls).toBe(1)
   })
 
@@ -306,8 +308,8 @@ describe('a program over several topics', () => {
     }
     expect([program.calls - calls, digestOf(e)]).toEqual([0, root])
     // Who may not write the page pays for nothing there either
-    const outsider = createLogIdentity(), alone: AuthorityOracle = { ...oracle, can: p => p !== principalIdHexSync(outsider.publicKey) && p !== bytesToHex(outsider.publicKey) }
-    expect((await e.fold([{ ...row(mixed(1003, pay, 'x', true, outsider)), authority: alone }])).map(o => o.reason)).toEqual(['ATOMIC_FACT_SKIPPED_AFTER_FAILURE', 'UNAUTHORIZED_WRITE:page'])
+    const outsider = createLogIdentity(), alone = without(principalIdHexSync(outsider.publicKey))
+    expect((await e.fold([{ ...row(mixed(1003, pay, 'x', true, outsider)), rules: alone }])).map(o => o.reason)).toEqual(['ATOMIC_FACT_SKIPPED_AFTER_FAILURE', 'UNAUTHORIZED_WRITE:page'])
     expect([program.calls - calls, digestOf(e)]).toEqual([0, root])
 
     // The program refuses: it keeps its fee, and nothing else stays

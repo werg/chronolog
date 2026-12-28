@@ -2,7 +2,7 @@
 import './lib/contain-tmp.ts'
 import { bundledNpmNotices } from './lib/bundled-notices.ts'
 import { execNpmSync } from './lib/npm-cli.ts'
-import { bundlePortableEntries, entriesLoadedTooEarly, LIVE_VIEW, portableEntries, pureExternals } from './lib/session-entries.ts'
+import { bundlePortableEntries, entriesLoadedTooEarly, BESIDE_BROWSER, portableEntries, pureExternals } from './lib/session-entries.ts'
 import { WASM_ARTIFACTS, wasmArtifactInputs, wasmCargoNotices, wasmExportMap } from './lib/wasm-artifacts.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -99,7 +99,7 @@ assert(
     || value.path.startsWith('node:')
     || value.path === 'module'
     || value.path === './webrtc.mjs'
-    || value.path === LIVE_VIEW
+    || BESIDE_BROWSER.includes(value.path)
     || value.path === 'quickjs-emscripten-core'
     || (value.path === 'binaryen' && value.kind === 'dynamic-import')),
   'The session artifact may import only declared zero-node-gyp runtime dependencies',
@@ -153,7 +153,7 @@ assert.deepEqual(entriesLoadedTooEarly(root, [bundled.metafile, browserBundled.m
     minify: true,
     format: 'esm',
     write: false,
-    external: [...pureExternals, LIVE_VIEW],
+    external: [...pureExternals, ...BESIDE_BROWSER],
   })
   const bytes = left.outputFiles[0]!.contents.length
   assert(bytes <= 40 * 1024, `The browser entry keeps ${Math.round(bytes / 1024)} KB in every page (at most 40): something runs at the top of a module`)
@@ -164,6 +164,8 @@ assert.deepEqual(entriesLoadedTooEarly(root, [bundled.metafile, browserBundled.m
 // The approval window has its own: it is a page by itself, on another origin, that loads no other entry
 const mldsaCopies = Object.entries(runtimeModules)
   .filter(([path, mod]) => path !== 'approval-window.mjs' && mod.inputs.includes('packages/protocol/src/mldsa65-wasm.ts')).map(([path]) => path)
+const rightsCopies = Object.entries(runtimeModules).filter(([path, mod]) => path !== 'approval-window.mjs' && mod.inputs.includes('packages/authority/src/rights-wasm.ts')).map(([path]) => path)
+assert(rightsCopies.length === 1, `The session artifact must embed the rights module once, found ${rightsCopies.length}: ${rightsCopies.join(', ')}`)
 assert(mldsaCopies.length === 1, `The session artifact must embed ML-DSA-65 once, found ${mldsaCopies.length}: ${mldsaCopies.join(', ')}`)
 
 // Include compiled sqlite-cas.wasm + manifest for zero-node-gyp deterministic SQLite-CAS in Node, Browser & Cloudflare Workers!

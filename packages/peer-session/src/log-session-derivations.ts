@@ -1,7 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
-import type { AuthorityOracle, DomainFoldEngine, FoldInterruptedError, PendingStep, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
+import type { DomainFoldEngine, FoldInterruptedError, PendingStep, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
 import type { GuestEntry } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type {
@@ -55,7 +55,7 @@ export interface LogSessionDerivationsAccess {
   /** The writes this device prepares that an abort may stop, by fact id (`DerivationTableOptions.abortFor`). */
   readonly abortable: Map<string, AbortSignal>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
-  makeAuthorityOracle(): AuthorityOracle
+  trialOf(domain: string, entry: LogEntry, at?: { readonly position?: number }): FoldRow
   readonly domainSpecs: Map<string, DomainRecord>
   readonly logId: string
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
@@ -141,7 +141,7 @@ export async function ranAlready(session: LogSessionDerivationsAccess, domain: s
   // The run that is stopped before it begins is the one nobody has an answer for
   session.abortable.set(entry.id, AbortSignal.abort())
   try {
-    await session.fold(engine, [{ entry, authorityPosition: position, authority: session.makeAuthorityOracle() }])
+    await session.fold(engine, [session.trialOf(domain, entry, { position })])
     return true
   } catch { return false } finally { session.abortable.delete(entry.id) }
 }

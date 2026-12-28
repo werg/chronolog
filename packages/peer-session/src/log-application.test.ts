@@ -7,7 +7,8 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
-import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { LogEntrance } from './log-entrance.js'
@@ -2107,7 +2108,9 @@ describe('joining a log', () => {
     // A forged token (another key) is no invite
     await expect(by.join({ inviteToken: 'ab'.repeat(32) })).rejects.toThrow('AUTHORITY_INVITE_INVALID')
     // An expired one is refused at the authority clock
-    const old = await a.createInvite({ role: 'writer', expiresAtMs: Date.now() - 1 })
+    await expect(a.createInvite({ role: 'writer', expiresAtMs: Date.now() - 1 })).rejects.toThrow('this invitation is over already')
+    const overAt = Date.now() + 1_000, old = await a.createInvite({ role: 'writer', expiresAtMs: overAt })
+    await new Promise(resolve => setTimeout(resolve, overAt - Date.now() + 5))
     await expect(by.join({ inviteToken: old.token })).rejects.toThrow('AUTHORITY_INVITE_EXPIRED')
 
     // The host's sign-in attestation admits with what the page grants signed-in accounts (writer)
@@ -2243,8 +2246,8 @@ describe('approval mode and the owner account', () => {
     await bp.sync()
     expect(bp.isAdministrator()).toBe(true)
     // A writer can change neither
-    await expect(bg.setAdmissionMode('attested')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
-    await expect(bg.grant({ subject: 'acct:acct:owner', role: 'owner' })).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    await expect(bg.setAdmissionMode('approval')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    await expect(bg.grant({ subject: 'acct:acct:owner', role: 'admin' })).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
     for (const s of [a, bg, bh, bp, bs]) await s.close()
   }, 120_000)
 
@@ -2874,7 +2877,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     // The admin may not remove a holder of the group: removing a key needs everything it holds
     const ad = await open(admin)
     await ad.sync()
-    await expect(ad.removeDevice(w2.id)).rejects.toThrow(/AUTHORITY_UNAUTHORIZED: removing this key needs \w+ on keys:/u)
+    await expect(ad.removeDevice(w2.id)).rejects.toThrow(/AUTHORITY_UNAUTHORIZED: it takes \w+ on keys:/u)
     // The owner may, and holds the group: it rotates it with the removal, never leaving it stale
     await a.removeDevice(w2.publicKeyHex)
     expect(epoch()).toBe(keyed + 1)

@@ -1,0 +1,306 @@
+//! The module as the runner calls it: `alloc` for a message, `call`, and the runner's words for the state (docs/BATCH_PROGRAMS.md, "The words").
+//! Every call begins with the memory that the module was compiled with.
+use crate::{gained::*, index, may::*, rows::*, state::*};
+use alloc::{vec, vec::Vec};
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::UnsafeCell;
+
+mod raw {
+    #[link(wasm_import_module = "state")]
+    extern "C" {
+        pub fn topic(name: *const u8, size: usize) -> u32;
+        pub fn get(topic: u32, path: *const u8, size: usize) -> i32;
+        pub fn answer(to: *mut u8);
+        pub fn list(topic: u32, path: *const u8, size: usize, most: u32, after: *const u8, after_size: usize) -> i32;
+        pub fn set(topic: u32, path: *const u8, size: usize, value: *const u8, value_size: usize);
+        pub fn drop(topic: u32, path: *const u8, size: usize);
+    }
+}
+
+/// Enough for some dozens of facts in one change. A call that needs more lets the memory grow, and then the runner has to make a new one.
+const ARENA: usize = 768 << 10;
+#[repr(align(16))]
+struct Room(UnsafeCell<[u8; ARENA]>, UnsafeCell<(usize, usize)>, UnsafeCell<usize>);
+unsafe impl Sync for Room {}
+/// Memory is only taken: a call is short, and the next one begins anew.
+#[global_allocator]
+static ROOM: Room = Room(UnsafeCell::new([0; ARENA]), UnsafeCell::new((0, 0)), UnsafeCell::new(0));
+unsafe impl GlobalAlloc for Room {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let (at, end) = &mut *self.1.get();
+        if *end == 0 {
+            (*at, *end) = (self.0.get() as usize, self.0.get() as usize + ARENA)
+        }
+        let from = at.next_multiple_of(layout.align());
+        if layout.size() <= *end - from.min(*end) {
+            *at = from + layout.size();
+            *self.2.get() = (*self.2.get()).max(*at);
+            return from as *mut u8;
+        }
+        let pages = layout.size().div_ceil(1 << 16).max(core::arch::wasm32::memory_size(0));
+        let old = core::arch::wasm32::memory_grow(0, pages);
+        if old == usize::MAX {
+            return core::ptr::null_mut();
+        }
+        (*at, *end) = ((old << 16) + layout.size(), (old + pages) << 16);
+        (old << 16) as *mut u8
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        let (at, _) = &mut *self.1.get();
+        // What was taken last goes back, as a list does that grows
+        if p as usize + layout.size() == *at {
+            *at = p as usize
+        }
+    }
+}
+/// The part of the room that this call never took, as `from << 32 | to`: it is still as it was compiled, so the runner puts back everything but this.
+#[no_mangle]
+pub extern "C" fn untouched() -> u64 {
+    let (start, taken) = (ROOM.0.get() as usize, unsafe { *ROOM.2.get() });
+    ((start.max(taken) as u64) << 32) | (start + ARENA) as u64
+}
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
+
+/// The steps to a row: its table and, in it, what the key is made of. `None` stands for the end of a prefix.
+fn path(key: &[u8]) -> Vec<u8> {
+    let (table, rest) = (key[0], &key[1..]);
+    let mut steps: Vec<(u8, &[u8])> = vec![(1, match table {
+        WHO => b"who",
+        CONDITION => b"rules",
+        VOICES => b"voices",
+        HELD => b"held",
+        index::IN => b"in",
+        index::GIVEN => b"given",
+        TOPIC => b"topics",
+        _ => b"keys",
+    })];
+    let at = match table {
+        WHO => 1,
+        index::IN => 4,
+        index::KEYS => 32,
+        // A place has no zero in it
+        HELD | index::GIVEN => rest.iter().position(|b| *b == 0).unwrap_or(rest.len()),
+        _ => rest.len(),
+    }
+    .min(rest.len());
+    let gap = matches!(table, HELD | index::GIVEN) as usize;
+    if at > 0 {
+        steps.push((2, &rest[..at]));
+        if rest.len() > at + gap {
+            steps.push((2, &rest[at + gap..]))
+        }
+    }
+    let mut out = Vec::from((steps.len() as u32).to_le_bytes());
+    for (kind, bytes) in steps {
+        out.extend((bytes.len() as u32 + 1).to_le_bytes());
+        out.push(kind);
+        out.extend(bytes)
+    }
+    out
+}
+struct Runner(u32);
+fn answer(size: i32) -> Option<Vec<u8>> {
+    let mut out = vec![0; usize::try_from(size).ok()?];
+    unsafe { raw::answer(out.as_mut_ptr()) };
+    Some(out)
+}
+/// The head of a CBOR value of one kind, and what it says.
+fn head(major: u8, n: usize) -> Vec<u8> {
+    let m = major << 5;
+    match n {
+        0..=23 => vec![m | n as u8],
+        24..=0xff => vec![m | 24, n as u8],
+        0x100..=0xffff => [&[m | 25][..], &(n as u16).to_be_bytes()].concat(),
+        _ => [&[m | 26][..], &(n as u32).to_be_bytes()].concat(),
+    }
+}
+fn body(value: &[u8]) -> (usize, &[u8]) {
+    let wide = match value[0] & 31 { 24 => 1, 25 => 2, 26 => 4, 27 => 8, _ => 0 };
+    let n = if wide == 0 { (value[0] & 31) as usize } else { value[1..1 + wide].iter().fold(0, |n, b| n << 8 | *b as usize) };
+    (n, &value[1 + wide..])
+}
+impl State for Runner {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let p = path(key);
+        answer(unsafe { raw::get(self.0, p.as_ptr(), p.len()) }).map(|v| if key[0] == HELD { v } else { body(&v).1.to_vec() })
+    }
+    fn list(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        const MOST: u32 = 256;
+        let (p, mut all, mut after) = (path(prefix), Vec::new(), Vec::new());
+        loop {
+            let Some(some) = answer(unsafe { raw::list(self.0, p.as_ptr(), p.len(), MOST, after.as_ptr(), after.len()) }) else { return all };
+            let (mut r, mut n) = (&some[..], 0);
+            while let Some((size, rest)) = r.split_first_chunk() {
+                let (step, rest) = rest.split_at(u32::from_le_bytes(*size) as usize);
+                after = step.to_vec();
+                // Its kind goes before it, as in a path
+                all.push([prefix, &step[1..]].concat());
+                r = rest;
+                n += 1
+            }
+            if n < MOST {
+                return all;
+            }
+        }
+    }
+}
+
+static mut INPUT: Vec<u8> = Vec::new();
+static mut OUTPUT: Vec<u8> = Vec::new();
+#[no_mangle]
+pub extern "C" fn alloc(length: u32) -> *mut u8 {
+    unsafe {
+        INPUT = vec![0; length as usize];
+        (*(&raw mut INPUT)).as_mut_ptr()
+    }
+}
+fn who(r: &mut Reader) -> Who {
+    match r.u8() {
+        1 => Who::Set(r.u32()),
+        2 => Who::Person(r.id()),
+        _ => Who::Key(r.id()),
+    }
+}
+/// Somebody of the log, or (4) somebody as a row makes them: who they are, and the row.
+fn subject(r: &mut Reader) -> Subject {
+    if r.0.first() != Some(&4) {
+        return Subject::Of(who(r));
+    }
+    r.u8();
+    let who = who(r);
+    let n = r.u32() as usize;
+    let row = Row::read(r.take(n)).unwrap_or_else(|| core::arch::wasm32::unreachable());
+    Subject::As(who, row)
+}
+fn change(r: &mut Reader) -> Change {
+    let (author, at) = (r.id(), r.i64());
+    let along = (0..r.u16()).map(|_| r.id()).collect();
+    let facts = (0..r.u16())
+        .map(|_| match r.u8() {
+            1 => Fact::Vouched { key: r.id(), person: r.id() },
+            2 => Fact::Asked { key: r.id(), person: r.id() },
+            3 => Fact::Shown { who: who(r), set: r.u32() },
+            _ => Fact::Agreed { place: r.bytes().to_vec() },
+        })
+        .collect();
+    let edits = (0..r.u32())
+        .map(|_| {
+            let key = r.bytes().to_vec();
+            (key, (r.u8() == 1).then(|| { let n = r.u32() as usize; r.take(n).to_vec() }))
+        })
+        .collect();
+    Change { author, at, along, facts, edits }
+}
+
+/// 1: until when somebody may do this there (who, word, place; the end). 2: who may, at a time (word, time, place; each with their end).
+/// 3: whether a change of rights is allowed (0, or why not, who, the word and the place). 4: the same, and it is made.
+/// 5: all that somebody may do at a place (each word and its end). 6: by which rows they may do one thing there (the set or 0, the end, where it was given).
+/// 7: the sets that somebody is in, however deep (each with its end). 8: every place where they were given a word, as 6. 9: whether the log names them, at a time.
+#[no_mangle]
+pub extern "C" fn call(_: u32, _: u32) -> u64 {
+    let input = unsafe { &*(&raw const INPUT) };
+    let mut r = Reader::new(input);
+    let state = Runner(unsafe { raw::topic(b"/".as_ptr(), 1) });
+    let mut out = Vec::new();
+    let kind = r.u8();
+    match kind {
+        1 => {
+            let (who, word, place) = (subject(&mut r), r.u32(), r.bytes());
+            let side = Side::new(&state, None);
+            out.extend(side.until(&side.reach_of(&who), word, place, &Counting::Aside).to_le_bytes())
+        }
+        2 => {
+            let (word, at, place) = (r.u32(), r.i64(), r.bytes());
+            for (who, until) in index::holders(&Side::new(&state, None), word, place, at) {
+                out.extend(&who.key()[1..]);
+                out.extend(until.to_le_bytes())
+            }
+        }
+        5 => {
+            let (who, place) = (subject(&mut r), r.bytes());
+            let side = Side::new(&state, None);
+            for (word, until) in words(&side, &side.reach_of(&who), place) {
+                out.extend(word.to_le_bytes());
+                out.extend(until.to_le_bytes())
+            }
+        }
+        6 | 8 => {
+            let (who, word) = (subject(&mut r), r.u32());
+            let side = Side::new(&state, None);
+            let reach = side.reach_of(&who);
+            for (set, at, until) in if kind == 6 { by_what(&side, &reach, word, r.bytes()) } else { given(&side, &reach, word) } {
+                out.extend(set.to_le_bytes());
+                out.extend(until.to_le_bytes());
+                out.extend((at.len() as u16).to_le_bytes());
+                out.extend(at)
+            }
+        }
+        7 => {
+            for (set, until) in Side::new(&state, None).reach_of(&subject(&mut r)).sets {
+                out.extend(set.to_le_bytes());
+                out.extend(until.to_le_bytes())
+            }
+        }
+        9 => {
+            let (who, at) = (subject(&mut r), r.i64());
+            let side = Side::new(&state, None);
+            let row = match &who {
+                Subject::Of(who) => side.row(who),
+                Subject::As(_, row) => alloc::rc::Rc::new(row.clone()),
+            };
+            out.push(named(&side, &row, at) as u8)
+        }
+        3 | 4 => {
+            let c = change(&mut r);
+            // Only what somebody says themselves: what follows from it the module writes
+            if !c.edits.keys().all(|k| Who::read(k).is_some() || (matches!(k.first(), Some(&CONDITION | &TOPIC)) && k.len() > 1)) {
+                core::arch::wasm32::unreachable()
+            }
+            match gained(&state, &c) {
+                Ok(()) => {
+                    out.push(0);
+                    if kind == 4 {
+                        make(&state, &c.edits)
+                    }
+                }
+                Err(no) => {
+                    out.push(no.why as u8);
+                    let who = no.who.map(|w| w.key()[1..].to_vec()).unwrap_or_default();
+                    out.push(who.len() as u8);
+                    out.extend(who);
+                    out.extend(no.word.to_le_bytes());
+                    out.extend(&no.place)
+                }
+            }
+        }
+        _ => {}
+    }
+    if !r.done() {
+        core::arch::wasm32::unreachable()
+    }
+    let output = unsafe { &mut *(&raw mut OUTPUT) };
+    *output = out;
+    (output.as_ptr() as u64) << 32 | output.len() as u64
+}
+fn make(state: &Runner, edits: &Edits) {
+    let (more, counts) = index::follow(state, edits);
+    let put = |key: &[u8], value: Option<Vec<u8>>| {
+        let p = path(key);
+        unsafe {
+            match value {
+                Some(v) => raw::set(state.0, p.as_ptr(), p.len(), v.as_ptr(), v.len()),
+                None => raw::drop(state.0, p.as_ptr(), p.len()),
+            }
+        }
+    };
+    for (key, value) in edits.iter().chain(&more) {
+        put(key, value.as_ref().map(|v| [&head(2, v.len())[..], v].concat()))
+    }
+    for (key, by) in counts {
+        let n = state.get(&key).map_or(0, |v| body(&v).0 as i64) + by;
+        put(&key, (n > 0).then(|| head(0, n as usize)))
+    }
+}

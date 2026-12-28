@@ -9,7 +9,8 @@ import {
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm, buildWasiImportCallWasm } from '../../materializer/src/wasi-process-test-fixture.js'
-import { createLog, createLogIdentity, LogService, LogSession } from '../../peer-session/src/log-session.js'
+import { createLog, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
+import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { claimsAbout } from '../../peer-session/src/entries.fixture.js'
 
 const signer = '1'.repeat(64)
@@ -166,7 +167,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
       const elsewhere = trust([claim]), moved = { ...request, context: { version: contextVersion + 1 } }
       await elsewhere.resolve(moved)
       expect(elsewhere.known(moved)?.output).toEqual(output)
-      await expect(trust([{ ...claim, runtime: 'riscv-linux-v1' }]).resolve(request)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
+      await expect(trust([{ ...claim, runtime: 'esm-quickjs' }]).resolve(request)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
     }), { numRuns: 40 })
   })
 })

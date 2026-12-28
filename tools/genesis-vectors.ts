@@ -45,8 +45,8 @@ const { seed, parts } = decodeGenesis(genesisBytes(ordinary)), at = (name: strin
 const changed = (name: string, value: unknown): EntryPart[] => parts.map(p => p[0] === name ? [name, value] : p)
 const bytes = (list: readonly (readonly unknown[])[], of: unknown = seed) => hex(encodeKernelCbor([of, list]))
 const swapped = [...parts]
-swapped[at('rules')] = parts[at('roles')]!
-swapped[at('roles')] = parts[at('rules')]!
+swapped[at('rights')] = parts[at('roles')]!
+swapped[at('roles')] = parts[at('rights')]!
 // Of these no device makes an id: they are no genesis
 const refused = [
   { name: 'one part left out', bytes: bytes(parts.filter(p => p[0] !== 'rate')) },
@@ -65,7 +65,7 @@ const refused = [
 const noLog = [
   { name: 'a key as text', bytes: bytes(changed('creator', ordinary.creator)) },
   { name: 'no interpreter', bytes: bytes(changed('interpreter', null)) },
-  { name: 'rules that are no hash', bytes: bytes(changed('rules', 'standard')) },
+  { name: 'rights that are no hash', bytes: bytes(changed('rights', 'standard')) },
   { name: 'a start that does not follow from its signers', bytes: bytes(changed('start', fill(7))) },
 ]
 const shownFrom = ({ seed, parts }: GenesisParts, name: string, id: string, as: string, holds: boolean, why: string) => {

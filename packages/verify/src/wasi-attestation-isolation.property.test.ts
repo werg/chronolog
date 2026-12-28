@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest'
 import { QuickJsSandbox, putWasiProcV3Descriptor, type ReducerInvocationInput } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession } from '../../peer-session/src/log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession } from '../../peer-session/src/log-session.js'
+import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { claimsAbout } from '../../peer-session/src/entries.fixture.js'
 
 const source = `

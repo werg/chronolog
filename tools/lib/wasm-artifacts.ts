@@ -58,6 +58,15 @@ export const WASM_ARTIFACTS: readonly WasmArtifact[] = [
     target: 'wasm32-unknown-unknown',
   },
   {
+    id: 'rights.wasm',
+    workspacePath: 'packages/authority/wasm/rights.wasm',
+    tarballPath: 'wasm/rights.wasm',
+    exportPath: './rights.wasm',
+    cargoManifest: 'rust/core/Cargo.toml',
+    cargoLock: 'rust/core/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
+  {
     id: 'tree-check.wasm',
     workspacePath: 'packages/state-tree/wasm/tree-check.wasm',
     tarballPath: 'wasm/tree-check.wasm',

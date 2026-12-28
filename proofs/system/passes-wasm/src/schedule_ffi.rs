@@ -322,6 +322,7 @@ pub fn exec(store: &mut ScheduleStore, h: u32, op: u32, a: u32, b: u32, c: u32, 
             Ok(Err(Blocked::BrokenPipe)) => -2,
             Err(m) => err(out, &m),
         },
+        23 => { s.replace_len(a, d as usize); 0 }
         _ => err(out, "PROCESS_SCHEDULE_UNKNOWN_OP"),
     }
 }
@@ -521,6 +522,43 @@ pub fn buf_op(store: &mut ScheduleStore, h: u32, op: u32, input: &[u8], out: &mu
                 Ok(snap) => { write_snapshot(&mut w, &snap); 0 }
                 Err(m) => err(out, &m),
             }
+        }
+        // 19: take_released() -> the pipes that lost the last holder of one end
+        19 => { w.u32s(&s.take_released()); 0 }
+        // 20: awaited() -> the pipes that somebody waits to read
+        20 => { w.u32s(&s.awaited()); 0 }
+        // 21: pids()
+        21 => { w.u32s(&s.pids()); 0 }
+        // 22: about(pid, tid)
+        22 => {
+            let (Ok(pid), Ok(tid)) = (r.u32(), r.u32()) else { return err(out, "bad_input"); };
+            match s.about(pid, tid) {
+                None => w.u8(0),
+                Some((parent, group, session, threads, memory, end, state)) => {
+                    w.u8(1);
+                    w.u32(parent);
+                    w.u32(group);
+                    w.u32(session);
+                    w.u32(threads);
+                    w.u64(memory);
+                    match end {
+                        None => w.u8(0),
+                        Some(e) => {
+                            w.u8(1);
+                            w.i32(e.exit_code);
+                            w.i32(e.signal.map_or(-1, |s| s));
+                        }
+                    }
+                    w.u8(state);
+                }
+            }
+            0
+        }
+        // 23: fed_at(pipe)
+        23 => {
+            let Ok(pipe) = r.u32() else { return err(out, "bad_input"); };
+            w.u8(s.fed_at(pipe));
+            0
         }
         _ => err(out, "PROCESS_SCHEDULE_UNKNOWN_OP"),
     }

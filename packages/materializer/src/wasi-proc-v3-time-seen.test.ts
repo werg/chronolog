@@ -11,7 +11,7 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 // a program a time that isn't its own.
 
 const ok = (call: string) => `(if ${call} (then (unreachable)))`
-const PATHS = { proc: '/proc', self: '/proc/self', src: '/src', db: '/db', sys: '/sys/log', info: '/proc/self/info.json', made: '/tmp/d' } as const
+const PATHS = { proc: '/proc', memory: '/proc/meminfo', boot: '/proc/stat', src: '/src', db: '/db', sys: '/sys/log', info: '/sys/info.json', made: '/tmp/d' } as const
 const NAMES = Object.keys(PATHS) as (keyof typeof PATHS)[]
 const path = (name: keyof typeof PATHS) => `(i32.const ${1024 + 32 * NAMES.indexOf(name)}) (i32.const ${PATHS[name].length})`
 /** Looks at `name`, whose record is then at 256. */
@@ -62,7 +62,7 @@ describe('a job at two times', () => {
   it.each([
     ['only waits for its terminal, without an end', wait()],
     ['waits with an end, which counts from its start', wait(1000), 1000],
-    ['looks up and opens what is made for the run', (['proc', 'self', 'src', 'db', 'sys'] as const).map(name => stat(name) + open(name)).join('') + wait()],
+    ['looks up and opens what is made for the run', (['proc', 'memory', 'src', 'db', 'sys'] as const).map(name => stat(name) + open(name)).join('') + wait()],
   ] as [string, string, number?][])('is the same one where it %s', async (_, body, waits) => {
     const start = await job(body), first = await start(10)
     expect(first).toMatchObject({ output: { status: 'suspended', waitTimeoutMs: waits ?? null }, seen: false })
@@ -76,6 +76,7 @@ describe('a job at two times', () => {
     ['makes a directory, which keeps the time', MADE + wait()],
     ['looks at a file whose text has the time', stat('info') + wait()],
     ['opens it', open('info') + wait()],
+    ['reads when its job began', open('boot') + wait()],
   ])('has seen the time where it %s', async (_, body) => {
     const start = await job(body)
     expect(await start(10)).toMatchObject({ output: { status: 'suspended' }, seen: true })
@@ -93,7 +94,7 @@ describe('a job at two times', () => {
 
 it('a run that shows the time of what is made for it shows its own', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const bytes = program(`${stat('proc')} (call $exit (i32.wrap_i64 (i64.div_u (i64.load (i32.const 304)) (i64.const 1000000))))`)
+  const bytes = program(`${stat('src')} (call $exit (i32.wrap_i64 (i64.div_u (i64.load (i32.const 304)) (i64.const 1000000))))`)
   const descriptor = { ...LIMITS, program: casRef((await putBlobDag(cas, bytes, 'public')).hash) }
   expect((await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { timeMs: 42 }, queryTopic })).output).toMatchObject({ exitCode: 42 })
 })

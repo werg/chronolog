@@ -5,15 +5,8 @@ import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { deviceSubjectOf } from './datalog-authority.js'
-import {
-  LogService,
-  LogSession,
-  admitPrincipal,
-  createLog,
-  createLogIdentity,
-  type DomainLogGenesis,
-  type LogPrincipalIdentity,
-} from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, store = new MemoryBytesStore()) {
   const cas = new ContentAddressedStore({ store })

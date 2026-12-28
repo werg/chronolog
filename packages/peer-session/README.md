@@ -298,6 +298,7 @@ The main entry also reads content lists and blobs (`contentListNodes`, `contentR
 | Subpath | Purpose |
 | --- | --- |
 | `/browser`, `/worker` | Browser storage, tab ownership, log RPC and worker services |
+| `/rtc-connections` | What `/browser` loads by itself to serve WebRTC connections. A page that serves the package's files serves this one too |
 | `/live-view` | Reactive views (`createLiveView`, `createViewStore`) and stale picture snapshots (`LiveViewSnapshot`, `PagePictures`) |
 | `/log-service` | Host a log service, connect over HTTP or serve an application over a message port |
 | `/signing` | ML-DSA-65 and the signed-record codec (`signRecord`, `verifyRecord`, `createSigningIdentity`, `importSigningIdentity`, `exportSigningIdentity`) for a host, CLI or tab that signs or verifies without a session |
@@ -332,6 +333,7 @@ When installed from the published `@chronolog/peer-session` package (`pnpm packa
 | --- | --- |
 | `/sqlite-cas.wasm` | Deterministic SQLite + FTS5 + `sqlite-vec` CAS VFS runtime |
 | `/mldsa65.wasm` | FIPS 204 ML-DSA-65 signing and verification module |
+| `/rights.wasm` | Who may do what in a log (`installRights`) |
 | `/state-tree.wasm`, `/tree-check.wasm` | `@chronolog/state-tree` prover/builder (`installStateTree`) and lightweight proof verifier (`installTreeCheck`) |
 | `/engine.wasm` | Raft and Malachite WASI reactor bytes for `createCommitteeEngine` |
 | `/wasm-native-checker-metered.wasm` | The pinned verifier of process proofs, for `installProcessProofVerifier` |

@@ -5,7 +5,7 @@ A program built for WASI Preview 1 runs in Chronolog so that every device comes 
 ## Commands inside reducers
 
 `putWasiProcV3Descriptor()` stores a grant: one exact program and its fixed limits. Bind its
-reference in the topic's `config.derive.descriptors`, just as for a machine descriptor.
+reference in the topic's `config.derive.descriptors`, just as for any derivation descriptor.
 
 ```ts
 import { casRef, putBlobDag } from '@chronolog/records'
@@ -368,12 +368,14 @@ The v3 process host and its WASI continuations provide `wasi_ext` by default. Ea
   of one job, never between runs, and a checkpoint keeps them.
 - `sig_next(out)` takes the oldest pending signal number from the process's inbox (terminal `ISIG` characters, proc-tree `signal`/`resize` deliveries and `proc_kill`), or stores 0. Taking one cancels the wait of a read or poll that has just answered `AGAIN`, so the guest can run its handler first.
 - In a proc-tree quantum, `poll_oneoff` answers what is ready now; otherwise it answers `AGAIN` and suspends the process until input arrives or its earliest clock deadline (`waitReason` `input` with `waitTimeoutMs`, or `stdin` without a clock). A wait without a clock keeps no time, so it is the same checkpoint whenever it began. Relative clocks restart on each call, so a libc that retries should convert them to absolute ones. Waiting only on descriptors that no delivery can make ready is `DEADLK`.
-- A proc-tree quantum also answers `fd_pread` on files (`SPIPE` on stdio, pipes and sockets) and `path_readlink` on drive links.
+- `fd_pread` and `fd_pwrite` work on files and on `/dev/null` and its like. Pipes, sockets, terminals and standard streams have no positions (`SPIPE`); a directory is `ISDIR` to read and `BADF` to write.
+- A proc-tree quantum also answers `path_readlink` on drive links.
 - A proc-tree process mounts packages read-only at `/pkg/<name>`, through the same package view as a one-shot run: the descriptor's `packages` with the process's `spawn` `packages` over them. They are step inputs and part of the process's `stateRoot`, so a replay and a fork read the same bytes, and a narrowed `vfsAllow` does not hide them. Reading them records no drive read. A package file open across a suspension is reopened from the package on resume and never copied into the checkpoint. Creating or truncating under `/pkg` answers `ROFS`, writing to a package file `BADF`. Outside `/mnt` and `/pkg` only the root directory exists: a missing path there is `NOENT` (a program probing a search path such as `/usr/lib/python3.13` moves on), and creating one is `ROFS` (`INVAL` in a one-shot run, whose namespaces are its own).
 - In a proc-tree quantum `CLOCK_REALTIME` (0) is `tx.clockMs`, like a one-shot run's, but never earlier than at the process's last step, since two people's clocks may differ. A sleeping process wakes by that clock. The CPU clocks (2, 3) count the work the process has done across all its steps, at [the rate of a one-shot run](#the-time-of-a-run). `CLOCK_MONOTONIC` (1) is the time since the job started, which is 0 in its first step, plus the CPU clock: a loop polling it sees it advance with the work it does, a wait sees it advance by the time between the operations that resume it, and a fork goes on from its parent's. Replays read the same values.
 - `map_shared(addr, length, prot, fd, offset)` shares the program's memory from `addr` on with the open file at `offset`, both whole 4 KiB blocks, or for `fd` -1 with the processes it forks ([shared memory](#shared-memory)). Where the process already shows this part of the file, and may do there what it asks for, the answer is `EXIST` and the word at `addr` says where, so that it uses the same memory again. `map_move(addr, to, length)` puts a map elsewhere and gives it another length. `munmap`, `mprotect(addr, length, prot)` and `msync(addr, length, flags)` take any whole blocks, also a part of a map or several. The program gives the memory and keeps it afterwards. Private maps are the C library's own business: it reads the file into memory.
-- Sockets reach the processes of the same job and nothing else. `sock_open(domain, type, fdOut)` takes `AF_UNIX` (1) or `AF_INET` (2) and `SOCK_STREAM` (1) or `SOCK_DGRAM` (2), with `0x80000` added for one that closes with another program; `sock_pair(type, fdsOut)` gives two that are connected. An address (`sock_bind`, `sock_connect(fd, addr, len)`) is up to 256 bytes of UTF-8: for `AF_INET` `127.0.0.1:port` or `0.0.0.0:port`, which is the same place and reads back as it was bound, where port 0 is the next free one from 49152 on, and for `AF_UNIX` whatever name the program chooses (the C library has files for them). `sock_listen(fd, backlog)`, `sock_accept(fd, fdOut, flags)`, `sock_shutdown(fd, how)` (1 reading, 2 writing), and `sock_name(fd, peer, addr, cap, out)`, which answers the address's length and the domain.
+- Sockets reach the processes of the same job and nothing else. `sock_open(domain, type, fdOut)` takes `AF_UNIX` (1) or `AF_INET` (2) and `SOCK_STREAM` (1) or `SOCK_DGRAM` (2), with `0x80000` added for one that closes with another program; `sock_pair(type, fdsOut)` gives two that are connected. An address (`sock_bind`, `sock_connect(fd, addr, len)`) is up to 256 bytes of UTF-8: for `AF_INET` `127.0.0.1:port` or `0.0.0.0:port`, which is the same place and reads back as it was bound, where port 0 is the next free one from 49152 on, and for `AF_UNIX` whatever name the program chooses (the C library has files for them). `sock_listen(fd, backlog)`, `sock_accept(fd, fdOut, flags)`, `sock_shutdown(fd, how)` (1 reading, 2 writing, and [how it breaks off](#a-connection-that-breaks-off)), and `sock_name(fd, peer, addr, cap, out)`, which answers the address's length and the domain.
 - A connected stream is two pipes of the job's schedule, so whoever reads, writes or accepts waits, wakes, finds an end or `EPIPE`, and is in a checkpoint as with a pipe. (Over `AF_INET` the first write after the other side closed still succeeds, as over TCP.) It is connected before it is accepted; what was sent waits there. A datagram goes whole into the pipe of the socket it is for and waits for room there. It is `CONNREFUSED` where nobody has the address, and where who has it is connected to another (for `AF_UNIX`, `PERM`). An `AF_INET` datagram socket can connect to an address that nobody has yet. `sock_send(fd, ptr, len, flags, addr, addrLen, out)` and `sock_recv(fd, ptr, len, flags, addr, cap, out)` take flag 2 for a call that does not wait and 1 to leave what is read; `sock_recv` answers three words: the bytes, the length of the sender's address, and that of the whole datagram. `fd_read`, `fd_write` and `poll_oneoff` work on sockets too.
+- <a id="a-connection-that-breaks-off"></a>The last close of a stream breaks the connection off where something came that nobody has read, where nobody had accepted it, and over `AF_INET` after `sock_shutdown(fd, 4)`, which is `SO_LINGER` of no time (0 takes it back; an accepted socket has it from the one that listens). The other side still reads what had come; then it gets `CONNRESET` once, and after that the end. Over `AF_INET` a write gets it too, then `PIPE`; over `AF_UNIX` a write gets `PIPE` and leaves it for a read. `sock_shutdown(fd, 8)` answers with it, or 0 (`SO_ERROR`). Until it was told, `poll_oneoff` has it as the event's error, and an epoll says `ERR`.
 - Descriptors go to other processes over Unix sockets, as with `SCM_RIGHTS` on Linux. `sock_send_fds(fd, ptr, len, flags, addr, addrLen, fds, count, out)` is `sock_send` with up to 253 of them (`INVAL` above, `BADF` for one that is not open, `OPNOTSUPP` over `AF_INET`), and `sock_recv_fds(fd, ptr, len, flags, addr, cap, fds, fdsCap, out)` is `sock_recv` with room for some, and answers a fourth word: how many it got, with the highest bit set if others came that found no room. They come with the first byte that they were sent with, so on a stream none go with an empty message, and one read brings those of one message and ends where its bytes do. The receiver gets new descriptors of the same open files, pipes and sockets, the lowest free ones. Those without room are lost, as are all that a plain read passes. With flag 1 the receiver gets them and they come again. What is on its way stays open: its files keep their locks and cursors, its pipes have no end yet, and a checkpoint has it. When nobody can receive it any more it is closed. At most 8,192 are on their way in a job (`MFILE`).
 
 A FIFO is a file that a job's processes open to get the two ends of one pipe. `path_mkfifo(dirfd, path, len, mode)` makes one (`EXIST` where the name is taken, `INVAL` for a mode above 0777). Its file type is 0 (unknown) in `filestat` and `readdir`, as Preview 1 has none for it, and it stays on the drive, empty, when the run ends. What is written to it lies in the pipe, never in the file, and is gone with the last descriptor. `path_open` does not wait: it gives the end, and `fifo_opened(fd)` waits until the other side was open, which a libc's `open` ends with (`AGAIN` when a signal came first, `BADF` for anything that is no pipe or socket). A program that does not ask waits with its first read or write. Opened to write with `NONBLOCK` while nobody reads, it is `NXIO`; opened to read and write it waits for nobody. A renamed FIFO keeps its pipe, and one made under a name that was removed has another. FIFOs join the processes of one job, never two runs.
@@ -439,11 +441,28 @@ A file that begins with `#!` starts the program that its first line names, by Li
   program. (To run a file without `#!` as its own script is a shell's affair.) A carriage return belongs to the name, so a script with Windows line ends is mostly `NOENT`.
 - A script and its interpreter need the execute right (`ACCES`): the owner's, or anybody's for a run that began with `UID=0`. A missing interpreter is `NOENT`, a directory `ACCES`. A relative name counts
   from the process's directory. The interpreter may be a script too: five in a row start, the sixth is `LOOP`.
-- A package's command may be a script. Its interpreter finds it as `/bin/<command>`, unless it was called by another path of that directory.
+- **An ELF file** starts the command `/bin/ld.so`, as `/bin/ld.so --argv0 <first argument> <path> <the caller's other arguments>`, which is how glibc's is called. It is an ordinary program of a package by that name, and
+  what it does with the file is its own affair: the kernel runs no machine code. All else is as for a script. Without the command it is `NOEXEC`, as for a file of another machine.
+- A package's command may be a script or an ELF file. Its interpreter finds it as `/bin/<command>`, unless it was called by another path of that directory.
 - The start reads the beginning of the file and pays for a call and these bytes. It counts as a read of the file.
 - **A run whose own command is a script is a run of the interpreter.** That is settled before the run has its name, so its statement names the interpreter's module and its arguments, with the script's
   path among them. The interpreter has to be a command of the run's packages. `wasiRunCommand` (`@chronolog/materializer`) says what a descriptor and its inputs come to; whoever starts a long-running job by a
   command's name asks it which program to take.
+
+### /proc
+
+With `posix-processes-v1`, and in every long-running job, `/proc` shows a process its own job, in Linux's format (`proc-fs.ts`; the names and texts are in `rust/kernel-parts`).
+
+- **Of each process** `/proc/<pid>` has `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd`, `fdinfo`, `maps`, `mountinfo`, `mounts`, `stat`, `statm`, `status`, `task` and what containers ask for (`cgroup`, `gid_map`, `ns`, `setgroups`,
+  `uid_map`). `self` and `thread-self` lead to who looks. One that has ended and that nobody has waited for is a zombie without arguments, descriptors or a directory.
+- **Of the job** there are `cpuinfo`, `loadavg`, `meminfo`, `stat`, `uptime`, `version` and `sys/…`, whose limits are those that the kernel holds to. It is Linux 6.8 on `wasm32` with one processor. A job is a boot: `boot_id` is
+  made of the operation that first asked, and stays.
+- **A link in `fd`** says what Linux's does (`pipe:[3]`, `socket:[4]`, `anon_inode:[eventfd]`). To open one's own is a new description of a file by its path, and for all that has none the same description, as `/dev/fd/<n>` is.
+- **A text is made when its file is opened**, and that open reads the same from then on. Nobody writes here (`ACCES`). What a process has used is not kept for each, and reads as 0.
+- **What is looked at counts as seen**: `uptime` and `stat` tell the time, and `boot_id` the operation, so a start that everybody shares does not read them. The others tell nothing that is not in the job.
+- No run that looks at `/proc` is proved yet (`WASI_PROCESS_NOT_PROVABLE`).
+
+The processes of the OS, each of which is a job of its own, are in `/sys/procs/<number>`, with `status.json`, `cmdline` and `stdout`.
 
 ## Shared memory
 
@@ -567,6 +586,24 @@ and files with modes and times.
   `IN_DELETE` or `IN_CREATE`. Several changes between two looks are told as one.
   Otherwise than on Linux, `IN_DELETE_SELF` and `IN_IGNORED` come when the name goes, also while the file is open, and nothing is told of a file without a name (as with `IN_EXCL_UNLINK`).
   A run that watches cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
+- <a id="waiting-for-many"></a>**Waiting for many descriptors.** Linux's eventfd, signalfd and epoll. Each `*_open` takes `0x80000` to close the new descriptor at `exec`; other unknown flags are `INVAL`.
+  The descriptors work with `poll`, `dup2`, `fork`, spawn actions and `SCM_RIGHTS`.
+  `event_open(initial, flags, out fd)` makes a count of 64 bits. A write of 8 bytes adds to it and a read of 8 takes all of it, or one with flag 1; a read waits while it is 0, and a write while
+  it would pass 2^64 - 2. Flag 4 is `NONBLOCK`.
+  `sig_open(fd, low, high, flags, out fd)` makes a descriptor that reads the signals of a set, in records of 128 bytes (`struct signalfd_siginfo`), out of those that wait for the process that reads:
+  they have to be caught or blocked, else they do what they do. `fd` is -1, or one of these descriptors, which then gets this set. Only jobs with signals have it (else `NOSYS`).
+  `epoll_open(flags, out fd)`, `epoll_ctl(epfd, op, fd, events, low, high)` and `epoll_wait(epfd, out, most, i64 nanoseconds, out count)` have Linux's numbers: 1 adds, 2 deletes, 3 changes; `events` are
+  `EPOLL*` bits with `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE`; `low` and `high` are the user's 8 bytes. A `struct epoll_event` has 16 bytes, the bits at 0 and the user's at 8. Below 0
+  nanoseconds it waits without an end. What is due comes before a signal (`INTR`) and before the end of the time. One watches pipes, sockets, terminals, watched files, counts, signals, other epolls (5 deep; a circle is
+  `LOOP`) and the run's standard streams, and has 65,536 entries (`NOSPC`); a file or directory is `PERM`. An entry goes when the last descriptor of what it watches does.
+  Those ready take turns: one that was given goes behind the others. The order is the same on every replica, and in a checkpoint.
+  A run that opens one of them cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
+- <a id="holding-a-place"></a>**Holding a place.** `path_hold(dir fd, flags, path, length, out fd)` is Linux's `O_PATH`: a descriptor that stands for what is at a path without opening it, so it asks for no right to the file and tells
+  nobody of a read of its content. Flag 1 follows a link at the end of the path, 2 takes only a directory (`NOTDIR`), `0x80000` closes the descriptor at `exec`; others are `INVAL`.
+  Of the calls on descriptors it answers `fd_stat`, `fd_filestat_get`, `fd_fdstat_get` (no rights), `fd_flags`, `dup2` and `fd_close`, and goes to a child or through a socket. All others, and `epoll_ctl`, are `BADF`.
+  A directory that is held is one to go on from in every call with a path, and for `proc_chdir`. A link that is held is read by `path_readlink` with an empty path. A file is opened from it as `/proc/self/fd/<n>`, where
+  its mode is asked. It follows what it holds when that is renamed, and holds nothing at that path once it is removed.
+  A run that calls it cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
 - **Deep calls.** A program's calls nest up to 65,536 units of depth ([the rules](WASM_RULES.md#3-weighted-call-depth)), about as many as in
@@ -616,8 +653,8 @@ and files with modes and times.
   pipes included, as a shell's `<(command)` needs.
 - **`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom`** are in every run, also a long-running one, which
   adds `/dev/tty`. The random ones draw from the run's own bytes, as `random_get` does.
-- **Descriptor numbers.** A new descriptor gets the lowest number that is free, as POSIX has it. 3 stays the
-  root directory's, also when a program closed it. In the other runs `path_open` counts upwards.
+- **Descriptor numbers.** A new descriptor gets the lowest number that is free, as POSIX has it, also in a long-running job. 3 stays the
+  root directory's, also when a program closed it. In a one-shot run without the field `path_open` counts upwards.
 - **Hard links.** There are none, on the drive or in `/tmp`, in any run: `path_link` is `EPERM`, as on a file system
   without them. A drive keeps a file under its path, so a second name would be a second file, and a write to one would
   not show in the other. A program falls back on a rename or a copy.
@@ -1414,8 +1451,6 @@ shared terminal spawned with `deliver: 'writers'` becomes read-only for guests w
 `setPermissions { pid, permissions: { deliver: 'members', signal: 'members' } }`, while members go
 on typing. Test: `proc-tree-history.test.ts`.
 
-## Optional execution engines for wasi-proc-v3
+## Waits of resident programs
 
-An explicitly registered program jet can call `await input.runWithEngine(instantiate)`. Its synchronous `instantiate(meteredBytes, imports, wasmHash)` returns an object with WebAssembly-compatible exports for memory, the mutable fuel and depth globals, and `_start`. The hash is SHA-256 over the *instrumented* bytes. Changes to the memory cap or instrumentation therefore select a new artifact. The engine must also segregate machine code by engine version, target and compiler flags.
-
-The host supplies the WASI and Chronolog imports, VFS, log queries, child spawns and accounting. Engines receive a copy of the instrumented program. Throw an error with `code: 'WASI_JET_UNSUPPORTED'` to retry the invocation from scratch using JavaScript WebAssembly. Audits use that independent executor and quarantine divergent jets. A fresh run with `auditMode: true` bypasses the jet and the result cache. The runtime loads no native dependencies by default. Quanta of resident programs use the portable executor and support [fenced HTTP waits and timers](PROC_HTTP.md).
+Quanta of resident programs support [fenced HTTP waits and timers](PROC_HTTP.md).

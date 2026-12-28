@@ -14,7 +14,7 @@ import {
   FoldInterruptedError,
   TopicPageMiss,
   type FoldRow,
-  type AuthorityOracle,
+  type LogRules,
   type CommandOutcomeRecord,
   type DomainFoldEngine,
   type DomainFoldState,
@@ -90,7 +90,7 @@ export interface LogSessionBranchesAccess {
   readonly abortable: Map<string, AbortSignal>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
   foldRows(engine: DomainFoldEngine, domain: string, rows: readonly { readonly id: string; readonly entry: LogEntry; readonly t: number }[]): Promise<readonly CommandOutcomeRecord[]>
-  makeAuthorityOracle(): AuthorityOracle
+  trialOf(domain: string, entry: LogEntry): FoldRow
   ensureDerivations(): Promise<void>
   readonly deriveOptions: NonNullable<LogSessionOptions['modules']>['derive']
   readonly derivations: DerivationModule | null
@@ -160,7 +160,8 @@ async function foldIsolated(
   engine: DomainFoldEngine,
   parts: Parameters<SessionBranchEngine['apply']>[0],
   options: CandidateSimulationOptions,
-  policy: { readonly authority: AuthorityOracle; readonly scratch?: FoldScratch },
+  /** `rules`: what else holds where it is tried. */
+  policy: { readonly rules?: (rules: LogRules) => LogRules; readonly scratch?: FoldScratch } = {},
 ) {
   const { signal } = options, { scratch } = policy
   signal?.throwIfAborted()
@@ -171,7 +172,7 @@ async function foldIsolated(
   await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
   try {
-    const outcomes = await session.fold(engine, [{ entry, authorityPosition: Number.MAX_SAFE_INTEGER, authority: policy.authority, applies: true }], undefined, scratch)
+    const row = session.trialOf(spec.domain, entry), outcomes = await session.fold(engine, [{ ...row, rules: policy.rules?.(row.rules) ?? row.rules, applies: true }], undefined, scratch)
     signal?.throwIfAborted()
     // Each with what its command answered (`CommandOutcomeRecord.result`) and sent to other topics
     return { factId, outcomes: outcomes.map(o => ({ ...engine.getOutcome(o.factId, o.index) ?? o, ...(o.applies === undefined ? {} : { applies: o.applies }) })), key }
@@ -232,7 +233,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
       const guest = domainLabel(spec) === 'public' && !session.mayWriteIn(spec.domain) &&
         session.authorityView !== null && opensWrites(session.authorityView.latest().registers)
       const engine = base.clone()
-      const { factId, outcomes } = await foldIsolated(session, spec, engine, parts, guest ? { ...options, family: null } : options, { authority: session.makeAuthorityOracle() })
+      const { factId, outcomes } = await foldIsolated(session, spec, engine, parts, guest ? { ...options, family: null } : options)
       return { ...view(engine), factId, outcomes, onlyRead: outcomes.length === parts.length && outcomes.every(o => o.status === 'accepted' && !o.applies?.length) && !changes(base.rows(), engine.rows()) }
     },
   }
@@ -393,18 +394,19 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     options: Parameters<SessionBranchEngine['apply']>[1],
   ) => {
     if (!parts.length) throw new SessionError('BRANCH_EMPTY')
-    const base = session.makeAuthorityOracle()
-    const authority: AuthorityOracle = !guestElevate ? base : {
-      ...base,
-      // Local writes are admitted as guests without granting any ctx.can capability. Existing
-      // membership and role checks and program policy still apply. Include
-      // instance-template children (e.g. proc-tree/<pid>) so
-      // private persisted branches can spawn processes on read-only logs.
-      guest: (request, topic, position, timeMs) => base.guest?.(request, topic, position, timeMs) ??
-        (engine.getBinding(topic) !== undefined || engine.instanceTemplate(topic) !== undefined
-          ? { account: base.account?.(session.identity.id, position) ?? null }
-          : undefined),
-    }
+    // Local writes are admitted as guests without granting any ctx.can capability. Existing
+    // membership and role checks and program policy still apply. Include
+    // instance-template children (e.g. proc-tree/<pid>) so
+    // private persisted branches can spawn processes on read-only logs.
+    const elevated = (rules: LogRules): LogRules => ({
+      ...rules,
+      admit: (entry, topic) => {
+        const standing = rules.admit(entry, topic)
+        if (standing?.guest !== undefined || standing?.joins !== undefined || (engine.getBinding(topic) === undefined && engine.instanceTemplate(topic) === undefined)) return standing
+        const account = rules.person(entry)
+        return { ...standing, ...(account === null ? {} : { account }), guest: { account } }
+      },
+    })
     // Branch commands are always for this log alone. A caller cannot name a
     // family or a request of the parent through a branch submission.
     const { authorTimeMs, expects, content, signal } = options ?? {}
@@ -414,7 +416,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       ...(content !== undefined && { content }),
       ...(signal !== undefined && { signal }),
     }, {
-      authority,
+      ...(guestElevate && { rules: elevated }),
       ...(overlayPrograms && { scratch: { cas: overlayPrograms.options.cas, signal: abort.signal } }),
     })
   }
@@ -615,13 +617,13 @@ export async function withDrafts(session: LogSessionBranchesAccess, domain: stri
   const live = session.engines.get(domain)!, family = drafts.some(d => d.says.family) ? (await session.familyRootIfCopy()).familyRootLogId ?? session.logId : null
   let engine = trial ? live.trial() : live.ahead.clone()
   await session.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
-  const refused: (string | null)[] = [], authority = session.makeAuthorityOracle()
+  const refused: (string | null)[] = []
   for (const { by, says } of drafts) {
     const next = engine.clone()
     try {
       const { outcomes } = await foldIsolated(session, spec, next, says.commands, {
         by: { id: by, notes: says.notes }, authorTimeMs: says.atMs, request: { id: says.request }, expects: says.expects, content: says.content, family: says.family ? family : null,
-      }, { authority })
+      })
       const not = outcomes.find(o => o.status !== 'accepted')
       refused.push(not === undefined ? null : not.reason ?? not.status)
       engine = next

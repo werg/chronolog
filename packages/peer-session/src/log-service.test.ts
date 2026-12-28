@@ -12,19 +12,8 @@ import { admitAs, createAuthorityEntry } from './datalog-authority.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import { contentInStore } from './content-host.js'
-import {
-  LogSession,
-  LogService,
-  admitPrincipal,
-  createLog,
-  createLogIdentity,
-  createPseudonym,
-  generateEpochKey,
-  groupEpoch,
-  sealGroupLockbox,
-  type LogPrincipalIdentity,
-  type LogServiceApi,
-} from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, createPseudonym, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { DatabaseSync } from 'node:sqlite'
 import {
   LOG_STORAGE_SCHEMA_SQL,

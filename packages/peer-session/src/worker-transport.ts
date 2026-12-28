@@ -1,8 +1,9 @@
-import {
-  openWebRtcConnection, validatePeerDescription, validatePeerIceCandidate, validateRtcSignalMessage,
-  type InBandSignalingHandle, type InBandSignalingOptions, type PeerDescription, type PeerIceCandidate,
-  type PeerMediaController, type PeerSignalingMessage, type PeerStreamsController,
-  type RtcPeerConnection, type RtcSignalMessage, type WebRtcOptions, type WebRtcRoute,
+import { validatePeerDescription, validatePeerIceCandidate, validateRtcSignalMessage } from '@chronolog/transport-webrtc/signal-messages'
+import type * as Connections from './rtc-connections.js'
+import type {
+  InBandSignalingHandle, InBandSignalingOptions, PeerDescription, PeerIceCandidate,
+  PeerMediaController, PeerSignalingMessage, PeerStreamsController,
+  RtcPeerConnection, RtcSignalMessage, WebRtcConnection, WebRtcOptions, WebRtcRoute,
 } from '@chronolog/transport-webrtc'
 import { isPrincipalId } from '@chronolog/canonical'
 import type { FramedPeerConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
@@ -101,6 +102,10 @@ function signalingQueue(signal: AbortSignal) {
   }
 }
 
+/** The code of the connections themselves. It comes after the page's first script, and before anybody asks for a connection. */
+let loading: Promise<typeof Connections> | undefined
+const connections = () => (loading ??= import('./rtc-connections.js').catch((error: unknown) => { loading = undefined; throw error }))
+
 /** Page-side RTC and raw framing. Media tracks and `app:*` DataChannels stay directly in the page. */
 export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint, options: {
   readonly createPeerConnection?: (configuration: RTCConfiguration) => RtcPeerConnection
@@ -111,6 +116,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
   const peerListeners = new Set<(event: { readonly type: 'connected' | 'disconnected'; readonly peer: PagePeerHandle }) => void>()
   let closing: Promise<void> | undefined, closed = false
   const post = (id: string, value: Wire) => endpoint.postMessage({ ...value, type: PROTOCOL, id, from: 'page' })
+  void connections().catch(() => undefined)
 
   const notifyPeer = (type: 'connected' | 'disconnected', peer: PagePeerHandle) => {
     for (const listener of peerListeners) {
@@ -136,7 +142,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
     }
     const lifetime = new AbortController(), incoming = signalingQueue(lifetime.signal)
     const sent = deferred<void>(), signalingClosed = deferred<void>()
-    let rtc: Awaited<ReturnType<typeof openWebRtcConnection>> | undefined, stopping: Promise<void> | undefined
+    let rtc: WebRtcConnection | undefined, stopping: Promise<void> | undefined
     let inBand: InBandSignalingHandle | undefined, peerHandle: PagePeerHandle | undefined
     let remoteDescriptionSeen = false, remoteCandidates = 0, sendRequested = false, sendAcknowledged = false, closeRequested = false, closeAcknowledged = false
     let lastRoute = 0, routePending = false
@@ -220,7 +226,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
     active.set(id, { receive: request, close: end })
     void (async () => {
       try {
-        const candidate = await openWebRtcConnection({
+        const candidate = await (await connections()).openWebRtcConnection({
           role: data.role as WebRtcOptions['role'],
           ...(data.configuration === undefined ? {} : { configuration: data.configuration as RTCConfiguration }),
           ...(options.createPeerConnection === undefined ? {} : { createPeerConnection: options.createPeerConnection }),

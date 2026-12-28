@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { JetRegistry } from '@chronolog/kernel'
 import { decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putTreeDag } from '@chronolog/records'
@@ -14,7 +13,7 @@ import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quan
 import { sideBuildKey, type WasiProgramBuilds } from './program-builds.js'
 import { linksIn } from './wasi-proc-v3-test-fixture.js'
 import {
-  clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build, type WasiProcV3JetInput, type WasiProcV3Output,
+  clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build, type WasiProcV3Output,
 } from './wasi-proc-v3.js'
 import {
   DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isDynamicMain, MAX_LOADED_MODULES, parseSideModule,
@@ -557,20 +556,10 @@ describe('dynamic linking', () => {
       const { __indirect_function_table: _table, ...exports } = instance.exports
       return { exports }
     }
-    const run = async (program: string, stdin: string, jet: boolean) => {
+    const run = async (program: string, stdin: string, hooked: boolean) => {
       clearPureWasiProcV3Memo()
-      const jetRegistry = new JetRegistry({ auditSampleRate: 0 })
-      if (jet) {
-        jetRegistry.register<WasiProcV3JetInput, undefined, unknown>({
-          jetId: 'native-engine', version: '1', profileId: WASI_PROC_V3_PROFILE, programHash: parseCasRef(program),
-          async invoke({ runWithEngine }) {
-            const value = await runWithEngine(engine)
-            return { value, usage: (value.output as unknown as WasiProcV3Output).usage, maxCallDepth: 0 }
-          },
-        })
-      }
       return executeWasiProcV3({
-        cas, partition: 'public', context: {}, jetRegistry,
+        cas, partition: 'public', context: {}, ...(hooked ? { instantiate: engine } : {}),
         inputs: { stdin, env: { LD_LIBRARY_PATH: '/pkg/lib' } }, descriptor: { ...base, program },
       })
     }

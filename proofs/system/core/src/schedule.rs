@@ -249,6 +249,8 @@ pub struct ProcessSchedule {
     ends: u64,
     /// How many processes are currently stopped.
     halted: usize,
+    /// The pipes of which one end has lost its last holder while the other has one, in that order, until `take_released`.
+    released: Vec<u32>,
 }
 
 /// The child of a wait for any one.
@@ -278,6 +280,7 @@ impl ProcessSchedule {
             crowded: false,
             ends: 0,
             halted: 0,
+            released: Vec::new(),
         };
         first.process(1, 0, 0);
         first.thread_of(1, 1, State::Ready);
@@ -1111,6 +1114,8 @@ impl ProcessSchedule {
         self.changed(at.0);
         if gone {
             self.pipes.remove(&at.0);
+        } else {
+            self.released.push(at.0);
         }
     }
 
@@ -1158,6 +1163,8 @@ impl ProcessSchedule {
         self.changed(pipe);
         if gone {
             self.pipes.remove(&pipe);
+        } else {
+            self.released.push(pipe);
         }
     }
 
@@ -1189,7 +1196,61 @@ impl ProcessSchedule {
         self.changed(pipe);
         if gone {
             self.pipes.remove(&pipe);
+        } else {
+            self.released.push(pipe);
         }
+    }
+
+    pub fn take_released(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.released)
+    }
+
+    pub fn fed_at(&self, pipe: u32) -> u8 {
+        self.pipes.get(&pipe).map_or(0, |p| p.fed)
+    }
+
+    /// The pipe holds `bytes` bytes, kept by the runtime, in the place of all it did.
+    pub fn replace_len(&mut self, pipe: u32, bytes: usize) {
+        let Some(p) = self.pipes.get_mut(&pipe) else { return };
+        p.bytes.clear();
+        p.extra_len = bytes;
+        self.changed(pipe);
+    }
+
+    /// The pipes that somebody waits to read.
+    pub fn awaited(&self) -> Vec<u32> {
+        let mut pipes = BTreeSet::new();
+        for tid in &self.waiting {
+            if let State::Waiting(Wait::Pipe { ends, .. }) = &self.threads[tid].state {
+                pipes.extend(ends.iter().filter(|&&(_, end)| end == End::Read).map(|&(at, _)| at));
+            }
+        }
+        pipes.into_iter().collect()
+    }
+
+    /// All processes, those too that ended and nobody has asked about.
+    pub fn pids(&self) -> Vec<u32> {
+        self.procs.keys().copied().collect()
+    }
+
+    /// What the others see of `pid`, by its thread `tid`: parent, group, session, threads, memory, end, state.
+    pub fn about(&self, pid: u32, tid: u32) -> Option<(u32, u32, u32, u32, u64, Option<ProcessEnd>, u8)> {
+        let p = self.procs.get(&pid)?;
+        let asked = p.threads.contains(&tid);
+        if !asked && tid != pid {
+            return None;
+        }
+        let waits = |t: &u32| matches!(self.threads[t].state, State::Waiting(_));
+        let state = if p.end.is_some() {
+            b'Z'
+        } else if p.stopped != 0 {
+            b'T'
+        } else if if asked { !waits(&tid) } else { p.threads.iter().any(|t| !waits(t)) } {
+            b'R'
+        } else {
+            b'S'
+        };
+        Some((p.parent, p.group, p.session, p.threads.len() as u32, p.memory, p.end, state))
     }
 
     pub fn feed(&mut self, pipe: u32, fed: u8) {
@@ -1580,6 +1641,7 @@ impl ProcessSchedule {
             crowded: false,
             ends: 0,
             halted: 0,
+            released: Vec::new(),
         };
         let mut ready_set = BTreeSet::new();
         for &tid in &state.ready {

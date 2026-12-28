@@ -12,7 +12,8 @@ import { stateRootOf } from './domain-tree.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
-import { admitPrincipal, buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, type DomainLogGenesis, type LogPrincipalIdentity, type SetReducerParams } from './log-session.js'
+import { admitPrincipal, buildLogGenesis, createLog, createLogIdentity, LogSession, type DomainLogGenesis, type LogPrincipalIdentity, type SetReducerParams } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** Whoever may write may give a new topic a reducer of its own (docs/TOPIC_TREE.md). */
 const counter = (by: number) => utf8(`export default {
@@ -240,6 +241,24 @@ describe('topics below an introduced one', () => {
     expect(await o.set('club/room/desk', 1)).toBe('accepted')
     await sync()
     expect([o, a, b].map(d => [...d.session.getEngine().ownTopics().keys()].sort())).toEqual(Array.from({ length: 3 }, () => ['club', 'club/hall', 'club/room', 'club/room/desk']))
+  }, 120_000)
+
+  it('are not made somebody else\'s by a topic above them: nobody but who has `bind` introduces one over what is there', async () => {
+    const { o, a, b, sync } = await setup()
+    await b.set('club/room', 1)
+    await o.bind('hall/desk')
+    await o.bind('guild/*', 1, { config: { instanceCommands: ['add'] } })
+    await sync()
+    expect([await a.set('club', 1), await a.set('hall', 1), await a.set('guild', 1), await b.set('club', 1)]).toEqual(['club', 'hall', 'guild', 'club'].map(t => `REDUCER_ABOVE_OTHERS:${t}`))
+    expect(await a.set('clubs', 1)).toBe('accepted')
+    expect(await o.set('club', 1)).toBe('accepted')
+    // Both at once: the order decides, and either way the room is Bob's or isn't there
+    const both = await Promise.all([a.set('game', 1), b.set('game/one', 1)])
+    expect(both).toEqual(['accepted', 'accepted'])
+    await sync()
+    const there = [o, a, b].map(d => ['game', 'game/one'].filter(t => d.session.getEngine().hasTopic(t)))
+    expect(there[0]).toHaveLength(1)
+    expect(there).toEqual([there[0], there[0], there[0]])
   }, 120_000)
 })
 

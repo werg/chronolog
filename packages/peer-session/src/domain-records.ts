@@ -2,12 +2,12 @@
  * What topics set, and the domains that follow from it (docs/ONE_TREE.md, docs/SOVEREIGN_DOMAINS.md §1, §5, §6).
  *
  * The genesis states settings by topic (who orders, who reads, limits) and the rule set
- * the log starts under; the rules change them later (`settings`, and who orders by a step of the log's signers; `authority_rules`).
+ * the log starts under; the rules change them later (`settings`, and who orders by a step of the log's signers).
  * This module holds the shapes' checks and works the domains out, for `createLog`, the genesis check and the rules alike,
  * so that all three refuse the same settings and come to the same domains.
  */
 import type { TopicIntroducer } from '@chronolog/kernel'
-import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
+import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { encodeKernelCbor, type FactLabel, type GuestLimits, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, assertKnownOptions, compareBytes, domainLookup, equalBytes, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
 import type { FinalitySegment } from './datalog-authority.js'
@@ -25,9 +25,6 @@ export const GENESIS_POSITION = 0
 export const DEFAULT_FACT_FUEL = 1_000_000
 /** The most that `limits.fuel` can be. */
 export const MAX_FACT_FUEL = 100_000_000
-
-/** The most UTF-8 bytes an authority rule set's source may carry inline. */
-export const RULE_SOURCE_MAX_BYTES = 64 * 1024
 
 /** The longest that a branch goes on without the rules (`TopicSettings.rulesMs`): ten years. */
 const MAX_RULES_MS = 3_650 * 86_400_000
@@ -307,14 +304,14 @@ export function orderingKeyProblem(policies: Iterable<VerifierBinding['policy']>
  * domain used for anything else.
  */
 export function genesisRecordsProblem(genesis: {
-  readonly authorityRules: unknown
+  readonly rights: unknown
   readonly signers: unknown
   readonly settings: unknown
   readonly creator: PrincipalId
   readonly grants: readonly { readonly subject: string }[]
   readonly trustedIssuers: readonly string[]
 }): string | null {
-  if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
+  if (genesis.rights !== RIGHTS_REF) return 'RIGHTS_UNKNOWN: this version has no other program of rights than its own'
   const signers = genesisSignersProblem(genesis.signers)
   if (signers !== null) return `GENESIS_SIGNERS_INVALID: ${signers}`
   const { settings } = genesis

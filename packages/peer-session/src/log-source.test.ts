@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest'
 import { approvedBy } from './approved-by.js'
 import { LogApplicationSession } from './log-application.js'
 import type { Approver } from './log-approver.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')

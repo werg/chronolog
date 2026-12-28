@@ -6,7 +6,8 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogEntrance } from './log-entrance.js'
 import { LogApplicationSession, isQuorumRequired } from './log-application.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { createLog, createLogIdentity, deriveLogPrincipal, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, deriveLogPrincipal, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { handIn } from './entries.fixture.js'
 
 const [ADA, BEN, CEM] = ['acct:ada', 'acct:ben', 'acct:cem']

@@ -2,7 +2,8 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, type TestContext } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService, type LogServiceApi } from './log-session.js'
+import { createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** An owner whose first change is held up at the service until `open` is called, or lost there. */
 async function slowLine(context: TestContext) {

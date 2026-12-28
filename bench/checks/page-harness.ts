@@ -6,7 +6,8 @@
  */
 import type { WholeKey } from '../../packages/peer-session/src/log-keys.js'
 import { MemoryBytesStore, type BytesStoreEntry, type BytesStoreMutation, type BytesStoreCondition, type BytesStoreWriteOptions } from '../../packages/records/src/index.js'
-import { LOG_SERVICE_METHODS, type LogService, type LogServiceApi, type RelayedSignal } from '../../packages/peer-session/src/log-session.js'
+import { LOG_SERVICE_METHODS, type LogServiceApi, type RelayedSignal } from '../../packages/peer-session/src/log-session.js'
+import { type LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { encodeLogWire } from '../../packages/peer-session/src/log-wire.js'
 import { createMemoryRtcNetwork } from '../../packages/peer-session/src/memory-rtc.js'
 

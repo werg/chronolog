@@ -8,7 +8,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { createSourceReducerHost } from './test-reducer-host.js'
 
 /** Keeps what it is given; a write that names a topic also counts what that topic holds. */

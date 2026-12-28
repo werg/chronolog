@@ -1,9 +1,9 @@
 // Heavy builtins load lazily: providers, the device runtime, their state and progress
 export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'
-export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
+export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin } from '@chronolog/materializer/builtin-runtime'
 export {
-  detectHostJetAbi, getDefaultJetRegistry, JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, setDefaultJetRegistry,
-  type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryDiagnostics, type JetRegistryOptions, type QuarantinedJetInfo,
+  getDefaultVerifierJetRegistry, VerifierJetRegistry, setDefaultVerifierJetRegistry,
+  type JetDivergenceRecord, type VerifierJetRegistryDiagnostics, type VerifierJetRegistryOptions,
 } from '@chronolog/kernel'
 export * from './definition.js'
 export * from '@chronolog/authority'
@@ -97,6 +97,8 @@ export {
 export { installMLDSA65Module, preloadMLDSA65 } from '@chronolog/protocol'
 export { stateRootOf, type StateRef } from './domain-tree.js'
 export { installStateTree, preloadStateTree } from '@chronolog/state-tree'
+/** The module that says who may do what (`rights.wasm`): installed the same way. */
+export { installRights, preloadRights } from '@chronolog/authority/rights'
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
 
 export { MLKEM_PUBLIC_KEY_BYTES, MLKEM_SEED_BYTES, MLKEM_ENCAPSULATED_KEY_BYTES, generateMlKemKeyPair, mlkemPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
@@ -104,6 +106,13 @@ export * from './application-binding.js'
 
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
+export {
+  LogService,
+  SIGNAL_RING_SIZE,
+  SIGNAL_TTL_MS,
+  createLogAuthorityCache,
+  contentOfLog,
+} from './log-service-runtime.js'
 export { publicNames, type PublicName } from './public-name.js'
 export { restoreLog, type LogHistorySource } from './log-restore.js'
 export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery, type PlaceBelow } from './batch-config.js'
@@ -183,6 +192,7 @@ export type {
   EffectSinkContract,
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
+export { can, capsOf, holdersOf, holdsWithin, lacksOf, withinUntil } from './authority-rights.js'
 export { bindingProgramHash, programBytes, releaseBytes, releaseDigest } from './named-bytes.js'
 export * from './program-registry.js'
 export * from './negentropy-index.js'
@@ -211,18 +221,6 @@ export type { HeaderCheck, SequenceConflict, SequenceWait } from './sequence-run
 import type { checkSequenceHeader as checkHeader } from './sequence-runtime.js'
 /** Whether a proof certifies a batch's header, from these bytes alone (docs/SOVEREIGN_DOMAINS.md §7). */
 export const checkSequenceHeader = async (...args: Parameters<typeof checkHeader>): ReturnType<typeof checkHeader> => (await import('./sequence-runtime.js')).checkSequenceHeader(...args)
-export {
-  DEFAULT_MAX_ZK_PROOF_BYTES, DEFAULT_OPTIMISTIC_TIMING, MAX_ZK_PROOF_BYTES, OPTIMISTIC_FINALITY_PROFILE, PQ_STARK_PROOF_SYSTEMS, ZK_VALIDITY_FINALITY_PROFILE,
-  OptimisticFinalityVerifier, ZkValidityFinalityVerifier, isOptimisticPolicy, isSovereignFinalityPolicy, isZkValidityPolicy,
-  optimisticAssertionDigest, optimisticDisputeMessage, optimisticGenesisHead, optimisticPolicy, optimisticPolicyProblem, optimisticProposers,
-  resolveZkValidityRegistryEntry, signOptimisticAssertion, signOptimisticDispute, sovereignFinalityBinding, sovereignFinalityPolicyProblem,
-  verifyOptimisticAssertion, verifyOptimisticDispute, zkValidityPolicy, zkValidityPolicyProblem, zkValidityPublicInputsCommitment,
-  type OptimisticAssertion, type OptimisticAssertionBody, type OptimisticDispute, type OptimisticDisputeBody, type OptimisticFaultKind,
-  type OptimisticFinalitySnapshot, type OptimisticPolicy, type OptimisticPolicyOptions, type PqStarkProofSystem,
-  type SovereignFinalityBinding, type SovereignFinalityPolicy, type SovereignMember,
-  type ZkStarkProofChecker, type ZkValidityFinalitySnapshot, type ZkValidityPolicy, type ZkValidityPolicyOptions,
-  type ZkValidityProof, type ZkValidityPublicInputs,
-} from './finality-sovereign.js'
 export {
   BACKUP_RESTORE_EQUIVOCATION_WARNING, IndexedDbStepJournal, MemoryStrictStepJournal, SeatKeyVault, StrictIndexedDbBytesStore, StrictMemoryBytesStore,
   acquireSingleTabSeatLock, checkPersistentSeatStorage, createMemorySeatLockProvider, seatLockName,

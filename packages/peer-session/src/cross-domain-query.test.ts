@@ -3,7 +3,8 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const TEAM = '11'.repeat(32)
 const EXEC = '22'.repeat(32)

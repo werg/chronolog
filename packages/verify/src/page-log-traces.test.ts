@@ -18,7 +18,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import type { DomainProgram } from '@chronolog/kernel'
 import {
-  MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox, putMachineDescriptor,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, QuickJsSandbox, putHostDescriptor,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
 import { lyingAbout } from '../../peer-session/src/checkpoint-state-fixture.js'
@@ -283,11 +283,10 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const writerBox = new QuickJsSandbox(), trusterBox = new QuickJsSandbox(), paranoidBox = new QuickJsSandbox()
     closes.push(() => { writerBox.dispose(); trusterBox.dispose(); paranoidBox.dispose() })
-    const descriptor = await putMachineDescriptor(cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
-      emulator: casRef(await cas.put(utf8('unused'), [], 'public')),
+    const descriptor = await putHostDescriptor(cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
       host: { module: casRef(await cas.put(utf8('export default { derive({ inputs }) { return { output: inputs.n, reads: {} }; }, query() { return true; } };'), [], 'public')), imports: {} },
-      maxRamBytes: 65_536, maxFuel: 1_000_000,
+      maxFuel: 1_000_000,
     })
     const reducer = await putPackageDag(cas, {
       name: 'test/derived-trace', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' },

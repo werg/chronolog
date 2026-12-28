@@ -11,7 +11,7 @@
 // It writes, per program:
 // - packages/peer-session/wasm/<file>.wasm: the module;
 // - packages/peer-session/src/finality-programs.generated.ts: each program's CAS ref (`programRef`),
-//   which the runtime binds, the JetRegistry keys and certificates name;
+//   which the runtime binds, the VerifierJetRegistry keys and certificates name;
 // - packages/peer-session/src/finality-{verifiers,sequence}-wasm.generated.ts: its bytes as base64,
 //   imported lazily, only when a program must run in the sandbox (no qualified jet, or an audit);
 // - packages/peer-session/wasm/finality-verifiers.manifest.json: the toolchain, the source files and

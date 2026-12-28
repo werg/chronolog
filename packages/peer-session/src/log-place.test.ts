@@ -5,7 +5,8 @@ import { MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import type { LogPlace } from './log-branch.js'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const LIST = `export default {
   reduce(state, tx) {

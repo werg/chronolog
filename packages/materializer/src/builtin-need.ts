@@ -4,7 +4,6 @@ import type { ProvidedBuiltin } from './builtin-runtime.js'
 /** Specifiers whose import means a provided builtin is used (the standard modules built on it included). */
 const BUILTIN_SPECIFIERS: Readonly<Record<string, ProvidedBuiltin>> = {
   'chronolog:sqlite': 'chronolog:sqlite',
-  'chronolog:machine': 'chronolog:machine',
   'chronolog/sql': 'chronolog:sqlite',
   'chronolog/sqlite-helpers': 'chronolog:sqlite',
   'chronolog/registry': 'chronolog:sqlite',

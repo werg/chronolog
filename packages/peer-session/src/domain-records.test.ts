@@ -2,11 +2,9 @@ import { wholeCheck } from './authority-page.fixture.js'
 import { written } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, NO_STEP, utf8 } from '@chronolog/canonical'
-import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
-import { STANDARD_AUTHORITY_RULES_REF, USUAL_WAIT_MS } from '@chronolog/authority'
+import { USUAL_WAIT_MS } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { loadPinnedCompiler } from '@chronolog/materializer/pinned-wasm'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   applyAuthorityEntry,
@@ -16,7 +14,6 @@ import {
   createAuthorityEntry,
   deviceSubjectOf,
   domainUsesAt,
-  evaluationOf,
   guestLimitsOf,
   registryAt,
   turnsPage,
@@ -30,7 +27,8 @@ import { DEFAULT_DOMAIN_PRIVACY, GENESIS_POSITION, MAX_FACT_FUEL, finalityBindin
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { authorityGenesisOf, finalityOf } from './log-session-genesis.js'
 import { genesisLogId } from './genesis-parts.js'
-import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
@@ -64,7 +62,7 @@ function authority() {
   const genesis = genesisOf()
   const rules = authorityGenesisOf(genesis)
   const step = (regs: AuthorityRegisters, fact: AuthoredEntry, t: number): AuthorityApplyResult =>
-    applyAuthorityEntry(rules, regs, evaluationOf(rules, regs), fact.said, t, undefined, wholeCheck)
+    applyAuthorityEntry(rules, regs, fact.said, t, wholeCheck)
   const admitted = step(AuthorityRegisters.initial(rules), createAuthorityEntry({
     logId: genesis.logId, author: owner, authorTimeMs: T0, assertions: admitAs(writer.publicKeyHex, 'writer'),
   }), T0)
@@ -88,29 +86,18 @@ const ok = (r: AuthorityApplyResult): AuthorityRegisters => {
 const refused = (r: AuthorityApplyResult): string => (r.ok ? 'ok' : r.code)
 
 // The least authorize hook the pinned profile compiles: no imports, `memory`, `alloc(n) -> 0` and
-// `authorize(p, n) -> 1` (allows everything)
-const hookWasm = new Uint8Array([
-  0, 97, 115, 109, 1, 0, 0, 0,
-  1, 12, 2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, // types: (i32) -> i32, (i32, i32) -> i32
-  3, 3, 2, 0, 1, // functions
-  5, 3, 1, 0, 1, // one memory page
-  7, 30, 3, 6, ...utf8('memory'), 2, 0, 5, ...utf8('alloc'), 0, 0, 9, ...utf8('authorize'), 0, 1, // exports
-  10, 11, 2, 4, 0, 0x41, 0, 0x0b, 4, 0, 0x41, 1, 0x0b, // code
-])
-// A rule set that is not standard: the standard one under its own ref (analyzed like any other)
-const RULES_SOURCE = `${STANDARD_AUTHORITY_RULES}\n// a custom rule set\n`
 
 describe('genesis', () => {
-  it('states the settings and the rule set, and round-trips through its id and the wire', () => {
+  it('states the settings and the program of rights, and round-trips through its id and the wire', () => {
     const genesis = genesisOf()
     expect(genesisLogId(genesis)).toBe(genesis.logId)
     const back = decodeLogWire(encodeLogWire(genesis)) as DomainLogGenesis
     expect(back).toEqual(genesis)
     expect(genesisLogId(back)).toBe(genesis.logId)
-    // Any field changes the id: what a topic sets, the rule set, the grants
+    // Any field changes the id: what a topic sets, who judges rights, the grants
     const sealed = { ...back, settings: { ...back.settings, '/': { ...back.settings['/']!, authorTime: 'sealed' as const } } }
     expect(genesisLogId(sealed)).not.toBe(genesis.logId)
-    expect(genesisLogId({ ...back, authorityRules: programRef(utf8(RULES_SOURCE)) })).not.toBe(genesis.logId)
+    expect(genesisLogId({ ...back, rights: programRef(utf8('another')) })).not.toBe(genesis.logId)
     expect(genesisLogId({ ...back, grants: [] })).not.toBe(genesis.logId)
   })
 
@@ -136,8 +123,8 @@ describe('genesis', () => {
     await expect(service.openLog({ genesis: forge({ order: { verifier: 'wasm-native', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
     await expect(service.openLog({ genesis: forge({ allows: ['wasm-native'] }) })).rejects.toThrow('REGISTRY_NAME_UNLISTED')
     await expect(service.openLog({ genesis: forge({ order: { verifier: 'Bad Name', policy: 'none' } }) })).rejects.toThrow('SETTINGS_INVALID: /: unknown verifier')
-    const unknownRules = { ...genesis, authorityRules: programRef(utf8(RULES_SOURCE)) }
-    await expect(service.openLog({ genesis: { ...unknownRules, logId: genesisLogId(unknownRules) } })).rejects.toThrow('AUTHORITY_RULES_UNKNOWN')
+    const unknownRights = { ...genesis, rights: programRef(utf8('another')) }
+    await expect(service.openLog({ genesis: { ...unknownRights, logId: genesisLogId(unknownRights) } })).rejects.toThrow('RIGHTS_UNKNOWN')
     // The root says what it allows, and it and the rules who orders: without that there is no id
     await expect(service.openLog({ genesis: forge({ allows: undefined }) })).rejects.toThrow('SETTINGS_INVALID: /: the root says what it allows')
     for (const name of ['/', 'authority']) await expect(service.openLog({ genesis: { ...genesis, settings: { ...genesis.settings, [name]: { allows: [...STANDARD_USES] } } } })).rejects.toThrow('GENESIS_INVALID')
@@ -458,9 +445,9 @@ describe('domain relations', () => {
     const named = (orders: Readonly<Record<string, VerifierBinding>>): string => {
       // By then nobody goes back over the step before any more (`MAX_FORMER`)
       const [ask, say] = stepFacts(genesis.logId, owner, regs.signers.step, orders, at += USUAL_WAIT_MS)
-      const asked = applyAuthorityEntry(rules, regs, evaluationOf(rules, regs), ask.said, at)
+      const asked = applyAuthorityEntry(rules, regs, ask.said, at)
       if (!asked.ok) return asked.code
-      const said = applyAuthorityEntry(rules, asked.registers, evaluationOf(rules, asked.registers), say.said, at + 1)
+      const said = applyAuthorityEntry(rules, asked.registers, say.said, at + 1)
       if (!said.ok) return `${said.code}: ${said.reason}`
       regs = said.registers
       return 'ok'
@@ -500,24 +487,19 @@ describe('domain relations', () => {
     expect([last('/').step.number, last('chat').step.number]).toEqual([count + 2, count + 1])
   })
 
-  it('registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref', () => {
+  it('registry_entry: an admin names a program; a body that it carries hashes to its ref', () => {
     const { apply, applyChanged } = authority()
     const t = T0 + 1_100
     const verifierRef = programRef(utf8('a verifier'))
     const regs = ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'wasm-native/v1' }]))
     expect(regs.registry.get('sequence')).toEqual([{ from: t + 1, registry: 'proof', ref: verifierRef, profile: 'wasm-native/v1' }])
     expect(refused(apply(writer, t, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'wasm-native/v1' }]))).toBe('AUTHORITY_UNAUTHORIZED')
-    // Rules and hooks are evaluated by the authority fold: their bodies travel inline
-    const source = utf8(RULES_SOURCE)
-    expect(refused(apply(owner, t, [{ relation: 'registry_entry', registry: 'rules', name: 'mine', ref: programRef(source), profile: 'datalog/v1' }]))).toBe('PROGRAM_BODY_NOT_INLINE')
-    expect(refused(apply(owner, t, [{ relation: 'registry_entry', registry: 'hook', name: 'gate', ref: programRef(hookWasm), profile: 'wasm/v1' }]))).toBe('PROGRAM_BODY_NOT_INLINE')
-    expect(refused(apply(owner, t, [{ relation: 'registry_entry', registry: 'rules', name: 'mine', ref: programRef(source), profile: 'datalog/v1', body: utf8(`${RULES_SOURCE} `) }]))).toBe('PROGRAM_BODY_MISMATCH')
-    expect(refused(apply(owner, t, [{ relation: 'registry_entry', registry: 'interpreter', name: 'qjs', ref: verifierRef, profile: 'quickjs', body: hookWasm }]))).toBe('PROGRAM_BODY_MISMATCH')
-    const big = new Uint8Array(64 * 1024 + 1)
-    expect(refused(apply(owner, t, [{ relation: 'registry_entry', registry: 'rules', name: 'big', ref: programRef(big), profile: 'datalog/v1', body: big }]))).toBe('PROGRAM_BODY_TOO_LARGE')
+    // A body that comes along hashes to the ref, and has a limit
+    const source = utf8('a program')
+    expect(refused(apply(owner, t, [{ relation: 'registry_entry', registry: 'interpreter', name: 'qjs', ref: verifierRef, profile: 'quickjs', body: source }]))).toBe('PROGRAM_BODY_MISMATCH')
     const huge = new Uint8Array(PROGRAM_INLINE_MAX_BYTES + 1)
-    expect(refused(apply(owner, t, [{ relation: 'registry_entry', registry: 'hook', name: 'huge', ref: programRef(huge), profile: 'wasm/v1', body: huge }]))).toBe('PROGRAM_BODY_TOO_LARGE')
-    expect(ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'rules', name: 'mine', ref: programRef(source), profile: 'datalog/v1', body: source }])).registry.get('mine')![0]!.ref).toBe(programRef(source))
+    expect(refused(apply(owner, t, [{ relation: 'registry_entry', registry: 'interpreter', name: 'huge', ref: programRef(huge), profile: 'wasm/v1', body: huge }]))).toBe('PROGRAM_BODY_TOO_LARGE')
+    expect(ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'interpreter', name: 'mine', ref: programRef(source), profile: 'quickjs', body: source }])).registry.get('mine')![0]!.ref).toBe(programRef(source))
     // A seal on the entry's name, on the authority domain
     const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'registry:sequence', resource: 'authority' }]))
     expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'wasm-native/v2' }], sealed))).toBe('AUTHORITY_SEALED')
@@ -528,47 +510,6 @@ describe('domain relations', () => {
     for (const bad of [{ registry: 'ledger' }, { name: 'Bad Name' }, { ref: 'sha256-abc' }, { profile: '' }, { body: 'not bytes' }]) {
       expect(applyChanged(entry, t, bad)).toBe('AUTHORITY_MALFORMED')
     }
-  })
-
-  it('authority_rules: a rule set that is not standard carries its source, hooks their wasm, each hashing to its ref', async () => {
-    await loadPinnedCompiler()
-    const { apply, applyChanged } = authority()
-    const t = T0 + 1_300
-    const ref = programRef(utf8(RULES_SOURCE))
-    const hook = { ref: programRef(hookWasm), wasm: hookWasm }
-    const regs = ok(apply(owner, t, [{ relation: 'authority_rules', rules: ref, source: RULES_SOURCE, hooks: { authorize: hook } }]))
-    expect(regs.authorityRules).toEqual([{ from: GENESIS_POSITION, rules: STANDARD_AUTHORITY_RULES_REF }, { from: t + 1, rules: ref, source: RULES_SOURCE, hooks: { authorize: hook } }])
-    // A standard rule set needs no source: every replica holds it
-    expect(ok(apply(owner, t, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }])).authorityRules.at(-1)).toEqual({ from: t + 1, rules: STANDARD_AUTHORITY_RULES_REF })
-    // A malformed set is refused, and so is one under which no one would govern
-    const broken = 'relation subject_cap(S, C, T, U) derived ingress;\nsubject_cap(S, C, T, U) :- nothing(S, C, T, U).\n'
-    expect(refused(apply(owner, t, [{ relation: 'authority_rules', rules: programRef(utf8(broken)), source: broken }]))).toBe('AUTHORITY_MALFORMED')
-    const nobody = `relation grant(Subject, Role, Target, Until) base;
-relation group_member(Group, Member, Until) base;
-relation subject_cap(Subject, Cap, Target, Until) derived ingress;
-relation group_closure(Member, Group, Until) derived ingress;
-subject_cap(Subject, "read", Target, Until) :- grant(Subject, _, Target, Until).
-group_closure(Member, Group, Until) :- group_member(Group, Member, Until).
-`
-    expect(refused(apply(owner, t, [{ relation: 'authority_rules', rules: programRef(utf8(nobody)), source: nobody }]))).toBe('AUTHORITY_UNGOVERNABLE')
-    expect(refused(apply(owner, t, [{ relation: 'authority_rules', rules: ref }]))).toBe('PROGRAM_BODY_NOT_INLINE')
-    expect(refused(apply(owner, t, [{ relation: 'authority_rules', rules: ref, source: `${RULES_SOURCE}x` }]))).toBe('PROGRAM_BODY_MISMATCH')
-    expect(refused(apply(owner, t, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { post: { ref: hook.ref, wasm: new Uint8Array([1]) } } }]))).toBe('PROGRAM_BODY_MISMATCH')
-    const tooBig = 'y'.repeat(64 * 1024 + 1)
-    expect(refused(apply(owner, t, [{ relation: 'authority_rules', rules: programRef(utf8(tooBig)), source: tooBig }]))).toBe('PROGRAM_BODY_TOO_LARGE')
-    expect(refused(apply(writer, t, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }]))).toBe('AUTHORITY_UNAUTHORIZED')
-    const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'authority_rules', resource: 'authority' }]))
-    expect(refused(apply(owner, t + 1, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }], sealed))).toBe('AUTHORITY_SEALED')
-    const rules: AuthorityAssertion = { relation: 'authority_rules', rules: ref, source: RULES_SOURCE }
-    expect(applyChanged(rules, t, {})).toBe('ok')
-    for (const bad of [
-      { rules: 'not a ref' },
-      { source: 7 },
-      { hooks: {} },
-      { hooks: { authorize: [hook.ref] } },
-      { hooks: { other: { ref: hook.ref, wasm: hookWasm } } },
-      { extra: 1 },
-    ]) expect(applyChanged(rules, t, bad)).toBe('AUTHORITY_MALFORMED')
   })
 
   it('a topic bound after genesis is in the domain that its name says: that domain\'s cut and grants decide it', () => {

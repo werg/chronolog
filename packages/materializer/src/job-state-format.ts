@@ -305,7 +305,7 @@ export async function encodeCheckpointProcessState(
   hw.optStr(cwd)
   hw.optStr(ext?.cwdName)
   hw.u32(ext?.umask ?? 0o022)
-  hw.u32(hostObj.nextFd ?? 0)
+  hw.u32(0) // nextFd: a job takes the lowest free number
   const aliases = [...(hostObj.aliases ?? [])].sort((a, b) => a[0] - b[0])
   hw.u32(aliases.length)
   for (const [a, b] of aliases) { hw.u32(a); hw.u32(b) }

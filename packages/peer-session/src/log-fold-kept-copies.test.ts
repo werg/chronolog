@@ -4,7 +4,8 @@ import { DomainFoldEngine } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const COUNTER = `
 export default {

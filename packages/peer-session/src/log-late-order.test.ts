@@ -9,7 +9,8 @@ import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { LogSessionStore } from './log-session-store.js'
 import { epochNo, newestNo } from './log-testing.js'
-import { LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /**
  * Writes made offline on one topic, hours apart: only the last is still in time when the device is

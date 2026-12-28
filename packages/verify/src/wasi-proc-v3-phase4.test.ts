@@ -1,7 +1,6 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { ZERO_USAGE } from '@chronolog/kernel'
 import {
   clearPureWasiProcV3Memo,
   executeWasiProcV3,
@@ -10,13 +9,11 @@ import {
   seedStandardModules,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
-  type WasiProcV3JetInput,
 } from '@chronolog/materializer'
 import {
   admitPrincipal,
   createLog,
   createLogIdentity,
-  JetRegistry,
   LogApplicationSession,
   LogService,
   notaryPolicy,
@@ -74,33 +71,6 @@ export default {
   query(state) { return state; },
 };
 `
-
-it('falls back from unsupported engines and never shares unaudited candidate bytes with the oracle', async () => {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const hash = await cas.put(buildPureWasm(), [], 'public')
-  const registry = new JetRegistry({ auditSampleRate: 1 })
-  let hits = 0
-  registry.register<WasiProcV3JetInput, undefined, unknown>({
-    jetId: 'unsupported', version: '1', programHash: hash, profileId: WASI_PROC_V3_PROFILE,
-    async invoke({ runWithEngine }) {
-      const value = await runWithEngine(bytes => {
-        hits++
-        bytes.fill(0)
-        throw Object.assign(new Error('unsupported feature'), { code: 'WASI_JET_UNSUPPORTED' })
-      })
-      return { value, usage: ZERO_USAGE, maxCallDepth: 0 }
-    },
-  })
-  const run = (auditMode: boolean) => executeWasiProcV3({
-    cas, partition: 'public', jetRegistry: registry, auditMode, context: {}, inputs: {},
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-      program: casRef(hash), maxFuel: 100_000, maxMemoryBytes: 256 * 1024 },
-  })
-  const result = await run(false)
-  expect(result.output).toMatchObject({ stdout: 'pure-memo-ok' })
-  expect(await run(true)).toEqual(result)
-  expect(hits).toBe(1)
-})
 
 it('gives package headers stable distinct inodes matching readdir only when the request opts in', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -460,9 +430,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     const aliceApp = await open(alice, { mode: 'execute' })
     const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 })
-
-    // Verify jetDiagnostics() API on LogApplicationSession
-    expect(aliceApp.jetDiagnostics()).toEqual({ auditMode: false, registry: null })
 
     const std = await seedStandardModules(aliceApp.cas)
     const progRef = await putWasmContinuationProgram(aliceApp.cas, compiled, 'public')

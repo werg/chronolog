@@ -439,7 +439,7 @@ fn wait_kind(module: &str, name: &str, forks: bool) -> Option<WaitKind> {
     }
     match (module, name) {
         ("wasi_snapshot_preview1", "fd_read" | "fd_write" | "poll_oneoff")
-        | ("wasi_ext", "waitpid" | "sock_accept" | "sock_send" | "sock_recv" | "sock_send_fds" | "sock_recv_fds" | "fifo_opened") => {
+        | ("wasi_ext", "waitpid" | "sock_accept" | "sock_send" | "sock_recv" | "sock_send_fds" | "sock_recv_fds" | "fifo_opened" | "epoll_wait") => {
             Some(WaitKind::Waits)
         }
         ("wasi_snapshot_preview1", "sched_yield") => Some(WaitKind::Always),

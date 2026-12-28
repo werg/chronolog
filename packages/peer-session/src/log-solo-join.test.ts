@@ -2,7 +2,8 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { ANYONE, SIGNED_IN, accountSubject } from '@chronolog/authority'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { sealGroupLockbox } from './log-session-identity.js'
 import { notaryPolicy } from './log-anchors.js'
 
@@ -295,8 +296,8 @@ describe('a device joins and writes with no other device online', () => {
     await device.join(how())
     // It reads and writes. For the rest the owner's first device has to say that it is theirs
     expect([device.isWriter(), device.isAdministrator()]).toEqual([true, false])
-    // One answer has all there is to read, and the page's program follows it. What an owner's device does for others comes after that
-    expect(calls.filter(name => name !== 'watchSignals')).toEqual(['selfAdmit', 'boot', 'getContent'])
+    // One `selfAdmit` answer piggybacks the boot response (including cold reducer programs), so join + boot + programs complete in 1 RTT. What an owner's device does for others comes after that
+    expect(calls.filter(name => name !== 'watchSignals')).toEqual(['selfAdmit'])
     // The stream opens all the same, and at once
     await expect.poll(() => device.status.signalStream, { timeout: 5_000 }).toBe(true)
   }, 60_000)

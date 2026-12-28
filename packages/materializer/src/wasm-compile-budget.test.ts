@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { JetRegistry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, casRef } from '@chronolog/records'
 import {
   assertWasmCompilable, moduleRejection, WASM_COMPILE_BUDGET, wasmCompileCost, WasmCompileBudgetError, wasmFunctionCost,
@@ -8,7 +7,7 @@ import {
 import { simdOpInfo } from './wasm-rules.js'
 import { WASM_CONTINUATION_COMPILER, precompileWasmContinuation, runWasmContinuationQuantum, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 import {
-  executeWasiProcV3, validateWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3JetInput,
+  executeWasiProcV3, validateWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from './wasi-proc-v3.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 
@@ -75,7 +74,7 @@ describe('the compile budget (locals × control constructs of one function)', ()
       .toThrow('compile_cost_0xfd_256')
   })
 
-  it('refuses a one-shot run before any engine compiles it, with the jet\'s engine as without it', async () => {
+  it('refuses a one-shot run before any engine compiles it, with an `instantiate` of the caller\'s as without one', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const program = casRef(await cas.put(wideProgram(40_000, 300), [], 'public'))
     const descriptor = validateWasiProcV3Descriptor({
@@ -87,18 +86,12 @@ describe('the compile budget (locals × control constructs of one function)', ()
     expect(rejected).toMatch(/^wasi:module_too_complex:function_\d+:locals_40004:blocks_\d+$/)
 
     let compiled = 0
-    const registry = new JetRegistry({ auditSampleRate: 1 })
-    registry.register<WasiProcV3JetInput, undefined, unknown>({
-      jetId: 'budget-engine', version: '1', profileId: WASI_PROC_V3_PROFILE, programHash: program.slice('cas:sha256-'.length),
-      async invoke({ runWithEngine }) {
-        const value = await runWithEngine((bytes, imports) => { compiled++; return new WebAssembly.Instance(new WebAssembly.Module(bytes.slice()), imports) })
-        return { value, usage: undefined as never, maxCallDepth: 0 }
-      },
+    const hooked = await executeWasiProcV3({
+      cas, descriptor, inputs: {}, context: {}, partition: 'public',
+      instantiate: (bytes, imports) => { compiled++; return new WebAssembly.Instance(new WebAssembly.Module(bytes.slice()), imports) },
     })
-    const viaJet = await executeWasiProcV3({ cas, descriptor, inputs: {}, context: {}, partition: 'public', jetRegistry: registry })
-    expect(viaJet).toEqual(refused)
+    expect(hooked).toEqual(refused)
     expect(compiled).toBe(0)
-    expect(registry.diagnostics()).toMatchObject({ quarantined: [] })
 
     // Under the budget the same program reaches the engine, and stops at its `unreachable`.
     const small = casRef(await cas.put(wideProgram(4_000, 300), [], 'public'))

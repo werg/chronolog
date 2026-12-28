@@ -3,7 +3,8 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 // Topics of one domain that share nothing never wait for each other (docs/PARALLEL_FOLDS.md).
 

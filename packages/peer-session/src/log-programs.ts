@@ -6,7 +6,7 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { APPLY, DEADLINES_PER_COMMAND, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
+import { APPLY, DEADLINES_PER_COMMAND, PHASES, type Phase, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
@@ -312,6 +312,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   const results = (binding.config as { results?: unknown } | null)?.results
   // `config.takesFrom`: the topics whose writes this one takes (kernel `DomainProgram.takesFrom`)
   const takesFrom = (binding.config as { takesFrom?: unknown } | null)?.takesFrom
+  // `config.phases`: what it says of the writes to the topics below its own (kernel `Phase`)
+  const phases = (binding.config as { phases?: unknown } | null)?.phases
   // `config.takesOutboxFrom`: the cross-domain / cross-log senders whose outbox deliveries this topic accepts
   const takesOutboxFrom = (binding.config as { takesOutboxFrom?: unknown } | null)?.takesOutboxFrom
   // `config.clockBehindMs`: how old the clock may be that a run saw (kernel `DomainProgram.clockBehindMs`)
@@ -323,6 +325,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     // `config.approves`: only entries whose author was asked (kernel `DomainProgram.approves`)
     ...((binding.config as { approves?: unknown } | null)?.approves === true ? { approves: true } : {}),
     ...(Array.isArray(takesFrom) && takesFrom.every((v): v is string => typeof v === 'string') ? { takesFrom } : {}),
+    ...(Array.isArray(phases) && phases.length > 0 && phases.every((v): v is Phase => PHASES.includes(v as Phase)) ? { phases } : {}),
     ...(Array.isArray(takesOutboxFrom) && takesOutboxFrom.every((v): v is string => typeof v === 'string') ? { takesOutboxFrom } : {}),
     ...(Number.isSafeInteger(clockBehindMs) && (clockBehindMs as number) > 0 ? { clockBehindMs: clockBehindMs as number } : {}),
     ...(exportsSpec !== null ? { exports: exportsSpec } : {}),
@@ -335,6 +338,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       // Programs find their command in the input too: there as well, only the fold hands on what another topic sent
       const asked = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
       if (ctx.from === undefined && (asked?.command === APPLY || asked?.action === APPLY)) throw new ProgramRejectedError(`APPLY_ONLY_BY_FOLD:${ctx.topic}`)
+      if (Array.isArray(phases) && [asked?.command, asked?.action].some(said => said !== undefined && said !== command && phases.includes(said))) throw new ProgramRejectedError(`PHASE_ONLY_BY_FOLD:${ctx.topic}`)
       if (run === undefined) await opened()
       const host = derive
       const declared = ctx.label === 'public' || ctx.content.length === 0 || options.declared === undefined ? declaredContent({ commands: ctx.updates, says: [], content: ctx.content, takes: null }, ctx.label)
@@ -367,6 +371,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           operationId: ctx.request.id,
           intent: command,
           visibility: ctx.label === 'public' ? 'public' : 'encrypted',
+          // What the topics above say to it (`admit`)
+          ...(ctx.above.length > 0 ? { above: ctx.above.map(({ topic, given }) => ({ topic, given: given as JsonValue })) } : {}),
           // What it shows of other logs, checked
           ...(ctx.shown.length > 0 ? { shown: ctx.shown.map(givenJson) } : {}),
           // The entry's commands and this one's place among them

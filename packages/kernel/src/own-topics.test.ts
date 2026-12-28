@@ -1,10 +1,12 @@
+import { openRules } from './log-rules.fixture.js'
 import { expect, it } from 'vitest'
-import { DomainFoldEngine, type AuthorityOracle, type DomainProgram, type FoldedFact, type FoldRow } from './domain-fold.js'
+import { DomainFoldEngine, type DomainProgram, type FoldedFact, type FoldRow } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 import { entryBy } from './entry.fixture.js'
 import { SET_REDUCER, type TopicIntroducer } from './own-topics.js'
 
 const PROGRAM = '3'.repeat(64)
-const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
+const oracle: LogRules = openRules({}, 10_000)
 const counter: DomainProgram = { hash: PROGRAM, reduce: state => ({ state: (state as number) + 1 }) }
 const introducer: TopicIntroducer = {
   decide: () => ({ own: { programHash: PROGRAM, program: null, owner: 'ada', with: null, revision: 0, sealed: false, below: 'owner' }, state: 0 }),
@@ -12,7 +14,7 @@ const introducer: TopicIntroducer = {
 }
 const engine = () => new DomainFoldEngine({ domain: 'app', label: 'public', logId: 'b'.repeat(64), introducer })
 const seed = new Uint8Array(32).fill(21)
-const row = (n: number, command: string): FoldRow => ({ entry: entryBy(seed, 1000 + n, { commands: [{ topic: 'duel', command, input: {} }] }), authority: oracle, authorityPosition: 0 })
+const row = (n: number, command: string): FoldRow => ({ entry: entryBy(seed, 1000 + n, { commands: [{ topic: 'duel', command, input: {} }] }), rules: oracle })
 
 it('an engine that takes over what introduced a topic, without running it, has the topic\'s program for the next command', async () => {
   const introduces = row(1, SET_REDUCER), first = engine()

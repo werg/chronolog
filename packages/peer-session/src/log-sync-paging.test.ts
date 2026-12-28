@@ -6,19 +6,8 @@ import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { encodeLogWire } from './log-wire.js'
 import { LOG_SERVICE_MAX_BODY_BYTES } from './log-service.js'
-import {
-  BOOT_DELTA_ENTRIES,
-  LOG_BATCH_BYTES,
-  LogService,
-  LogSession,
-  PULL_PAGE_ENTRIES,
-  SUBMIT_BATCH_ENTRIES,
-  admitPrincipal,
-  createLog,
-  createLogIdentity,
-  type DomainLogGenesis,
-  type LogPrincipalIdentity,
-} from './log-session.js'
+import { BOOT_DELTA_ENTRIES, LOG_BATCH_BYTES, LogSession, PULL_PAGE_ENTRIES, SUBMIT_BATCH_ENTRIES, admitPrincipal, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { lockboxChunks } from './log-session-wire-limits.js'
 import type { GroupLockbox } from './log-session-identity.js'
 

@@ -1,7 +1,9 @@
+import { openRules } from './log-rules.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { entryBy } from './entry.fixture.js'
 import type { LogEntry } from './log-entry.js'
-import { DomainFoldEngine, FoldInterruptedError, type FoldRow, ProgramRejectedError, RESULT_MAX_BYTES, type AuthorityOracle, type DomainProgram } from './domain-fold.js'
+import { DomainFoldEngine, FoldInterruptedError, type FoldRow, ProgramRejectedError, RESULT_MAX_BYTES, type DomainProgram } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
 
 // The parallel window and derived applies (docs/PARALLEL_FOLDS.md): whatever the schedule, a fold
@@ -12,15 +14,11 @@ const PROG = '2'.repeat(64)
 const SRC = '3'.repeat(64)
 const DST = '4'.repeat(64)
 const seed = new Uint8Array(32).fill(33)
-const oracle = (writable: (topic: string) => boolean = () => true): AuthorityOracle => ({
-  can: (_p, action, resource) => action !== 'write' || writable(resource),
-  isSealed: () => false,
-  fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }),
-})
+const oracle = (writable: (topic: string) => boolean = () => true): LogRules => openRules({ admit: (_, topic) => (writable(topic) ? {} : null) })
 
 const fact = (n: number, parts: readonly { topic: string; command: string; input?: unknown }[]): LogEntry => entryBy(seed, 1000 + n, { commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input ?? { n } })) })
 
-const batch = (facts: readonly LogEntry[], authority = oracle()): FoldRow[] => facts.map(entry => ({ entry, authority, authorityPosition: 0 }))
+const batch = (facts: readonly LogEntry[], authority = oracle()): FoldRow[] => facts.map(entry => ({ entry, rules: authority }))
 
 /** An engine over `topics` whose one program appends each command (`starts` records the order calls begin). */
 function appending(topics: readonly string[], flags: { parallel: boolean }, costSchedule = DEFAULT_COST_SCHEDULE) {
@@ -153,8 +151,7 @@ describe('DomainFoldEngine: the parallel window', () => {
   it('judges each fact at its own position, whichever others run with it', async () => {
     const facts = [1, 2, 3].map(n => fact(n, [{ topic: `t${n}`, command: `c${n}` }]))
     // The author may write until position 2: the third fact is refused, the first two are not
-    const until: AuthorityOracle = { ...oracle(), can: (_p, action, _r, position) => action !== 'write' || position <= 2 }
-    const rows = facts.map((f, i): FoldRow => ({ entry: f, authority: until, authorityPosition: i + 1 }))
+    const rows = facts.map((f, i): FoldRow => ({ entry: f, rules: oracle(() => i < 2) }))
     const par = appending(['t1', 't2', 't3'], { parallel: true }), one = appending(['t1', 't2', 't3'], { parallel: true })
     const together = await par.e.fold(rows)
     const apart = []

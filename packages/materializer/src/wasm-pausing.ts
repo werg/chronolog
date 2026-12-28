@@ -22,8 +22,6 @@ const reject = (reason: string): never => { throw new WasmModuleRejectedError(re
 
 /** Where both modules and the host find what they share. */
 export const PAUSE_MODULE = '__chronolog_pause'
-/** What `PAUSE_MODULE` answers a program that is to run whole. */
-export const PAUSE_NEVER = { poll: () => 0, signal: () => 0 }
 /** The functions a resume module calls, by their index in the source. */
 export const PAUSE_FUNCTIONS = '__chronolog_pause_function'
 const own = (name: string): string => `${PAUSE_MODULE}_${name}`

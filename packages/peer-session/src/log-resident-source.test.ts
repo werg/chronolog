@@ -7,7 +7,8 @@ import { casRef, contentListNodes, contentListText, encodeGitCommitPayload, Memo
 import { EDITOR } from './source-editor.fixture.js'
 import type { BlobReference } from './content-bytes.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })

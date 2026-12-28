@@ -57,8 +57,32 @@ async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uin
   return merged
 }
 
-function reply(status: number, body: unknown, cache = 'no-store'): Response {
-  return new Response(encodeLogValue(body) as BodyInit, { status, headers: { 'content-type': LOG_WIRE_TYPE, 'cache-control': cache } })
+function acceptsGzip(request: Request): boolean {
+  const encoding = request.headers.get('accept-encoding')
+  return encoding !== null && /\bgzip\b/iu.test(encoding)
+}
+
+function reply(status: number, body: unknown, cache = 'no-store', compress = false): Response {
+  const encoded = encodeLogValue(body)
+  if (compress && encoded.byteLength >= 1024 && typeof CompressionStream === 'function') {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoded)
+        controller.close()
+      },
+    }).pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)
+    return new Response(stream, {
+      status,
+      headers: {
+        'content-type': LOG_WIRE_TYPE,
+        'content-encoding': 'gzip',
+        'vary': 'Accept-Encoding',
+        'cache-control': cache,
+      },
+      encodeBody: 'manual',
+    } as ResponseInit)
+  }
+  return new Response(encoded as BodyInit, { status, headers: { 'content-type': LOG_WIRE_TYPE, 'cache-control': cache } })
 }
 
 /** `createLogServiceHandler(host, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
@@ -109,8 +133,8 @@ export function createLogServiceHandler(
       if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getContent uses GET' })
       return contentByGet(host, request)
     }
-    if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
-    if (request.method === 'GET' && method === 'boot') return bootByGet(host, new URL(request.url))
+    if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url), acceptsGzip(request))
+    if (request.method === 'GET' && method === 'boot') return bootByGet(host, new URL(request.url), acceptsGzip(request))
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
     if (request.headers.get('content-type') !== LOG_WIRE_TYPE) return reply(415, { error: `LOG_WIRE_TYPE: send ${LOG_WIRE_TYPE}` })
     // Allow one 4 MiB node, its link envelope, and signed root list (or the content sent with entries).
@@ -132,7 +156,7 @@ export function createLogServiceHandler(
     if (!Array.isArray(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: the body must be an argument list' })
     try {
       const result = await host.call(method as LogServiceMethod, args, options?.caller?.(request))
-      return reply(200, { result })
+      return reply(200, { result }, 'no-store', acceptsGzip(request))
     } catch (err) {
       return reply(400, { error: err instanceof Error ? err.message : String(err) })
     }
@@ -166,7 +190,7 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
       ? IMMUTABLE_CACHE : 'no-store'
-    return reply(200, { result }, cache)
+    return reply(200, { result }, cache, acceptsGzip(request))
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -506,7 +530,7 @@ async function blobByGet(
  * withdrawn entry's body may stay in such a cache that long.
  * A signed (non-public) pull is a POST.
  */
-async function pullByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL): Promise<Response> {
+async function pullByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL, compress = false): Promise<Response> {
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
   const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
@@ -517,7 +541,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
     const result = (await host.call('pullAfter', args)) as { readonly more?: boolean }
     const cache = result.more === true ? `public, max-age=${PULL_CACHE_SETTLED_SECONDS}`
       : url.searchParams.has('s') ? `public, max-age=${PULL_CACHE_TAIL_SECONDS}` : 'no-store'
-    return reply(200, { result }, cache)
+    return reply(200, { result }, cache, compress)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -529,7 +553,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
  * bursts in a single edge hit without scanning R2 per visitor. Signed or cursor-resuming boots
  * stay `POST` (`no-store`).
  */
-async function bootByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL): Promise<Response> {
+async function bootByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL, compress = false): Promise<Response> {
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length !== 1) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET boot carries its arguments in a' })
   const req = args[0] as { reader?: unknown; cursors?: unknown } | null
@@ -544,7 +568,7 @@ async function bootByGet(host: { call(method: LogServiceMethod, args: readonly u
   }
   try {
     const result = await host.call('boot', args)
-    return reply(200, { result }, `public, max-age=${BOOT_CACHE_PUBLIC_SECONDS}`)
+    return reply(200, { result }, `public, max-age=${BOOT_CACHE_PUBLIC_SECONDS}`, compress)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }

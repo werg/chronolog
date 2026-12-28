@@ -10,13 +10,13 @@
 //! through [`Spawner`], exactly as the runtime runs it.
 //!
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
-//! different program): `/proc` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
+//! different program): `/proc`, `/sys/procs` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
 //! safe integers.
 
 use crate::content::{Content, Hash};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
 use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
-use crate::script::{is_script, program_of, Holds, Not, ProgramFiles, SCRIPT_HEAD};
+use crate::script::{program_of, starts_another, Holds, Not, ProgramFiles, SCRIPT_HEAD};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
 use crate::signals::{Begins, Signals};
 use crate::sockets::{self, Passed, Endpoint, EndpointKind, Net};
@@ -69,6 +69,7 @@ const ERRNO_OPNOTSUPP: u32 = 58;
 const ERRNO_NXIO: u32 = 60;
 const ERRNO_PERM: u32 = 63;
 const ERRNO_NOTTY: u32 = 59;
+const ERRNO_CONNRESET: u32 = 15;
 const ERRNO_PIPE: u32 = 64;
 const ERRNO_ROFS: u32 = 69;
 const ERRNO_RANGE: u32 = 68;
@@ -784,7 +785,7 @@ impl Shared {
         self.descs.push(OpenFd::new(FdKind::Dir, "/", true, false, Vec::new()));
         self.nets.push(Net::new());
         let files = (0..4).map(|fd| (fd, base + fd as usize)).collect();
-        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), cloexec: BTreeSet::new(), cwd: base + 4, umask: FIRST_UMASK, begins: Begins::default(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes && self.vfs.tmp_next_ino.is_none() { 0 } else { 4 } }
+        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), cloexec: BTreeSet::new(), cwd: base + 4, umask: FIRST_UMASK, begins: Begins::default(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes || self.vfs.tmp_next_ino.is_some() { 0 } else { 4 } }
     }
 
     /// `FileLocks.take`: flock's operations on the description `desc`; with 16, whether it could be taken.
@@ -822,6 +823,8 @@ impl Shared {
         table.cloexec.remove(&fd);
         match table.handles.remove(&fd) {
             Some(id) => {
+                let schedule = &self.schedule;
+                self.nets[table.net].closing(id, false, &|pipe| schedule.state(pipe).0 > 0);
                 let ends = self.nets[table.net].endpoints.get(&id).map(Endpoint::ends).unwrap_or_default();
                 for end in ends {
                     self.schedule.close(table.pid as u32, end);
@@ -855,7 +858,10 @@ impl Shared {
     /// One descriptor less for an endpoint or an open file. `kept`: it was on its way, and no process had it.
     fn let_go(&mut self, net: usize, fd: Passed, kept: bool) {
         let (ends, files) = match fd {
-            Passed::Handle(id) => self.nets[net].release(id, kept),
+            Passed::Handle(id) => {
+                let schedule = &self.schedule;
+                self.nets[net].release(id, kept, &|pipe| schedule.state(pipe).0 > 0)
+            }
             Passed::File(desc) => (Vec::new(), Vec::from([desc])),
         };
         for end in ends {
@@ -2421,7 +2427,8 @@ impl Process {
         let flushed_paths: Vec<String> = sh.vfs.flushed_paths.iter().cloned().collect();
         let changed_ns = sh.vfs.changed.then_some(sh.vfs.shown_ns);
 
-        let next_fd = if open_fds.is_empty() && !ext_used {
+        // A table that gives the lowest free number counts none up
+        let next_fd = if self.table.first == 0 || open_fds.is_empty() && !ext_used {
             0
         } else {
             self.next_fd.max(0) as u32
@@ -2984,9 +2991,9 @@ impl Process {
                 self.fd_read(sh, inst, s(0), u(1), u(2), u(3), None)
             }
             ("wasi_snapshot_preview1", "fd_pread") => {
-                let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File || sh.descs[i].write_only {
-                    return Ok(ERRNO_BADF);
+                let refused = self.position_errno(sh, s(0), false);
+                if refused != ERRNO_SUCCESS {
+                    return Ok(refused);
                 }
                 let offset = big(3);
                 if offset < 0 || offset > crate::json::MAX_SAFE_INTEGER {
@@ -3001,9 +3008,9 @@ impl Process {
                 self.fd_write(sh, inst, s(0), u(1), u(2), u(3), None)
             }
             ("wasi_snapshot_preview1", "fd_pwrite") => {
-                let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File || !sh.descs[i].writable {
-                    return Ok(ERRNO_BADF);
+                let refused = self.position_errno(sh, s(0), true);
+                if refused != ERRNO_SUCCESS {
+                    return Ok(refused);
                 }
                 let offset = big(3);
                 if offset < 0 || offset > crate::json::MAX_SAFE_INTEGER {
@@ -3906,12 +3913,29 @@ impl Process {
         bytes
     }
 
+    /// `positionErrno` of `wasi-devices.ts`: whether a descriptor can be read (or written) at a position, as on Linux. 0, or why not.
+    fn position_errno(&self, sh: &Shared, fd: i32, writing: bool) -> u32 {
+        const ERRNO_SPIPE: u32 = 70;
+        if self.table.handles.contains_key(&fd) {
+            return ERRNO_SPIPE;
+        }
+        let Some(&i) = self.table.files.get(&fd) else { return ERRNO_BADF };
+        let d = &sh.descs[i];
+        match d.kind {
+            FdKind::Dir | FdKind::Preopen if writing => ERRNO_BADF,
+            FdKind::Dir | FdKind::Preopen => vfs::ERRNO_ISDIR,
+            FdKind::File | FdKind::Device if (if writing { !d.writable } else { d.write_only }) => ERRNO_BADF,
+            FdKind::File | FdKind::Device => ERRNO_SUCCESS,
+            _ => ERRNO_SPIPE,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fd_read(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, iovs: u32, iovs_len: u32, nread: u32, at: Option<i64>) -> HostResult {
         let Some(&i) = self.table.files.get(&fd) else { return Ok(ERRNO_BADF) };
         let kind = sh.descs[i].kind;
         if !matches!(kind, FdKind::Stdin | FdKind::File | FdKind::Device | FdKind::Chronolog) {
-            return Ok(if at.is_none() && kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
+            return Ok(if kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
         }
         if sh.descs[i].write_only {
             return Ok(ERRNO_BADF);
@@ -4443,6 +4467,7 @@ impl Process {
                 if ep.writes.is_none() { mask |= POLLOUT; }
             }
         }
+        if ep.broken { mask |= POLLIN | POLLOUT | POLLERR; }
         mask
     }
 
@@ -4520,7 +4545,7 @@ impl Process {
                             let pipe_id = if write { ep.writes } else { ep.reads }.unwrap_or(0);
                             let (len, room, _, _) = sh.schedule.state(pipe_id);
                             let nbytes = if write { room as u64 } else { len as u64 };
-                            events.push(event(if mask & POLLERR != 0 { ERRNO_PIPE } else { 0 }, nbytes, mask & (POLLHUP | POLLERR) != 0));
+                            events.push(event(if ep.broken { ERRNO_CONNRESET } else if mask & POLLERR != 0 { ERRNO_PIPE } else { 0 }, nbytes, mask & (POLLHUP | POLLERR) != 0));
                         }
                     } else {
                         events.push(match self.entry(sh, fd) {
@@ -4712,6 +4737,20 @@ impl Process {
         }
         if kind == EndpointKind::Socket && (!peer_set || listening) {
             return Ok(ERRNO_NOTCONN);
+        }
+        // `WasiExt.hears`: a Unix socket's writes don't tell, what came before is read first, and a write that had put something in answers with that
+        if sh.nets[net].endpoints[&ep_id].broken {
+            let pid = self.table.pid as u32;
+            let hears = if write {
+                domain == sockets::INET && self.sent.get(&sh.schedule.thread().unwrap_or(pid)).is_none_or(|&size| size == 0)
+            } else {
+                pipe.is_none_or(|p| sh.schedule.state(p).0 == 0)
+            };
+            if hears {
+                sh.nets[net].endpoints.get_mut(&ep_id).expect("ep").broken = false;
+                sh.schedule.interrupted(pid);
+                return Ok(ERRNO_CONNRESET);
+            }
         }
         if write && domain == sockets::INET && !lost {
             if let Some(p) = pipe {
@@ -5133,8 +5172,11 @@ impl Process {
         let there = sh.schedule.pipe(pid);
         let back = sh.schedule.pipe(pid);
         let other_id = sh.nets[net_idx].create_socket(domain, sockets::STREAM, Some(there), Some(back));
+        // An accepted socket takes `SO_LINGER` over from the one that listens
+        let breaks = to_id.is_some_and(|id| sh.nets[net_idx].endpoints[&id].breaks);
         let other_ends = {
             let other = sh.nets[net_idx].endpoints.get_mut(&other_id).expect("other");
+            other.breaks = breaks;
             other.address = Some(peer_addr);
             other.peer_address = Some(own_addr);
             other.peer = Some(ep_id);
@@ -5248,10 +5290,16 @@ impl Process {
             Ok(id) => id,
             Err(e) => return Ok(e),
         };
-        if !(1..=3).contains(&how) {
-            return Ok(ERRNO_INVAL);
-        }
         let ep = sh.nets[self.table.net].endpoints.get_mut(&ep_id).expect("ep");
+        match how {
+            0 | 4 => {
+                ep.breaks = how == 4;
+                return Ok(ERRNO_SUCCESS);
+            }
+            8 => return Ok(if core::mem::take(&mut ep.broken) { ERRNO_CONNRESET } else { ERRNO_SUCCESS }),
+            1..=3 => {}
+            _ => return Ok(ERRNO_INVAL),
+        }
         if ep.peer_address.is_none() {
             return Ok(ERRNO_NOTCONN);
         }
@@ -5914,8 +5962,8 @@ impl ProgramFiles for Startable<'_> {
                 unsupported("wasi_ext.posix_spawn of a program file").map_err(Not::Stop)
             } else if !self.may_run(mode) {
                 Err(ERRNO_ACCES.into())
-            } else if is_script(&head) {
-                Ok(Holds::Script { head, path: called })
+            } else if starts_another(&head) {
+                Ok(Holds::Another { head, path: called })
             } else {
                 Err(ERRNO_NOEXEC.into())
             };
@@ -5936,11 +5984,11 @@ impl ProgramFiles for Startable<'_> {
         if head.starts_with(b"\0asm") {
             return Err(Not::Stop(no_program));
         }
-        if !is_script(&head) {
+        if !starts_another(&head) {
             return Err(ERRNO_NOEXEC.into());
         }
         self.sh.charge_host(self.inst, head.len() as u64)?;
-        Ok(Holds::Script { head, path: if path.starts_with("/pkg/") { file } else { called } })
+        Ok(Holds::Another { head, path: if path.starts_with("/pkg/") { file } else { called } })
     }
 }
 

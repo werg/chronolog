@@ -1,0 +1,7612 @@
+# 1
+new
+pipe 3 4
+pair 5 6
+event 7 2 1
+epoll 8
+epoll 9
+signals 10 a00
+pipe 11 12
+add 7 18446744073709551614 8 -11
+ctl 8 1 10 200 1 0
+ctl 8 1 6 c0000082 2 0
+read 11 65536 -11
+ctl 9 3 8 10000001 3 -22
+ctl 9 1 12 40000201 4 0
+ctl 8 1 12 2 5 0
+ctl 8 1 4 2000 6 0
+write 4 1 1
+shut 5 0 0
+ctl 9 1 7 c0000000 7 0
+pair 13 14
+poll 11 0
+add 7 0 8 8
+read 14 1048576 -11
+close 14
+add 7 2 8 8
+shut 5 0 0
+read 11 1 -11
+ctl 8 3 3 80000002 8 -2
+read 11 1 -11
+epoll 14
+read 11 3 -11
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+dup 11 15
+ctl 8 3 9 80002001 9 -2
+dup 13 16
+wait 14 1 0
+ctl 8 3 4 80 10 0
+write 6 1 -32
+close 7
+read 6 1 -11
+wait 9 3 0
+write 12 2 2
+ctl 8 1 14 80000005 11 0
+read 3 2 2
+wait 8 64 0
+epoll 7
+epoll 17
+ctl 17 1 13 80000011 12 0
+sigread 10 128 -11
+close 17
+write 16 2 -32
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+room 5 0
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 12 3 3
+wait 14 64 0
+write 12 2 2
+write 4 2 2
+wait 14 1 0
+poll 8 0
+write 4 4096 4096
+close 11
+ctl 9 1 6 40000001 13 0
+epoll 11
+ctl 9 2 12 d0 14 0
+write 12 3 3
+close 3
+wait 14 2 0
+wait 11 64 0
+kill 11 1031514
+read 13 65536 0
+ctl 8 1 14 5 15 -17
+write 5 3 3
+sigread 10 261 -11
+write 6 2 -32
+wait 14 3 0
+ctl 9 2 11 2003 16 -2
+epoll 3
+ctl 9 1 3 d0002014 17 -22
+kill 1 1031514
+read 15 65536 10
+wait 14 64 0
+write 6 1 -32
+read 15 65536 -11
+ctl 7 1 11 40000103 18 0
+write 5 3 3
+write 13 2 -32
+wait 14 64 0
+close 10
+ctl 8 1 11 c0000110 19 0
+event 10 2 1
+take 10 8 8 1
+close 14
+read 13 1048576 0
+close 13
+wait 8 3 1 8:10
+add 10 18446744073709551615 8 -22
+read 15 1 -11
+wait 8 64 1 8:10
+wait 11 2 0
+epoll 13
+ctl 8 2 6 80000010 20 0
+poll 7 0
+write 5 4096 4096
+read 15 65536 -11
+read 5 65536 0
+shut 5 2 0
+ctl 5 2 3 80000051 21 -22
+write 4 3 -32
+take 10 8 8 1
+kill 15 1031514
+signals 14 e00
+read 15 65536 -11
+close 11
+wait 8 1 1 8:10
+poll 10 4
+wait 9 1 1 11:13
+read 15 65536 -11
+add 10 0 8 8
+take 10 8 -11 0
+close 4
+close 7
+wait 8 64 0
+wait 8 64 0
+write 12 4096 4096
+write 5 4096 -32
+take 10 8 -11 0
+pair 4 7
+ctl 9 3 8 90000001 22 -22
+write 12 3 3
+add 10 2 8 8
+write 12 1 1
+wait 13 3 0
+add 10 1 8 8
+sigread 14 389 128 0b00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+ctl 9 1 15 c0000103 23 0
+poll 15 41
+read 15 65536 4100
+read 15 65536 -11
+read 4 3 -11
+write 12 1 1
+kill 12 1031514
+write 4 4096 4096
+dup 15 11
+sigread 14 128 128 0c00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+wait 8 64 0
+poll 11 41
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+write 12 2 2
+poll 7 345
+wait 9 1 1 1:23
+ctl 9 2 3 80000000 24 -2
+wait 9 64 0
+ctl 3 1 14 80000004 25 0
+# 2
+new
+pipe 3 4
+pair 5 6
+event 7 2 1
+epoll 8
+epoll 9
+signals 10 4200
+pipe 11 12
+read 6 2 -11
+read 6 1 -11
+read 6 1 -11
+ctl 9 1 9 4 26 -22
+read 11 65536 -11
+read 11 2 -11
+write 6 1 1
+write 4 4096 4096
+ctl 9 1 6 201 27 0
+ctl 9 1 900 10000000 28 -9
+pair 13 14
+read 11 65536 -11
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+room 5 0
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 4096
+write 5 4096 -11
+write 4 4096 4096
+read 11 1 -11
+signals 15 4600
+ctl 9 1 10 2201 29 0
+ctl 8 1 8 10000000 30 -22
+signals 16 e00
+shut 14 0 0
+write 4 2 2
+add 7 18446744073709551612 8 8
+close 10
+sigread 16 128 -11
+sigread 16 5 -22
+wait 8 2 0
+wait 9 64 1 201:27
+ctl 8 2 9 41 31 -2
+close 3
+dup 13 3
+kill 10 1031514
+wait 8 3 0
+read 3 65536 -11
+write 3 4096 -32
+wait 8 3 0
+write 12 1 1
+wait 9 2 1 201:27
+shut 5 1 0
+wait 9 64 1 201:27
+wait 8 1 0
+read 3 1048576 -11
+close 3
+ctl 8 1 9 0 32 0
+wait 9 1 1 201:27
+poll 15 1
+wait 8 64 0
+pipe 3 10
+wait 9 64 1 201:27
+epoll 17
+wait 17 64 0
+wait 8 2 0
+ctl 9 1 900 2004 33 -9
+wait 8 1 0
+ctl 8 2 17 80000100 34 -2
+wait 17 2 0
+close 10
+ctl 8 1 8 80000001 35 -22
+epoll 10
+shut 14 2 0
+wait 8 64 0
+dup 5 18
+write 6 3 3
+read 5 65536 4
+ctl 10 1 15 80000210 36 0
+write 5 3 -32
+read 6 3 3
+ctl 17 1 6 10000001 37 0
+wait 17 3 1 1:37
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+room 6 0
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 4096
+write 6 4096 -11
+sigread 15 256 128 0a00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+read 6 1048576 180221
+room 5 1
+room 18 1
+close 6
+read 11 65536 1
+sigread 16 128 -11
+read 13 65536 0
+close 15
+poll 14 2355
+shut 14 1 0
+write 14 2 -32
+ctl 10 1 16 80000005 38 0
+ctl 10 1 8 6 39 0
+write 4 3 -32
+read 13 3 0
+read 14 1 0
+pipe 6 15
+sigread 16 389 -11
+close 17
+poll 4 10c
+wait 8 3 0
+event 17 0 1
+take 17 8 -11 0
+wait 10 3 0
+read 18 1 1
+read 13 65536 0
+write 13 2 -32
+write 5 3 -32
+kill 10 1031514
+wait 8 64 0
+close 10
+write 15 3 3
+signals 10 4a00
+wait 8 64 0
+wait 8 64 0
+wait 9 64 0
+write 14 1 -32
+wait 8 1 0
+write 12 1 1
+poll 14 2355
+signals 19 e00
+close 11
+dup 9 11
+wait 8 64 0
+read 6 2 2
+write 5 1 -32
+kill 10 1031514
+read 3 65536 0
+sigread 16 384 128 0a00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+ctl 9 1 13 10000004 40 0
+event 20 2 0
+write 15 4096 4096
+dup 6 21
+wait 8 3 0
+ctl 11 1 10 181 41 0
+kill 12 1031514
+read 18 2 2
+epoll 22
+ctl 8 3 21 80000380 42 -2
+wait 11 64 2 14:40 1:41
+wait 8 64 0
+read 21 65536 4097
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+room 15 0
+write 15 4096 -11
+ctl 8 2 12 10000000 43 -2
+dup 13 23
+ctl 8 2 11 80000005 44 -2
+wait 22 64 0
+wait 22 64 0
+ctl 11 7 11 80000000 45 -22
+shut 5 0 0
+kill 15 1031514
+write 5 1 -32
+read 13 1 0
+add 7 0 8 8
+kill 11 1031514
+poll 21 41
+sigread 16 261 256 0b00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 0c00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+# 3
+new
+pipe 3 4
+pair 5 6
+event 7 2 1
+epoll 8
+epoll 9
+signals 10 200
+pipe 11 12
+epoll 13
+ctl 13 2 11 80000210 46 -2
+read 11 65536 -11
+take 7 8 8 1
+add 7 1 8 8
+write 5 1 1
+read 5 65536 -11
+write 4 3 3
+read 6 1 1
+read 6 1 -11
+shut 5 2 0
+ctl 13 1 11 80000003 47 0
+wait 13 64 0
+ctl 13 1 3 10000001 48 0
+close 8
+event 8 1 0
+take 7 8 8 1
+dup 6 14
+write 6 3 -32
+sigread 10 389 -11
+add 8 18446744073709551615 8 -22
+take 8 8 8 1
+read 11 2 -11
+wait 9 64 0
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+add 7 0 8 8
+write 4 1 1
+wait 13 2 1 1:48
+write 4 2 2
+epoll 15
+read 3 1 1
+pair 16 17
+kill 1 1031514
+write 4 3 3
+wait 13 64 1 1:48
+shut 5 1 0
+dup 4 18
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+room 4 0
+room 18 0
+write 4 4096 -11
+dup 8 19
+close 12
+write 4 3 -11
+read 6 2 0
+sigread 10 128 -11
+write 18 3 -11
+pair 12 20
+read 6 2 0
+epoll 21
+ctl 15 1 15 c0000181 49 -22
+read 14 1048576 0
+close 14
+dup 6 14
+add 8 1 8 8
+read 16 1 -11
+read 17 3 -11
+wait 15 64 0
+read 6 1 0
+poll 15 0
+write 18 1 -11
+wait 9 64 0
+add 8 1 8 8
+write 4 1 -11
+shut 12 1 0
+poll 20 2345
+ctl 9 1 5 40000200 50 0
+ctl 9 1 9 1 51 -22
+write 18 1 -11
+take 7 8 8 1
+shut 17 0 0
+sigread 10 256 -11
+poll 17 2345
+wait 21 64 0
+wait 13 64 2 1:48 10:47
+take 7 8 -11 0
+write 4 2 -11
+read 17 1048576 0
+close 17
+wait 15 2 0
+ctl 13 3 21 80002100 52 -2
+read 12 3 -11
+sigread 10 0 -22
+wait 15 64 0
+wait 15 64 0
+dup 19 17
+write 18 1 -11
+wait 15 3 0
+add 7 18446744073709551614 8 8
+shut 16 1 0
+take 8 8 8 2
+dup 12 22
+ctl 9 1 18 2104 53 0
+wait 15 64 0
+write 6 3 -32
+read 14 3 0
+shut 12 2 0
+read 11 65536 0
+ctl 21 1 13 10000006 54 -22
+poll 8 4
+pipe 23 24
+pair 25 26
+wait 21 64 0
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+write 24 3 3
+ctl 21 1 5 40000004 55 0
+pair 27 28
+pair 29 30
+wait 15 64 0
+close 21
+ctl 13 1 8 244 56 0
+add 17 2 8 8
+ctl 9 1 15 80000081 57 0
+pipe 21 31
+dup 3 32
+write 28 2 2
+poll 19 5
+write 14 4096 -32
+ctl 13 3 17 2001 58 -2
+add 19 1 8 8
+close 15
+write 6 4096 -32
+read 21 65536 -11
+kill 11 1031514
+wait 13 3 2 1:48 4:56
+pair 15 33
+ctl 9 1 25 40 59 0
+poll 18 0
+ctl 13 3 6 10000000 60 -22
+event 34 2 0
+wait 9 64 1 210:50
+wait 13 64 2 1:48 4:56
+add 34 2 8 8
+read 21 1 -11
+wait 13 64 2 1:48 4:56
+write 15 4096 4096
+ctl 9 1 22 10000000 61 0
+shut 28 1 0
+write 33 1 1
+ctl 13 1 25 90000200 62 -22
+take 8 8 8 3
+wait 9 3 1 10:61
+poll 11 10
+epoll 35
+read 30 65536 -11
+read 11 3 0
+write 24 2 2
+read 11 3 0
+# 4
+new
+pipe 3 4
+pair 5 6
+event 7 0 1
+epoll 8
+epoll 9
+signals 10 4200
+pipe 11 12
+signals 13 4400
+pipe 14 15
+shut 6 2 0
+pipe 16 17
+take 7 8 -11 0
+ctl 9 2 16 c0000002 63 -2
+write 4 2 2
+read 6 3 0
+ctl 9 1 5 80000081 64 0
+ctl 9 2 5 80000051 65 0
+ctl 9 1 9 1 66 -22
+ctl 9 3 8 40000241 67 -2
+ctl 9 1 3 80000241 68 0
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+room 4 0
+write 4 4096 -11
+wait 9 1 1 41:68
+wait 8 3 0
+write 6 2 -32
+write 6 1 -32
+read 5 1048576 0
+close 5
+read 6 65536 0
+wait 9 64 0
+ctl 8 2 6 80000000 69 -2
+write 4 3 -11
+take 7 8 -11 0
+dup 13 5
+add 7 2 8 8
+wait 9 64 1 41:68
+ctl 9 2 8 0 70 -2
+wait 8 1 0
+write 15 3 3
+epoll 18
+dup 15 19
+epoll 20
+ctl 20 3 15 80000001 71 -2
+write 6 3 -32
+take 7 8 8 1
+pair 21 22
+ctl 9 1 15 80000001 72 0
+epoll 23
+wait 23 64 0
+add 7 1 8 8
+read 22 1048576 -11
+close 22
+ctl 23 1 900 80002004 73 -9
+read 11 65536 -11
+read 21 1 0
+write 17 3 3
+shut 21 0 0
+wait 9 1 0
+wait 9 1 0
+poll 16 41
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+wait 23 64 0
+shut 21 1 0
+write 21 2 -32
+write 12 4096 4096
+ctl 18 1 13 80000201 74 0
+shut 6 0 0
+write 21 3 -32
+wait 20 2 0
+wait 8 64 0
+wait 23 64 0
+wait 8 64 0
+wait 20 64 0
+wait 20 64 0
+kill 12 1031514
+ctl 8 1 14 200 75 0
+wait 18 64 0
+write 21 1 -32
+ctl 8 3 17 90000010 76 -22
+read 3 65536 61442
+room 4 1
+wait 20 2 0
+write 15 3 3
+close 19
+wait 23 64 0
+write 6 1 -32
+wait 9 64 0
+read 21 3 0
+wait 18 64 0
+wait 23 64 0
+ctl 18 1 4 80000101 77 0
+sigread 5 256 -11
+write 21 4096 -32
+ctl 9 2 18 80000081 78 -2
+read 21 3 0
+ctl 9 1 17 1 79 0
+shut 21 2 0
+take 7 8 8 1
+wait 23 64 0
+epoll 19
+read 6 2 0
+write 17 2 2
+read 16 1 1
+write 12 1 1
+pair 22 24
+ctl 19 3 22 80000001 80 -2
+wait 23 2 0
+ctl 19 1 11 42 81 0
+close 23
+take 7 8 8 1
+ctl 9 1 19 14 82 0
+ctl 18 3 20 2001 83 -2
+wait 9 64 0
+ctl 20 3 15 2000 84 -2
+ctl 8 3 18 10 85 -2
+ctl 9 1 16 80000010 86 0
+pair 23 25
+wait 18 64 1 100:77
+write 17 3 3
+pair 26 27
+wait 19 64 1 40:81
+kill 15 1031514
+ctl 20 1 22 80000103 87 0
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+write 17 4096 4096
+room 17 0
+write 17 4096 -11
+read 16 1 1
+read 23 65536 -11
+wait 8 64 0
+write 21 4096 -32
+take 7 8 -11 0
+read 25 2 -11
+wait 20 2 1 100:87
+write 4 3 3
+ctl 19 3 19 80000091 88 -22
+write 24 4096 4096
+write 4 1 1
+add 7 1 8 8
+poll 12 104
+write 27 1 1
+sigread 13 133 128 0f00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+close 20
+epoll 20
+close 10
+wait 19 64 1 40:81
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+room 17 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+read 16 1 1
+wait 9 2 1 41:68
+ctl 20 2 23 40002000 89 -2
+wait 20 64 0
+wait 18 64 0
+ctl 18 1 900 10000282 90 -9
+read 27 65536 -11
+read 16 1 1
+wait 19 2 1 40:81
+ctl 18 1 20 0 91 0
+ctl 18 1 16 2000 92 0
+# 5
+new
+pipe 3 4
+pair 5 6
+event 7 1 1
+epoll 8
+epoll 9
+signals 10 4e00
+pipe 11 12
+ctl 9 3 8 84 93 -2
+write 12 4096 4096
+ctl 9 1 6 c0002300 94 0
+kill 10 1031514
+ctl 8 3 8 80000006 95 -22
+read 6 3 -11
+write 12 2 2
+write 12 3 3
+ctl 9 1 11 10 96 0
+ctl 9 1 900 0 97 -9
+read 5 2 -11
+close 9
+dup 12 9
+write 5 1 1
+ctl 8 1 4 c0000001 98 0
+ctl 8 1 11 c0000001 99 0
+read 11 2 2
+sigread 10 389 128 0a00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+wait 8 3 1 1:99
+shut 6 2 0
+dup 10 13
+write 6 1 -32
+write 6 1 -32
+read 6 65536 1
+write 6 2 -32
+shut 6 0 0
+write 5 3 -32
+close 3
+write 6 2 -32
+close 11
+ctl 8 1 9 1 100 0
+read 5 2 0
+write 12 1 -32
+read 5 3 0
+add 7 18446744073709551612 8 8
+add 7 0 8 8
+epoll 3
+add 7 18446744073709551615 8 -22
+ctl 8 2 6 10000010 101 -2
+poll 13 0
+wait 3 64 0
+write 12 2 -32
+dup 4 11
+read 5 1 0
+write 12 1 -32
+add 7 0 7 -22
+read 5 1048576 0
+close 5
+wait 8 64 2 8:98 8:100
+wait 3 64 0
+dup 13 5
+write 6 4096 -32
+write 6 3 -32
+write 12 3 -32
+ctl 3 1 6 80002081 102 0
+read 6 1 0
+close 11
+wait 8 64 1 8:100
+wait 3 64 1 2011:102
+dup 10 11
+pair 14 15
+sigread 5 517 -11
+wait 8 1 1 8:100
+add 7 18446744073709551615 8 -22
+add 7 0 8 8
+ctl 8 1 5 82 103 0
+sigread 10 384 -11
+epoll 16
+dup 3 17
+wait 8 64 1 8:100
+poll 13 0
+close 10
+close 4
+ctl 16 1 3 0 104 0
+wait 17 64 0
+close 17
+read 15 3 -11
+write 14 4096 4096
+wait 3 1 0
+ctl 3 1 3 80000004 105 -22
+dup 13 4
+ctl 3 2 3 90000005 106 -22
+close 5
+ctl 8 1 14 80 107 0
+add 7 0 8 8
+event 5 0 0
+read 6 1048576 0
+close 6
+close 9
+add 5 18446744073709551615 8 -22
+add 7 18446744073709551615 10 -22
+close 4
+read 14 1048576 -11
+close 14
+ctl 16 1 16 2100 108 -22
+read 15 3 3
+ctl 3 3 16 90000001 109 -22
+ctl 8 1 7 80000041 110 0
+ctl 8 1 15 c0000011 111 0
+close 5
+wait 3 64 0
+write 15 1 -32
+shut 15 2 0
+take 7 8 8 1
+write 12 2 -32
+kill 11 1031514
+wait 16 64 0
+add 7 2 8 8
+dup 16 4
+add 7 18446744073709551614 8 -11
+sigread 13 389 128 0b00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+take 7 8 8 1
+read 15 1048576 4093
+close 15
+poll 7 5
+take 7 8 8 1
+wait 16 64 0
+wait 4 64 0
+wait 3 64 0
+wait 16 64 0
+epoll 5
+ctl 3 1 8 80000001 112 0
+add 7 18446744073709551615 8 -22
+write 12 3 -32
+wait 5 2 0
+take 7 8 8 1
+ctl 3 1 16 0 113 -40
+poll 11 0
+wait 3 1 1 1:112
+wait 16 64 0
+poll 8 41
+# 6
+new
+pipe 3 4
+pair 5 6
+event 7 0 1
+epoll 8
+epoll 9
+signals 10 4c00
+pipe 11 12
+add 7 18446744073709551615 8 -22
+take 7 8 -11 0
+write 4 1 1
+read 6 3 -11
+signals 13 200
+ctl 9 1 8 c0000005 114 0
+ctl 9 1 6 4 115 0
+add 7 18446744073709551612 1 -22
+ctl 8 3 13 10000000 116 -22
+ctl 9 2 5 205 117 -2
+pipe 14 15
+sigread 13 0 -22
+close 12
+poll 8 0
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+write 15 2 2
+kill 10 1031514
+wait 9 64 1 4:115
+wait 9 64 1 4:115
+wait 8 64 0
+pair 12 16
+poll 10 0
+write 16 1 1
+read 3 65536 1
+wait 8 2 0
+kill 15 1031514
+close 8
+pair 8 17
+write 15 1 1
+write 15 4096 4096
+write 16 3 3
+kill 15 1031514
+shut 6 1 0
+take 7 8 -11 0
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+room 5 0
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+wait 9 3 1 4:115
+close 7
+dup 6 7
+sigread 13 0 -22
+poll 7 345
+pair 18 19
+read 19 1048576 -11
+close 19
+dup 5 19
+wait 9 64 1 4:115
+write 18 1 -32
+pair 20 21
+shut 17 0 0
+wait 9 64 1 4:115
+wait 9 64 1 4:115
+signals 22 c00
+write 4 1 1
+epoll 23
+write 17 2 2
+wait 9 64 1 4:115
+ctl 9 1 23 84 118 0
+kill 1 1031514
+write 4 4096 4096
+event 24 0 0
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+write 15 4096 4096
+room 15 0
+write 15 4096 -11
+wait 9 1 1 4:115
+kill 10 1031514
+dup 7 25
+write 15 1 -11
+wait 23 1 0
+kill 10 1031514
+wait 9 1 1 4:115
+write 6 2 -32
+pair 26 27
+ctl 23 3 25 80000005 119 -2
+wait 9 3 1 4:115
+write 15 1 -11
+poll 4 104
+ctl 9 2 10 10000010 120 -2
+poll 9 41
+dup 21 28
+wait 9 64 1 4:115
+event 29 1 0
+wait 23 64 0
+ctl 23 1 4 80000001 121 0
+write 18 1 -32
+shut 25 2 0
+write 4 2 2
+read 3 2 2
+take 29 8 8 1
+read 3 1 1
+write 4 2 2
+wait 9 64 1 14:115
+read 21 3 -11
+write 28 2 2
+take 24 8 -11 0
+kill 10 1031514
+dup 27 30
+read 5 1048576 0
+close 5
+ctl 9 3 29 80000005 122 -2
+wait 9 64 1 14:115
+wait 23 64 0
+wait 23 64 0
+dup 18 5
+sigread 10 0 -22
+read 3 3 3
+wait 9 64 1 14:115
+signals 31 4c00
+read 30 1048576 -11
+close 30
+write 27 3 3
+ctl 9 2 3 40000011 123 -2
+write 25 3 -32
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+read 14 2 2
+ctl 9 2 16 10000004 124 -2
+ctl 23 3 4 301 125 0
+read 3 1 1
+add 24 18446744073709551614 8 8
+signals 30 4400
+ctl 23 3 7 80000201 126 -2
+poll 10 1
+write 15 3 -11
+ctl 9 3 23 90000010 127 -22
+write 21 4096 4096
+wait 9 2 1 14:115
+poll 12 345
+sigread 10 133 128 0f00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+wait 9 64 1 14:115
+add 29 18446744073709551615 8 -22
+read 18 1048576 0
+close 18
+write 7 4096 -32
+wait 9 64 1 14:115
+signals 18 4000
+take 29 8 -11 0
+wait 9 64 1 14:115
+write 15 1 -11
+ctl 9 1 23 10000001 128 -22
+wait 9 64 1 14:115
+wait 23 64 1 100:125
+read 27 1 -11
+poll 27 304
+wait 9 64 1 14:115
+read 27 1048576 -11
+close 27
+take 24 8 8 18446744073709551614
+read 17 2 0
+# 7
+new
+pipe 3 4
+pair 5 6
+event 7 0 0
+epoll 8
+epoll 9
+signals 10 4200
+pipe 11 12
+ctl 8 3 4 80000004 129 -2
+signals 13 4400
+read 5 65536 -11
+ctl 8 1 7 40000001 130 0
+read 5 65536 -11
+take 7 8 -11 0
+ctl 8 2 6 10000000 131 -2
+ctl 9 1 7 3 132 0
+take 7 8 -11 0
+read 3 2 -11
+ctl 8 1 4 40000001 133 0
+read 3 3 -11
+read 3 1 -11
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+room 6 0
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+dup 6 14
+signals 15 a00
+wait 9 64 0
+write 12 2 2
+read 14 3 -11
+event 16 1 1
+add 16 0 8 8
+wait 9 64 0
+ctl 8 1 8 80000055 134 -22
+read 3 1 -11
+sigread 13 517 -11
+read 3 1 -11
+wait 8 64 0
+write 4 3 3
+wait 9 64 0
+dup 3 17
+ctl 9 1 5 80000110 135 0
+write 5 3 3
+write 4 3 3
+ctl 8 1 9 40000000 136 0
+close 8
+wait 9 1 1 100:135
+shut 14 1 0
+dup 10 8
+read 17 3 3
+read 17 65536 3
+write 14 3 -32
+pipe 18 19
+kill 15 1031514
+wait 9 64 1 100:135
+write 5 1 1
+wait 9 1 0
+read 14 2 2
+read 14 2 2
+read 14 2 -11
+poll 3 0
+ctl 9 1 19 10 137 0
+close 9
+write 5 2 2
+read 14 3 2
+write 19 1 1
+close 18
+sigread 15 0 -22
+sigread 13 0 -22
+read 17 3 -11
+pair 9 18
+close 3
+write 14 1 -32
+write 12 2 2
+write 4 4096 4096
+add 16 18446744073709551612 8 8
+write 19 3 -32
+close 19
+read 18 3 -11
+event 3 1 1
+read 9 1 -11
+dup 12 19
+read 17 65536 4096
+close 11
+pair 11 20
+write 9 1 1
+write 19 1 -32
+read 5 1048576 600
+room 6 1
+room 14 1
+close 5
+shut 6 2 0
+read 6 2 0
+dup 12 5
+write 4 3 3
+read 20 1048576 -11
+close 20
+epoll 20
+ctl 20 1 20 c0002001 138 -22
+write 14 1 -32
+sigread 13 261 128 0f00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+sigread 15 512 -11
+poll 10 0
+epoll 21
+write 18 2 2
+wait 21 2 0
+write 12 1 -32
+wait 21 2 0
+write 12 1 -32
+wait 20 64 0
+wait 21 64 0
+write 6 4096 -32
+write 14 2 -32
+sigread 10 517 -11
+close 5
+ctl 21 2 16 90000000 139 -2
+ctl 20 3 16 80000000 140 -2
+read 18 65536 1
+wait 20 64 0
+read 11 1 0
+close 4
+ctl 21 1 11 2 141 0
+ctl 21 1 13 50000201 142 -22
+read 9 2 2
+dup 9 4
+write 4 2 2
+read 4 1 -11
+write 19 1 -32
+wait 20 64 0
+wait 21 1 1 10:141
+ctl 21 3 16 280 143 -2
+epoll 5
+sigread 13 256 -11
+wait 21 2 1 10:141
+write 19 1 -32
+add 7 2 8 8
+ctl 5 1 5 80000005 144 -22
+write 14 1 -32
+write 19 3 -32
+wait 20 64 0
+wait 20 64 0
+signals 22 4000
+wait 5 64 0
+write 4 3 3
+write 11 3 -32
+write 11 2 -32
+take 3 8 8 1
+# 8
+new
+pipe 3 4
+pair 5 6
+event 7 1 0
+epoll 8
+epoll 9
+signals 10 200
+pipe 11 12
+read 6 3 -11
+ctl 8 3 7 0 145 -2
+read 11 65536 -11
+ctl 8 3 8 40000043 146 -22
+take 7 8 8 1
+kill 12 1031514
+take 7 8 -11 0
+ctl 9 1 8 83 147 0
+write 4 3 3
+ctl 9 1 5 90002000 148 -22
+sigread 10 512 -11
+write 4 1 1
+ctl 8 1 5 4 149 0
+kill 1 1031514
+dup 7 13
+ctl 9 1 13 100 150 0
+ctl 9 1 5 80000000 151 0
+pair 14 15
+add 7 1 10 -22
+add 7 1 8 8
+pipe 16 17
+dup 17 18
+epoll 19
+close 9
+poll 11 0
+wait 19 2 0
+ctl 8 3 19 80000003 152 -2
+shut 6 2 0
+write 4 2 2
+ctl 8 1 12 2000 153 0
+ctl 19 1 17 800000c1 154 0
+kill 11 1031514
+ctl 19 1 8 80000001 155 0
+epoll 9
+ctl 8 3 19 1 156 -2
+wait 9 64 0
+read 14 2 -11
+ctl 8 1 16 80000044 157 0
+wait 19 64 1 1:155
+take 7 8 8 1
+shut 6 1 0
+poll 7 4
+wait 8 64 1 14:149
+shut 5 0 0
+wait 19 64 1 1:155
+read 15 1048576 -11
+close 15
+ctl 9 3 4 10000000 158 -22
+dup 16 15
+dup 7 20
+read 14 1048576 0
+close 14
+ctl 9 1 6 80000004 159 0
+ctl 8 1 19 1 160 -40
+wait 19 64 0
+poll 13 4
+ctl 8 1 8 80002101 161 -22
+read 6 1 0
+read 5 2 0
+read 5 1 0
+event 14 2 0
+wait 19 64 0
+take 14 16 8 2
+ctl 8 3 19 10000001 162 -22
+write 18 1 1
+close 9
+close 17
+ctl 8 1 8 80000200 163 -22
+read 5 1 0
+read 5 1 0
+wait 19 3 1 1:155
+write 18 1 1
+add 14 18446744073709551615 8 -22
+kill 12 1031514
+poll 8 41
+sigread 10 261 -11
+write 18 2 2
+epoll 9
+add 7 18446744073709551612 8 8
+ctl 9 1 19 1 164 0
+read 5 65536 0
+take 7 8 8 18446744073709551612
+ctl 8 1 3 2 165 0
+read 6 65536 0
+read 6 65536 0
+ctl 8 1 9 80000001 166 -40
+read 15 65536 4
+read 15 65536 -11
+write 12 2 2
+read 15 3 -11
+poll 15 0
+write 6 4096 -32
+ctl 8 1 19 80000204 167 -40
+close 15
+close 16
+write 18 2 -32
+ctl 8 1 8 90000001 168 -22
+kill 15 1031514
+close 20
+pair 15 16
+read 3 3 3
+close 9
+read 5 2 0
+kill 15 1031514
+epoll 9
+dup 7 17
+write 18 4096 -32
+wait 19 64 2 1:155 8:154
+add 17 1 8 8
+ctl 19 1 10 4 169 0
+read 3 3 3
+wait 19 64 0
+read 16 1 -11
+write 5 1 -32
+ctl 19 1 11 42 170 0
+take 7 8 8 1
+read 3 2 -11
+read 15 3 -11
+write 5 1 -32
+write 5 3 -32
+signals 20 4800
+write 16 2 2
+poll 17 4
+poll 6 2355
+read 11 3 2
+epoll 21
+read 16 65536 -11
+ctl 21 1 13 102 171 0
+wait 8 64 1 14:149
+read 15 3 2
+read 15 3 -11
+read 11 1 -11
+dup 17 22
+write 5 3 -32
+write 12 4096 4096
+kill 10 1031514
+write 12 3 3
+read 6 2 0
+close 21
+wait 19 3 1 40:170
+add 13 2 8 8
+kill 10 1031514
+wait 19 64 1 40:170
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+write 4 4096 4096
+room 4 0
+write 4 4096 -11
+wait 8 3 1 14:149
+signals 21 4e00
+ctl 9 1 14 1 172 0
+# 9
+new
+pipe 3 4
+pair 5 6
+event 7 0 1
+epoll 8
+epoll 9
+signals 10 4400
+pipe 11 12
+ctl 9 1 8 80000005 173 0
+read 3 65536 -11
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+room 5 0
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 5 3 3
+write 4 4096 4096
+sigread 10 512 -11
+read 11 1 -11
+ctl 12 1 8 40000000 174 -22
+signals 13 4c00
+add 7 0 8 8
+ctl 9 1 3 40000100 175 0
+ctl 8 1 8 10 176 -22
+write 4 4096 4096
+close 10
+ctl 8 3 12 90000000 177 -22
+add 7 18446744073709551615 8 -22
+pair 10 14
+write 14 3 3
+add 7 0 8 8
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+room 14 0
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+write 14 3 3
+add 7 1 8 8
+wait 8 64 0
+ctl 9 3 4 40000004 178 -2
+write 5 3 3
+dup 7 15
+dup 9 16
+write 4 1 1
+close 7
+wait 8 1 0
+kill 15 1031514
+wait 8 1 0
+write 14 3 3
+ctl 9 3 10 85 179 -2
+write 12 3 3
+write 4 3 3
+dup 9 7
+poll 4 104
+ctl 16 1 6 d0000003 180 -22
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+poll 4 104
+ctl 7 1 15 0 181 0
+event 17 1 1
+wait 9 64 0
+ctl 8 1 12 80000002 182 0
+read 3 3 3
+write 12 4096 4096
+ctl 16 1 900 0 183 -9
+wait 7 1 0
+poll 11 41
+kill 10 1031514
+read 6 1048576 603
+room 5 1
+close 6
+wait 7 64 0
+read 5 2 0
+close 7
+poll 11 41
+write 10 1 1
+write 10 2 2
+take 15 8 8 1
+ctl 9 2 3 44 184 0
+ctl 8 1 8 80000080 185 -22
+shut 5 2 0
+shut 10 1 0
+ctl 8 1 5 80000000 186 0
+wait 9 64 1 1:173
+event 6 2 1
+write 5 1 -32
+wait 9 2 0
+take 17 8 8 1
+poll 9 0
+wait 9 64 0
+poll 10 345
+ctl 9 1 5 40000000 187 0
+wait 8 3 1 10:186
+wait 9 1 1 10:187
+pair 7 18
+dup 15 19
+wait 16 64 0
+dup 5 20
+take 15 8 -11 0
+sigread 13 0 -22
+add 19 2 8 8
+wait 8 64 0
+sigread 13 5 -22
+ctl 16 1 3 203 188 0
+read 11 3 3
+poll 12 104
+ctl 9 1 7 2003 189 0
+wait 9 2 1 1:188
+write 7 4096 4096
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+room 7 0
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+write 7 1 1
+wait 8 64 0
+read 18 1 1
+sigread 13 517 128 0f00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+wait 8 64 0
+poll 17 4
+ctl 16 3 12 800000c1 190 -2
+ctl 8 2 8 2001 191 -22
+write 7 2 2
+write 7 1 1
+signals 21 c00
+write 12 2 2
+add 6 2 8 8
+ctl 8 3 14 2100 192 -2
+ctl 8 2 9 80002002 193 -2
+wait 8 1 0
+wait 8 2 0
+signals 22 c00
+write 5 3 -32
+write 4 3 3
+epoll 23
+add 15 18446744073709551612 10 -22
+read 5 2 0
+write 10 1 -32
+write 4 2 2
+wait 16 3 1 1:188
+shut 10 1 0
+take 15 8 8 1
+add 19 18446744073709551612 8 8
+wait 16 64 1 1:188
+epoll 24
+read 20 1048576 0
+close 20
+pipe 20 25
+wait 9 64 1 1:188
+read 7 65536 -11
+wait 16 64 1 1:188
+write 14 1 1
+read 20 1 -11
+epoll 26
+ctl 9 1 900 0 194 -9
+take 19 8 8 1
+take 15 8 8 1
+wait 23 1 0
+pipe 27 28
+wait 24 64 0
+ctl 23 1 21 1 195 0
+kill 12 1031514
+take 15 8 8 1
+wait 24 3 0
+ctl 23 3 26 1 196 -2
+read 27 65536 -11
+poll 28 104
+write 12 2 2
+# 10
+new
+pipe 3 4
+pair 5 6
+event 7 2 1
+epoll 8
+epoll 9
+signals 10 4600
+pipe 11 12
+signals 13 800
+ctl 9 1 3 90000081 197 -22
+ctl 8 2 9 10000000 198 -2
+write 4 4096 4096
+ctl 9 1 10 80000100 199 0
+ctl 9 1 5 0 200 0
+read 5 65536 -11
+read 3 65536 4096
+read 3 65536 -11
+ctl 8 1 11 5 201 0
+take 7 8 8 1
+signals 14 4600
+read 6 1 -11
+ctl 8 1 3 80000040 202 0
+read 6 1 -11
+write 4 3 3
+close 13
+close 9
+write 4 4096 4096
+pair 9 13
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+dup 3 15
+add 7 2 8 8
+event 16 1 1
+write 6 2 2
+signals 17 a00
+ctl 8 1 8 80000004 203 -22
+wait 8 64 2 40:202 1:201
+add 16 0 8 8
+ctl 8 1 7 80000040 204 0
+add 16 0 15 -22
+write 6 2 2
+ctl 8 3 15 2 205 -2
+write 13 3 3
+close 7
+read 3 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+write 4 1 1
+poll 6 304
+write 13 1 1
+read 6 3 -11
+wait 8 3 2 1:201 40:202
+ctl 8 2 16 0 206 -2
+write 6 3 3
+wait 8 64 1 1:201
+add 16 18446744073709551614 8 -11
+write 6 3 3
+event 7 1 0
+ctl 8 1 8 80000010 207 -22
+write 12 2 2
+read 13 2 -11
+sigread 17 0 -22
+signals 18 400
+poll 8 41
+ctl 8 1 9 201 208 0
+add 16 18446744073709551615 8 -22
+write 6 3 3
+ctl 8 2 8 80000104 209 -22
+wait 8 64 2 1:201 201:208
+wait 8 64 2 1:201 201:208
+dup 14 19
+ctl 8 1 6 0 210 0
+pair 20 21
+write 12 3 3
+take 16 8 8 1
+read 20 1048576 -11
+close 20
+kill 15 1031514
+take 7 8 8 1
+read 5 65536 13
+write 4 4096 4096
+epoll 20
+read 11 1 1
+write 13 1 1
+ctl 20 1 13 1 211 0
+wait 8 64 3 1:201 201:208 40:202
+ctl 8 1 9 80000202 212 -17
+ctl 8 1 8 10000001 213 -22
+take 16 8 -11 0
+sigread 14 517 128 0f00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+close 4
+read 15 65536 8394
+wait 20 64 0
+ctl 20 1 3 0 214 0
+shut 5 2 0
+kill 15 1031514
+ctl 8 1 3 80000003 215 -17
+read 3 1 0
+dup 16 4
+read 5 1048576 0
+close 5
+write 6 2 -32
+take 16 8 -11 0
+wait 20 64 1 10:214
+dup 10 5
+read 15 1 0
+epoll 22
+wait 20 2 1 10:214
+write 12 2 2
+sigread 19 256 128 0f00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+close 14
+event 14 0 0
+write 6 2 -32
+write 6 4096 -32
+ctl 22 3 8 40002002 216 -2
+ctl 8 1 14 10000011 217 0
+ctl 8 1 20 40000001 218 0
+sigread 18 512 -11
+ctl 20 7 6 80000014 219 -22
+add 14 0 8 8
+write 9 1 1
+read 9 3 3
+take 16 8 -11 0
+shut 9 0 0
+ctl 20 1 22 80000200 220 0
+ctl 20 3 900 80000000 221 -9
+write 12 1 1
+wait 22 64 0
+read 21 1048576 0
+close 21
+close 17
+ctl 8 7 14 80000000 222 -22
+write 12 3 3
+kill 10 1031514
+read 15 1 0
+read 11 3 3
+dup 9 17
+add 14 2 8 8
+ctl 8 1 12 80000244 223 0
+wait 22 64 0
+write 17 1 1
+ctl 8 2 15 2001 224 -2
+read 13 1 1
+ctl 20 3 19 80000100 225 -2
+wait 8 64 7 1:201 201:208 10:202 10:210 1:218 1:217 4:223
+wait 8 64 4 1:201 201:208 10:210 1:217
+write 12 2 2
+ctl 22 1 22 0 226 -22
+wait 8 64 4 1:201 201:208 10:210 1:217
+close 4
+wait 22 3 0
+add 16 18446744073709551612 8 8
+signals 4 4200
+read 3 3 0
+ctl 20 1 20 10000004 227 -22
+ctl 22 1 17 40000000 228 0
+ctl 8 2 11 80000011 229 0
+kill 11 1031514
+# 11
+new
+pipe 3 4
+pair 5 6
+event 7 1 0
+epoll 8
+epoll 9
+signals 10 4800
+pipe 11 12
+write 5 1 1
+ctl 9 1 9 c0000001 230 -22
+read 5 65536 -11
+sigread 10 133 -11
+ctl 9 1 6 1 231 0
+shut 5 2 0
+signals 13 e00
+add 7 18446744073709551614 8 -11
+ctl 9 2 4 80000010 232 -2
+ctl 9 7 8 c0000100 233 -22
+shut 5 2 0
+read 6 65536 1
+ctl 8 1 4 10000104 234 -22
+ctl 9 1 4 2000 235 0
+wait 8 64 0
+wait 8 3 0
+sigread 10 0 -22
+ctl 9 2 8 80000000 236 -2
+ctl 8 1 8 41 237 -22
+take 7 8 8 1
+write 4 2 2
+write 6 4096 -32
+wait 9 1 1 11:231
+ctl 8 3 8 80000006 238 -22
+kill 10 1031514
+take 7 8 -11 0
+wait 9 64 1 11:231
+shut 6 1 0
+sigread 10 128 -11
+write 12 3 3
+kill 15 1031514
+take 7 8 -11 0
+shut 5 1 0
+shut 6 0 0
+wait 9 64 1 11:231
+wait 8 64 0
+add 7 0 8 8
+wait 8 64 0
+wait 8 1 0
+wait 9 64 1 11:231
+wait 9 64 1 11:231
+kill 1 1031514
+add 7 18446744073709551612 8 8
+poll 12 104
+ctl 9 1 11 10000001 239 0
+read 5 2 0
+shut 6 1 0
+write 12 2 2
+sigread 10 5 -22
+wait 9 64 2 11:231 1:239
+wait 9 2 2 11:231 1:239
+read 6 65536 0
+kill 12 1031514
+wait 8 64 0
+wait 8 64 0
+read 5 1 0
+epoll 14
+shut 5 0 0
+ctl 14 1 5 80000005 240 0
+shut 6 0 0
+wait 8 64 0
+wait 8 64 0
+kill 11 1031514
+wait 8 64 0
+ctl 14 1 5 80000011 241 -17
+event 15 2 0
+ctl 9 1 8 80000006 242 0
+read 3 2 2
+close 9
+read 5 3 0
+epoll 9
+ctl 8 3 7 10000011 243 -22
+dup 14 16
+dup 15 17
+sigread 10 517 256 0c00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 0f00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+ctl 14 1 7 80000001 244 0
+event 18 0 1
+wait 9 3 0
+read 5 65536 0
+write 12 2 2
+wait 8 1 0
+close 13
+signals 13 4c00
+wait 14 64 2 15:240 1:244
+write 5 4096 -32
+write 4 3 3
+write 4 2 2
+sigread 10 389 -11
+shut 6 0 0
+wait 8 64 0
+read 5 1048576 0
+close 5
+kill 11 1031514
+read 6 65536 0
+close 8
+wait 16 2 0
+wait 16 64 0
+add 7 1 8 8
+wait 16 64 1 1:244
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 4 2 2
+write 12 4096 4096
+write 4 3 3
+read 11 65536 4103
+sigread 13 128 128 0b00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+read 6 1 0
+add 7 0 8 8
+write 4 3 3
+read 11 3 -11
+add 7 18446744073709551614 8 -11
+write 12 1 1
+pair 5 8
+take 15 8 8 2
+wait 14 64 1 1:244
+write 12 4096 4096
+write 8 4096 4096
+wait 16 64 0
+epoll 19
+read 6 3 0
+sigread 13 517 -11
+close 10
+ctl 14 1 8 90000041 245 -22
+sigread 13 5 -22
+epoll 10
+add 7 18446744073709551614 8 -11
+write 4 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+wait 14 3 0
+add 18 2 8 8
+dup 10 20
+wait 19 2 0
+write 5 4096 4096
+ctl 16 1 9 4 246 0
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+write 12 3 3
+wait 10 64 0
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+room 5 0
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+wait 16 64 0
+read 3 65536 212
+read 3 65536 -11
+wait 19 2 0
+close 10
+close 7
+wait 9 64 0
+ctl 20 1 17 80002200 247 0
+pair 7 10
+take 15 8 -11 0
+# 12
+new
+pipe 3 4
+pair 5 6
+event 7 0 1
+epoll 8
+epoll 9
+signals 10 4800
+pipe 11 12
+write 12 3 3
+pair 13 14
+ctl 8 1 5 c0000201 248 0
+ctl 9 1 3 290 249 0
+ctl 8 3 8 90000000 250 -22
+read 3 65536 -11
+add 7 2 8 8
+ctl 9 1 8 80000245 251 0
+write 4 3 3
+ctl 8 1 5 46 252 -17
+read 3 3 3
+ctl 9 3 9 80000003 253 -22
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 12 1 1
+write 4 4096 4096
+ctl 8 3 9 80002200 254 -2
+poll 5 304
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+room 5 0
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+write 5 2 2
+wait 9 64 0
+sigread 10 261 -11
+read 11 2 2
+ctl 8 1 4 5 255 0
+add 7 1 8 8
+add 7 1 8 8
+ctl 11 3 13 90000001 256 -22
+pair 15 16
+shut 16 1 0
+kill 15 1031514
+poll 7 5
+wait 8 64 1 4:255
+ctl 9 1 8 d0002000 257 -22
+dup 9 17
+dup 6 18
+event 19 0 1
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+room 15 0
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+write 15 3 3
+take 19 8 -11 0
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 3 1 1
+read 16 3 3
+add 19 0 8 8
+read 14 65536 -11
+sigread 10 5 -22
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+read 3 3 3
+wait 17 64 1 41:251
+poll 17 0
+epoll 20
+write 6 2 2
+read 15 3 0
+wait 9 1 1 41:251
+ctl 9 2 7 90000005 258 -2
+epoll 21
+poll 4 104
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+write 4 3 3
+ctl 17 1 8 2 259 -17
+add 19 1 8 8
+close 21
+pair 21 22
+dup 21 23
+close 3
+kill 15 1031514
+shut 16 0 0
+poll 8 41
+kill 10 1031514
+read 11 3 3
+signals 3 e00
+shut 15 0 0
+pair 24 25
+take 19 8 8 1
+write 4 2 -32
+epoll 26
+write 12 3 3
+wait 26 64 0
+write 21 3 3
+write 4 3 -32
+write 4 3 -32
+read 14 3 -11
+poll 24 304
+read 21 1 -11
+write 4 2 -32
+poll 6 345
+wait 26 2 0
+wait 8 64 2 c:255 1:248
+close 12
+read 11 2 2
+wait 9 1 1 41:251
+event 12 0 1
+wait 26 64 0
+ctl 14 1 26 40000001 260 -22
+kill 1 1031514
+add 7 1 8 8
+write 4 2 -32
+close 7
+write 4 1 -32
+add 19 18446744073709551614 8 8
+dup 6 7
+close 9
+close 11
+write 4 4096 -32
+read 21 1 -11
+add 12 1 8 8
+epoll 9
+ctl 4 1 900 80000090 261 -9
+take 12 8 8 1
+read 7 65536 400
+room 5 1
+read 7 65536 -11
+pair 11 27
+take 19 8 8 1
+sigread 10 512 128 0f00000000000000000000005abd0f00e9030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+read 24 2 -11
+wait 26 2 0
+wait 26 64 0
+wait 17 64 0
+poll 19 5
+pair 28 29
+write 4 1 -32
+wait 8 3 1 c:255
+write 4 1 -32
+write 13 1 1
+wait 9 64 0
+read 21 1048576 -11
+close 21
+add 12 1 8 8
+wait 9 3 0
+ctl 8 2 5 80000001 262 0
+ctl 17 1 24 101 263 0
+event 21 2 0
+wait 8 64 1 c:255
+wait 17 64 1 100:263
+read 6 65536 -11
+close 17
+ctl 9 7 900 80000011 264 -9
+wait 20 1 0
+read 18 1 -11
+write 4 4096 -32
+take 12 8 8 1
+write 25 1 1
+read 6 1 -11
+kill 15 1031514
+add 21 0 8 8
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+room 6 0
+room 7 0
+room 18 0
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+write 6 3 3
+poll 29 304
+kill 11 1031514
+ctl 8 1 28 42 265 0
+write 4 4096 -32
+wait 26 64 0
+crowd 10000001:0 90000001:1 1:1 90000001:1 : 0 1 1 0
+crowd 10000001:0 80000001:1 90000001:0 90000001:1 90000001:1 1:1 : 0 1 0 1 0 1
+crowd 80000001:0 80000001:1 90000001:1 90000001:1 90000001:1 90000001:1 : 0 1 1 0 0 0
+crowd 1:1 90000001:1 10000001:0 : 1 1 0
+crowd 90000001:1 80000001:1 80000001:0 10000001:1 : 1 1 0 0
+crowd 10000001:0 90000001:0 10000001:1 : 0 0 1
+crowd 80000001:1 1:0 1:0 1:1 : 1 0 0 1
+crowd 1:0 10000001:0 : 0 0
+crowd 90000001:1 90000001:1 1:1 1:1 : 1 0 1 1
+crowd 10000001:0 90000001:0 : 0 0
+crowd 10000001:1 1:1 10000001:1 10000001:1 10000001:0 10000001:0 : 1 1 0 0 0 0
+crowd 1:0 1:1 80000001:1 : 0 1 1
+crowd 80000001:1 1:1 10000001:1 10000001:1 90000001:1 : 1 1 1 0 0
+crowd 10000001:1 90000001:1 90000001:1 90000001:1 : 1 0 0 0
+crowd 90000001:0 80000001:1 80000001:0 10000001:1 90000001:1 : 0 1 0 1 0

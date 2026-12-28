@@ -92,9 +92,6 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
-      '@chronolog/datalog':
-        specifier: workspace:*
-        version: link:../datalog
       '@chronolog/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -248,9 +245,6 @@ importers:
       '@chronolog/crypto':
         specifier: workspace:*
         version: link:../crypto
-      '@chronolog/datalog':
-        specifier: workspace:*
-        version: link:../datalog
       '@chronolog/derivations':
         specifier: workspace:*
         version: link:../derivations

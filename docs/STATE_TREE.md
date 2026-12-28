@@ -190,7 +190,7 @@ reason too. Whoever checks a request takes its limits from `Limits::of`. Nobody 
 **No such bound:** "all entries of a map" and "everything between A and B". They are as large as what others wrote. A
 stretch of `n` items of a list has one: `n` items, and two digests a level beside them.
 
-**Rule: a step that somebody must be able to show elsewhere reads single places only.** This is kept by what the program is given, not by care. In a checkable domain its state has `get`
+**Rule: a step that somebody must be able to show elsewhere reads single places only.** A batch program may list too, since each name it hears is paid with the evidence for it ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md#the-words)). Elsewhere this is kept by what the program is given, not by care. In a checkable domain its state has `get`
 and `edit` by path and nothing that lists or searches; asking for a whole map gives its digest and count. So a step
 that lists is refused where it tries, on every machine alike, and never becomes part of a state. chronolog-ledger works like this already: a transaction names its accounts and objects beforehand, and listing a table is an error, both
 when a checkable ledger runs a step itself and when somebody else runs it again. The reads of an ordinary page's reducer are not known beforehand. So no exit may rest on one.

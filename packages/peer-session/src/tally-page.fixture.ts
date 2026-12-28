@@ -6,7 +6,8 @@ import { lyingAbout } from './checkpoint-state-fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
-import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 export const TALLY = 'export default { reduce(state, tx) { const s = { ...state }; s[tx.payload] = (s[tx.payload] ?? 0) + 1; return { ok: true, state: s } }, query(state) { return state } }'
 export const SLACK = 1_000, GROUP = 'c4'.repeat(32)

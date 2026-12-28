@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import {
-  DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor, QuickJsSandbox,
+  DerivationTable, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor, QuickJsSandbox,
   type DerivationClaim, type ReducerInvocationInput,
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -275,9 +275,9 @@ export default {
     const put = async (v: string | JsonValue, links: readonly string[] = []) =>
       cas.put(utf8(typeof v === 'string' ? v : canonicalJson(v)), links, 'public')
     const ref = (h: string) => `cas:sha256-${h}`
-    const fn = await putMachineDescriptor(cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: ref(await put('emulator')), builtin: MACHINE_BUILTIN_ID,
-      host: { module: ref(await put(HOST)), imports: {} }, maxRamBytes: 65536, maxFuel: 1_000_000,
+    const fn = await putHostDescriptor(cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
+      host: { module: ref(await put(HOST)), imports: {} }, maxFuel: 1_000_000,
     })
     const reducer = ref(await put(REDUCER))
     const content = await put('drive page')
@@ -319,7 +319,7 @@ export default {
         const output: JsonValue = { seen: mode === 'none' || mode === 'forged-by-reducer' ? null : 2 * 'drive page'.length, names: namesCheckpoint ? ref(checkpoint) : null }
         const claim: DerivationClaim = {
           // Claims name their profile (`runtime`); an untagged one counts for nothing (f24c45c9)
-          runtime: MACHINE_PROFILE,
+          runtime: HOST_PROFILE,
           signerHex: SIGNER,
           outputRoot: ref(await put(output, claimLinks ? contentResourceHashes([output]) : [])),
           readsRoot: ref(await put({})),

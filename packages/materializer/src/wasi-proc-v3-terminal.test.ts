@@ -96,15 +96,17 @@ async function executions(bytes = PROGRAM) {
   const { cas, descriptor } = await setup(bytes)
   const fn = await putWasiProcV3Descriptor(cas, descriptor, 'public')
   let runs = 0
-  const table = (auditMode: boolean) => {
-    const sandbox = { invoke: () => Promise.reject(new Error('unexpected reducer')), auditMode }
+  const table = () => {
+    const sandbox = { invoke: () => Promise.reject(new Error('unexpected reducer')) }
     return new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' }, onRun: () => { runs++ } })
   }
-  const warm = table(false)
+  const warm = table()
   const step = async (id: string, timeMs: number, data = 'a', context: JsonValue = {}, cold = false) => {
     const delivery = { kind: 'stdin', data, author: 'alice', opId: id, timestampMs: timeMs }
     const request = { fn, inputs: { intentId: id, timeMs, quantum: { entry: '_start', tty: {}, deliveries: [delivery] } }, context }
-    const t = cold ? table(true) : warm
+    const t = cold ? table() : warm
+    // A cold table runs it again: the process-wide memo of pure runs must not answer
+    if (cold) clearPureWasiProcV3Memo()
     await t.resolve(request)
     return t.known(request)!
   }

@@ -119,7 +119,6 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
         rngCounter: 42,
         changedNs: '1700000000000000000',
         pollSince: 123,
-        nextFd: 9,
         aliases: [[6, 5]],
         locks: [[5, true]],
         overlayFiles: { '/work/out.txt': { ref: blobRef, size: 9, stored: 9 } },

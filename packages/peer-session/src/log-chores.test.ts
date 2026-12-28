@@ -7,7 +7,8 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
-import { groupEpoch, generateEpochKey, LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { groupEpoch, generateEpochKey, LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, GROUP = 'ab'.repeat(32)
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'

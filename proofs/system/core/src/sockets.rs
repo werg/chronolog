@@ -66,6 +66,10 @@ pub struct Endpoint {
     pub bound: bool,
     pub peer_address: Option<String>,
     pub lost: bool,
+    /// Its last close breaks the connection (`SO_LINGER` of no time over TCP).
+    pub breaks: bool,
+    /// The other side has broken the connection off, and nobody was told yet.
+    pub broken: bool,
     pub peer: Option<u32>,
     pub backlog: Option<usize>,
     pub pending: Vec<u32>,
@@ -174,7 +178,7 @@ impl Net {
         self.next_id += 1;
         self.endpoints.insert(id, Endpoint {
             id, kind, domain: 0, sock_type: STREAM, refs: 1, reads, writes,
-            address: None, bound: false, peer_address: None, lost: false,
+            address: None, bound: false, peer_address: None, lost: false, breaks: false, broken: false,
             peer: None, backlog: None, pending: Vec::new(), passed: VecDeque::new(), taken: 0, fifo: None, alone: None, holders: BTreeMap::new(),
         });
         id
@@ -199,7 +203,7 @@ impl Net {
         self.next_id += 1;
         self.endpoints.insert(id, Endpoint {
             id, kind: EndpointKind::Socket, domain, sock_type, refs: 1, reads, writes,
-            address: None, bound: false, peer_address: None, lost: false,
+            address: None, bound: false, peer_address: None, lost: false, breaks: false, broken: false,
             peer: None, backlog: None, pending: Vec::new(), passed: VecDeque::new(), taken: 0, fifo: None, alone: None, holders: BTreeMap::new(),
         });
         id
@@ -285,13 +289,32 @@ impl Net {
         fds
     }
 
+    /// `LocalNetwork.closing`: one descriptor for an endpoint closes, whose ends are open yet. The last one breaks a connection off where something came
+    /// that nobody has read, where the socket is to, and where nobody had accepted it (`waited`).
+    pub fn closing(&mut self, id: u32, waited: bool, filled: &dyn Fn(u32) -> bool) {
+        let Some(ep) = self.endpoints.get(&id) else { return };
+        if ep.refs != 1 || ep.kind != EndpointKind::Socket || ep.sock_type != STREAM {
+            return;
+        }
+        let breaks = waited || (ep.breaks && ep.domain == INET) || ep.reads.is_some_and(filled);
+        let Some(peer) = ep.peer.filter(|_| breaks).and_then(|peer| self.endpoints.get_mut(&peer)) else { return };
+        peer.broken = true;
+        if peer.domain == INET {
+            peer.lost = true;
+        }
+    }
+
     /// `LocalNetwork.release`: one descriptor less for an endpoint. Answers the pipe ends that nobody keeps any more, and
     /// the open files that one descriptor less has: with its last descriptor go the connections that nobody can accept
     /// now, and what was on its way to it. `kept`: no process had that descriptor, so its own ends were kept, too.
-    pub fn release(&mut self, id: u32, kept: bool) -> (Vec<PipeEnd>, Vec<usize>) {
+    /// `filled`: whether a pipe has bytes in it.
+    pub fn release(&mut self, id: u32, kept: bool, filled: &dyn Fn(u32) -> bool) -> (Vec<PipeEnd>, Vec<usize>) {
         let (mut ends, mut files) = (Vec::new(), Vec::new());
-        let mut less = VecDeque::from([(id, kept)]);
-        while let Some((id, kept)) = less.pop_front() {
+        let mut less = VecDeque::from([(id, kept, false)]);
+        while let Some((id, kept, waited)) = less.pop_front() {
+            if kept {
+                self.closing(id, waited, filled);
+            }
             let Some(ep) = self.endpoints.get_mut(&id) else { continue };
             if kept {
                 ends.extend(ep.ends());
@@ -307,11 +330,11 @@ impl Net {
                 }
             }
             ends.extend(ep.alone_ends());
-            less.extend(ep.pending.iter().map(|&queued| (queued, true)));
+            less.extend(ep.pending.iter().map(|&queued| (queued, true, true)));
             for fd in ep.passed.into_iter().flat_map(|batch| batch.fds) {
                 self.under_way -= 1;
                 match fd {
-                    Passed::Handle(id) => less.push_back((id, true)),
+                    Passed::Handle(id) => less.push_back((id, true, false)),
                     Passed::File(desc) => files.push(desc),
                 }
             }
