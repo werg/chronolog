@@ -124,6 +124,15 @@ for (const [what, setting] of [['a public', PUBLIC], ['a private', privately(PUB
     expect(here.held('top')).toBeNull()
   })
 
+  it('pay once for the evidence of what they look at in each of their calls', () => {
+    const here = new Here(setting), way = 2 * PRICE.evidence * WAY_BYTES / 10_000, at = (looks: [string, Uint8Array][]) => here.do(all('top', { looks })).fuel
+    here.do(all('top', {}))
+    const none = at([]), one = at([['top', key('x')]])
+    // `admit`, `run` and `settle` look at it. Its path has two steps
+    expect(one - none).toBeGreaterThan(way)
+    expect(one - none).toBeLessThan(2 * way)
+  })
+
   it('each see what the entry is shown of other logs', () => {
     const shown = [{ of: 'bank', root: new Uint8Array(32).fill(7), by: null, rows: [{ path: ['tree', 'x'], found: 'value' as const, value: { amount: 42 }, taken: null }] }]
     const here = new Here(setting), answer = told(here.do(deal(HELLO, { begins: {} }), NOW, fact => ({ ...fact, shown })))

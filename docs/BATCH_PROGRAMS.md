@@ -75,7 +75,7 @@ its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole 
 - **Each fact is a call of its own, and so is its `bound`.** Several in one call would let a program answer one by what it saw of another, and devices don't cut batches alike. A session
   asks for the bound of a payload once and remembers it, so a fact that runs again is one call.
 - **A fact also pays for the evidence that its step may need,** if somebody elsewhere has to judge it: 125 instructions a byte, so no more than 80 bytes for each unit of fuel. What counts is the most it can take, whatever others keep beside its rows
-  ([STATE_TREE.md](STATE_TREE.md) §8.7): 9,030 bytes for each step of a path that this call hasn't gone yet, and what stands at its end; for a list both its ends, and 583 bytes and the name for each name. *Otherwise a program could cheaply
+  ([STATE_TREE.md](STATE_TREE.md) §8.7): 9,030 bytes for each step of a path that the program hasn't gone yet for this fact, be it in `admit`, `run` or `settle`, and what stands at its end; for a list both its ends, and 583 bytes and the name for each name. *Otherwise a program could cheaply
   make a step that is too large to be shown,* and whoever has to show it would be at fault. The topics come on top, at 9,300 bytes each, and whoever reads the bound knows how many there are. A step to a new row so costs 113 units,
   and with the usual `maxGuard` one fact can change some 6,000 rows. Queries pay none of this.
 - **How much a fact may read follows from its bytes.** `bound` gives its `fuel` from them alone, and a name of a list costs 5,000 instructions besides its evidence, so it can be no more than 2 for each unit of

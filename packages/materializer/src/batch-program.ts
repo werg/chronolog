@@ -107,7 +107,7 @@ type Tables = Pick<WordHost, 'tables' | 'leaving'>
 
 /** The words of a call without a fact, about topics by number. */
 class Asking implements WordHost {
-  readonly shows = false
+  readonly shown = null
   readonly verdictPrice: number = 0
   readonly tables: ReadonlySet<string>
   readonly leaving: ReadonlySet<string> | null
@@ -146,14 +146,13 @@ interface Added { readonly used: Used; readonly path: WordPath; readonly value: 
 
 /** The words of one fact. */
 class Deciding implements WordHost {
-  readonly shows = true
   readonly #uses: ReadonlyMap<string, Used>
   readonly #list: readonly Used[]
   readonly #names: readonly string[]
   readonly added: Added[] = []
   readonly tables: ReadonlySet<string>
   readonly leaving = null
-  constructor({ tables }: Tables, uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly elsewhere?: Elsewhere) {
+  constructor({ tables }: Tables, uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly elsewhere: Elsewhere | undefined, readonly shown: Set<string>) {
     this.tables = tables
     this.#uses = uses
     this.#list = [...uses.values()]
@@ -446,6 +445,8 @@ interface Part {
   readonly asks: readonly BatchAsk[]
   /** The instructions that it has left. */
   left: number
+  /** What it has paid the evidence for: once for all of its calls, as the evidence has it once. */
+  readonly shown: Set<string>
   /** Where it stands, for one below another, with the notice in force there and what the one above gave it. */
   readonly under?: { readonly at: string; readonly ask: BatchAsk; readonly notice: number; readonly given: GivenBelow }
   gave?: Admitted
@@ -615,7 +616,7 @@ class Program implements BatchProgram {
     }
     /** Calls one program, and takes what it wrote. */
     const call = (part: Part, kind: BatchFunction, more: FactParts = {}): BatchAnswer => {
-      const { program, under } = part, words = new Deciding(program.#tables, part.uses, part.behind, host, judges(part.behind), elsewhere), given = under?.given ?? alone?.given
+      const { program, under } = part, words = new Deciding(program.#tables, part.uses, part.behind, host, judges(part.behind), elsewhere, part.shown), given = under?.given ?? alone?.given
       const { answer, instructions } = working(part.left, most => program.#ask(
         part === root && kind === 'run' && given === undefined ? this.#messagesFor(context).run(fact, elsewhere?.as) : partMessage(kind, program.module, part.context, part.fact, { ...(given === undefined ? {} : { given }), ...more }, part === root ? elsewhere?.as : factBelow(part.fact, elsewhere?.as)),
         most, words,
@@ -650,7 +651,7 @@ class Program implements BatchProgram {
         if (ask.fuel < wasmFuel(calling) + says.fuel) throw new Stopped('work', 'it needs more than the ask gives it')
         const { all, each } = above.gave ?? {}, mine = each?.get(ask.topic)
         part = {
-          program, context: below, fact: theirs, asks, uses: usesOf(program, (says.own ?? says).uses, at), left: program.#budget(says), parts: [],
+          program, context: below, fact: theirs, asks, uses: usesOf(program, (says.own ?? says).uses, at), left: program.#budget(says), shown: new Set(), parts: [],
           behind: { declared: behind.declared, signers: new Set([...says.signers, ...fact.author === undefined ? [] : [fact.author]].map(bytesToHex)) },
           under: { at, ask, notice: Math.min(notice, above.under?.notice ?? Infinity), given: { ...(all === undefined ? {} : { all }), ...(mine === undefined ? {} : { each: mine }) } },
         }
@@ -708,7 +709,7 @@ class Program implements BatchProgram {
     }
 
     const root: Part = {
-      program: this, context, fact, behind, asks: bound.asks ?? [], uses: this.about.below.length === 0 ? used : usesOf(this, (bound.own ?? bound).uses, undefined), left: most, parts: [],
+      program: this, context, fact, behind, asks: bound.asks ?? [], uses: this.about.below.length === 0 ? used : usesOf(this, (bound.own ?? bound).uses, undefined), left: most, shown: new Set(), parts: [],
     }
     try {
       const all: Part[] = []
