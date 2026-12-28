@@ -122,12 +122,12 @@ pub extern "C" fn epoll_looked(epoll: u32) -> usize {
     say(&asked.iter().flat_map(|d| d.to_le_bytes()).collect::<Vec<u8>>());
     looked
 }
-/// Input: for each of those, in that order, 40 bytes: the description, `Kind`, 1 for filled, 2 room, 4 ended, 8 closed, 0; then `came`, `room`, `shut`.
+/// Input: for each of those, in that order, 40 bytes: the description, `Kind`, 1 for filled, 2 room, 4 ended, 8 closed, 16 broken, 0; then `came`, `room`, `shut`.
 fn told(count: usize) -> impl Fn(u32) -> Now {
     let all: Vec<(u32, Now)> = given(count * 40).chunks(40).map(|one| {
         let kind = [Sort::Reader, Sort::Writer, Sort::Stream, Sort::Counter, Sort::Signals][word(one, 1) as usize];
         let (is, number) = (word(one, 2), |at: usize| f64::from_le_bytes(one[at..at + 8].try_into().unwrap()) as u64);
-        let side = Side { kind, filled: is & 1 != 0, room: is & 2 != 0, ended: is & 4 != 0, closed: is & 8 != 0 };
+        let side = Side { kind, filled: is & 1 != 0, room: is & 2 != 0, ended: is & 4 != 0, closed: is & 8 != 0, broken: is & 16 != 0 };
         (word(one, 0), side.now(Rang { came: number(16), room: number(24), shut: number(32) }))
     }).collect();
     move |description| all.binary_search_by_key(&description, |(d, _)| *d).map(|at| all[at].1).unwrap_or_default()

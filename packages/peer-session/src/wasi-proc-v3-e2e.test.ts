@@ -358,7 +358,7 @@ export default {
     await reader.sync()
     expect(await reader.query('tool', null)).toEqual(expected)
     // Level by level the same fetch takes 5 requests (descriptor, program and package, files...).
-    expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true, true])
+    expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true])
 
     // A replica that would take claims fetches the descriptor alone; with no claim to take it runs
     // the step, and before its first attempt asks for the program in a closure answer.
@@ -368,8 +368,8 @@ export default {
     context.onTestFinished(() => truster.close())
     await truster.sync()
     expect(await truster.query('tool', null)).toEqual(expected)
-    // The reducer's module, the descriptor alone, the program with what it links, and the package's root alone
-    expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true, undefined, true, undefined])
+    // The descriptor alone, the program with what it links, and the package's root alone (the reducer's module came with `boot`)
+    expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([undefined, true, undefined])
   }, 30_000)
   it('answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content', async context => {
     clearPureWasiProcV3Memo()

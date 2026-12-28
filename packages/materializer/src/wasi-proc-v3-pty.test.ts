@@ -59,6 +59,10 @@ describe('a pseudo-terminal', () => {
       .toBe('0 5 1 out\r\n0 0 0 1 0 4 0 0 2 48 ')
   })
 
+  it('hangs up to an epoll as to poll, once nobody has it open', async () => {
+    expect(await prints(`${PTMX} ${login('')} ${$('wait', pid, 0)} (local.set $s (call $epoll)) (call $add ${pty} ${m} (i32.const 0x2005)) (call $due ${pty} (i32.const 0))`)).toBe('0 4 :20 ; ')
+  })
+
   it('makes room for what is written as it is read, with a return before each new line', async () => {
     expect(await prints(`${PTMX} ${login(`(memory.fill (i32.const 20000) (i32.const 10) (i32.const 50000))
         (loop $l (local.set $n (i32.add (local.get $n) (i32.const 1)))

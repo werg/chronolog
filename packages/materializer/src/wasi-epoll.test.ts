@@ -1,6 +1,8 @@
 // epoll, eventfd and signalfd (docs/WASI_PROCESSES.md, "Waiting for many descriptors"): what a program gets is the same in a one-shot run, in one
 // step of a job and in many, and on a device that has only the checkpoint.
 import { afterEach, describe, expect, it } from 'vitest'
+import { decodeUtf8, utf8 } from '@chronolog/canonical'
+import { casRef, parseCasRef } from '@chronolog/records'
 import { $, drop, fork, job, num, oneShot, prints, program, proves } from './wasi-job-test-fixture.js'
 import { clearWarmContinuationInstances } from './wasi-proc-v3-quantum.js'
 
@@ -177,4 +179,16 @@ describe('what comes from outside', () => {
 
 it('leaves the calls out of a run for a proof', async () => {
   await expect(proves(num($('epoll_open', 0, 16)))).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:epoll_open')
+})
+
+it('is refused where a checkpoint has entries of an epoll that is none, or watches what is not there', async () => {
+  const step = await job(program(`${pipe}${set('n', '(call $epoll)')}${$('add', n, R, IN)}${$('due', n, -1)}`))
+  const first = await step({}), node = (await step.cas.get(parseCasRef(first.checkpointRoot!), 'public'))!, text = decodeUtf8(node.bytes)
+  const resumed = async (from: RegExp, to: string) => {
+    expect(text).toMatch(from)
+    return step({ checkpointRoot: casRef(await step.cas.put(utf8(text.replace(from, to)), node.links, 'public')) }, true)
+  }
+  expect(await resumed(/$/u, '')).toMatchObject({ status: 'suspended' })
+  // Its number, its text, and nothing where an epoll is open
+  for (const [from, to] of [[/(?<="epolls":"[^"]*)e \d+ /u, 'e 77 '], [/(?<="epolls":")/u, 'x'], [/"epolls":"[^"]*",?/u, '']] as const) expect(await resumed(from, to)).toEqual({ rejected: 'wasi:invalid_checkpoint' })
 })

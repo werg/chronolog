@@ -2,7 +2,7 @@
  * What the process kernel keeps for eventfd, signalfd and epoll, and the texts of `/proc`. The rules are in `rust/kernel-parts`, for every host
  * and for proofs; this is how the hosts here call them. Errors are WASI's errnos, as numbers above 0. What each call costs stands with it there.
  */
-import { compileWasmSync, instantiateWasm, unpack } from '@chronolog/canonical'
+import { compileWasmSync, instantiateShipped, unpack } from '@chronolog/canonical'
 import { KERNEL_PARTS_WASM } from './kernel-parts-wasm.js'
 
 interface Exports {
@@ -41,6 +41,8 @@ export interface Side {
   readonly room?: boolean
   readonly ended?: boolean
   readonly closed?: boolean
+  /** The other side broke the connection off, and nobody was told yet. */
+  readonly broken?: boolean
   /** The last events at its pipe: numbers that `ring` gave. */
   readonly rang: { readonly came: number; readonly room: number; readonly shut: number }
 }
@@ -109,7 +111,7 @@ const KINDS = ['directory', 'link', 'file'] as const
 
 /** The parts of one job's kernel: its epolls are in here. */
 export class KernelParts {
-  readonly #calls = instantiateWasm(compiled ??= compileWasmSync(unpack(KERNEL_PARTS_WASM), 'kernel-parts')).exports as unknown as Exports
+  readonly #calls = instantiateShipped(compiled ??= compileWasmSync(unpack(KERNEL_PARTS_WASM), 'kernel-parts'), 'kernel-parts').exports as unknown as Exports
   #room = 0
   #at = 0
   /** What the last epoll that was looked at has to know, until entries come or go. */
@@ -196,10 +198,10 @@ export class KernelParts {
     const { asked } = this.#look(epoll), { buffer, byteOffset } = this.#input(asked.length * 40)
     const words = new Uint32Array(buffer, byteOffset, asked.length * 10), numbers = new Float64Array(buffer, byteOffset, asked.length * 5)
     asked.forEach((description, n) => {
-      const { kind, filled, room, ended, closed, rang } = side(description)
+      const { kind, filled, room, ended, closed, broken, rang } = side(description)
       words[10 * n] = description
       words[10 * n + 1] = kind
-      words[10 * n + 2] = Number(filled ?? 0) | Number(room ?? 0) << 1 | Number(ended ?? 0) << 2 | Number(closed ?? 0) << 3
+      words[10 * n + 2] = Number(filled ?? 0) | Number(room ?? 0) << 1 | Number(ended ?? 0) << 2 | Number(closed ?? 0) << 3 | Number(broken ?? 0) << 4
       numbers[5 * n + 2] = rang.came
       numbers[5 * n + 3] = rang.room
       numbers[5 * n + 4] = rang.shut

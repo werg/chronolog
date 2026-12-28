@@ -4,9 +4,12 @@ import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
 import { Exchanges, HTTP_DEVICE, MAX_EXCHANGES, type ExchangeHost } from './wasi-exchange.js'
 import { IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_DONT_FOLLOW, WATCH_NONBLOCK, Watches } from './wasi-watch.js'
 import { MAX_MAPS, SharedMaps, type SharedContent, type SharedMap } from './wasi-shared-maps.js'
+import { InvalidCheckpointError } from './sandbox-errors.js'
 import { KernelParts, SIDE, type Side } from './kernel-parts.js'
 import { ProcessSignals, SIGHUP, SIGWINCH, type JobSignals, type StoredSignals } from './process-signals.js'
-import { AT_FDCWD, baseDirectory, type Directory, isRoot } from './wasi-vfs-router.js'
+import { AT_FDCWD, baseDirectory, type Directory, type FileKind, isRoot } from './wasi-vfs-router.js'
+import { eachCall } from './guest-memory.js'
+import { namedDescriptor } from './wasi-devices.js'
 import { NEWS_CONTINUED, NEWS_STOPPED, PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, SIGCONT, SIGTTIN, SIGTTOU, type OutsideWait, type PipeBell, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
@@ -40,6 +43,8 @@ const EPOLL_ADD = 1, MAX_EPOLL_EVENTS = 4096
 /** The flag of a call that makes descriptors: a program that takes this one's place does not get them (Linux's `O_CLOEXEC`). `fd_flags` has it as 1. */
 export const CLOEXEC = 0x80000
 const FD_CLOEXEC = 1
+/** `path_hold`: a link at the end of the path is followed, and not held itself; and only a directory will do. */
+const HOLD_FOLLOWS = 1, HOLD_DIRECTORY = 2
 const FIRST_UMASK = 0o022
 /** The mode of a new file or directory. A file has none of its own while the umask is what every run begins with: then one that a linker made is a program (`newMode`). */
 export const madeWith = (umask: number, all = 0o666): number | undefined => umask === FIRST_UMASK ? undefined : all & ~umask
@@ -77,6 +82,18 @@ export interface FileDescription {
   readonly detached?: boolean
   /** A file's content. */
   readonly content?: SharedContent
+  /** Of a `place` (`path_hold`), what is there: it is held and not open, so nothing reads, writes or changes it by this. */
+  readonly of?: FileKind
+}
+/** The calls that a descriptor answers which is not open but held (`path_hold`): all others whose first word is one are `BADF` for it. */
+const OF_A_PLACE: ReadonlySet<string> = new Set(['fd_close', 'fd_fdstat_get', 'fd_filestat_get', 'fd_stat', 'fd_flags'])
+/** `calls`, where what is only held refuses what has to be open. */
+export function openCalls(calls: WebAssembly.ModuleImports, files: () => ReadonlyMap<number, FileDescription>, charge: () => void): WebAssembly.ModuleImports {
+  return eachCall(calls, (call, name) => !/^(?:fd|sock|tty)_/u.test(name) || OF_A_PLACE.has(name) ? call : (...args) => {
+    if (files().get(args[0] as number)?.kind !== 'place') return call(...args)
+    charge()
+    return BADF
+  })
 }
 
 /** `fd_lock`'s operations, with `flock`'s numbers; `LOCK_TEST` added to a lock only asks whether it could be taken. */
@@ -162,6 +179,10 @@ interface Endpoint<F = unknown> {
    * writer. The number of a pipe that is written to by nobody once somebody has, for which `fifo_opened` waits.
    */
   alone?: number
+  /** A stream whose last close breaks the connection (`SO_LINGER` of no time over TCP). */
+  breaks?: true
+  /** The other side has broken the connection off, and nobody was told yet (`CONNRESET`). */
+  broken?: true
   /** The exchange with the outside it is, by its number (`Exchanges`). It reads the answer from a pipe. */
   exchange?: number
   /** The watches it reads the events of, by their number (`Watches`), from a pipe. */
@@ -288,7 +309,7 @@ export class LocalNetwork implements PipeBell {
 
   /** A file that `load` does not have is one that a narrowed fork may not use: who receives it gets one descriptor less. */
   restore(state: StoredEndpoints, load: (id: number) => unknown, schedule: ProcessSchedule): void {
-    if (state.endpoints.length > MAX_JOB_ENDPOINTS || state.endpoints.some(ep => ep.pending.length > MAX_BACKLOG)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+    if (state.endpoints.length > MAX_JOB_ENDPOINTS || state.endpoints.some(ep => ep.pending.length > MAX_BACKLOG)) throw new InvalidCheckpointError()
     this.nextId = state.nextId
     this.nextPort = state.nextPort ?? FIRST_PORT
     for (const { passed, ...saved } of state.endpoints) {
@@ -309,14 +330,14 @@ export class LocalNetwork implements PipeBell {
       terminal.gone = gone === true
       this.ptys.set(n, { input, output, terminal, ...(unopened === undefined ? {} : { unopened }) })
     }
-    if ([...this.endpoints.values()].some(ep => ep.pty !== undefined && !this.ptys.has(ep.pty))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
-    if (this.underWay > MAX_PASSED) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
-    for (const fd of this.passing()) if ('handle' in fd && !this.endpoints.has(fd.handle)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+    if ([...this.endpoints.values()].some(ep => ep.pty !== undefined && !this.ptys.has(ep.pty))) throw new InvalidCheckpointError()
+    if (this.underWay > MAX_PASSED) throw new InvalidCheckpointError()
+    for (const fd of this.passing()) if ('handle' in fd && !this.endpoints.has(fd.handle)) throw new InvalidCheckpointError()
     this.schedule = schedule
     this.#restoreEpolls(state, load)
   }
   #restoreEpolls<F>({ epolls, watched = [], input = 0 }: StoredEndpoints, load: (id: number) => F | undefined): void {
-    const need = (ok: boolean): void => { if (!ok) throw new Error('WASI_EXT_CHECKPOINT_LIMIT') }
+    const need = (ok: boolean): void => { if (!ok) throw new InvalidCheckpointError() }
     for (const ep of this.endpoints.values()) {
       const parts = [ep.counter, ep.signals, ep.epoll].filter(part => part !== undefined).length
       need(parts === 0 || (parts === 1 && ep.reads !== undefined))
@@ -551,12 +572,12 @@ export class LocalNetwork implements PipeBell {
    * nobody can accept now, and what was on its way to it. `kept`: no process had that descriptor, so its own ends were kept, too.
    */
   release(id: number, kept = false): PipeEnd[] {
-    const ends: PipeEnd[] = [], less = [{ id, kept }]
+    const ends: PipeEnd[] = [], less: { id: number; kept: boolean; waited?: true }[] = [{ id, kept }]
     // Goes on with those that it adds
-    for (const { id, kept } of less) {
+    for (const { id, kept, waited } of less) {
       const ep = this.endpoints.get(id)
       if (ep === undefined) continue
-      if (kept) ends.push(...endsOf(ep))
+      if (kept) { this.closing(ep, waited); ends.push(...endsOf(ep)) }
       if (--ep.refs !== 0) continue
       this.endpoints.delete(id)
       if (ep.bound === true) this.#bound.delete(placeOf(ep, ep.address!))
@@ -568,13 +589,26 @@ export class LocalNetwork implements PipeBell {
       this.#signalfds.delete(id)
       this.#gone(id)
       this.#epolls.delete(id)
-      for (const queued of ep.pending) less.push({ id: queued, kept: true })
+      for (const queued of ep.pending) less.push({ id: queued, kept: true, waited: true })
       for (const { fds } of ep.passed ?? []) {
         this.underWay -= fds.length
         for (const fd of fds) if ('handle' in fd) less.push({ id: fd.handle, kept: true })
       }
     }
     return ends
+  }
+
+  /**
+   * One descriptor for `ep` closes, whose ends are open yet. The last one breaks a connection off, as on Linux, where something came that nobody has
+   * read, where the socket is to (`breaks`), and where nobody had accepted it (`waited`). What went to the other side before can be read there still.
+   */
+  closing(ep: Endpoint, waited?: true): void {
+    if (ep.refs !== 1 || ep.kind !== 'socket' || ep.type !== STREAM) return
+    const peer = this.endpoints.get(ep.peer ?? -1)
+    if (peer === undefined || !(waited === true || (ep.breaks === true && ep.domain === INET) || (ep.reads !== undefined && this.schedule!.state(ep.reads).length > 0))) return
+    peer.broken = true
+    if (peer.domain === INET) peer.lost = true
+    this.changes(peer)
   }
 
   /** The last descriptor of what epolls know by this ID is closed. */
@@ -613,6 +647,8 @@ const typedInto = (schedule: ProcessSchedule, input: number): TerminalInput => (
   chunks: () => schedule.chunks(input) as readonly Uint8Array[], put: bytes => { schedule.put(input, bytes) }, clear: () => { schedule.empty(input) }, changed: () => { schedule.stir(input) },
 })
 
+/** A socket that is not connected, or one that listens. */
+const unconnected = (ep: Endpoint): boolean => ep.kind === 'socket' && ep.peerAddress === undefined
 /** Whether a poll asks of a pipe's end what the other end is for. All it can hear is that nobody has that any more. */
 const turned = ({ kind }: Endpoint, write: boolean): boolean => kind === (write ? 'read' : 'write')
 
@@ -679,6 +715,7 @@ export class ExtDescriptors<F extends FileDescription> {
       this.net.dropped(file)
       return 0
     }
+    this.net.closing(this.net.endpoints.get(id)!)
     for (const end of this.endsOf(fd)) this.schedule?.close(this.pid, end)
     this.handles.delete(fd)
     this.nonblock.delete(fd)
@@ -802,7 +839,7 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly tables: () => Iterable<ExtDescriptors<F>>
 }
 
-interface Found { readonly path: string; readonly kind: string | null; /** Where the view of the process has it elsewhere. */ readonly name?: string }
+interface Found { readonly path: string; readonly kind: FileKind | null; /** Where the view of the process has it elsewhere. */ readonly name?: string }
 /** The path of shared memory that no file is for, which nothing opens. */
 export const SHARED_MEMORY_PATH = '/tmp/(shared memory)'
 interface ExtHost<F extends FileDescription> {
@@ -823,6 +860,8 @@ interface ExtHost<F extends FileDescription> {
   readonly nextSignal?: () => number
   /** Where a path leads that a call names, and what is there, or an errno. */
   readonly find: (dirFd: number, ptr: number, len: number, follow: boolean) => Found | number
+  /** A new description that only holds what was found (`path_hold`). */
+  readonly place: (found: Found) => F
   /** The same for a path that counts from `base`, through links. */
   readonly findFrom: (base: Directory, path: string) => Found | number
   /** The path by which the process knows a directory, or null where it has none any more. */
@@ -887,7 +926,7 @@ export class WasiExt<F extends FileDescription> {
 
   /** The endpoints its handles are of are there already (`LocalNetwork.restore`). */
   restore(state: StoredWasiExt, load: (id: number) => F | undefined): void {
-    if (state.handles.length > MAX_FDS || state.mappings.length > MAX_MAPS || state.handles.some(([, id]) => !this.endpoints.has(id))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+    if (state.handles.length > MAX_FDS || state.mappings.length > MAX_MAPS || state.handles.some(([, id]) => !this.endpoints.has(id))) throw new InvalidCheckpointError()
     for (const [fd, id] of state.handles) this.table.handles.set(fd, id)
     for (const fd of state.nonblock ?? []) if (this.table.handles.has(fd)) this.table.nonblock.add(fd)
     for (const fd of state.cloexec ?? []) if (this.table.handles.has(fd) || this.table.files.has(fd)) this.table.cloexec.add(fd)
@@ -970,6 +1009,7 @@ export class WasiExt<F extends FileDescription> {
       else if (this.table.nonblock.has(fd)) { this.put(out, 0); return 0 }
     }
     if (ep.kind === 'socket' && (ep.peerAddress === undefined || ep.backlog !== undefined)) return NOTCONN
+    if (ep.broken === true && this.hears(ep, write)) { this.host.scheduler.schedule.interrupted(this.table.pid); return CONNRESET }
     if (write && ep.domain === INET && ep.lost !== true && pipe !== undefined && !this.host.scheduler.schedule.state(pipe).readers) {
       ep.lost = true
       this.put(out, total)
@@ -986,6 +1026,15 @@ export class WasiExt<F extends FileDescription> {
     if (write) return PIPE
     this.put(out, 0)
     return 0
+  }
+
+  /** Whether a read or a write is what tells that the connection is broken. A Unix socket's writes don't, and what came before is read first. */
+  private hears(ep: Endpoint, write: boolean): boolean {
+    const { schedule } = this.host.scheduler
+    // A write that had put something in answers with that
+    if (write ? ep.domain !== INET || (this.table.sent.get(schedule.thread ?? this.table.pid) ?? 0) > 0 : ep.reads !== undefined && schedule.state(ep.reads).length > 0) return false
+    delete ep.broken
+    return true
   }
 
   /** `transfer` for an exchange with the outside. A write never waits. */
@@ -1074,13 +1123,20 @@ export class WasiExt<F extends FileDescription> {
     const read = ep.reads === undefined ? undefined : schedule.events(ep.reads), written = to === undefined ? undefined : schedule.events(to)
     const rang = { came: read?.came ?? 0, room: (ep.kind === 'write' ? written?.again : (written ?? read)?.room) ?? 0, shut: Math.max(read?.shut ?? 0, written?.shut ?? 0, ep.changed ?? 0) }
     if (ep.counter !== undefined) return { kind: SIDE.counter, filled, room, rang }
-    if (ep.kind === 'read') return { kind: SIDE.reader, filled, closed: (mask & POLLHUP) !== 0, rang }
-    if (ep.kind === 'write') return { kind: SIDE.writer, room, closed: (mask & POLLERR) !== 0, rang }
-    if (ep.kind === 'socket' && ep.peerAddress === undefined && ep.pty === undefined) return { kind: SIDE.stream, filled, room, rang }
+    const { ended, closed } = this.ends(ep, mask)
+    if (ep.kind === 'read') return { kind: SIDE.reader, filled, closed, rang }
+    if (ep.kind === 'write') return { kind: SIDE.writer, room, closed, rang }
+    return { kind: SIDE.stream, filled, room, ended, closed, broken: ep.broken === true, rang }
+  }
+
+  /** Whether nothing more comes, and whether that is a hang-up: that nothing more goes out, either. What has no halves is only the second. */
+  private ends(ep: Endpoint, mask: number): { ended: boolean; closed: boolean } {
+    // Of a pipe and of a terminal there is no half: one that has ended hangs up, and no more
+    if (ep.kind === 'read' || ep.kind === 'write' || ep.pty !== undefined) return { ended: false, closed: (mask & (POLLHUP | POLLERR)) !== 0 }
+    if (unconnected(ep)) return { ended: false, closed: ep.type === STREAM && ep.backlog === undefined }
     // Over TCP nobody knows that the other side is gone before something was sent to it
     const ended = (mask & POLLHUP) !== 0 || (ep.reads === undefined && ep.kind === 'socket' && ep.type === STREAM)
-    const closed = ended && (ep.writes === undefined ? ep.exchange === undefined : ep.domain === INET ? ep.lost === true : !schedule.state(ep.writes).readers)
-    return { kind: SIDE.stream, filled, room, ended, closed, rang }
+    return { ended, closed: ended && (ep.writes === undefined ? ep.exchange === undefined : ep.domain === INET ? ep.lost === true : !this.host.scheduler.schedule.state(ep.writes).readers) }
   }
 
   /** What a wait at the epoll is for outside the job: whatever it watches may come from there. */
@@ -1346,7 +1402,7 @@ export class WasiExt<F extends FileDescription> {
     }
     // Before it is connected, and once `sock_shutdown` has closed a side: whoever asks gets an answer at once
     if (ep.kind === 'socket' && ep.backlog === undefined) mask |= ep.peerAddress === undefined ? POLLOUT | POLLHUP : (ep.reads === undefined ? POLLIN : 0) | (ep.writes === undefined ? POLLOUT : 0)
-    return mask
+    return ep.broken === true ? mask | POLLIN | POLLOUT | POLLERR : mask
   }
 
   /** The address that a call names, or an errno. */
@@ -1698,7 +1754,8 @@ export class WasiExt<F extends FileDescription> {
           if (mask & (POLLERR | POLLHUP)) events.push({ userdata, error: PIPE, type, nbytes: 0n, hangup: true })
         } else if (mask & (write ? POLLOUT | POLLERR : POLLIN | POLLHUP)) {
           const nbytes = BigInt(write ? this.host.scheduler.schedule.state(ep.writes ?? 0).room : this.waiting(ep, ep.reads))
-          events.push({ userdata, error: mask & POLLERR ? PIPE : 0, type, nbytes, hangup: (mask & (POLLHUP | POLLERR)) !== 0 })
+          const { closed } = this.ends(ep, mask)
+          events.push({ userdata, error: ep.broken === true ? CONNRESET : mask & POLLERR ? PIPE : closed && unconnected(ep) ? NOTCONN : 0, type, nbytes, hangup: closed || (mask & POLLERR) !== 0 })
         }
         continue
       }
@@ -1880,6 +1937,33 @@ export class WasiExt<F extends FileDescription> {
       const refused = this.changing(fd, term)
       if (refused === 0) term.set(readTtyRecord(this.view(), ptr), action === 2)
       return this.settle(refused)
+    },
+    /** `O_PATH`: a descriptor of what is at a path, which is not opened. It names the file or directory also after a rename. */
+    path_hold: (dirFd: number, flags: number, ptr: number, len: number, out: number) => {
+      this.host.charge(len >>> 0)
+      if (this.table.first !== 0) return NOSYS
+      this.host.scheduler.halts?.('path_hold')
+      if ((flags & ~(HOLD_FOLLOWS | HOLD_DIRECTORY | CLOEXEC)) !== 0) return INVAL
+      if (!this.valid(ptr, len) || !this.valid(out, 4)) return FAULT
+      const { files, handles } = this.table
+      let found = this.host.find(dirFd, ptr, len, (flags & HOLD_FOLLOWS) !== 0)
+      if (typeof found === 'number') return found
+      // One's own descriptor by its number: the file that it is of
+      const own = namedDescriptor(found.path), file = own === undefined ? undefined : files.get(own)
+      if (own !== undefined) {
+        if (file === undefined) return handles.has(own) ? OPNOTSUPP : NOENT
+        if (file.detached === true) return NOENT
+        const { path, name } = file
+        found = { path, kind: file.kind === 'place' ? file.of! : file.kind === 'file' ? 'file' : file.kind === 'dir' || file.kind === 'preopen' ? 'dir' : 'device', ...(name === undefined ? {} : { name }) }
+      }
+      if (found.kind === null) return NOENT
+      if ((flags & HOLD_DIRECTORY) !== 0 && found.kind !== 'dir') return NOTDIR
+      const fd = this.table.free()
+      if (fd < 0) return MFILE
+      files.set(fd, this.host.place(found))
+      this.made(fd, flags)
+      this.put(out, fd)
+      return 0
     },
     /** `proc_chdir`: without a path into the directory that `fd` is of, as `fchdir`. */
     proc_chdir: (dirFd: number, ptr: number, len: number) => {
@@ -2148,7 +2232,7 @@ export class WasiExt<F extends FileDescription> {
     /** `op`: 1 add, 2 delete, 3 change, for what `fd` leads to. `events` and the 8 bytes `data` as Linux has them. */
     epoll_ctl: (epfd: number, op: number, fd: number, events: number, low: number, high: number) => {
       this.host.charge()
-      const { net } = this, ep = this.endpoint(epfd), target = this.endpoint(fd), file = this.table.files.get(fd)
+      const { net } = this, ep = this.endpoint(epfd), target = this.endpoint(fd), named = this.table.files.get(fd), file = named?.kind === 'place' ? undefined : named
       const waits = target !== undefined || (file !== undefined && this.host.stream?.(file) !== undefined)
       const id = target?.id ?? (file === undefined ? undefined : net.fileId(file))
       const epoll = ep?.id ?? (this.table.files.has(epfd) ? 0 : undefined)
@@ -2258,7 +2342,7 @@ export class WasiExt<F extends FileDescription> {
       }
       if (this.endpoints.size >= MAX_JOB_ENDPOINTS) { delete ep.peerAddress; return MFILE }
       const { schedule } = this.host.scheduler, { pid } = this.table, there = schedule.pipe(pid), back = schedule.pipe(pid)
-      const other = this.net.create('socket', { domain: ep.domain, type: STREAM, reads: there, writes: back, address: ep.peerAddress, peerAddress: ep.address ?? '', peer: ep.id })
+      const other = this.net.create('socket', { domain: ep.domain, type: STREAM, reads: there, writes: back, address: ep.peerAddress, peerAddress: ep.address ?? '', peer: ep.id, ...(to!.breaks === true ? { breaks: true } : {}) })
       for (const end of endsOf(other)) { schedule.keep(end); schedule.close(pid, end) }
       ep.reads = back
       ep.writes = there
@@ -2306,10 +2390,17 @@ export class WasiExt<F extends FileDescription> {
       this.put(out, accepted)
       return 0
     },
-    /** A stream's side closes for everybody that has the socket: `SHUT_READ`, `SHUT_WRITE` or both. */
+    /**
+     * A stream's side closes for everybody that has the socket: `SHUT_READ`, `SHUT_WRITE` or both. 4: its last close is to break the connection, 0: it is
+     * not. 8 answers with what is wrong with the connection, which is told once (`SO_ERROR`).
+     */
     sock_shutdown: (fd: number, how: number) => {
       const ep = this.socket(fd)
       if (typeof ep === 'number') return ep
+      if (how === 0) delete ep.breaks
+      if (how === 4) ep.breaks = true
+      if (how === 0 || how === 4) return 0
+      if (how === 8) { const { broken } = ep; delete ep.broken; return broken === true ? CONNRESET : 0 }
       if (how < 1 || how > 3) return INVAL
       if (ep.peerAddress === undefined) return NOTCONN
       if (ep.type === DGRAM) return 0

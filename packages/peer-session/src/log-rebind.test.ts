@@ -257,7 +257,8 @@ describe('bind on a bound topic', () => {
     const reader = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
     await reader.bootFromHost()
     expect(stateRootOf(reader.getEngine())).toBe(stateRootOf(a.session.getEngine()))
-    expect([pulls.mock.calls.length, content.mock.calls.length]).toEqual([0, 1])
+    // Both came with the answer to `boot`
+    expect([pulls.mock.calls.length, content.mock.calls.length]).toEqual([0, 0])
     await post(a.session, 'second')
     await a.session.syncWithHost()
     await reader.syncWithHost()

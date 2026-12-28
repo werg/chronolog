@@ -69,6 +69,7 @@ const ERRNO_OPNOTSUPP: u32 = 58;
 const ERRNO_NXIO: u32 = 60;
 const ERRNO_PERM: u32 = 63;
 const ERRNO_NOTTY: u32 = 59;
+const ERRNO_CONNRESET: u32 = 15;
 const ERRNO_PIPE: u32 = 64;
 const ERRNO_ROFS: u32 = 69;
 const ERRNO_RANGE: u32 = 68;
@@ -765,6 +766,8 @@ impl Shared {
         table.cloexec.remove(&fd);
         match table.handles.remove(&fd) {
             Some(id) => {
+                let schedule = &self.schedule;
+                self.nets[table.net].closing(id, false, &|pipe| schedule.state(pipe).0 > 0);
                 let ends = self.nets[table.net].endpoints.get(&id).map(Endpoint::ends).unwrap_or_default();
                 for end in ends {
                     self.schedule.close(table.pid as u32, end);
@@ -789,7 +792,10 @@ impl Shared {
     /// One descriptor less for an endpoint or an open file. `kept`: it was on its way, and no process had it.
     fn let_go(&mut self, net: usize, fd: Passed, kept: bool) {
         let (ends, files) = match fd {
-            Passed::Handle(id) => self.nets[net].release(id, kept),
+            Passed::Handle(id) => {
+                let schedule = &self.schedule;
+                self.nets[net].release(id, kept, &|pipe| schedule.state(pipe).0 > 0)
+            }
             Passed::File(desc) => (Vec::new(), Vec::from([desc])),
         };
         for end in ends {
@@ -2035,9 +2041,9 @@ impl Process {
                 self.fd_read(sh, inst, s(0), u(1), u(2), u(3), None)
             }
             ("wasi_snapshot_preview1", "fd_pread") => {
-                let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File || sh.descs[i].write_only {
-                    return Ok(ERRNO_BADF);
+                let refused = self.position_errno(sh, s(0), false);
+                if refused != ERRNO_SUCCESS {
+                    return Ok(refused);
                 }
                 let offset = big(3);
                 if offset < 0 || offset > crate::json::MAX_SAFE_INTEGER {
@@ -2052,9 +2058,9 @@ impl Process {
                 self.fd_write(sh, inst, s(0), u(1), u(2), u(3), None)
             }
             ("wasi_snapshot_preview1", "fd_pwrite") => {
-                let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File || !sh.descs[i].writable {
-                    return Ok(ERRNO_BADF);
+                let refused = self.position_errno(sh, s(0), true);
+                if refused != ERRNO_SUCCESS {
+                    return Ok(refused);
                 }
                 let offset = big(3);
                 if offset < 0 || offset > crate::json::MAX_SAFE_INTEGER {
@@ -2957,12 +2963,29 @@ impl Process {
         bytes
     }
 
+    /// `positionErrno` of `wasi-devices.ts`: whether a descriptor can be read (or written) at a position, as on Linux. 0, or why not.
+    fn position_errno(&self, sh: &Shared, fd: i32, writing: bool) -> u32 {
+        const ERRNO_SPIPE: u32 = 70;
+        if self.table.handles.contains_key(&fd) {
+            return ERRNO_SPIPE;
+        }
+        let Some(&i) = self.table.files.get(&fd) else { return ERRNO_BADF };
+        let d = &sh.descs[i];
+        match d.kind {
+            FdKind::Dir | FdKind::Preopen if writing => ERRNO_BADF,
+            FdKind::Dir | FdKind::Preopen => vfs::ERRNO_ISDIR,
+            FdKind::File | FdKind::Device if (if writing { !d.writable } else { d.write_only }) => ERRNO_BADF,
+            FdKind::File | FdKind::Device => ERRNO_SUCCESS,
+            _ => ERRNO_SPIPE,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fd_read(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, iovs: u32, iovs_len: u32, nread: u32, at: Option<i64>) -> HostResult {
         let Some(&i) = self.table.files.get(&fd) else { return Ok(ERRNO_BADF) };
         let kind = sh.descs[i].kind;
         if !matches!(kind, FdKind::Stdin | FdKind::File | FdKind::Device | FdKind::Chronolog) {
-            return Ok(if at.is_none() && kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
+            return Ok(if kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
         }
         if sh.descs[i].write_only {
             return Ok(ERRNO_BADF);
@@ -3493,7 +3516,28 @@ impl Process {
                 if ep.writes.is_none() { mask |= POLLOUT; }
             }
         }
+        if ep.broken { mask |= POLLIN | POLLOUT | POLLERR; }
         mask
+    }
+
+    /// Whether nothing more comes, and whether that is a hang-up: that nothing more goes out, either. What has no halves is only the second.
+    fn ends(sh: &Shared, ep: &sockets::Endpoint, mask: u32) -> (bool, bool) {
+        const POLLERR: u32 = 8;
+        const POLLHUP: u32 = 16;
+        let stream = ep.kind == EndpointKind::Socket && ep.sock_type == sockets::STREAM;
+        if matches!(ep.kind, EndpointKind::Read | EndpointKind::Write) {
+            return (false, mask & (POLLHUP | POLLERR) != 0);
+        }
+        if ep.kind == EndpointKind::Socket && ep.peer_address.is_none() {
+            return (false, stream && ep.backlog.is_none());
+        }
+        let ended = mask & POLLHUP != 0 || ep.reads.is_none() && stream;
+        let closed = match ep.writes {
+            None => true,
+            Some(_) if ep.domain == sockets::INET => ep.lost,
+            Some(wp) => !sh.schedule.state(wp).2,
+        };
+        (ended, ended && closed)
     }
 
     /// `WasiExt.poll`, once that much time more has passed: the events, or that none is there yet.
@@ -3570,7 +3614,17 @@ impl Process {
                             let pipe_id = if write { ep.writes } else { ep.reads }.unwrap_or(0);
                             let (len, room, _, _) = sh.schedule.state(pipe_id);
                             let nbytes = if write { room as u64 } else { len as u64 };
-                            events.push(event(if mask & POLLERR != 0 { ERRNO_PIPE } else { 0 }, nbytes, mask & (POLLHUP | POLLERR) != 0));
+                            let (_, closed) = Self::ends(sh, &ep, mask);
+                            let error = if ep.broken {
+                                ERRNO_CONNRESET
+                            } else if mask & POLLERR != 0 {
+                                ERRNO_PIPE
+                            } else if closed && ep.peer_address.is_none() && ep.kind == EndpointKind::Socket {
+                                ERRNO_NOTCONN
+                            } else {
+                                0
+                            };
+                            events.push(event(error, nbytes, closed || mask & POLLERR != 0));
                         }
                     } else {
                         events.push(match self.entry(sh, fd) {
@@ -3762,6 +3816,20 @@ impl Process {
         }
         if kind == EndpointKind::Socket && (!peer_set || listening) {
             return Ok(ERRNO_NOTCONN);
+        }
+        // `WasiExt.hears`: a Unix socket's writes don't tell, what came before is read first, and a write that had put something in answers with that
+        if sh.nets[net].endpoints[&ep_id].broken {
+            let pid = self.table.pid as u32;
+            let hears = if write {
+                domain == sockets::INET && self.sent.get(&sh.schedule.thread().unwrap_or(pid)).is_none_or(|&size| size == 0)
+            } else {
+                pipe.is_none_or(|p| sh.schedule.state(p).0 == 0)
+            };
+            if hears {
+                sh.nets[net].endpoints.get_mut(&ep_id).expect("ep").broken = false;
+                sh.schedule.interrupted(pid);
+                return Ok(ERRNO_CONNRESET);
+            }
         }
         if write && domain == sockets::INET && !lost {
             if let Some(p) = pipe {
@@ -4183,8 +4251,11 @@ impl Process {
         let there = sh.schedule.pipe(pid);
         let back = sh.schedule.pipe(pid);
         let other_id = sh.nets[net_idx].create_socket(domain, sockets::STREAM, Some(there), Some(back));
+        // An accepted socket takes `SO_LINGER` over from the one that listens
+        let breaks = to_id.is_some_and(|id| sh.nets[net_idx].endpoints[&id].breaks);
         let other_ends = {
             let other = sh.nets[net_idx].endpoints.get_mut(&other_id).expect("other");
+            other.breaks = breaks;
             other.address = Some(peer_addr);
             other.peer_address = Some(own_addr);
             other.peer = Some(ep_id);
@@ -4298,10 +4369,16 @@ impl Process {
             Ok(id) => id,
             Err(e) => return Ok(e),
         };
-        if !(1..=3).contains(&how) {
-            return Ok(ERRNO_INVAL);
-        }
         let ep = sh.nets[self.table.net].endpoints.get_mut(&ep_id).expect("ep");
+        match how {
+            0 | 4 => {
+                ep.breaks = how == 4;
+                return Ok(ERRNO_SUCCESS);
+            }
+            8 => return Ok(if core::mem::take(&mut ep.broken) { ERRNO_CONNRESET } else { ERRNO_SUCCESS }),
+            1..=3 => {}
+            _ => return Ok(ERRNO_INVAL),
+        }
         if ep.peer_address.is_none() {
             return Ok(ERRNO_NOTCONN);
         }

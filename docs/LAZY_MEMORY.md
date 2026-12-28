@@ -108,7 +108,9 @@ compiled with `compileWasmContinuation(bytes, { residency: true })`. It is **off
   the program waits in the call, where the engine can keep its stack ([a step pauses where it lacks
   content](WASI_PROCESSES.md#a-step-pauses-where-it-lacks-content)): nothing the step did is done again. For
   what the device does not hold, or on another engine, the attempt ends and the quantum runs
-  again from its checkpoint with the pages fetched (A).
+  again from its checkpoint with the pages fetched (A). All that is loaded while it waits goes into its
+  memory at once, and still counts as untouched until the program touches it: the store's cache may let go
+  of it before that.
 - **Speculation.** After a miss in guest code that waiting does not settle, the attempt goes on as if the absent pages held
   zeros, to learn the other pages it needs, and ends at the first host call that touches memory, at
   its end (an outcome, a trap or a stop alike), or after `WASM_CONTINUATION_SPECULATION_PAGES`

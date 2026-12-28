@@ -59,6 +59,26 @@ What one device takes, every device takes: they all run the same checker with th
   `private-notes` (`node tools/test-wasm-native-prover.ts`, on a busy ARM server). A phone has no 2.9 GB for a page. A longer run doesn't fit into the 4 GB of a WebAssembly module: `proven` is refused as `PRIVATE_STEP_TOO_LARGE` once the run was made, before anything is proved, and the log keeps the step without a proof.
 - **`zk verify`** (`proofs/system/zk`) checks such a proof for a program in the OS, and no other kind. It asks with `chronolog_proc.zk_verify_module(proof, run, module)`, or with `zk_verify` and the commitment for a hidden program (`--trust`). A run that makes such a call has no proof itself yet.
 
+## Of any run, on a machine
+
+`proofs/wasm-native/native` is the prover as a program of the machine, `chronolog-wasm-native-prover`. It takes what the session's prover doesn't: runs with files of the drive, libraries and started programs, and long ones. Its proofs are folded, so there is one of at most 2 MiB however long the run.
+
+```sh
+cd proofs/wasm-native/native && cargo build --release      # target/release/chronolog-wasm-native-prover
+chronolog-wasm-native-prover check request.json            # one line of JSON, or why there is no proof
+chronolog-wasm-native-prover prove request.json out        # the same line, out/proof.bin and out/modules/
+```
+
+`request.json` is the `input` of `runWasiProcessForProof`. From Node, `@chronolog/materializer/native-prover` does the rest:
+
+```ts
+const recorded = await runWasiProcessForProof({ cas, descriptor, inputs, context, partition })
+const { proof, modules } = await proveWasmNativeWith(prover, recorded, cas, { workDir })   // or checkWasmNativeWith(prover, recorded, { workDir })
+const certificate = await putWasiProcessProof(cas, { proof, modules, run: recorded })
+```
+
+A refusal is `WASM_NATIVE_NO_PROOF: <why>` or `WASM_NATIVE_TOO_LARGE: <why>`, anything else `WASM_NATIVE_PROVER_FAILED`. A folded proof has places for 16 modules at most. A device that checks one makes the roots of modules up to 1,000,000 bytes itself and needs a list (`moduleRoots`) for larger ones. `node --import tsx tools/test-wasm-native-native-prover.ts` builds it, proves two runs and checks them as a device does.
+
 ## Left before it is the default for private state
 
 What programs with private state need and don't have yet:

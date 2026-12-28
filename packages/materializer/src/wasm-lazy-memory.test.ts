@@ -178,6 +178,33 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     expect(again.pauses).toBe(0)
   })
 
+  it('pages loaded while it waits go into its memory: a program that goes back and forth in more than the store holds has each loaded once', async () => {
+    // The second step reads one page of each 1 MiB block, then the next of each, 64 times over
+    const s = await setup('io', true, `(module
+      (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32))) (memory (export "memory") ${IMAGE_PAGES / 16})
+      (func (export "_start") (local $p i32) (local $round i32) (local $sum i32)
+        (loop $l (i32.store (local.get $p) (i32.add (local.get $p) (i32.const 1))) (br_if $l (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const ${PAGE}))) (i32.const ${at(IMAGE_PAGES)}))))
+        (drop (call $wait (i32.const 0)))
+        (loop $rounds
+          (local.set $p (i32.mul (local.get $round) (i32.const ${at(1)})))
+          (loop $l (local.set $sum (i32.add (local.get $sum) (i32.load (local.get $p)))) (br_if $l (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const ${at(256)}))) (i32.const ${at(IMAGE_PAGES)}))))
+          (br_if $rounds (i32.lt_u (local.tee $round (i32.add (local.get $round) (i32.const 1))) (i32.const 64))))
+        (i32.store (i32.const ${at(900)}) (local.get $sum))
+        (drop (call $wait (i32.const 0)))))`)
+    const step = async (memory: 'lazy' | 'eager') => {
+      clearWarmContinuationInstances()
+      resetPerfCounters()
+      const { output } = await s.run(new ContentAddressedStore({ store: s.store, maxCacheBytes: 2 * 1024 * 1024 }), { checkpointRoot: s.checkpoint }, memory)
+      return { output, pauses: perfCounters()['wasi-proc-v3.page-pause'] ?? 0 }
+    }
+    const lazy = await step('lazy'), eager = await step('eager')
+    expect(lazy.output).toMatchObject({ status: 'suspended' })
+    expect(lazy.output).toEqual(eager.output)
+    // One for each block, and a few while the blocks were still small
+    expect(lazy.pauses).toBeGreaterThan(7)
+    expect(lazy.pauses).toBeLessThan(48)
+  })
+
   it('a call that takes input waits for the pages it touches before it begins: it takes the input once', async () => {
     // Each read takes one byte, into a page and with its length to another that are both absent
     const read = (buffer: number, length: number) => `(i32.store (i32.const 32) (i32.const ${at(buffer)})) (i32.store (i32.const 36) (i32.const 1))

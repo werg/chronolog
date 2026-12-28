@@ -39,7 +39,7 @@ import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
 } from './wasi-held.js'
 import { watchedCalls } from './wasi-watch.js'
-import { madeWith, posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
+import { madeWith, openCalls, posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU } from './process-signals.js'
 import { PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type RunMount } from './wasi-proc-v3-quantum.js'
@@ -57,7 +57,7 @@ import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, Dyna
 import { type ChronologCallHost, chronologCalls } from './wasi-chronolog-calls.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { baseDirectory, type Directory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, openingRights, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, type Directory, type FileKind, heldLink, heldPath, isDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, openingRights, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import { programOf, SCRIPT_HEAD, startsAnother } from './script-line.js'
 import { ALL_MOUNTS, commandPath, isProc, type ProcessLaunch, ProcFs, type ProcTree } from './proc-fs.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
@@ -67,7 +67,7 @@ import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.j
 import { COPY_PAGE, copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
 import { AwayLostError, changedIn, comesHomeAt, madeAtHome, type AwayMessage, type AwayProcess, type ProcessWorkers } from './process-workers.js'
 import { compileForkBuild, exactForkBuild, forkSourceOf, stoppableProgram, type ForkBuild } from './wasm-fork-build.js'
-import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, randomBlocks, randomBytes, readDevice, STDIO_DEVICE_FDS } from './wasi-devices.js'
+import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, positionErrno, randomBlocks, randomBytes, readDevice, STDIO_DEVICE_FDS } from './wasi-devices.js'
 import { exportsToLibraries, librariesOf, linkStoppable, restoreLibraries, type OpenLibrary } from './process-libraries.js'
 import { CALL_STOPS, LEAVES, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
 import { canPause, pausable, type PausedReads, pausingImports } from './wasm-paused-reads.js'
@@ -2240,7 +2240,8 @@ function runFor(shared: SharedProcState, budget: FuelBudget): void {
 }
 
 interface OpenFd {
-  readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device'
+  readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device' | 'place'
+  readonly of?: FileKind
   /** Where it is: a rename of it, or of a directory above it, moves it (`path_rename`). */
   path: string
   readonly writable: boolean
@@ -2731,12 +2732,12 @@ function buildProcessHost(
   }
   /** What has the file at `path` open keeps it, apart from the tree: it is removed or replaced. */
   const detach = (path: string): void => {
-    for (const entry of openAt(shared, path)) entry.detached = true
+    for (const entry of placesOf(shared)) if ('kind' in entry && entry.path === path && (entry.kind === 'file' || entry.kind === 'place')) entry.detached = true
     table.net.removed(path)
   }
   /** The same for a directory. */
   const detachDirectory = (path: string): void => {
-    for (const place of placesOf(shared)) if (place.path === path && (!('kind' in place) || place.kind === 'dir')) place.detached = true
+    for (const place of placesOf(shared)) if (place.path === path && (!('kind' in place) || isDirectory(place))) place.detached = true
   }
   /** Resize a file: what it gains costs what writing it would, though it takes no room. */
   const resize = (entry: OpenFd, size: number): number =>
@@ -2854,6 +2855,7 @@ function buildProcessHost(
       return typeof path === 'number' ? path : { path, kind: kindOf(path) }
     },
     nameOf: ({ path, detached }) => detached === true ? null : path,
+    place: ({ path, kind }) => ({ kind: 'place' as const, of: kind!, path, writable: false, append: false, offset: 0, data: new Uint8Array(0) }),
     write(file, offset, bytes) {
       return changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
     },
@@ -2869,7 +2871,7 @@ function buildProcessHost(
     },
   })
 
-  const kindOf = (path: string): string | null => (deviceAt(path) ?? shared.vfs.stat(path))?.kind ?? null
+  const kindOf = (path: string): FileKind | null => (deviceAt(path) ?? shared.vfs.stat(path))?.kind ?? null
   const watched = {
     watches: table.net.watches, kind: kindOf, file: (fd: number) => fds.get(fd), word: (ptr: number) => dv().getUint32(ptr >>> 0, true),
     at: (dirFd: number, ptr: number, len: number, follow: boolean) => resolveRel(dirFd, ptr, len, follow, full => full),
@@ -2900,7 +2902,7 @@ function buildProcessHost(
       dv().setBigUint64((outPtr >>> 0) + 32, BigInt(fdSize(entry)), true)
       return ERRNO_SUCCESS
     }
-    const st = entry.detached ? REMOVED_DIRECTORY : deviceAt(entry.path) ?? shared.vfs.stat(entry.path)
+    const st = entry.detached ? isDirectory(entry) ? REMOVED_DIRECTORY : { ...REMOVED_DIRECTORY, kind: entry.of === 'symlink' ? 'symlink' as const : 'file' as const, mode: 0o644 } : deviceAt(entry.path) ?? shared.vfs.stat(entry.path)
     if (st === null) return ERRNO_NOENT
     if (extended) writePosixMode(dv(), outPtr, st)
     writeFilestat(outPtr, st)
@@ -2958,6 +2960,8 @@ function buildProcessHost(
   const opens = (full: string, fd: number, oflags: number, rightsBase: bigint, fdflags: number): number => {
     const own = posixProcesses ? namedDescriptor(full) : undefined
     if (own !== undefined) {
+      const held = heldPath(fds.get(own))
+      if (held !== undefined) return typeof held === 'number' ? held : opens(held, fd, oflags, rightsBase, fdflags)
       return table.dup2(own, fd) === ERRNO_SUCCESS ? ERRNO_SUCCESS : ERRNO_NOENT
     }
     const creat = (oflags & 1) !== 0
@@ -3124,7 +3128,7 @@ function buildProcessHost(
       if (entry === undefined) return ERRNO_BADF
       const view = dv()
       const p = outPtr >>> 0
-      const ft = entry.kind === 'device' || entry.kind === 'stdin' || entry.kind === 'stdout' || entry.kind === 'stderr'
+      const ft = entry.kind === 'place' ? wasiFileType(entry.of!) : entry.kind === 'device' || entry.kind === 'stdin' || entry.kind === 'stdout' || entry.kind === 'stderr'
         ? FILETYPE_CHARACTER_DEVICE
         : entry.kind === 'preopen' || entry.kind === 'dir' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE
       view.setUint8(p, ft)
@@ -3186,10 +3190,10 @@ function buildProcessHost(
       return ERRNO_SUCCESS
     },
     fd_pread: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nreadPtr: number) => {
-      const entry = fds.get(fd)
-      if (entry === undefined || entry.kind !== 'file' || entry.writeOnly) return ERRNO_BADF
+      const refused = positionErrno(table.handles.has(fd), fds.get(fd), false)
+      if (refused !== ERRNO_SUCCESS) return refused
       if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_INVAL
-      const saved = entry.offset
+      const entry = fds.get(fd)!, saved = entry.offset
       entry.offset = Number(offset)
       try {
         return (wasi.fd_read as (a: number, b: number, c: number, d: number) => number)(fd, iovsPtr, iovsLen, nreadPtr)
@@ -3225,10 +3229,10 @@ function buildProcessHost(
       return ERRNO_SUCCESS
     },
     fd_pwrite: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nwrittenPtr: number) => {
-      const entry = fds.get(fd)
-      if (entry === undefined || entry.kind !== 'file' || !entry.writable) return ERRNO_BADF
+      const refused = positionErrno(table.handles.has(fd), fds.get(fd), true)
+      if (refused !== ERRNO_SUCCESS) return refused
       if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_INVAL
-      const saved = entry.offset
+      const entry = fds.get(fd)!, saved = entry.offset
       entry.offset = Number(offset)
       try {
         return (wasi.fd_write as (a: number, b: number, c: number, d: number) => number)(fd, iovsPtr, iovsLen, nwrittenPtr)
@@ -3370,7 +3374,7 @@ function buildProcessHost(
     },
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      const full = heldLink(fds.get(dirFd), pathLen) ?? resolveRel(dirFd, pathPtr, pathLen, false)
       if (typeof full === 'number') return full
       const st = shared.vfs.stat(full)
       if (st === null) return ERRNO_NOENT
@@ -3559,10 +3563,11 @@ function buildProcessHost(
   const dl = deferredDynamicLinkImports()
   // What a program passed and cannot be used is its call's answer. Finding that out costs a host call and what was read of it.
   const refused = (error: GuestCallError): number => { chargeHost(error.read); return error.errno }
+  const opened = (calls: WebAssembly.ModuleImports) => openCalls(calls, () => table.files, chargeHost)
   const imports: WebAssembly.Imports = {
-    wasi_snapshot_preview1: refusingCalls(answering(watchedCalls(wasi, watched)), refused),
+    wasi_snapshot_preview1: opened(refusingCalls(answering(watchedCalls(wasi, watched)), refused)),
     chronolog_proc: refusingCalls(chronologProc, error => { refused(error); return -2 }),
-    wasi_ext: refusingCalls(answering({ ...ext.imports, ...watchedCalls(posixStat, watched), fork: forkCall }), refused),
+    wasi_ext: opened(refusingCalls(answering({ ...ext.imports, ...watchedCalls(posixStat, watched), fork: forkCall }), refused)),
     ...(mod.dynamic ? { env: dl.env } : {}),
     ...(mod.stoppable === undefined ? {} : { [PAUSE_MODULE]: { poll, signal: () => 0 } }),
   }

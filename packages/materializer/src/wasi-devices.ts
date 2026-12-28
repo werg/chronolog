@@ -12,6 +12,18 @@ export const namedDescriptor = (path: string): number | undefined =>
 /** `/dev/null` and those like it: every open is a descriptor of its own, whose position stays at 0. */
 export const isPlainDevice = (path: string): boolean => /^\/dev\/(?:full|null|u?random|zero)$/u.test(path)
 
+/**
+ * Whether a descriptor can be read (or written) at a position, as on Linux: 0, or why not. Files and plain devices can; pipes, sockets, terminals,
+ * standard streams and `/dev/chronolog` have no positions, and a held place isn't open. `handle`: one of the schedule's own, a pipe or a socket.
+ */
+export function positionErrno(handle: boolean, entry: { kind: string; path: string; writable?: boolean; writeOnly?: boolean } | undefined, writing: boolean): number {
+  if (handle) return 70
+  if (entry === undefined || entry.kind === 'place') return 8
+  if (entry.kind === 'dir' || entry.kind === 'preopen') return writing ? 8 : 31
+  if (entry.kind !== 'file' && !isPlainDevice(entry.path)) return 70
+  return (writing ? entry.writable !== true : entry.writeOnly === true) ? 8 : 0
+}
+
 /** What a read of a plain device into `parts` gives. The number of bytes. */
 export function readDevice(path: string, parts: readonly Uint8Array[], random: (length: number) => Uint8Array): number {
   const total = path === '/dev/null' ? 0 : parts.reduce((sum, part) => sum + part.byteLength, 0)
