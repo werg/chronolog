@@ -1,5 +1,5 @@
 import { validatePeerDescription, validatePeerIceCandidate, validateRtcSignalMessage } from '@chronolog/transport-webrtc/signal-messages'
-import type * as Connections from '@chronolog/transport-webrtc'
+import type * as Connections from './rtc-connections.js'
 import type {
   InBandSignalingHandle, InBandSignalingOptions, PeerDescription, PeerIceCandidate,
   PeerMediaController, PeerSignalingMessage, PeerStreamsController,
@@ -103,8 +103,8 @@ function signalingQueue(signal: AbortSignal) {
 }
 
 /** The code of the connections themselves. It comes after the page's first script, and before anybody asks for a connection. */
-let loading: Promise<Pick<typeof Connections, 'openWebRtcConnection'>> | undefined
-const connections = () => (loading ??= import('@chronolog/transport-webrtc').catch((error: unknown) => { loading = undefined; throw error }))
+let loading: Promise<typeof Connections> | undefined
+const connections = () => (loading ??= import('./rtc-connections.js').catch((error: unknown) => { loading = undefined; throw error }))
 
 /** Page-side RTC and raw framing. Media tracks and `app:*` DataChannels stay directly in the page. */
 export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint, options: {

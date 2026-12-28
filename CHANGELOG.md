@@ -15,7 +15,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: a fold asks `LogRules`** instead of an `AuthorityOracle`. A row has `rules`, already bound to the entry's place, and `admit(entry, topic)` says at once with what standing its author writes there: member, guest, by joining, with an approval, as a voice in a vote. Null: not at all.
 - **A program has a say in what is written below its topic** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#what-stands-above-has-a-say)): with `config.phases`, it is asked before a write (`admit`) and after it (`settle`), can refuse it, and can tell the programs below something (`tx.above`).
 - **Breaking: nobody introduces a topic above others that are there** (`REDUCER_ABOVE_OTHERS`), but who holds `bind`.
-- A page's tab starts with 5 KB less code (gzip): that of WebRTC connections comes right after its first script.
+- A page's tab starts with 5 KB less code (gzip): that of WebRTC connections comes right after its first script, from `rtc-connections.mjs`. Who serves the package's files one by one serves that one too.
 - **Breaking: Chronolog has one proof system for processes, its own** ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md), [WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md)). It has had no outside review yet.
   Proofs by RISC Zero and SP1 are refused as unknown, and their verifiers, guests, provers and fixtures are gone. What an application changes:
   - `installReceiptVerifierModule(module, profile)` is `installProcessProofVerifier(module)` in `@chronolog/peer-session/proofs`. The file to serve is `wasm-native-checker-metered.wasm`;

@@ -2,7 +2,7 @@
 import './lib/contain-tmp.ts'
 import { bundledNpmNotices } from './lib/bundled-notices.ts'
 import { execNpmSync } from './lib/npm-cli.ts'
-import { bundlePortableEntries, entriesLoadedTooEarly, LIVE_VIEW, portableEntries, pureExternals } from './lib/session-entries.ts'
+import { bundlePortableEntries, entriesLoadedTooEarly, BESIDE_BROWSER, portableEntries, pureExternals } from './lib/session-entries.ts'
 import { WASM_ARTIFACTS, wasmArtifactInputs, wasmCargoNotices, wasmExportMap } from './lib/wasm-artifacts.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -99,7 +99,7 @@ assert(
     || value.path.startsWith('node:')
     || value.path === 'module'
     || value.path === './webrtc.mjs'
-    || value.path === LIVE_VIEW
+    || BESIDE_BROWSER.includes(value.path)
     || value.path === 'quickjs-emscripten-core'
     || (value.path === 'binaryen' && value.kind === 'dynamic-import')),
   'The session artifact may import only declared zero-node-gyp runtime dependencies',
@@ -153,7 +153,7 @@ assert.deepEqual(entriesLoadedTooEarly(root, [bundled.metafile, browserBundled.m
     minify: true,
     format: 'esm',
     write: false,
-    external: [...pureExternals, LIVE_VIEW],
+    external: [...pureExternals, ...BESIDE_BROWSER],
   })
   const bytes = left.outputFiles[0]!.contents.length
   assert(bytes <= 40 * 1024, `The browser entry keeps ${Math.round(bytes / 1024)} KB in every page (at most 40): something runs at the top of a module`)

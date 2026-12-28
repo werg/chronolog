@@ -8,6 +8,7 @@
     "./native": "./src/native.ts",
     "./browser": "./src/browser.ts",
     "./live-view": "./src/live-view.ts",
+    "./rtc-connections": "./src/rtc-connections.ts",
     "./worker": "./src/worker.ts",
     "./webrtc": "./src/webrtc.ts",
     "./link-stream": "./src/link-stream.ts",
