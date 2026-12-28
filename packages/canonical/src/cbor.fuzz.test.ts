@@ -57,6 +57,36 @@ describe('canonical CBOR deterministic fuzz corpus', () => {
       }
     }
   })
+
+  // The decoder is the whole canonical check: whatever it takes, the encoder must write the same way
+  it('takes no changed encoding that the encoder would write otherwise', () => {
+    const random = new FuzzRandom(0x6d757465)
+    const heads = [0x18, 0x19, 0x1a, 0x1b, 0x38, 0x58, 0x78, 0x98, 0xb8, 0xc2, 0xc3, 0xbf, 0x9f, 0xf6, 0xf7, 0xfb, 0xef, 0xbb, 0x00]
+    let taken = 0
+    for (let index = 0; index < 4_000; index += 1) {
+      // One key of each kind, so that no two are the same
+      const value: CborValue = new Map<CborMapKey, CborValue>([
+        [random.text(random.integer(0, 4)), generatedValue(random, 2)],
+        [BigInt(random.integer(-30, 300)), '\ufeff\u00e9\u{1f600}'],
+        [random.bytes(random.integer(0, 3)), 1n << 70n],
+      ])
+      const bytes = [...encodeCanonicalCbor(value)]
+      for (let changes = random.integer(1, 3); changes > 0; changes -= 1) {
+        const at = random.integer(0, bytes.length - 1), kind = random.integer(0, 3)
+        if (kind === 0) bytes[at] = random.integer(0, 255)
+        else if (kind === 1) bytes[at] = heads[random.integer(0, heads.length - 1)]!
+        else if (kind === 2) bytes.splice(at, 0, heads[random.integer(0, heads.length - 1)]!)
+        else bytes.splice(at, 1)
+        if (bytes.length === 0) bytes.push(0)
+      }
+      const changed = Uint8Array.from(bytes)
+      let decoded: CborValue
+      try { decoded = assertCanonicalCbor(changed, limits) } catch { continue }
+      taken += 1
+      expect(encodeCanonicalCbor(decoded)).toEqual(changed)
+    }
+    expect(taken).toBeGreaterThan(200)
+  })
 })
 
 function generatedValue(random: FuzzRandom, depth: number): CborValue {
