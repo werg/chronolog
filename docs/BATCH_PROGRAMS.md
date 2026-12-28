@@ -130,7 +130,7 @@ again, for a node that is missing or for a fact that is run ahead.
   An `admit` that fails or needs more than its fuel has written nothing and says no. In a topic that begins with this fact nothing stays either, since then it has not begun.
 - **One no is enough,** whoever says it. The outcome has the code of whoever said it, and `at`, the topic. What fails or needs more than its own fuel has said no.
 - **`settle` is always called once nobody said no,** also where nobody below was asked. It gets everything at once.
-- **Each runs on the fuel that its own `bound` says.** `fuel` in the ask has to cover that, its asks and what the runner takes for calling it (`boundBelow` gives the sum). With less it is a no, and more changes nothing: so what comes of a program doesn't depend on who asks it. The bound of the fact counts the ask whole, whether it is used or not.
+- **Each runs on the fuel that the ask gives it,** less what the runner takes for calling it and what its own asks may take. `fuel` in the ask has to cover at least what its `bound` says and that call (`boundBelow` gives the sum); with less it is a no before it runs. *A program can't know how much it will be told:* what `admit` above gives it, and what the fact shows of other logs. So whoever tells it more than a little gives it more. The bound of the fact counts the ask whole, whether it is used or not.
 - **Nobody writes in the state of another.** A topic with a program of its own is written by that one alone. The one above may read it: it names the topic in its `uses`, as any other. In `admit` and `run` it sees what stood there before the one below did anything, in `settle` what that one left. One below reads and writes at its own name and below, and knows no other names. What else it has to know it is given.
 - **Names are put before names.** What stands at `book/deal-7` calls itself the topic with the empty name. Its parts are `x`, `y`. So a program is the same wherever it stands.
 
@@ -148,7 +148,7 @@ a second table. No row means that nothing began there. Who wants to know what st
 
 **A step can be judged at each layer.** `judge` runs the same functions over evidence. Whoever holds a judge for `book` alone can judge what the book and those below made of its `input`, and needs to know nothing of what stands above:
 
-- *The step* has `given`, what the book was given, and `input` as its payload. All names are the book's own. A run with `traceAt: "book"` gives the evidence, the topics and `given`.
+- *The step* has `given`, what the book was given and the `fuel` of the ask for it, and `input` as its payload. All names are the book's own. A run with `traceAt: "book"` gives the evidence, the topics and `given`.
 - *Its own topic is among them,* with the row in it: a program or config that didn't stand there at that time gives `none`. So does the step in which it began.
 - *Not judged:* whether one above said no, so that nothing of it counts. The roots after the step say that.
 - This is for a program that the topmost one asks. Of one further below the notice in force and the number of layers depend on those above it.

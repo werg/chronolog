@@ -377,9 +377,9 @@ describe('a verdict on a step in which programs below were asked', () => {
     // A deal in a deal in a deal: with the book, and what stands above it, one too many
     const chain = (n: number): Uint8Array => n === 0 ? HELLO : all('', {}, ask('deal/8', n === 1 ? PLAIN : ABOVE, chain(n - 1), { begins: {} }))
     const deep = (n: number): string => {
-      const input = chain(n), names = new Set(['', ...step.topics.map(t => t.name), ...above.needs(context, input)!.uses.map(u => u.name)]), shown = decodeCanonicalCbor(step.evidence, DEFAULT_DECODE_LIMITS) as readonly CborValue[]
+      const input = chain(n), { fuel, uses } = above.needs(context, input)!, names = new Set(['', ...step.topics.map(t => t.name), ...uses.map(u => u.name)]), shown = decodeCanonicalCbor(step.evidence, DEFAULT_DECODE_LIMITS) as readonly CborValue[]
       const topics = [...names].sort().map(name => step.topics.find(t => t.name === name) ?? { name })
-      const verdict = above.judge(context, { ...step, topics, fact: { ...step.fact, payload: input }, evidence: encodeCanonicalCbor(topics.map(t => shown[step.topics.indexOf(t)] ?? [null, []])) }, here.store) as BatchJudged
+      const verdict = above.judge(context, { ...step, topics, given: { ...step.given, fuel }, fact: { ...step.fact, payload: input }, evidence: encodeCanonicalCbor(topics.map(t => shown[step.topics.indexOf(t)] ?? [null, []])) }, here.store) as BatchJudged
       const whole = here.do(all('top', {}, ask('book', ABOVE, input)))
       expect(whole.at).toBe(verdict.at === undefined ? undefined : `book/${verdict.at}`)
       expect(whole.code).toBe(verdict.code)
@@ -389,13 +389,17 @@ describe('a verdict on a step in which programs below were asked', () => {
   })
 })
 
-it('gives a program below what it says that it needs, however much more the ask brings', () => {
+it('gives a program below what the ask brings, which is at least what it says that it needs', () => {
   const here = new Here(), needs = (input: Uint8Array): number => programs.get(PLAIN)!.needs(PUBLIC, input)!.fuel, by = (input: Uint8Array, fuel: number) => here.do(all('top', {}, ask('deal/1', PLAIN, input, { fuel })))
   here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: {} })))
   expect([by(HELLO, needs(HELLO) - 1).code, by(HELLO, needs(HELLO)).code]).toEqual(['program:work_limit', 'accepted'])
-  // It says 100 and works for 50,000
-  const short = spin(100, 50_000)
-  expect([by(short, needs(short)), by(short, 10 * needs(spin(60_000, 50_000)))]).toMatchObject([{ code: 'program:work_limit', at: 'deal/1' }, { code: 'program:work_limit', at: 'deal/1' }])
+  // It says 100 and works for 50,000, as one does that is told more than it could know
+  const short = spin(100, 50_000), enough = needs(spin(60_000, 50_000))
+  expect([by(short, needs(short)), by(short, enough)]).toMatchObject([{ code: 'program:work_limit', at: 'deal/1' }, { code: 'accepted' }])
+  // The fuel is part of what it was given, for whoever judges its step alone. Without it the program has what it says itself
+  const { program, context, step } = here.layer!, { fuel: gave, ...said } = step.given!, judge = (fuel?: number) => programs.get(program)!.judge(context, { ...step, given: { ...said, ...(fuel === undefined ? {} : { fuel }) } }, here.store)
+  expect(gave).toBe(enough)
+  expect([judge(enough), judge(needs(short)), judge(needs(short) - 1), judge()].map(v => (v as BatchJudged).code)).toEqual(['accepted', 'program:work_limit', 'program:work_limit', 'program:work_limit'])
 })
 
 describe('what a fact may touch', () => {

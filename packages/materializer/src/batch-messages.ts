@@ -158,7 +158,7 @@ export const factBelow = (fact: BatchFact, as: CborValue | undefined): CborValue
   as instanceof Map && as.has('shown') ? record({ id: fact.id, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact), shown: (as as ReadonlyMap<string, CborValue>).get('shown') }) : undefined
 /** `as`: the fact as another program's message had it. */
 export const partMessage = (kind: BatchFunction, module: string, context: Pick<BatchContext, 'config' | 'place'>, fact: BatchFact, { given, note, ran, below }: FactParts, as?: CborValue): Uint8Array => message(kind, {
-  ...placed(module, context), fact: as ?? factOf(fact), given: given && record({ ...given }), note, ran: ran && record({ ...ran }),
+  ...placed(module, context), fact: as ?? factOf(fact), given: given && record({ all: given.all, each: given.each }), note, ran: ran && record({ ...ran }),
   below: below?.map(b => record({ topic: b.topic, program: hexToBytes(b.program), answer: b.answer, up: b.up })),
 })
 
@@ -179,7 +179,7 @@ export const judgeMessage = (module: string, context: Pick<BatchContext, 'config
   ...('fact' in step ? { fact: factOf(step.fact) }
     : { adopt: record({ ...beforeOf(step.before), so: step.so && record({ root: step.so.root, at: step.so.at, left: BigInt(step.so.left) }) }) }),
   evidence: step.evidence, editKeys: step.editKeys, committed: step.committed,
-  ...('fact' in step ? { content: step.fact.content?.map(hexToBytes), given: step.given && record({ ...step.given }) } : {}),
+  ...('fact' in step ? { content: step.fact.content?.map(hexToBytes), given: step.given && record({ ...step.given, fuel: step.given.fuel === undefined ? undefined : BigInt(step.given.fuel) }) } : {}),
 })
 /** What a module is told of another's step. */
 export const verdictMessage = (verdict: BatchVerdict): Uint8Array => message('verdict', verdict.says !== 'outcome' ? { says: verdict.says }
@@ -492,7 +492,7 @@ export function readJudge(module: string, bytes: Uint8Array): JudgeMessage | nul
         id: f.hash('id'), atMs: f.whole('atMs'), payload: f.bytes('payload'), seal: f.bytes('seal'), ...(f.has('author') ? { author: f.hash('author') } : {}), ...(content === undefined ? {} : { content }),
       }
     }), ...(r.has('given') ? { given: r.map('given', g => ({
-      ...(g.has('all') ? { all: g.bytes('all', MAX_GIVEN_BYTES) } : {}), ...(g.has('each') ? { each: g.bytes('each', MAX_GIVEN_BYTES) } : {}),
+      ...(g.has('all') ? { all: g.bytes('all', MAX_GIVEN_BYTES) } : {}), ...(g.has('each') ? { each: g.bytes('each', MAX_GIVEN_BYTES) } : {}), ...(g.has('fuel') ? { fuel: fuelOf(g) } : {}),
     })) } : {}) }
     const step = {
       ...about, topics, evidence: r.bytes('evidence'), ...(r.has('editKeys') ? { editKeys: r.bytes('editKeys') } : {}), ...(r.has('committed') ? { committed: r.hash('committed') } : {}),

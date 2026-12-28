@@ -575,6 +575,11 @@ class Program implements BatchProgram {
 
   /** What `bound` lets the program itself take for a fact, in instructions. */
   #budget({ fuel, own }: BatchBound): number { return Math.min((own?.fuel ?? fuel) * WASM_INSTRUCTIONS_PER_FUEL, this.limits.maxGuard) }
+  /** The same for one below another, whose ask gives `gives`: all that is left after `calling` it for its bound, and after what it lets its own asks take. Whoever tells it much gives it more. */
+  #budgetBelow(bound: BatchBound, calling: number, gives: number): number {
+    if (gives < wasmFuel(calling) + bound.fuel) throw new Stopped('work', 'it needs more than the ask gives it')
+    return Math.min((gives - bound.fuel + (bound.own?.fuel ?? bound.fuel)) * WASM_INSTRUCTIONS_PER_FUEL - calling, this.limits.maxGuard)
+  }
 
   /**
    * Takes one fact through the program and those that it asks below, and leaves the topics as they are after it: what counts is in them, and all else is gone. If something
@@ -647,13 +652,11 @@ class Program implements BatchProgram {
         const theirs: BatchFact = { id: fact.id, atMs: fact.atMs, payload: ask.input, seal: NOTHING, ...(fact.author === undefined ? {} : { author: fact.author }), ...(fact.shown === undefined ? {} : { shown: fact.shown }) }
         const below = { config, place: context.place }, { bound: says, instructions: calling } = working(ask.fuel * WASM_INSTRUCTIONS_PER_FUEL, most => program.#needs(below, theirs, at, most)), asks = says.asks ?? []
         if (!allows(ask, says)) throw new Stopped('message', 'it would touch more than the ask says')
-        // It runs on what it says itself. So what comes of it doesn't depend on how much the ask gives it, if that is enough
-        if (ask.fuel < wasmFuel(calling) + says.fuel) throw new Stopped('work', 'it needs more than the ask gives it')
-        const { all, each } = above.gave ?? {}, mine = each?.get(ask.topic)
+        const left = program.#budgetBelow(says, calling, ask.fuel), { all, each } = above.gave ?? {}, mine = each?.get(ask.topic)
         part = {
-          program, context: below, fact: theirs, asks, uses: usesOf(program, (says.own ?? says).uses, at), left: program.#budget(says), shown: new Set(), parts: [],
+          program, context: below, fact: theirs, asks, uses: usesOf(program, (says.own ?? says).uses, at), left, shown: new Set(), parts: [],
           behind: { declared: behind.declared, signers: new Set([...says.signers, ...fact.author === undefined ? [] : [fact.author]].map(bytesToHex)) },
-          under: { at, ask, notice: Math.min(notice, above.under?.notice ?? Infinity), given: { ...(all === undefined ? {} : { all }), ...(mine === undefined ? {} : { each: mine }) } },
+          under: { at, ask, notice: Math.min(notice, above.under?.notice ?? Infinity), given: { ...(all === undefined ? {} : { all }), ...(mine === undefined ? {} : { each: mine }), fuel: ask.fuel } },
         }
         if (begins !== undefined) { topic.setRow(rowBytes({ program: ask.program, config, notice })); topic.prepare(now) }
         above.parts.push(part)
@@ -1056,8 +1059,11 @@ class Program implements BatchProgram {
     }
   }
   /** What it says of a fact where it stands below another one. */
-  #boundBelow(context: Pick<BatchContext, 'config' | 'place'>, fact: BatchFact): BatchBound | null {
-    try { return this.#needs(context, fact, '').bound } catch (error) { if (error instanceof Stopped) return null; throw error }
+  #boundBelow(context: Pick<BatchContext, 'config' | 'place'>, fact: BatchFact, gives: number | undefined): { readonly bound: BatchBound; readonly most: number } | null {
+    try {
+      const { bound, instructions } = this.#needs(context, fact, '', gives === undefined ? Infinity : gives * WASM_INSTRUCTIONS_PER_FUEL)
+      return { bound, most: gives === undefined ? this.#budget(bound) : this.#budgetBelow(bound, instructions, gives) }
+    } catch (error) { if (error instanceof Stopped) return null; throw error }
   }
   /** Null: it would take more than the other module's fact pays for. */
   #judge(
@@ -1083,20 +1089,20 @@ class Program implements BatchProgram {
           return most < ASKING ? null : failed
         } finally { for (const now of nows) now.end() }
       }
-      const { fact, given } = step, bound = given === undefined ? this.bound(context, [fact])[0]! : this.#boundBelow(context, fact), numbers = new Map(topics.map((t, i) => [t.name, i]))
+      const { fact, given } = step, below = given === undefined ? null : this.#boundBelow(context, fact, given.fuel), bound = given === undefined ? this.bound(context, [fact])[0]! : below?.bound ?? null, numbers = new Map(topics.map((t, i) => [t.name, i]))
       if (given === undefined ? topics.length !== (bound?.uses.length ?? 0) || topics.some((t, i) => t.name !== bound!.uses[i]!.name) : numbers.size !== topics.length || !numbers.has('') || bound?.uses.some(u => !numbers.has(u.name)) === true) return { says: 'none' }
       const limited: BatchVerdict = { says: 'outcome', ...this.#limited(bound), roots: before }
-      if (bound === null) return limited
-      const who = behind(bound, fact)
+      if (bound === null && given === undefined) return limited
       sources = witnesses(roots, step)
       const nows = sources.map((source, i) => new TopicNow(topics[i]!.name, source, source.tree, given !== undefined || placeIn(this.about.below, topics[i]!.name) !== null))
-      const used = new Map(bound.uses.map(({ name, how }): [string, Used] => { const number = numbers.get(name)!; return [name, { number, how, now: nows[number]! }] }))
       try {
         const held = given === undefined ? null : heldThere(nows[numbers.get('')!]!, fact.atMs)
         // It has to have stood there, with this config
         if (given !== undefined && (held === null || held.ended || held.program !== this.module || !equalBytes(held.config, context.config))) return { says: 'none' }
+        if (bound === null) return limited
+        const who = behind(bound, fact), used = new Map(bound.uses.map(({ name, how }): [string, Used] => { const number = numbers.get(name)!; return [name, { number, how, now: nows[number]! }] }))
         const { outcome } = this.#take(context, fact, bound, {
-          host, used, most: this.#budget(bound), judges: by => other === null ? this.#judges(by, host) : { price: 0, verdict: null }, behind: who, now: true, elsewhere: other ?? undefined, under: given === undefined ? undefined : { given, notice: held!.notice },
+          host, used, most: below?.most ?? this.#budget(bound), judges: by => other === null ? this.#judges(by, host) : { price: 0, verdict: null }, behind: who, now: true, elsewhere: other ?? undefined, under: given === undefined ? undefined : { given, notice: held!.notice },
         })
         return { says: 'outcome', ...outcome, roots: nows.map(now => now.tree()?.root ?? null) }
       } finally { for (const now of nows) now.end() }

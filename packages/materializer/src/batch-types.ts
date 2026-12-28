@@ -258,8 +258,8 @@ export interface BatchTrace {
   readonly topics?: readonly string[]
   readonly given?: GivenBelow
 }
-/** What a program gave to one below: to all that it asked, and to this one. */
-export interface GivenBelow { readonly all?: Uint8Array; readonly each?: Uint8Array }
+/** What a program gave to one below: to all that it asked, to this one, and the fuel of the ask. Without `fuel` it is what the program says itself that it needs. */
+export interface GivenBelow { readonly all?: Uint8Array; readonly each?: Uint8Array; readonly fuel?: number }
 
 /** A new node, ready for `cas.putPrepared(node.prepared, partition)`. Its hash is `node.prepared.hash`. */
 export interface BatchNode extends CasNode {
