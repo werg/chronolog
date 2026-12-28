@@ -8,6 +8,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.15.1] - 2026-12-28
+
+### Outer shell
+
+- The `zk` command (`WASI_PROCESS_ZK_COMMAND_SHA256`) has the bytes of 0.14.0 again. That of 0.15.0 was built on another kind of machine than the releases' usual one and had others, so whoever keeps a copy of the command refused it.
 - A folded proof of a job's step has room for CPython. Lowered for slices it is 6.53 million lines and 993,000 cells, more than the largest place took, so a set of places with one of 11 million lines and 1.9 million cells was added. `roots folded-slice` makes the root that a checker is to have of such a program.
 ### On-log modules
 
