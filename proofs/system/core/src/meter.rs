@@ -258,9 +258,12 @@ fn read_limits(r: &mut Reader, table: bool) -> R<Limits> {
     Ok(Limits { min, max, shared: flags & 2 != 0 })
 }
 
-fn skip_const_expr(r: &mut Reader) -> R<()> {
+fn skip_const_expr_opts(r: &mut Reader, forbid_floats: bool) -> R<()> {
     loop {
         let op = r.byte()?;
+        if forbid_floats && is_float_op(op) {
+            return rej("float_forbidden");
+        }
         match op {
             0x0b => return Ok(()),
             0x41 => r.skip_sleb(5)?,
@@ -291,9 +294,24 @@ fn skip_const_expr(r: &mut Reader) -> R<()> {
 
 /// Skip the immediates of `op`; returns the 0xFC or 0xFD sub-opcode, else -1.
 pub(crate) fn skip_immediates(r: &mut Reader, op: u8) -> R<i64> {
+    skip_immediates_opts(r, op, false, false, false)
+}
+
+fn memory_index(r: &mut Reader, fixed_memories: bool) -> R<u32> {
+    if fixed_memories {
+        r.u32()
+    } else if r.byte()? != 0 {
+        rej("multi_memory")
+    } else {
+        Ok(0)
+    }
+}
+
+fn skip_immediates_opts(r: &mut Reader, op: u8, forbid_floats: bool, fixed_memories: bool, restarts: bool) -> R<i64> {
     match op {
         0x02 | 0x03 | 0x04 => {
             match r.peek() {
+                Some(b) if forbid_floats && (b == 0x7d || b == 0x7c) => return rej("float_forbidden"),
                 Some(b) if b == 0x40 || is_num(b) || is_ref(b) || b == VAL_V128 => r.pos += 1,
                 _ => {
                     r.s33()?;
@@ -320,25 +338,34 @@ pub(crate) fn skip_immediates(r: &mut Reader, op: u8) -> R<i64> {
         0x1c => {
             let n = r.u32()?;
             for _ in 0..n {
-                read_val_type(r)?;
+                let t = read_val_type(r)?;
+                if forbid_floats && (t == 0x7d || t == 0x7c) {
+                    return rej("float_forbidden");
+                }
             }
             Ok(-1)
         }
         0x20..=0x26 => {
+            if restarts && op == 0x26 {
+                return rej("table_state");
+            }
             r.u32()?;
             Ok(-1)
         }
         0x28..=0x3e => {
             let align = r.u32()?;
             if align & 0x40 != 0 {
-                return rej("multi_memory");
+                if !fixed_memories {
+                    return rej("multi_memory");
+                }
+                r.u32()?;
             }
             r.u32()?;
             Ok(-1)
         }
         0x3f | 0x40 => {
-            if r.byte()? != 0 {
-                return rej("multi_memory");
+            if memory_index(r, fixed_memories)? != 0 && op == 0x40 {
+                return rej("multi_memory_grow");
             }
             Ok(-1)
         }
@@ -364,22 +391,20 @@ pub(crate) fn skip_immediates(r: &mut Reader, op: u8) -> R<i64> {
                 0..=7 => {}
                 8 => {
                     r.u32()?;
-                    if r.byte()? != 0 {
-                        return rej("multi_memory");
-                    }
+                    memory_index(r, fixed_memories)?;
                 }
                 9 => {
+                    if restarts {
+                        return rej("segment_state");
+                    }
                     r.u32()?;
                 }
                 10 => {
-                    if r.byte()? != 0 || r.byte()? != 0 {
-                        return rej("multi_memory");
-                    }
+                    memory_index(r, fixed_memories)?;
+                    memory_index(r, fixed_memories)?;
                 }
                 11 => {
-                    if r.byte()? != 0 {
-                        return rej("multi_memory");
-                    }
+                    memory_index(r, fixed_memories)?;
                 }
                 _ => return Err(Rejected(format!("table_bulk_0xfc_{sub}"))),
             }
@@ -398,14 +423,20 @@ pub(crate) fn skip_immediates(r: &mut Reader, op: u8) -> R<i64> {
                 1 => {
                     let align = r.u32()?;
                     if align & 0x40 != 0 {
-                        return rej("multi_memory");
+                        if !fixed_memories {
+                            return rej("multi_memory");
+                        }
+                        r.u32()?;
                     }
                     r.u32()?;
                 }
                 2 => {
                     let align = r.u32()?;
                     if align & 0x40 != 0 {
-                        return rej("multi_memory");
+                        if !fixed_memories {
+                            return rej("multi_memory");
+                        }
+                        r.u32()?;
                     }
                     r.u32()?;
                     r.byte()?;
@@ -445,6 +476,23 @@ fn charge_sequence(out: &mut Vec<u8>, fuel_global: u32, cost: i64) {
     encode_u32(out, fuel_global);
     out.push(0x23);
     encode_u32(out, fuel_global);
+    out.extend_from_slice(&[0x42, 0x00, 0x53, 0x04, 0x40, 0x00, 0x0b]);
+}
+
+fn local_charge_sequence(out: &mut Vec<u8>, fuel_global: u32, local: u32, cost: i64) {
+    if cost <= 0 {
+        return;
+    }
+    out.push(0x20);
+    encode_u32(out, local);
+    out.push(0x42);
+    encode_s64(out, cost);
+    out.extend_from_slice(&[0x7d, 0x22]);
+    encode_u32(out, local);
+    out.push(0x24);
+    encode_u32(out, fuel_global);
+    out.push(0x20);
+    encode_u32(out, local);
     out.extend_from_slice(&[0x42, 0x00, 0x53, 0x04, 0x40, 0x00, 0x0b]);
 }
 
@@ -506,7 +554,7 @@ fn canonicalize_f64x2(out: &mut Vec<u8>, s: u32) {
     out.extend_from_slice(&[0xfd, 0x47, 0xfd, 0x52]);
 }
 
-fn depth_enter_sequence(out: &mut Vec<u8>, g: u32, weight: i64) {
+fn depth_enter_sequence(out: &mut Vec<u8>, g: u32, weight: i64, max_call_depth: i64) {
     out.push(0x23);
     encode_u32(out, g);
     out.push(0x41);
@@ -516,7 +564,7 @@ fn depth_enter_sequence(out: &mut Vec<u8>, g: u32, weight: i64) {
     out.push(0x23);
     encode_u32(out, g);
     out.push(0x41);
-    encode_s64(out, WASM_MAX_CALL_DEPTH);
+    encode_s64(out, max_call_depth);
     out.extend_from_slice(&[0x4b, 0x04, 0x40, 0x00, 0x0b]);
 }
 
@@ -550,6 +598,10 @@ struct FunctionMetering<'a> {
     depth_global: u32,
     grow_global: u32,
     memory_max_pages: i64,
+    max_call_depth: i64,
+    forbid_floats: bool,
+    fixed_memories: bool,
+    restarts: bool,
     result_block_type: &'a [u8],
     parameter_weight: u64,
     /// For `LinkingMode::Side`, defined globals (`idx >= imported_globals`) shift up by 3.
@@ -557,6 +609,8 @@ struct FunctionMetering<'a> {
     /// Where it asks whether its turn is over, and with what code.
     asks: Asks,
     ask: &'a [u8],
+    /// Optional body analysis for tight metering (`tightenWasmModule`).
+    analysis: Option<&'a crate::body_walk::BodyWalk>,
 }
 
 #[allow(unused_assignments)]
@@ -569,6 +623,9 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
     for _ in 0..local_groups {
         let n = r.u32()?;
         let t = read_val_type(&mut r)?;
+        if m.forbid_floats && (t == 0x7d || t == 0x7c) {
+            return rej("float_forbidden");
+        }
         local_count += u64::from(n);
         local_weight += u64::from(n) * if t == 0x7b { 4 } else { 1 };
         if local_count > 50_000 {
@@ -580,16 +637,28 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
     let scratch_i32 = local_count as u32;
     let scratch_f32 = scratch_i32 + 1;
     let scratch_f64 = scratch_i32 + 2;
-    let scratch_grow = scratch_i32 + 3;
-    let scratch_v128 = scratch_i32 + 4;
+    let scratch_grow = if m.forbid_floats { scratch_i32 + 1 } else { scratch_i32 + 3 };
+    let scratch_v128 = if m.forbid_floats { scratch_i32 + 2 } else { scratch_i32 + 4 };
+    let mut uses_v128_scratch = m.analysis.is_some_and(|a| {
+        a.canonical.iter().any(|&k| k > 2) || a.clean_local_get.iter().any(|&k| k > 2)
+    });
+    let loops = m.analysis.is_some_and(|a| a.ops.contains(&0x03));
+    let fuel_local = scratch_grow + 1 + u32::from(uses_v128_scratch);
+    let mut reload = Vec::new();
+    if loops {
+        reload.push(0x23);
+        encode_u32(&mut reload, m.fuel_global);
+        reload.push(0x21);
+        encode_u32(&mut reload, fuel_local);
+    }
     let mut body_out = Vec::with_capacity(body.len() * 2 + 64);
     let weight = frame_weight(local_weight);
     let exit = depth_exit_sequence(m.depth_global, weight);
-    depth_enter_sequence(&mut body_out, m.depth_global, weight);
+    depth_enter_sequence(&mut body_out, m.depth_global, weight, m.max_call_depth);
+    body_out.extend_from_slice(&reload);
     body_out.push(0x02);
     body_out.extend_from_slice(m.result_block_type);
 
-    let mut uses_v128_scratch = false;
     // A stretch is one piece, or several with a `br_if` or an `if` between them: `segment` and `cost` are of the piece being read,
     // `stretch` and `charged` of those before it, `overrun` of those but the first.
     let mut segment: Vec<u8> = Vec::new();
@@ -603,7 +672,11 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
     let mut asks = m.asks.entry;
     macro_rules! emit_stretch {
         () => {{
-            charge_sequence(&mut body_out, m.fuel_global, charged);
+            if loops {
+                local_charge_sequence(&mut body_out, m.fuel_global, fuel_local, charged);
+            } else {
+                charge_sequence(&mut body_out, m.fuel_global, charged);
+            }
             if core::mem::take(&mut asks) {
                 body_out.extend_from_slice(m.ask);
             }
@@ -635,17 +708,28 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
             overrun = -1;
         }};
     }
+    let mut at = 0usize;
     while !r.done() {
         if finished {
             return rej("code_after_function_end");
         }
         let start = r.pos;
         let op = r.byte()?;
-        let sub = skip_immediates(&mut r, op)?;
+        if m.forbid_floats && is_float_op(op) {
+            return rej("float_forbidden");
+        }
+        let sub = skip_immediates_opts(&mut r, op, m.forbid_floats, m.fixed_memories, m.restarts)?;
+        if m.forbid_floats && op == 0xfc && sub <= 7 {
+            return rej("float_forbidden");
+        }
         let simd_entry = if op == 0xfd { SIMD_TABLE[crate::fit(sub as u64)] } else { 0 };
+        if m.forbid_floats && op == 0xfd && is_simd_float(sub as u32) {
+            return rej("float_forbidden");
+        }
         cost += if simd_entry != 0 { 1 + i64::from((simd_entry >> 4) & 3) } else { op_fuel(op) };
         if op == 0xfc && (sub == 8 || sub == 10 || sub == 11) {
             bulk_charge_sequence(&mut segment, m.fuel_global, scratch_i32);
+            segment.extend_from_slice(&reload);
         }
         if op == 0x0f {
             segment.extend_from_slice(&exit);
@@ -665,7 +749,19 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
         if op == 0x40 {
             grow_check_sequence(&mut segment, m.grow_global, scratch_i32, scratch_grow, m.memory_max_pages);
         }
-        if FLOAT32_NAN_OPS.contains(&op) {
+        if op == 0x10 || op == 0x11 {
+            segment.extend_from_slice(&reload);
+        }
+        if let Some(a) = m.analysis {
+            let kind = if a.canonical[at] != 0 { a.canonical[at] } else { a.clean_local_get[at] };
+            match kind {
+                1 => canonicalize_f32(&mut segment, scratch_f32),
+                2 => canonicalize_f64(&mut segment, scratch_f64),
+                3 => canonicalize_f32x4(&mut segment, scratch_v128),
+                4 => canonicalize_f64x2(&mut segment, scratch_v128),
+                _ => {}
+            }
+        } else if FLOAT32_NAN_OPS.contains(&op) {
             canonicalize_f32(&mut segment, scratch_f32);
         } else if FLOAT64_NAN_OPS.contains(&op) {
             canonicalize_f64(&mut segment, scratch_f64);
@@ -679,6 +775,7 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
                 canonicalize_f64x2(&mut segment, scratch_v128);
             }
         }
+        at += 1;
         match op {
             0x0d => close_piece!(),
             0x02 => depth += 1,
@@ -710,14 +807,102 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
     body_out.extend_from_slice(&exit);
     body_out.push(0x0b);
     let mut out = Vec::with_capacity(locals.len() + body_out.len() + 16);
-    encode_u32(&mut out, local_groups + if uses_v128_scratch { 5 } else { 4 });
-    out.extend_from_slice(&locals);
-    out.extend_from_slice(&[0x01, 0x7f, 0x01, 0x7d, 0x01, 0x7c, 0x01, 0x7f]);
+    let extra_locals = u32::from(uses_v128_scratch) + u32::from(loops);
+    if m.forbid_floats {
+        encode_u32(&mut out, local_groups + 2 + extra_locals);
+        out.extend_from_slice(&locals);
+        out.extend_from_slice(&[0x01, 0x7f, 0x01, 0x7f]);
+    } else {
+        encode_u32(&mut out, local_groups + 4 + extra_locals);
+        out.extend_from_slice(&locals);
+        out.extend_from_slice(&[0x01, 0x7f, 0x01, 0x7d, 0x01, 0x7c, 0x01, 0x7f]);
+    }
     if uses_v128_scratch {
         out.extend_from_slice(&[0x01, VAL_V128]);
     }
+    if loops {
+        out.extend_from_slice(&[0x01, 0x7e]);
+    }
     out.extend_from_slice(&body_out);
     Ok(out)
+}
+
+fn is_float_op(op: u8) -> bool {
+    matches!(op, 0x2a | 0x2b | 0x38 | 0x39 | 0x43 | 0x44 | 0x5b..=0x66 | 0x8b..=0xa6 | 0xa8..=0xab | 0xae..=0xbf)
+}
+
+fn is_simd_float(sub: u32) -> bool {
+    matches!(sub, 0x13..=0x14 | 0x1f..=0x22 | 0x41..=0x4c | 0x5e..=0x5f | 0x67..=0x6a | 0x74..=0x75 | 0x7a | 0x94 | 0xe0..=0xff)
+}
+
+/// Custom host-word imports for `WasmInstrumentationOptions.words`.
+#[derive(Clone, Debug)]
+pub struct WordsImports {
+    pub module: String,
+    pub functions: Vec<(String, Vec<u8>, Vec<u8>)>,
+}
+
+/// Full options matching TypeScript `WasmInstrumentationOptions`.
+#[derive(Clone, Debug)]
+pub struct MeterOptions {
+    pub validate_only: bool,
+    pub forbid_floats: bool,
+    pub allow_wasi_imports: bool,
+    pub allow_proc_imports: bool,
+    pub allow_http_wait: bool,
+    pub memory_max_bytes: Option<u64>,
+    pub linking: LinkingMode,
+    pub max_call_depth: i64,
+    pub fixed_memories: bool,
+    pub interpreter_instructions: Option<i64>,
+    pub words: Option<WordsImports>,
+    pub tight: bool,
+}
+
+impl Default for MeterOptions {
+    fn default() -> Self {
+        Self {
+            validate_only: false,
+            forbid_floats: false,
+            allow_wasi_imports: false,
+            allow_proc_imports: false,
+            allow_http_wait: false,
+            memory_max_bytes: None,
+            linking: LinkingMode::None,
+            max_call_depth: 1024,
+            fixed_memories: false,
+            interpreter_instructions: None,
+            words: None,
+            tight: false,
+        }
+    }
+}
+
+const STATE_GLOBAL: &str = "__chronolog_global_";
+
+fn declares_several_memories(bytes: &[u8]) -> bool {
+    let mut r = Reader::new(bytes);
+    r.pos = 8;
+    while !r.done() {
+        let Ok(id) = r.byte() else { return false };
+        let Ok(size) = r.u32() else { return false };
+        if id == 5 {
+            return r.u32().is_ok_and(|n| n > 1);
+        }
+        if r.skip(size as usize).is_err() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Runs metering or validation with full runtime `MeterOptions`.
+pub fn meter_options(bytes: &[u8], opts: &MeterOptions) -> R<Metered> {
+    let mut metered = rewrite_opts(bytes, opts, validate_any, None)?;
+    if opts.validate_only {
+        metered.bytes.clear();
+    }
+    Ok(metered)
 }
 
 /// The result of metering one module.
@@ -774,8 +959,33 @@ fn rewrite(
     validate: impl Fn(&[u8]) -> bool,
     asks: Option<&[Asks]>,
 ) -> R<Metered> {
+    let opts = MeterOptions {
+        validate_only: false,
+        forbid_floats: false,
+        allow_wasi_imports: true,
+        allow_proc_imports: true,
+        allow_http_wait: false,
+        memory_max_bytes: Some(memory_max_bytes),
+        linking,
+        max_call_depth: WASM_MAX_CALL_DEPTH,
+        fixed_memories: false,
+        interpreter_instructions: None,
+        words: None,
+        tight: false,
+    };
+    rewrite_opts(bytes, &opts, validate, asks)
+}
+
+fn rewrite_opts(
+    bytes: &[u8],
+    opts: &MeterOptions,
+    validate: impl Fn(&[u8]) -> bool,
+    asks: Option<&[Asks]>,
+) -> R<Metered> {
+    let linking = opts.linking;
     let side = linking == LinkingMode::Side;
-    let clamp_pages: u64 = memory_max_bytes / 65_536;
+    let restarts = opts.words.is_some() || opts.interpreter_instructions.is_some();
+    let clamp_pages: Option<u64> = opts.memory_max_bytes.map(|b| b / 65_536);
     if bytes.len() < 8 || bytes[0..4] != [0x00, 0x61, 0x73, 0x6d] {
         return rej("bad_magic");
     }
@@ -785,6 +995,7 @@ fn rewrite(
     if !validate(bytes) {
         return rej("invalid_module");
     }
+    let fixed_memories = opts.fixed_memories && declares_several_memories(bytes);
     let mut sections: Vec<(u8, &[u8])> = Vec::new();
     let mut top = Reader::new(bytes);
     top.pos = 8;
@@ -805,8 +1016,10 @@ fn rewrite(
     let mut imported_globals: u32 = 0;
     let mut func_types: Vec<u32> = Vec::new();
     let mut defined_globals: u32 = 0;
+    let mut global_types: Vec<(u8, u8)> = Vec::new();
     let mut has_tag_section = false;
     let mut memory_max_bytes_out: u64 = 0;
+    let mut fixed_pages: u64 = 0;
     let mut memories = 0u32;
     let mut tables = 0u32;
     let mut export_names: Vec<&str> = Vec::new();
@@ -814,18 +1027,24 @@ fn rewrite(
     let mut memory_section: Option<Vec<u8>> = None;
     let mut import_section: Option<Vec<u8>> = None;
 
-    let memory_limits = |reader: &mut Reader, memories: &mut u32, max_out: &mut u64| -> R<Vec<u8>> {
+    let memory_limits = |reader: &mut Reader, memories: &mut u32, max_out: &mut u64, fixed_p: u64| -> R<Vec<u8>> {
         *memories += 1;
         if *memories > 1 {
             return rej("multi_memory");
         }
         let lim = read_limits(reader, false)?;
-        if u64::from(lim.min) > clamp_pages {
-            return rej("memory_limit");
-        }
-        let max_pages = match lim.max {
-            None => clamp_pages,
-            Some(m) => u64::from(m).min(clamp_pages),
+        let max_pages = match clamp_pages {
+            None => u64::from(lim.max.ok_or_else(|| Rejected("memory_max_required".into()))?),
+            Some(cp) => {
+                let room = cp.checked_sub(fixed_p).ok_or_else(|| Rejected("memory_limit".into()))?;
+                if u64::from(lim.min) > room {
+                    return rej("memory_limit");
+                }
+                match lim.max {
+                    None => room,
+                    Some(m) => u64::from(m).min(room),
+                }
+            }
         };
         *max_out = max_pages * 65_536;
         let mut out = Vec::new();
@@ -867,6 +1086,9 @@ fn rewrite(
                     let mut has_v128 = false;
                     for _ in 0..params {
                         let t = read_val_type(&mut s)?;
+                        if opts.forbid_floats && (t == 0x7d || t == 0x7c) {
+                            return rej("float_forbidden");
+                        }
                         if t == VAL_V128 {
                             has_v128 = true;
                         }
@@ -877,6 +1099,9 @@ fn rewrite(
                     let mut rt = Vec::new();
                     for _ in 0..results {
                         let t = read_val_type(&mut s)?;
+                        if opts.forbid_floats && (t == 0x7d || t == 0x7c) {
+                            return rej("float_forbidden");
+                        }
                         if t == VAL_V128 {
                             has_v128 = true;
                         }
@@ -902,11 +1127,17 @@ fn rewrite(
                     let module = s.name()?;
                     let field = s.name()?;
                     let kind = s.byte()?;
+                    if kind == 3 && opts.forbid_floats {
+                        let gt = read_val_type(&mut s)?;
+                        if gt == 0x7d || gt == 0x7c {
+                            return rej("float_forbidden");
+                        }
+                    }
                     if kind == 4 {
                         return rej("tag_import_forbidden");
                     }
                     if side && module == "env" && kind == 0x02 && field == "memory" {
-                        memory_limits(&mut s, &mut memories, &mut memory_max_bytes_out)?;
+                        memory_limits(&mut s, &mut memories, &mut memory_max_bytes_out, fixed_pages)?;
                         if let Some(ref mut v) = rewritten {
                             v.extend_from_slice(&body[import_start..s.pos]);
                         }
@@ -924,21 +1155,31 @@ fn rewrite(
                         continue;
                     }
                     if side && (module == "env" || module == "GOT.mem" || module == "GOT.func") && kind == 0x03 {
-                        read_val_type(&mut s)?;
-                        s.byte()?;
+                        let gt = read_val_type(&mut s)?;
+                        let gm = s.byte()?;
+                        global_types.push((gt, gm));
                         imported_globals += 1;
                         if let Some(ref mut v) = rewritten {
                             v.extend_from_slice(&body[import_start..s.pos]);
                         }
                         continue;
                     }
-                    let allowed_chronolog = module == "chronolog" && kind == 0 && ALLOWED_CHRONOLOG_IMPORTS.contains(&field);
-                    let allowed_wasi = module == "wasi_snapshot_preview1" && kind == 0;
-                    let allowed_ext = module == "wasi_ext" && kind == 0;
+                    let allowed_chronolog = opts.words.is_none() && module == "chronolog" && kind == 0 && ALLOWED_CHRONOLOG_IMPORTS.contains(&field);
+                    let allowed_wasi = opts.allow_wasi_imports && module == "wasi_snapshot_preview1" && kind == 0;
+                    let allowed_ext = opts.allow_proc_imports && module == "wasi_ext" && kind == 0;
                     let allowed_dl = linking != LinkingMode::None && module == "env" && kind == 0 && dl_function_arity(field).is_some();
                     let allowed_side = side && module == "env" && kind == 0;
-                    let allowed_proc = module == "chronolog_proc" && kind == 0 && ALLOWED_PROC_IMPORTS.contains(&field);
-                    if !allowed_chronolog && !allowed_wasi && !allowed_proc && !allowed_ext && !allowed_dl && !allowed_side {
+                    let word_sig = opts.words.as_ref().filter(|w| w.module == module && kind == 0)
+                        .and_then(|w| w.functions.iter().find(|(n, _, _)| n == field));
+                    let allowed_proc = opts.allow_proc_imports && module == "chronolog_proc" && kind == 0
+                        && (ALLOWED_PROC_IMPORTS.contains(&field) || (opts.allow_http_wait && field == "await_http"));
+                    if opts.interpreter_instructions.is_some() && kind == 0x02 {
+                        memory_limits(&mut s, &mut memories, &mut memory_max_bytes_out, fixed_pages)?;
+                        continue;
+                    }
+                    if !allowed_chronolog && !allowed_wasi && !allowed_proc && !allowed_ext && !allowed_dl && !allowed_side
+                        && word_sig.is_none() && !(opts.interpreter_instructions.is_some() && kind == 0)
+                    {
                         return Err(Rejected(format!("import_forbidden:{module}.{field}")));
                     }
                     let ty = s.u32()? as usize;
@@ -956,6 +1197,13 @@ fn rewrite(
                             }
                             _ => false,
                         };
+                        if !ok {
+                            return Err(Rejected(format!("import_signature:{module}.{field}")));
+                        }
+                    }
+                    if let Some((_, expected_params, expected_results)) = word_sig {
+                        let ok = type_param_bytes.get(ty).is_some_and(|p| *p == expected_params.as_slice())
+                            && type_results.get(ty).is_some_and(|r| r == expected_results);
                         if !ok {
                             return Err(Rejected(format!("import_signature:{module}.{field}")));
                         }
@@ -1004,30 +1252,53 @@ fn rewrite(
             }
             5 => {
                 let n = s.u32()?;
-                if memories + n > 1 {
+                if memories + n > 1 && !fixed_memories {
                     return rej("multi_memory");
                 }
-                for _ in 0..n {
-                    let limits = memory_limits(&mut s, &mut memories, &mut memory_max_bytes_out)?;
-                    let mut sec = Vec::new();
-                    encode_u32(&mut sec, 1);
-                    sec.extend_from_slice(&limits);
-                    memory_section = Some(sec);
+                if n > 1 {
+                    let mut ahead = Reader::new(body);
+                    ahead.u32()?;
+                    read_limits(&mut ahead, false)?;
+                    for _ in 1..n {
+                        let lim = read_limits(&mut ahead, false)?;
+                        if lim.max != Some(lim.min) {
+                            return rej("multi_memory_size");
+                        }
+                        fixed_pages += u64::from(lim.min);
+                    }
+                }
+                if n > 0 {
+                    let limits = memory_limits(&mut s, &mut memories, &mut memory_max_bytes_out, fixed_pages)?;
+                    if clamp_pages.is_some() {
+                        let mut sec = Vec::new();
+                        encode_u32(&mut sec, n);
+                        sec.extend_from_slice(&limits);
+                        sec.extend_from_slice(&body[s.pos..]);
+                        memory_section = Some(sec);
+                    }
                 }
             }
             6 => {
                 let n = s.u32()?;
                 for _ in 0..n {
-                    read_val_type(&mut s)?;
-                    s.byte()?;
-                    skip_const_expr(&mut s)?;
+                    let gt = read_val_type(&mut s)?;
+                    if opts.forbid_floats && (gt == 0x7d || gt == 0x7c) {
+                        return rej("float_forbidden");
+                    }
+                    let gm = s.byte()?;
+                    global_types.push((gt, gm));
+                    skip_const_expr_opts(&mut s, opts.forbid_floats)?;
                 }
                 defined_globals = n;
             }
             7 => {
                 let n = s.u32()?;
                 for _ in 0..n {
-                    export_names.push(s.name()?);
+                    let name = s.name()?;
+                    if restarts && name.starts_with(STATE_GLOBAL) {
+                        return rej("reserved_export");
+                    }
+                    export_names.push(name);
                     let kind = s.byte()?;
                     if kind == 4 {
                         return rej("tag_export_forbidden");
@@ -1042,7 +1313,12 @@ fn rewrite(
                     }
                 }
             }
-            8 => return rej("start_function"),
+            8 => {
+                if opts.interpreter_instructions.is_none() {
+                    return rej("start_function");
+                }
+                let _ = s.u32()?;
+            }
             10 => {
                 let n = s.u32()?;
                 let mut bodies = Vec::new();
@@ -1065,6 +1341,12 @@ fn rewrite(
     if has_tag_section {
         return rej("exceptions");
     }
+    if opts.interpreter_instructions.is_some() {
+        let kept: Vec<u8> = global_types.iter().filter(|&&(_, m)| m == 1).map(|&(t, _)| t).collect();
+        if kept.len() != 1 || kept[0] != 0x7f {
+            return rej("interpreter_state");
+        }
+    }
     if export_names
         .iter()
         .any(|n| *n == WASM_FUEL_GLOBAL_EXPORT || *n == WASM_DEPTH_GLOBAL_EXPORT || *n == WASM_GROW_REFUSED_GLOBAL_EXPORT)
@@ -1081,12 +1363,17 @@ fn rewrite(
     let grow_global = fuel_global + 2;
     // A library has the turn's end for itself, behind its own globals
     let turn_end = if side { imported_globals + 3 + defined_globals } else { grow_global + 1 };
-    let mut new_globals: Vec<[u8; 5]> = Vec::new();
+    let mut new_globals: Vec<Vec<u8>> = Vec::new();
     if !side {
-        new_globals.extend([[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]);
+        let mut fuel_init = alloc::vec![0x7e, 0x01, 0x42];
+        encode_s64(&mut fuel_init, opts.interpreter_instructions.unwrap_or(0));
+        fuel_init.push(0x0b);
+        new_globals.push(fuel_init);
+        new_globals.push(alloc::vec![0x7f, 0x01, 0x41, 0x00, 0x0b]);
+        new_globals.push(alloc::vec![0x7f, 0x01, 0x41, 0x00, 0x0b]);
     }
     if asks.is_some() {
-        new_globals.push([0x7e, 0x01, 0x42, 0x7f, 0x0b]);
+        new_globals.push(alloc::vec![0x7e, 0x01, 0x42, 0x7f, 0x0b]);
     }
     let export_entry = |name: &str, kind: u8, index: u32| -> Vec<u8> {
         let mut e = Vec::new();
@@ -1103,6 +1390,17 @@ fn rewrite(
             export_entry(WASM_DEPTH_GLOBAL_EXPORT, 3, depth_global),
             export_entry(WASM_GROW_REFUSED_GLOBAL_EXPORT, 3, grow_global),
         ]);
+        if restarts {
+            for (i, &(t, m)) in global_types.iter().enumerate() {
+                if m == 0 {
+                    continue;
+                }
+                if t == VAL_V128 || is_ref(t) {
+                    return rej("global_state");
+                }
+                new_exports.push(export_entry(&format!("{STATE_GLOBAL}{i}"), 3, i as u32));
+            }
+        }
     }
 
     let mut extra_types: Vec<Vec<u8>> = Vec::new();
@@ -1270,11 +1568,34 @@ fn rewrite(
         }
         if id == 10 {
             if let Some(bodies) = &code_bodies {
+                let walk_types: Vec<crate::body_walk::FuncSig> = if opts.tight {
+                    type_param_bytes.iter().zip(&type_results).map(|(p, r)| crate::body_walk::FuncSig {
+                        params: p.to_vec(),
+                        results: r.clone(),
+                    }).collect()
+                } else {
+                    Vec::new()
+                };
+                let walk_globals: Vec<u8> = if opts.tight {
+                    global_types.iter().map(|&(t, _)| t).collect()
+                } else {
+                    Vec::new()
+                };
+                let walk_mod = crate::body_walk::WalkModule {
+                    types: &walk_types,
+                    functions: &func_types,
+                    globals: &walk_globals,
+                };
                 let mut content = Vec::with_capacity(body.len() * 2);
                 encode_u32(&mut content, bodies.len() as u32);
                 for (i, fn_body) in bodies.iter().enumerate() {
                     let ty = func_types[imported_funcs as usize + i] as usize;
                     let Some(&params) = type_param_counts.get(ty) else { return rej("type_index") };
+                    let analysis = if opts.tight {
+                        crate::body_walk::walk_body(&walk_mod, &walk_types[ty], fn_body, |_| false, Asks::default(), None).ok()
+                    } else {
+                        None
+                    };
                     let instrumented = instrument_function_body(
                         fn_body,
                         params,
@@ -1283,11 +1604,16 @@ fn rewrite(
                             depth_global,
                             grow_global,
                             memory_max_pages: (memory_max_bytes_out / 65_536) as i64,
+                            max_call_depth: opts.max_call_depth,
+                            forbid_floats: opts.forbid_floats,
+                            fixed_memories,
+                            restarts,
                             result_block_type: &block_types[i],
                             parameter_weight: type_param_weights[ty],
                             global_shift_from: side.then_some(imported_globals),
                             asks: asks.and_then(|asks| asks.get(i)).copied().unwrap_or_default(),
                             ask: &ask,
+                            analysis: analysis.as_ref(),
                         },
                     )?;
                     encode_u32(&mut content, instrumented.len() as u32);
@@ -1300,7 +1626,7 @@ fn rewrite(
         emit(&mut out, id, &[body]);
     }
     emit_missing_before(&mut out, 11, &mut import_done, &mut table_done, &mut global_done, &mut export_done);
-    Ok(Metered { bytes: out, max_memory_bytes: memory_max_bytes_out })
+    Ok(Metered { bytes: out, max_memory_bytes: memory_max_bytes_out + fixed_pages * 65_536 })
 }
 
 /// `WebAssembly.validate` restricted to the features the rewriter admits. Modules that use any

@@ -261,11 +261,15 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       // The Raft/Malachite step reactor: read and compiled only by createWasiProtocolEngine.
       { src: 'packages/materializer/wasm/engine.wasm', dest: 'wasm/engine.wasm' },
       { src: 'packages/materializer/wasm/quickjs.wasm', dest: 'wasm/quickjs.wasm' },
+      { src: 'packages/materializer/assets/wasm-passes.wasm', dest: 'assets/wasm-passes.wasm' },
+      { src: 'packages/materializer/assets/wasm-native-checker-metered.wasm', dest: 'assets/wasm-native-checker-metered.wasm' },
     ],
     extraExports: {
       './reducer-env': { types: './reducer-env.d.ts' },
       './engine.wasm': './wasm/engine.wasm',
       './quickjs.wasm': './wasm/quickjs.wasm',
+      './wasm-passes.wasm': './assets/wasm-passes.wasm',
+      './wasm-native-checker-metered.wasm': './assets/wasm-native-checker-metered.wasm',
     },
     extraInputs: ['protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml', 'tools/lib/cargo-notices.ts'],
     async extraNotices(root) {

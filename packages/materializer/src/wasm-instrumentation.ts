@@ -4,6 +4,7 @@ import { HostFaultError } from './sandbox-errors.js'
 import { callParams } from './wasm-call-types.js'
 import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, opFuel, simdOpInfo, VAL_V128, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
+import { rustMeterWasmModule } from './wasm-passes.js'
 
 export * from './wasm-reader.js'
 export { WASM_RULES_VERSION } from './wasm-rules.js'
@@ -680,7 +681,26 @@ const policyOf = ({ forbidFloats, fixedMemories, words, interpreter }: Instrumen
     : { native: false, ...(forbidFloats === true ? { forbidFloats } : {}), ...(fixedMemories === true ? { fixedMemories } : {}), ...(restarts ? { restarts } : {}) }
 }
 
+const usesRustMeter = (_options: InstrumentWasmOptions, analyse?: AnalyseBody): boolean =>
+  analyse === undefined
+
+const rejectRustMeter = (reason: string): never => { throw new WasmModuleRejectedError(reason) }
+
+function checkEngineMultiMemory(bytes: Uint8Array, options: InstrumentWasmOptions): void {
+  if (options.fixedMemories === true && !WebAssembly.validate(bytes as Uint8Array<ArrayBuffer>)
+      && !engineRunsSeveralMemories() && declaresSeveralMemories(bytes)) {
+    throw new HostFaultError('wasm: this engine runs modules with one memory only')
+  }
+}
+
 export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): { readonly maxMemoryBytes: number } {
+  if (usesRustMeter(options)) {
+    const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
+    if (clampPages !== null && (!Number.isSafeInteger(clampPages) || clampPages < 0)) throw new Error('WASM_MEMORY_MAX_INVALID')
+    checkEngineMultiMemory(bytes, options)
+    const { maxMemoryBytes } = rustMeterWasmModule(bytes, { ...options, validateOnly: true }, rejectRustMeter)
+    return { maxMemoryBytes }
+  }
   const policy = policyOf(options)
   return rewriteWasm(bytes, options, policy, 'validate-only')
 }
@@ -690,6 +710,12 @@ export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOpt
  * by the outcome, the memory, or the counters, whether it returns, traps or runs out of fuel (`tightenWasmModule`).
  */
 export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}, analyse?: AnalyseBody): InstrumentedWasm {
+  if (usesRustMeter(options, analyse)) {
+    const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
+    if (clampPages !== null && (!Number.isSafeInteger(clampPages) || clampPages < 0)) throw new Error('WASM_MEMORY_MAX_INVALID')
+    checkEngineMultiMemory(bytes, options)
+    return rustMeterWasmModule(bytes, options, rejectRustMeter)
+  }
   const policy = policyOf(options)
   const result = rewriteWasm(bytes, options, policy, 'rewrite', analyse)
   if (policy.forbidFloats) rewriteWasm(result.bytes, options, policy, 'validate-output')

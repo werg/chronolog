@@ -57,7 +57,8 @@
     "./kept-code.wasm": "./wasm/kept-code.wasm",
     "./run-axioms": "./src/run-axioms.ts",
     "./run-axioms.wasm": "./wasm/run-axioms.wasm",
-    "./wasm-native-checker-metered.wasm": "./wasm/wasm-native-checker-metered.wasm"
+    "./wasm-native-checker-metered.wasm": "./wasm/wasm-native-checker-metered.wasm",
+    "./wasm-passes.wasm": "./wasm/wasm-passes.wasm"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",

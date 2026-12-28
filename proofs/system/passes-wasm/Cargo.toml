@@ -1,0 +1,11 @@
+[package]
+name = "chronolog-wasm-passes"
+version = "0.1.0"
+edition = "2021"
+description = "Chronolog's WebAssembly preparation and scheduling passes as a zero-import Wasm module"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../core", default-features = false }

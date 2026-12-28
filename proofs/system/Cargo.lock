@@ -61,6 +61,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-wasm-passes"
+version = "0.1.0"
+dependencies = [
+ "chronolog-wasi-proof-core",
+]
+
+[[package]]
 name = "chronolog-zk"
 version = "0.1.0"
 dependencies = [

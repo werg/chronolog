@@ -38,6 +38,7 @@
     "./sqlite-driver": "./src/sqlite-driver.ts",
     "./engine.wasm": "./wasm/engine.wasm",
     "./quickjs.wasm": "./wasm/quickjs.wasm",
+    "./wasm-passes.wasm": "./assets/wasm-passes.wasm",
     "./reducer-env": "./reducer-env.d.ts"
   },
   "dependencies": {

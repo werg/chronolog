@@ -100,6 +100,15 @@ export const WASM_ARTIFACTS: readonly WasmArtifact[] = [
     cargoLock: 'proofs/wasm-native/checker/Cargo.lock',
     target: 'wasm32-unknown-unknown',
   },
+  {
+    id: 'wasm-passes.wasm',
+    workspacePath: 'packages/materializer/assets/wasm-passes.wasm',
+    tarballPath: 'wasm/wasm-passes.wasm',
+    exportPath: './wasm-passes.wasm',
+    cargoManifest: 'proofs/system/Cargo.toml',
+    cargoLock: 'proofs/system/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
 ]
 
 /** What the two proof checkers in `@chronolog/ui` are built of. */
