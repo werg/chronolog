@@ -202,3 +202,6 @@ export class WasmContinuationPagesMissingError extends MissingDependencyError {
     return typeof value === 'object' && value !== null && PAGES_MISSING_BRAND in value
   }
 }
+
+/** A checkpoint that no run made: the step is refused with `wasi:invalid_checkpoint`. */
+export class InvalidCheckpointError extends Error {}

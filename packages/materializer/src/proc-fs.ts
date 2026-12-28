@@ -114,7 +114,7 @@ export class ProcFs<F extends FileDescription> {
     if (at.what === 'cwd') return its.cwd.name ?? its.cwd.path
     if (at.what !== 'descriptor') return `/proc/${pid}/ns/${this.#says(at)!}`
     const file = its.files.get(at.number!)
-    if (file !== undefined && file.detached !== true && (file.kind === 'file' || file.kind === 'dir' || file.kind === 'preopen')) return file.name ?? file.path
+    if (file !== undefined && file.detached !== true && (file.kind === 'file' || file.kind === 'dir' || file.kind === 'preopen' || (file.kind === 'place' && file.of !== 'symlink'))) return file.name ?? file.path
     // One's own that no path leads to is had again by its number
     return pid === table.pid ? `/dev/fd/${at.number!}` : `/proc/${pid}/fd/${this.#says(at)!}`
   }

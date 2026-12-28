@@ -43,6 +43,7 @@ const CALLS = `
   (import "wasi_ext" "sock_accept" (func $sock_accept (param i32 i32 i32) (result i32)))
   (import "wasi_ext" "sock_send_fds" (func $sock_send_fds (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "sock_recv_fds" (func $sock_recv_fds (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "path_hold" (func $path_hold (param i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "path_chmod" (func $path_chmod (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_create_directory" (func $path_mkdir (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_remove_directory" (func $path_rmdir (param i32 i32 i32) (result i32)))
@@ -170,7 +171,8 @@ const FUNCTIONS = `
  * A program whose `_start` is `body`, in which 'text' stands for its address and its length. `$num` prints a number, `$show` what a read of a
  * descriptor gives, `$until` all that it gives up to a character, `$open` answers a descriptor or an errno below 0.
  */
-export function program(body: string, extra = '', imports = ''): Uint8Array {
+export const program = (body: string, extra = '', imports = ''): Uint8Array => wat(programText(body, extra, imports))
+export function programText(body: string, extra = '', imports = ''): string {
   const data: string[] = []
   let at = 8192
   const texts = (code: string): string => code.replace(/'([^']*)'/gu, (_, chars: string) => {
@@ -180,8 +182,8 @@ export function program(body: string, extra = '', imports = ''): Uint8Array {
     return `(i32.const ${from}) (i32.const ${chars.length})`
   })
   const main = texts(body), functions = texts(FUNCTIONS), more = texts(extra)
-  return wat(`(module ${CALLS} ${imports} (memory (export "memory") 2) ${data.join('\n')} ${more} ${functions}
-    (func (export "_start") (local $pid i32) (local $m i32) (local $s i32) (local $n i32) ${main}))`)
+  return `(module ${CALLS} ${imports} (memory (export "memory") 2) ${data.join('\n')} ${more} ${functions}
+    (func (export "_start") (local $pid i32) (local $m i32) (local $s i32) (local $n i32) ${main}))`
 }
 
 export const fork = (does: string) => `(if (i32.eqz (local.tee $pid (call $dofork))) (then ${does} (call $quit (i32.const 0))))`
@@ -222,8 +224,8 @@ export async function steps(step: Step, quantumFuel: number, cold = false): Prom
 }
 
 /** What the program prints, which exits with 0: in a one-shot run, in a job in one step and in many, and on devices that have only the checkpoints. */
-export async function prints(body: string, quantumFuel = 100, packages?: Packages, extra = ''): Promise<string> {
-  const bytes = program(body, extra), once = await oneShot(bytes, undefined, packages), step = await job(bytes, packages)
+export async function prints(body: string, quantumFuel = 100, packages?: Packages, extra = '', imports = ''): Promise<string> {
+  const bytes = program(body, extra, imports), once = await oneShot(bytes, undefined, packages), step = await job(bytes, packages)
   expect(once).toMatchObject({ exitCode: 0 })
   const whole = await steps(step, 100_000_000), kept = await steps(step, quantumFuel), loaded = await steps(step, quantumFuel, true)
   for (const outputs of [whole, kept]) expect(outputs.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: once.stdout })

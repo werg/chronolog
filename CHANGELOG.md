@@ -44,6 +44,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **`/proc` is a program's own job** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#proc)), with Linux's names and texts: each process's `status`, `cmdline`, `fd`, `exe`, `maps` and more, and `meminfo`, `cpuinfo`, `uptime`, `sys/…` of the
   job. **Breaking:** what `/proc/<number>` had of the OS's processes is in `/sys/procs/<number>`, and `/proc/self/info.json` is `/sys/info.json`.
 - A long-running program's new descriptor gets the lowest free number, as in a one-shot run: `close(0)` and `open` give 0.
+- A checkpoint with impossible sockets, terminals, watches or epolls is refused (`wasi:invalid_checkpoint`), where its step ended with an error of the runtime.
+- **A connection can break off**: a last close with something unread, or after `sock_shutdown(fd, 4)`, is `CONNRESET` for the other side, as on Linux. It was the end of what is sent, so a cut answer looked whole.
+- **Reads and writes at a position are Linux's in every kind of run**: `/dev/null` and its like take them (they were `BADF`), and a pipe is `SPIPE` in a one-shot run too.
+- **`path_hold` is Linux's `O_PATH`** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#holding-a-place)): a descriptor for a file, directory or link that is not opened, from which paths go on.
 
 ### On-log modules
 

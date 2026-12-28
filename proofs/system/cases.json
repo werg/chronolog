@@ -19966,7 +19966,7 @@
    "answers": [],
    "users": []
   },
-  "run": "afb9a7885a96abcde28a37e2e918aeced04abd76742e1d1b5c84e7a9db30ce5b",
+  "run": "3b2073237f0889c4353951cfd422713c9cb7fda23eb2170635f4beeb1b6d60a2",
   "leaves": [
    "d16732e09c867a893674ae832cf7259c42146abadeea45a01b53c666a1673b06",
    "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
@@ -19977,7 +19977,7 @@
    "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
    "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
    "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
-   "c75112ed77ec971f11acf747c8df8c02de6a5a1beed09b395eeee2a24a56c698",
+   "c85430068af1d6ea3b2f98d92ae597bee0955c52ad8b827ff66e8394a71c76b6",
    "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
    "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
    "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
@@ -19985,9 +19985,9 @@
    "143e1c5d810531feb3444529ec08e429cb6fdbbd566d8606e833ffce20762727",
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
-  "hidden": "b521e3ffad72d5871890bb8071a496b4523f40efbb609e7e1270e11ae71f89a1",
+  "hidden": "037c1d66d8b38fa48d13001728f82763a7c288a30db1241ca0d834ef31f430c9",
   "output": {
-   "stdout": "{\"error\":\"chronolog:invalid_request\"}\n{\"error\":\"chronolog:invalid_request\"}\n{\"error\":\"chronolog:unknown_call\"}\n{\"error\":\"chronolog:unavailable\"}\n{\"error\":\"db:invalid_topic\"}\n!08\n!08\n!08\n"
+   "stdout": "{\"error\":\"chronolog:invalid_request\"}\n{\"error\":\"chronolog:invalid_request\"}\n{\"error\":\"chronolog:unknown_call\"}\n{\"error\":\"chronolog:unavailable\"}\n{\"error\":\"db:invalid_topic\"}\n!08\n!08\n!70\n"
   }
  },
  {
@@ -20377,6 +20377,152 @@
   "hidden": "f4a52f8f3e6bb4b08aee82f77931835713ad7d0f70c19cb970855350d4bac8e0",
   "output": {
    "stdout": "35\ndgram\nbytes\n01\n35\ndgram\nbytes\n01\n"
+  }
+ },
+ {
+  "name": "positions",
+  "scenario": {
+   "module": "wat/positions.wasm",
+   "args": [
+    "positions"
+   ],
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/positions.wasm",
+   "args": [
+    "positions"
+   ],
+   "env": {},
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-7c8e6c8a1e49e448b0c4e6f1146f6a6815e2c6787a690c39d45109a530ce2e10",
+     "bin": "positions",
+     "module": "wat/positions.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "run": "11edeacc554c410d9c0c2056e2b188578c7cfba2e6391f0a47bfdab8ade6575f",
+  "leaves": [
+   "f29cc01e8f81c8e948ef771b138389ef3a38c47584d2444656e7a924b97d19ed",
+   "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
+   "ca8d853fb85ae4cb071df672aab68e5de54bbedc905eb4c44dcc41025dbd7246",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "d1fdce8301a3bc8ba2016be9bf276307734ba31b6c552352fff21d92cf34091a",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "d4639bbb11c2659578976140fe64fde9200f2d2f99ae94bfb4ff87bc35b2151f",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "410b0279dd1cf6336439a05643c64bc5a18255e785f39490d1294e6d14ac03f9",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "32b04b4672ae4ac5b90995c6d04e8f9c128587170c4630e4d85f86328533c4d9",
+  "output": {
+   "stdout": "00:0 00:8\n00:8 00:8\n00:8 51:0\n00:8 00:8\n31:0 08:0\n70:0 70:0\n70:0 70:0\n08:0 08:0\n",
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "broken-connections",
+  "scenario": {
+   "module": "wat/broken-connections.wasm",
+   "args": [
+    "breaks"
+   ],
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/broken-connections.wasm",
+   "args": [
+    "breaks"
+   ],
+   "env": {},
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-2320703b93bf70ce68b4487d5408f8c6269a8b226496cad7001bef1148a00103",
+     "bin": "breaks",
+     "module": "wat/broken-connections.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "run": "9a550f2a87fa2cf8f9e4823daaad9610204fbb4d7f112877582f4b3c2089e2aa",
+  "leaves": [
+   "078c25f29575e3f17184f301092b914289a7786de66ebf40ad6e2c0f915730c3",
+   "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
+   "3b1b3d9480994b90aa89ccfb23b0b1ffffc3cbfee395230dc453335a0d0cd982",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "d1fdce8301a3bc8ba2016be9bf276307734ba31b6c552352fff21d92cf34091a",
+   "56b4386f511573f6edc1c41ee1932a7f11edc82177a554202aed5363a291d80f",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "3e82154521a39ea03b697e163e37ba549b734ace46791841d97a03fc544e4bb6",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "9ee25d2b1eb3b89b9d56a9e8d0163c9cdd62340bbe209c2da9f5b95809e97acc",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "45d59cbc98afd6431a741af55bb4286dc9c64b58b24604d24202c4ddda339e7e",
+  "output": {
+   "stdout": "helloE15 EOF / 15 64 / helloE15 EOF / 15 64 / helloEOF EOF / 0 64 / helloE15 EOF / 64 64 / helloEOF EOF / 64 64 / 0 0 15 0 helloEOF / 1 15 ",
+   "exitCode": 0
   }
  },
  {
@@ -22925,7 +23071,7 @@
    "args": [
     "tool",
     "ls",
-    "/sys",
+    "/sys/log",
     ";;",
     "cat",
     "/sys/log/topics.json",
@@ -22951,7 +23097,7 @@
    "args": [
     "tool",
     "ls",
-    "/sys",
+    "/sys/log",
     ";;",
     "cat",
     "/sys/log/topics.json",
@@ -23002,14 +23148,6 @@
      "answerJson": "{\"value\":[\"source\",\"db\",\"os/desktop\",\"os\",\"db/notes\"]}"
     },
     {
-     "key": "[\"db\",{\"arguments\":{},\"query\":\"schema\"}]",
-     "answerJson": "{\"value\":{\"dbRoot\":\"cas:sha256-6f8b32ee1c06e5aea3fff90edd1f9ee9f255c346f3862cc47b0015668cb636c7\",\"objects\":[{\"name\":\"t\",\"sql\":\" CREATE TABLE t(a, b) \"},{\"name\":\"_rls_t\",\"sql\":\"hidden\"},{\"name\":\"i\",\"sql\":\"CREATE INDEX i ON t(a);\"}],\"policies\":{},\"schemaVersion\":3,\"tables\":[{\"name\":\"t\"}]}}"
-    },
-    {
-     "key": "[\"db/notes\",{\"arguments\":{},\"query\":\"schema\"}]",
-     "answerJson": "{\"error\":\"not_found\"}"
-    },
-    {
      "key": "[\"os\",null]",
      "answerJson": "{\"value\":{\"apps\":[],\"n\":{}}}"
     },
@@ -23028,28 +23166,28 @@
    ],
    "users": []
   },
-  "run": "873413a2affb4dd4d8db3441ed30251aa3be3594cd0c4ecc242edca4d4a4f930",
+  "run": "061f8e32dc93254d6d03dc1c3a002098b5f13b9d65da751caa9d2677d9f3f5cc",
   "leaves": [
    "f464517c0e04577a6a8a4993067d14df17ce18221e9db4f08ae5b390b97848cb",
    "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
-   "6138914bd7320b1c36fb64a5e54e6504e487f067dc8a864c526b5e11eeeecbde",
+   "9f3b4120afaeae59f8d0e353ec402849af7c7c0ef5c6522521670044f18ecc53",
    "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
    "d1fdce8301a3bc8ba2016be9bf276307734ba31b6c552352fff21d92cf34091a",
    "1d01bbf4ac6091efa821d9e8a6499350e2afa3182b0be9c5f702b74bf44ca7c4",
    "c58bd11b65ace2f174ce8224aa3883cfdcca51744a48a155f7010a7ff508bbcd",
    "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
    "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
-   "5ba1c323bdc72b79989b78e7cc072f7582788e36a48e324ba42a3f256ee13aad",
+   "7dffd6add534faf248727540043453adaae24f8cccd8bc371452a2ba0e86233e",
    "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
    "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
-   "7f2267806d9660a6975ca56a02431d7362c4ae23dc2bda315c8a185bceddbf11",
+   "fa4e96ccd5a56289653d7204a2334ebb9a4850cf074f1f92fcb72d9f3d563684",
    "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
-   "9f15eeb6ee8709b506e7059832be9797c36325e679bf525c5c69cf253e26a5c7",
+   "09ce1a971af4a6a3abc397eae6001b0b4691e5bd1608a7199c63f615ed57692f",
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
-  "hidden": "58a8d8192f81b419474099a457d01d211ed0e6ea9372c078f981a402b5395ac4",
+  "hidden": "b49eb86275a5ac853cc387862dd7b42906953a18487572b47a19c388263d0e76",
   "output": {
-   "stdout": "d      0 1765584000000 cas\n-    122 1765584000000 info.json\nd      0 1765584000000 log\nd      0 1765584000000 procs\nd      0 1765584000000 topics\n[\n  \"db\",\n  \"db/notes\",\n  \"os\",\n  \"os/desktop\",\n  \"source\"\n]\n{\n  \"apps\": [],\n  \"n\": {}\n}\n\"up\"\nd      0 1765584000000 db\n-      5 1765584000000 db.json\nd      0 1765584000000 os\n-     28 1765584000000 os.json\nd      0 1765584000000 source\n-      5 1765584000000 source.json\n-      0 1765584000000 ctl\nd      0 1765584000000 desktop\n-      5 1765584000000 desktop.json\n-     28 1765584000000 state.json\n/sys/topics/no.json: No such file or directory (os error 44)\n"
+   "stdout": "-     61 1765584000000 topics.json\n[\n  \"db\",\n  \"db/notes\",\n  \"os\",\n  \"os/desktop\",\n  \"source\"\n]\n{\n  \"apps\": [],\n  \"n\": {}\n}\n\"up\"\nd      0 1765584000000 db\n-      5 1765584000000 db.json\nd      0 1765584000000 os\n-     28 1765584000000 os.json\nd      0 1765584000000 source\n-      5 1765584000000 source.json\n-      0 1765584000000 ctl\nd      0 1765584000000 desktop\n-      5 1765584000000 desktop.json\n-     28 1765584000000 state.json\n/sys/topics/no.json: No such file or directory (os error 44)\n"
   }
  },
  {
@@ -24493,7 +24631,7 @@
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
   "hidden": "cf814126308ce4cfbf9c5b039ef227ce16aac7c24d986c81a1543426691f7947",
-  "refused": "the log as files (/proc)"
+  "refused": "the log as files (/sys/procs)"
  },
  {
   "name": "job-devices",

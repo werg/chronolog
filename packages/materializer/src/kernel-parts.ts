@@ -41,6 +41,8 @@ export interface Side {
   readonly room?: boolean
   readonly ended?: boolean
   readonly closed?: boolean
+  /** The other side broke the connection off, and nobody was told yet. */
+  readonly broken?: boolean
   /** The last events at its pipe: numbers that `ring` gave. */
   readonly rang: { readonly came: number; readonly room: number; readonly shut: number }
 }
@@ -196,10 +198,10 @@ export class KernelParts {
     const { asked } = this.#look(epoll), { buffer, byteOffset } = this.#input(asked.length * 40)
     const words = new Uint32Array(buffer, byteOffset, asked.length * 10), numbers = new Float64Array(buffer, byteOffset, asked.length * 5)
     asked.forEach((description, n) => {
-      const { kind, filled, room, ended, closed, rang } = side(description)
+      const { kind, filled, room, ended, closed, broken, rang } = side(description)
       words[10 * n] = description
       words[10 * n + 1] = kind
-      words[10 * n + 2] = Number(filled ?? 0) | Number(room ?? 0) << 1 | Number(ended ?? 0) << 2 | Number(closed ?? 0) << 3
+      words[10 * n + 2] = Number(filled ?? 0) | Number(room ?? 0) << 1 | Number(ended ?? 0) << 2 | Number(closed ?? 0) << 3 | Number(broken ?? 0) << 4
       numbers[5 * n + 2] = rang.came
       numbers[5 * n + 3] = rang.room
       numbers[5 * n + 4] = rang.shut

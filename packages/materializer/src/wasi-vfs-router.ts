@@ -46,8 +46,9 @@ export const MODE_TYPE = 0o170000, MODE_FIFO = 0o010000
 export const isFifo = (entry: { readonly kind: string; readonly mode?: number | null } | null | undefined): boolean =>
   entry?.kind === 'file' && ((entry.mode ?? 0) & MODE_TYPE) === MODE_FIFO
 
+export type FileKind = 'file' | 'dir' | 'symlink' | 'device'
 /** Map a POSIX/Chronolog entry kind to its WASI `filetype` byte. Preview 1 has none for a FIFO. */
-export function wasiFileType(kind: 'file' | 'dir' | 'symlink' | 'device', mode?: number): number {
+export function wasiFileType(kind: FileKind, mode?: number): number {
   if (isFifo({ kind, ...(mode === undefined ? {} : { mode }) })) return FILETYPE_UNKNOWN
   return kind === 'device' ? FILETYPE_CHARACTER_DEVICE
     : kind === 'dir' ? FILETYPE_DIRECTORY
@@ -201,22 +202,31 @@ export function chronologFileContent(node: ChronologFsStat): Uint8Array | Stored
 
 /** The descriptor by which a program's libc reaches every absolute path. */
 const ROOT_FD = 3, ROOT = { path: '/' }
-interface Opened { readonly kind: string; readonly path: string }
+interface Opened { readonly kind: string; readonly path: string; readonly of?: FileKind }
+/** Whether paths are looked up from this one: a directory that is open, or that `path_hold` holds. */
+export const isDirectory = (file: Opened | undefined): boolean => file?.kind === 'dir' || (file?.kind === 'place' && file.of === 'dir')
 /**
  * Whether `fd` is the root directory to a libc that looks for it: also where the program closed the number or put a file or a
  * pipe there. It doesn't know that its libc holds one, and the next `open`, its own or a child's, would find no path at all.
  */
 export const isRoot = (files: ReadonlyMap<number, Opened>, fd: number): boolean => {
-  const kind = files.get(fd)?.kind
-  return kind === 'preopen' || (fd === ROOT_FD && kind !== 'dir')
+  const file = files.get(fd)
+  return file?.kind === 'preopen' || (fd === ROOT_FD && !isDirectory(file))
 }
 /** A directory that a process holds without a descriptor: a rename moves it, and once it was removed (`detached`) nothing is found from it. */
 export interface Directory { path: string; /** The name by which the process came there, where its view has it elsewhere. */ name?: string; detached?: true }
+type Held = (Opened & { readonly name?: string; readonly detached?: boolean }) | undefined
+/** What `path_readlink` without a path reads by what `path_hold` holds: a link, and all else is `NOENT`. */
+export const heldLink = (file: Held, pathLen: number): string | number | undefined =>
+  pathLen !== 0 || file?.kind !== 'place' ? undefined : file.of === 'symlink' && file.detached !== true ? file.path : 44
+/** Where a descriptor's own name leads when it is opened, or the errno: what is only held is opened by its path. Undefined where the description is shared. */
+export const heldPath = (file: Held): string | number | undefined =>
+  file?.kind !== 'place' ? undefined : file.of === 'symlink' ? 32 : file.detached === true ? 44 : file.name ?? file.path
 /** In place of a descriptor: the directory of the process, as on Linux. */
 export const AT_FDCWD = -100
 /** The directory that a path begins from in a call with `fd`: `cwd` is that of the process. */
 export const baseDirectory = (files: ReadonlyMap<number, Opened & { readonly detached?: boolean }>, fd: number, cwd?: Directory): { readonly path: string; readonly name?: string; readonly detached?: boolean } | undefined =>
-  fd === AT_FDCWD ? cwd : isRoot(files, fd) ? ROOT : files.get(fd)?.kind === 'dir' ? files.get(fd) : undefined
+  fd === AT_FDCWD ? cwd : isRoot(files, fd) ? ROOT : isDirectory(files.get(fd)) ? files.get(fd) : undefined
 
 const ALL_RIGHTS = 0x1fff_ffffn, RIGHT_FD_READ = 0x2n, RIGHT_FD_WRITE = 0x40n
 /** Whether `path_open` with these rights opens to read (`opensToWrite`): then it counts as read. */
@@ -225,10 +235,10 @@ export const opensToRead = (rights: bigint): boolean => rights === 0n || (rights
 export const opensToWrite = (rights: bigint): boolean => rights === 0n || (rights & RIGHT_FD_WRITE) !== 0n
 /** The rights `fd_fdstat_get` tells of: every one, but a file opened to read has not the one to write, nor the other way round. */
 export const descriptorRights = (entry: { readonly kind: string; readonly writable: boolean; readonly writeOnly?: true }): bigint =>
-  entry.kind !== 'file' ? ALL_RIGHTS : ALL_RIGHTS & ~(entry.writable ? 0n : RIGHT_FD_WRITE) & ~(entry.writeOnly ? RIGHT_FD_READ : 0n)
+  entry.kind === 'place' ? 0n : entry.kind !== 'file' ? ALL_RIGHTS : ALL_RIGHTS & ~(entry.writable ? 0n : RIGHT_FD_WRITE) & ~(entry.writeOnly ? RIGHT_FD_READ : 0n)
 /** The rights that what is opened from `fd` may have: those of a file that lies on the root directory's number say nothing about other files. */
 export const openingRights = (files: ReadonlyMap<number, Opened & Parameters<typeof descriptorRights>[0]>, fd: number): bigint =>
-  isRoot(files, fd) ? ALL_RIGHTS : descriptorRights(files.get(fd)!)
+  isRoot(files, fd) || files.get(fd)!.kind === 'place' ? ALL_RIGHTS : descriptorRights(files.get(fd)!)
 
 /**
  * Shared `path_open` semantics for the unified Chronolog virtual mounts (`/src`, `/db`, `/www`,

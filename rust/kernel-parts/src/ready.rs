@@ -46,7 +46,8 @@ pub enum Kind {
     Reader,
     /// The end that writes. `room`: `PIPE_BUF` bytes would not wait; `closed`: nobody can read any more.
     Writer,
-    /// A stream socket. `ended`: nothing more comes, by its own `shutdown` or the other's; `closed`: nothing more goes out, either.
+    /// A stream socket. `ended`: nothing more comes, by its own `shutdown` or the other's; `closed`: nothing more goes out, either; `broken`: the other
+    /// side broke the connection off, and nobody was told yet.
     Stream,
     /// An eventfd: `filled` and `room` as [`crate::count::ready`] has them.
     Counter,
@@ -60,21 +61,22 @@ pub struct Side {
     pub room: bool,
     pub ended: bool,
     pub closed: bool,
+    pub broken: bool,
 }
 impl Side {
     pub fn new(kind: Kind) -> Side {
-        Side { kind, filled: false, room: false, ended: false, closed: false }
+        Side { kind, filled: false, room: false, ended: false, closed: false, broken: false }
     }
     /// `rang` is its pipe's; of a stream it is `came` of what comes in, `room` of what goes out, and the later `shut`; of a signalfd `shut` is the last event at which a signal became pending
     /// for the process that asks.
     pub fn now(self, rang: Rang) -> Now {
-        let Side { filled, room, ended, closed, .. } = self;
+        let Side { filled, room, ended, closed, broken, .. } = self;
         let any = rang.shut;
         match self.kind {
             Kind::Reader => Now { ready: when(filled, READ) | when(closed, HUP), any, of: [(READ, rang.came), (0, 0)] },
             Kind::Writer => Now { ready: when(room, WRITE) | when(closed, ERR), any, of: [(WRITE, rang.room), (0, 0)] },
             Kind::Stream => Now {
-                ready: when(filled || ended, READ) | when(ended, RDHUP) | when(room, WRITE | WRBAND) | when(ended && closed, HUP),
+                ready: when(filled || ended, READ) | when(ended, RDHUP) | when(room, WRITE | WRBAND) | when(ended && closed, HUP) | when(broken, ERR),
                 any,
                 of: [(READ | PRI | RDBAND, rang.came), (WRITE | WRBAND, rang.room)],
             },

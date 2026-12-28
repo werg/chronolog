@@ -36,7 +36,7 @@ describe('/proc', () => {
   })
 
   it('says what a process is', async () => {
-    const status = await says(cat('/proc/self/status'))
+    const status = await says(`${cat('/proc/self/status')}${cat('/proc/self/status')}`)
     expect(['Name', 'Umask', 'State', 'Pid', 'PPid', 'Threads', 'Uid'].map(name => line(status, name))).toEqual(['t', '0022', 'R (running)', '1', '0', '1', '1000\t1000\t1000\t1000'])
     expect((await says(`${cat('/proc/self/status')}${cat('/proc/1/cmdline')}${cat('/proc/self/environ')}${cat('/proc/self/comm')}`)).split('\n').slice(-2)).toEqual(['t\0t', ''])
     // Of one that ended, until somebody asks about it
