@@ -1498,6 +1498,8 @@ fn filetype(kind: NodeKind, fifo: bool) -> u8 {
 }
 
 fn write_filestat(mem: &mut [u8], ptr: u64, st: &Stat) -> Result<(), Stop> {
+    // The runtime clears all 64 bytes, also those between the fields
+    set_bytes(mem, &[0; 64], ptr)?;
     set_u64(mem, ptr, 1)?;
     set_u64(mem, ptr + 8, st.ino as u64)?;
     set_u8(mem, ptr + 16, filetype(st.kind, vfs::is_fifo(st.kind, st.mode)))?;
@@ -3689,6 +3691,10 @@ impl Process {
                 sh.charge_host(inst, u64::from(u(2)))?;
                 let fd = s(0);
                 if u(2) != 0 || fd == AT_FDCWD {
+                    // A job charges its lookup of the path besides the call, from a directory that it has
+                    if sh.vfs.in_slices && (fd == AT_FDCWD || self.is_root(sh, fd) || self.entry(sh, fd).is_some_and(|dir| dir.kind == FdKind::Dir)) {
+                        sh.charge_host(inst, u64::from(u(2)))?;
+                    }
                     let found = self.resolve_there(sh, inst.memory(), fd, u(1), u(2), true, true)?;
                     return sh.enters(&mut self.table, found);
                 }

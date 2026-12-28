@@ -3,6 +3,7 @@
  * no certificate are in proofs/wasm-native/checker/tests/refusals.rs. A device takes these proofs without being told to, so each of the nearest wrong ones has its refusal here.
  */
 import { existsSync, readFileSync } from 'node:fs'
+import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, PROCESS_RULES, type RunField, stateRun, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MERKLE_FANOUT, putBlobDag } from '@chronolog/records'
@@ -269,6 +270,19 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
   it("are made by a session's prover, which refuses a private run that is too large before it proves anything", async () => {
     const name = 'private-notes', run = await runScenario(scenario(name)), ask = wasmNativeAsk(run, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name).module}`)))
     await expect(proveWasmNative(ask, 2 ** 22)).rejects.toThrow('WASM_NATIVE_TOO_LARGE')
+  }, 120_000)
+
+  it("are had by a program that begins as every C program of the OS does, under the name that the runtime gives its run", async () => {
+    const parsed = binaryen.parseText(readFileSync(`${FIXTURES}/../../wasm-native/tests/begins.wat`, 'utf8'))
+    parsed.setFeatures(binaryen.Features.BulkMemory)
+    const bytes = parsed.emitBinary(), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const run = await runWasiProcessForProof({
+      cas, partition: 'public', context: {}, inputs: { args: [], timeMs: 0, intentId: '0'.repeat(64) },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, bytes, 'public')).hash), maxFuel: 1 << 24, maxMemoryBytes: 1 << 20 },
+    })
+    expect(run.output).toMatchObject({ exitCode: 0 })
+    // The name has what the program wrote and what it cost
+    expect(bytesToHex((await checkWasmNative(wasmNativeAsk(run, bytes))).run)).toBe(bytesToHex(run.stated.run))
   }, 120_000)
 
   it("need no proving to tell whether a session's prover has one, and why not", async () => {

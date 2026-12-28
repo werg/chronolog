@@ -1,7 +1,8 @@
 /**
  * Runs jobs in slices on the runtime and writes what it saves after each, for `proofs/wasm-native/tests/slices.rs` to compare with.
  *   npx tsx bench/pausing/slices.ts <random programs> [first seed] > proofs/wasm-native/tests/slices.txt
- * First the job of `tests/slices.wat`, then that of `tests/driven.wat`, which looks at the inodes of files that it makes on the drive, then random programs. A line `= name module input quantum`, then one for each slice: how it ended, its fuel, and in base64 what it wrote, the frames and the globals,
+ * First the job of `tests/slices.wat`, then that of `tests/driven.wat`, which looks at the inodes of files that it makes on the drive, then that of `tests/begins.wat`, which begins as a C program of the OS does,
+ * then random programs. A line `= name module input quantum`, then one for each slice: how it ended, its fuel, and in base64 what it wrote, the frames and the globals,
  * then the memory's bytes, the hash of its tree, and the state's name as a device makes it (`job-slices.ts`). Of a job of more than 50 slices the first 50.
  */
 import { readFileSync } from 'node:fs'
@@ -43,6 +44,11 @@ const wat = readFileSync(new URL('../../proofs/wasm-native/tests/slices.wat', im
 for (const quantum of [5000, 1000, 170]) await job('job', own.emitBinary(), 'some input for it', quantum)
 const driven = binaryen.parseText(readFileSync(new URL('../../proofs/wasm-native/tests/driven.wat', import.meta.url), 'utf8'))
 for (const quantum of [3000, 700]) await job('driven', driven.emitBinary(), '', quantum)
+const begun = binaryen.parseText(readFileSync(new URL('../../proofs/wasm-native/tests/begins.wat', import.meta.url), 'utf8'))
+begun.setFeatures(binaryen.Features.BulkMemory)
+for (const quantum of [3000, 40]) await job('begins', begun.emitBinary(), '', quantum)
+const moved = binaryen.parseText(readFileSync(new URL('../../proofs/wasm-native/tests/moved.wat', import.meta.url), 'utf8'))
+await job('moved', moved.emitBinary(), '', 3000)
 
 /** With a function that calls the one to run, as its beginning. */
 function begins(seed: number): Uint8Array {
