@@ -3657,11 +3657,13 @@ function buildQuantumWasiHost(init: {
   }
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
+      chargeCall()
       dv().setUint32(argcPtr >>> 0, me.argBytes.length, true)
       dv().setUint32(bufSizePtr >>> 0, me.argBytes.reduce((s, b) => s + b.byteLength + 1, 0), true)
       return 0
     },
     args_get: (argvPtr: number, bufPtr: number) => {
+      chargeCall()
       let ptr = bufPtr >>> 0
       const view = dv()
       const mem = u8()
@@ -3674,11 +3676,13 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     environ_sizes_get: (countPtr: number, bufSizePtr: number) => {
+      chargeCall()
       dv().setUint32(countPtr >>> 0, me.envBytes.length, true)
       dv().setUint32(bufSizePtr >>> 0, me.envBytes.reduce((s, b) => s + b.byteLength + 1, 0), true)
       return 0
     },
     environ_get: (environPtr: number, bufPtr: number) => {
+      chargeCall()
       let ptr = bufPtr >>> 0
       const view = dv()
       const mem = u8()
@@ -3691,10 +3695,12 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     clock_res_get: (_id: number, outPtr: number) => {
+      chargeCall()
       dv().setBigUint64(outPtr >>> 0, 1_000_000n, true)
       return 0
     },
     clock_time_get: (id: number, _prec: bigint, outPtr: number) => {
+      chargeCall()
       dv().setBigUint64(outPtr >>> 0, clockNs(id >>> 0), true)
       return 0
     },
@@ -3706,17 +3712,20 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_prestat_get: (fd: number, outPtr: number) => {
+      chargeCall()
       if (!isRoot(me.ext.table.files, fd)) return 8
       dv().setUint8(outPtr >>> 0, 0)
       dv().setUint32((outPtr >>> 0) + 4, 1, true)
       return 0
     },
     fd_prestat_dir_name: (fd: number, pathPtr: number, pathLen: number) => {
+      chargeCall()
       if (!isRoot(me.ext.table.files, fd)) return 8
       u8().set(utf8('/').subarray(0, pathLen >>> 0), pathPtr >>> 0)
       return 0
     },
     fd_fdstat_get: (fd: number, outPtr: number) => {
+      chargeCall()
       if (me.ext.table.handles.has(fd)) return me.ext.fdstat(fd, outPtr)
       const p = outPtr >>> 0
       const view = dv()
@@ -3738,6 +3747,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_fdstat_set_flags: (fd: number, flags: number) => {
+      chargeCall()
       if (me.ext.table.handles.has(fd)) {
         if (flags & ~4) return 58
         if (flags & 4) me.ext.table.nonblock.add(fd)
@@ -3856,12 +3866,14 @@ function buildQuantumWasiHost(init: {
     },
     fd_close: (fd: number) => {
       if (fd <= 3 || me.ext.table.handles.has(fd)) charge()
+      else chargeCall()
       const entry = me.ext.table.files.get(fd)
       const flushRc = entry ? flush(entry) : 0
       const closeRc = me.ext.table.close(fd)
       return me.ext.settle(flushRc !== 0 ? flushRc : closeRc)
     },
     fd_seek: (fd: number, delta: bigint, whence: number, outPtr: number) => {
+      chargeCall()
       const entry = me.ext.table.files.get(fd)
       if (entry?.kind === 'device') {
         dv().setBigUint64(outPtr >>> 0, 0n, true)
@@ -3954,6 +3966,7 @@ function buildQuantumWasiHost(init: {
       return typeof full === 'number' ? full : setTime(full, mtime, flags)
     },
     fd_tell: (fd: number, outPtr: number) => {
+      chargeCall()
       const entry = me.ext.table.files.get(fd)
       if (entry === undefined || (entry.kind !== 'file' && entry.kind !== 'device')) return 8
       dv().setBigUint64(outPtr >>> 0, BigInt(entry.offset), true)
@@ -4302,6 +4315,7 @@ function buildQuantumWasiHost(init: {
     },
     // The others that can go on do so once the program is at its next stop
     sched_yield: () => {
+      chargeCall()
       if (schedule.ready.length > 0) {
         me.yields = true
         me.stopNext()

@@ -1179,3 +1179,67 @@ it('goes on in a next step once it changed as many drive paths as one fold call 
     ['input', [...files(1584, 1750), ...awayAndBack, ...files(1750, 1900)]],
   ])
 })
+
+it('charges identical host-call fuel in quantum and one-shot modes for all 14 zero-byte WASI calls', async () => {
+  const raw = wat(`(module
+    (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "environ_sizes_get" (func $env_sizes (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "environ_get" (func $env_get (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "clock_res_get" (func $clock_res (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "clock_time_get" (func $clock_time (param i32 i64 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_prestat_get" (func $prestat (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $prestat_name (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $fdstat_flags (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_seek" (func $seek (param i32 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_tell" (func $tell (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 64) "/tmp/f")
+    (func (export "_start")
+      (drop (call $args_sizes (i32.const 0) (i32.const 4)))
+      (drop (call $args_get (i32.const 128) (i32.const 256)))
+      (drop (call $env_sizes (i32.const 0) (i32.const 4)))
+      (drop (call $env_get (i32.const 128) (i32.const 512)))
+      (drop (call $clock_res (i32.const 0) (i32.const 16)))
+      (drop (call $clock_time (i32.const 1) (i64.const 0) (i32.const 16)))
+      (drop (call $prestat (i32.const 3) (i32.const 16)))
+      (drop (call $prestat_name (i32.const 3) (i32.const 32) (i32.const 1)))
+      (drop (call $fdstat (i32.const 3) (i32.const 16)))
+      (drop (call $fdstat_flags (i32.const 1) (i32.const 0)))
+      (drop (call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 6) (i32.const 9) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $seek (i32.load (i32.const 0)) (i64.const 0) (i32.const 0) (i32.const 16)))
+      (drop (call $tell (i32.load (i32.const 0)) (i32.const 16)))
+      (drop (call $close (i32.load (i32.const 0))))
+      (drop (call $yield))
+    )
+  )`)
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const moduleHash = await cas.put(raw, [], 'public')
+  const oneShotDesc = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+    profile: WASI_PROC_V3_PROFILE,
+    program: casRef(moduleHash),
+    maxMemoryBytes: 256 * 1024,
+    maxFuel: 100_000,
+  }
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(raw, {
+    allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
+  }), 'public')
+  const quantumDesc = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+    profile: WASI_PROC_V3_PROFILE,
+    program,
+    maxMemoryBytes: 256 * 1024,
+    maxFuel: 100_000,
+  }
+  const env = { HOME: '/tmp' }
+  const oneShot = await executeWasiProcV3({ cas, descriptor: oneShotDesc, partition: 'public', context: {}, inputs: { args: ['p'], env } })
+  const quantum = await executeWasiProcV3({ cas, descriptor: quantumDesc, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', args: ['p'], env, quantumFuel: 50_000 } } })
+  expect(oneShot.output).toMatchObject({ exitCode: 0 })
+  expect(quantum.output).toMatchObject({ status: 'exited', exitCode: 0 })
+  expect((quantum.output as { fuelUsed: number }).fuelUsed).toBe((oneShot.output as { fuelUsed: number }).fuelUsed)
+})
