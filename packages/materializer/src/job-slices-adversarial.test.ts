@@ -21,9 +21,10 @@ import {
   endedState,
   followJobSliceChain,
   followJobSlices,
+  jobDigest,
   jobSlice,
   jobStateName,
-  sliceRunsRoot,
+  sliceGaveRoot,
   slicesHold,
   type SlicedJob,
   type ToldSlice,
@@ -54,7 +55,10 @@ interface SliceChainMeta {
   readonly from: string
   readonly to: string
   readonly runs: readonly string[]
-  readonly runsRoot: string
+  /** Of the job, and of what each slice was given and gave, as the Rust prover made them. */
+  readonly job: string
+  readonly gave: readonly string[]
+  readonly gaveRoot: string
   readonly stepCount: number
   readonly size: number
 }
@@ -125,18 +129,29 @@ describe('real cryptographic cheating-prover tests against rebuilt wasm-native-c
     // 0a. Honest 3-slice job verifies end-to-end via `followJobSlices` + `slicesHold` (real Binius checker!)
     const seenRuns: string[] = []
     const hold = slicesHold(cas, job, sliceProofs)
-    const endState = await followJobSlices(job, null, told, async (r, i, fromState, toState) => {
+    const endState = await followJobSlices(job, null, told, async (r, i, shows) => {
       seenRuns.push(bytesToHex(r))
-      await hold(r, i, fromState, toState)
+      await hold(r, i, shows)
     })
     expect(endState).toBeNull()
     expect(seenRuns).toEqual(slices.map(s => s.run))
     expect(told.map(t => decodeUtf8(t.stdout)).join('')).toBe(decodeUtf8(run.fields.stdout))
 
     // 0b. Honest 3-slice compact `SliceChain` proof verifies via BOTH `followJobSliceChain` AND `verifySliceChain`!
-    expect(bytesToHex(sliceRunsRoot(seenRuns.map(hexToBytes)))).toBe(chainMeta.runsRoot)
+    // What is made here is what the Rust prover made: the job, and what each slice was given and gave
+    expect(bytesToHex(jobDigest(job))).toBe(chainMeta.job)
+    let before = null as ReturnType<typeof jobSlice>['state']
+    for (const [i, slice] of told.entries()) {
+      const { shows, state } = jobSlice(job, before, slice)
+      expect(bytesToHex(shows.subarray(128))).toBe(chainMeta.gave[i])
+      before = state
+    }
+    expect(bytesToHex(sliceGaveRoot(chainMeta.gave.map(hexToBytes)))).toBe(chainMeta.gaveRoot)
     const chainEnd = await followJobSliceChain(cas, job, null, told, chainProof, chainMeta.size)
     expect(chainEnd).toBeNull()
+    // No state in between is needed
+    const { state: _first, ...bare0 } = s0, { state: _second, ...bare1 } = s1
+    expect(await followJobSliceChain(cas, job, null, [bare0, bare1, s2], chainProof, chainMeta.size)).toBeNull()
     const verifier = await processProofVerifier()
     verifier.verifySliceChain({
       proof: chainProof,
@@ -153,6 +168,7 @@ describe('real cryptographic cheating-prover tests against rebuilt wasm-native-c
     const badFuel = [{ ...s0, fuel: s0.fuel + 1 }, s1, s2]
     await expect(followJobSlices(job, null, badFuel, slicesHold(cas, job, sliceProofs))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     await expect(followJobSliceChain(cas, job, null, badFuel, chainProof, chainMeta.size)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    await expect(followJobSliceChain(cas, job, null, [{ ...s0, stdout: utf8('forged output') }, s1, s2], chainProof, chainMeta.size)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
 
     // Attack 2 (wrong module / wrong module roots): REAL checker rejects BOTH With::Slice and SliceChain!
     const wrongModJob: SlicedJob = { ...job, module: otherModuleRef }
@@ -176,16 +192,17 @@ describe('real cryptographic cheating-prover tests against rebuilt wasm-native-c
     const badHost = [{ ...s0, state: { ...s0.state!, hostState: flipByte(s0.state!.hostState!, umaskIdx) } }, s1, s2]
     for (const [label, mutated] of [['globals', badGlobals], ['frames', badFrames], ['hostState', badHost]] as const) {
       await expect(followJobSlices(job, null, mutated, slicesHold(cas, job, sliceProofs)), `With::Slice ${label}`).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
-      await expect(followJobSliceChain(cas, job, null, mutated, chainProof, chainMeta.size), `SliceChain ${label}`).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     }
-    // Directly flip `to_state` byte in 96-byte chain statement -> `verifySliceChain` rejects!
-    expect(() => verifier.verifySliceChain({
-      proof: chainProof,
-      statement: flipByte(chainStatement, 95),
-      stepCount: chainMeta.stepCount,
-      size: chainMeta.size,
-      roots: chainRoots,
-    })).toThrow('WASI_PROCESS_PROOF_INVALID')
+    // A byte of the job, of either state or of what was given and gave in the 128-byte chain statement -> `verifySliceChain` rejects!
+    for (const at of [0, 63, 95, 127]) {
+      expect(() => verifier.verifySliceChain({
+        proof: chainProof,
+        statement: flipByte(chainStatement, at),
+        stepCount: chainMeta.stepCount,
+        size: chainMeta.size,
+        roots: chainRoots,
+      }), `statement byte ${at}`).toThrow('WASI_PROCESS_PROOF_INVALID')
+    }
 
     // Attack 4 (precomputed mid-job state presented as initial NOTHING start):
     const after0 = jobSlice(job, null, s0).state!
@@ -223,18 +240,9 @@ describe('real cryptographic cheating-prover tests against rebuilt wasm-native-c
     const otherJob: SlicedJob = { ...job, of: { ...job.of, args: ['other-job', ...job.of.args.slice(1)] } }
     await expect(followJobSlices(otherJob, null, told, slicesHold(cas, otherJob, sliceProofs))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     await expect(followJobSliceChain(cas, otherJob, null, told, chainProof, chainMeta.size)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
-    // Mutating `runs_root` (first 32 bytes of statement) -> REAL checker rejects!
-    expect(() => verifier.verifySliceChain({
-      proof: chainProof,
-      statement: flipByte(chainStatement, 0),
-      stepCount: chainMeta.stepCount,
-      size: chainMeta.size,
-      roots: chainRoots,
-    })).toThrow('WASI_PROCESS_PROOF_INVALID')
-
     // Attack 6 (ended slice presented as whole run, spliced after end, wrong tag, or flipped proof byte):
     const lastRun = hexToBytes(slices[2]!.run)
-    const lastEndedState = endedState(lastRun)
+    const lastEndedState = endedState(jobDigest(job))
     expect(bytesToHex(lastEndedState)).toBe(chainMeta.to)
     expect(bytesToHex(lastEndedState)).not.toBe('00'.repeat(32))
     // Presenting the 32-byte run name (as a whole-run proof) to a `With::Slice` proof MUST be rejected!
@@ -248,8 +256,8 @@ describe('real cryptographic cheating-prover tests against rebuilt wasm-native-c
     // Flipping 1 byte inside the proof body of `proof-0.bin` or `private-balance-slice-chain/proof.bin` -> REAL checker rejects!
     await expect(followJobSlices(job, null, told, slicesHold(cas, job, [flipByte(sliceProofs[0]!, sliceProofs[0]!.length >> 1), sliceProofs[1]!, sliceProofs[2]!]))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     await expect(followJobSliceChain(cas, job, null, told, flipByte(chainProof, chainProof.length >> 1), chainMeta.size)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
-    // Passing a 96-byte statement with `to_state = NOTHING` instead of `endedState(lastRun)` -> REAL checker rejects!
-    const badEndedStmt = concatBytes(chainStatement.slice(0, 64), new Uint8Array(32))
+    // `to_state = NOTHING` instead of the ended state in the statement -> REAL checker rejects!
+    const badEndedStmt = concatBytes(chainStatement.slice(0, 64), new Uint8Array(32), chainStatement.slice(96))
     expect(() => verifier.verifySliceChain({
       proof: chainProof,
       statement: badEndedStmt,

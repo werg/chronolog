@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use chronolog_run_statement::{self as run, Field, SliceEnd};
 
 use crate::host::{Process, Shared, Stop};
+use crate::state_format::ended_state;
 use crate::statement::{sha256, Header, ModuleIdentity, Outcome, RunResult, Stated};
 
 pub use run::SLICE_RULES as RULES;
@@ -29,6 +30,38 @@ impl Asked {
     pub fn encode(&self) -> Vec<u8> {
         [&self.from[..], &self.quantum.to_le_bytes(), &self.arrived].concat()
     }
+}
+
+const JOB_DOMAIN: &[u8] = b"chronolog-wasm-job/v1\0";
+const GAVE_DOMAIN: &[u8] = b"chronolog-wasm-gave/v1\0";
+/// The bytes that a proof of a slice shows: the slice's run name, the state before, the state after, the job, and what the slice was given and gave. 32 bytes each.
+pub const SHOWS: usize = 160;
+
+/// What all slices of a job have in common, by the leaves of any of them: program, rules, arguments, environment, grants, limits and place. A chain of slices is of one job only.
+pub fn job_digest(leaves: &[[u8; 32]; 16]) -> [u8; 32] {
+    use Field::*;
+    let [program, rules, args, environment, grants, limits, place] = [Program, Rules, Args, Environment, Grants, Limits, Place].map(|f| &leaves[f as usize][..]);
+    sha256(&[JOB_DOMAIN, program, rules, args, environment, grants, limits, place])
+}
+
+/// What one slice was given and gave, without the states that it went between: its quantum and what arrived, how it ended, both outputs, its effects and reads, its fuel and the proofs that it took.
+/// With the job and the states at both ends of a chain this is all that whoever checks one has to be told.
+pub fn gave_digest(quantum: u64, arrived: &[u8], leaves: &[[u8; 32]; 16]) -> [u8; 32] {
+    use Field::*;
+    let [outcome, stdout, stderr, effects, reads, fuel, given] = [Outcome, Stdout, Stderr, Effects, Reads, Fuel, Given].map(|f| &leaves[f as usize][..]);
+    sha256(&[GAVE_DOMAIN, &quantum.to_le_bytes(), &sha256(&[arrived]), outcome, stdout, stderr, effects, reads, fuel, given])
+}
+
+/// What a proof of this slice shows. The system says these bytes, and whoever checks makes them from what they were told.
+pub fn shows(stated: &Stated, asked: &Asked, state: Option<&[u8; 32]>) -> [u8; SHOWS] {
+    let job = job_digest(&stated.leaves);
+    let to = state.copied().unwrap_or_else(|| ended_state(&job));
+    let gave = gave_digest(asked.quantum, &asked.arrived, &stated.leaves);
+    let mut out = [0; SHOWS];
+    for (place, part) in out.as_chunks_mut::<32>().0.iter_mut().zip([stated.names.run, asked.from, to, job, gave]) {
+        *place = part;
+    }
+    out
 }
 
 /// Calls that change nothing but the input's place and the outputs, and say nothing that another slice would hear otherwise.

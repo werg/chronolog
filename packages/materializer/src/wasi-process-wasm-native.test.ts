@@ -155,7 +155,7 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
       }),
     }))
     const names: string[] = [], hold = slicesHold(cas, job, proofs), follow = (all: readonly ToldSlice[], by = hold) => followJobSlices(job, null, all, by)
-    expect(await follow(told, async (name, i, fromState, toState) => { names.push(bytesToHex(name)); await hold(name, i, fromState, toState) }), 'the job ended').toBeNull()
+    expect(await follow(told, async (name, i, shows) => { names.push(bytesToHex(name)); await hold(name, i, shows) }), 'the job ended').toBeNull()
     expect(names).toEqual(slices.map(s => s.run))
     // All of them together wrote what the whole run did
     expect(told.map(t => decodeUtf8(t.stdout)).join('')).toBe(decodeUtf8(run.fields.stdout))

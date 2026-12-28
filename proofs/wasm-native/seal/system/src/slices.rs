@@ -9,8 +9,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use chronolog_wasi_proof_core::host::{HostRestoreData, Process};
-use chronolog_wasi_proof_core::slices::{conclude, Asked, How, NOTHING};
-use chronolog_wasi_proof_core::state_format::{ended_state, HostProcessState, ProcessState};
+use chronolog_wasi_proof_core::slices::{conclude, shows, Asked, How, NOTHING};
+use chronolog_wasi_proof_core::state_format::{HostProcessState, ProcessState};
 use chronolog_wasi_proof_core::statement::sha256;
 use chronolog_wasm_lower::program::NOWHERE;
 use chronolog_wasm_lower::slices::{at_border, sites, FULL};
@@ -296,16 +296,11 @@ impl Before {
     }
 }
 
-/// Says the slice's run name, its starting state, and its ending state (96 bytes total).
-/// For an ended slice, `to` is `ended_state(run_name)` so it can never splice with `NOTHING` in `SliceChain`.
-fn close_slice(name: Digest, from: Digest, to: Digest) {
+/// Says what a proof of the slice shows (`core::slices::shows`): its run name, the states before and after it, the job, and what it was given and gave.
+fn close_slice(shown: &[u8]) {
     let [a, b] = LAST_NUMBERS;
     bear(a as u32, b as u32, None);
-    let mut out = Vec::with_capacity(96);
-    out.extend_from_slice(&name);
-    out.extend_from_slice(&from);
-    out.extend_from_slice(&to);
-    say(out);
+    say(shown.to_vec());
 }
 
 pub fn main() {
@@ -514,8 +509,7 @@ pub fn main() {
     ];
     runtime::give_at(at_border::CAME, &words);
     core::mem::forget((came.stdout, came.stderr, reads_bytes, effects_bytes));
-    let to_state = to_suspended.unwrap_or_else(|| ended_state(&stated.names.run));
-    close_slice(stated.names.run, asked.from, to_state);
+    close_slice(&shows(&stated, &asked, to_suspended.as_ref()));
 }
 
 fn pay(fuel: u64) {

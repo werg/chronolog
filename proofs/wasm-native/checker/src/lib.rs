@@ -12,6 +12,7 @@ use chronolog_wasm_native::{
     machine::MOST_MODULES,
     modules::Rooted,
     slice_chain,
+    slices::SHOWS,
     stated::{self, Commitment, Proof, Shards},
 };
 use wire::{Read, With};
@@ -41,11 +42,11 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
     }
     match wire::read(proof) {
         Some(Read::Shards(With::Slice, shards)) if !matches!(by, By::Hidden(_)) => {
-            let Ok(shows): Result<[u8; 96], _> = run.try_into() else { return false };
+            let Ok(shows): Result<[u8; SHOWS], _> = run.try_into() else { return false };
             slice_shards_hold(shards, shows, by)
         }
         Some(Read::Folded(What::Slice, proof)) => {
-            let Ok(shows): Result<[u8; 96], _> = run.try_into() else { return false };
+            let Ok(shows): Result<[u8; SHOWS], _> = run.try_into() else { return false };
             match by {
                 By::Roots(all) => folded_slice_holds(&proof, shows, all),
                 _ => false,
@@ -68,7 +69,7 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
     }
 }
 
-fn slice_shards_hold(shards: Shards, shows: [u8; 96], by: By) -> bool {
+fn slice_shards_hold(shards: Shards, shows: [u8; SHOWS], by: By) -> bool {
     match by {
         By::Module(module) => stated::rooted(Beside::Slices, module, false)
             .is_ok_and(|root| stated::verify_slice_by(&stated::checked_by(Beside::Slices, &[root]), &shows, &shards).is_ok()),
@@ -82,7 +83,7 @@ fn slice_shards_hold(shards: Shards, shows: [u8; 96], by: By) -> bool {
     }
 }
 
-fn folded_slice_holds(proof: &Folded, shows: [u8; 96], all: &[Listed]) -> bool {
+fn folded_slice_holds(proof: &Folded, shows: [u8; SHOWS], all: &[Listed]) -> bool {
     let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::FoldedSlice).map(|m| m.root).collect();
     if roots.is_empty() || roots.len() != all.len() {
         return false;
@@ -92,15 +93,13 @@ fn folded_slice_holds(proof: &Folded, shows: [u8; 96], all: &[Listed]) -> bool {
     })
 }
 
-/// Whether a `SliceChain` proof holds for `statement = [runs_root(32), from_state(32), to_state(32)]`,
+/// Whether a `SliceChain` proof holds for `statement = [job(32), from_state(32), to_state(32), gave(32)]`,
 /// `step_count`, and the given `Beside::FoldedSlice` module roots (for `size`).
 pub fn slice_chain_holds(proof: &[u8], statement: &[u8], step_count: u32, size: u8, all: &[Listed]) -> bool {
-    let Ok(shows): Result<[u8; 96], _> = statement.try_into() else {
+    let Ok(statement): Result<[u8; 128], _> = statement.try_into() else {
         return false;
     };
-    let runs: [u8; 32] = shows[..32].try_into().unwrap();
-    let from: [u8; 32] = shows[32..64].try_into().unwrap();
-    let to: [u8; 32] = shows[64..96].try_into().unwrap();
+    let [job, from, to, gave]: [[u8; 32]; 4] = std::array::from_fn(|i| statement[32 * i..][..32].try_into().expect("32 bytes"));
     let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::FoldedSlice).map(|m| m.root).collect();
     if roots.is_empty() || roots.len() != all.len() {
         return false;
@@ -109,7 +108,7 @@ pub fn slice_chain_holds(proof: &[u8], statement: &[u8], step_count: u32, size: 
         return false;
     };
     folded::slice_list(size.into(), &roots)
-        .is_ok_and(|list| slice_chain::verify(&runs, &from, &to, step_count, &list.known_by(), &proof).is_ok())
+        .is_ok_and(|list| slice_chain::verify(&job, &from, &to, &gave, step_count, &list.known_by(), &proof).is_ok())
 }
 
 fn shards_hold(beside: Beside, shards: Shards, run: [u8; 32], by: By) -> bool {
@@ -334,7 +333,7 @@ pub unsafe extern "C" fn chronolog_zk_root(module: *const u8, module_len: usize,
     1
 }
 
-/// Verifies a `SliceChain` proof for `statement = [runs_root(32), from_state(32), to_state(32)]` (96 bytes),
+/// Verifies a `SliceChain` proof for `statement = [job(32), from_state(32), to_state(32), gave(32)]` (128 bytes),
 /// `step_count`, and `size` against `Beside::FoldedSlice` roots.
 /// # Safety
 /// The pointers are to as many bytes as is said.

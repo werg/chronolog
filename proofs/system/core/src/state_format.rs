@@ -22,12 +22,12 @@ pub type Digest = [u8; 32];
 pub const PROCESS_STATE_VERSION: u8 = 2;
 pub const HOST_STATE_DOMAIN: &[u8] = b"chronolog-wasm-host-state/v2\0";
 pub const PROCESS_STATE_DOMAIN: &[u8] = b"chronolog-wasm-state/v2\0";
-pub const ENDED_STATE_DOMAIN: &[u8] = b"chronolog-wasm-ended/v2\0";
+pub const ENDED_STATE_DOMAIN: &[u8] = b"chronolog-wasm-ended/v3\0";
 
-/// Domain-separated terminal state digest for a slice that ended (never equal to `NOTHING` and never
-/// colliding with any suspended `ProcessState::name()`, preventing ended->initial splicing in `SliceChain`).
-pub fn ended_state(run_name: &Digest) -> Digest {
-    sha256(&[ENDED_STATE_DOMAIN, run_name])
+/// What stands for the state after a slice in which the job with this digest (`slices::job_digest`) ended: never equal to `NOTHING` and never colliding with any
+/// suspended `ProcessState::name()`, so nothing goes on from it in a `SliceChain`. How it ended is in what the slice gave (`slices::gave_digest`).
+pub fn ended_state(job: &Digest) -> Digest {
+    sha256(&[ENDED_STATE_DOMAIN, job])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

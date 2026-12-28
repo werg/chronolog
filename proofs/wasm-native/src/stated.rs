@@ -1195,8 +1195,8 @@ pub fn verify_by(checked: &Checked, proof: &Proof) -> Result<(), Error> {
     holds(checked, &proof.run, &proof.shards)
 }
 
-/// Verifies an unfolded slice proof, whose closing module shows 96 bytes `[run_name, from_state, to_state]`.
-pub fn verify_slice_by(checked: &Checked, shows: &[u8; 96], shards: &Shards) -> Result<(), Error> {
+/// Verifies an unfolded slice proof, whose closing module shows [`crate::slices::SHOWS`] bytes.
+pub fn verify_slice_by(checked: &Checked, shows: &[u8; crate::slices::SHOWS], shards: &Shards) -> Result<(), Error> {
     if !checked.outline.kind().is_known() {
         return Err("a proof about a hidden program".into());
     }
