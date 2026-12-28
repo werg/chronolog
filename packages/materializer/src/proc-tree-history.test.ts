@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, contentResourceHashes, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
 
 const ROOT = (n: number) => casRef(n.toString(16).padStart(64, '0'))
 const LOG = 'a'.repeat(64)
+/** As a fence names a checkpoint: a reference would bring the memory along with the command. */
+const bare = parseCasRef
 
 async function harness(context: { onTestFinished(fn: () => void): void }, capabilities?: JsonValue) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -123,7 +125,7 @@ describe('chronolog/proc-tree checkpoints and what it sends', () => {
     const { run, dated, next, request, state } = await harness(context), saw = () => (request()!.inputs as { timeMs: number }).timeMs
     const fence = (): JsonValue => {
       const p = state().procs.p as unknown as { incarnation: number; checkpointRoot: string; pendingContinuation: { stepId: string } }
-      return { incarnation: p.incarnation, expectedCheckpointRoot: p.checkpointRoot, consumedStepId: p.pendingContinuation.stepId }
+      return { incarnation: p.incarnation, checkpoint: bare(p.checkpointRoot), consumedStepId: p.pendingContinuation.stepId }
     }
     const waits = () => (state().procs.p as unknown as { nextDeadlineMs: number | null }).nextDeadlineMs
     dated(5_000, 1_000)
@@ -378,10 +380,15 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     expect(await run('step', { pid, expectedProcess }, 'c'.repeat(64))).toMatchObject({ ok: false, code: 'proc:state_moved' })
     expect(await run('step', { pid, expectedProcess: null })).toMatchObject({ ok: false, code: 'proc:invalid_process_expectation' })
     const now = { stateRoot: moved.stateRoot, incarnation: moved.incarnation }
-    const fence = { incarnation: moved.incarnation, expectedCheckpointRoot: moved.checkpointRoot, consumedStepId: moved.pendingContinuation.stepId }
-    const stale = { ...fence, expectedCheckpointRoot: seen.checkpointRoot, consumedStepId: seen.pendingContinuation.stepId }
+    const fence = { incarnation: moved.incarnation, checkpoint: bare(moved.checkpointRoot), consumedStepId: moved.pendingContinuation.stepId }
+    const stale = { ...fence, checkpoint: bare(seen.checkpointRoot), consumedStepId: seen.pendingContinuation.stepId }
     expect(await run('step', { pid, expectedProcess, fence })).toMatchObject({ ok: false, code: 'proc:state_moved' })
     expect(await run('step', { pid, expectedProcess: now, fence: stale })).toMatchObject({ ok: false, code: 'proc:continuation_fenced' })
+    // The right checkpoint of the wrong step, the wrong one of the right step, and a reference, which would bring its content along
+    for (const wrong of [{ consumedStepId: stale.consumedStepId }, { checkpoint: stale.checkpoint === fence.checkpoint ? '0'.repeat(64) : stale.checkpoint }, { checkpoint: moved.checkpointRoot }, { checkpoint: null }]) {
+      expect(await run('step', { pid, fence: { ...fence, ...wrong } })).toMatchObject({ ok: false, code: 'proc:continuation_fenced' })
+    }
+    expect(contentResourceHashes([fence])).toEqual([])
     expect(at()).toEqual(moved)
     expect([moved.step, executions()]).toEqual([seen.step + 1, ran])
     expect(await run('step', { pid, expectedProcess: now, fence })).toMatchObject({ ok: true })

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { expect, it, type TestContext } from 'vitest'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
@@ -161,7 +161,7 @@ it('a receipt that no step could take is refused, and the request still waits fo
     const { checkpointRoot, incarnation, pendingContinuation } = proc(pid)
     const answer = run('deliver', {
       pid, kind: 'http', requestId: 'r1', step: true,
-      fence: { incarnation: incarnation!, expectedCheckpointRoot: checkpointRoot!, consumedStepId: (pendingContinuation as Row).stepId! },
+      fence: { incarnation: incarnation!, checkpoint: parseCasRef(checkpointRoot as string), consumedStepId: (pendingContinuation as Row).stepId! },
       data: { format: 'chronolog-http-response/v2', id: 'r1', requestDigest: createHash('sha256').update('chronolog/http/request/v2:' + canonicalJson(request)).digest('hex'),
         origin: 'https://example.com', approval: 'once', via: 'direct', fetchedAtMs: 1, signer: OWNER, logId: LOG, status: 200, sha256: 'c'.repeat(64), base64: 'A'.repeat(5_000) },
     })

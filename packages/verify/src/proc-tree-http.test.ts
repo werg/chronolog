@@ -8,7 +8,7 @@ import {
 } from '@chronolog/materializer'
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { MemoryBytesStore } from '@chronolog/records'
+import { MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { requestDigest as exchangeDigest, type ListedExchange } from '../../materializer/src/wasi-exchange.js'
 import { $, num, program } from '../../materializer/src/wasi-job-test-fixture.js'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
@@ -43,7 +43,7 @@ const LATE = Symbol('late')
 
 function fence(row: ProcessRow) {
   const { stepId, incarnation, checkpointRoot } = row.pendingContinuation
-  return { consumedStepId: stepId, expectedCheckpointRoot: checkpointRoot, incarnation }
+  return { consumedStepId: stepId, checkpoint: parseCasRef(checkpointRoot), incarnation }
 }
 
 interface FixtureProgram {

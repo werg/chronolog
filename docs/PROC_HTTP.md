@@ -125,7 +125,8 @@ Query the settled process topic with `{ query: 'list', arguments: {} }`. A proce
 
 ```js
 const { incarnation, checkpointRoot, stepId } = proc.pendingContinuation
-const fence = { incarnation, expectedCheckpointRoot: checkpointRoot, consumedStepId: stepId }
+// The checkpoint's bare hash: a `cas:` reference in a command would send the process's memory along with it
+const fence = { incarnation, checkpoint: checkpointRoot.slice('cas:sha256-'.length), consumedStepId: stepId }
 const input = { command: 'deliver', arguments: {
   pid: proc.pid, kind: 'http', requestId: proc.httpRequest.id,
   data: receipt, step: true, fence,
