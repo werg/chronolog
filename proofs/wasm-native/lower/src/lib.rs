@@ -419,6 +419,89 @@ impl Fun {
         self.blocks[b].1 = End::Trap(why.into());
         b
     }
+    /// Goes over the variables of the run's environment: after its time and the operation's id, each with a zero after it (docs/RUN_STATEMENT.md). Returns where the first begins, from the environment's start on,
+    /// how many bytes they have in all and how many they are. With `list`, the address of each goes there, where the text is to lie from `text` on.
+    ///
+    /// They lie in the order of their names' bytes, and the runtime has them in that of JavaScript's strings. The two differ only between a name with a character from U+E000 to U+FFFF and one with a character
+    /// past that, so a name with any from U+E000 on has no proof.
+    fn variables(&mut self, list: Option<(V, V)>) -> (Reg, Reg, Reg) {
+        let other = self.never("a variable whose name may not sort as the runtime sorts it");
+        let request = Space::Request.base();
+        // What the request says of its environment: how long it is, and from where on it lies
+        let length = self.load(K(request), 120, 8);
+        let (at, begin, all, count) = (self.reg(), self.reg(), self.reg(), self.reg());
+        self.mov(at, K(8));
+        let none = self.never("an environment without an operation's id");
+        let (look, next, ids) = (self.block(), self.block(), self.block());
+        self.end(End::Jump(look));
+        self.at = look;
+        self.end(End::Br(Cc::Lt, true, R(at), length, next, none));
+        self.at = next;
+        let byte = self.load(R(at), request + 136, 1);
+        self.i(I::Alu(Alu::Add, true, at, R(at), K(1)));
+        self.end(End::Br(Cc::Ne, true, byte, K(0), look, ids));
+        self.at = ids;
+        self.mov(begin, R(at));
+        self.i(I::Alu(Alu::Sub, true, all, length, R(at)));
+        self.mov(count, K(0));
+        // Whether the next byte is the first of a variable, and whether it is part of a name
+        let (first, name) = (self.reg(), self.reg());
+        self.mov(first, K(1));
+        self.mov(name, K(1));
+        let (look, next, done) = (self.block(), self.block(), self.block());
+        self.end(End::Jump(look));
+        self.at = look;
+        self.end(End::Br(Cc::Lt, true, R(at), length, next, done));
+        self.at = next;
+        if let Some((list, text)) = list {
+            let (begins, on) = (self.block(), self.block());
+            self.end(End::Br(Cc::Ne, true, R(first), K(0), begins, on));
+            self.at = begins;
+            let entry = self.shift(Sh::Shl, true, R(count), K(2));
+            let entry = self.alu(Alu::Add, true, list, entry);
+            let from = self.alu(Alu::Sub, true, R(at), R(begin));
+            let address = self.alu(Alu::Add, false, text, from);
+            self.store(entry, self.place.memory, address, 4);
+            self.end(End::Jump(on));
+            self.at = on;
+        }
+        let byte = self.load(R(at), request + 136, 1);
+        self.i(I::Alu(Alu::Add, true, at, R(at), K(1)));
+        let (ends, inside, equals, plain) = (self.block(), self.block(), self.block(), self.block());
+        self.end(End::Br(Cc::Eq, true, byte, K(0), ends, inside));
+        self.at = ends;
+        self.i(I::Alu(Alu::Add, true, count, R(count), K(1)));
+        self.mov(first, K(1));
+        self.mov(name, K(1));
+        self.end(End::Jump(look));
+        self.at = inside;
+        self.mov(first, K(0));
+        self.end(End::Br(Cc::Eq, true, byte, K(u64::from(b'=')), equals, plain));
+        self.at = equals;
+        self.mov(name, K(0));
+        self.end(End::Jump(look));
+        self.at = plain;
+        let of_name = self.block();
+        self.end(End::Br(Cc::Ne, true, R(name), K(0), of_name, look));
+        self.at = of_name;
+        // The first byte of a character from U+E000 on, in UTF-8
+        self.end(End::Br(Cc::Lt, true, byte, K(0xee), look, other));
+        self.at = done;
+        (begin, all, count)
+    }
+    /// A standard file that was closed is a number without a file: answers so, and goes on otherwise.
+    fn still_open(&mut self, fd: V) {
+        let (standard, open, gone) = (self.block(), self.block(), self.block());
+        self.end(End::Br(Cc::Lt, true, fd, K(ROOT_FD), standard, open));
+        self.at = standard;
+        let closed = self.global(CLOSED);
+        let bit = self.shift(Sh::Shl, true, K(1), fd);
+        let of_it = self.alu(Alu::And, true, closed, bit);
+        self.end(End::Br(Cc::Ne, true, of_it, K(0), gone, open));
+        self.at = gone;
+        errno(self, ERRNO_BADF);
+        self.at = open;
+    }
     /// Something that the reference does and we have no proof of.
     fn never(&mut self, why: &str) -> Block {
         let b = self.block();
@@ -596,6 +679,8 @@ impl Fun {
 }
 
 // Globals of the machine, before those of the module. There is one of each, whoever runs
+/// Which of the standard files were closed, a bit for each.
+const CLOSED: u32 = 0;
 const READ: u32 = 2;
 /// Bytes that were written to standard output and to the error output.
 const WRITTEN: u32 = 3;
@@ -659,7 +744,8 @@ const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 
 /// The WASI calls that can be proved so far: they do and cost what `chronolog-wasi-proof-core` says, or the run has no proof. What that crate refuses with an error has none.
 fn import(name: &str, exit: usize, place: Place) -> Fun {
-    let mut f = Fun::new(4, 4, FRAME, place);
+    let params = if name == "path_filestat_get" { 5 } else { 4 };
+    let mut f = Fun::new(params, params, FRAME, place);
     let mem = place.memory;
     f.results = 1;
     let ok = |f: &mut Fun| {
@@ -715,6 +801,7 @@ fn import(name: &str, exit: usize, place: Place) -> Fun {
         "fd_read" | "fd_write" => {
             let write = name == "fd_write";
             let (fd, list, count, result) = (0, 1, 2, 3);
+            f.still_open(R(fd));
             let no = f.never("a file other than the standard ones");
             let all = f.reg();
             f.mov(all, K(0));
@@ -791,7 +878,201 @@ fn import(name: &str, exit: usize, place: Place) -> Fun {
             f.store(R(result), mem, R(all), 4);
             ok(&mut f);
         }
+        "environ_sizes_get" => {
+            f.call_fuel(None);
+            let (_, all, count) = f.variables(None);
+            let out = f.never("a call with buffers outside of the memory");
+            for (to, value) in [(0, count), (1, all)] {
+                f.bounds(R(to), K(4), out);
+                f.store(R(to), mem, R(value), 4);
+            }
+            ok(&mut f);
+        }
+        "environ_get" => {
+            let (list, text) = (0, 1);
+            f.call_fuel(None);
+            let (begin, all, count) = f.variables(None);
+            let entries = f.shift(Sh::Shl, true, R(count), K(2));
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(list), entries, out);
+            f.bounds(R(text), R(all), out);
+            // The runtime writes the two in turns
+            f.apart(R(list), entries, R(text), R(all));
+            f.variables(Some((R(list), R(text))));
+            let to = f.reg();
+            f.mov(to, R(text));
+            f.copy_up(to, mem, begin, Space::Request.base() + 136, all);
+            ok(&mut f);
+        }
+        // Of the standard files and the root, as the runtime says them of a run
+        "fd_fdstat_get" => {
+            let (fd, stat) = (0, 1);
+            f.call_fuel(None);
+            let none = f.block();
+            f.check(Cc::Lt, R(fd), K(ROOT_FD + 1), none);
+            f.still_open(R(fd));
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(stat), K(24), out);
+            // A character device, or the directory; the outputs are appended to
+            let (root, output) = (f.reg(), f.reg());
+            f.i(I::Set(Cc::Eq, true, root, R(fd), K(ROOT_FD)));
+            let kind = f.alu(Alu::Add, true, K(2), R(root));
+            let which = f.alu(Alu::Sub, true, R(fd), K(1));
+            f.i(I::Set(Cc::Lt, true, output, which, K(2)));
+            f.store(R(stat), mem, kind, 1);
+            f.store(R(stat), mem + 2, R(output), 2);
+            for at in [8, 16] {
+                f.store(R(stat), mem + at, K(ALL_RIGHTS), 8);
+            }
+            ok(&mut f);
+            f.at = none;
+            errno(&mut f, ERRNO_BADF);
+        }
+        "fd_close" => {
+            let fd = 0;
+            f.call_fuel(None);
+            let root = f.never("closing the root directory");
+            f.check(Cc::Ne, R(fd), K(ROOT_FD), root);
+            let none = f.block();
+            f.check(Cc::Lt, R(fd), K(ROOT_FD), none);
+            f.still_open(R(fd));
+            let closed = f.global(CLOSED);
+            let bit = f.shift(Sh::Shl, true, K(1), R(fd));
+            let now = f.alu(Alu::Or, true, closed, bit);
+            f.set_global(CLOSED, now);
+            ok(&mut f);
+            f.at = none;
+            errno(&mut f, ERRNO_BADF);
+        }
+        // The one directory that is there from the start is the root, as number 3
+        "fd_prestat_get" | "fd_prestat_dir_name" => {
+            f.call_fuel(None);
+            let none = f.block();
+            f.check(Cc::Eq, R(0), K(ROOT_FD), none);
+            let out = f.never("a call with buffers outside of the memory");
+            if name == "fd_prestat_get" {
+                f.bounds(R(1), K(8), out);
+                f.store(R(1), mem, K(0), 1);
+                f.store(R(1), mem + 4, K(1), 4);
+            } else {
+                let (some, done) = (f.block(), f.block());
+                f.end(End::Br(Cc::Ne, true, R(2), K(0), some, done));
+                f.at = some;
+                f.bounds(R(1), K(1), out);
+                f.store(R(1), mem, K(u64::from(b'/')), 1);
+                f.end(End::Jump(done));
+                f.at = done;
+            }
+            ok(&mut f);
+            f.at = none;
+            errno(&mut f, ERRNO_BADF);
+        }
+        // Of the root alone: nobody has written there, and it has no times
+        "path_filestat_get" => {
+            let (fd, path, length, stat) = (0, 2, 3, 4);
+            f.call_fuel(Some(R(length)));
+            let other = f.never("a path other than the root");
+            f.check(Cc::Eq, R(fd), K(ROOT_FD), other);
+            f.check(Cc::Eq, R(length), K(1), other);
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(path), K(1), out);
+            let byte = f.load(R(path), mem, 1);
+            f.check(Cc::Eq, byte, K(u64::from(b'.')), other);
+            f.bounds(R(stat), K(64), out);
+            // Device, inode, type (a directory), links, size and three times
+            for (at, value, bytes) in [(0, 1, 8), (8, 1, 8), (16, 0, 8), (16, 3, 1), (24, 1, 8), (32, 0, 8), (40, 0, 8), (48, 0, 8), (56, 0, 8)] {
+                f.store(R(stat), mem + at, K(value), bytes);
+            }
+            ok(&mut f);
+        }
         _ => f.end(End::Never(format!("the call {name}"))),
+    }
+    f
+}
+
+const ROOT_FD: u64 = 3;
+const ALL_RIGHTS: u64 = 0x1fff_ffff;
+const ERRNO_BADF: u64 = 8;
+const ERRNO_NOTDIR: u64 = 54;
+const ERRNO_RANGE: u64 = 68;
+
+fn errno(f: &mut Fun, errno: u64) {
+    f.mov(0, K(errno));
+    f.end(End::Return);
+}
+
+/// The calls of `wasi_ext` that can be proved, as [`import`]: those about who and where a program is. A run without files is the first process, and in the root for as long as it lasts.
+fn ext_import(name: &str, place: Place) -> Fun {
+    let mut f = Fun::new(4, 4, FRAME, place);
+    let mem = place.memory;
+    f.results = 1;
+    match name {
+        "proc_ids" => {
+            f.call_fuel(None);
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(0), K(8), out);
+            f.store(R(0), mem, K(1), 4);
+            f.store(R(0), mem + 4, K(0), 4);
+            errno(&mut f, 0);
+        }
+        "proc_getcwd" => {
+            let (path, room, length) = (0, 1, 2);
+            let fits = f.reg();
+            f.i(I::Set(Cc::Ne, true, fits, R(room), K(0)));
+            f.call_fuel(Some(R(fits)));
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(path), R(room), out);
+            f.bounds(R(length), K(4), out);
+            f.store(R(length), mem, K(1), 4);
+            let short = f.block();
+            f.check(Cc::Ne, R(room), K(0), short);
+            f.store(R(path), mem, K(u64::from(b'/')), 1);
+            errno(&mut f, 0);
+            f.at = short;
+            errno(&mut f, ERRNO_RANGE);
+        }
+        "proc_chdir" => {
+            let (fd, path, length) = (0, 1, 2);
+            f.call_fuel(Some(R(length)));
+            let other = f.never("a directory other than the root");
+            let (by_path, by_fd, cwd) = (f.block(), f.block(), f.block());
+            f.end(End::Br(Cc::Ne, true, R(length), K(0), by_path, cwd));
+            f.at = cwd;
+            // `AT_FDCWD`, -100
+            f.end(End::Br(Cc::Eq, true, R(fd), K(u64::from(-100i32 as u32)), by_path, by_fd));
+            f.at = by_path;
+            let from_root = f.block();
+            let check = f.block();
+            f.end(End::Br(Cc::Eq, true, R(fd), K(ROOT_FD), check, from_root));
+            f.at = from_root;
+            f.check(Cc::Eq, R(fd), K(u64::from(-100i32 as u32)), other);
+            f.end(End::Jump(check));
+            f.at = check;
+            f.check(Cc::Eq, R(length), K(1), other);
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(path), K(1), out);
+            let byte = f.load(R(path), mem, 1);
+            let (slash, ok) = (f.block(), f.block());
+            f.end(End::Br(Cc::Eq, true, byte, K(u64::from(b'/')), ok, slash));
+            f.at = slash;
+            f.check(Cc::Eq, byte, K(u64::from(b'.')), other);
+            f.end(End::Jump(ok));
+            f.at = ok;
+            errno(&mut f, 0);
+            // `fchdir`: the standard files are no directories, and no other number is open
+            f.at = by_fd;
+            let (root, standard, none) = (f.block(), f.block(), f.block());
+            f.end(End::Br(Cc::Eq, true, R(fd), K(ROOT_FD), root, standard));
+            f.at = root;
+            errno(&mut f, 0);
+            f.at = standard;
+            f.check(Cc::Lt, R(fd), K(ROOT_FD), none);
+            f.still_open(R(fd));
+            errno(&mut f, ERRNO_NOTDIR);
+            f.at = none;
+            errno(&mut f, ERRNO_BADF);
+        }
+        _ => f.end(End::Never(format!("the call wasi_ext.{name}"))),
     }
     f
 }
@@ -2772,6 +3053,7 @@ fn build<'m>(m: &'m CompiledModule, lib: Option<&CompiledLibrary>, role: Role, r
                 system_import(&i.name, place).unwrap()
             }
             (Role::Open | Role::Guest, "wasi_snapshot_preview1") => import(&i.name, 1, place),
+            (Role::Open | Role::Guest, "wasi_ext") => ext_import(&i.name, place),
             (Role::Closing | Role::System, "chronolog_proc") => closing_import(&i.name, place),
             _ => {
                 let mut f = Fun::new(0, 0, FRAME, place);

@@ -37,7 +37,7 @@ const ALLOWED_HOST_KEYS = new Set([
   'args', 'env', 'stdinBase64', 'stdinOffset', 'stdoutBase64', 'stderrBase64',
   'stdoutDropped', 'stderrDropped', 'rngCounter', 'inbox', 'overlayFiles', 'deletedPaths',
   'overlayDirs', 'flushedPaths', 'modes', 'times', 'changedNs', 'openFds', 'ext', 'aliases',
-  'nextFd', 'terminal', 'stdinNonblock', 'symlinks', 'locks', 'pollSince',
+  'nextFd', 'terminal', 'stdinNonblock', 'symlinks', 'inodes', 'inodesChosen', 'locks', 'pollSince',
 ])
 const ALLOWED_OPEN_FD_KEYS = new Set([
   'builtin', 'fd', 'path', 'name', 'readOnly', 'offset', 'writable', 'writeOnly', 'append',
@@ -162,6 +162,8 @@ export function encodePlainHostProcessState(unread: Uint8Array, stdoutTotal: big
   hw.u32(0) // modes
   hw.u32(0) // times
   hw.u32(0) // symlinks
+  hw.u32(0) // inodes
+  hw.u64(0n) // inodesChosen
   hw.optDigest(undefined) // tmpRoot
   hw.u32(0) // locks
   hw.optU64(undefined) // changedNs
@@ -363,6 +365,11 @@ export async function encodeCheckpointProcessState(
   hw.u32(symlinks.length)
   for (const [p, target] of symlinks) { hw.str(p); hw.str(target) }
 
+  const inodes = Object.entries(hostObj.inodes ?? {}).sort(([a], [b]) => byUtf8(a, b))
+  hw.u32(inodes.length)
+  for (const [p, ino] of inodes) { hw.str(p); hw.u64(ino) }
+  hw.u64(hostObj.inodesChosen ?? 0)
+
   hw.optDigest(cpRaw.tmpRoot === undefined ? undefined : hexToBytes(parseCasRef(cpRaw.tmpRoot)))
 
   const locks = [...(hostObj.locks ?? [])].sort((a, b) => a[0] - b[0] || Number(a[1]) - Number(b[1]))
@@ -503,6 +510,9 @@ export interface DecodedHostProcessState {
   readonly modes: Record<string, number>
   readonly times: Record<string, string>
   readonly symlinks: Record<string, string>
+  /** The inodes that the job chose for what it made on the drive, by path. */
+  readonly inodes: Record<string, number>
+  readonly inodesChosen: number
   readonly tmpRoot?: string
   readonly locks: readonly (readonly [number, boolean])[]
   readonly changedNs?: string
@@ -597,6 +607,9 @@ export function decodeHostProcessState(bytes: Uint8Array): DecodedHostProcessSta
   for (let i = 0; i < nTimes; i++) times[r.str()] = String(r.u64())
   const nSym = r.u32(), symlinks: Record<string, string> = {}
   for (let i = 0; i < nSym; i++) symlinks[r.str()] = r.str()
+  const nInodes = r.u32(), inodes: Record<string, number> = {}
+  for (let i = 0; i < nInodes; i++) inodes[r.str()] = Number(r.u64())
+  const inodesChosen = Number(r.u64())
   const tmpDigest = r.optDigest()
   const tmpRoot = tmpDigest === undefined ? undefined : casRef(bytesToHex(tmpDigest))
   const nLocks = r.u32(), locks: [number, boolean][] = []
@@ -628,7 +641,7 @@ export function decodeHostProcessState(bytes: Uint8Array): DecodedHostProcessSta
   return {
     unread, written, stdinNonblock, ...(terminal !== undefined ? { terminal } : {}), ...(link !== undefined ? { link } : {}),
     cwd, ...(cwdName !== undefined ? { cwdName } : {}), umask, nextFd, aliases, nonblock, cloexec, openFds,
-    overlayFiles, deletedPaths, overlayDirs, flushedPaths, modes, times, symlinks,
+    overlayFiles, deletedPaths, overlayDirs, flushedPaths, modes, times, symlinks, inodes, inodesChosen,
     ...(tmpRoot !== undefined ? { tmpRoot } : {}), locks, ...(changedNs !== undefined ? { changedNs } : {}),
     rngCounter, ...(pollSince !== undefined ? { pollSince } : {}), ...(signals !== undefined ? { signals } : {}),
     mappings, contentLinks: [...contentLinks],

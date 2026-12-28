@@ -7,15 +7,24 @@
  * const { proof, modules } = await proveWasmNativeWith(prover, recorded, cas, { workDir })
  * const certificate = await putWasiProcessProof(cas, { proof, modules, run: recorded })
  * ```
+ *
+ * And the steps of a long job that was recorded, one proof each and one for all of them together (docs/WASM_NATIVE_JOBS.md):
+ *
+ * ```ts
+ * const proved = await proveJobSlicesWith(prover, job, steps, cas, { workDir })
+ * await followJobSlices(job, null, proved.slices, slicesHold(cas, job, proved.proofs))
+ * await followJobSliceChain(cas, job, null, proved.slices, proved.chain, proved.size)
+ * ```
  */
 import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
-import { type ContentAddressedStore, putBlobDag } from '@chronolog/records'
+import { bytesToBase64, bytesToHex, hexToBytes, readOutcome, utf8 } from '@chronolog/canonical'
+import { type ContentAddressedStore, MERKLE_FANOUT, MERKLE_PAGE_SIZE, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
+import type { SlicedJob, ToldSlice } from './job-slices.js'
 import type { RunModule } from './module-roots.js'
-import type { WasiProcessRun } from './wasi-process-run.js'
+import { WASI_PROCESS_INPUT_FORMAT, type WasiProcessProofInput, type WasiProcessRun } from './wasi-process-run.js'
 
 const run = promisify(execFile)
 
@@ -33,13 +42,13 @@ export interface NativeProverOptions {
   readonly signal?: AbortSignal
 }
 
-/** Runs `prover` on the run in a folder of its own in `workDir`, which only this user can read. */
-async function asked<T>(prover: string, command: 'check' | 'prove', recorded: Recorded, { workDir, signal }: NativeProverOptions, then: (answer: NativeRunAnswer, out: string) => Promise<T>): Promise<T> {
+/** Runs `prover` on `request` in a folder of its own in `workDir`, which only this user can read. `then` gets what it said, and the folder that it wrote to. */
+async function asked<S, T>(prover: string, command: 'check' | 'prove' | 'slices', input: unknown, { workDir, signal }: NativeProverOptions, then: (said: S, out: string) => Promise<T>): Promise<T> {
   await mkdir(workDir, { recursive: true })
   const dir = await mkdtemp(join(workDir, 'proving-'))
   try {
     const request = join(dir, 'request.json'), out = join(dir, 'out')
-    await writeFile(request, JSON.stringify(recorded.input), { mode: 0o600 })
+    await writeFile(request, JSON.stringify(input), { mode: 0o600 })
     let stdout: string
     try {
       ({ stdout } = await run(prover, command === 'check' ? [command, request] : [command, request, out], { maxBuffer: 16 * 1024 * 1024, ...(signal === undefined ? {} : { signal }) }))
@@ -48,23 +57,113 @@ async function asked<T>(prover: string, command: 'check' | 'prove', recorded: Re
       // Anything else is the prover or the machine, and says nothing of the run
       throw new Error(why ?? `WASM_NATIVE_PROVER_FAILED: ${(cause as Error).message}`, { cause })
     }
-    const said = JSON.parse(stdout.trim().split('\n').at(-1)!) as { run: string; modules: RunModule[] }
-    if (said.run !== bytesToHex(recorded.stated.run)) throw new Error('WASM_NATIVE_PROVER_FAILED: the prover ran another run')
-    return await then({ run: hexToBytes(said.run), modules: said.modules }, out)
+    return await then(JSON.parse(stdout.trim().split('\n').at(-1)!) as S, out)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 }
 
+/** Asks about a recorded run, and holds the answer against it. */
+function ofRun<T>(prover: string, command: 'check' | 'prove', recorded: Recorded, options: NativeProverOptions, then: (answer: NativeRunAnswer, out: string) => Promise<T>): Promise<T> {
+  return asked<{ run: string; modules: RunModule[] }, T>(prover, command, recorded.input, options, (said, out) => {
+    if (said.run !== bytesToHex(recorded.stated.run)) throw new Error('WASM_NATIVE_PROVER_FAILED: the prover ran another run')
+    return then({ run: hexToBytes(said.run), modules: said.modules }, out)
+  })
+}
+
+/** Keeps in `cas` every module that a check reads. */
+async function keepModules(cas: ContentAddressedStore, out: string): Promise<void> {
+  for (const name of await readdir(join(out, 'modules'))) await putBlobDag(cas, new Uint8Array(await readFile(join(out, 'modules', name))), 'public')
+}
+const bytesOf = async (path: string): Promise<Uint8Array> => new Uint8Array(await readFile(path))
+
 /** Whether this run has a proof, without making one. Throws `WASM_NATIVE_NO_PROOF` or `WASM_NATIVE_TOO_LARGE` with the reason. */
 export function checkWasmNativeWith(prover: string, recorded: Recorded, options: NativeProverOptions): Promise<NativeRunAnswer> {
-  return asked(prover, 'check', recorded, options, async answer => answer)
+  return ofRun(prover, 'check', recorded, options, async answer => answer)
 }
 
 /** The proof, and in `cas` every module that a check of it reads. Seconds to many minutes, and some GB of memory. */
 export function proveWasmNativeWith(prover: string, recorded: Recorded, cas: ContentAddressedStore, options: NativeProverOptions): Promise<NativeProved> {
-  return asked(prover, 'prove', recorded, options, async (answer, out) => {
-    for (const name of await readdir(join(out, 'modules'))) await putBlobDag(cas, new Uint8Array(await readFile(join(out, 'modules', name))), 'public')
-    return { ...answer, proof: new Uint8Array(await readFile(join(out, 'proof.bin'))) }
+  return ofRun(prover, 'prove', recorded, options, async (answer, out) => {
+    await keepModules(cas, out)
+    return { ...answer, proof: await bytesOf(join(out, 'proof.bin')) }
+  })
+}
+
+/** One step of a recorded job: the fuel that it was given, and input that came with it. */
+export interface RecordedStep {
+  readonly quantumFuel: number
+  readonly arrived?: Uint8Array
+}
+
+export interface NativeProvedSlices {
+  /** What `followJobSlices` and `followJobSliceChain` are told of each step. */
+  readonly slices: readonly ToldSlice[]
+  /** A proof of each step, for `slicesHold`. */
+  readonly proofs: readonly Uint8Array[]
+  /** One proof for all of them, and the size of the circuits that made them. */
+  readonly chain: Uint8Array
+  readonly size: number
+}
+
+/** A step as the prover writes it (`slices.json`). */
+interface SaidSlice {
+  readonly quantum: number
+  readonly arrived: string
+  readonly outcome: string
+  readonly fuel: number
+  readonly instructions: number
+  readonly stdout: string
+  readonly stderr: string
+  readonly reads: string
+  readonly effects: string
+  readonly state: { readonly bytes: number; readonly root: string; readonly frames: string; readonly globals: string; readonly unread: number; readonly host: string } | null
+}
+
+/** The manifest of a memory of so many bytes whose pages have this root, as the record store writes it. */
+function memoryManifest(byteLength: number, root: string): Uint8Array {
+  let depth = 0
+  for (let room = 1; room < byteLength / MERKLE_PAGE_SIZE; room *= MERKLE_FANOUT) depth++
+  return utf8(JSON.stringify({ v: 1, pageSize: MERKLE_PAGE_SIZE, byteLength, depth, treeRoot: /^0+$/u.test(root) ? null : root }))
+}
+
+function toldSlice(said: SaidSlice, begins: boolean): ToldSlice {
+  const outcome = readOutcome(hexToBytes(said.outcome))
+  if (outcome === null || !outcome.slice || outcome.signal !== 0) throw new Error(`WASM_NATIVE_PROVER_FAILED: a slice ended as ${said.outcome}`)
+  const { state } = said
+  return {
+    quantumFuel: said.quantum, end: outcome.end, ...(outcome.end === 'suspended' ? {} : { code: outcome.code }), fuel: said.fuel, instructions: said.instructions,
+    stdout: hexToBytes(said.stdout), stderr: hexToBytes(said.stderr), reads: hexToBytes(said.reads), effects: hexToBytes(said.effects),
+    // A job's first step has the job's own input, which nobody has to say
+    ...(begins ? {} : { arrived: hexToBytes(said.arrived) }),
+    ...(state === null ? {} : {
+      state: { memory: memoryManifest(state.bytes, state.root), frames: hexToBytes(state.frames), globals: hexToBytes(state.globals), unread: state.unread, hostState: hexToBytes(state.host) },
+    }),
+  }
+}
+
+/**
+ * Proves the steps of a recorded job, from its beginning, and folds them into one chain. The job's program is read from `cas`, which gets the modules that a check reads. A job is one process without a drive.
+ * Minutes to hours, by the number of steps, and some GB of memory.
+ */
+export async function proveJobSlicesWith(prover: string, job: SlicedJob, steps: readonly RecordedStep[], cas: ContentAddressedStore, options: NativeProverOptions): Promise<NativeProvedSlices> {
+  const module = await readBlobDag(cas, parseCasRef(job.module), 'public')
+  if (module === null) throw new Error('JOB_SLICE_MAIN_MISSING')
+  const { of } = job
+  const request: WasiProcessProofInput & { readonly quanta: readonly number[]; readonly arrived: readonly (string | null)[] } = {
+    format: WASI_PROCESS_INPUT_FORMAT, module: `base64:${bytesToBase64(module)}`, args: of.args, env: of.env, stdinBase64: bytesToBase64(of.stdin), timeMs: of.timeMs, intentId: of.intentId,
+    maxFuel: of.maxFuel, maxMemoryBytes: of.maxMemoryBytes, saltHex: bytesToHex(of.salt), placeHex: bytesToHex(job.place ?? new Uint8Array()), packageInodes: of.packageInodes, queriesLog: of.queriesLog,
+    packages: of.packages, executables: [], writes: of.writes, drive: { mounted: false, entries: {}, dirs: {}, nodes: [] }, answers: [], users: [],
+    quanta: steps.map(s => s.quantumFuel), arrived: steps.map(s => (s.arrived === undefined ? null : bytesToBase64(s.arrived))),
+  }
+  return asked<{ size: number; slices: number }, NativeProvedSlices>(prover, 'slices', request, options, async (said, out) => {
+    await keepModules(cas, out)
+    const told = JSON.parse(await readFile(join(out, 'slices.json'), 'utf8')) as { readonly slices: readonly SaidSlice[] }
+    return {
+      slices: told.slices.map((slice, i) => toldSlice(slice, i === 0)),
+      proofs: await Promise.all(told.slices.map((_, i) => bytesOf(join(out, `proof-${i}.bin`)))),
+      chain: await bytesOf(join(out, 'chain.bin')),
+      size: said.size,
+    }
   })
 }

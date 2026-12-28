@@ -6,7 +6,7 @@ import {
 } from '@chronolog/records'
 import type { DeriveRequest } from './derive-bridge.js'
 import type { DerivationAnswer, DerivationTable } from './derivation-table.js'
-import { endedState, jobSlice, jobStateName, putJobEnd, putJobState, putSlicedJob, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
+import { jobSlice, putJobEnd, putJobState, putSlicedJob, readJobState, type SliceHolds, type SlicedJob, type ToldSlice } from './job-slices.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 export const CONTINUATION_DEFINITION_FORMAT = 'chronolog-continuation-definition/v1'
@@ -346,7 +346,7 @@ export class ContinuationChain {
   async advanceFromSlices(
     job: SlicedJob,
     slices: readonly ToldSlice[],
-    holds: (run: Uint8Array, index: number, fromState: Uint8Array, toState: Uint8Array) => Promise<void>,
+    holds: SliceHolds,
   ): Promise<ContinuationFrontier> {
     if (slices.length < 1 || slices.length > MAX_CONTINUATION_STEPS_PER_CALL) invalid('BUDGET')
     if (this.#busy) invalid('BUSY')
@@ -356,14 +356,11 @@ export class ContinuationChain {
       if (fn !== job.module || !inputs.some(i => i.name === 'job' && i.ref === asked)) invalid('JOB_BINDING')
       let frontier = this.#frontier, state = frontier.stateRef === asked ? null : await readJobState(cas, job, frontier.stateRef)
       if ((state?.slices ?? 0) !== frontier.sequence || (state === null && frontier.stateRef !== asked)) invalid('JOB_STATE')
-      const zeroState = new Uint8Array(32)
       for (const [i, told] of slices.entries()) {
         if (frontier.status !== 'runnable') invalid('NOT_RUNNABLE')
         if (told.quantumFuel !== quantumWork) invalid('QUANTUM')
-        const fromState = state === null ? zeroState : jobStateName(state)
-        const { run, done, state: next } = jobSlice(job, state, told)
-        const toState = next === null ? endedState(run.run) : jobStateName(next)
-        await holds(run.run, i, fromState, toState)
+        const { run, done, state: next, shows } = jobSlice(job, state, told)
+        await holds(run.run, i, shows)
         const stateRef = next === null ? await putJobEnd(cas, asked, told, done) : await putJobState(cas, job, next, quantumWork)
         const step: ContinuationStep = {
           format: CONTINUATION_STEP_FORMAT, definition: this.definitionRef, predecessor: frontier.ref, sequence: done.slices, stateRef, status: next === null ? 'terminated' : 'runnable',

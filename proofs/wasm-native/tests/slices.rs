@@ -66,9 +66,9 @@ impl Slices {
         }
         all
     }
-    /// Whether slices are a chain, if exactly these names have a proof.
+    /// Whether slices are a chain, if exactly the slices of these names have a proof.
     fn follow(&self, module: &[u8], stdin: &[u8], told: &[(u64, Came)]) -> Result<Job, Error> {
-        let has_a_proof = |name: &[u8; 32], _| match self.names.contains(name) {
+        let has_a_proof = |shown: &[u8; slices::SHOWS], _| match self.names.iter().any(|name| name[..] == shown[..32]) {
             true => Ok(()),
             false => Err("no proof of that".into()),
         };
@@ -543,12 +543,9 @@ fn a_job_is_proved_slice_by_slice() {
     invented.memory.get_mut(&17).unwrap()[70000 % 4096] ^= 1;
     let (forged, _) = prove(&program, &module, of(), &slice(Some(&invented), 2));
     let checked = stated::checked(&program).unwrap();
-    stated::verify_slice_by(
-        &checked,
-        &slices::shows(&forged.proof.run, &invented.name(), None),
-        &forged.proof.shards,
-    )
-    .unwrap();
+    let shown = slices::shows(&module, &of(), invented.name(), 5000, None, &forged.came).unwrap();
+    assert_eq!(shown[..32], forged.proof.run);
+    stated::verify_slice_by(&checked, &shown, &forged.proof.shards).unwrap();
     refused(
         "the last from an invented memory",
         &[first.clone(), forged.clone()],
@@ -887,28 +884,26 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
     let program = folded::slice_process(&mods).unwrap();
     let roots: Vec<_> = mods.iter().map(|(m, exn)| folded::rooted_slice(m, *exn).unwrap()).collect();
 
-    let make_folded_chain = |stdin: &[u8], quantum: u64| {
+    let make_folded_chain = |of: &dyn Fn() -> Invocation, quantum: u64| {
         let mut cur: Option<Kept> = None;
-        let mut from_state = slices::NOTHING;
-        let mut steps_data: Vec<([u8; 32], [u8; 32], [u8; 32], Came, Option<Kept>, folded::Folded)> = Vec::new();
+        let mut steps_data: Vec<([u8; slices::SHOWS], folded::Folded)> = Vec::new();
         let mut chain_size: Option<usize> = None;
         for i in 0..16 {
             let slice = Slice { from: cur.as_ref(), quantum, salt: [i as u8 + 10; 32] };
-            let (run, run_name, came, kept) = slices::run(&program, &module, asked(stdin), &slice, MOST).unwrap();
-            let to_state = kept.as_ref().map_or_else(|| slices::slice_ended_state(&run_name), Kept::name);
-            let shown = slices::shows(&run_name, &from_state, kept.as_ref().map(Kept::name).as_ref());
+            let (run, run_name, came, kept) = slices::run(&program, &module, of(), &slice, MOST).unwrap();
+            let shown = slices::shown(&run).unwrap();
+            // Whoever checks makes the same bytes from what they are told, without the run
+            let from = cur.as_ref().map_or(slices::NOTHING, Kept::name);
+            assert_eq!(shown, slices::shows(&module, &of(), from, quantum, None, &came).unwrap(), "slice {i}");
+            assert_eq!(shown[..32], run_name);
             let size = What::Slice.size_for(&program, &run).unwrap();
             chain_size.get_or_insert(size);
             let setup = SetUp::new(What::Slice, size).unwrap();
             let proof = setup.prove_slice(&program, run, &shown, rand::rng()).unwrap();
             let list = folded::slice_list(size, &roots).unwrap().known_by();
-            let mut says = Vec::with_capacity(128);
-            says.extend_from_slice(&shown);
-            says.extend_from_slice(&list);
-            folded::verify(What::Slice, &says, &proof).unwrap();
-            steps_data.push((run_name, from_state, to_state, came, kept.clone(), proof));
+            folded::verify(What::Slice, &[&shown[..], &list].concat(), &proof).unwrap();
+            steps_data.push((shown, proof));
             if let Some(next) = kept {
-                from_state = to_state;
                 cur = Some(next);
             } else {
                 break;
@@ -917,43 +912,53 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
         let list = folded::slice_list(chain_size.unwrap(), &roots).unwrap().known_by();
         (steps_data, list)
     };
+    fn steps(of: &[([u8; slices::SHOWS], folded::Folded)]) -> Vec<Step<'_>> {
+        of.iter().map(|(shows, proof)| Step { shows: *shows, proof }).collect()
+    }
 
     // Honest 3+ slice job A
-    let (steps_a, list_a) = make_folded_chain(INPUT, 3500);
+    let (steps_a, list_a) = make_folded_chain(&|| asked(INPUT), 3500);
     assert!(steps_a.len() >= 3, "need >= 3 slices, got {}", steps_a.len());
     let chain = SliceChain::new().unwrap();
-    let step_refs: Vec<Step<'_>> = steps_a
-        .iter()
-        .map(|(r, f, t, _, _, p)| Step { run_name: *r, from: *f, to: *t, proof: p })
-        .collect();
+    let step_refs = steps(&steps_a);
     let chain_proof = chain.prove(&step_refs, &list_a, rand::rng()).unwrap();
-    let run_names_a: Vec<[u8; 32]> = steps_a.iter().map(|s| s.0).collect();
-    let runs_root_a = slice_chain::runs_root(&run_names_a).unwrap();
+    let gave_a: Vec<[u8; 32]> = step_refs.iter().map(Step::gave).collect();
+    let gave_root = slice_chain::gave_root(&gave_a).unwrap();
+    let job = step_refs[0].job();
+    assert!(step_refs.iter().all(|s| s.job() == job), "one job");
     let first_from = slices::NOTHING;
-    let last_to = steps_a.last().unwrap().2;
+    let last_to = step_refs.last().unwrap().to();
+    assert_eq!(last_to, slices::slice_ended_state(&job));
     let count_a = steps_a.len() as u32;
+    let holds = |job: &[u8; 32], from: &[u8; 32], to: &[u8; 32], gave: &[u8; 32], count: u32, proof: &[u8]| {
+        slice_chain::verify(job, from, to, gave, count, &list_a, proof)
+    };
 
-    // 0. Honest SliceChain verifies!
-    slice_chain::verify(&runs_root_a, &first_from, &last_to, count_a, &list_a, &chain_proof).unwrap();
+    // 0. Honest SliceChain verifies: from the job, both ends, what was given and gave and the count, with no state in between
+    holds(&job, &first_from, &last_to, &gave_root, count_a, &chain_proof).unwrap();
 
-    // Attack 1 & 3 (tampered state / omitted page / modified host state): changing `to` or `from` fails real verifier!
-    let mut bad_to = last_to;
-    bad_to[0] ^= 1;
-    assert!(slice_chain::verify(&runs_root_a, &first_from, &bad_to, count_a, &list_a, &chain_proof).is_err(), "tampered to_state refused");
+    // Attack 1 & 3 (tampered job, state or output): the real verifier refuses each
+    let changed = |mut of: [u8; 32]| {
+        of[0] ^= 1;
+        of
+    };
+    assert!(holds(&changed(job), &first_from, &last_to, &gave_root, count_a, &chain_proof).is_err(), "another job refused");
+    assert!(holds(&job, &first_from, &changed(last_to), &gave_root, count_a, &chain_proof).is_err(), "tampered to_state refused");
+    assert!(holds(&job, &first_from, &last_to, &changed(gave_root), count_a, &chain_proof).is_err(), "another output refused");
 
     // Attack 4 (precomputed state presented as NOTHING start):
-    let mid_state = steps_a[1].1;
+    let mid_state = step_refs[1].from();
     assert_ne!(mid_state, slices::NOTHING);
-    assert!(slice_chain::verify(&runs_root_a, &mid_state, &last_to, count_a, &list_a, &chain_proof).is_err(), "forged start refused");
+    assert!(holds(&job, &mid_state, &last_to, &gave_root, count_a, &chain_proof).is_err(), "forged start refused");
     // Proving a suffix starting at mid_state cannot verify with from = NOTHING
     let suffix_proof = chain.prove(&step_refs[1..], &list_a, rand::rng()).unwrap();
-    let suffix_runs = slice_chain::runs_root(&run_names_a[1..]).unwrap();
-    slice_chain::verify(&suffix_runs, &mid_state, &last_to, count_a - 1, &list_a, &suffix_proof).unwrap();
-    assert!(slice_chain::verify(&suffix_runs, &slices::NOTHING, &last_to, count_a - 1, &list_a, &suffix_proof).is_err(), "precomputed state as NOTHING refused");
+    let suffix_gave = slice_chain::gave_root(&gave_a[1..]).unwrap();
+    holds(&job, &mid_state, &last_to, &suffix_gave, count_a - 1, &suffix_proof).unwrap();
+    assert!(holds(&job, &slices::NOTHING, &last_to, &suffix_gave, count_a - 1, &suffix_proof).is_err(), "precomputed state as NOTHING refused");
 
     // Attack 5a (omitted step / wrong step_count / repeated step / swapped step):
-    assert!(slice_chain::verify(&runs_root_a, &first_from, &last_to, count_a - 1, &list_a, &chain_proof).is_err(), "wrong step_count refused");
-    assert!(slice_chain::verify(&runs_root_a, &first_from, &last_to, count_a + 1, &list_a, &chain_proof).is_err(), "inflated step_count refused");
+    assert!(holds(&job, &first_from, &last_to, &gave_root, count_a - 1, &chain_proof).is_err(), "wrong step_count refused");
+    assert!(holds(&job, &first_from, &last_to, &gave_root, count_a + 1, &chain_proof).is_err(), "inflated step_count refused");
     let p0 = chain.take(&step_refs[0], &list_a, rand::rng()).unwrap();
     let p1 = chain.take(&step_refs[1], &list_a, rand::rng()).unwrap();
     let p2 = chain.take(&step_refs[2], &list_a, rand::rng()).unwrap();
@@ -967,23 +972,24 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
     {
         let (circuit_rejected, honest_take) = chain.forge_take_and_finish(&step_refs[0], &list_a, rand::rng()).unwrap();
         assert!(!circuit_rejected, "positive control: honest leaf take MUST satisfy circuit constraints");
-        slice_chain::verify(&step_refs[0].run_name, &step_refs[0].from, &step_refs[0].to, 1, &list_a, &honest_take)
+        holds(&job, &step_refs[0].from(), &step_refs[0].to(), &step_refs[0].gave(), 1, &honest_take)
             .expect("positive control: honest forge_take_and_finish proof MUST verify");
 
         let (circuit_rejected, honest_join) = chain
-            .forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &p0.runs, &p1.runs, 1, 1, &list_a, rand::rng())
+            .forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &p0.gave, &p1.gave, 1, 1, &job, &list_a, rand::rng())
             .unwrap();
         assert!(!circuit_rejected, "positive control: honest join MUST satisfy circuit constraints");
-        let runs01 = slice_chain::combine_runs(&p0.runs, &p1.runs);
-        slice_chain::verify(&runs01, &p0.from, &p1.to, 2, &list_a, &honest_join)
+        let gave01 = slice_chain::combine_gave(&p0.gave, &p1.gave);
+        holds(&job, &p0.from, &p1.to, &gave01, 2, &honest_join)
             .expect("positive control: honest forge_join_and_finish proof MUST verify");
     }
 
     let assert_forged_refused = |label: &str,
                                  res: Result<(bool, Vec<u8>), Error>,
-                                 runs: &[u8; 32],
+                                 job: &[u8; 32],
                                  from: &[u8; 32],
                                  to: &[u8; 32],
+                                 gave: &[u8; 32],
                                  count: u32,
                                  list: &[u8; 32]| {
         match res {
@@ -998,7 +1004,7 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
             Ok((circuit_rejected, forged)) => {
                 assert!(circuit_rejected, "{label}: circuit constraints itself MUST reject");
                 assert!(
-                    slice_chain::verify(runs, from, to, count, list, &forged).is_err(),
+                    slice_chain::verify(job, from, to, gave, count, list, &forged).is_err(),
                     "{label}: real Binius verifier MUST reject forged proof",
                 );
             }
@@ -1007,64 +1013,66 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
 
     // 5a-circuit: omitted middle step (join p0 and p2, trying BOTH mid = p0.to and mid = p2.from)
     for (label, mid) in [("omitted step mid=p0.to", p0.to), ("omitted step mid=p2.from", p2.from)] {
-        let res = chain.forge_join_and_finish(&p0, &p2, &p0.from, &mid, &p2.to, &p0.runs, &p2.runs, 1, 1, &list_a, rand::rng());
-        let forged_runs = slice_chain::combine_runs(&p0.runs, &p2.runs);
-        assert_forged_refused(label, res, &forged_runs, &p0.from, &p2.to, 2, &list_a);
+        let res = chain.forge_join_and_finish(&p0, &p2, &p0.from, &mid, &p2.to, &p0.gave, &p2.gave, 1, 1, &job, &list_a, rand::rng());
+        let gave = slice_chain::combine_gave(&p0.gave, &p2.gave);
+        assert_forged_refused(label, res, &job, &p0.from, &p2.to, &gave, 2, &list_a);
     }
 
     // 5a-circuit: forged step count in join circuit (claim count=0+1=1 instead of 1+1=2 on honest p0+p1)
     {
-        let res = chain.forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &p0.runs, &p1.runs, 0, 1, &list_a, rand::rng());
-        let runs01 = slice_chain::combine_runs(&p0.runs, &p1.runs);
-        assert_forged_refused("forged count", res, &runs01, &p0.from, &p1.to, 1, &list_a);
+        let res = chain.forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &p0.gave, &p1.gave, 0, 1, &job, &list_a, rand::rng());
+        let gave01 = slice_chain::combine_gave(&p0.gave, &p1.gave);
+        assert_forged_refused("forged count", res, &job, &p0.from, &p1.to, &gave01, 1, &list_a);
     }
 
-    // Attack 5b (step from ANOTHER job with different stdin/args): `runs_root` binds every step's run_name!
-    let (steps_b, list_b) = make_folded_chain(b"DIFFERENT JOB INPUT!", 3500);
-    let mut mixed_runs = run_names_a.clone();
-    mixed_runs[0] = steps_b[0].0;
-    let mixed_root = slice_chain::runs_root(&mixed_runs).unwrap();
-    assert_ne!(mixed_root, runs_root_a);
-    assert!(slice_chain::verify(&mixed_root, &first_from, &last_to, count_a, &list_a, &chain_proof).is_err(), "step from another job refused via runs_root");
+    // Attack 5b (step from ANOTHER job): a job with other arguments, which this program never asks for, goes through the very same states. Only the job tells them apart.
+    let other_args = || Invocation { args: vec!["job".into(), "other".into()], ..asked(INPUT) };
+    let (steps_b, list_b) = make_folded_chain(&other_args, 3500);
     assert_eq!(list_a, list_b);
-    let pb0 = chain.take(&Step { run_name: steps_b[0].0, from: steps_b[0].1, to: steps_b[0].2, proof: &steps_b[0].5 }, &list_b, rand::rng()).unwrap();
-    assert!(chain.join(&pb0, &p1, rand::rng()).is_err(), "splicing step 0 of job B into step 1 of job A refused");
+    let refs_b = steps(&steps_b);
+    assert_eq!((refs_b[1].from(), refs_b[1].to()), (step_refs[1].from(), step_refs[1].to()), "the same states");
+    assert_ne!(refs_b[1].job(), job);
+    let pb1 = chain.take(&refs_b[1], &list_b, rand::rng()).unwrap();
+    assert_eq!(pb1.from, p0.to);
+    let refused = chain.join(&p0, &pb1, rand::rng()).err().map(|e| e.to_string());
+    assert_eq!(refused.as_deref(), Some("slices of different jobs"));
 
-    // 5b-circuit: BYPASS Rust pre-checks and feed job B's step 0 + job A's step 1 directly into the join circuit!
-    {
-        let res = chain.forge_join_and_finish(&pb0, &p1, &pb0.from, &pb0.to, &p1.to, &pb0.runs, &p1.runs, 1, 1, &list_a, rand::rng());
-        let runs_b0_a1 = slice_chain::combine_runs(&pb0.runs, &p1.runs);
-        assert_forged_refused("spliced job B->A", res, &runs_b0_a1, &pb0.from, &p1.to, 2, &list_a);
+    // 5b-circuit: BYPASS Rust pre-checks and feed job A's step 0 and job B's step 1 into the join circuit, as a chain of either job
+    for (label, claimed) in [("job B's step in job A", job), ("job A's step in job B", pb1.job)] {
+        let res = chain.forge_join_and_finish(&p0, &pb1, &p0.from, &p0.to, &pb1.to, &p0.gave, &pb1.gave, 1, 1, &claimed, &list_a, rand::rng());
+        let gave = slice_chain::combine_gave(&p0.gave, &pb1.gave);
+        assert_forged_refused(label, res, &claimed, &p0.from, &pb1.to, &gave, 2, &list_a);
     }
-    // 5b-circuit: honest p0+p1, but cheating prover tries to substitute job B's run_name into runs_root!
+    // 5b-circuit: honest p0+p1, but cheating prover tries to substitute another output into the list
     {
-        let res = chain.forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &pb0.runs, &p1.runs, 1, 1, &list_a, rand::rng());
-        let forged_runs = slice_chain::combine_runs(&pb0.runs, &p1.runs);
-        assert_forged_refused("forged runs_root in join", res, &forged_runs, &p0.from, &p1.to, 2, &list_a);
+        let other = step_refs[2].gave();
+        let res = chain.forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &other, &p1.gave, 1, 1, &job, &list_a, rand::rng());
+        let gave = slice_chain::combine_gave(&other, &p1.gave);
+        assert_forged_refused("forged output in join", res, &job, &p0.from, &p1.to, &gave, 2, &list_a);
     }
     // 5b-circuit: cheating prover bypasses `folded::verify` in leaf `take` with forged `list` root!
     {
         let mut bad_list = list_a;
         bad_list[0] ^= 1;
         let res = chain.forge_take_and_finish(&step_refs[0], &bad_list, rand::rng());
-        assert_forged_refused("forged module list in leaf", res, &step_refs[0].run_name, &step_refs[0].from, &step_refs[0].to, 1, &bad_list);
+        assert_forged_refused("forged module list in leaf", res, &job, &step_refs[0].from(), &step_refs[0].to(), &step_refs[0].gave(), 1, &bad_list);
     }
 
     // Attack 6 (ended slice presented as a whole run OR spliced before a fresh job):
-    let last_step = steps_a.last().unwrap();
-    assert_ne!(last_step.2, slices::NOTHING, "ended slice to_state must be domain-separated from NOTHING");
+    assert_ne!(last_to, slices::NOTHING, "ended slice to_state must be domain-separated from NOTHING");
     let p_last = chain.take(step_refs.last().unwrap(), &list_a, rand::rng()).unwrap();
     assert!(chain.join(&p_last, &p0, rand::rng()).is_err(), "splicing ended slice onto fresh NOTHING slice refused");
     // 6-circuit: bypass Rust pre-checks and try to splice ended slice onto fresh NOTHING slice in-circuit!
     {
-        let res = chain.forge_join_and_finish(&p_last, &p0, &p_last.from, &slices::NOTHING, &p0.to, &p_last.runs, &p0.runs, 1, 1, &list_a, rand::rng());
-        let runs_end_0 = slice_chain::combine_runs(&p_last.runs, &p0.runs);
-        assert_forged_refused("splicing ended slice onto NOTHING", res, &runs_end_0, &p_last.from, &p0.to, 2, &list_a);
+        let res = chain.forge_join_and_finish(&p_last, &p0, &p_last.from, &slices::NOTHING, &p0.to, &p_last.gave, &p0.gave, 1, 1, &job, &list_a, rand::rng());
+        let gave = slice_chain::combine_gave(&p_last.gave, &p0.gave);
+        assert_forged_refused("splicing ended slice onto NOTHING", res, &job, &p_last.from, &p0.to, &gave, 2, &list_a);
     }
-    assert!(folded::verify(What::Process, &[last_step.0, list_a].concat(), &last_step.5).is_err(), "What::Slice proof refused as What::Process whole run");
+    let (last_shows, last_proof) = steps_a.last().unwrap();
+    assert!(folded::verify(What::Process, &[&last_shows[..32], &list_a].concat(), last_proof).is_err(), "What::Slice proof refused as What::Process whole run");
 
     // Tampered proof bytes refused
     let mut flipped = chain_proof.clone();
     flipped[100] ^= 1;
-    assert!(slice_chain::verify(&runs_root_a, &first_from, &last_to, count_a, &list_a, &flipped).is_err(), "flipped proof byte refused");
+    assert!(holds(&job, &first_from, &last_to, &gave_root, count_a, &flipped).is_err(), "flipped proof byte refused");
 }

@@ -5556,7 +5556,7 @@ export interface SignedHostRequest<B = unknown> {
   readonly signature: Uint8Array
 }
 
-const HOST_REQUEST_DOMAIN = utf8('chronolog/host-request/v4:')
+const HOST_REQUEST_DOMAIN = utf8('chronolog/host-request/v5:')
 
 function hostRequestMessage(req: Omit<SignedHostRequest, 'signature'>): Uint8Array {
   const encoded = encodeKernelCbor({
@@ -5568,9 +5568,11 @@ function hostRequestMessage(req: Omit<SignedHostRequest, 'signature'>): Uint8Arr
     nonce: req.nonce,
     signer: req.signer,
   })
-  const out = new Uint8Array(HOST_REQUEST_DOMAIN.length + encoded.length)
+  // The signature is of the request's hash: ML-DSA would else run all of an upload through SHAKE in JavaScript, at both
+  // ends. Contents are named by SHA-256 as it is.
+  const out = new Uint8Array(HOST_REQUEST_DOMAIN.length + 32)
   out.set(HOST_REQUEST_DOMAIN, 0)
-  out.set(encoded, HOST_REQUEST_DOMAIN.length)
+  out.set(sha256Sync(encoded), HOST_REQUEST_DOMAIN.length)
   return out
 }
 

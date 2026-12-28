@@ -200,15 +200,14 @@ fits to that work, so that nothing but the look at it refuses them.
 Not built, and nothing needs them today. A run beyond 2^29 steps would come in parts between states of the machine: each part says the state before and after it, a join takes two where these are equal, and the last fold
 wants the beginning and the end and says the run's name alone. The states would be hashed with BLAKE3 and have a salt for each border.
 
-**Slices of a job** ([WASM_NATIVE_JOBS.md](WASM_NATIVE_JOBS.md)) are something else: a job really stops there, and others go on from its states, by their names. They could be joined by the same rule. What differs is what
-is said:
+**Slices of a job** ([WASM_NATIVE_JOBS.md](WASM_NATIVE_JOBS.md)) are something else: a job really stops there, and others go on from its states, by their names. They are joined by the same rule
+(`src/slice_chain.rs`). What differs is what is said:
 
 - the state before the first slice and after the last one, or how the job ended
 - a digest of what all slices have in common: program, rules, arguments, environment, grants, limits and place
 - a digest of the list of what each was given and gave: `quantumFuel` with the input that arrived, both outputs, and fuel
 
-Whoever checks a whole job wants no state before it and an end after it. Otherwise it is a stretch from a state that anybody can have invented. For a public job a batch does nearly the same today: the checker makes the
-names of all slices (`slices::follow`), and one proof holds for the list. It only lacks slices as a kind of entry.
+Whoever checks a whole job wants no state before it and an end after it. Otherwise it is a stretch from a state that anybody can have invented. The bytes are in [WASM_NATIVE_JOBS.md](WASM_NATIVE_JOBS.md), "The order".
 
 ## Modules that all know, by their roots
 

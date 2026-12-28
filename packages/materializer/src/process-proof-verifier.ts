@@ -31,7 +31,7 @@ export const WASM_NATIVE_MAX_MODULE_BYTES = 1_000_000
  */
 export interface ProvedSliceChain {
   readonly proof: Uint8Array
-  /** 96 bytes: `[runs_root(32), from_state(32), to_state(32)]`. */
+  /** 128 bytes: `[job(32), from_state(32), to_state(32), gave(32)]`. */
   readonly statement: Uint8Array
   readonly stepCount: number
   readonly size: number
@@ -43,7 +43,7 @@ export interface ProcessProofVerifier {
   verify(input: ProvedRun, fuel?: FuelMeter): void
   /** That everything in a list holds (`write_list` in proofs/wasm-native/checker/src/wire.rs). */
   verifyBatch(proof: Uint8Array, list: Uint8Array, fuel?: FuelMeter): void
-  /** Verifies a `SliceChain` proof committing to `[runs_root, from_state, to_state]`, `stepCount`, and `roots`. */
+  /** Verifies a `SliceChain` proof committing to `[job, from_state, to_state, gave]`, `stepCount`, and `roots`. */
   verifySliceChain(input: ProvedSliceChain, fuel?: FuelMeter): void
   /** What a program that isn't hidden is known by in such a list. It only depends on the module. */
   knownBy(module: Uint8Array, fuel?: FuelMeter): Uint8Array
@@ -129,7 +129,8 @@ function createProcessProofVerifier(module: WebAssembly.Module): ProcessProofVer
   return {
     verify({ proof, run, image, module: program, roots }, fuel = new FuelMeter(DEFAULT_FUEL)) {
       proofBytes(proof)
-      if (!(run instanceof Uint8Array) || (run.length !== 32 && run.length !== 96)) throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
+      // A run's name, or what a slice shows (`slices::SHOWS`)
+      if (!(run instanceof Uint8Array) || (run.length !== 32 && run.length !== 160)) throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
       const by = image ?? program ?? roots
       if ([image, program, roots].filter(given => given !== undefined).length !== 1 || !(by instanceof Uint8Array) || (image !== undefined && image.length !== 32)) throw new Error('WASI_PROCESS_PROOF_IMAGE_INVALID')
       once(fuel, proof.length + run.length + by.length, (exports, put) => {
@@ -148,7 +149,7 @@ function createProcessProofVerifier(module: WebAssembly.Module): ProcessProofVer
     },
     verifySliceChain({ proof, statement, stepCount, size, roots }, fuel = new FuelMeter(DEFAULT_FUEL)) {
       proofBytes(proof)
-      if (!(statement instanceof Uint8Array) || statement.length !== 96 || !(roots instanceof Uint8Array) || roots.length === 0 || !Number.isInteger(stepCount) || stepCount <= 0) {
+      if (!(statement instanceof Uint8Array) || statement.length !== 128 || !(roots instanceof Uint8Array) || roots.length === 0 || !Number.isInteger(stepCount) || stepCount <= 0) {
         throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
       }
       once(fuel, proof.length + statement.length + roots.length, (exports, put) => {

@@ -275,6 +275,8 @@ interface StoredWasiHostState {
   readonly modes?: Readonly<Record<string, number>>
   /** The inodes that the program has seen of them. */
   readonly inodes?: Readonly<Record<string, number>>
+  /** How many inodes the job has chosen: the next one is another, in whichever step it is chosen. */
+  readonly inodesChosen?: number
   readonly times?: Readonly<Record<string, string>>
   /** The time of the last change to a file, which no clock runs behind. */
   readonly changedNs?: string
@@ -314,7 +316,7 @@ const FILE_KINDS: ReadonlySet<string> = new Set<FileKind>(['file', 'dir', 'symli
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
   const asked = exchangeContents(state.exchanges), watched = watchContents(state.watches), refs = [...asked.refs, ...watched.refs], bodies = [...asked.bodies, ...watched.bodies]
   if (!refs.every(ref => CAS_REF_RE.test(ref) && links.has(parseCasRef(ref))) || !bodies.every(body => isStoredContent(body, links))) return false
-  return (state.admitted ?? []).every(hash => links.has(hash)) && Object.values(state.symlinks ?? {}).every(isLinkTarget) && Object.values(state.modes ?? {}).every(isFileMode) && Object.values(state.inodes ?? {}).every(ino => Number.isSafeInteger(ino) && ino > 1) && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
+  return (state.admitted ?? []).every(hash => links.has(hash)) && Object.values(state.symlinks ?? {}).every(isLinkTarget) && Object.values(state.modes ?? {}).every(isFileMode) && Object.values(state.inodes ?? {}).every(ino => Number.isSafeInteger(ino) && ino > 1) && Number.isSafeInteger(state.inodesChosen ?? 0) && (state.inodesChosen ?? 0) >= 0 && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
     [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
     (state.openFds ?? []).every((fd, at, all) => fd.place !== undefined ? FILE_KINDS.has(fd.place) && [fd.content, fd.contentOf, fd.builtin, fd.directory].every(other => other === undefined)
       : fd.content !== undefined ? isStoredContent(fd.content, links)
@@ -2298,7 +2300,7 @@ function buildQuantumWasiHost(init: {
    * keeps its inode: so the step chooses it, and the command that makes the file carries it.
    */
   const inodes = new Map(Object.entries(init.state.inodes ?? {}).filter(([path]) => overlay.has(path) || overlayDirs.has(path) || symlinks.has(path)))
-  let inodesChosen = 0
+  let inodesChosen = init.state.inodesChosen ?? 0
   const inodeOf = (sub: string, kind: VfsEntry['kind']): number => {
     const chosen = inodes.get(sub)
     if (chosen !== undefined) return chosen
@@ -2557,10 +2559,6 @@ function buildQuantumWasiHost(init: {
   }
   // What a host call costs in a one-shot run
   const chargeCall = (bytes = 0, items = 0): void => { pay(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0) + listFuel(items)) }
-  const charge = (bytes = 0, items = 0): void => {
-    extUsed = true
-    chargeCall(bytes, items)
-  }
   /** What the process used in this turn. */
   const turnFuel = (): bigint => {
     const left = me.fuel.value as bigint
@@ -2616,11 +2614,10 @@ function buildQuantumWasiHost(init: {
     ...(typeof init.state.env.CHRONOLOG_OS_TOPIC === 'string' ? { osTopic: init.state.env.CHRONOLOG_OS_TOPIC } : {}),
   }) : null
 
-  let extUsed = init.state.ext !== undefined
   const builtin = (kind: 'stdin' | 'stdout' | 'stderr' | 'preopen', writable: boolean): QuantumFd =>
     ({ kind, path: kind === 'preopen' ? '/' : `/dev/${kind}`, data: new Uint8Array(0), offset: 0, writable, append: kind === 'stdout' || kind === 'stderr', dirty: false })
   /** The open descriptions of the checkpoint, by its numbers for them. Processes that have one in common share its position. */
-  const open = new Map<number, QuantumFd>(extUsed ? [] : [[0, { ...builtin('stdin', false), nonblock: init.state.stdinNonblock === true }], [1, builtin('stdout', true)], [2, builtin('stderr', true)], [3, builtin('preopen', true)]])
+  const open = new Map<number, QuantumFd>(init.state.ext !== undefined ? [] : [[0, { ...builtin('stdin', false), nonblock: init.state.stdinNonblock === true }], [1, builtin('stdout', true)], [2, builtin('stderr', true)], [3, builtin('preopen', true)]])
   /** The contents of the checkpoint's open files that nothing compared with their paths or changed since. */
   const fromBefore = new WeakSet<PagedFile>()
   if (init.state.openFds !== undefined) {
@@ -3189,7 +3186,7 @@ function buildQuantumWasiHost(init: {
       findFrom: (base, path) => foundAt(resolveFrom(base, path)),
       place: ({ path, kind, name }) => ({ kind: 'place', of: kind!, path, ...(name === undefined ? {} : { name }), data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false }),
       nameOf: directory => nameOf(directory) ?? null,
-      memory: u8, dataView: dv, charge, flush, nextSignal, exchanges: { file: emptyFile, room: init.tmpCap },
+      memory: u8, dataView: dv, charge: chargeCall, flush, nextSignal, exchanges: { file: emptyFile, room: init.tmpCap },
       terminal: file => tty !== undefined && isStdio(file) ? outside : undefined,
       stream(file) {
         if (!isStdio(file)) return undefined
@@ -3237,10 +3234,7 @@ function buildQuantumWasiHost(init: {
         },
         endThread() { throw new WasmThreadEnded() },
         tables: () => [...processes.values()].map(p => p.ext.table),
-        root: () => {
-          extUsed = true
-          return builtin('preopen', true)
-        },
+        root: () => builtin('preopen', true),
         started() {
           const { started } = me
           me.started = undefined
@@ -3290,17 +3284,17 @@ function buildQuantumWasiHost(init: {
           if (typeof node === 'number' || node?.kind !== 'file') return { program: { command } }
           const head = readable(() => headOf(PagedFile.over(node.reader, pageStore)))
           if (typeof head === 'number' || !startsAnother(head)) return { program: { command } }
-          charge(head.length)
+          chargeCall(head.length)
           return { head, path: path.startsWith('/pkg/') ? file : called }
         }
         const file = fileOf(path) as PagedFile, sub = pkgSub(path), programRef = sub === null ? undefined : init.programFile(sub.slice(1))
         if (file.byteLength > WASM_ENGINE_LIMITS.module_size) return mayRun(path) ? 45 : 2 // ENOEXEC, EACCES
-        charge(Math.min(SCRIPT_HEAD, file.byteLength))
+        chargeCall(Math.min(SCRIPT_HEAD, file.byteLength))
         if (programRef === undefined) {
           const head = headOf(file)
           if (!isWasmMagic(head)) return !mayRun(path) ? 2 : startsAnother(head) ? { head, path: called } : 45 // EACCES, ENOEXEC
         }
-        charge(file.byteLength)
+        chargeCall(file.byteLength)
         return { program: programRef !== undefined ? { programRef } : { bytes: file.bytes(), ...(sub === null ? {} : { file: path }) } }
       },
     })
@@ -3650,7 +3644,7 @@ function buildQuantumWasiHost(init: {
       const fd = me.ext.table.free()
       if (fd < 0) return 33
       const text = kind === 'dir' ? null : procFs.read(full)
-      if (text !== null) charge(text.length)
+      if (text !== null) chargeCall(text.length)
       me.ext.table.files.set(fd, { kind, path: full, ...seen, data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false, ...(text === null ? {} : { content: PagedFile.over(text, pageStore) }) })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
@@ -3970,8 +3964,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_close: (fd: number) => {
-      if (fd <= 3 || me.ext.table.handles.has(fd)) charge()
-      else chargeCall()
+      chargeCall()
       const entry = me.ext.table.files.get(fd)
       const flushRc = entry ? flush(entry) : 0
       const closeRc = me.ext.table.close(fd)
@@ -4060,7 +4053,7 @@ function buildQuantumWasiHost(init: {
       return end <= BigInt(fdSize(entry)) ? 0 : resize(entry, Number(end))
     },
     fd_filestat_set_times: (fd: number, _atime: bigint, mtime: bigint, flags: number) => {
-      charge()
+      chargeCall()
       const entry = me.ext.table.files.get(fd)
       return entry === undefined ? 8 : isReadOnly(entry) ? 69 : entry.detached ? 0 : setTime(entry.path, mtime, flags)
     },
@@ -4657,14 +4650,14 @@ function buildQuantumWasiHost(init: {
         return typeof full === 'number' ? full : makeFifo(full, (mode & ~me.ext.table.umask) >>> 0)
       },
       fd_chmod: (fd: number, mode: number) => {
-        charge()
+        chargeCall()
         const entry = me.ext.table.files.get(fd), fifo = me.ext.fifoPath(fd)
         if (fifo !== undefined) return me.ext.fifoReadOnly(fd) ? 69 : setMode(fifo, mode >>> 0)
         return entry === undefined ? 8 : mode >>> 0 > 0o777 ? 28 : isReadOnly(entry) ? 69 : entry.detached ? 0 : setMode(entry.path, mode)
       },
     }, watched)
     const files = refusingCalls(answering({ ...ext.imports, ...posixStat, fork }), refused)
-    const opened = (calls: WebAssembly.ModuleImports) => openCalls(calls, () => ext.table.files, charge)
+    const opened = (calls: WebAssembly.ModuleImports) => openCalls(calls, () => ext.table.files, chargeCall)
     return {
       wasi_snapshot_preview1: opened(refusingCalls(answering(watchedCalls(wasi, watched)), refused)),
       chronolog_proc: refusingCalls(chronologProc, error => { refused(error); return -2 }),
@@ -4682,7 +4675,7 @@ function buildQuantumWasiHost(init: {
       dv().setUint32(pidOut >>> 0, started.pid, true)
       return 0
     }
-    charge()
+    chargeCall()
     if ((pidOut >>> 0) + 4 > u8().byteLength) return 28
     pay(PROCESS_START_FUEL)
     me.starts = 'fork'
@@ -4904,7 +4897,9 @@ function buildQuantumWasiHost(init: {
       const { nextPid } = schedule, first = processes.get(1), asked = new Set(schedule.outside().map(({ outside }) => outside.http))
       // One process without pipes has its descriptors' own numbers there
       const several = !alone || schedule.size > 1 || first === undefined || schedule.pipes > 0 || schedule.placeOf(1)?.group !== 1 || schedule.stoppedBy(1) !== 0 || schedule.threadsOf(1).length > 1 || schedule.untold || first.started !== undefined || first.replaced || first.view !== undefined
-      if (several) extUsed = true
+      // Whether a checkpoint says of its first four descriptors and its directory depends on how they are now, and on no call that was made: a state has no place for that
+      const standard = (['stdin', 'stdout', 'stderr', 'preopen'] as const).every((kind, fd) => first?.ext.table.files.get(fd)?.kind === kind)
+      const described = several || !standard || !first.ext.table.plain || new Set(first.ext.table.files.values()).size < first.ext.table.files.size
       const openFds: StoredOpenFd[] = [], saved = new Map<QuantumFd, number>(), contents = new Map<PagedFile, number>()
       // A shared mapping holds an open description even after its last fd closes. It has a negative number.
       const save = (entry: QuantumFd, fd = several ? saved.size : -1 - saved.size): number => {
@@ -4929,7 +4924,7 @@ function buildQuantumWasiHost(init: {
       }
       const inOrder = [...processes.values()].sort((a, b) => a.pid - b.pid), seen = [...new Set(inOrder.flatMap(({ view }) => view ?? []))]
       const parts = inOrder.map((p): StoredJobProcess => {
-        const files = [...p.ext.table.files].sort(([a], [b]) => a - b).filter(([fd]) => extUsed || fd > 3)
+        const files = [...p.ext.table.files].sort(([a], [b]) => a - b).filter(([fd]) => described || fd > 3)
         const fds = files.map(([fd, file]) => [fd, several ? save(file) : save(file, fd)] as const)
         const parent = schedule.parentOf(p.pid), known = new Map([...p.threads, ...(p.tid === 0 ? [] : [[p.tid, threadOf(p)] as const])])
         const stored = ({ keepResult, lastOut, pollSince, started }: HostThread) => ({
@@ -4969,12 +4964,12 @@ function buildQuantumWasiHost(init: {
         overlayFiles,
         ...(src === undefined ? {} : { src }),
         deletedPaths: treeRoot === null ? [...deleted].sort() : [],
-        ...kept('modes', modes, overlayFiles), ...kept('inodes', inodes, overlayFiles), ...kept('times', times, overlayFiles), ...(changed ? { changedNs: String(changedNs) } : {}),
+        ...kept('modes', modes, overlayFiles), ...kept('inodes', inodes, overlayFiles), ...(inodesChosen > 0 ? { inodesChosen } : {}), ...kept('times', times, overlayFiles), ...(changed ? { changedNs: String(changedNs) } : {}),
         ...(treeRoot === null && flushedPaths.size > 0 ? { flushedPaths: [...flushedPaths].sort() } : {}),
         ...(treeRoot === null && overlayDirs.size > 0 ? { overlayDirs: [...overlayDirs].sort() } : {}),
         ...(treeRoot === null && symlinks.size > 0 ? { symlinks: Object.fromEntries([...symlinks].sort(([a], [b]) => (a < b ? -1 : 1))) } : {}),
-        ...(several ? { openFds } : openFds.length > 0 || extUsed ? { openFds } : {}),
-        ...(extUsed && !several ? { ext: one!.ext ?? { handles: [], mappings: [] }, aliases } : {}),
+        ...(openFds.length > 0 || described ? { openFds } : {}),
+        ...(described && !several ? { ext: one!.ext ?? { handles: [], mappings: [] }, aliases } : {}),
         ...(seen.length > 0 ? { views: seen.map(view => view.text()) } : {}),
         ...(net.endpoints.size > 0 ? { endpoints } : {}),
         ...(net.exchanges.used ? { exchanges: net.exchanges.snapshot(saveContent, blob => { stateBlobs.push(blob) }, hash => { stateLinks.add(hash) }) } : {}),
@@ -4985,7 +4980,7 @@ function buildQuantumWasiHost(init: {
         ...(!several && since !== undefined ? { pollSince: since } : {}),
         ...(tty !== undefined ? { tty } : {}),
         ...(tty !== undefined ? { terminal: outside.snapshot() } : {}),
-        ...(!extUsed && first?.ext.table.files.get(0)?.nonblock ? { stdinNonblock: true as const } : {}),
+        ...(!described && first?.ext.table.files.get(0)?.nonblock ? { stdinNonblock: true as const } : {}),
         ...(frame() !== null ? { frame: frame() } : {}),
       }
       const streams = { stdin: stdinOff === 0 ? stdinBuf : stdinBuf.slice(stdinOff), stdout: stdout.kept(), stderr: stderr.kept() }

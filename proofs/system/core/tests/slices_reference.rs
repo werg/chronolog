@@ -115,7 +115,7 @@ fn host_state_restore_round_trips_and_refuses_tampering() {
     sh.vfs.tmp_next_ino = Some(TMP_FIRST_INO + 1);
     let mut proc = Process::root(&mut sh, Launch { args: vec!["p".into()], env: vec![] }, b"unread-bytes".to_vec());
     // A saved state is a job's, which takes the lowest free descriptor
-    proc.takes_lowest_free();
+    proc.runs_in_slices(&mut sh);
     sh.wrote_before(proc.sink, [123, 45]);
     sh.vfs.tmp_nodes.insert("/hello.txt".into(), OverlayNode {
         kind: NodeKind::File,
@@ -182,6 +182,7 @@ fn host_state_restore_round_trips_and_refuses_tampering() {
     // Shift sh2.descs by inserting a dummy descriptor so internal indices cannot accidentally match
     let _dummy = sh2.open_file_for_test("/mnt/dummy", b"dummy".to_vec());
     let mut proc2 = Process::root(&mut sh2, Launch { args: vec!["p".into()], env: vec![] }, vec![]);
+    proc2.runs_in_slices(&mut sh2);
     proc2.restore_host_state(&mut sh2, &state_with_sig, &decoded_data).expect("restore");
     let state2 = proc2.snapshot_host_state(&sh2, None).expect("snapshot after restore");
     assert_eq!(state2.encode(), state_with_sig.encode());

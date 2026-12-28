@@ -408,3 +408,160 @@ fn files_have_their_blake3() {
         }
     }
 }
+
+/// What a run of this module has to say for a proof of it, beside the reference's name for it.
+fn begun(module: &[u8], variables: &[(&str, &str)]) -> (Result<Digest, String>, Digest) {
+    let of = Question {
+        environment: statement::environment(0, &"0".repeat(64), variables).unwrap(),
+        max_fuel: 1 << 24,
+        max_memory: 1 << 20,
+        ..Default::default()
+    };
+    let program = stated::program(module).unwrap();
+    let ran = stated::run(&program, None, &of, 1 << 22);
+    (ran.map(|(_, name, _)| name).map_err(|e| e.to_string()), by_reference(module, &of).0)
+}
+
+/// Every C program of the OS asks where it is, of its environment and of the root before it does anything.
+#[test]
+fn a_c_program_begins_as_under_the_reference() {
+    let module = wat::parse_str(include_str!("begins.wat")).unwrap();
+    let (mine, theirs) = begun(&module, &[]);
+    assert_eq!(mine.unwrap(), theirs);
+    let of = Question {
+        environment: statement::environment(0, &"0".repeat(64), &[]).unwrap(),
+        max_fuel: 1 << 24,
+        max_memory: 1 << 20,
+        ..Default::default()
+    };
+    let program = stated::program(&module).unwrap();
+    let proof = stated::prove(&program, None, &of, 1 << 22, 1 << 25, rng()).unwrap();
+    assert_eq!(proof.run, theirs);
+    stated::verify(&program, &proof).unwrap();
+}
+
+/// Where the machine has no answer of its own, there is no proof, though the reference runs on.
+#[test]
+fn what_only_a_run_with_files_answers_has_no_proof() {
+    let program = |call: &str| {
+        wat::parse_str(format!(
+            r#"(module
+              (import "wasi_snapshot_preview1" "environ_sizes_get" (func $environ_sizes (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+              (import "wasi_ext" "proc_chdir" (func $chdir (param i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 8) "/tmp x . /")
+              (func (export "_start") (drop {call})))"#
+        ))
+        .unwrap()
+    };
+    let chdir = |fd: i32, at: u32, len: u32| format!("(call $chdir (i32.const {fd}) (i32.const {at}) (i32.const {len}))");
+    let stat = |fd: i32, at: u32, len: u32| format!("(call $stat (i32.const {fd}) (i32.const 1) (i32.const {at}) (i32.const {len}) (i32.const 64))");
+    let sizes = String::from("(call $environ_sizes (i32.const 64) (i32.const 68))");
+    // The root, under each of its names, has one
+    for call in [chdir(-100, 17, 1), stat(3, 15, 1), sizes.clone()] {
+        let (mine, theirs) = begun(&program(&call), &[]);
+        assert_eq!(mine.as_ref(), Ok(&theirs), "{call}");
+    }
+    for call in [chdir(-100, 8, 4), chdir(-100, 13, 1), chdir(9, 15, 1), stat(3, 13, 1), stat(3, 8, 4), stat(1, 15, 1)] {
+        let (mine, _) = begun(&program(&call), &[]);
+        assert!(mine.as_ref().is_err_and(|why| why.contains("no proof")), "{call}: {mine:?}");
+    }
+    // A name from the private use area sorts otherwise for the runtime than in the statement, when another is from beyond the first 65,536 characters
+    let (mine, _) = begun(&program(&sizes), &[("\u{e000}", "1"), ("\u{10000}", "2")]);
+    assert!(mine.as_ref().is_err_and(|why| why.contains("no proof")), "{mine:?}");
+    // Where the list of the variables lies on their text
+    let over = wat::parse_str(
+        r#"(module
+          (import "wasi_snapshot_preview1" "environ_get" (func $environ (param i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "_start") (drop (call $environ (i32.const 64) (i32.const 66)))))"#,
+    )
+    .unwrap();
+    let (mine, _) = begun(&over, &[("PWD", "/")]);
+    assert!(mine.as_ref().is_err_and(|why| why.contains("no proof")), "{mine:?}");
+}
+
+/// The variables lie in memory as the runtime puts them there, in the order of their names.
+#[test]
+fn a_run_with_variables_is_named_as_under_the_reference() {
+    let module = wat::parse_str(include_str!("begins.wat")).unwrap();
+    let many = [("PWD", "/"), ("HOME", "/tmp"), ("A", "1=2"), ("EMPTY", ""), ("a", "\u{e9} \u{e000}")];
+    for variables in [&many[..1], &many] {
+        let (mine, theirs) = begun(&module, variables);
+        assert_eq!(mine.as_ref(), Ok(&theirs), "{variables:?}");
+    }
+}
+
+/// What a standard file is, and that it is closed, as `base64` asks before it ends. What was closed answers as any number without a file.
+#[test]
+fn a_program_that_closes_its_standard_files_is_named_as_under_the_reference() {
+    let (mine, theirs) = begun(&wat::parse_str(include_str!("closes.wat")).unwrap(), &[]);
+    assert_eq!(mine.unwrap(), theirs);
+    // The root stays open
+    let close = wat::parse_str(
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "_start") (drop (call $close (i32.const 3)))))"#,
+    )
+    .unwrap();
+    let (mine, _) = begun(&close, &[]);
+    assert!(mine.as_ref().is_err_and(|why| why.contains("no proof")), "{mine:?}");
+}
+
+/// Writes so many bytes of one value to standard output, and then to the error output.
+fn writes((byte, n): (u8, u32), (other, m): (u8, u32)) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 3)
+          (func $put (param $fd i32) (param $byte i32) (param $n i32)
+            (memory.fill (i32.const 1024) (local.get $byte) (local.get $n))
+            (i32.store (i32.const 0) (i32.const 1024))
+            (i32.store (i32.const 4) (local.get $n))
+            (drop (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8))))
+          (func (export "_start")
+            (call $put (i32.const 1) (i32.const {byte}) (i32.const {n}))
+            (call $put (i32.const 2) (i32.const {other}) (i32.const {m}))))"#
+    ))
+    .unwrap()
+}
+
+/// Whether the reference records the standard output of this run in its output, and not as a blob that the output names.
+fn inline(module: &[u8]) -> bool {
+    let asked = Invocation { intent_id: "0".repeat(64), max_fuel: 1 << 24, max_memory_bytes: 1 << 20, ..Default::default() };
+    exec::run(asked, module).unwrap().result.stdout.root.is_none()
+}
+
+/// An output that is no text, or too large for an output of 64 KiB with it, is named by reference, and the run's name says which were.
+#[test]
+fn what_a_run_wrote_is_named_as_under_the_reference_also_by_reference() {
+    let same = |out: (u8, u32), err: (u8, u32)| {
+        let (mine, theirs) = begun(&writes(out, err), &[]);
+        assert_eq!(mine.as_ref(), Ok(&theirs), "{out:?} {err:?}");
+    };
+    let none = (0, 0);
+    same((0xaa, 8), none);
+    same((b'a', 5), (0xff, 3));
+    same((0x80, 1), (0x80, 1));
+    // What is no text takes no room in the output, though it counts when the output is long enough to be looked at
+    same((b'a', 100), (0x80, 20_000));
+    // The last length that the reference keeps in the output, and the first that it doesn't: as it is, with six bytes for each in JSON, and with the error output taking the room
+    let cases: [(fn(u32) -> ((u8, u32), (u8, u32)), u32, u32); 3] = [
+        (|n| ((b'a', n), (0, 0)), 60_000, 66_000),
+        (|n| ((1, n), (0, 0)), 10_000, 11_000),
+        (|n| ((b'a', 10), (b'\n', n)), 30_000, 34_000),
+    ];
+    for (of, mut fits, mut not) in cases {
+        while not - fits > 1 {
+            let at = (fits + not) / 2;
+            let (out, err) = of(at);
+            if inline(&writes(out, err)) { fits = at } else { not = at }
+        }
+        for n in [fits, not] {
+            let (out, err) = of(n);
+            same(out, err);
+        }
+    }
+}

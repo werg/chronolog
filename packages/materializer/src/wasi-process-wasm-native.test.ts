@@ -3,6 +3,7 @@
  * no certificate are in proofs/wasm-native/checker/tests/refusals.rs. A device takes these proofs without being told to, so each of the nearest wrong ones has its refusal here.
  */
 import { existsSync, readFileSync } from 'node:fs'
+import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, PROCESS_RULES, type RunField, stateRun, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MERKLE_FANOUT, putBlobDag } from '@chronolog/records'
@@ -155,7 +156,7 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
       }),
     }))
     const names: string[] = [], hold = slicesHold(cas, job, proofs), follow = (all: readonly ToldSlice[], by = hold) => followJobSlices(job, null, all, by)
-    expect(await follow(told, async (name, i, fromState, toState) => { names.push(bytesToHex(name)); await hold(name, i, fromState, toState) }), 'the job ended').toBeNull()
+    expect(await follow(told, async (name, i, shows) => { names.push(bytesToHex(name)); await hold(name, i, shows) }), 'the job ended').toBeNull()
     expect(names).toEqual(slices.map(s => s.run))
     // All of them together wrote what the whole run did
     expect(told.map(t => decodeUtf8(t.stdout)).join('')).toBe(decodeUtf8(run.fields.stdout))
@@ -269,6 +270,43 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
   it("are made by a session's prover, which refuses a private run that is too large before it proves anything", async () => {
     const name = 'private-notes', run = await runScenario(scenario(name)), ask = wasmNativeAsk(run, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name).module}`)))
     await expect(proveWasmNative(ask, 2 ** 22)).rejects.toThrow('WASM_NATIVE_TOO_LARGE')
+  }, 120_000)
+
+  /** The run of this program on the runtime, and that a session's prover names it the same. The name has what the program wrote and what it cost. */
+  const namedAlike = async (wat: string, env: Record<string, string> = {}) => {
+    const parsed = binaryen.parseText(wat)
+    parsed.setFeatures(binaryen.Features.BulkMemory)
+    const bytes = parsed.emitBinary(), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const run = await runWasiProcessForProof({
+      cas, partition: 'public', context: {}, inputs: { args: [], env, timeMs: 0, intentId: '0'.repeat(64) },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, bytes, 'public')).hash), maxFuel: 1 << 24, maxMemoryBytes: 1 << 20 },
+    })
+    expect(run.output).toMatchObject({ exitCode: 0 })
+    expect(bytesToHex((await checkWasmNative(wasmNativeAsk(run, bytes))).run)).toBe(bytesToHex(run.stated.run))
+    return run.output
+  }
+  const sourceOf = (name: string) => readFileSync(`${FIXTURES}/../../wasm-native/tests/${name}`, 'utf8')
+
+  it("are had by a program that begins as every C program of the OS does, under the name that the runtime gives its run", async () => {
+    await namedAlike(sourceOf('begins.wat'))
+    await namedAlike(sourceOf('begins.wat'), { PWD: '/', HOME: '/tmp', A: '1=2', EMPTY: '' })
+  }, 120_000)
+
+  it('are had by a program that closes its standard files, under the name that the runtime gives its run', async () => {
+    await namedAlike(sourceOf('closes.wat'))
+  }, 120_000)
+
+  it('name an output that is no text, or too large, by reference as the runtime does', async () => {
+    const writes = (byte: number, n: number) => `(module
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 2)
+      (func (export "_start")
+        (memory.fill (i32.const 1024) (i32.const ${byte}) (i32.const ${n}))
+        (i32.store (i32.const 0) (i32.const 1024))
+        (i32.store (i32.const 4) (i32.const ${n}))
+        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`
+    // The second is past 64 KiB only as JSON writes it, with six bytes for each
+    for (const [byte, n] of [[0xaa, 8], [1, 11_000]] as const) expect(await namedAlike(writes(byte, n)), `${n} of ${byte}`).toHaveProperty('stdoutRef')
   }, 120_000)
 
   it("need no proving to tell whether a session's prover has one, and why not", async () => {

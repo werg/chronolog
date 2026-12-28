@@ -89,7 +89,7 @@ fn the_last_slice_of_a_job_is_no_run() {
     let slices = chronolog_wasm_native::slices::program(&module).unwrap();
     let checked = chronolog_wasm_native::stated::checked(&slices).unwrap();
     let (_, shards) = read(&proof);
-    let shown: [u8; 96] = shown.try_into().unwrap();
+    let shown: [u8; chronolog_wasm_native::slices::SHOWS] = shown.try_into().unwrap();
     chronolog_wasm_native::stated::verify_slice_by(&checked, &shown, &shards).unwrap();
     assert!(!takes(&proof, &run, By::Module(&module)));
     let whole = fixture(PUBLIC);
@@ -108,7 +108,7 @@ fn roots_are_taken_for_what_they_are_of() {
     let file = |name: &str| std::fs::read(here.join(name)).unwrap();
     let slices: serde_json::Value = serde_json::from_slice(&file("private-balance-job/slices.json")).unwrap();
     let hex = slices["slices"][1]["statement"].as_str().unwrap();
-    let slice: Vec<u8> = (0..96).map(|i| u8::from_str_radix(&hex[2 * i..][..2], 16).unwrap()).collect();
+    let slice: Vec<u8> = (0..160).map(|i| u8::from_str_radix(&hex[2 * i..][..2], 16).unwrap()).collect();
     let (module, other) = (module("private-balance"), module("private-notes"));
     let listed = |beside, module: &[u8]| Listed { beside, root: stated::rooted(beside, module, false).unwrap() };
     for (beside, proof, run) in [
@@ -173,8 +173,8 @@ fn slice_chain_holds_and_refuses_tampering() {
         std::panic::catch_unwind(AssertUnwindSafe(|| slice_chain_holds(p, s, n, sz, r))).unwrap_or(false)
     };
     assert!(check(&proof, &statement, step_count, size, &roots), "honest slice chain must hold");
-    // Wrong statement fields (runs_root, from_state, to_state)
-    for at in [0, 31, 32, 63, 64, 95] {
+    // Wrong statement fields (job, from_state, to_state, gave)
+    for at in [0, 31, 32, 63, 64, 95, 96, 127] {
         let mut bad = statement.clone();
         bad[at] ^= 1;
         assert!(!check(&proof, &bad, step_count, size, &roots), "tampered statement byte {at} refused");
