@@ -123,8 +123,9 @@ export interface WasmContinuationQuantumOptions {
    * (`WasmContinuationPagesMissingError`): what loads the content it lacked, or null when nothing can. Where the engine can keep the stack, the program then pauses in the call and goes on once
    * that ends (`pausingImports`); it may not notice, and nor may what the quantum answers. What
    * the loading fails with ends the attempt, as the call's own error does where it cannot pause.
+   * For absent pages it says which it loaded: they go into the memory at once, still counted as untouched.
    */
-  readonly loadMissing?: (error: unknown) => Promise<void> | null
+  readonly loadMissing?: (error: unknown) => Promise<void | readonly number[]> | null
   /** The loader of a dynamic main, which imports any of the dl calls (docs/WASI_DYNAMIC_LINKING.md). */
   readonly linking?: ContinuationLinking
   /**
@@ -814,6 +815,7 @@ function takeWarmInstance(
   hasDynamicLinking: boolean,
   link: Uint8Array | undefined,
   allowedModules: readonly WebAssembly.Module[],
+  threads: boolean,
 ): WarmContinuationInstance | undefined {
   const entry = warmInstances.get(key)
   if (entry === undefined) return undefined
@@ -824,8 +826,8 @@ function takeWarmInstance(
   if (
     !allowedModules.includes(entry.module) ||
     entry.commitment !== commitment ||
-    entry.entryName !== entryName ||
-    !equalBytes(entry.argsImage, argsImage) ||
+    // Of a program with threads another one may go on than the one that stopped: its globals are put back
+    (!threads && (entry.entryName !== entryName || !equalBytes(entry.argsImage, argsImage))) ||
     entry.fuelPolicy !== fuelPolicy ||
     entry.maxFuel !== maxFuel ||
     entry.imageBytes !== imageBytes ||
@@ -1470,7 +1472,7 @@ export async function runContinuationParts(
     ? takeWarmInstance(
         `${commitment}:${options.warmCheckpointKey}`,
         commitment, entryName, argsImage, fuelPolicy, maxFuel, imageBytes, linking !== undefined, previous.link,
-        allowedWarmModules,
+        allowedWarmModules, options.thread !== undefined,
       )
     : undefined
   // A guarded lazy resume without `preferUnguardedWarm` must not reuse an unguarded instance (it tracks absentPages).
@@ -1501,15 +1503,11 @@ export async function runContinuationParts(
   }
   /** Per page of the image: 0 touched in this step, 1 not yet touched, 2 speculated past. */
   const absentPages = activeLazy === undefined ? new Uint8Array(0) : held?.absent ?? new Uint8Array(imagePages)
-  /** For a warm checkout: 1 = `memory.buffer` already holds exact bytes for this page (zero CAS read). */
-  const warmResident = warmHit?.residentPages
+  /** 1 = `memory.buffer` already holds exact bytes for this page (zero CAS read), touched or not. */
+  const residentPages = warmHit?.residentPages ?? new Uint8Array(activeLazy === undefined ? 0 : imagePages)
   let remainingAbsentCount = 0
   if (activeLazy !== undefined) {
-    if (warmResident !== undefined) {
-      for (let i = 0; i < imagePages; i++) if (warmResident[i] !== 1) remainingAbsentCount++
-    } else {
-      remainingAbsentCount = imagePages
-    }
+    for (let i = 0; i < imagePages; i++) if (residentPages[i] !== 1) remainingAbsentCount++
   }
   const canMidStepPromote = !exactTrap && residentProgram && !isUnguarded && options.preferUnguardedWarm === true && linking === undefined
   const maybeRequestMidStepPromote = (): void => {
@@ -1539,6 +1537,23 @@ export async function runContinuationParts(
     map.fill(1, 0, imagePages)
     setMap(map, -1)
   }
+  /** Copies a page the instance lacks into it: whether this device holds it. */
+  const bring = (page: number, bytes: Uint8Array): boolean => {
+    const at = page * WASM_CONTINUATION_RESIDENT_PAGE
+    if (!activeLazy!.read(page, bytes.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) return false
+    residentPages[page] = 1
+    if (remainingAbsentCount > 0) remainingAbsentCount--
+    return true
+  }
+  /**
+   * What was loaded around a missed page goes into the instance too. The store keeps it only for a while: a program that
+   * goes back and forth in more memory than that would have the same pages loaded for each one it touches.
+   */
+  const bringLoaded = (pages: void | readonly number[]): void => {
+    if (activeLazy === undefined || pages === undefined) return
+    const bytes = new Uint8Array(memory.buffer)
+    for (const page of pages) if (page < imagePages && residentPages[page] !== 1 && absentPages[page] === 1) bring(page, bytes)
+  }
   /** Fill each absent page of `first..last` this device holds; return the rest. */
   const fillHeld = (first: number, last: number): number[] => {
     // It has gone over to the form without checks, which has every page and no map
@@ -1548,7 +1563,7 @@ export async function runContinuationParts(
     const absent: number[] = []
     for (let page = first; page <= Math.min(last, imagePages - 1); page++) {
       if (absentPages[page] !== 1) continue
-      if (warmResident !== undefined && warmResident[page] === 1) {
+      if (residentPages[page] === 1) {
         // Linear memory already holds this checkpoint's exact page: zero CAS read, zero copy,
         // while keeping `absentPages` (and hot-pages advice / dirty diff) identical to a cold resume.
         absentPages[page] = 0
@@ -1556,10 +1571,7 @@ export async function runContinuationParts(
         setMap(map, page)
         continue
       }
-      const at = page * WASM_CONTINUATION_RESIDENT_PAGE
-      if (!activeLazy.read(page, bytes.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) { absent.push(page); continue }
-      if (warmResident !== undefined) warmResident[page] = 1
-      if (remainingAbsentCount > 0) remainingAbsentCount--
+      if (!bring(page, bytes)) { absent.push(page); continue }
       absentPages[page] = 0
       setMap(map, page - 1)
       setMap(map, page)
@@ -1606,7 +1618,7 @@ export async function runContinuationParts(
       if (!pausing || nested > 0) return false
       // It has gone on past pages it did not have: this attempt is for nothing but to learn which
       if (speculated.size > 0) return false
-      loading = options.loadMissing(error)
+      loading = options.loadMissing(error)?.then(bringLoaded) ?? null
       return loading !== null
     },
     loaded: () => loading!,
@@ -1918,10 +1930,9 @@ export async function runContinuationParts(
   const loadedPages = (): Uint8Array => {
     const count = Math.ceil(memory.buffer.byteLength / WASM_CONTINUATION_RESIDENT_PAGE)
     if (isUnguarded || activeLazy === undefined) return new Uint8Array(count).fill(1)
-    const before = warmResident ?? absentPages.map(flag => flag === 0 ? 1 : 0)
     // Pages the memory has grown by are the program's own
-    const loaded = new Uint8Array(count).fill(1, Math.min(before.length, count))
-    loaded.set(before.subarray(0, count))
+    const loaded = new Uint8Array(count).fill(1, Math.min(residentPages.length, count))
+    loaded.set(residentPages.subarray(0, count))
     return loaded
   }
   const globalsImage = readGlobals(instance, program.globals)

@@ -5212,6 +5212,10 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     await faults.after(error, before)
     return true
   }
+  const answerQuery = async (error: PendingProcQueryError): Promise<void> => {
+    if (queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${error.topic}`, { cause: error })
+    queries.answers.set(topicQueryKey(error.topic, error.query), await queryTopic(error.topic, error.query))
+  }
   const stoppedFor: MissingDependencyError[] = []
   let paused = '', compilePauses = 0
   const attempts: QuantumAttempts = {
@@ -5227,6 +5231,16 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         compilePauses++
         perfCount('wasi-proc-v3.compile-pause')
         return error.compile()
+      }
+      // The call is made again with the answer. It counts the question once, and gives back what it charged
+      if (error instanceof PendingContentError) {
+        perfCount('wasi-proc-v3.query-pause')
+        return error.fetch()
+      }
+      if (error instanceof PendingProcQueryError) {
+        if (queryTopic === undefined) return null
+        perfCount('wasi-proc-v3.query-pause')
+        return answerQuery(error)
       }
       // What was loaded and is missing again is for the loop below, which gives up at some point
       if (!(error instanceof MissingDependencyError) || error.hash === paused) return null
@@ -5278,7 +5292,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       try {
         return await runQuantum(options, { cas, partition: readPart, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, queries, attempts)
       } catch (error) {
-        if (error instanceof PendingContentError) { await error.fetch(); continue }
+        if (error instanceof PendingContentError) { perfCount('wasi-proc-v3.query-restart'); await error.fetch(); continue }
         if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); stops++; continue }
         if (error instanceof WasmContinuationTrapReplayError) {
           perfCount('wasi-proc-v3.exact-trap-replay')
@@ -5287,8 +5301,8 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         // runQuantum fetched the pages already: run the quantum again from its checkpoint
         if (error instanceof WasmContinuationPagesMissingError) { perfCount('wasi-proc-v3.page-restart'); attempts.lazyRestarts++; stops++; continue }
         if (error instanceof PendingProcQueryError) {
-          if (queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${error.topic}`, { cause: error })
-          queries.answers.set(topicQueryKey(error.topic, error.query), await queryTopic(error.topic, error.query))
+          perfCount('wasi-proc-v3.query-restart')
+          await answerQuery(error)
           continue
         }
         if (!(error instanceof MissingDependencyError)) throw error
@@ -5609,12 +5623,13 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
 
   let pagePauses = 0, pausedAt = -1
   /** Pages this device holds are loaded while the program waits. For others it goes on past them and ends with all it lacks, which are then asked for at once. */
-  const loadPages = (pages: readonly number[]): Promise<void> | null => {
+  const loadPages = (pages: readonly number[]): Promise<readonly number[]> | null => {
     const memory = lazyMemory
     if (memory === undefined || pages[0] === pausedAt) return null
     pausedAt = pages[0]!
     perfCount('wasi-proc-v3.page-pause')
-    return memory.fetch(blocksOf(pages, lazyBlockPages(pagePauses++ >> 1), Math.ceil(memory.byteLength / CHECKPOINT_PAGE_SIZE)), true)
+    const blocks = blocksOf(pages, lazyBlockPages(pagePauses++ >> 1), Math.ceil(memory.byteLength / CHECKPOINT_PAGE_SIZE))
+    return memory.fetch(blocks, true).then(() => blocks)
   }
 
   /** One turn of the thread `tid` of at most about `quantumFuel`, from where it is. */

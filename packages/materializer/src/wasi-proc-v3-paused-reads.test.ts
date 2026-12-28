@@ -12,7 +12,7 @@ import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
 import { HostFaultError } from './sandbox-errors.js'
 import { compileWasmContinuation, compileWasmContinuationSide } from './wasm-continuation-compiler.js'
 import { sideBuildKey } from './program-builds.js'
-import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { clearPureWasiProcV3Memo, executeWasiProcV3, type ExecuteWasiProcV3Options, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
 
@@ -69,7 +69,7 @@ afterEach(() => { engine.Suspending = Suspending })
 
 type Device = Awaited<ReturnType<typeof device>>
 /** `oneShot`: not a resident process's step but a run of two processes, a program and its copy. */
-async function stepOf(d: Device, paths: readonly string[], context: JsonValue, mounted: Record<string, string> = {}, depth = 0, oneShot = false) {
+async function stepOf(d: Device, paths: readonly string[], context: JsonValue, mounted: Record<string, string> = {}, depth = 0, oneShot = false, queryTopic?: ExecuteWasiProcV3Options['queryTopic']) {
   const program = oneShot ? casRef((await putBlobDag(d.cas, walker(paths, depth, true), 'public')).hash)
     : await putWasmContinuationProgram(d.cas, await compileWasmContinuation(walker(paths, depth), { ...LIMITS, allowWasi: true, polls: 'io+fuel' }), 'public')
   const roots = [program, (context as { drive?: { treeRoot: string } }).drive?.treeRoot, ...Object.values(mounted)].filter(ref => ref !== undefined).map(parseCasRef)
@@ -81,8 +81,8 @@ async function stepOf(d: Device, paths: readonly string[], context: JsonValue, m
     const packages = { ...mounted, [`run${++runs}`]: program }
     clearPureWasiProcV3Memo()
     resetPerfCounters()
-    const result = await executeWasiProcV3({ cas, partition: 'public', context, inputs: oneShot ? {} : { quantum: { entry: '_start' } }, ...(fetchMissing === undefined ? {} : { fetchMissing }),
-      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(oneShot ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}), packages, program, maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 500_000_000 } })
+    const result = await executeWasiProcV3({ cas, partition: 'public', context, inputs: oneShot ? {} : { quantum: { entry: '_start' } }, ...(fetchMissing === undefined ? {} : { fetchMissing }), ...(queryTopic === undefined ? {} : { queryTopic }),
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(oneShot ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}), packages, program, ...(queryTopic === undefined ? {} : { queriesLog: true }), maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 500_000_000 } })
     return { result, pauses: perfCounters()['wasi-proc-v3.fault-pause'] ?? 0, restarts: perfCounters()['wasi-proc-v3.fault-restart'] ?? 0 }
   }
   return {
@@ -120,6 +120,22 @@ it('a step that looks at, lists and reads drive and package files pauses for eac
   expect(paused.pauses).toBeGreaterThan(3)
   expect(again.restarts).toBeGreaterThan(3)
   expect(again.pauses).toBe(0)
+})
+
+it('a step that asks the log waits for the answer in the call and goes on, and answers as one that starts again', async () => {
+  const d = await device(), asked: string[] = []
+  const step = await stepOf(d, ['/sys/topics', '/sys/topics/wm/state.json', '/sys/topics'], {}, {}, 0, false, async topic => {
+    asked.push(topic)
+    return Promise.resolve({ value: topic === '$topics' ? ['wm'] : { name: 'Alpha' } })
+  })
+  const waited = await step.pausing(), { 'wasi-proc-v3.query-pause': pauses = 0, 'wasi-proc-v3.query-restart': restarts = 0 } = perfCounters(), first = asked.splice(0)
+  const again = await step.startingAgain()
+  expect(waited.result).toMatchObject({ output: { exitCode: 0 }, reads: { log: [{ topic: '$topics' }, { topic: 'wm' }] } })
+  expect(waited.result).toEqual(again.result)
+  expect(first).toEqual(asked)
+  expect(first).toHaveLength(2)
+  expect([pauses, restarts]).toEqual([2, 0])
+  expect(perfCounters()).toMatchObject({ 'wasi-proc-v3.query-restart': 2 })
 })
 
 it('a read into two buffers that lacks what the second takes is made again from where it began', async () => {

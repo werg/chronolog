@@ -243,8 +243,12 @@ describe('threads of a long-running job', () => {
     expect(stdout).toBe('09 10 20 30 02 12 23 07 01 34 01 ')
     expect(whole).toHaveLength(1)
     expect(whole[0]).toMatchObject({ status: 'exited', exitCode: 0, stdout })
+    resetPerfCounters()
     const warm = await threads.all(60)
     expect(warm.length).toBeGreaterThan(8)
+    // Each step goes on in the instance the last one left, whichever thread is next
+    expect(perfCounters()).toMatchObject({ 'wasm-continuation.warm-instance-hit': warm.length - 1 })
+    expect(perfCounters()['wasm-continuation.warm-instance-miss']).toBeUndefined()
     expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0 })
     expect(written(warm)).toBe(stdout)
     for (const memory of ['cold', 'eager'] as const) expect(await threads.all(60, memory)).toEqual(warm)
