@@ -408,3 +408,65 @@ fn files_have_their_blake3() {
         }
     }
 }
+
+/// What a run of this module has to say for a proof of it, beside the reference's name for it.
+fn begun(module: &[u8], variables: &[(&str, &str)]) -> (Result<Digest, String>, Digest) {
+    let of = Question {
+        environment: statement::environment(0, &"0".repeat(64), variables).unwrap(),
+        max_fuel: 1 << 24,
+        max_memory: 1 << 20,
+        ..Default::default()
+    };
+    let program = stated::program(module).unwrap();
+    let ran = stated::run(&program, None, &of, 1 << 22);
+    (ran.map(|(_, name, _)| name).map_err(|e| e.to_string()), by_reference(module, &of).0)
+}
+
+/// Every C program of the OS asks where it is, of its environment and of the root before it does anything.
+#[test]
+fn a_c_program_begins_as_under_the_reference() {
+    let module = wat::parse_str(include_str!("begins.wat")).unwrap();
+    let (mine, theirs) = begun(&module, &[]);
+    assert_eq!(mine.unwrap(), theirs);
+    let of = Question {
+        environment: statement::environment(0, &"0".repeat(64), &[]).unwrap(),
+        max_fuel: 1 << 24,
+        max_memory: 1 << 20,
+        ..Default::default()
+    };
+    let program = stated::program(&module).unwrap();
+    let proof = stated::prove(&program, None, &of, 1 << 22, 1 << 25, rng()).unwrap();
+    assert_eq!(proof.run, theirs);
+    stated::verify(&program, &proof).unwrap();
+}
+
+/// Where the machine has no answer of its own, there is no proof, though the reference runs on.
+#[test]
+fn what_only_a_run_with_files_answers_has_no_proof() {
+    let program = |call: &str| {
+        wat::parse_str(format!(
+            r#"(module
+              (import "wasi_snapshot_preview1" "environ_sizes_get" (func $environ_sizes (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+              (import "wasi_ext" "proc_chdir" (func $chdir (param i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 8) "/tmp x . /")
+              (func (export "_start") (drop {call})))"#
+        ))
+        .unwrap()
+    };
+    let chdir = |fd: i32, at: u32, len: u32| format!("(call $chdir (i32.const {fd}) (i32.const {at}) (i32.const {len}))");
+    let stat = |fd: i32, at: u32, len: u32| format!("(call $stat (i32.const {fd}) (i32.const 1) (i32.const {at}) (i32.const {len}) (i32.const 64))");
+    let sizes = String::from("(call $environ_sizes (i32.const 64) (i32.const 68))");
+    // The root, under each of its names, has one
+    for call in [chdir(-100, 17, 1), stat(3, 15, 1), sizes.clone()] {
+        let (mine, theirs) = begun(&program(&call), &[]);
+        assert_eq!(mine.as_ref(), Ok(&theirs), "{call}");
+    }
+    for call in [chdir(-100, 8, 4), chdir(-100, 13, 1), chdir(9, 15, 1), stat(3, 13, 1), stat(3, 8, 4), stat(1, 15, 1)] {
+        let (mine, _) = begun(&program(&call), &[]);
+        assert!(mine.as_ref().is_err_and(|why| why.contains("no proof")), "{call}: {mine:?}");
+    }
+    let (mine, _) = begun(&program(&sizes), &[("PWD", "/")]);
+    assert!(mine.as_ref().is_err_and(|why| why.contains("an environment with variables")), "{mine:?}");
+}

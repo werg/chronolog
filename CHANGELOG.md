@@ -8,10 +8,20 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **C programs that ask for their directory and ids at start have proofs**, of whole runs and of job steps: `proc_getcwd`, `proc_ids`, `proc_chdir` to the root, an empty environment and `path_filestat_get` of the root. A run with environment variables still has no proof from a session prover.
+- A job's checkpoint no longer lists the standard descriptors once a program has called `wasi_ext`, so steps of such jobs can be proved.
+<<<<<<< HEAD
 - **Proofs of a recorded job's steps can be made** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)): `chronolog-wasm-native-prover slices` and `proveJobSlicesWith` prove each step and fold the chain into one proof, and a second device goes on from a proved state. A job that reads `/pkg` has no such proof yet.
 - **Breaking: a chain of slices names its job**, and is checked from its first and last states. Slice proofs and chains from before are not taken.
 - A job that made files on the drive has a state that can be proved (`inodes`).
 - A job's first step numbers descriptors as the runtime does, also without POSIX processes.
+=======
+- **Breaking: a session's prover proves the calls with which a C program begins** (`proc_getcwd`, `proc_ids`, `proc_chdir`, an environment without variables, and the root as a directory), so a program that begins so and uses its arguments and standard
+  streams has a proof. A program that names these calls is known by another root, so build the checker and the prover together.
+- **Breaking: a job's checkpoint says of its descriptors 0 to 3 and its directory only what differs from how a job begins**, not whether a call of `wasi_ext` was ever made. A job that had made one had checkpoints that no state of a
+  proved slice could say, which no C program of the OS could avoid.
+- A proved run or slice leaves a `filestat` with all 64 bytes written, and a job's `proc_chdir` by a path costs what the job engine charges for it.
+>>>>>>> origin/wasm-native-steps
 - Two files that a job makes on the drive in different steps under one operation id no longer get the same inode. The checkpoint says how many the job has chosen (`wasiState.inodesChosen`).
 - **Breaking: the state of a job's step that is proved has that count** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)), so states and their slice proofs from before no longer match.
 

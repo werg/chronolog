@@ -207,6 +207,27 @@ it('a job that made files on the drive has its states, with the inodes that it s
   for (const bad of [-1, 0.5, '2']) expect(await resumed(bad)).toMatchObject({ rejected: 'wasi:invalid_checkpoint' })
 }, 120_000)
 
+it('a job that asks where it is, moves and closes an output has its states, which say of its descriptors only what differs from how it began', async () => {
+  const moved = binaryen.parseText(readFileSync(new URL('../../../proofs/wasm-native/tests/moved.wat', import.meta.url), 'utf8')).emitBinary()
+  const { cas, descriptor, job, told, checkpoints, out } = await ran(1, '', moved)
+  expect(out).toMatchObject({ exitCode: 3 })
+  expect(checkpoints.length).toBeGreaterThan(3)
+  const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  let state: JobState | null = null
+  const shapes: string[] = []
+  for (const [i, checkpoint] of checkpoints.entries()) {
+    state = await followJobSlices(job, state, [told[i]!], () => Promise.resolve())
+    expect(await putJobState(other, job, state!, QUANTUM), `slice ${i}`).toBe(checkpoint)
+    const { wasiState } = JSON.parse(decodeUtf8((await cas.get(parseCasRef(checkpoint), 'public'))!.bytes)) as { wasiState: { ext?: { cwd?: string }; openFds?: { fd: number }[] } }
+    const shape = wasiState.ext === undefined ? 'as begun' : `${wasiState.ext.cwd ?? '/'} ${(wasiState.openFds ?? []).map(f => f.fd).join(',')}`
+    if (shapes.at(-1) !== shape) shapes.push(shape)
+    const last = (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', quantumFuel: MAX_FUEL, save: true, checkpointRoot: checkpoint } } })).output
+    expect(last, `from slice ${i}`).toMatchObject({ status: 'exited', exitCode: 3, stdout: out.stdout! })
+  }
+  // The calls of a C program's beginning change nothing that a state says, nor does a move that was undone. A closed output does
+  expect(shapes).toEqual(['as begun', '/mnt/d 0,1,2,3', 'as begun', '/ 0,1,3'])
+}, 120_000)
+
 /** A device that has what it was asked to run and nothing else. What it lacks it asks of `from`, which stands for the log, by name. */
 async function secondDevice(from: ContentAddressedStore, times: number, bytes = program(times)) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: MEMORY, allowWasi: true, polls: 'io+fuel', residency: true })

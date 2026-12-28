@@ -415,6 +415,25 @@ impl Fun {
         self.blocks[b].1 = End::Trap(why.into());
         b
     }
+    /// Goes on if the run's environment has no variables, and else there is no proof: after the time, its only zero is the one that ends the operation's id (docs/RUN_STATEMENT.md).
+    fn no_variables(&mut self) {
+        let other = self.never("an environment with variables");
+        let request = Space::Request.base();
+        // What the request says of its environment: how long it is, and from where on it lies
+        let length = self.load(K(request), 120, 8);
+        let at = self.reg();
+        self.mov(at, K(8));
+        let (look, next, done) = (self.block(), self.block(), self.block());
+        self.end(End::Jump(look));
+        self.at = look;
+        self.end(End::Br(Cc::Lt, true, R(at), length, next, other));
+        self.at = next;
+        let byte = self.load(R(at), request + 136, 1);
+        self.i(I::Alu(Alu::Add, true, at, R(at), K(1)));
+        self.end(End::Br(Cc::Ne, true, byte, K(0), look, done));
+        self.at = done;
+        self.check(Cc::Eq, R(at), length, other);
+    }
     /// Something that the reference does and we have no proof of.
     fn never(&mut self, why: &str) -> Block {
         let b = self.block();
@@ -655,7 +674,8 @@ const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 
 /// The WASI calls that can be proved so far: they do and cost what `chronolog-wasi-proof-core` says, or the run has no proof. What that crate refuses with an error has none.
 fn import(name: &str, exit: usize, place: Place) -> Fun {
-    let mut f = Fun::new(4, 4, FRAME, place);
+    let params = if name == "path_filestat_get" { 5 } else { 4 };
+    let mut f = Fun::new(params, params, FRAME, place);
     let mem = place.memory;
     f.results = 1;
     let ok = |f: &mut Fun| {
@@ -787,7 +807,149 @@ fn import(name: &str, exit: usize, place: Place) -> Fun {
             f.store(R(result), mem, R(all), 4);
             ok(&mut f);
         }
+        // Without variables, so there is nothing to hand over: the order of several is the runtime's, and isn't in the statement
+        "environ_sizes_get" => {
+            f.call_fuel(None);
+            f.no_variables();
+            let out = f.never("a call with buffers outside of the memory");
+            for to in [0, 1] {
+                f.bounds(R(to), K(4), out);
+                f.store(R(to), mem, K(0), 4);
+            }
+            ok(&mut f);
+        }
+        "environ_get" => {
+            f.call_fuel(None);
+            f.no_variables();
+            ok(&mut f);
+        }
+        // The one directory that is there from the start is the root, as number 3
+        "fd_prestat_get" | "fd_prestat_dir_name" => {
+            f.call_fuel(None);
+            let none = f.block();
+            f.check(Cc::Eq, R(0), K(ROOT_FD), none);
+            let out = f.never("a call with buffers outside of the memory");
+            if name == "fd_prestat_get" {
+                f.bounds(R(1), K(8), out);
+                f.store(R(1), mem, K(0), 1);
+                f.store(R(1), mem + 4, K(1), 4);
+            } else {
+                let (some, done) = (f.block(), f.block());
+                f.end(End::Br(Cc::Ne, true, R(2), K(0), some, done));
+                f.at = some;
+                f.bounds(R(1), K(1), out);
+                f.store(R(1), mem, K(u64::from(b'/')), 1);
+                f.end(End::Jump(done));
+                f.at = done;
+            }
+            ok(&mut f);
+            f.at = none;
+            errno(&mut f, ERRNO_BADF);
+        }
+        // Of the root alone: nobody has written there, and it has no times
+        "path_filestat_get" => {
+            let (fd, path, length, stat) = (0, 2, 3, 4);
+            f.call_fuel(Some(R(length)));
+            let other = f.never("a path other than the root");
+            f.check(Cc::Eq, R(fd), K(ROOT_FD), other);
+            f.check(Cc::Eq, R(length), K(1), other);
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(path), K(1), out);
+            let byte = f.load(R(path), mem, 1);
+            f.check(Cc::Eq, byte, K(u64::from(b'.')), other);
+            f.bounds(R(stat), K(64), out);
+            // Device, inode, type (a directory), links, size and three times
+            for (at, value, bytes) in [(0, 1, 8), (8, 1, 8), (16, 0, 8), (16, 3, 1), (24, 1, 8), (32, 0, 8), (40, 0, 8), (48, 0, 8), (56, 0, 8)] {
+                f.store(R(stat), mem + at, K(value), bytes);
+            }
+            ok(&mut f);
+        }
         _ => f.end(End::Never(format!("the call {name}"))),
+    }
+    f
+}
+
+const ROOT_FD: u64 = 3;
+const ERRNO_BADF: u64 = 8;
+const ERRNO_NOTDIR: u64 = 54;
+const ERRNO_RANGE: u64 = 68;
+
+fn errno(f: &mut Fun, errno: u64) {
+    f.mov(0, K(errno));
+    f.end(End::Return);
+}
+
+/// The calls of `wasi_ext` that can be proved, as [`import`]: those about who and where a program is. A run without files is the first process, and in the root for as long as it lasts.
+fn ext_import(name: &str, place: Place) -> Fun {
+    let mut f = Fun::new(4, 4, FRAME, place);
+    let mem = place.memory;
+    f.results = 1;
+    match name {
+        "proc_ids" => {
+            f.call_fuel(None);
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(0), K(8), out);
+            f.store(R(0), mem, K(1), 4);
+            f.store(R(0), mem + 4, K(0), 4);
+            errno(&mut f, 0);
+        }
+        "proc_getcwd" => {
+            let (path, room, length) = (0, 1, 2);
+            let fits = f.reg();
+            f.i(I::Set(Cc::Ne, true, fits, R(room), K(0)));
+            f.call_fuel(Some(R(fits)));
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(path), R(room), out);
+            f.bounds(R(length), K(4), out);
+            f.store(R(length), mem, K(1), 4);
+            let short = f.block();
+            f.check(Cc::Ne, R(room), K(0), short);
+            f.store(R(path), mem, K(u64::from(b'/')), 1);
+            errno(&mut f, 0);
+            f.at = short;
+            errno(&mut f, ERRNO_RANGE);
+        }
+        "proc_chdir" => {
+            let (fd, path, length) = (0, 1, 2);
+            f.call_fuel(Some(R(length)));
+            let other = f.never("a directory other than the root");
+            let (by_path, by_fd, cwd) = (f.block(), f.block(), f.block());
+            f.end(End::Br(Cc::Ne, true, R(length), K(0), by_path, cwd));
+            f.at = cwd;
+            // `AT_FDCWD`, -100
+            f.end(End::Br(Cc::Eq, true, R(fd), K(u64::from(-100i32 as u32)), by_path, by_fd));
+            f.at = by_path;
+            let from_root = f.block();
+            let check = f.block();
+            f.end(End::Br(Cc::Eq, true, R(fd), K(ROOT_FD), check, from_root));
+            f.at = from_root;
+            f.check(Cc::Eq, R(fd), K(u64::from(-100i32 as u32)), other);
+            f.end(End::Jump(check));
+            f.at = check;
+            f.check(Cc::Eq, R(length), K(1), other);
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(path), K(1), out);
+            let byte = f.load(R(path), mem, 1);
+            let (slash, ok) = (f.block(), f.block());
+            f.end(End::Br(Cc::Eq, true, byte, K(u64::from(b'/')), ok, slash));
+            f.at = slash;
+            f.check(Cc::Eq, byte, K(u64::from(b'.')), other);
+            f.end(End::Jump(ok));
+            f.at = ok;
+            errno(&mut f, 0);
+            // `fchdir`: the standard files are no directories, and no other number is open
+            f.at = by_fd;
+            let (root, standard, none) = (f.block(), f.block(), f.block());
+            f.end(End::Br(Cc::Eq, true, R(fd), K(ROOT_FD), root, standard));
+            f.at = root;
+            errno(&mut f, 0);
+            f.at = standard;
+            f.check(Cc::Lt, R(fd), K(ROOT_FD), none);
+            errno(&mut f, ERRNO_NOTDIR);
+            f.at = none;
+            errno(&mut f, ERRNO_BADF);
+        }
+        _ => f.end(End::Never(format!("the call wasi_ext.{name}"))),
     }
     f
 }
@@ -2744,6 +2906,7 @@ fn build<'m>(m: &'m CompiledModule, lib: Option<&CompiledLibrary>, role: Role, r
                 system_import(&i.name, place).unwrap()
             }
             (Role::Open | Role::Guest, "wasi_snapshot_preview1") => import(&i.name, 1, place),
+            (Role::Open | Role::Guest, "wasi_ext") => ext_import(&i.name, place),
             (Role::Closing | Role::System, "chronolog_proc") => closing_import(&i.name, place),
             _ => {
                 let mut f = Fun::new(0, 0, FRAME, place);
