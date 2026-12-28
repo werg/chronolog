@@ -99,6 +99,11 @@ export interface BatchUse {
   readonly how: BatchHow
   /** Something it reads that never changes once it is there, such as a program under its hash. Whoever reads it needn't wait for what others may still write there. */
   readonly fixed?: true
+  /**
+   * Only which program stands there matters to it, which the runner looks up for whoever asks that program. No announcement changes that sooner than `LEAST_NOTICE_MS` after it, so it
+   * needn't wait for what others may still write there since. The runner alone says so.
+   */
+  readonly row?: true
   /** It writes there, and nothing that others add before it can make it fail, as with a payment out of a balance. Without this it may, and then it isn't sure of its effect before that time is closed. */
   readonly spends?: true
   /**
@@ -172,7 +177,7 @@ export interface BatchBegins {
   /** So long before it holds has a change to be announced (ms). */
   readonly notice: number
 }
-/** A topic below another program that begins during `start` (C1). */
+/** A topic below another program that begins during `start`. */
 export interface BatchStartBelow extends BatchBegins {
   /** As the one above names it. */
   readonly topic: string

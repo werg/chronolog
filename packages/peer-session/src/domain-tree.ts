@@ -70,7 +70,7 @@ const NOTHING = noRows()
 
 /** Path in `DomainTree` to a batch topic's own state tree (`['tree', ...segments, '']`).
  *  Because no topic segment may be empty, `['tree', ...prefix.split('/')]` is a single Merkle node
- *  whose digest commits to `prefix` and every topic below it, and nothing outside that branch (C2). */
+ *  whose digest commits to `prefix` and every topic below it, and nothing outside that branch. */
 export const treeTopicPath = (topic: string): Path => ['tree', ...topic.split('/'), '']
 /** Minimal nested `{}` skeleton under `tree` so `Tree.keysAt(treeTopicPath(topic))` finds every ancestor segment. */
 export const treeTopicSkeleton = (topic: string): Record<string, unknown> => ({
@@ -109,7 +109,7 @@ function nestedEmptyMaps(prefix: string, created: ReadonlySet<string>): Record<s
   return out
 }
 
-/** The edits for plain topics and batch topics, in a private state or a public one. Batch topics live under `['tree', ...segments, '']` so every prefix has one branch root (C2). */
+/** The edits for plain topics and batch topics, in a private state or a public one. Batch topics live under `['tree', ...segments, '']` so every prefix has one branch root. */
 function allTopicEdits(before: TopicState, after: TopicState, isPrivate: boolean, creates: Edit[], out: Edit[]): void {
   const changed = [...after.changedSince(before)]
   if (changed.length === 0) return
@@ -575,7 +575,7 @@ export class DomainTree {
   }
 
   /**
-   * Branch hash and Merkle proof for `prefix` and everything below it (C2).
+   * Branch hash and Merkle proof for `prefix` and everything below it.
    * - With `path === null`: returns the branch's root (`branchRoot`, or null if absent) and a witness proving it inside `domainRoot` (`tree.root`).
    * - With `path = [relTopic, ...sub]` (where `relTopic === ''` is `prefix` itself): returns a witness proving `[...relSegs, '', ...sub]` directly against `branchRoot`.
    */
@@ -842,7 +842,7 @@ export class DomainTree {
   /** The root of `rows`, with what the log goes by there if somebody is to sign it. */
   root(rows: DomainRows, log: LogRows | null = null): Uint8Array { return this.#point(rows, log).tree.root }
 
-  /** The branch root covering `prefix` and every batch topic below it (null if empty), without touching anything outside that branch (C2). */
+  /** The branch root covering `prefix` and every batch topic below it (null if empty), without touching anything outside that branch. */
   branchRoot(rows: DomainRows, prefix: string, log: LogRows | null = null): Uint8Array | null {
     const digest = this.#parts.digest(this.#point(rows, log).tree, treeBranchPath(prefix))
     if (digest !== null && 'found' in digest) throw damaged('a part on the way was not loaded')

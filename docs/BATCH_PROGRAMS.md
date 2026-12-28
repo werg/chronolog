@@ -141,6 +141,7 @@ a second table. No row means that nothing began there. Who wants to know what st
 - *Another program, another config, a shorter notice and the end* are for the one above to say, in `settle`: `changes: [{ topic, from, program?, config?, notice?, end? }]`. It names the topic in its `uses` as `write`, which gives it the row and nothing of the state.
   Each is announced first, as `next`. The runner takes none whose `from` is earlier than the fact's time and the notice in force (`program:early`). From `from` on it holds without anybody doing anything: whoever asks names the new program. What counts is the
   time of the fact that asks, never a clock. Another announcement takes the place of the one before and begins the time anew; `{ topic, stays: true }` takes it back; `{ topic, notice }` makes the notice longer at once.
+- *However short the notice,* nothing announced holds sooner than ten minutes later (`LEAST_NOTICE_MS`). So whoever only asks a program (`row` in the uses of the bound) needn't wait for what others may still write at that topic: with members who agree topic by topic, an entry lasts after one exchange as if nothing stood above the topics that it writes.
 - *The notice in force* is the smallest of those on the way down from below the topmost program. The end of a topic takes along all below it, and nobody can promise more than what stands above does.
 - *A program that has ended* keeps its row, so its name is never given again, and nothing below it can be asked.
 - *Another program goes on from the state as it is,* if its `about` says that it can (`adopts`, `same`) and it has all of its tables of amounts. The entry that announces it declares both modules. Else it is refused (`program:follows`). *Not in this step:* a conversion below a program.
@@ -294,11 +295,8 @@ A session does all of this by itself, and a program knows nothing of it: its pat
 
 ## A fact that is its own entry
 
-A public batch entry may bear its author's own signature inside its `seal` part (`ownSeal`) and carry `null` for the outer `EntrySeal`, so a plain payment carries one signature instead of two. Then `bound([{ payload, seal }])` returns `entry: { id, request, by, datedMs, fromMs?, untilMs?, chain?, signatures }`. Because no outer signature covers the envelope, both `LogService` (at ingress) and every syncing peer (`EntryLog` / `BatchBinding`) enforce a strict deterministic wire binding:
-
-- `seed` equals `meta.id`, `head.at` equals `meta.datedMs` (within `[fromMs, untilMs]` if set), `head.by` equals `meta.by`, `request` equals `meta.request`, and the single `do/0` command targets the canonical first topic `bound.uses[0].name` with command `'entry'`.
-- `signers` and `content` match `bound` exactly; no `note/*`, `say/*`, `expects`, `shown`, `approved`, `with`, `family`, `entry`, `clock`, or extra commands are permitted.
-- Every signature in `meta.signatures` must verify under ML-DSA-65. Any mutated envelope or invalid seal is rejected at ingress and never enters the log.
+A payload may bear its author's own signature. Then `bound` also says whose it is, its id, its dates and which signature is to be checked. What proves the
+payload and is not in its id stands beside it as `seal`. With a wrong seal there is no `entry`, and `run` refuses the fact.
 
 ## Signatures
 

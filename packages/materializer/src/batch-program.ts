@@ -20,7 +20,7 @@
  * stands in its bytes, and nothing else ever stands there. So it can be done at any time after the fact counted, in any order.
  */
 import { bytesToHex, compareBytes, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes, principalIdSync, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
-import { WASM_INSTRUCTIONS_PER_FUEL, wasmFuel } from '@chronolog/kernel'
+import { LEAST_NOTICE_MS, WASM_INSTRUCTIONS_PER_FUEL, wasmFuel } from '@chronolog/kernel'
 import { verifyMLDSA65Sync } from '@chronolog/protocol'
 import { computeCasHash } from '@chronolog/records'
 import { stateParts, WitnessError, type NotShown, type PartsTree, type StateParts, type TreeWords, type WordEdits } from '@chronolog/state-tree'
@@ -696,7 +696,7 @@ class Program implements BatchProgram {
         if (change.notice < notice) { code('program:early'); return }
         to = { ...row, notice: change.notice, ...(next === undefined ? {} : { next }) }
       } else {
-        if (change.next.fromMs < fact.atMs + Math.min(notice, (part.under ?? alone)?.notice ?? Infinity)) { code('program:early'); return }
+        if (change.next.fromMs < fact.atMs + Math.max(LEAST_NOTICE_MS, Math.min(notice, (part.under ?? alone)?.notice ?? Infinity))) { code('program:early'); return }
         if (change.next.program !== undefined) {
           const [was, then] = [program, change.next.program].map(module => this.#declared(module, behind, host, elsewhere))
           if (was == null || then == null) { code('program:none'); return }
@@ -875,7 +875,7 @@ class Program implements BatchProgram {
     }))
   }
 
-  /** Runs `start` for this program at `context.at` (undefined for the topmost), and recursively for any programs it begins below itself (C1). */
+  /** Runs `start` for this program at `context.at` (undefined for the topmost), and recursively for any programs it begins below itself. */
   #startAt(
     context: BatchContext, genesis: Uint8Array, host: BatchHost, keysOf: ((name: string) => readonly BatchKey[]) | undefined,
     open: Open, nows: TopicNow[], numbers: Map<string, number>, layer: number,

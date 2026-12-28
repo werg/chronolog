@@ -35,8 +35,8 @@ export interface UsedEntry extends TopicEntry {
   readonly adds: readonly string[]
   /** What it only reads. */
   readonly reads: readonly string[]
-  /** Of all these the topics where something earlier that comes later could still make it fail: it lasts only once they are closed up to its date. */
-  readonly awaits: readonly string[]
+  /** Of all these the topics where something earlier that comes later could still make it fail, and dated up to when: it lasts only once they are closed through that. */
+  readonly awaits: readonly { readonly topic: string; readonly throughMs: number }[]
   /** Through which time the authority has to be final so that nothing it says can change this entry any more. */
   readonly ruledMs: number
 }
@@ -125,11 +125,11 @@ export class SessionPlaces {
     if (line.lasts.by !== by) {
       const ids = new Set<string>(), open = new Set<string>()
       const facts = now.facts.filter(f => f.t > histories.closedMs && decided.get(f.id) !== 'refused').sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : 1))
-      for (const { id, t } of facts) {
+      for (const { id } of facts) {
         const entry = now.entryOf(id)
         // It may touch anything
         if (entry === undefined) break
-        if (decided.get(id) === 'accepted' && entry.ruledMs <= now.authorityFinalMs && ![...entry.writes, ...entry.reads].some(topic => open.has(topic)) && entry.awaits.every(topic => histories.closedIn(topic) >= t) && succeeded(id)) ids.add(id)
+        if (decided.get(id) === 'accepted' && entry.ruledMs <= now.authorityFinalMs && ![...entry.writes, ...entry.reads].some(topic => open.has(topic)) && entry.awaits.every(({ topic, throughMs }) => histories.closedIn(topic) >= throughMs) && succeeded(id)) ids.add(id)
         else for (const topic of [...entry.writes, ...entry.adds]) open.add(topic)
       }
       line.lasts = { by, ids }

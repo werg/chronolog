@@ -43,14 +43,14 @@ const treesIn = (states: ReadonlyMap<string, unknown>): ((topic: string) => Topi
 export class BatchCalls {
   constructor(readonly access: BatchCallsAccess) {}
 
-  /** What `program` answers to the states of a snapshot, routing to a sub-program when `topic` names one (C7). */
+  /** What `program` answers to the states of a snapshot, routing to a sub-program when `topic` names one. */
   ask(program: BatchBinding, input: BatchQuery, states: ReadonlyMap<string, unknown>, topic?: string, atMs?: number): Promise<Uint8Array> {
     return program.ask(input, treesIn(states), topic, atMs)
   }
 
   async boundOf(domain: string, topic: string, payload: Uint8Array): Promise<BatchPayloadBound | null> {
     const { program } = await this.#at(domain, topic)
-    const [bound] = program.bound([{ payload }])
+    const [bound] = program.bound([payload])
     if (bound == null) {
       const fault = program.faultOf(payload)
       if (fault !== null) throw new Error(`BATCH_PROGRAM_FAULT: ${fault}`)
@@ -130,14 +130,14 @@ export class BatchCalls {
     return { root, ...(final === null ? {} : { cut: final.cut }), witness: witness!, ...(relPath === undefined ? {} : { path: relPath }) }
   }
 
-  /** Proves a branch root `prefix` inside the domain state root (when `path === null`), or a row under `prefix` directly against `branchRoot` (C2). */
+  /** Proves a branch root `prefix` inside the domain state root (when `path === null`), or a row under `prefix` directly against `branchRoot`. */
   async proveBranch(domain: string, prefix: string, path: Path | null, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly domainRoot: Uint8Array; readonly branchRoot: Uint8Array | null; readonly cut?: FinalCut; readonly path: Path; readonly witness: Uint8Array }> {
     const final = at === 'final' ? await this.finalState(domain) : null, state = final?.state ?? at as StateRef
     const res = await this.access.states.reading(domain, state, tree => tree.proveBranch(state, prefix, path, options), true)
     return { ...res, ...(final === null ? {} : { cut: final.cut }) }
   }
 
-  /** What program/config/notice holds at `topic` below a batch program at `atMs`, walking ancestors (C7). */
+  /** What program/config/notice holds at `topic` below a batch program at `atMs`, walking ancestors. */
   async held(domain: string, topic: string, atMs: number, at: 'live' | 'final' = 'live'): Promise<BatchHeld | null> {
     const { program, engine } = await this.#at(domain, topic, at)
     return program.held({ topic, atMs }, name => engine.batchTopic(name))

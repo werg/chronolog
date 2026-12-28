@@ -5,29 +5,32 @@
  * A read of the state that fails is never an outcome. The call ends and gives what was finished before; the parts are fetched and it goes on, or the fold stops
  * there and tries again (`FoldInterruptedError`). The program learns nothing of it.
  */
-import { bytesToHex, concatBytes, hexToBytes, isTemplate, sha256Sync, templateOf } from '@chronolog/canonical'
-import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchInput, type BatchCommandDone, type BatchDomainProgram, type LogEntry, type TopicTree, type TreeState } from '@chronolog/kernel'
+import { bytesToHex, concatBytes, hexToBytes, isTemplate, isTopicName, sha256Sync, templateOf } from '@chronolog/canonical'
+import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TopicTree, type TreeState } from '@chronolog/kernel'
 import type { StatePart } from '@chronolog/materializer'
 import type * as BatchHostModule from '@chronolog/materializer/batch-program'
 import type { BatchAbout, BatchAdopted, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchFact, BatchHeld, BatchHost, BatchLimits, BatchPlace, BatchProgram, BatchRefused, BatchResult, BatchState, BatchTopic } from '@chronolog/materializer/batch-program'
 import { CasContentInvalidError, CasMissingNodeError, readBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './datalog-authority.js'
-import { BatchInterfaceUnknownError, type BatchAccess, type BatchQuery, type PlaceBelow } from './batch-config.js'
-import type { Checks, OuterEntry } from './entry-log.js'
-import type { KeyOf } from './log-keys.js'
+import { BatchInterfaceUnknownError, type BatchAccess, type BatchBindingConfig, type BatchQuery, type PlaceBelow } from './batch-config.js'
 import { declaredContent } from './log-programs.js'
 import type { TopicKeys } from './log-session-states.js'
 import type { BatchBoundBelow } from './log-session-types.js'
-import { batchPrefixOf, ownSealedChecks, ownSealedMetaOf, parseBatchBindConfig, type OwnSealedMeta } from './own-seal.js'
 import type { TopicNodes } from './topic-nodes.js'
 
 /** The most a module, or what a program begins with, may take. */
 const MAX_CONTENT_BYTES = 64 * 1024 * 1024
 
-const prefixOf = batchPrefixOf
-function configOf(binding: BindRegister): { readonly program: Uint8Array; readonly limits: BatchLimits } | null {
-  const parsed = parseBatchBindConfig(binding)
-  return parsed === null ? null : { program: parsed.program, limits: parsed.limits }
+const PAGE = 65_536
+/** What stands before the names that the program gives (`BatchBindingConfig.below`). */
+const prefixOf = (config: unknown): string => { const below = (config as Partial<BatchBindingConfig> | null | undefined)?.below; return typeof below === 'string' ? `${below}/` : '' }
+function configOf({ config }: BindRegister): { readonly program: Uint8Array; readonly limits: BatchLimits } | null {
+  const { program, limits, below } = (config ?? {}) as Partial<BatchBindingConfig>
+  if (below !== undefined && (typeof below !== 'string' || !isTopicName(below) || isTemplate(below))) return null
+  if (typeof program !== 'string' || !/^(?:[0-9a-f]{2})*$/u.test(program) || limits === null || typeof limits !== 'object') return null
+  const { maxGuard, memoryBytes, judgeFuel } = limits, whole = (n: unknown, most: number): boolean => Number.isSafeInteger(n) && (n as number) > 0 && (n as number) <= most
+  if (!whole(maxGuard, 2 ** 40) || !whole(memoryBytes, 2 ** 32 - PAGE) || memoryBytes % PAGE !== 0 || !whole(judgeFuel, 2 ** 40)) return null
+  return { program: hexToBytes(program), limits: { maxGuard, memoryBytes, judgeFuel } }
 }
 
 /** The state of a topic by its name; undefined where there is none. */
@@ -297,32 +300,16 @@ export class BatchBinding implements BatchDomainProgram {
 
   get approves(): boolean { return this.#now()?.program.about.approves === true }
 
-  bound(inputs: readonly BatchInput[]): readonly (BatchCommandBound | null)[] { return this.#boundsOf(inputs).map(b => b.named) }
+  bound(inputs: readonly Uint8Array[]): readonly (BatchCommandBound | null)[] { return this.#boundsOf(inputs).map(b => b.named) }
 
-  /** Canonical wire metadata for authoring a C4 self-sealed entry, or `null` if invalid. */
-  ownMeta(input: Uint8Array, seal: Uint8Array): OwnSealedMeta | null {
-    if (!this.loaded) return null
-    return ownSealedMetaOf(this.#boundsOf([{ payload: input, seal }])[0]!)
-  }
-
-  /** Strict wire + signature verification of a C4 self-sealed entry (`seal === null && ownSeal !== null`). */
-  ownChecks(outer: OuterEntry, entry: LogEntry, keyOf: KeyOf): Checks {
-    if (entry.ownSeal === null || entry.commands.length !== 1) return null
-    const input = entry.commands[0]!.input
-    if (!(input instanceof Uint8Array)) return null
-    if (!this.loaded) return { missing: entry.head.by }
-    return ownSealedChecks(outer, entry, this.#boundsOf([{ payload: input, seal: entry.ownSeal }])[0]!, keyOf)
-  }
-
-  #boundsOf(inputs: readonly BatchInput[]): readonly { readonly own: BatchBound | null; readonly named: BatchBound | null }[] {
+  #boundsOf(inputs: readonly Uint8Array[]): readonly { readonly own: BatchBound | null; readonly named: BatchBound | null }[] {
     const ready = this.#now()
     if (ready === null) return inputs.map(() => ({ own: null, named: null }))
-    const items = inputs.map(({ payload, seal = NOTHING }) => ({ payload, seal }))
-    const names = items.map(({ payload, seal }) => seal.length === 0 ? bytesToHex(sha256Sync(payload)) : bytesToHex(sha256Sync(concatBytes(payload, seal)))), asked = names.map((name, i) => [name, i] as const).filter(([name]) => !this.#bounds.has(name))
+    const names = inputs.map(input => bytesToHex(sha256Sync(input))), asked = names.map((name, i) => [name, i] as const).filter(([name]) => !this.#bounds.has(name))
     if (asked.length > 0) {
       const { host: { BatchFaultError }, program, context } = ready
       let answers: readonly (BatchBound | null)[]
-      try { answers = program.bound(context, asked.map(([, i]) => items[i]!)) } catch (error) {
+      try { answers = program.bound(context, asked.map(([, i]) => ({ payload: inputs[i]!, seal: NOTHING }))) } catch (error) {
         // A config that the program does not take: every device finds that
         if (!(error instanceof BatchFaultError) || error.reason !== 'config') throw this.#fault(error)
         answers = asked.map(() => null)
@@ -341,9 +328,9 @@ export class BatchBinding implements BatchDomainProgram {
     const ready = this.#now()
     if (ready === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_UNRUNNABLE:${this.hash}` })
     const { program, host: { BatchInterruptedError } } = ready, nodes = this.#access.topics(this.#domain)
-    const bounds = this.#boundsOf(commands.map(c => ({ payload: c.input, ...(c.entry.ownSeal === null ? {} : { seal: c.entry.ownSeal }) }))), now = new Map<string, TreeState | null>(topics)
+    const bounds = this.#boundsOf(commands.map(c => c.input)), now = new Map<string, TreeState | null>(topics)
     const facts = await Promise.all(commands.map(async ({ entry, input, atMs, placeMs, shown }): Promise<BatchFact> => ({
-      id: hexToBytes(entry.id), author: hexToBytes(entry.by), atMs, payload: input, seal: entry.ownSeal ?? NOTHING, content: await this.#declared(entry, placeMs),
+      id: hexToBytes(entry.id), author: hexToBytes(entry.by), atMs, payload: input, seal: NOTHING, content: await this.#declared(entry, placeMs),
       ...(shown !== undefined && shown.length > 0 ? { shown } : {}),
     })))
     const call = this.#newCall(ready)
@@ -403,7 +390,7 @@ export class BatchBinding implements BatchDomainProgram {
 
   // ---- as a session asks it ----
 
-  /** What it answers from the states that `stateOf` gives. Routes automatically to a sub-program when `topic` names one (C7). */
+  /** What it answers from the states that `stateOf` gives. Routes automatically to a sub-program when `topic` names one. */
   async ask(query: unknown, stateOf: StateOf, topic?: string, atMs = Number.MAX_SAFE_INTEGER): Promise<Uint8Array> {
     const { name, ask, topics = [], at } = (query ?? {}) as Partial<BatchQuery>
     if (typeof name !== 'string' || !(ask instanceof Uint8Array) || !Array.isArray(topics) || !topics.every((t): t is string => typeof t === 'string')) throw new Error('BATCH_QUERY_INVALID: a batch program is asked { name, ask, topics? }')
@@ -438,7 +425,7 @@ export class BatchBinding implements BatchDomainProgram {
   /**
    * What `topic` is held by if it has a program of its own below this one. Null: nothing began there.
    * Walks every ancestor prefix below the bound root so `notice` is the minimum along the path and
-   * `ended` is true whenever `topic` or any ancestor ended (docs/BATCH_PROGRAMS.md, C7).
+   * `ended` is true whenever `topic` or any ancestor ended (docs/BATCH_PROGRAMS.md).
    */
   async held({ topic, atMs }: PlaceBelow, stateOf: StateOf): Promise<BatchHeld | null> {
     await this.ready()
@@ -465,7 +452,7 @@ export class BatchBinding implements BatchDomainProgram {
     return self === null ? null : { ...self, notice: minNotice, ended: anyEnded }
   }
 
-  /** Resolves the deepest sub-program topic owning `topic` at `atMs`, or `undefined` if owned by the bound program itself (C7). */
+  /** Resolves the deepest sub-program topic owning `topic` at `atMs`, or `undefined` if owned by the bound program itself. */
   async resolvePlace(topic: string, stateOf: StateOf, atMs: number): Promise<PlaceBelow | undefined> {
     if (isTemplate(topic) || !topic.startsWith(this.#below)) return undefined
     const own = this.#own(topic)

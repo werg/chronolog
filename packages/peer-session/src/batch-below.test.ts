@@ -1,18 +1,12 @@
-// Comprehensive tests for Step 1 of docs/specs/28-WHAT-IS-LEFT-TO-BUILD.md:
-// C1 (start with programs below programs), C2 (branch roots), C3 (upstream evidence fuel at 125 inst/byte),
-// C4 (self-sealed entries hardened on service + peers against redating, re-seeding, extra parts, junk seals),
-// C7 (held with ancestor walk, plus query/queryFinal/queryAtSnapshot/changes of sub-programs directly by topic),
-// C8 (512-byte topic names).
+// Programs below a batch program as a log has them: how they begin with it, what is asked and shown of each by its topic alone, and what evidence of them costs.
 import { readFileSync } from 'node:fs'
-import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, principalIdSync, utf8 } from '@chronolog/canonical'
-import { signMLDSA65Sync } from '@chronolog/crypto'
-import { decodeAnyEntry, encodeEntry, type Entry } from '@chronolog/kernel'
+import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { check } from '@chronolog/state-tree'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
-  aboveOf, all, cbor, fact, get, key, load, MODULE, NOW, PUBLIC, seal, set, settle, Store, topicOf,
+  aboveOf, all, cbor, fact, get, key, load, MODULE, NOW, PUBLIC, set, settle, Store, topicOf,
 } from '../../materializer/src/batch-program.test-support.js'
 import { batchConfig, createLog, createLogIdentity, LogService, LogSession, putGenesis } from './index.js'
 
@@ -22,8 +16,8 @@ const ABOVE = 'b1'.repeat(32), PLAIN = MODULE
 const sandbox = new QuickJsSandbox()
 afterAll(() => { sandbox.dispose() })
 
-describe('Step 1: Chronolog foundations (C1, C2, C3, C4, C7, C8)', () => {
-  it('C1: start recursively begins programs below programs (3 layers) and refuses on child refusal or depth > 4', async () => {
+describe('programs below a batch program, in a log', () => {
+  it('start recursively begins programs below programs (3 layers) and refuses on child refusal or depth > 4', async () => {
     const [above, plain] = await Promise.all([load(ABOVE_WASM, {}, ABOVE), load(WASM, {}, PLAIN)])
     const store = new Store()
     store.programs.set(ABOVE, above)
@@ -79,7 +73,7 @@ describe('Step 1: Chronolog foundations (C1, C2, C3, C4, C7, C8)', () => {
     expect(() => above.start(PUBLIC, layer(4), store)).toThrow('too many programs one below another')
   })
 
-  it('C3: upstream evidence billing (a5fefd76a) bounds witness bytes <= 9300*topics + 80*fuel without double-charging', async () => {
+  it('bounds witness bytes <= 9300*topics + 80*fuel without double-charging', async () => {
     const plain = await load(WASM, {}, PLAIN)
     const store = new Store()
     store.programs.set(PLAIN, plain)
@@ -104,9 +98,9 @@ describe('Step 1: Chronolog foundations (C1, C2, C3, C4, C7, C8)', () => {
     }
   })
 
-  it('C1 + C2 + C4 + C7 + C8 end-to-end: sub-program queries/changes by topic, ancestor-aware held, and hardened C4 rejecting all review PoC attacks', async () => {
+  it('answers, tells its changes and is shown by the topic alone, whatever stands above', async () => {
     const clock = { t: 1_800_000_000_000 }, now = () => clock.t
-    const owner = createLogIdentity(), payer = createLogIdentity()
+    const owner = createLogIdentity()
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const genesis = await createLog(service, { creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 } })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -117,16 +111,16 @@ describe('Step 1: Chronolog foundations (C1, C2, C3, C4, C7, C8)', () => {
     const plainHash = await cas.put(WASM, [], 'public')
     const aboveHash = await cas.put(ABOVE_WASM, [], 'public')
 
-    // C8: long nested topic name > 160 bytes inside `book/deal/<id>`
+    // long nested topic name > 160 bytes inside `book/deal/<id>`
     const longId = 'a'.repeat(64)
     const leafGenesis = encodeCanonicalCbor([[key('bal'), key('init-ok')]])
-    // Note: book has shorter notice (30_000) than deal (60_000) to test C7 min-notice ancestor walk!
+    // Note: book has shorter notice (half an hour) than deal (an hour) to test C7 min-notice ancestor walk!
     const bookGenesis = encodeCanonicalCbor(cbor({
       own: [[key('bookRow'), key('book-val')]],
-      begins: [{ topic: `deal/${longId}`, program: hexToBytes(plainHash), config: PUBLIC.config, notice: 60_000n, genesis: leafGenesis }],
+      begins: [{ topic: `deal/${longId}`, program: hexToBytes(plainHash), config: PUBLIC.config, notice: 3_600_000n, genesis: leafGenesis }],
     }))
     const topGenesis = encodeCanonicalCbor(cbor({
-      begins: [{ topic: 'book', program: hexToBytes(aboveHash), config: PUBLIC.config, notice: 30_000n, genesis: bookGenesis }],
+      begins: [{ topic: 'book', program: hexToBytes(aboveHash), config: PUBLIC.config, notice: 1_800_000n, genesis: bookGenesis }],
     }))
     const began = await putGenesis(cas, topGenesis)
     const bound = await session.bindTopic({
@@ -139,17 +133,17 @@ describe('Step 1: Chronolog foundations (C1, C2, C3, C4, C7, C8)', () => {
     expect(bound).toMatchObject({ ok: true })
     for (let i = 0; i < 4; i++) { clock.t += 200; await session.syncWithHost() }
 
-    // C7: LogSession.held inspects nested sub-programs AND walks ancestors for effective min notice
-    expect(await session.held('book', clock.t)).toMatchObject({ program: aboveHash, notice: 30_000, ended: false })
-    expect(await session.held(`book/deal/${longId}`, clock.t)).toMatchObject({ program: plainHash, notice: 30_000, ended: false })
+    // LogSession.held inspects nested sub-programs AND walks ancestors for effective min notice
+    expect(await session.held('book', clock.t)).toMatchObject({ program: aboveHash, notice: 1_800_000, ended: false })
+    expect(await session.held(`book/deal/${longId}`, clock.t)).toMatchObject({ program: plainHash, notice: 1_800_000, ended: false })
 
-    // C7: query, queryFinal, queryAtSnapshot of a sub-program DIRECTLY BY ITS TOPIC (no `at`, no `'top'`!)
+    // query, queryFinal, queryAtSnapshot of a sub-program DIRECTLY BY ITS TOPIC (no `at`, no `'top'`!)
     expect(await session.query(`book/deal/${longId}`, { name: 'fixture/read/1', ask: key('bal') })).toEqual(utf8('init-ok'))
     expect(await session.queryAtSnapshot(session.captureSnapshot(), `book/deal/${longId}`, { name: 'fixture/read/1', ask: key('bal') })).toEqual(utf8('init-ok'))
     const qFinal = await session.queryFinal(`book/deal/${longId}`, { name: 'fixture/read/1', ask: key('bal') })
     expect(qFinal).toMatchObject({ kind: 'final', value: utf8('init-ok') })
 
-    // C7: changes (named rows) of a sub-program DIRECTLY BY ITS TOPIC (layer 3 and layer 2 isolated!)
+    // changes (named rows) of a sub-program DIRECTLY BY ITS TOPIC (layer 3 and layer 2 isolated!)
     const snap1 = session.captureSnapshot()
     const dealRows: string[] = []
     await session.changes(`book/deal/${longId}`, 'fixture/rows/1', null, snap1, (topic, part) => {
@@ -190,14 +184,14 @@ describe('Step 1: Chronolog foundations (C1, C2, C3, C4, C7, C8)', () => {
     expect(deltaRows).toEqual([`book/deal/${longId}/t0:bal=updated-v2`])
     expect((await withBelow(snap1, snap2)).filter(told => told.startsWith('book/deal/'))).toContain(`book/deal/${longId}/t0:bal=updated-v2 of book/deal/${longId} ${plainHash}`)
 
-    // C7: ending `book` (layer 2) causes `held('book/deal/<longId>')` (layer 3) to report `ended: true`!
-    const endAt = clock.t + 35_000
+    // ending `book` (layer 2) causes `held('book/deal/<longId>')` (layer 3) to report `ended: true`!
+    const endAt = clock.t + 1_900_000
     const endRes = await session.authorCommand({ topic: 'top', command: 'entry', input: all('top', { changes: [{ topic: 'book', from: endAt, end: true }] }) })
     expect(endRes.provisionalOutcome?.status).toBe('accepted')
     expect(await session.held(`book/deal/${longId}`, endAt - 1)).toMatchObject({ ended: false })
     expect(await session.held(`book/deal/${longId}`, endAt)).toMatchObject({ ended: true })
 
-    // C2: proveBranch proves `book` branch root inside domain root and proves a row inside `book/deal/<longId>/t0` against `book`'s branch root
+    // proveBranch proves `book` branch root inside domain root and proves a row inside `book/deal/<longId>/t0` against `book`'s branch root
     for (let i = 0; i < 4; i++) { clock.t += 200; await session.syncWithHost() }
     const fin = await session.finalState('/')
     const branch = await session.proveBranch('book', null, fin.state)
@@ -206,103 +200,5 @@ describe('Step 1: Chronolog foundations (C1, C2, C3, C4, C7, C8)', () => {
     const rowProof = await session.proveBranch('book', [`deal/${longId}/t0`, key('bal')], fin.state)
     expect(bytesToHex(rowProof.branchRoot!)).toBe(bytesToHex(branch.branchRoot!))
     expect(check(rowProof.branchRoot!, rowProof.path, rowProof.witness)).toMatchObject({ found: 'value' })
-
-    // C4: self-sealed batch entry (1 signature total, outer entry seal === null!)
-    const payBegin = await putGenesis(cas, encodeCanonicalCbor([]))
-    const payBind = await session.bindTopic({
-      topic: ['pay/t0'],
-      module: `cas:sha256-${plainHash}`,
-      interpreter: 'batch',
-      config: batchConfig(PUBLIC.config, undefined, 'pay'),
-      initialState: payBegin,
-    })
-    expect(payBind).toMatchObject({ ok: true })
-    for (let i = 0; i < 4; i++) { clock.t += 200; await session.syncWithHost() }
-
-    const ownerKey = hexToBytes(owner.publicKeyHex)
-    const ownerId = principalIdSync(ownerKey)
-    const payload = encodeCanonicalCbor(['own', ownerId, BigInt(clock.t), new Uint8Array(0), key('owner-row')])
-    const sig = signMLDSA65Sync(owner.signingSeed, payload)
-    const ownSeal = seal(ownerId, sig)
-
-    const authored = await session.authorCommand({ topic: 'pay/t0', command: 'entry', input: payload, ownSeal, authorTimeMs: clock.t })
-    expect(authored.provisionalOutcome?.status).toBe('accepted')
-    const rawRow = session.heldEntries('/')!.find(r => r.said.id === authored.factId)!
-    const decodedOuter = decodeAnyEntry(rawRow.entry) as Entry
-    expect(decodedOuter.seal).toBeNull()
-    expect(authored.entry.ownSeal).toEqual(ownSeal)
-
-    // Mismatched authorTimeMs vs signed datedMs is rejected immediately on authoring
-    await expect(session.authorCommand({
-      topic: 'pay/t0',
-      command: 'entry',
-      input: encodeCanonicalCbor(['own', ownerId, BigInt(clock.t + 5), new Uint8Array(0), key('date-mismatch')]),
-      ownSeal: seal(ownerId, signMLDSA65Sync(owner.signingSeed, encodeCanonicalCbor(['own', ownerId, BigInt(clock.t + 5), new Uint8Array(0), key('date-mismatch')]))),
-      authorTimeMs: clock.t,
-    })).rejects.toThrow('OWN_SEAL_DATE_MISMATCH')
-
-    // Tampered ownSeal must be rejected on authoring
-    const badSig = sig.slice()
-    badSig[0] = (badSig[0]! ^ 0xff)
-    await expect(session.authorCommand({
-      topic: 'pay/t0',
-      command: 'entry',
-      input: encodeCanonicalCbor(['own', ownerId, BigInt(clock.t + 1), new Uint8Array(0), key('owner-row')]),
-      ownSeal: seal(ownerId, badSig),
-      authorTimeMs: clock.t + 1,
-    })).rejects.toThrow('INVALID_OWN_SEAL')
-
-    // Another peer verifies the self-sealed entry
-    const peerCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    await peerCas.put(WASM, [], 'public')
-    await peerCas.put(ABOVE_WASM, [], 'public')
-    const peer = new LogSession({ logId: genesis.logId, genesis, identity: payer, host: service, modules: { cas: peerCas, sandbox }, now })
-    onTestFinished(() => peer.close())
-    for (let i = 0; i < 4; i++) { clock.t += 200; await session.syncWithHost() }
-    await peer.bootFromHost()
-    await peer.syncWithHost()
-    expect(peer.factStatus('/', authored.factId)).toMatch(/accepted|final/)
-
-    // ---- Adversarial PoC suite (every attack from review-poc.test.ts MUST be rejected!) ----
-    const freshAt = clock.t
-    const fresh = encodeCanonicalCbor(['own', ownerId, BigInt(freshAt), new Uint8Array(0), key('poc-row')])
-    const freshSeal = seal(ownerId, signMLDSA65Sync(owner.signingSeed, fresh))
-    const first = await session.authorCommand({ topic: 'pay/t0', command: 'entry', input: fresh, ownSeal: freshSeal, authorTimeMs: freshAt })
-    const heldFirst = session.heldEntries('/')!.find(r => r.said.id === first.factId)!
-    const wire = decodeAnyEntry(heldFirst.entry) as Entry
-    const keys = heldFirst.keys
-
-    const submitMutated = async (mutated: Entry) => {
-      const [res] = await service.submitEntries(genesis.logId, { domain: '/', items: [{ entry: encodeEntry(mutated), keys }] })
-      return res!
-    }
-
-    // Attack 1: redating `head.at` by 150ms -> REJECTED by service
-    expect(await submitMutated({ ...wire, head: { ...wire.head, at: wire.head.at! - 150 } })).toMatchObject({ ok: false, code: 'INVALID_SIGNATURE' })
-    // Attack 2: altering `seed` to mint a second entry id -> REJECTED by service
-    expect(await submitMutated({ ...wire, seed: new Uint8Array(32).fill(7) })).toMatchObject({ ok: false, code: 'INVALID_SIGNATURE' })
-    // Attack 3: appending unauthenticated `note/0` part -> REJECTED by service
-    expect(await submitMutated({ ...wire, parts: [...wire.parts, ['note/0', ['forged', 'the author never wrote this']] as never] })).toMatchObject({ ok: false, code: 'INVALID_SIGNATURE' })
-    // Attack 4: replacing `seal` with 3 garbage bytes -> REJECTED by service, log stays healthy!
-    const junk: Entry = { ...wire, seed: new Uint8Array(32).fill(9), parts: wire.parts.map(p => p[0] === 'seal' ? ['seal', new Uint8Array([1, 2, 3])] as never : p) }
-    expect(await submitMutated(junk)).toMatchObject({ ok: false, code: 'INVALID_SIGNATURE' })
-
-    // Syncing MUST succeed cleanly for author, peer, AND a brand-new late device (zero LOG_ENTRY_INVALID!)
-    for (let i = 0; i < 4; i++) {
-      clock.t += 200
-      await session.syncWithHost()
-      await peer.syncWithHost()
-    }
-    const late = new LogSession({ logId: genesis.logId, genesis, identity: createLogIdentity(), host: service, modules: { cas: peerCas, sandbox }, now })
-    onTestFinished(() => late.close())
-    await late.bootFromHost()
-    await late.syncWithHost()
-
-    // Peer and late device hold ONLY the 2 genuine self-sealed entries (0 mutated, 0 junk!)
-    for (const dev of [peer, late]) {
-      const ownEntries = dev.heldEntries('/')!.filter(r => r.said.ownSeal !== null)
-      expect(ownEntries.map(r => r.said.id).sort()).toEqual([authored.factId, first.factId].sort())
-      expect(dev.factStatus('/', first.factId)).toMatch(/accepted|final/)
-    }
   }, 60_000)
 })

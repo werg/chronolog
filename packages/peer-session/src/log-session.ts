@@ -17,7 +17,7 @@ import { familyListing, authorityGenesisOf, metadataHiddenAt } from './log-sessi
 import { domainLabel, domainsOf, domainWith, foldEngineOptionsOf, fuelOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
 import { AtHost, type HostWatch } from './at-host.js'
 import type { LiveKept } from './live-topic-run.js'
-import { EntryLogs, idBefore, type OuterEntry, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict, namedIn, type MadeHere, openSealing, readOpened, requestOf } from './entry-log.js'
+import { EntryLogs, idBefore, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict, namedIn, type MadeHere, openSealing, readOpened, requestOf } from './entry-log.js'
 import { idOfKey, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkPullProgress, compareAuthored } from './log-entries.js'
 import type { LogReadViewQueryResult } from './log-application.js'
@@ -94,7 +94,7 @@ import { preloadRights } from '@chronolog/authority/rights'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
-import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type UsageVector, type LogRules, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type VerifierJetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
+import { LEAST_NOTICE_MS, entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type UsageVector, type LogRules, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type VerifierJetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { casRef, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
@@ -3067,9 +3067,6 @@ export class LogSession {
       }
     }
     if (!restoring) engine.broughtTo = { bindings: bindingsAtCut, since, programs, ran: engine.topicPrograms() } satisfies BroughtTo
-    if (!restoring && pending.some(b => b.interpreterRef === BATCH_INTERPRETER_REF)) {
-      void this.#entries.takeWaiting(domain)
-    }
   }
 
   /** Whether something was bound in `domain` by `atMs` that `engine` doesn't run yet: a fold does that at the next fact only. */
@@ -3631,14 +3628,14 @@ export class LogSession {
     return (await this.#batchCalls()).prove(domain, path, at, options)
   }
 
-  /** Branch hash and Merkle proof for `prefix` and everything below it (C2). */
+  /** Branch hash and Merkle proof for `prefix` and everything below it. */
   async proveBranch(prefix: string, path: Path | null, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly domainRoot: Uint8Array; readonly branchRoot: Uint8Array | null; readonly cut?: FinalCut; readonly path: Path; readonly witness: Uint8Array }> {
     const domain = this.domainOf(prefix || ROOT_TOPIC)
     this.#assertOpen()
     return (await this.#batchCalls()).proveBranch(domain, prefix, path, at, options)
   }
 
-  /** What program, config and notice hold at `topic` below a batch program at `atMs`, walking ancestors (C7). */
+  /** What program, config and notice hold at `topic` below a batch program at `atMs`, walking ancestors. */
   async held(topic: string, atMs = this.#now(), at: 'live' | 'final' = 'live'): Promise<BatchHeld | null> {
     this.#assertOpen()
     return (await this.#batchCalls()).held(this.domainOf(topic), topic, atMs, at)
@@ -8942,13 +8939,13 @@ export class LogSession {
       const program = this.#modulePrograms?.get(runs.programHash, domain)
       const asked = commands.filter(c => bindsOne(runs, c.topic)), [command] = asked, beside = topics.filter(topic => !bindsOne(runs, topic)).sort()
       if (!isBatch(program) || !program.loaded) { this.#loadToRead(domain, runs); return undefined }
-      const alone = asked.length === 1 && command!.input instanceof Uint8Array ? program.bound([{ payload: command!.input, ...(entry.ownSeal === null ? {} : { seal: entry.ownSeal }) }])[0] : null, uses = alone?.uses.some(u => u.name === command!.topic) === true ? alone.uses : []
+      const alone = asked.length === 1 && command!.input instanceof Uint8Array ? program.bound([command!.input])[0] : null, uses = alone?.uses.some(u => u.name === command!.topic) === true ? alone.uses : []
       const writes = uses.filter(u => u.how === 'write'), turns = [...new Set(writes.map(u => u.turn ?? 0))].sort((a, b) => a - b).map(turn => writes.filter(u => (u.turn ?? 0) === turn).map(u => u.name))
       // What it writes for other programs comes with the last of these, and the log's rights judge that
       turns.push([...turns.pop() ?? [], ...beside])
       made = {
         id: entry.id, atMs, writes: [...writes.map(u => u.name), ...beside], ...turns.length > 1 ? { turns } : {}, adds: uses.filter(u => u.how === 'add').map(u => u.name),
-        reads: uses.filter(u => u.how === 'read').map(u => u.name), awaits: uses.filter(u => u.how === 'read' ? u.fixed !== true : u.how === 'write' && u.spends !== true).map(u => u.name), ruledMs: beside.length === 0 && (runs.sinceMs <= votersFixedMs(VOTING_PERIODS, this.#genesis.createdAtMs, atMs) || runs.revision > 0) ? Number.NEGATIVE_INFINITY : atMs,
+        reads: uses.filter(u => u.how === 'read').map(u => u.name), awaits: uses.filter(u => u.how === 'read' ? u.fixed !== true : u.how === 'write' && u.spends !== true).map(u => ({ topic: u.name, throughMs: u.row === true ? atMs - LEAST_NOTICE_MS : atMs })), ruledMs: beside.length === 0 && (runs.sinceMs <= votersFixedMs(VOTING_PERIODS, this.#genesis.createdAtMs, atMs) || runs.revision > 0) ? Number.NEGATIVE_INFINITY : atMs,
       }
     }
     this.#topicEntries.set(entry, { under, entry: made })
@@ -13697,7 +13694,6 @@ export class LogSession {
         await this.#prewarm(checks, 'ingest')
       },
       judge: (domain, entry, epoch, source) => this.#judge(domain, entry, epoch, source),
-      ownChecks: (domain, outer, entry, keyOf) => this.#ownChecks(domain, outer, entry, keyOf),
       ready: entries => this.#readyFor(entries),
       tried: async (domain, entries, from) => (await this.#trials()).tried(domain, entries, from),
       settled: (domain, copy, atMs) => this.#namedBy(domain, copy) !== null || this.#pastCut(domain, atMs),
@@ -14742,32 +14738,7 @@ export class LogSession {
       modulePrograms: this.#modulePrograms,
       get hostHolds() { return session.#at.holds },
       publishContent: (...args) => this.publishContent(...args),
-      ownMeta: (domain, topic, input, ownSeal) => this.#ownMeta(domain, topic, input, ownSeal),
-      ownChecks: (domain, outer, entry, keyOf) => this.#ownChecks(domain, outer, entry, keyOf),
     }
-  }
-
-  #ownMeta(domain: string, topic: string, input: Uint8Array, ownSeal: Uint8Array) {
-    if (this.#modulePrograms === null) return null
-    const hash = this.#engines.get(domain)?.ahead.programAt(topic)
-    if (hash === undefined) return null
-    const prog = this.#modulePrograms.get(hash, domain)
-    return isBatch(prog) ? prog.ownMeta(input, ownSeal) : null
-  }
-
-  #ownChecks(domain: string, outer: OuterEntry, entry: LogEntry, keyOf: (id: string | Uint8Array) => Uint8Array | null) {
-    const topic = entry.commands[0]?.topic
-    if (topic === undefined || this.#modulePrograms === null) return null
-    const engine = this.#engines.get(domain)?.ahead
-    const hash = engine?.programAt(topic)
-    if (hash === undefined) {
-      // Wait only if the authority has a batch binding for this topic that hasn't loaded into the engine yet
-      const b = this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER)
-      const hasBatch = b !== undefined && [...b.values()].some(r => r.domain === domain && r.interpreterRef === BATCH_INTERPRETER_REF && (r.topics.includes(topic) || r.topics.includes(templateOf(topic, domain) ?? '')))
-      return hasBatch ? { missing: entry.head.by } : null
-    }
-    const prog = this.#modulePrograms.get(hash, domain)
-    return isBatch(prog) ? prog.ownChecks(outer, entry, keyOf) : null
   }
 
   #reconcileAccessView?: LogSessionReconcileAccess

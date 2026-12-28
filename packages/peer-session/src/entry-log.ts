@@ -355,8 +355,6 @@ export interface EntryLogHost {
   judge(domain: string, entry: LogEntry, epoch: string | null, source: EntrySource): Promise<Verdict>
   /** Those of `entries` to take, by their copies: each was tried behind all that is held (`EntryTrials`). `from`: the link that brought them. */
   tried(domain: string, entries: readonly LogEntry[], from: object | undefined): Promise<ReadonlySet<string>>
-  /** Strict wire + signature checks for a C4 self-sealed batch entry (`seal === null && ownSeal !== null`). */
-  ownChecks?(domain: string, outer: OuterEntry, entry: LogEntry, keyOf: KeyOf): Checks
   /** Before an entry is held, wherever it came from: whatever a fold of it needs is loaded (`LogSession.#readyFor`). */
   ready(entries: readonly LogEntry[]): Promise<void>
   /** A copy is held now. `isNew`: its entry can be read and wasn't here in any copy. */
@@ -688,14 +686,7 @@ export class EntryLogs {
         continue
       }
       if (source !== 'store' && row.at > 0 && this.#host.behind(domain, row.at)) { accepted.push(row.copy); continue }
-      let checks: Checks | 'stored'
-      if (source === 'store' && one.unchecked !== true) checks = 'stored'
-      else if (one.signed === true) checks = []
-      else if (!('sealing' in outer.entry) && outer.entry.seal === null && votedOn(domain) === null && this.#host.ownChecks !== undefined) {
-        const parsed = readEntry(outer.entry, { id: outer.id, copy: outer.copy })
-        checks = parsed.ownSeal !== null ? this.#host.ownChecks(domain, outer, parsed, keyOf) : null
-      } else checks = outerChecks(outer, keyOf)
-      coming.push({ one, row, outer, checks })
+      coming.push({ one, row, outer, checks: source === 'store' && one.unchecked !== true ? 'stored' : one.signed === true ? [] : outerChecks(outer, keyOf) })
     }
     if (coming.length > 0 && (source === 'service' || source === 'peer')) {
       await this.#host.coming(domain, coming.map(({ row }) => row), coming.flatMap(({ checks }) => checks === null || checks === 'stored' || 'missing' in checks ? [] : checks))

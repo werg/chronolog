@@ -4,14 +4,11 @@ import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
 import type { FoldScratch } from './log-session-types.js'
 import { hexToBytes, bytesToHex, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
-import { verifyMLDSA65Sync } from '@chronolog/crypto'
-import type { Checks, OuterEntry } from './entry-log.js'
-import type { OwnSealedMeta } from './own-seal.js'
 import {
   decodeAnyEntry, decodeEntry, decodeKernelCbor, draftOf, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
   MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, sealingDigest, showPart,
   type CommandOutcomeRecord, type DomainFoldEngine, type Entry, type EntryCommand, type EntryDraft, type EntryExpectation, type EntryPart, type EntryRequest,
-  type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldInterruption, type FoldRow, type KeyOf, type LogEntry, type MaybeSealed, type PendingStep, type SentEntry,
+  type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldInterruption, type FoldRow, type KeyOf, type LogEntry, type PendingStep, type SentEntry,
 } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
@@ -122,10 +119,6 @@ export interface LogSessionAuthoringAccess {
   readonly publishContent: LogSession['publishContent']
   readonly claimed: LogSessionDerivationsAccess['claimed']
   readonly claimFacts: LogSessionDerivationsAccess['claimFacts']
-  /** Canonical metadata for a C4 self-sealed payload (`ownSeal`), or `null` if invalid/not ready. */
-  ownMeta(domain: string, topic: string, input: Uint8Array, ownSeal: Uint8Array): OwnSealedMeta | null
-  /** Strict wire + signature checks for a C4 self-sealed entry. */
-  ownChecks(domain: string, outer: OuterEntry, entry: LogEntry, keyOf: KeyOf): Checks
 }
 
 /**
@@ -179,8 +172,6 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    * signed reference to at most `PREVIEW_MAX_BYTES` of public content (`log-previews.ts`).
    */
   readonly previews?: readonly PreviewAttachment[]
-  /** Seal bytes of a self-sealed batch entry whose signature is its payload's own (`BatchEntry`, C4). */
-  readonly ownSeal?: Uint8Array
   /** Abort this write, as long as nobody has it: before it is stored. Its programs run after that. */
   readonly signal?: AbortSignal
   /** Called once the write is stored and on its way to the links, before its programs ran. */
@@ -213,7 +204,6 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.expects !== undefined ? { expects: params.expects } : {}),
     ...(params.content !== undefined ? { content: params.content } : {}),
     ...(params.shown !== undefined ? { shown: params.shown.rows } : {}),
-    ...(params.ownSeal !== undefined ? { ownSeal: params.ownSeal } : {}),
   }
   if (approver !== undefined) {
     if (params.authorTimeMs !== undefined && params.datedByClock !== true) throw new Error('APPROVAL_DATED: whoever approves a write dates it')
@@ -462,107 +452,56 @@ interface StagedWrite {
 async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, asked: OwnDraft, options: Parameters<typeof commitAuthored>[3] & { writing: WritingDate }, group: PendingOutboxItem[]): Promise<StagedWrite> {
   const label = domainLabel(session.domainSpecs.get(domain))!, { writing } = options
   if (options.signer !== undefined) session.learnKey(options.signer.publicKey)
-
-  let open: Omit<Entry, 'seal'>, entry: LogEntry, row: KeptEntry, at: number, topics: readonly string[]
-  if (asked.ownSeal != null) {
-    // C4 self-sealed batch entry: every envelope field is deterministically bound to the signed payload's BatchEntry.
-    if (label !== 'public') throw new Error('OWN_SEAL_PRIVATE_DOMAIN: self-sealed entries are for public domains only')
-    if (options.signer !== undefined || asked.commands?.length !== 1 || !(asked.commands[0]!.input instanceof Uint8Array) || asked.commands[0]!.command !== 'entry' || asked.commands[0]!.fuel !== undefined) {
-      throw new Error('INVALID_OWN_SEAL: self-sealed entries carry a single binary entry command')
-    }
-    if ((asked.notes?.length ?? 0) > 0 || (asked.says?.length ?? 0) > 0 || (asked.expects?.length ?? 0) > 0 || (asked.shown?.length ?? 0) > 0 || asked.approved !== undefined || asked.family != null) {
-      throw new Error('INVALID_OWN_SEAL: self-sealed entries carry no unauthenticated parts')
-    }
-    const cmd = asked.commands[0]!
-    const input = cmd.input as Uint8Array
-    const meta = session.ownMeta(domain, cmd.topic, input, asked.ownSeal)
-    if (meta === null) throw new Error('INVALID_OWN_SEAL: payload and seal do not form a valid self-sealed entry')
-    if (options.backdated === true && asked.at !== meta.datedMs) {
-      throw new Error(`OWN_SEAL_DATE_MISMATCH: entry date ${asked.at} does not match signed datedMs ${meta.datedMs}`)
-    }
-    if (cmd.topic !== meta.topic) {
-      throw new Error(`OWN_SEAL_TOPIC_MISMATCH: topic ${cmd.topic} does not match canonical topic ${meta.topic}`)
-    }
-    at = meta.datedMs
-    writing.take(at)
-    const authorHex = bytesToHex(meta.by) as PrincipalId
-    const needKeys = [meta.by, ...meta.signers, ...meta.signatures.map(s => s.by)]
-    await haveKeys(session, needKeys)
-    const canonicalDraft: OwnDraft = {
-      at,
-      request: { id: bytesToHex(meta.request) },
-      commands: [{ topic: meta.topic, command: 'entry', input }],
-      ...(meta.signers.length > 0 ? { signers: meta.signers } : {}),
-      ...(meta.content.length > 0 ? { content: meta.content } : {}),
-      ownSeal: asked.ownSeal,
-    }
-    ;({ open, entry } = openOwn(session, domain, canonicalDraft, meta.id, authorHex))
-    const named = declaredContent(entry, label)
-    if (named.length > 0) await refusePrivate(session.claimed, named)
-    const id = idOf(open)
-    const wire: MaybeSealed<Entry> = { ...open, seal: null }
-    const checks = session.ownChecks(domain, { entry: wire, id, copy: id }, entry, session.keyOf)
-    if (checks === null || 'missing' in checks || checks.length === 0 || !checks.every(c => verifyMLDSA65Sync(c.publicKey, c.message, c.signature))) {
-      throw new Error('INVALID_OWN_SEAL: payload ownSeal failed verification')
-    }
-    const covering = session.coverAuthority(domain, at)
-    if (covering !== undefined) await covering
-    row = { domain, label, id: bytesToHex(id), copy: bytesToHex(id), at, entry: encodeEntry(wire) }
-    topics = commandTopics(entry)
-    entry = { ...entry, copy: row.copy }
-  } else {
-    // One request, however often the entry is made anew here
-    const { clock: ran, ...draft } = { ...asked, request: asked.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) } }
-    const author = options.signer === undefined ? undefined : principalIdHexSync(options.signer.publicKey)
-    ;({ open, entry } = openOwn(session, domain, draft, undefined, author))
-    // A write that names nothing waits for nothing here: its date and this device's votes go by when it was asked for
-    const named = label === 'public' ? declaredContent(entry, label) : []
-    if (named.length > 0) await refusePrivate(session.claimed, named)
-    const signers = (session.engines.get(domain)?.signersOf(entry) ?? []).filter(id => bytesToHex(id) !== session.identity.id)
-    if (signers.length > 0) {
-      await haveKeys(session, signers)
-      ;({ open, entry } = openOwn(session, domain, { ...draft, signers }, undefined, author))
-    }
-    const unasked = entry.approved ? undefined : entry.commands.find(({ topic }) => session.engines.get(domain)?.approves(topic) === true)
-    if (unasked !== undefined) throw new Error(`ENTRY_NEEDS_APPROVAL:${unasked.topic}`)
-    topics = commandTopics(entry)
-
-    // Its date, and what the clock said when its programs ran. It is dated when it goes out: one that ran for longer than the voters wait would come too
-    // late for good. The two are apart only as far as its topics allow
-    const behindMs = session.engines.get(domain)?.clockBehindMs(topics) ?? 0
-    at = draft.at
-    let clock = ran != null && at - ran <= behindMs ? ran : at
-    // It says what it said when it was asked for: the caller may change its objects meanwhile
-    const said = draftOf(entry)
-    const make = () => {
-      ;({ open, entry } = openOwn(session, domain, { ...said, at, clock: clock < at && at - clock <= behindMs ? clock : null }, undefined, author))
-    }
-    /** It goes out now, unless something has to run once more. */
-    const date = (): boolean => {
-      if (writing.keep()) return false
-      writing.take(at = session.authorNow(domain))
-      return true
-    }
-    const covering = session.coverAuthority(domain, at)
-    if (covering !== undefined) await covering
-    // What a simulation found stands where nothing would have to run anew for it. Whatever has to run goes by the clock of now
-    let stands = clock < at
-    if (stands) {
-      make()
-      if (options.running !== true && !await session.ranAlready(domain, entry)) {
-        stands = false
-        writing.free()
-        at = clock = session.authorNow(domain)
-        make()
-      }
-    }
-    if (date()) {
-      if (!stands) clock = at
-      make()
-    }
-    row = await signAuthored(session, { domain, open, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}), ...(options.signer !== undefined ? { signer: options.signer } : {}) })
-    entry = { ...entry, copy: row.copy }
+  // One request, however often the entry is made anew here
+  const { clock: ran, ...draft } = { ...asked, request: asked.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) } }
+  const author = options.signer === undefined ? undefined : principalIdHexSync(options.signer.publicKey)
+  let { open, entry } = openOwn(session, domain, draft, undefined, author)
+  // A write that names nothing waits for nothing here: its date and this device's votes go by when it was asked for
+  const named = label === 'public' ? declaredContent(entry, label) : []
+  if (named.length > 0) await refusePrivate(session.claimed, named)
+  const signers = (session.engines.get(domain)?.signersOf(entry) ?? []).filter(id => bytesToHex(id) !== session.identity.id)
+  if (signers.length > 0) {
+    await haveKeys(session, signers)
+    ;({ open, entry } = openOwn(session, domain, { ...draft, signers }, undefined, author))
   }
+  const unasked = entry.approved ? undefined : entry.commands.find(({ topic }) => session.engines.get(domain)?.approves(topic) === true)
+  if (unasked !== undefined) throw new Error(`ENTRY_NEEDS_APPROVAL:${unasked.topic}`)
+  const topics = commandTopics(entry)
+
+  // Its date, and what the clock said when its programs ran. It is dated when it goes out: one that ran for longer than the voters wait would come too
+  // late for good. The two are apart only as far as its topics allow
+  const behindMs = session.engines.get(domain)?.clockBehindMs(topics) ?? 0
+  let at = draft.at, clock = ran != null && at - ran <= behindMs ? ran : at
+  // It says what it said when it was asked for: the caller may change its objects meanwhile
+  const said = draftOf(entry)
+  const make = () => {
+    ;({ open, entry } = openOwn(session, domain, { ...said, at, clock: clock < at && at - clock <= behindMs ? clock : null }, undefined, author))
+  }
+  /** It goes out now, unless something has to run once more. */
+  const date = (): boolean => {
+    if (writing.keep()) return false
+    writing.take(at = session.authorNow(domain))
+    return true
+  }
+  const covering = session.coverAuthority(domain, at)
+  if (covering !== undefined) await covering
+  // What a simulation found stands where nothing would have to run anew for it. Whatever has to run goes by the clock of now
+  let stands = clock < at
+  if (stands) {
+    make()
+    if (options.running !== true && !await session.ranAlready(domain, entry)) {
+      stands = false
+      writing.free()
+      at = clock = session.authorNow(domain)
+      make()
+    }
+  }
+  if (date()) {
+    if (!stands) clock = at
+    make()
+  }
+  const row = await signAuthored(session, { domain, open, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}), ...(options.signer !== undefined ? { signer: options.signer } : {}) })
+  entry = { ...entry, copy: row.copy }
   checkEntrySize(row.entry ?? row.unsealed!)
   const factId = entry.id
   const { outcomes } = await session.inDomain(domain, async () => {

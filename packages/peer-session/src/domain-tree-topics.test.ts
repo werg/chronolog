@@ -118,7 +118,7 @@ it('gives a witness for a row in a batch program\'s topic, with only the parts o
   expect(proved).toEqual(topicPathInTree('account/1', 'rows', 'k7', 'n'))
   expect(check(root, proved!, witness!)).toMatchObject({ found: 'value', value: 7 })
   expect(loaded).toBeLessThan((await under(ref.hash)).size / 4)
-  // What stands at `tree` is a hierarchical tree by `/`-segments with each topic's state at `''` (C2)
+  // What stands at `tree` is a hierarchical tree by `/`-segments with each topic's state at `''`
   const alone = Tree.of({ account: { '1': {}, '2': {} } }).with([
     { path: ['account', '1', ''], known: state.root, private: false }, { path: ['account', '2', ''], known: small.root, private: false },
   ]) as Tree
@@ -131,7 +131,7 @@ it('gives a witness for a row in a batch program\'s topic, with only the parts o
   expect(check(root, res2.path!, res2.witness!)).toMatchObject({ value: 1 })
 })
 
-it('gives one branch root for a topic and everything below it, untouched by siblings (C2)', async () => {
+it('gives one branch root for a topic and everything below it, untouched by siblings', async () => {
   const { nodes, tree: make, parts, read } = device(), maker = new Maker(nodes), writer = make()
   const [, bookState] = maker.begin({ meta: 'book' }), [, acc1] = maker.begin({ bal: 100 }), [, frozen1] = maker.begin({ held: 1 }), [, frozen2] = maker.begin({ held: 2 })
   const rows1 = rowsOf({

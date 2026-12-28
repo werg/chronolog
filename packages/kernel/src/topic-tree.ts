@@ -78,11 +78,14 @@ export class TopicTree {
 }
 export const EMPTY_TREE = new TopicTree(null)
 
+/** However short its notice, another program below a batch program, another config for it or its end stands no sooner than this after it is announced (`row` of a use). */
+export const LEAST_NOTICE_MS = 600_000
+
 /** What follows from a command's bytes alone. */
 export interface BatchCommandBound {
   readonly fuel: number
-  /** The topics it uses, each once. None for bytes that are no command of the program. `fixed`, `spends` and `turn` are for members that agree topic by topic. */
-  readonly uses: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add'; readonly fixed?: true; readonly spends?: true; readonly turn?: number }[]
+  /** The topics it uses, each once. None for bytes that are no command of the program. `fixed`, `row`, `spends` and `turn` are for members that agree topic by topic. */
+  readonly uses: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add'; readonly fixed?: true; readonly row?: true; readonly spends?: true; readonly turn?: number }[]
   /** Whose signatures it holds beside its author's, by the ids of their keys. */
   readonly signers: readonly Uint8Array[]
 }
@@ -109,9 +112,6 @@ export interface BatchCommandDone {
   readonly adds: readonly (readonly [string, Uint8Array])[]
 }
 
-/** A command as its author wrote it, and what stands in the place of their signature where the program has checks of its own (`LogEntry.ownSeal`). */
-export interface BatchInput { readonly payload: Uint8Array; readonly seal?: Uint8Array }
-
 /**
  * A program over several topics at once, called with several commands (`BatchProgram` of the
  * materializer, with its binding and this device's content). It throws only what is a fault of this
@@ -122,7 +122,7 @@ export interface BatchDomainProgram {
   /** Its commands count only where their author was asked about them (`LogEntry.approved`). */
   readonly approves?: boolean
   /** Null for a command to which the program doesn't come to an end. */
-  bound(inputs: readonly BatchInput[]): readonly (BatchCommandBound | null)[]
+  bound(inputs: readonly Uint8Array[]): readonly (BatchCommandBound | null)[]
   /**
    * Run `commands`, in log order. `topics`: the state of every topic that one of them reads or writes; those that
    * they only add to are missing. `done` is called for each in turn, and the nodes of its states are stored by then.

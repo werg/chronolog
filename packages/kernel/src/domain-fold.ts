@@ -3,7 +3,7 @@ import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
 import type { Ballot, GuestStanding, LawStands, LogRules, Standing } from './log-rules.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
-import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type BatchInput, type TreeState } from './topic-tree.js'
+import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView, withEntry } from './topic-view.js'
 import { blake3Sync, bytesToHex, CanonicalError, equalBytes, hexToBytes, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
@@ -1119,7 +1119,7 @@ export class DomainFoldEngine {
   /** Whose signatures `entry` holds beside its author's, as this engine's batch programs say: it has to name them (`LogEntry.signers`). */
   signersOf(entry: LogEntry): readonly Uint8Array[] {
     const command = this.#batchCommand(entry)
-    return command?.input instanceof Uint8Array ? command.program.bound([{ payload: command.input, ...(entry.ownSeal === null ? {} : { seal: entry.ownSeal }) }])[0]?.signers ?? [] : []
+    return command?.input instanceof Uint8Array ? command.program.bound([command.input])[0]?.signers ?? [] : []
   }
 
   /** The topics of batch programs, in order, each with its state. Merges what was added first (`mergeAdds`). */
@@ -1499,10 +1499,10 @@ export class DomainFoldEngine {
 
   /** The work that batch programs say these entries may cost at most, in fuel: 0 for one that is refused before it runs, no end where the program finds none. */
   announced(entries: readonly LogEntry[]): number[] {
-    const commands = entries.map(entry => ({ command: this.#batchCommand(entry), seal: entry.ownSeal })), asked = new Map<BatchDomainProgram, BatchInput[]>()
-    for (const { command: c, seal } of commands) if (c?.input instanceof Uint8Array) asked.set(c.program, [...asked.get(c.program) ?? [], { payload: c.input, ...(seal === null ? {} : { seal }) }])
+    const commands = entries.map(entry => this.#batchCommand(entry)), asked = new Map<BatchDomainProgram, Uint8Array[]>()
+    for (const c of commands) if (c?.input instanceof Uint8Array) asked.set(c.program, [...asked.get(c.program) ?? [], c.input])
     const answers = new Map([...asked].map(([program, inputs]) => [program, program.bound(inputs)[Symbol.iterator]()]))
-    return commands.map(({ command: c }) => {
+    return commands.map(c => {
       if (!(c?.input instanceof Uint8Array)) return 0
       const bound = answers.get(c.program)!.next().value as BatchCommandBound | null
       return bound === null ? Number.POSITIVE_INFINITY : bound.fuel
@@ -1984,7 +1984,7 @@ export class DomainFoldEngine {
   #batchOf(entry: LogEntry, known: BatchCommandBound | null | undefined): FactPlan | null {
     const command = this.#batchCommand(entry)
     if (command === null || entry.commands.length !== 1 || this.#mayHave(command.topic) !== false) return null
-    const batch = this.#boundOf(command, known, entry.ownSeal), once = askedOnce(entry), used = batch.refused === undefined ? batch.bound.uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
+    const batch = this.#boundOf(command, known), once = askedOnce(entry), used = batch.refused === undefined ? batch.bound.uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
     const shownNeeds: string[] = [], shownClaims: string[] = []
     let shownAlone = false
     for (const { of, word, rows } of entry.shown) {
@@ -2005,8 +2005,8 @@ export class DomainFoldEngine {
   }
 
   /** What a command of a batch program says of itself: it names everything it uses. */
-  #boundOf({ program, index, topic, input: given }: BatchAsked, known?: BatchCommandBound | null, seal?: Uint8Array | null): BatchPlan {
-    const input = given instanceof Uint8Array ? given : new Uint8Array(), bound = known !== undefined ? known : given instanceof Uint8Array ? program.bound([{ payload: input, ...(seal == null ? {} : { seal }) }])[0] : null, uses = bound?.uses ?? []
+  #boundOf({ program, index, topic, input: given }: BatchAsked, known?: BatchCommandBound | null): BatchPlan {
+    const input = given instanceof Uint8Array ? given : new Uint8Array(), bound = known !== undefined ? known : given instanceof Uint8Array ? program.bound([input])[0] : null, uses = bound?.uses ?? []
     const refused = bound == null ? 'program:work_limit' : !uses.some(u => u.name === topic) ? 'topic:not_named' : uses.some(u => this.programAt(u.name) !== program.hash) ? 'topic:other_program' : undefined
     return { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [], signers: [] }, ...(refused !== undefined ? { refused } : {}) }
   }
@@ -2017,7 +2017,7 @@ export class DomainFoldEngine {
     if (command !== null && this.#jobs[at]!.bound === undefined) {
       const asked = this.#jobs.slice(at, FOLD_AHEAD).flatMap(job => {
         const c = job.plan !== undefined || job.bound !== undefined ? null : this.#batchCommand(job.row.entry)
-        return c?.program === command.program && c.input instanceof Uint8Array ? [{ job, input: { payload: c.input, ...(job.row.entry.ownSeal === null ? {} : { seal: job.row.entry.ownSeal }) } }] : []
+        return c?.program === command.program && c.input instanceof Uint8Array ? [{ job, input: c.input }] : []
       })
       if (asked.length > 1) for (const [i, bound] of command.program.bound(asked.map(a => a.input)).entries()) asked[i]!.job.bound = bound
     }
@@ -2054,7 +2054,7 @@ export class DomainFoldEngine {
     const needs = new Set<string>(once), claims = new Set<string>([authorKey(entry.by), HEADS, ...once])
     const beside = this.#batchCommand(entry)
     if (beside !== null) {
-      const { refused, bound: { uses } } = this.#boundOf(beside, undefined, entry.ownSeal)
+      const { refused, bound: { uses } } = this.#boundOf(beside)
       for (const { name, how } of refused === undefined ? uses : []) {
         if (how !== 'add') needs.add(name)
         if (how !== 'read') claims.add(name)
@@ -2396,7 +2396,7 @@ export class DomainFoldEngine {
         })
 
         /** The command of a batch program among them. It runs last, so that a refusal of another costs that program no work. */
-        const beside = this.#batchCommand(writing), batch = beside === null ? null : this.#boundOf(beside, undefined, writing.ownSeal)
+        const beside = this.#batchCommand(writing), batch = beside === null ? null : this.#boundOf(beside)
         /** What each topic is told by those above it. */
         const above = new Map<string, { readonly topic: string; readonly given: unknown }[]>()
         /** The topics above that have a say, with what the entry asks below them. */

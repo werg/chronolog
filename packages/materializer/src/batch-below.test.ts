@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, type CborValue } from '@chronolog/canonical'
+import { LEAST_NOTICE_MS } from '@chronolog/kernel'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { apart, placeIn } from './batch-below.js'
 import { judgeMessage, verdictMessage } from './batch-messages.js'
@@ -9,6 +10,7 @@ import {
   aboveOf, all, calls, cbor, config, declaring, fact, get, inCuts, judged, key, load, look, MODULE, NOW, onto, patched, privately, PUBLIC, put, random, recorded, rootsOf, run, set, settle, spin, Store, topicOf, topsOf, type Says, type Setting, type World,
 } from './batch-program.test-support.js'
 
+const MINUTE = 60_000, NOTHING = new Uint8Array()
 const WASM = new Uint8Array(readFileSync(new URL('./fixtures/batch-program/program.wasm', import.meta.url)))
 const NONE = new Uint8Array(0)
 /** The program that has others below it, the same as it is without, and the version before that. */
@@ -197,28 +199,39 @@ for (const [what, setting] of [['a public', PUBLIC], ['a private', privately(PUB
   })
 
   it('have a notice that nobody shortens at once, and a name that is given once', () => {
-    const here = new Here(setting), at = (ms: number) => NOW + ms, changed = (change: Record<string, unknown>, ms: number): BatchOutcome => here.do(all('top', { changes: [{ topic: 'deal/1', ...change }] }), at(ms))
-    here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: { notice: 10 } })))
-    expect(changed({ notice: 5 }, 0).code).toBe('program:early')
-    expect(changed({ notice: 20 }, 0).code).toBe('accepted')
+    const here = new Here(setting), at = (minutes: number) => NOW + minutes * MINUTE, changed = (change: Record<string, unknown>, minutes: number): BatchOutcome => here.do(all('top', { changes: [{ topic: 'deal/1', ...change }] }), at(minutes))
+    here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: { notice: 10 * MINUTE } })))
+    expect(changed({ notice: 5 * MINUTE }, 0).code).toBe('program:early')
+    expect(changed({ notice: 20 * MINUTE }, 0).code).toBe('accepted')
     expect(changed({ from: at(19), end: true }, 0).code).toBe('program:early')
     expect(changed({ from: at(20), notice: 0 }, 0).code).toBe('accepted')
     expect(changed({ from: at(39), end: true }, 19).code).toBe('accepted')
     expect(changed({ stays: true }, 20).code).toBe('accepted')
     // The end took the place of the shorter notice, and went itself
-    expect(here.held('deal/1', at(100))).toMatchObject({ notice: 20, ended: false })
+    expect(here.held('deal/1', at(100))).toMatchObject({ notice: 20 * MINUTE, ended: false })
     expect(changed({ from: at(41), end: true }, 21).code).toBe('accepted')
     expect(here.do(all('top', {}, ask('deal/1', PLAIN, HELLO)), at(40)).code).toBe('accepted')
     for (const begins of [undefined, {}]) expect(here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, begins === undefined ? {} : { begins })), at(41)).code).toBe(begins === undefined ? 'program:other' : 'program:begun')
     expect(changed({ stays: true }, 41)).toMatchObject({ code: 'program:other', at: 'deal/1' })
   })
 
+  it('stay for ten minutes at least, so that whoever only asks one needn\'t wait for what others write there', () => {
+    const here = new Here(setting), end = (from: number): string => here.do(all('top', { changes: [{ topic: 'deal/1', from, end: true }] })).code
+    here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: { notice: 0 } })))
+    expect([end(NOW + LEAST_NOTICE_MS - 1), end(NOW + LEAST_NOTICE_MS)]).toEqual(['program:early', 'accepted'])
+    // It changes what is there, or reads more of it than which program stands there
+    const bound = (payload: Uint8Array) => above.bound(PUBLIC, [{ payload, seal: NOTHING }])[0]!.uses.find(u => u.name === 'deal/1')
+    expect(bound(all('top', {}, ask('deal/1', PLAIN, HELLO, { uses: [['t0', 'write']] })))).toEqual({ name: 'deal/1', how: 'read', row: true, turn: 1 })
+    expect(bound(all('top', {}, ask('deal/1', PLAIN, HELLO, { uses: [['', 'read'], ['t0', 'write']] })))).not.toHaveProperty('row')
+    expect(bound(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: {} })))).toMatchObject({ how: 'write' })
+  })
+
   it('have no more notice than what stands above them', () => {
     const here = new Here(setting)
-    here.do(deal(HELLO, { begins: { notice: 100 }, topBegins: { notice: 10 } }))
-    const end = (ms: number): BatchOutcome => here.do(all('top', {}, ask('book', ABOVE, all('', { changes: [{ topic: 'deal/7', from: NOW + ms, end: true }] }))))
-    expect(end(9)).toMatchObject({ code: 'program:early', at: 'book/deal/7' })
-    expect(end(10).code).toBe('accepted')
+    here.do(deal(HELLO, { begins: { notice: 100 * MINUTE }, topBegins: { notice: 20 * MINUTE } }))
+    const end = (minutes: number): BatchOutcome => here.do(all('top', {}, ask('book', ABOVE, all('', { changes: [{ topic: 'deal/7', from: NOW + minutes * MINUTE, end: true }] }))))
+    expect(end(19)).toMatchObject({ code: 'program:early', at: 'book/deal/7' })
+    expect(end(20).code).toBe('accepted')
   })
 
   it('come to the same in any cut, on a device that has nothing in memory, and one that has to fetch each node', () => {
@@ -354,13 +367,13 @@ describe('a verdict on a step in which programs below were asked', () => {
   })
 
   it('holds one that is judged alone to its own notice, and to as many layers as its log allows', () => {
-    const here = new Here(), end = (ms: number): Uint8Array => all('', { changes: [{ topic: 'deal/7', from: NOW + ms, end: true }] })
-    here.do(deal(HELLO, { begins: { notice: 100 }, topBegins: { notice: 10 } }))
-    here.do(all('top', {}, ask('book', ABOVE, end(10))))
+    const here = new Here(), end = (minutes: number): Uint8Array => all('', { changes: [{ topic: 'deal/7', from: NOW + minutes * MINUTE, end: true }] })
+    here.do(deal(HELLO, { begins: { notice: 100 * MINUTE }, topBegins: { notice: 20 * MINUTE } }))
+    here.do(all('top', {}, ask('book', ABOVE, end(20))))
     const { step, context } = here.layer!
     const judge = (payload: Uint8Array): BatchVerdict => above.judge(context, { ...step, fact: { ...step.fact, payload } }, here.store)
-    expect(judge(end(10))).toMatchObject({ code: 'accepted' })
-    expect(judge(end(9))).toMatchObject({ code: 'program:early', at: 'deal/7' })
+    expect(judge(end(20))).toMatchObject({ code: 'accepted' })
+    expect(judge(end(19))).toMatchObject({ code: 'program:early', at: 'deal/7' })
     // A deal in a deal in a deal: with the book, and what stands above it, one too many
     const chain = (n: number): Uint8Array => n === 0 ? HELLO : all('', {}, ask('deal/8', n === 1 ? PLAIN : ABOVE, chain(n - 1), { begins: {} }))
     const deep = (n: number): string => {
