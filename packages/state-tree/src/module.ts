@@ -2,7 +2,7 @@
  * The state tree's WebAssembly module (rust/core/tree-wasm): how calls get in and answers out. Two builds share it. `tree.wasm` has everything;
  * `tree-check.wasm` only opens witnesses and reads them, for a reader that keeps no state.
  */
-import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm, unpack, unpackAhead, type PackedBytes } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, HostFaultError, instantiateShipped, unpack, unpackAhead, type PackedBytes } from '@chronolog/canonical'
 import { Bytes, decodePlain, type Path, type Plain } from './value.js'
 
 /** What a state has at a path. Digests are 32 bytes. */
@@ -64,10 +64,14 @@ const KINDS = ['map', 'list', 'text', 'bytes'] as const
 export class TreeModule<E extends CheckExports = CheckExports> {
   readonly #exports: E
   #lost = false
-  constructor(module: WebAssembly.Module) { this.#exports = instantiateWasm(module).exports as unknown as E }
+  /** All of its memory. Once that has grown this has no bytes any more. */
+  #view = new Uint8Array(0)
+  constructor(module: WebAssembly.Module) { this.#exports = instantiateShipped(module, 'state tree').exports as unknown as E }
 
   /** Whether the module broke off in the middle of a call. Then nobody knows what its memory holds, and all its trees are gone. */
   get lost(): boolean { return this.#lost }
+
+  get #memory(): Uint8Array { return this.#view.length === 0 ? this.#view = new Uint8Array(this.#exports.memory.buffer) : this.#view }
 
   /** Every way into the module. It never throws by itself, so what is thrown is a trap. */
   run<T>(run: (exports: E) => T): T {
@@ -86,7 +90,18 @@ export class TreeModule<E extends CheckExports = CheckExports> {
     // An address over 2 GB comes back as a negative number
     const at = this.run(e => e.input(size)) >>> 0
     if (at === 0) throw new HostFaultError('STATE_TREE_MEMORY: there is no room for it')
-    new Uint8Array(this.#exports.memory.buffer, at, size).set(args.done())
+    this.#memory.set(args.done(), at)
+    return this.result(e => run(e, size))
+  }
+
+  /** The same on bytes that are there already, one behind the other. */
+  callOn(parts: readonly Uint8Array[], run: (exports: E, size: number) => number): number | NotShown {
+    let size = 0
+    for (const part of parts) size += part.length
+    let at = this.run(e => e.input(size)) >>> 0
+    if (at === 0) throw new HostFaultError('STATE_TREE_MEMORY: there is no room for it')
+    const memory = this.#memory
+    for (const part of parts) { memory.set(part, at); at += part.length }
     return this.result(e => run(e, size))
   }
 
@@ -104,8 +119,8 @@ export class TreeModule<E extends CheckExports = CheckExports> {
 
   /** What the last call gave besides its number. */
   output(): Uint8Array {
-    const [at, size] = this.run(e => [e.output() >>> 0, e.output_size() >>> 0] as const)
-    return new Uint8Array(this.#exports.memory.buffer, at, size).slice()
+    const at = this.run(e => e.output()) >>> 0, size = this.run(e => e.output_size()) >>> 0
+    return this.#memory.slice(at, at + size)
   }
 
   /** Gives a tree back. A module that broke off has none any more. */
@@ -170,18 +185,30 @@ export class TreeModule<E extends CheckExports = CheckExports> {
  */
 let installedTreeModule: WebAssembly.Module | undefined
 
-export function lazily<T extends { readonly lost: boolean }>(name: string, wasm: PackedBytes, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void; readonly isLoaded: () => boolean } {
+export type LazyWasmSource = PackedBytes | { readonly async: () => Promise<PackedBytes> }
+
+export function lazily<T extends { readonly lost: boolean }>(name: string, wasm: LazyWasmSource, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void; readonly isLoaded: () => boolean } {
   let compiled: WebAssembly.Module | undefined
   let loaded: T | undefined
   const installed = (): WebAssembly.Module | undefined => compiled ?? (name === 'tree-check' ? installedTreeModule : undefined)
   return {
     load: () => {
-      if (loaded === undefined || loaded.lost) loaded = make(installed() ?? (compiled = compileWasmSync(unpack(wasm), name)))
+      if (loaded === undefined || loaded.lost) {
+        const mod = installed()
+        if (mod !== undefined) {
+          loaded = make(mod)
+        } else if ('async' in wasm) {
+          throw new Error(`STATE_TREE_NOT_LOADED: call preloadStateTree() or installStateTree() before using ${name}`)
+        } else {
+          loaded = make(compiled = compileWasmSync(unpack(wasm), name))
+        }
+      }
       return loaded
     },
     preload: async () => {
       if (installed() !== undefined) return
-      const ready = await compileWasm(await unpackAhead(wasm), name, { cacheCode: true })
+      const packed = 'async' in wasm ? await wasm.async() : wasm
+      const ready = await compileWasm(await unpackAhead(packed), name, { cacheCode: true })
       loaded ??= make(compiled ??= ready)
     },
     // A runtime that refuses to compile WebAssembly hands over the module it was built with, before the first use.

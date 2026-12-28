@@ -1,7 +1,7 @@
 //! Reference engine: a job of `wasmi` instances, run by the rules of `ProcessSchedule` as the runtime runs it
 //! (`runJob`, docs/WASI_PROCESSES.md).
 //!
-//! Used by the RISC Zero reference guest (`#![no_std]`) and natively by `chronolog-wasi-prover`. A process that waits
+//! What proofs are compared with (feature `reference`). A process that waits
 //! or starts another stops at that call (`call_resumable`) and goes on from it. The engine cannot copy a stopped
 //! instance, so a forked process runs its parent's program from the start, with the answers its parent got, up to the
 //! `fork`: the same instructions give it the same memory and the same frames.
@@ -9,7 +9,7 @@
 //! The threads of a process (docs/THREADS.md) are stopped calls in one instance. Each has the globals of its own, which
 //! take their place there while it runs. A forked process repeats their turns too, as they came.
 
-use crate::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
+use crate::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGCHLD, SIGXCPU};
 use crate::admission::{constant, sections};
 use crate::meter::{encode_u32, Rejected, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH, WASM_TURN_END_GLOBAL_EXPORT, WASM_TURN_TABLE_EXPORT};
 use crate::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
@@ -201,6 +201,13 @@ struct Data {
     dylink: Option<crate::dylink::runtime::DynamicLinkRuntime>,
 }
 
+impl Data {
+    /// Whether the host has called what runs: a library's constructor, say.
+    fn is_called(&self) -> bool {
+        self.dylink.as_ref().is_some_and(|dl| dl.is_calling())
+    }
+}
+
 fn dl_call_dlopen(caller: Caller<'_, Data>, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
     crate::dylink::runtime::call_dl(caller, "dlopen", params, results)
 }
@@ -360,7 +367,11 @@ impl<C: AsContextMut<Data = Data>> Instance for Within<'_, C> {
         if data.entry.is_some() && data.whole {
             return Err(Stop::Unsupported("wasi_ext.thread_start of a program that cannot stop".to_string()));
         }
-        Ok(data.entry.is_some())
+        Ok(data.entry.is_some() && !data.is_called())
+    }
+    fn stays(&mut self) -> bool {
+        let store = self.0.as_context();
+        store.data().whole || store.data().is_called()
     }
     fn start_thread(&mut self, tid: u32, arg: u32) {
         begin(self.0, tid, arg);
@@ -546,6 +557,126 @@ pub fn run(inv: Invocation, module: &[u8]) -> Result<crate::Finished, String> {
         }
     });
     conclude(&header, &id, &mut sh, Some(sink), result)
+}
+
+/// One step of a sliced job executed by the reference engine (`run_slices`).
+#[derive(Clone, Debug)]
+pub struct ReferenceSlice {
+    pub index: u64,
+    pub fuel: u64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub suspended: bool,
+    pub exit_code: Option<i32>,
+    pub host_state: Option<crate::state_format::HostProcessState>,
+    pub memory_bytes: u64,
+}
+
+/// Executes a single-process job step by step across `quantum_fuel` boundaries using the exact
+/// `stops::asks` stop sites and `WASM_TURN_END_GLOBAL_EXPORT` check, returning every slice's
+/// delta outputs, fuel, and canonical `HostProcessState`.
+pub fn run_slices(inv: Invocation, module: &[u8], quantum_fuel: u64) -> Result<Vec<ReferenceSlice>, String> {
+    if quantum_fuel == 0 {
+        return Err(String::from("quantum_fuel must be positive"));
+    }
+    let max_memory = inv.program_memory();
+    let (_header, mut sh, mut launch, stdin) = setup(inv)?;
+    if !launch.env.iter().any(|(k, _)| k == "HOME") {
+        launch.env.push((String::from("HOME"), String::from("/tmp")));
+    }
+    let ctx = Rc::new(Ctx { engine: Engine::new(&config()), programs: RefCell::new(BTreeMap::new()) });
+    // Lower Wasm exceptions first (matching `compileWasmContinuation` / `wasi-proc-v3.ts`), then admit + instrument with stop sites.
+    let is_dyn = crate::admission::is_dynamic_main(module);
+    let init_linking = if is_dyn { crate::meter::LinkingMode::Main } else { crate::meter::LinkingMode::None };
+    let lowered_exn = crate::exceptions::lower_exceptions(module, init_linking)
+        .map_err(|Rejected(why)| alloc::format!("LOWER_EXN: {why}"))?;
+    let module = lowered_exn.as_ref();
+    let admitted = crate::admission::admit(module, max_memory).map_err(|s| alloc::format!("{s:?}"))?;
+    let linking = if admitted.dynamic { crate::meter::LinkingMode::Main } else { crate::meter::LinkingMode::None };
+    let asks = crate::stops::asks_job(module).map_err(|why| alloc::format!("STOPS: {why}"))?;
+    let metered = crate::meter::instrument_asking(module, max_memory, linking, &asks)
+        .map_err(|Rejected(why)| alloc::format!("ASKS: {why}"))?
+        .bytes;
+    let compiled_mod = Module::new(&ctx.engine, &metered).map_err(|e| alloc::format!("ENGINE_COMPILE: {e}"))?;
+    let program = Rc::new(Program {
+        module: compiled_mod,
+        segments_fit: admitted.segments_fit,
+        dynamic: admitted.dynamic,
+        max_memory_bytes: max_memory,
+        whole: false,
+        forks: false,
+        globals: Vec::new(),
+    });
+
+    sh.vfs.tmp_next_ino = Some(crate::host::TMP_FIRST_INO);
+    let mut root = crate::root_process(&mut sh, launch, stdin);
+    root.takes_lowest_free();
+    let sink = root.sink;
+    sh.schedule = ProcessSchedule::default();
+    let mut job = Job { ctx: ctx.clone(), sh, procs: BTreeMap::from([(1, JobProcess::new(program, None, root))]), caller: None };
+    let mut slices = Vec::new();
+    let mut index = 0u64;
+
+    loop {
+        let fuel_before = job.sh.used();
+        let left_now = job.sh.remaining() as i64;
+        job.sh.quantum_floor = Some((left_now - quantum_fuel as i64).max(0));
+        job.sh.slice_stopped = false;
+
+        let ended = loop {
+            match job.sh.next() {
+                Pick::Done(end) => break Some(Ok(end)),
+                Pick::Deadlock => break Some(Err(Stop::Deadlock)),
+                Pick::Run(pid, tid) => {
+                    if let Err(stop) = job.turn(pid, tid) {
+                        break Some(Err(stop));
+                    }
+                    if job.sh.slice_stopped {
+                        break None;
+                    }
+                }
+            }
+        };
+
+        index += 1;
+        let fuel_used = job.sh.used().saturating_sub(fuel_before);
+        let (stdout, stderr) = job.sh.take_sink_delta(sink);
+        match ended {
+            None => {
+                // Suspended cleanly at a quantum stop boundary: snapshot canonical host state
+                let proc = job.procs.get_mut(&1).ok_or("root process missing at slice stop")?;
+                let live = proc.live.as_mut().ok_or("root live instance missing")?;
+                let memory_bytes = live.memory_bytes();
+                let link_state = live.store.data().dylink.as_ref().and_then(|dl| dl.snapshot_link_state(&live.store));
+                let host_state = live.process().snapshot_host_state(&job.sh, link_state).map_err(String::from)?;
+                slices.push(ReferenceSlice {
+                    index,
+                    fuel: fuel_used,
+                    stdout,
+                    stderr,
+                    suspended: true,
+                    exit_code: None,
+                    host_state: Some(host_state),
+                    memory_bytes,
+                });
+            }
+            Some(Ok(end)) => {
+                slices.push(ReferenceSlice {
+                    index,
+                    fuel: fuel_used,
+                    stdout,
+                    stderr,
+                    suspended: false,
+                    exit_code: Some(end.signal.map_or(end.exit_code, |s| 128 + s)),
+                    host_state: None,
+                    memory_bytes: 0,
+                });
+                break;
+            }
+            Some(Err(stop)) => return Err(alloc::format!("slice {index} failed: {stop:?}")),
+        }
+    }
+    Ok(slices)
 }
 
 /// One process of a job.
@@ -990,7 +1121,7 @@ impl Job {
         let parent = self.sh.schedule.parent_of(pid);
         self.sh.schedule.end(pid, end);
         if let Some(p) = parent {
-            self.sh.queue_signal(p as i32, 17); // SIGCHLD
+            self.sh.send_signal(p as i32, SIGCHLD);
         }
         if let Some(mut process) = proc.and_then(JobProcess::into_process) {
             self.sh.close_handles(process.table_mut());
@@ -1140,9 +1271,13 @@ impl Job {
             Turn::Ended => {
                 self.sh.sync_from(&mut live.inst())?;
                 self.sh.schedule.end_thread(pid);
+                let ends = self.sh.thread_ends(pid as i32, tid);
                 self.measure(pid, live.memory_bytes());
-                if self.flush_shares(pid, live, false)? {
+                if self.flush_shares(pid, live, ends.is_some())? {
                     return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+                if let Some(signal) = ends.filter(|_| self.sh.schedule.live(pid)) {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(signal) }));
                 }
             }
             Turn::KillSelf(sig) => {
@@ -1165,6 +1300,7 @@ impl Job {
                             self.sh.schedule.starts_in(child, group);
                         }
                         self.sh.belongs_to(&mut table, child as i32);
+                        self.sh.start_signals(child as i32, table.begins());
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
                         let (sink, depth) = (live.process().sink, live.process().depth());
@@ -1186,7 +1322,7 @@ impl Job {
                 }
                 self.sh.schedule.holds(pid, 0);
                 self.sh.drop_maps(pid as i32);
-                self.sh.exec_signals(pid as i32);
+                let ends = self.sh.exec_signals(pid as i32, table.begins());
                 // The new ends first: a pipe that only this process holds stays
                 for end in self.sh.pipe_ends(&table) {
                     self.sh.schedule.open(pid, end);
@@ -1200,6 +1336,10 @@ impl Job {
                 let mut was = core::mem::replace(proc, new).into_process().expect("process");
                 self.sh.close_handles(was.table_mut());
                 proc.process.as_mut().expect("process").keep(&was);
+                // One that waited for it, and that it no longer takes itself
+                if let Some(signal) = ends {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(signal) }));
+                }
             }
             Turn::Fork { pid_out } => {
                 // The copy repeats its parent's steps, and what the linker did is not among them
@@ -1207,7 +1347,7 @@ impl Job {
                     return Err(Stop::Unsupported("fork of a program with loaded libraries".to_string()));
                 }
                 if self.measure(pid, live.memory_bytes()) {
-                    self.fork(pid, live, &proc.program, proc.budget, pid_out as usize)?;
+                    self.fork(pid, tid, live, &proc.program, proc.budget, pid_out as usize)?;
                     if self.flush_shares(pid, live, false)? {
                         return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
                     }
@@ -1218,7 +1358,7 @@ impl Job {
     }
 
     /// Copies the process that stopped at its `fork`. The copy runs first.
-    fn fork(&mut self, pid: u32, live: &mut Live, program: &Rc<Program>, budget: Option<usize>, pid_out: usize) -> Result<(), Stop> {
+    fn fork(&mut self, pid: u32, by: u32, live: &mut Live, program: &Rc<Program>, budget: Option<usize>, pid_out: usize) -> Result<(), Stop> {
         let memory = live.memory_bytes();
         let pages = live.inst().memory().chunks(COPY_PAGE).filter(|page| page.iter().any(|&b| b != 0)).count();
         if self.sh.posix_processes {
@@ -1237,7 +1377,7 @@ impl Job {
         steps.push(Rc::new(Step::Answer { value: 0, writes: Vec::from([(pid_out, Vec::from([0; 4]))]), stopped: true }));
         let process = live.process().fork_clone(&mut self.sh, child as i32);
         self.sh.fork_maps(pid as i32, child as i32);
-        self.sh.fork_signals(pid as i32, child as i32);
+        self.sh.fork_signals(pid as i32, by, child as i32);
         let copy = JobProcess { repeat: Some(Repeat { steps, next: 0 }), ..JobProcess::new(program.clone(), budget, process) };
         self.procs.insert(child, copy);
         live.answer(0, Vec::from([(pid_out, child.to_le_bytes().to_vec())]));

@@ -3,12 +3,14 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { connectLogApplication, serveLogApplication, type LogOwnerPort } from './log-owner.js'
 
 const KV_MODULE = `
 export default {
   reduce(state, tx) {
+    if (tx.payload === null) return { ok: false, code: 'refused' }
     const cur = state && typeof state === 'object' ? state : {}
     return { ok: true, state: { ...cur, [tx.payload.key]: tx.payload.value } }
   },
@@ -139,6 +141,32 @@ describe('log-owner MessagePort IPC optimizations', () => {
       .filter(m => (m.event === 'change' || m.event === 'status') && m.grants !== undefined)
     expect(framesWithGrants.length).toBeGreaterThan(0)
     expect(remote.isReader(bob.id)).toBe(true)
+  })
+
+  it('a client hears of each refused write, and when somebody has seen it', async () => {
+    const { app, remote } = await openMultiTopicSession(), told: unknown[] = []
+    const off = remote.onRefusal(({ operationId, code, withdrawn }) => told.push([operationId, code, withdrawn ?? false]))
+    const refused = await remote.submit({ operationId: 'no.such', updates: [{ topic: 'alpha', command: 'none', input: null }] })
+    expect(await refused.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'refused' })
+    await app.recheckOwnWrites()
+    await expect.poll(() => told).toEqual([['no.such', 'refused', false]])
+    await remote.acknowledgeRefusal('no.such')
+    await expect.poll(() => told.at(-1)).toEqual(['no.such', 'refused', true])
+    off()
+    await (await remote.submit({ updates: [{ topic: 'alpha', command: 'none', input: null }] })).materialized()
+    await app.recheckOwnWrites()
+    expect(told).toHaveLength(2)
+  })
+
+  it('a client that may only read asks what is final and what was left out, and changes nothing', async () => {
+    const { app } = await openMultiTopicSession(), channel = new MessageChannel()
+    const stop = serveLogApplication(app, channel.port1, { access: 'read' }), reader = await connectLogApplication(channel.port2)
+    cleanups.push(() => { reader.close(); stop(); channel.port1.close(); channel.port2.close() })
+    const { id } = await app.write('alpha', 'set', { key: 'k', value: 1 })
+    expect(await reader.queryFinal('alpha')).toEqual(await app.queryFinal('alpha'))
+    expect(await reader.leftOut(id, 'alpha')).toEqual(app.leftOut(id, 'alpha'))
+    for (const change of [reader.setDisplayName('x'), reader.createInvite({ role: 'writer' })]) await expect(change).rejects.toMatchObject({ code: 'LOG_OWNER_METHOD_REFUSED' })
+    expect(app.invites()).toEqual([])
   })
 
   it('transfers standalone ArrayBuffers across MessagePort without detaching cached CAS/store/caller buffers', async () => {

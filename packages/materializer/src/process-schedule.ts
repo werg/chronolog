@@ -1,16 +1,21 @@
 /**
  * Which process of a job runs next, and what its processes wait for (docs/FASTER_PROGRAMS.md, "A job and its processes";
- * modelled in `specs/tla/ProcessSchedule.tla`). Nothing here depends on the host: the same calls in the same order give the
- * same schedule on every device, and `proofs/system/core/src/schedule.rs` makes the same choices in a proof.
+ * modelled in `specs/tla/ProcessSchedule.tla`).
  *
- * One process runs at a time. A new child runs at once and its parent next; one that has waited goes to the end of the
- * queue, several of them by PID.
- *
- * A process has one thread or several (docs/THREADS.md), and it is they that take turns and wait. A thread's ID is of the
- * same numbers as the PIDs, and the first one's is the process's PID. What is said here of a process that runs or waits is
- * said of the thread that does.
+ * Every scheduling decision runs in the single Rust implementation (`proofs/system/core/src/schedule.rs`),
+ * compiled into `wasm-passes.wasm` (`wasm-passes.ts`). This file keeps only the TypeScript types,
+ * the `RunTime` clock helper, and the external pipe chunk storage (`Uint8Array | StoredBytes`).
  */
-import { joinBytes } from '@chronolog/canonical'
+import { decodeUtf8, joinBytes, utf8 } from '@chronolog/canonical'
+import {
+  type RustSchedHandle,
+  rustSchedBuf,
+  rustSchedDrop,
+  rustSchedExec,
+  rustSchedNew,
+  rustSchedQuery,
+  rustSchedRestore,
+} from './wasm-passes.js'
 
 /** The fuel of one turn, after which a process lets the others go on. */
 export const PROCESS_TURN_FUEL = 100_000_000
@@ -92,34 +97,16 @@ export const SIGTTOU = 22
 /** Whether that signal stops a process that does not take it itself. */
 export const isStop = (signal: number): boolean => signal >= SIGSTOP && signal <= SIGTTOU
 
-interface Thread {
-  readonly tid: number
-  readonly of: Scheduled
-  state: 'ready' | 'running' | 'waiting'
-  wait: Wait | null
-}
-
-interface Scheduled {
-  readonly pid: number
-  /** 0 once its parent has ended: nobody can wait for it. */
-  parent: number
-  /** Those that live, by their IDs. None once it has ended. */
-  readonly threads: Map<number, Thread>
-  end: ProcessEnd | null
-  memory: number
-  /** Of one that ended: which of the job's ends it was. */
-  endedAt?: number
-  /** Its session and process group, each named by the process that began it. A child is in its parent's. */
-  session: number
-  group: number
-  /** The signal that stopped it, or 0. None of its threads runs until it is continued. */
-  stopped: number
-  /** Of a stopped one: the signal that ends it once it is continued, or 0. */
-  ending: number
-  /** What its parent has not been told (`NEWS_STOPPED`, `NEWS_CONTINUED`), or 0. */
-  news: number
-  /** The pipe ends it holds, as often as it has descriptors for them. */
-  readonly ends: Map<string, { readonly at: PipeEnd; count: number }>
+/** One process as the others see it. */
+export interface ProcessAbout {
+  readonly parent: number
+  readonly group: number
+  readonly session: number
+  readonly threads: number
+  readonly memory: number
+  readonly end: ProcessEnd | null
+  /** Runs or could, waits, is stopped, or has ended. */
+  readonly state: 'R' | 'S' | 'T' | 'Z'
 }
 
 /** Bytes in a pipe that lie in the store: they are read there when somebody takes them. */
@@ -131,16 +118,16 @@ export interface StoredBytes {
 }
 export type PipeBytes = Uint8Array | StoredBytes
 
-interface Pipe {
-  chunks: PipeBytes[]
-  length: number
-  /** Who writes to it is outside the job. */
-  fed: boolean | 'news'
-  /** The processes that hold each end. */
-  readonly read: Set<number>
-  readonly write: Set<number>
-  /** How often `keep` keeps each. */
-  readonly kept: { read: number; write: number }
+/**
+ * The last events at a pipe, by the numbers that a `PipeBell` gave them; 0 for none. `came`: something was written, or can be read now; `room`: something
+ * was read; `again`: that made it writable; `shut`: nobody holds one of its ends any more.
+ */
+export interface PipeEvents { came: number; room: number; again: number; shut: number }
+const NO_EVENTS: Readonly<PipeEvents> = Object.freeze({ came: 0, room: 0, again: 0, shut: 0 })
+/** Who hears of every event at a pipe (`LocalNetwork`, for its epolls). `ring`: the event's number, or 0 while nobody wants to know. */
+export interface PipeBell {
+  ring(): number
+  rang(pipe: number, what: 'came' | 'room' | 'shut', again: boolean): void
 }
 
 export type SchedulePick =
@@ -185,16 +172,13 @@ export interface ProcessScheduleState {
     readonly ends: readonly { readonly at: PipeEnd; readonly count: number }[]
   }[]
   /** `parts`: in the place of `bytes`, where some of them lie in the store. */
-  readonly pipes: readonly { readonly pipe: number; readonly bytes?: Uint8Array; readonly parts?: readonly PipeBytes[] }[]
+  readonly pipes: readonly { readonly pipe: number; readonly bytes?: Uint8Array; readonly parts?: readonly PipeBytes[]; /** `PipeEvents`, in that order. */ readonly events?: readonly number[] }[]
   /** The ends that no process holds yet or any more, and that stay (`keep`), each as often as it is kept. */
   readonly kept?: readonly PipeEnd[]
 }
 
 const NOBODY: ReadonlySet<number> = new Set()
-/** Who holds what `keep` keeps: no process. */
-const KEPT = 0
-const byPid = (a: number, b: number): number => a - b
-/** `chunks` with those of the memory that are neighbours in one. */
+
 function joined(chunks: readonly PipeBytes[]): PipeBytes[] {
   const parts: PipeBytes[] = []
   let run: Uint8Array[] = []
@@ -207,721 +191,654 @@ function joined(chunks: readonly PipeBytes[]): PipeBytes[] {
   return parts
 }
 
+const scheduleCleanup = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry<RustSchedHandle>(handle => { rustSchedDrop(handle) })
+  : undefined
+
+const f64Buf = new ArrayBuffer(8)
+const f64View = new DataView(f64Buf)
+const f64ToBits = (v: number): bigint => { f64View.setFloat64(0, v, true); return f64View.getBigUint64(0, true) }
+const bitsToF64 = (b: bigint): number => { f64View.setBigUint64(0, b, true); return f64View.getFloat64(0, true) }
+
+class BinWriter {
+  #buf: Uint8Array
+  #view: DataView
+  #len = 0
+  constructor(cap = 256) {
+    this.#buf = new Uint8Array(cap)
+    this.#view = new DataView(this.#buf.buffer)
+  }
+  #grow(need: number): void {
+    if (this.#len + need <= this.#buf.byteLength) return
+    const next = new Uint8Array(Math.max(this.#buf.byteLength * 2, this.#len + need))
+    next.set(this.#buf.subarray(0, this.#len))
+    this.#buf = next
+    this.#view = new DataView(next.buffer)
+  }
+  u8(v: number): void { this.#grow(1); this.#buf[this.#len++] = v & 0xff }
+  u32(v: number): void { this.#grow(4); this.#view.setUint32(this.#len, v >>> 0, true); this.#len += 4 }
+  i32(v: number): void { this.#grow(4); this.#view.setInt32(this.#len, v | 0, true); this.#len += 4 }
+  u64(v: bigint): void { this.#grow(8); this.#view.setBigUint64(this.#len, v, true); this.#len += 8 }
+  str(s: string): void {
+    const b = utf8(s)
+    this.u32(b.byteLength)
+    this.#grow(b.byteLength)
+    this.#buf.set(b, this.#len)
+    this.#len += b.byteLength
+  }
+  pipeEnd(at: PipeEnd): void { this.u32(at.pipe); this.u8(at.end === 'read' ? 0 : 1) }
+  optOutside(o: OutsideWait | undefined): void {
+    if (o === undefined) { this.u8(0); return }
+    this.u8(1)
+    const flags = (o.stdin === true ? 1 : 0) | (o.until !== undefined ? 2 : 0) | (o.http !== undefined ? 4 : 0)
+      | (o.event === true ? 8 : 0) | (o.fed === true ? 16 : 0) | (o.news === true ? 32 : 0)
+    this.u8(flags)
+    if (o.until !== undefined) this.u64(f64ToBits(o.until))
+    if (o.http !== undefined) this.str(o.http)
+  }
+  optWait(w: Wait | null, sharedId: (key: string) => number): void {
+    if (w === null) { this.u8(0); return }
+    if (w.kind === 'pipe') {
+      this.u8(1)
+      this.u32(w.ends.length)
+      for (const at of w.ends) this.pipeEnd(at)
+      this.u32(w.room)
+      this.optOutside(w.outside)
+    } else if (w.kind === 'child') {
+      this.u8(2)
+      this.i32(w.pid)
+      if (w.group === undefined) this.u8(0)
+      else { this.u8(1); this.u32(w.group) }
+      this.u32(w.news ?? 0)
+    } else {
+      this.u8(3)
+      if (typeof w.at === 'string') { this.u8(1); this.u32(sharedId(w.at)) }
+      else { this.u8(0); this.u32(w.at) }
+      this.optOutside(w.outside)
+    }
+  }
+  optEnd(e: ProcessEnd | null): void {
+    if (e === null) { this.u8(0); return }
+    this.u8(1)
+    this.i32(e.exitCode)
+    this.i32(e.signal === null ? -1 : e.signal)
+  }
+  bytes(): Uint8Array { return this.#buf.subarray(0, this.#len) }
+}
+
+class BinReader {
+  readonly #view: DataView
+  #pos = 0
+  constructor(private readonly buf: Uint8Array) {
+    this.#view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  }
+  u8(): number { return this.buf[this.#pos++]! }
+  u32(): number { const v = this.#view.getUint32(this.#pos, true); this.#pos += 4; return v }
+  i32(): number { const v = this.#view.getInt32(this.#pos, true); this.#pos += 4; return v }
+  u64(): bigint { const v = this.#view.getBigUint64(this.#pos, true); this.#pos += 8; return v }
+  str(): string {
+    const n = this.u32()
+    const s = decodeUtf8(this.buf.subarray(this.#pos, this.#pos + n))
+    this.#pos += n
+    return s
+  }
+  u32s(): number[] {
+    const n = this.u32(), out: number[] = []
+    for (let i = 0; i < n; i++) out.push(this.u32())
+    return out
+  }
+  pipeEnd(): PipeEnd { const pipe = this.u32(), end = this.u8() === 0 ? 'read' : 'write'; return { pipe, end } }
+  outside(): OutsideWait {
+    const flags = this.u8()
+    const until = (flags & 2) !== 0 ? bitsToF64(this.u64()) : undefined
+    const http = (flags & 4) !== 0 ? this.str() : undefined
+    return {
+      ...((flags & 1) !== 0 ? { stdin: true as const } : {}),
+      ...(until !== undefined ? { until } : {}),
+      ...(http !== undefined ? { http } : {}),
+      ...((flags & 8) !== 0 ? { event: true as const } : {}),
+      ...((flags & 16) !== 0 ? { fed: true as const } : {}),
+      ...((flags & 32) !== 0 ? { news: true as const } : {}),
+    }
+  }
+  optOutside(): OutsideWait | undefined { return this.u8() === 0 ? undefined : this.outside() }
+  optWait(sharedKey: (id: number) => string): Wait | null {
+    const tag = this.u8()
+    if (tag === 0) return null
+    if (tag === 1) {
+      const n = this.u32(), ends: PipeEnd[] = []
+      for (let i = 0; i < n; i++) ends.push(this.pipeEnd())
+      const room = this.u32(), outside = this.optOutside()
+      return { kind: 'pipe', ends, room, ...(outside === undefined ? {} : { outside }) }
+    }
+    if (tag === 2) {
+      const pid = this.i32(), group = this.u8() === 0 ? undefined : this.u32(), news = this.u32()
+      return { kind: 'child', pid, ...(group === undefined ? {} : { group }), ...(news === 0 ? {} : { news }) }
+    }
+    const at = this.u8() === 0 ? this.u32() : sharedKey(this.u32())
+    const outside = this.optOutside()
+    return { kind: 'futex', at, ...(outside === undefined ? {} : { outside }) }
+  }
+  optEnd(): ProcessEnd | null {
+    if (this.u8() === 0) return null
+    const exitCode = this.i32(), sig = this.i32()
+    return { exitCode, signal: sig < 0 ? null : sig }
+  }
+}
+
+const u32Arg = (v: number): Uint8Array => { const w = new BinWriter(4); w.u32(v); return w.bytes() }
+
 export class ProcessSchedule {
-  #nextPid = 2
-  #nextPipe = 1
-  #cut: { readonly pid: number; readonly used: number } | null = null
-  #running: Thread | null = null
-  #memory = 0
-  readonly #ready: number[] = []
-  /** The threads that wait, the one that has for longest first. */
-  readonly #waiting = new Set<number>()
-  readonly #threads = new Map<number, Thread>()
-  readonly #procs = new Map<number, Scheduled>()
-  readonly #pipes = new Map<number, Pipe>()
-  /** How many processes have ended. */
-  #ends = 0
-  /** How many are stopped. While none is, nothing below looks at who is. */
-  #halted = 0
-  /** Whose wait a signal ended: the call that waited answers `AGAIN`, whatever there is to deliver by then. */
-  readonly #interrupted = new Set<number>()
-  /**
-   * Who has a wait with a time limit that is not over, in a one-shot run: `due`, the time of the run (`RunTime`) at which it is, and
-   * whether it has come. A checkpoint has none: a long-running job waits for the time outside (`OutsideWait.until`).
-   */
-  readonly #timers = new Map<number, { readonly due: number; elapsed: boolean }>()
+  readonly #h: RustSchedHandle
+  readonly #chunks = new Map<number, PipeBytes[]>()
+  readonly #sharedToId = new Map<string, number>()
+  readonly #idToShared: string[] = ['']
 
-  /** `processes`: how many threads the processes may have together. */
-  constructor(readonly limits: { readonly memory: number; readonly processes: number } = { memory: DEFAULT_MAX_JOB_MEMORY_BYTES, processes: MAX_JOB_PROCS }) {
-    this.#thread(this.#process({ pid: 1, parent: 0, memory: 0, session: 1, group: 1 }), 1, 'ready')
-    this.#ready.push(1)
+  bell?: PipeBell
+  readonly #events = new Map<number, PipeEvents>()
+
+  constructor(
+    readonly limits: { readonly memory: number; readonly processes: number } = { memory: DEFAULT_MAX_JOB_MEMORY_BYTES, processes: MAX_JOB_PROCS },
+    existingHandle?: RustSchedHandle,
+  ) {
+    this.#h = existingHandle ?? rustSchedNew(limits.memory, limits.processes)
+    scheduleCleanup?.register(this, this.#h)
   }
 
-  #process(p: Pick<Scheduled, 'pid' | 'parent' | 'memory' | 'session' | 'group'>, end: ProcessEnd | null = null): Scheduled {
-    const made: Scheduled = { ...p, end, stopped: 0, ending: 0, news: 0, threads: new Map(), ends: new Map() }
-    this.#procs.set(p.pid, made)
-    return made
+  #sharedId = (key: string): number => {
+    let id = this.#sharedToId.get(key)
+    if (id === undefined) {
+      id = this.#idToShared.length
+      this.#idToShared.push(key)
+      this.#sharedToId.set(key, id)
+    }
+    return id
   }
-  #thread(of: Scheduled, tid: number, state: Thread['state'], wait: Wait | null = null): Thread {
-    const thread: Thread = { tid, of, state, wait }
-    of.threads.set(tid, thread)
-    this.#threads.set(tid, thread)
-    return thread
-  }
+  #sharedKey = (id: number): string => this.#idToShared[id] ?? ''
 
   /** The schedule that `snapshot` gave. A state that no schedule can be in is refused. */
-  static restore(state: ProcessScheduleState, limits?: ProcessSchedule['limits']): ProcessSchedule {
-    const s = new ProcessSchedule(limits), ready = new Set(state.ready), waiting = new Set<number>()
+  static restore(state: ProcessScheduleState, limits: ProcessSchedule['limits'] = { memory: DEFAULT_MAX_JOB_MEMORY_BYTES, processes: MAX_JOB_PROCS }): ProcessSchedule {
     const need = (ok: boolean): void => { if (!ok) throw new Error('PROCESS_SCHEDULE_STATE_INVALID') }
-    s.#procs.clear()
-    s.#threads.clear()
-    s.#ready.length = 0
-    for (const { pipe, bytes, parts = bytes === undefined ? [] : [bytes] } of state.pipes) {
-      need(pipe > 0 && pipe < state.nextPipe && !s.#pipes.has(pipe))
+    need(Number.isSafeInteger(state.nextPid) && state.nextPid > 0 && Number.isSafeInteger(state.nextPipe) && state.nextPipe > 0)
+    const sharedToId = new Map<string, number>()
+    const idToShared: string[] = ['']
+    const sharedId = (key: string): number => {
+      let id = sharedToId.get(key)
+      if (id === undefined) { id = idToShared.length; idToShared.push(key); sharedToId.set(key, id) }
+      return id
+    }
+    const pipeChunks = new Map<number, PipeBytes[]>()
+    const pipeEvents = new Map<number, PipeEvents>()
+    const w = new BinWriter(512)
+    w.u32(state.nextPid)
+    w.u32(state.nextPipe)
+    if (state.cut === undefined) w.u8(0)
+    else {
+      need(state.cut.pid > 0 && state.cut.used >= 0)
+      w.u8(1); w.u32(state.cut.pid); w.u64(BigInt(Math.trunc(state.cut.used)))
+    }
+    w.u32(state.ready.length)
+    for (const tid of state.ready) { need(tid > 0); w.u32(tid) }
+    if (state.waiting === undefined) w.u8(0)
+    else {
+      w.u8(1); w.u32(state.waiting.length)
+      for (const tid of state.waiting) { need(tid > 0); w.u32(tid) }
+    }
+    w.u32(state.processes.length)
+    for (const p of state.processes) {
+      need(p.pid > 0 && p.memory >= 0)
+      w.u32(p.pid)
+      w.u32(p.parent)
+      w.optWait(p.wait, sharedId)
+      w.optEnd(p.end)
+      w.u64(BigInt(Math.trunc(p.memory)))
+      if (p.endedAt === undefined) w.u8(0)
+      else { need(p.endedAt > 0); w.u8(1); w.u64(BigInt(Math.trunc(p.endedAt))) }
+      w.u8((p.interrupted === true ? 1 : 0) | (p.left === true ? 2 : 0))
+      w.u32(p.group ?? 1)
+      w.u32(p.session ?? 1)
+      w.i32(p.stopped ?? 0)
+      w.i32(p.ending ?? 0)
+      w.u32(p.news ?? 0)
+      const threads = p.threads ?? []
+      w.u32(threads.length)
+      for (const t of threads) {
+        need(t.tid > 0)
+        w.u32(t.tid)
+        w.optWait(t.wait, sharedId)
+        w.u8(t.interrupted === true ? 1 : 0)
+      }
+      w.u32(p.ends.length)
+      for (const { at, count } of p.ends) {
+        need(count > 0)
+        w.pipeEnd(at)
+        w.u32(count)
+      }
+    }
+    w.u32(state.pipes.length)
+    for (const { pipe, bytes, parts = bytes === undefined ? [] : [bytes], events } of state.pipes) {
+      need(pipe > 0 && pipe < state.nextPipe && !pipeChunks.has(pipe))
       const chunks = parts.filter(part => part.byteLength > 0)
-      s.#pipes.set(pipe, { chunks, length: chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0), fed: false, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
-    }
-    for (const { pid, parent, wait, end, memory, endedAt, interrupted, group = 1, session = 1, stopped = 0, ending = 0, news = 0, left, threads = [], ends } of state.processes) {
-      need(pid > 0 && pid < state.nextPid && !s.#procs.has(pid) && memory >= 0)
-      const p = s.#process({ pid, parent, memory: end !== null ? 0 : memory, session, group }, end)
-      if (endedAt !== undefined) {
-        need(end !== null && endedAt > 0)
-        p.endedAt = endedAt
-        s.#ends = Math.max(s.#ends, endedAt)
+      const len = chunks.reduce((sum, c) => sum + c.byteLength, 0)
+      pipeChunks.set(pipe, chunks)
+      if (events !== undefined) {
+        need(events.length === 4 && events.every(n => Number.isSafeInteger(n) && n >= 0) && events.some(n => n > 0))
+        const [came, room, again, shut] = events as [number, number, number, number]
+        pipeEvents.set(pipe, { came, room, again, shut })
       }
-      need((stopped === 0 || isStop(stopped)) && (ending === 0 || (stopped !== 0 && ending > 0 && ending <= 64)) && (news === 0 || parent !== 0 && news === (stopped !== 0 ? NEWS_STOPPED : NEWS_CONTINUED)))
-      need(end === null || (stopped === 0 && news === 0))
-      Object.assign(p, { stopped, ending, news })
-      if (stopped !== 0) s.#halted++
-      need(left === undefined || (threads.length > 0 && wait === null && interrupted === undefined))
-      if (end !== null) { need(ends.length === 0 && threads.length === 0 && wait === null && interrupted === undefined && !ready.has(pid)); continue }
-      for (const t of [...left === true ? [] : [{ tid: pid, wait, interrupted }], ...threads]) {
-        need(t.tid > 0 && t.tid < state.nextPid && !s.#threads.has(t.tid) && (t.wait !== null) !== ready.has(t.tid))
-        if (t.interrupted === true) { need(t.wait === null); s.#interrupted.add(t.tid) }
-        s.#thread(p, t.tid, t.wait !== null ? 'waiting' : 'ready', t.wait)
-        if (t.wait !== null) waiting.add(t.tid)
-      }
-      s.#memory += memory
-      for (const { at, count } of ends) { need(count > 0 && s.#pipes.has(at.pipe)); s.#hold(pid, at, count) }
+      w.u32(pipe)
+      w.u32(len)
     }
-    need(s.#procs.has(1) && ready.size === state.ready.length && state.ready.every(tid => s.#threads.has(tid)))
-    for (const tid of s.#threads.keys()) need(tid === s.#threads.get(tid)!.of.pid || !s.#procs.has(tid))
-    const order = state.waiting ?? [...waiting].sort(byPid)
-    need(order.length === waiting.size && new Set(order).size === order.length && order.every(tid => waiting.has(tid)))
-    for (const tid of order) s.#waiting.add(tid)
-    for (const at of state.kept ?? []) { need(s.#pipes.has(at.pipe)); s.keep(at) }
-    for (const { read, write } of s.#pipes.values()) need(read.size + write.size > 0)
-    need(state.cut === undefined || (state.ready[0] === state.cut.pid && state.cut.used >= 0))
-    s.#ready.push(...state.ready)
-    s.#cut = state.cut ?? null
-    s.#nextPid = state.nextPid
-    s.#nextPipe = state.nextPipe
+    const kept = state.kept ?? []
+    w.u32(kept.length)
+    for (const at of kept) w.pipeEnd(at)
+    const handle = rustSchedRestore(limits.memory, limits.processes, w.bytes())
+    const s = new ProcessSchedule(limits, handle)
+    for (const [pipe, chunks] of pipeChunks) s.#chunks.set(pipe, chunks)
+    for (const [pipe, events] of pipeEvents) s.#events.set(pipe, events)
+    for (const [k, v] of sharedToId) s.#sharedToId.set(k, v)
+    s.#idToShared.length = 0
+    s.#idToShared.push(...idToShared)
     return s
   }
 
   /** The schedule between two turns. */
   snapshot(): ProcessScheduleState {
-    if (this.#running !== null) throw new Error(`PROCESS_SCHEDULE_RUNNING:${this.#running.tid}`)
-    const interrupted = (tid: number) => this.#interrupted.has(tid) ? { interrupted: true as const } : {}
-    const kept = [...this.#pipes].sort(([a], [b]) => a - b).flatMap(([pipe, ends]) => (['read', 'write'] as const).flatMap(end => Array.from({ length: ends.kept[end] }, () => ({ pipe, end }))))
+    const r = new BinReader(rustSchedBuf(this.#h, 18))
+    const nextPid = r.u32(), nextPipe = r.u32()
+    const cut = r.u8() === 0 ? undefined : { pid: r.u32(), used: Number(r.u64()) }
+    const ready = r.u32s()
+    const waiting = r.u8() === 0 ? undefined : r.u32s()
+    const nProcs = r.u32(), processes: ProcessScheduleState['processes'][number][] = []
+    for (let i = 0; i < nProcs; i++) {
+      const pid = r.u32(), parent = r.u32(), wait = r.optWait(this.#sharedKey), end = r.optEnd(), memory = Number(r.u64())
+      const endedAt = r.u8() === 0 ? undefined : Number(r.u64())
+      const flags = r.u8(), interrupted = (flags & 1) !== 0, left = (flags & 2) !== 0
+      const group = r.u32(), session = r.u32(), stopped = r.i32(), ending = r.i32(), news = r.u32()
+      const nThreads = r.u32(), threads: { readonly tid: number; readonly wait: Wait | null; readonly interrupted?: true }[] = []
+      for (let j = 0; j < nThreads; j++) {
+        const tid = r.u32(), tw = r.optWait(this.#sharedKey), ti = r.u8() !== 0
+        threads.push({ tid, wait: tw, ...(ti ? { interrupted: true as const } : {}) })
+      }
+      const nEnds = r.u32(), ends: { readonly at: PipeEnd; readonly count: number }[] = []
+      for (let j = 0; j < nEnds; j++) ends.push({ at: r.pipeEnd(), count: r.u32() })
+      processes.push({
+        pid, parent, wait, end, memory,
+        ...(endedAt === undefined ? {} : { endedAt }),
+        ...(interrupted ? { interrupted: true as const } : {}),
+        ...(group === 1 ? {} : { group }),
+        ...(session === 1 ? {} : { session }),
+        ...(stopped === 0 ? {} : { stopped }),
+        ...(ending === 0 ? {} : { ending }),
+        ...(news === 0 ? {} : { news }),
+        ...(left ? { left: true as const } : {}),
+        ...(threads.length === 0 ? {} : { threads }),
+        ends,
+      })
+    }
+    const nPipes = r.u32(), pipes: ProcessScheduleState['pipes'][number][] = []
+    for (let i = 0; i < nPipes; i++) {
+      const pipe = r.u32()
+      r.u32() // len
+      const parts = joined(this.#chunks.get(pipe) ?? []), [bytes = new Uint8Array(0)] = parts
+      const e = this.#events.get(pipe), events = e === undefined ? {} : { events: [e.came, e.room, e.again, e.shut] }
+      pipes.push(parts.length < 2 && bytes instanceof Uint8Array ? { pipe, bytes, ...events } : { pipe, parts, ...events })
+    }
+    const nKept = r.u32(), kept: PipeEnd[] = []
+    for (let i = 0; i < nKept; i++) kept.push(r.pipeEnd())
     return {
-      nextPid: this.#nextPid, nextPipe: this.#nextPipe, ready: [...this.#ready],
-      ...([...this.#procs.values()].some(p => p.threads.size > 1) ? { waiting: [...this.#waiting] } : {}),
-      ...(this.#cut === null ? {} : { cut: this.#cut }),
-      processes: [...this.#procs.values()].sort((a, b) => a.pid - b.pid).map(({ pid, parent, threads, end, memory, endedAt, group, session, stopped, ending, news, ends }) => ({
-        pid, parent, wait: threads.get(pid)?.wait ?? null, end, memory: end !== null ? 0 : memory, ...(endedAt === undefined ? {} : { endedAt }), ...interrupted(pid), ...(group === 1 ? {} : { group }), ...(session === 1 ? {} : { session }),
-        ...(stopped === 0 ? {} : { stopped }), ...(ending === 0 ? {} : { ending }), ...(news === 0 ? {} : { news }),
-        ...(end !== null || threads.has(pid) ? {} : { left: true as const }),
-        ...(threads.size < 2 && (end !== null || threads.has(pid)) ? {} : { threads: [...threads.values()].filter(t => t.tid !== pid).sort((a, b) => a.tid - b.tid).map(({ tid, wait }) => ({ tid, wait, ...interrupted(tid) })) }),
-        ends: [...ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1)).map(({ at, count }) => ({ at, count })),
-      })),
-      pipes: [...this.#pipes].sort(([a], [b]) => a - b).map(([pipe, { chunks }]) => {
-        const parts = joined(chunks), [bytes = new Uint8Array(0)] = parts
-        return parts.length < 2 && bytes instanceof Uint8Array ? { pipe, bytes } : { pipe, parts }
-      }),
+      nextPid, nextPipe, ready,
+      ...(waiting === undefined ? {} : { waiting }),
+      ...(cut === undefined ? {} : { cut }),
+      processes, pipes,
       ...(kept.length === 0 ? {} : { kept }),
     }
   }
 
-  /** The PID the next child gets. */
-  get nextPid(): number { return this.#nextPid }
-  /** The memories of the processes that live. */
-  get memory(): number { return this.#memory }
-  /** The processes of the threads that are ready to run, the next first. */
-  get ready(): readonly number[] { return this.#ready.filter(this.#may).map(tid => this.#threads.get(tid)!.of.pid) }
-  /** Whether that thread's process is not stopped. */
-  readonly #may = (tid: number): boolean => this.#halted === 0 || this.#threads.get(tid)!.of.stopped === 0
-  /** How many processes there is a record of. */
-  get size(): number { return this.#procs.size }
+  get nextPid(): number { return Number(rustSchedQuery(this.#h, 0)) }
+  get memory(): number { return Number(rustSchedQuery(this.#h, 1)) }
+  get ready(): readonly number[] { return new BinReader(rustSchedBuf(this.#h, 6)).u32s() }
+  get size(): number { return Number(rustSchedQuery(this.#h, 2)) }
 
-  /** Whether there is a process `pid`: one that lives, or whose end nobody has asked about. */
-  has(pid: number): boolean { return this.#procs.has(pid) }
-  live(pid: number): boolean { return this.#procs.get(pid)?.end === null }
-  /** Whether nothing of `pid` can go on now. */
-  waits(pid: number): boolean { return this.live(pid) && [...this.#procs.get(pid)!.threads.values()].every(t => t.state === 'waiting') }
-  /** The threads of `pid`, by their IDs. */
-  threadsOf(pid: number): number[] { return [...this.#procs.get(pid)?.threads.keys() ?? []].sort(byPid) }
-
-  #one(pid: number): Scheduled {
-    const p = this.#procs.get(pid)
-    if (p === undefined || p.end !== null) throw new Error(`PROCESS_SCHEDULE_NOT_LIVE:${pid}`)
-    return p
+  has(pid: number): boolean { return rustSchedQuery(this.#h, 9, pid) !== 0n }
+  live(pid: number): boolean { return rustSchedQuery(this.#h, 10, pid) !== 0n }
+  waits(pid: number): boolean { return rustSchedQuery(this.#h, 11, pid) !== 0n }
+  threadsOf(pid: number): number[] { return new BinReader(rustSchedBuf(this.#h, 7, u32Arg(pid))).u32s() }
+  /** All of them, those too that ended and nobody has asked about. */
+  get pids(): number[] { return new BinReader(rustSchedBuf(this.#h, 21)).u32s() }
+  /** What `/proc` says of `pid`, by its thread `tid`. */
+  about(pid: number, tid = pid): ProcessAbout | undefined {
+    const w = new BinWriter(8)
+    w.u32(pid); w.u32(tid)
+    const r = new BinReader(rustSchedBuf(this.#h, 22, w.bytes()))
+    if (r.u8() === 0) return undefined
+    const parent = r.u32(), group = r.u32(), session = r.u32(), threads = r.u32(), memory = Number(r.u64()), end = r.optEnd()
+    return { parent, group, session, threads, memory, end, state: String.fromCharCode(r.u8()) as ProcessAbout['state'] }
   }
-  /** The thread of `pid` that runs. */
-  #runs(pid: number): Thread {
-    if (this.#running?.of.pid !== pid) throw new Error(`PROCESS_SCHEDULE_NOT_RUNNING:${pid}`)
-    return this.#running
-  }
-  /** The thread of `pid` that runs, or its first. */
-  #asks(pid: number): number { return this.#running?.of.pid === pid ? this.#running.tid : pid }
 
-  /**
-   * Who runs now. `below`: threads that cannot go on yet, whatever they wait for, because the host runs the others from
-   * inside a call of theirs. They keep their place.
-   */
   next(below: ReadonlySet<number> = NOBODY, time?: RunTime): SchedulePick {
-    const run = (thread: Thread): SchedulePick => ({ kind: 'run', pid: thread.of.pid, tid: thread.tid })
-    if (this.#running !== null) return run(this.#running)
-    const may = (tid: number): boolean => !below.has(tid) && this.#may(tid)
-    // Those whose time has come go on; where nobody can, the clock is set to the one that is due first
-    const sleepers = this.#sleepers(), now = time?.now ?? 0
-    for (const [tid, timer] of sleepers) if (timer.due <= now) this.#elapse(tid, timer)
-    let at = this.#ready.findIndex(may)
-    const first = at < 0 ? sleepers.find(([tid, timer]) => !timer.elapsed && may(tid)) : undefined
-    if (first !== undefined) {
-      time?.reach(first[1].due)
-      this.#elapse(...first)
-      at = this.#ready.findIndex(may)
-    }
-    if (at >= 0) {
-      const thread = this.#threads.get(this.#ready.splice(at, 1)[0]!)!
-      thread.state = 'running'
-      this.#running = thread
-      return run(thread)
-    }
-    const { end } = this.#procs.get(1)!
-    if (this.#ready.some(this.#may)) return { kind: 'deadlock' }
-    // Those that the first process leaves behind go on in a session of their own, or as long as what they wait for comes by itself
-    for (const { pid, tid, outside } of this.outside()) if (this.#may(tid) && (end === null || outside.until !== undefined || outside.http !== undefined || outside.fed === true || this.#procs.get(pid)!.session !== 1)) return { kind: 'idle' }
-    return end === null ? { kind: 'deadlock' } : { kind: 'done', ...end }
+    const w = new BinWriter(16 + below.size * 4)
+    w.u8(time === undefined ? 0 : 1)
+    w.u64(BigInt(time === undefined ? 0 : Math.trunc(time.now)))
+    w.u32(below.size)
+    for (const tid of below) w.u32(tid)
+    const r = new BinReader(rustSchedBuf(this.#h, 0, w.bytes()))
+    const tag = r.u8()
+    let pick: SchedulePick
+    if (tag === 0) pick = { kind: 'run', pid: r.u32(), tid: r.u32() }
+    else if (tag === 1) { const exitCode = r.i32(), sig = r.i32(); pick = { kind: 'done', exitCode, signal: sig < 0 ? null : sig } }
+    else if (tag === 2) pick = { kind: 'deadlock' }
+    else pick = { kind: 'idle' }
+    const newNow = Number(r.u64())
+    if (time !== undefined && newNow > time.now) time.reach(newNow)
+    return pick
   }
 
-  /** What of a wait is for something outside the job. */
-  #outsideOf(wait: Wait | null): OutsideWait | undefined {
-    if (wait === null || wait.kind === 'child') return undefined
-    const fed = wait.kind === 'pipe' ? wait.ends.map(at => at.end === 'read' && this.#pipes.get(at.pipe)?.fed) : [], [answers, news] = [fed.includes(true), fed.includes('news')]
-    return answers || news ? { ...wait.outside, ...(answers ? { fed: true } : {}), ...(news ? { news: true } : {}) } : wait.outside
-  }
-  /** The threads that wait for something outside the job, by their IDs. */
   outside(): { readonly pid: number; readonly tid: number; readonly outside: OutsideWait }[] {
-    return [...this.#threads.values()].flatMap(({ tid, of, wait }) => { const outside = this.#outsideOf(wait); return outside === undefined ? [] : [{ pid: of.pid, tid, outside }] })
-      .sort((a, b) => a.tid - b.tid)
-  }
-
-  /** Something happened outside the job: the thread `tid` looks whether it is what it waits for. */
-  wake(tid: number): void { const thread = this.#threads.get(tid); if (thread?.state === 'waiting') this.#wake([thread]) }
-
-  /** Whom a signal is for that `pid` takes itself: its first thread if that waits, as on Linux, or the one that has waited for longest. */
-  #listener(pid: number): number | undefined {
-    if (this.#threads.get(pid)?.state === 'waiting') return pid
-    for (const tid of this.#waiting) if (this.#threads.get(tid)!.of.pid === pid) return tid
-    return undefined
-  }
-  /** A signal is there that `pid` takes itself: a wait it is in ends. */
-  interrupt(pid: number): void {
-    const tid = this.#listener(pid)
-    if (tid !== undefined) this.interruptThread(pid, tid)
-  }
-  /** Ends the wait that the thread `tid` of `pid` may be in. Whether there is such a thread. */
-  interruptThread(pid: number, tid: number): boolean {
-    const thread = this.#threads.get(tid)
-    if (thread?.of.pid !== pid) return false
-    if (thread.state === 'waiting') {
-      this.#interrupted.add(tid)
-      this.#wake([thread])
-    }
-    return true
-  }
-  /** That thread looks again whether it has to wait. */
-  rouse(pid: number): void {
-    const tid = this.#listener(pid)
-    if (tid !== undefined) this.wake(tid)
-  }
-
-  /** Whether a signal ended the wait of `pid`, or a thread that woke it, which is told once. */
-  interrupted(pid: number): boolean { return this.#interrupted.delete(this.#asks(pid)) }
-
-  /** Whether a wait was ended whose thread has not been told yet (`interrupted`). */
-  get untold(): boolean { return this.#interrupted.size > 0 }
-
-  /** The process that has just begun to wait does not after all. */
-  unblock(pid: number): void {
-    const last = [...this.#waiting].findLast(tid => this.#threads.get(tid)!.of.pid === pid), thread = last === undefined ? undefined : this.#threads.get(last)
-    if (this.#running !== null || thread === undefined) throw new Error(`PROCESS_SCHEDULE_NOT_WAITING:${pid}`)
-    this.#waiting.delete(thread.tid)
-    thread.state = 'running'
-    thread.wait = null
-    this.#running = thread
-  }
-
-  /** The turn of the process that runs is over: it goes on after those that are ready. */
-  pass(pid: number): void { this.#ready.push(this.#stops(pid)) }
-
-  /**
-   * The step is over within a turn of the process that runs, which has used `used` of it. It goes on with the rest in the next
-   * step, so the processes take the same turns however a job is cut into steps.
-   */
-  cut(pid: number, used: number): void { const tid = this.#stops(pid); this.#ready.unshift(tid); this.#cut = { pid: tid, used } }
-
-  #stops(pid: number): number {
-    const thread = this.#runs(pid)
-    thread.state = 'ready'
-    this.#running = null
-    return thread.tid
-  }
-
-  /** What the process that `next` has picked used of its turn before, in the last step. */
-  taken(pid: number): number {
-    const used = this.#cut?.pid === this.#asks(pid) ? this.#cut.used : 0
-    this.#cut = null
-    return used
-  }
-
-  /**
-   * Starts a child of the process that runs: it runs now, and its parent next. A `fork` has its parent's pipe ends and memory,
-   * another the `ends` given. `later`: the parent cannot be stopped here, and goes on; the child runs after those that are ready.
-   */
-  start(parent: number, child: { readonly fork: true } | { readonly ends: readonly PipeEnd[]; readonly later?: boolean }): number | 'EAGAIN' | 'ENOMEM' {
-    const from = this.#one(parent), fork = 'fork' in child, later = !fork && child.later === true, memory = fork ? from.memory : 0
-    const by = this.#runs(parent)
-    if (this.#threads.size >= this.limits.processes) return 'EAGAIN'
-    if (this.#memory + memory > this.limits.memory) return 'ENOMEM'
-    const pid = this.#nextPid++, thread = this.#thread(this.#process({ pid, parent, memory, session: from.session, group: from.group }), pid, later ? 'ready' : 'running')
-    this.#memory += memory
-    if (fork) for (const { at, count } of from.ends.values()) this.#hold(pid, at, count)
-    else for (const at of child.ends) this.#hold(pid, at, 1)
-    if (later) this.#ready.push(pid)
-    else {
-      by.state = 'ready'
-      this.#ready.unshift(by.tid)
-      this.#running = thread
-    }
-    return pid
-  }
-
-  /** Starts a thread of the process that runs. It runs after those that are ready, and the one that started it goes on. */
-  startThread(pid: number): number | 'EAGAIN' {
-    const { of } = this.#runs(pid)
-    if (this.#threads.size >= this.limits.processes) return 'EAGAIN'
-    const { tid } = this.#thread(of, this.#nextPid++, 'ready')
-    this.#ready.push(tid)
-    return tid
-  }
-
-  /** The thread of `pid` that runs has ended, which is not the last. */
-  endThread(pid: number): void {
-    const { tid, of } = this.#runs(pid)
-    if (of.threads.size < 2) throw new Error(`PROCESS_SCHEDULE_LAST_THREAD:${pid}`)
-    this.#running = null
-    this.#forget(tid)
-  }
-
-  /** Another program takes the place of the one in `pid`: the thread that runs is its first from here on, and the only one. */
-  alone(pid: number): void {
-    const { of } = this.#runs(pid)
-    for (const tid of [...of.threads.keys()]) this.#forget(tid)
-    this.#running = this.#thread(of, pid, 'running')
-  }
-
-  /** The thread `tid` is no more. */
-  #forget(tid: number): void {
-    const at = this.#ready.indexOf(tid)
-    if (at >= 0) this.#ready.splice(at, 1)
-    this.#waiting.delete(tid)
-    this.#timers.delete(tid)
-    this.#interrupted.delete(tid)
-    this.#threads.get(tid)?.of.threads.delete(tid)
-    this.#threads.delete(tid)
-  }
-
-  /**
-   * The memory of `pid` is `bytes` now. Answers the process that has to end for the job to be within its limit, if one has to:
-   * the youngest but the first, which alone always fits.
-   */
-  holds(pid: number, bytes: number): number | null {
-    const p = this.#one(pid)
-    this.#memory += bytes - p.memory
-    p.memory = bytes
-    return this.over()
-  }
-  over(): number | null {
-    if (this.#memory <= this.limits.memory) return null
-    let youngest = 1
-    for (const p of this.#procs.values()) if (p.end === null && p.pid > youngest) youngest = p.pid
-    return youngest === 1 ? null : youngest
-  }
-
-  /**
-   * `pid` ended: its pipe ends close, and its parent may go on. Answers the process groups with stopped processes that nobody is
-   * left to continue (`orphaned`): they are to be hung up.
-   */
-  end(pid: number, end: ProcessEnd): readonly number[] {
-    const p = this.#one(pid)
-    const watched = this.#halted === 0 ? [] : [...new Set([p.group, ...[...this.#procs.values()].filter(c => c.parent === pid && c.end === null).map(c => c.group)])].filter(group => !this.orphaned(group))
-    if (p.stopped !== 0) this.#halted--
-    p.stopped = p.ending = p.news = 0
-    if (this.#running?.of === p) this.#running = null
-    for (const tid of [...p.threads.keys()]) this.#forget(tid)
-    p.end = end
-    p.endedAt = ++this.#ends
-    this.#memory -= p.memory
-    for (const { at } of [...p.ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1))) this.#drop(pid, at)
-    p.ends.clear()
-    // Nobody waits for the children it leaves
-    for (const child of this.#procs.values()) {
-      if (child.parent !== pid) continue
-      child.parent = child.news = 0
-      if (child.end !== null) this.#procs.delete(child.pid)
-    }
-    const parent = this.#procs.get(p.parent)
-    if (parent === undefined) { if (pid !== 1) this.#procs.delete(pid) }
-    else this.#tell(p)
-    return watched.filter(group => this.orphaned(group) && this.members(group).some(at => this.#procs.get(at)!.stopped !== 0)).sort(byPid)
-  }
-  /** The parent of `p` goes on if it waits for what has happened to it. */
-  #tell(p: Scheduled): void {
-    this.#wake([...this.#procs.get(p.parent)?.threads.values() ?? []].filter(({ wait }) =>
-      wait?.kind === 'child' && (wait.pid === p.pid || wait.pid === -1 && (wait.group ?? p.group) === p.group) && (p.end !== null || ((wait.news ?? 0) & p.news) !== 0)))
-  }
-
-  /** `signal` stops `pid`: none of its threads is picked any more. The one that runs goes on until it leaves its turn. Whether it was not stopped yet. */
-  stop(pid: number, signal: number): boolean {
-    const p = this.#one(pid)
-    if (p.stopped !== 0) return false
-    p.stopped = signal
-    p.news = p.parent === 0 ? 0 : NEWS_STOPPED
-    this.#halted++
-    this.#tell(p)
-    return true
-  }
-  /** `pid` goes on where it was; who waits to read or write asks again, since a terminal may have another foreground by now. Answers the signal that ends it now, or 0; null where it was not stopped. */
-  continue(pid: number): number | null {
-    const p = this.#one(pid), { ending } = p
-    if (p.stopped === 0) return null
-    p.stopped = p.ending = 0
-    p.news = p.parent === 0 ? 0 : NEWS_CONTINUED
-    this.#halted--
-    this.#wake([...p.threads.values()].filter(({ wait }) => wait?.kind === 'pipe'))
-    this.#tell(p)
-    return ending
-  }
-  /** The signal that stopped `pid`, or 0. */
-  stoppedBy(pid: number): number { return this.#halted === 0 ? 0 : this.#procs.get(pid)?.stopped ?? 0 }
-  /** `signal` ends the stopped `pid` once it is continued. Of several the lowest does. */
-  endsLater(pid: number, signal: number): void { const p = this.#one(pid); p.ending = p.ending === 0 ? signal : Math.min(p.ending, signal) }
-  /** Whether no process of `group` has a parent in another group of its session, so that nobody is there who would continue it. */
-  orphaned(group: number): boolean {
-    return !this.members(group).some(pid => {
-      const { parent, session } = this.#procs.get(pid)!, from = this.#procs.get(parent)
-      return from !== undefined && from.end === null && from.session === session && from.group !== group
-    })
-  }
-
-  /** `child` never ran, since its program is none: nobody hears of it. */
-  abandon(child: number): void {
-    this.end(child, { exitCode: 127, signal: null })
-    this.#procs.delete(child)
-  }
-
-  /** `pid` begins a session and a process group of its own, or leads one already. Not one that leads a group alone: others may be in that. */
-  setsid(pid: number): 'EPERM' | null {
-    const p = this.#one(pid)
-    if (p.session === pid) return null
-    if (p.group === pid) return 'EPERM'
-    p.session = p.group = pid
-    return null
-  }
-
-  /** `pid` puts `target`, itself or a child, into the process group `group`, or into one that this begins. */
-  setpgid(pid: number, target: number, group: number): 'ESRCH' | 'EPERM' | null {
-    const { session } = this.#one(pid), p = this.#procs.get(target)
-    if (p === undefined || p.end !== null || (target !== pid && p.parent !== pid)) return 'ESRCH'
-    if (p.session !== session || p.session === target || (group !== target && !this.within(session, group))) return 'EPERM'
-    p.group = group
-    return null
-  }
-  /** Whether the process group `group` has a process that lives in `session`. */
-  within(session: number, group: number): boolean { return this.members(group).some(at => this.#procs.get(at)!.session === session) }
-  /** Whether `pid` may start a child in the process group `group` (`startsIn`). */
-  mayStartIn(pid: number, group: number): boolean { return group === 0 || group === -1 || this.within(this.#one(pid).session, group) }
-  /** `child` has just started: into the process group `group`, or one of its own (0), or a session of its own (-1). */
-  startsIn(child: number, group: number): void {
-    const p = this.#one(child)
-    p.group = group > 0 ? group : child
-    if (group === -1) p.session = child
-  }
-  /**
-   * Whom a signal is for that `pid` sends to `to`, as `kill` has it: a process, the group of `pid` (0), all but `pid` and the first (-1), or
-   * the group -`to`. Those that live, by PID and `pid` last, since it may end. Null where nobody is, not even one that has ended and nobody has asked about.
-   */
-  targets(pid: number, to: number): number[] | null {
-    const group = to === 0 ? this.#one(pid).group : -to
-    const all = to > 0 ? this.#procs.has(to) ? [to] : [] : [...this.#procs.values()].filter(p => to === -1 ? p.pid !== pid && p.pid !== 1 : p.group === group).map(p => p.pid).sort(byPid)
-    if (all.length === 0) return null
-    const live = all.filter(at => this.#procs.get(at)!.end === null)
-    return live.includes(pid) ? [...live.filter(at => at !== pid), pid] : live
-  }
-  /** The process group and session of `pid`; undefined once it has ended and been asked about. */
-  placeOf(pid: number): { readonly group: number; readonly session: number } | undefined {
-    const p = this.#procs.get(pid)
-    return p === undefined ? undefined : { group: p.group, session: p.session }
-  }
-  /** Those that live of a process group, by PID. */
-  members(group: number): number[] { return [...this.#procs.values()].filter(p => p.end === null && p.group === group).map(p => p.pid).sort(byPid) }
-
-  /** The children of `pid` that live or that it has not asked about. */
-  childrenOf(pid: number): number {
-    let n = 0
-    for (const { parent } of this.#procs.values()) if (parent === pid) n++
-    return n
-  }
-
-  /**
-   * How child `child` ended, or its `news` of the kinds asked for: either can be asked once. `null` while there is neither; `wait`: then
-   * the process waits for it. -1: any child, or any of the process group `about.group`, none of which has anything to tell (`firstToTell`).
-   */
-  reap(pid: number, child: number, wait: boolean, about: { readonly group?: number; readonly news?: number } = {}): ProcessEnd | ProcessNews | 'ECHILD' | null {
-    this.#one(pid)
-    const c = this.#procs.get(child), news = c === undefined ? 0 : c.news & (about.news ?? 0)
-    if (child !== -1 && (c === undefined || c.parent !== pid)) return 'ECHILD'
-    if (c !== undefined && c.end !== null) {
-      this.#procs.delete(child)
-      return c.end
-    }
-    if (news !== 0) {
-      c!.news = 0
-      return news === NEWS_STOPPED ? { stopped: c!.stopped } : { continued: true }
-    }
-    if (wait) this.#block(pid, { kind: 'child', pid: child, ...about })
-    return null
-  }
-
-  /**
-   * What `reap` of any child of `pid`, or of any in a process group, is about: of those that have ended the one that did first, else the
-   * first by PID with `news`, -1 while none has either (which `reap` waits for), and `null` where there is no such child.
-   */
-  firstToTell(pid: number, { group, news = 0 }: { readonly group?: number; readonly news?: number } = {}): number | null {
-    let first: Scheduled | undefined, told = Infinity, any = false
-    for (const c of this.#procs.values()) {
-      if (c.parent !== pid || (group !== undefined && c.group !== group)) continue
-      any = true
-      if (c.endedAt !== undefined && (first === undefined || c.endedAt < first.endedAt!)) first = c
-      if ((c.news & news) !== 0) told = Math.min(told, c.pid)
-    }
-    return first?.pid ?? (told !== Infinity ? told : any ? -1 : null)
-  }
-
-  /** A new pipe, both ends of which `pid` holds. */
-  pipe(pid: number): number {
-    this.#one(pid)
-    const pipe = this.#nextPipe++
-    this.#pipes.set(pipe, { chunks: [], length: 0, fed: false, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
-    this.#hold(pid, { pipe, end: 'read' }, 1)
-    this.#hold(pid, { pipe, end: 'write' }, 1)
-    return pipe
-  }
-
-  /** `pid` has one more descriptor for an end. */
-  open(pid: number, at: PipeEnd): void { this.#one(pid); this.#hold(pid, at, 1) }
-
-  /** `pid` has one less. */
-  close(pid: number, at: PipeEnd): void {
-    const p = this.#procs.get(pid), key = `${at.pipe}:${at.end}`, held = p?.ends.get(key)
-    if (p === undefined || held === undefined || --held.count > 0) return
-    p.ends.delete(key)
-    this.#drop(pid, at)
-  }
-
-  /** The end stays open though no process has it: a connection's that nobody has accepted yet, or a descriptor's on its way to another process. As often as that is so. */
-  keep(at: PipeEnd): void {
-    const pipe = this.#pipes.get(at.pipe)!
-    pipe.kept[at.end]++
-    pipe[at.end].add(KEPT)
-  }
-  /** It is kept once less. */
-  leave(at: PipeEnd): void {
-    const kept = this.#pipes.get(at.pipe)?.kept
-    if (kept !== undefined && kept[at.end] > 0 && --kept[at.end] === 0) this.#drop(KEPT, at)
-  }
-  /** The end closes for all that hold it. */
-  shut(at: PipeEnd): void {
-    const holders = this.#pipes.get(at.pipe)?.[at.end]
-    if (holders === undefined || holders.size === 0) return
-    for (const pid of holders) this.#procs.get(pid)?.ends.delete(`${at.pipe}:${at.end}`)
-    holders.clear()
-    this.#pipes.get(at.pipe)!.kept[at.end] = 0
-    this.#drop(KEPT, at)
-  }
-
-  #hold(pid: number, at: PipeEnd, count: number): void {
-    const { ends } = this.#procs.get(pid)!, key = `${at.pipe}:${at.end}`, held = ends.get(key), pipe = this.#pipes.get(at.pipe)
-    if (pipe === undefined) throw new Error(`PROCESS_SCHEDULE_UNKNOWN_PIPE:${at.pipe}`)
-    if (held === undefined) ends.set(key, { at, count }); else held.count += count
-    pipe[at.end].add(pid)
-  }
-  /** `pid` no longer holds the end `at`. Whoever waits at the other one goes on when nobody does. */
-  #drop(pid: number, at: PipeEnd): void {
-    const pipe = this.#pipes.get(at.pipe)!
-    pipe[at.end].delete(pid)
-    if (pipe[at.end].size > 0) return
-    this.#changed(at.pipe)
-    if (pipe.read.size === 0 && pipe.write.size === 0) this.#pipes.delete(at.pipe)
-  }
-
-  /** What a pipe holds, how much more goes into it, and whether anyone holds the other end. */
-  state(pipe: number): { readonly length: number; readonly room: number; readonly readers: boolean; readonly writers: boolean } {
-    const { length, read, write } = this.#pipes.get(pipe) ?? { length: 0, read: NOBODY, write: NOBODY }
-    return { length, room: Math.max(0, PROCESS_PIPE_CAPACITY - length), readers: read.size > 0, writers: write.size > 0 }
-  }
-
-  /**
-   * How many of `bytes` the process may write now (`put`). 0: none, and with `wait` it waits for room; `EPIPE`: nobody can read
-   * them.
-   */
-  mayWrite(pid: number, pipe: number, bytes: number, wait: boolean): number | 'EPIPE' {
-    const at = this.#pipes.get(pipe)
-    if (at === undefined || at.read.size === 0) return 'EPIPE'
-    const room = Math.max(0, PROCESS_PIPE_CAPACITY - at.length), whole = Math.min(bytes, PROCESS_PIPE_ATOMIC)
-    if (room >= whole) return Math.min(room, bytes)
-    if (wait) this.#block(pid, { kind: 'pipe', ends: [{ pipe, end: 'write' }], room: whole })
-    return 0
-  }
-  /**
-   * What is written to `pipe` comes from outside the job, by `put` between two steps: who waits to read it waits for that. A checkpoint does not say so:
-   * who restores it has to. `news`: nobody has asked for it, so a job whose first process has ended does not go on for it alone.
-   */
-  feed(pipe: number, fed: boolean | 'news'): void { this.#pipes.get(pipe)!.fed = fed }
-  /** Puts in what `mayWrite` allowed. The bytes are the pipe's from here on. */
-  put(pipe: number, bytes: PipeBytes): void {
-    if (bytes.byteLength === 0) return
-    const at = this.#pipes.get(pipe)!
-    at.chunks.push(bytes)
-    at.length += bytes.byteLength
-    this.#changed(pipe)
-  }
-
-  /** What a pipe holds, as it lies there. */
-  chunks(pipe: number): readonly PipeBytes[] { return this.#pipes.get(pipe)?.chunks ?? [] }
-  /** Nobody gets what the pipe holds any more. */
-  empty(pipe: number): void {
-    const at = this.#pipes.get(pipe)
-    if (at === undefined || at.length === 0) return
-    at.chunks.length = at.length = 0
-    this.#changed(pipe)
-  }
-  /** Those that wait to read the pipe look again: it has no new bytes, but its terminal another mode, or the end of a file. */
-  stir(pipe: number): void {
-    this.#wake([...this.#threads.values()].filter(({ wait }) => wait?.kind === 'pipe' && wait.ends.some(at => at.pipe === pipe && at.end === 'read')))
-  }
-
-  /** Waits until `bytes` go into the pipe at once, or nobody can read them any more. */
-  waitForRoom(pid: number, pipe: number, bytes: number): void { this.#block(pid, { kind: 'pipe', ends: [{ pipe, end: 'write' }], room: bytes }) }
-
-  /** Up to `most` bytes; empty at the end of the pipe. `null`: there are none yet, and with `wait` the process waits for them. `keep`: they stay there. */
-  read(pid: number, pipe: number, most: number, wait: boolean, keep = false): Uint8Array | null {
-    const at = this.#pipes.get(pipe)
-    if (at === undefined || most === 0 || at.length === 0 && at.write.size === 0) return new Uint8Array(0)
-    if (at.length === 0) {
-      if (wait) this.#block(pid, { kind: 'pipe', ends: [{ pipe, end: 'read' }], room: 0 })
-      return null
-    }
-    const out = new Uint8Array(Math.min(most, at.length))
-    let filled = 0, whole = 0
-    while (filled < out.length) {
-      const head = at.chunks[whole]!, take = Math.min(head.byteLength, out.length - filled)
-      // Before anything here changes: who lacks bytes of the store makes the call again once it has them
-      if (head instanceof Uint8Array) out.set(head.subarray(0, take), filled)
-      else head.readInto(out.subarray(filled, filled + take))
-      filled += take
-      if (take < head.byteLength && !keep) at.chunks[whole] = head.subarray(take); else whole++
-    }
-    if (keep) return out
-    at.chunks.splice(0, whole)
-    at.length -= filled
-    this.#changed(pipe)
+    const r = new BinReader(rustSchedBuf(this.#h, 16))
+    const n = r.u32(), out: { readonly pid: number; readonly tid: number; readonly outside: OutsideWait }[] = []
+    for (let i = 0; i < n; i++) out.push({ pid: r.u32(), tid: r.u32(), outside: r.outside() })
     return out
   }
 
-  /** Waits until one of `ends` can be read or written, or for something `outside` the job. */
-  waitFor(pid: number, ends: readonly PipeEnd[], outside?: OutsideWait): void {
-    this.#block(pid, { kind: 'pipe', ends, room: PROCESS_PIPE_ATOMIC, ...(outside === undefined ? {} : { outside }) })
+  wake(tid: number): void { rustSchedExec(this.#h, 0, tid) }
+
+  #listener(pid: number, may: (tid: number) => boolean = () => true): number | undefined {
+    const tids = new BinReader(rustSchedBuf(this.#h, 17, u32Arg(pid))).u32s()
+    for (const tid of tids) if (may(tid)) return tid
+    return undefined
+  }
+  interrupt(pid: number, may?: (tid: number) => boolean): void {
+    const tid = this.#listener(pid, may)
+    if (tid !== undefined) this.interruptThread(pid, tid)
+  }
+  interruptThread(pid: number, tid: number): boolean { return rustSchedQuery(this.#h, 29, pid, tid) !== 0n }
+  rouse(pid: number, may?: (tid: number) => boolean): void {
+    const tid = this.#listener(pid, may)
+    if (tid !== undefined) this.wake(tid)
   }
 
-  /** Waits as `waitFor` does, and until `due`, a time of the run (`RunTime`). */
-  sleep(pid: number, ends: readonly PipeEnd[], due: number): void {
-    const { tid } = this.#runs(pid)
-    this.waitFor(pid, ends)
-    this.#timers.set(tid, { due, elapsed: false })
+  interrupted(pid: number): boolean { return rustSchedQuery(this.#h, 18, pid) !== 0n }
+  get untold(): boolean { return rustSchedQuery(this.#h, 6) !== 0n }
+  unblock(pid: number): void { rustSchedExec(this.#h, 1, pid) }
+  pass(pid: number): void { rustSchedExec(this.#h, 2, pid) }
+  cut(pid: number, used: number): void { rustSchedExec(this.#h, 3, pid, 0, 0, BigInt(Math.trunc(used))) }
+  taken(pid: number): number { return Number(rustSchedQuery(this.#h, 19, pid)) }
+
+  start(parent: number, child: { readonly fork: true } | { readonly ends: readonly PipeEnd[]; readonly later?: boolean }): number | 'EAGAIN' | 'ENOMEM' {
+    const fork = 'fork' in child
+    const w = new BinWriter(16 + (fork ? 0 : child.ends.length * 5))
+    w.u32(parent)
+    w.u8(fork ? 1 : 0)
+    w.u8(!fork && child.later === true ? 1 : 0)
+    if (!fork) {
+      w.u32(child.ends.length)
+      for (const at of child.ends) w.pipeEnd(at)
+    }
+    const r = new BinReader(rustSchedBuf(this.#h, 1, w.bytes()))
+    const tag = r.u8()
+    return tag === 0 ? r.u32() : tag === 1 ? 'EAGAIN' : 'ENOMEM'
   }
 
-  /** The thread of `pid` that runs waits at the word `at` until one wakes it (`interrupted`), or until a time: `due` in a one-shot run, or `outside`. */
-  waitAt(pid: number, at: number | string, until: { readonly due?: number; readonly outside?: OutsideWait } = {}): void {
-    const { tid } = this.#runs(pid)
-    this.#block(pid, { kind: 'futex', at, ...(until.outside === undefined ? {} : { outside: until.outside }) })
-    if (until.due !== undefined) this.#timers.set(tid, { due: until.due, elapsed: false })
+  startThread(pid: number): number | 'EAGAIN' {
+    const v = Number(rustSchedQuery(this.#h, 24, pid))
+    return v < 0 ? 'EAGAIN' : v
+  }
+  endThread(pid: number): void { rustSchedExec(this.#h, 4, pid) }
+  alone(pid: number): void { rustSchedExec(this.#h, 5, pid) }
+
+  holds(pid: number, bytes: number): number | null {
+    const v = rustSchedExec(this.#h, 6, pid, 0, 0, BigInt(Math.trunc(bytes)))
+    return v === 0 ? null : v
+  }
+  over(): number | null {
+    const v = Number(rustSchedQuery(this.#h, 20))
+    return v < 0 ? null : v
   }
 
-  /** Wakes up to `count` threads of `pid`, or of any process at a word of shared memory, that wait at the word `at`, those that have for longest, in that order. Answers how many. */
-  wakeAt(pid: number, at: number | string, count: number): number {
-    const woken = [...this.#waiting].map(tid => this.#threads.get(tid)!).filter(({ of, wait }) => (of.pid === pid || typeof at === 'string') && wait?.kind === 'futex' && wait.at === at).slice(0, count)
-    for (const thread of woken) { this.#interrupted.add(thread.tid); this.#wake([thread]) }
-    return woken.length
+  end(pid: number, end: ProcessEnd): readonly number[] {
+    const w = new BinWriter(12)
+    w.u32(pid)
+    w.i32(end.exitCode)
+    w.i32(end.signal === null ? -1 : end.signal)
+    const groups = new BinReader(rustSchedBuf(this.#h, 2, w.bytes())).u32s()
+    this.#released()
+    this.#pruneClosedPipes()
+    return groups
   }
 
-  /** The time limit of the wait that `pid` is in, or has been woken from and not left (`awake`). */
-  timer(pid: number): { readonly due: number; readonly elapsed: boolean } | undefined { return this.#timers.get(this.#asks(pid)) }
-
-  /** The wait of `pid` is over. */
-  awake(pid: number): void { this.#timers.delete(this.#asks(pid)) }
-
-  /** Whether another could run after a turn: one is ready, or waits until a time. */
-  get contended(): boolean { return this.#ready.some(this.#may) || this.#sleepers().some(([tid]) => this.#may(tid)) }
-
-  /** The threads that wait until a time, the first due first, then by their IDs. */
-  #sleepers(): [number, { readonly due: number; elapsed: boolean }][] {
-    return [...this.#timers].filter(([tid]) => this.#waiting.has(tid)).sort(([a, x], [b, y]) => x.due - y.due || byPid(a, b))
+  /** Drops what is kept here for a pipe that nobody holds any more. */
+  #forgetClosed(pipe: number): void {
+    const { readers, writers } = this.state(pipe)
+    if (readers || writers) return
+    this.#chunks.delete(pipe)
+    this.#events.delete(pipe)
   }
-
-  #elapse(tid: number, timer: { elapsed: boolean }): void {
-    timer.elapsed = true
-    this.wake(tid)
-  }
-
-  /** Whose turn it is, and of which thread. */
-  get running(): number | null { return this.#running?.of.pid ?? null }
-  get thread(): number | null { return this.#running?.tid ?? null }
-  /** How many pipes there are. */
-  get pipes(): number { return this.#pipes.size }
-  /** The parent of `pid`; 0 once that has ended. */
-  parentOf(pid: number): number { return this.#procs.get(pid)?.parent ?? 0 }
-  /** Whether one process is all that runs: asked at every turn, so without a list of them. */
-  single(): boolean {
-    let running = 0
-    for (const p of this.#procs.values()) if (p.end === null && ++running > 1) return false
-    return running === 1
-  }
-  /** The processes that live, by PID. */
-  living(): number[] { return [...this.#procs.values()].filter(p => p.end === null).map(p => p.pid).sort(byPid) }
-  /** How `pid` ended, if there is a record of it. */
-  endOf(pid: number): ProcessEnd | null { return this.#procs.get(pid)?.end ?? null }
-
-  /** What the thread `tid` waits for now. */
-  waitOf(tid: number): Wait | null { return this.#threads.get(tid)?.wait ?? null }
-
-  /** The bytes in the pipes that take memory. */
-  *held(): Generator<Uint8Array> { for (const { chunks } of this.#pipes.values()) for (const chunk of chunks) if (chunk instanceof Uint8Array) yield chunk }
-
-  #block(pid: number, wait: Wait): void {
-    const thread = this.#runs(pid)
-    this.#running = null
-    thread.state = 'waiting'
-    thread.wait = wait
-    this.#waiting.add(thread.tid)
-  }
-
-  #wake(woken: Thread[]): void {
-    for (const thread of woken.sort((a, b) => byPid(a.tid, b.tid))) {
-      thread.state = 'ready'
-      thread.wait = null
-      this.#waiting.delete(thread.tid)
-      this.#ready.push(thread.tid)
+  #pruneClosedPipes(): void {
+    if (this.#chunks.size > this.pipes) {
+      for (const pipe of [...this.#chunks.keys()]) {
+        this.#forgetClosed(pipe)
+      }
     }
   }
 
-  /** Whoever waits at `pipe` and has got what it waits for goes on. */
-  #changed(pipe: number): void {
-    const { length, room, readers, writers } = this.state(pipe)
-    this.#wake([...this.#threads.values()].filter(({ wait }) =>
-      wait?.kind === 'pipe' && wait.ends.some(at => at.pipe === pipe && (at.end === 'read' ? length > 0 || !writers : room >= wait.room || !readers))))
+  stop(pid: number, signal: number): boolean { return rustSchedQuery(this.#h, 25, pid, signal) !== 0n }
+  continue(pid: number): number | null {
+    const v = Number(rustSchedQuery(this.#h, 26, pid))
+    return v < 0 ? null : v
+  }
+  stoppedBy(pid: number): number { return Number(rustSchedQuery(this.#h, 14, pid)) }
+  endsLater(pid: number, signal: number): void { rustSchedExec(this.#h, 7, pid, signal) }
+  orphaned(group: number): boolean { return rustSchedQuery(this.#h, 15, group) !== 0n }
+  abandon(child: number): void { rustSchedExec(this.#h, 8, child); this.#released(); this.#pruneClosedPipes() }
+
+  setsid(pid: number): 'EPERM' | null { return rustSchedQuery(this.#h, 27, pid) === 0n ? null : 'EPERM' }
+  setpgid(pid: number, target: number, group: number): 'ESRCH' | 'EPERM' | null {
+    const v = Number(rustSchedQuery(this.#h, 28, pid, target, group))
+    return v === 0 ? null : v === 1 ? 'ESRCH' : 'EPERM'
+  }
+  within(session: number, group: number): boolean { return rustSchedQuery(this.#h, 16, session, group) !== 0n }
+  mayStartIn(pid: number, group: number): boolean { return rustSchedQuery(this.#h, 17, pid, group | 0) !== 0n }
+  startsIn(child: number, group: number): void { rustSchedExec(this.#h, 9, child, group | 0) }
+  targets(pid: number, to: number): number[] | null {
+    const w = new BinWriter(8)
+    w.u32(pid); w.i32(to)
+    const r = new BinReader(rustSchedBuf(this.#h, 10, w.bytes()))
+    return r.u8() === 0 ? null : r.u32s()
+  }
+  placeOf(pid: number): { readonly group: number; readonly session: number } | undefined {
+    const r = new BinReader(rustSchedBuf(this.#h, 11, u32Arg(pid)))
+    return r.u8() === 0 ? undefined : { group: r.u32(), session: r.u32() }
+  }
+  members(group: number): number[] { return new BinReader(rustSchedBuf(this.#h, 9, u32Arg(group))).u32s() }
+  childrenOf(pid: number): number { return Number(rustSchedQuery(this.#h, 13, pid)) }
+
+  reap(pid: number, child: number, wait: boolean, about: { readonly group?: number; readonly news?: number } = {}): ProcessEnd | ProcessNews | 'ECHILD' | null {
+    const w = new BinWriter(18)
+    w.u32(pid)
+    w.i32(child)
+    w.u8(wait ? 1 : 0)
+    if (about.group === undefined) { w.u8(0); w.u32(0) } else { w.u8(1); w.u32(about.group) }
+    w.u32(about.news ?? 0)
+    const r = new BinReader(rustSchedBuf(this.#h, 3, w.bytes()))
+    const tag = r.u8()
+    if (tag === 0) return 'ECHILD'
+    if (tag === 1) return null
+    if (tag === 2) { const exitCode = r.i32(), sig = r.i32(); return { exitCode, signal: sig < 0 ? null : sig } }
+    if (tag === 3) return { stopped: r.i32() }
+    return { continued: true }
+  }
+
+  firstToTell(pid: number, { group, news = 0 }: { readonly group?: number; readonly news?: number } = {}): number | null {
+    if (group === 0) return null
+    const v = Number(rustSchedQuery(this.#h, 21, pid, group ?? 0, news))
+    return v === -2 ? null : v
+  }
+
+  pipe(pid: number): number {
+    const p = Number(rustSchedQuery(this.#h, 22, pid))
+    this.#chunks.set(p, [])
+    return p
+  }
+  open(pid: number, at: PipeEnd): void { rustSchedExec(this.#h, 10, pid, at.pipe, at.end === 'read' ? 0 : 1) }
+  close(pid: number, at: PipeEnd): void {
+    rustSchedExec(this.#h, 11, pid, at.pipe, at.end === 'read' ? 0 : 1)
+    this.#released()
+    this.#forgetClosed(at.pipe)
+  }
+  keep(at: PipeEnd): void { rustSchedExec(this.#h, 12, at.pipe, at.end === 'read' ? 0 : 1) }
+  leave(at: PipeEnd): void {
+    rustSchedExec(this.#h, 13, at.pipe, at.end === 'read' ? 0 : 1)
+    this.#released()
+    this.#forgetClosed(at.pipe)
+  }
+  shut(at: PipeEnd): void {
+    rustSchedExec(this.#h, 14, at.pipe, at.end === 'read' ? 0 : 1)
+    this.#released()
+    this.#forgetClosed(at.pipe)
+  }
+
+  /** Rings for the pipes that the last call left with one end that nobody holds. */
+  #released(): void {
+    if (this.bell === undefined) return
+    for (const pipe of new BinReader(rustSchedBuf(this.#h, 19)).u32s()) this.#rings(pipe, 'shut')
+  }
+
+  /** Tells who wants to know that something has happened at the pipe. */
+  #rings(pipe: number, what: 'came' | 'room' | 'shut', again = false): void {
+    const number = this.bell?.ring() ?? 0
+    if (number === 0) return
+    // A pipe whose other end closed in the same call is gone, and was still heard of
+    let events = this.#events.get(pipe)
+    if (events === undefined) this.#events.set(pipe, events = { ...NO_EVENTS })
+    events[what] = number
+    if (again) events.again = number
+    this.bell!.rang(pipe, what, again)
+  }
+  /** The last events at a pipe. */
+  events(pipe: number): Readonly<PipeEvents> { return this.#events.get(pipe) ?? NO_EVENTS }
+  /** The pipes that somebody waits to read. */
+  awaited(): Set<number> { return new Set(new BinReader(rustSchedBuf(this.#h, 20)).u32s()) }
+
+  state(pipe: number): { readonly length: number; readonly room: number; readonly readers: boolean; readonly writers: boolean } {
+    const r = new BinReader(rustSchedBuf(this.#h, 14, u32Arg(pipe)))
+    return { length: r.u32(), room: r.u32(), readers: r.u8() !== 0, writers: r.u8() !== 0 }
+  }
+
+  mayWrite(pid: number, pipe: number, bytes: number, wait: boolean, stays = false): number | 'EPIPE' {
+    const flags = (wait ? 1 : 0) | (stays ? 2 : 0)
+    const rc = rustSchedExec(this.#h, 22, pid, pipe, flags, BigInt(Math.max(0, Math.trunc(bytes))))
+    return rc === -2 ? 'EPIPE' : rc
+  }
+  roomFor(pid: number, pipe: number, stays: boolean): number { return Number(rustSchedQuery(this.#h, 23, pid, pipe, stays ? 1 : 0)) }
+  feed(pipe: number, fed: boolean | 'news'): void { rustSchedExec(this.#h, 15, pipe, fed === true ? 1 : fed === 'news' ? 2 : 0) }
+  fedAt(pipe: number): boolean | 'news' {
+    const fed = rustSchedBuf(this.#h, 23, u32Arg(pipe))[0]
+    return fed === 1 ? true : fed === 2 ? 'news' : false
+  }
+  put(pipe: number, bytes: PipeBytes): void {
+    if (bytes.byteLength === 0) return
+    const list = this.#chunks.get(pipe)
+    if (list !== undefined) list.push(bytes)
+    rustSchedExec(this.#h, 16, pipe, 0, 0, BigInt(bytes.byteLength))
+    this.#rings(pipe, 'came')
+  }
+  /** The pipe holds these bytes now in the place of all it did: it is a counter's (`eventfd`). `what`: whether they were written or left by a read. */
+  replace(pipe: number, bytes: Uint8Array, what: 'came' | 'room'): void {
+    this.#chunks.set(pipe, bytes.byteLength === 0 ? [] : [bytes])
+    rustSchedExec(this.#h, 23, pipe, 0, 0, BigInt(bytes.byteLength))
+    this.#rings(pipe, what)
+  }
+
+  chunks(pipe: number): readonly PipeBytes[] { return this.#chunks.get(pipe) ?? [] }
+  empty(pipe: number): void {
+    const { length } = this.state(pipe)
+    if (length === 0) return
+    const full = PROCESS_PIPE_CAPACITY - length < PROCESS_PIPE_ATOMIC
+    const list = this.#chunks.get(pipe)
+    if (list !== undefined) list.length = 0
+    rustSchedExec(this.#h, 17, pipe)
+    this.#rings(pipe, 'room', full)
+  }
+  stir(pipe: number): void {
+    this.rouseReaders(pipe)
+    if (this.#chunks.has(pipe)) this.#rings(pipe, 'came')
+  }
+  /** Those that wait to read the pipe look again whether they still have to. */
+  rouseReaders(pipe: number): void { rustSchedExec(this.#h, 18, pipe) }
+  waitForRoom(pid: number, pipe: number, bytes: number): void { rustSchedExec(this.#h, 19, pid, pipe, 0, BigInt(Math.max(0, Math.trunc(bytes)))) }
+
+  read(pid: number, pipe: number, most: number, wait: boolean, keep = false): Uint8Array | null {
+    const clamped = Math.min(Math.max(0, Math.trunc(most)), 0x7fff_ffff)
+    const n = Number(rustSchedQuery(this.#h, 31, pid, pipe, (clamped | (wait ? 0x8000_0000 : 0)) >>> 0))
+    if (n < 0) return null
+    if (n === 0) return new Uint8Array(0)
+    const list = this.#chunks.get(pipe)!
+    const out = new Uint8Array(n)
+    let filled = 0, whole = 0
+    while (filled < n) {
+      const head = list[whole]!, take = Math.min(head.byteLength, n - filled)
+      if (head instanceof Uint8Array) out.set(head.subarray(0, take), filled)
+      else head.readInto(out.subarray(filled, filled + take))
+      filled += take
+      if (take < head.byteLength && !keep) list[whole] = head.subarray(take); else whole++
+    }
+    if (keep) return out
+    const full = this.state(pipe).room < PROCESS_PIPE_ATOMIC
+    list.splice(0, whole)
+    rustSchedExec(this.#h, 20, pipe, 0, 0, BigInt(filled))
+    this.#rings(pipe, 'room', full && this.state(pipe).room >= PROCESS_PIPE_ATOMIC)
+    return out
+  }
+
+  waitFor(pid: number, ends: readonly PipeEnd[], outside?: OutsideWait): void {
+    const w = new BinWriter(24 + ends.length * 5)
+    w.u32(pid); w.u8(0); w.u64(0n); w.u32(ends.length)
+    for (const at of ends) w.pipeEnd(at)
+    w.optOutside(outside)
+    rustSchedBuf(this.#h, 4, w.bytes())
+  }
+  sleep(pid: number, ends: readonly PipeEnd[], due: number): void {
+    const w = new BinWriter(24 + ends.length * 5)
+    w.u32(pid); w.u8(1); w.u64(BigInt(Math.max(0, Math.trunc(due)))); w.u32(ends.length)
+    for (const at of ends) w.pipeEnd(at)
+    w.optOutside(undefined)
+    rustSchedBuf(this.#h, 4, w.bytes())
+  }
+  waitAt(pid: number, at: number | string, until: { readonly due?: number; readonly outside?: OutsideWait } = {}): void {
+    const w = new BinWriter(32)
+    w.u32(pid)
+    if (typeof at === 'string') { w.u8(1); w.u32(this.#sharedId(at)) }
+    else { w.u8(0); w.u32(at) }
+    if (until.due === undefined) { w.u8(0); w.u64(0n) }
+    else { w.u8(1); w.u64(BigInt(Math.max(0, Math.trunc(until.due)))) }
+    w.optOutside(until.outside)
+    rustSchedBuf(this.#h, 5, w.bytes())
+  }
+  wakeAt(pid: number, at: number | string, count: number): number {
+    const isShared = typeof at === 'string'
+    const key = isShared ? (this.#sharedToId.get(at) ?? 0) : at
+    if (isShared && key === 0) return 0
+    const clamped = Math.min(Math.max(0, Math.trunc(count)), 0x7fff_ffff)
+    return Number(rustSchedQuery(this.#h, 30, pid, key, (clamped | (isShared ? 0x8000_0000 : 0)) >>> 0))
+  }
+
+  timer(pid: number): { readonly due: number; readonly elapsed: boolean } | undefined {
+    const r = new BinReader(rustSchedBuf(this.#h, 15, u32Arg(pid)))
+    return r.u8() === 0 ? undefined : { due: Number(r.u64()), elapsed: r.u8() !== 0 }
+  }
+  awake(pid: number): void { rustSchedExec(this.#h, 21, pid) }
+  get contended(): boolean { return rustSchedQuery(this.#h, 7) !== 0n }
+  get running(): number | null { const v = Number(rustSchedQuery(this.#h, 4)); return v < 0 ? null : v }
+  get thread(): number | null { const v = Number(rustSchedQuery(this.#h, 5)); return v < 0 ? null : v }
+  get pipes(): number { return Number(rustSchedQuery(this.#h, 3)) }
+  parentOf(pid: number): number { return Number(rustSchedQuery(this.#h, 12, pid)) }
+  single(): boolean { return rustSchedQuery(this.#h, 8) !== 0n }
+  living(): number[] { return new BinReader(rustSchedBuf(this.#h, 8)).u32s() }
+  endOf(pid: number): ProcessEnd | null { return new BinReader(rustSchedBuf(this.#h, 12, u32Arg(pid))).optEnd() }
+  waitOf(tid: number): Wait | null { return new BinReader(rustSchedBuf(this.#h, 13, u32Arg(tid))).optWait(this.#sharedKey) }
+
+  *held(): Generator<Uint8Array> {
+    for (const list of this.#chunks.values()) for (const chunk of list) if (chunk instanceof Uint8Array) yield chunk
   }
 }

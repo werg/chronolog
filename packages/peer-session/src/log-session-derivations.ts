@@ -1,19 +1,19 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
-import { sha256Sync, utf8 } from '@chronolog/canonical'
-import type { AuthorityOracle, DomainFoldEngine, FoldInterruptedError, PendingStep, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
+import { sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
+import type { DomainFoldEngine, FoldInterruptedError, PendingStep, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
 import type { GuestEntry } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type {
   DerivationClaimIndex,
   DerivationTable,
-  DerivationAnswer,
 } from '@chronolog/materializer/derivation-table'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { DomainStates } from './log-session-states.js'
 import type { DomainRecord } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
+import type { OwedRun } from './claims-needed.js'
 
 /**
  * `chronolog:derive` and the machine behind it load with the first binding that may derive: a
@@ -55,21 +55,15 @@ export interface LogSessionDerivationsAccess {
   /** The writes this device prepares that an abort may stop, by fact id (`DerivationTableOptions.abortFor`). */
   readonly abortable: Map<string, AbortSignal>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
-  makeAuthorityOracle(): AuthorityOracle
-  readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string; readonly promised?: boolean }>
-  /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
-  readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>
+  trialOf(domain: string, entry: LogEntry, at?: { readonly position?: number }): FoldRow
   readonly domainSpecs: Map<string, DomainRecord>
   readonly logId: string
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   /** Where what a claim names is on this device, and what the service gives anyone. */
   readonly claimed: { cas(): ContentAddressedStore | undefined; readonly states: DomainStates; readonly hostHolds: ReadonlySet<string> }
-  readonly claimAnySize: boolean
   /** Per domain, how many bytes the runs were worth that nobody claimed since the last claim (`claimsFor`). */
   readonly worthLeft: Map<string, number>
-  /** The programs whose last run here wrote more than a claim of it was worth: nobody is told to wait for the next. */
-  readonly leftUnclaimed: Set<string>
-  commitAuthored(domain: string, draft: OwnDraft, options: { readonly attest: boolean }): Promise<{
+  commitAuthored(domain: string, draft: OwnDraft): Promise<{
     readonly entry: LogEntry
     readonly factId: string
     readonly provisionalOutcome: CommandOutcomeRecord | undefined
@@ -119,6 +113,12 @@ export function canIAttest(session: LogSessionDerivationsAccess, entry: GuestEnt
   return session.authorityView.canDecideDerivation(session.identity.id, Number.MAX_SAFE_INTEGER, { entry })
 }
 
+/** Who claimed `run` with this very answer, as far as their claims count here. One whose entry could not be stored is none. */
+export function claimedBy(session: LogSessionDerivationsAccess, { domain, answer: a }: Pick<OwedRun, 'domain' | 'answer'>): ReadonlySet<PrincipalId> {
+  const claims = session.derivationClaims?.claims(a.keys.drvHash, domainLabel(session.domainSpecs.get(domain))) ?? []
+  return new Set(claims.filter(c => session.claimFacts.has(c.factId) && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot && claimAllowed(session, c)).map(c => c.signerHex as PrincipalId))
+}
+
 /** Load `chronolog:derive` (once), and index the claims seen so far. */
 export async function ensureDerivations(session: LogSessionDerivationsAccess): Promise<void> {
   if (session.derivations !== null || session.claimBacklog === null) return
@@ -141,7 +141,7 @@ export async function ranAlready(session: LogSessionDerivationsAccess, domain: s
   // The run that is stopped before it begins is the one nobody has an answer for
   session.abortable.set(entry.id, AbortSignal.abort())
   try {
-    await session.fold(engine, [{ entry, authorityPosition: position, authority: session.makeAuthorityOracle() }])
+    await session.fold(engine, [session.trialOf(domain, entry, { position })])
     return true
   } catch { return false } finally { session.abortable.delete(entry.id) }
 }
@@ -172,15 +172,9 @@ export function stepsOf(err: FoldInterruptedError): readonly PendingStep[] {
 /** Steps left pending that one write of this device runs in a row before it folds (each pass folds the domain on). */
 export const MAX_PENDING_PASSES = 64
 
-/** Loaded with the first step that this device ran and may claim. */
-const claiming = () => import('./derivation-claims.js')
-export async function publishAttestations(session: LogSessionDerivationsAccess): Promise<number> {
-  return session.pendingAttestations.size + session.pendingBuildClaims.size === 0 ? 0 : (await claiming()).publishAttestations(session)
-}
-
 /**
  * Under the domain lock, before a final read (`release`: `queryFinal`, the effects released from it)
- * or a checkpoint leaves the replica: resolve what this replica left pending (`deferUnclaimedMs`: a
+ * or a checkpoint leaves the replica: resolve what this replica left pending (a
  * claim that arrived meanwhile, else a run here), and run the claimed answers its verification
  * policy picks (`policyFor`). A contradicted answer folds the domain again, and a corrected prefix
  * can reach new requests, so the rebuilt fold is checked as well. False when a claims-only replica

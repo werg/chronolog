@@ -5,7 +5,7 @@ use chronolog_wasi_proof_core::statement::{Invocation, Outcome};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     lower::program::Unit,
-    machine::{Class, Program, Run, Runs, Space, chips},
+    machine::{ALONE, Class, Program, Run, Runs, WHERE_CELLS, chips, tables_of},
     stated::{self, Question},
     system::System,
 };
@@ -15,7 +15,6 @@ const MOST: u64 = 1 << 24;
 
 fn of() -> Invocation {
     Invocation {
-        cwd: "/".into(),
         max_fuel: 1 << 20,
         max_memory_bytes: 1 << 20,
         ..Default::default()
@@ -27,7 +26,7 @@ fn asked() -> Question {
     Question {
         max_fuel: 1 << 20,
         max_memory: 1 << 20,
-        environment: statement::environment(0, "", "/", &variables).unwrap(),
+        environment: statement::environment(0, "", &variables).unwrap(),
         ..Default::default()
     }
 }
@@ -171,16 +170,13 @@ fn module_with_sum(body: &str) -> Vec<u8> {
 }
 
 fn open(module: &[u8]) -> Program {
-    Program {
-        pinned: false,
-        ..stated::program(module).unwrap()
-    }
+    stated::program(module).unwrap()
 }
 fn holds(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
-    let boundary = program.boundary(&run.shown);
+    let boundary = program.boundary(run, &run.shown);
     let system = System::new(used, 1, false, 1);
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     system.verify(&[], &boundary, &proof).is_ok()
@@ -197,7 +193,15 @@ fn nobody_changes_a_table_for_themselves() {
         change(other.guest.as_mut().unwrap());
         other
     };
-    let table = Space::Table.first_cell();
+    // Where functions are, by the entries. What else there is of the tables lies in the other half
+    let table = tables_of(ALONE) + WHERE_CELLS;
+    // Null has no type either, so whoever puts a function there has to say one
+    let types = tables_of(ALONE);
+    let typed = |u: &mut Unit, from: u64, to: u64| {
+        let kind = u.image.iter().find(|(c, _)| *c == types + from).unwrap().1;
+        assert!(u.image.iter().all(|(c, _)| *c != types + to));
+        u.image.push((types + to, kind));
+    };
     let cell = |u: &Unit, at: u64| u.image.iter().find(|(c, _)| *c == table + at).unwrap().1;
     let put = |u: &mut Unit, at: u64, v: u64| {
         u.image.retain(|(c, _)| *c != table + at);
@@ -220,7 +224,8 @@ fn nobody_changes_a_table_for_themselves() {
     // $t, $u, $read and $x have 11 entries, then come the references in $t, then its entries for null and all functions, of which $three is the fifth
     let three = 11 + 4 + 1 + 4;
     let other = change(&honest, &|u| {
-        assert_eq!(cell(u, 11), 3, "a reference to $one");
+        let names = table - WHERE_CELLS + 11;
+        assert!(u.image.contains(&(names, 3)), "a reference to $one");
         assert_eq!(cell(u, 11 + 4 + 3), one);
         put(u, three, two)
     });
@@ -228,7 +233,7 @@ fn nobody_changes_a_table_for_themselves() {
     // The old entry is still there, for the new one went to the next place
     let other = change(&honest, &|u| {
         let stores = u.lines.iter_mut().filter(|i| i.class == Class::Store);
-        let at = Space::Table.base();
+        let at = (tables_of(0) + WHERE_CELLS) << 3;
         let mut stores: Vec<_> = stores.filter(|i| i.c[0] == at).collect();
         assert_eq!(stores.len(), 1);
         stores[0].c[0] += 8;
@@ -249,6 +254,7 @@ fn nobody_changes_a_table_for_themselves() {
     let honest = open(&module(&call("$t", 2)));
     let other = change(&honest, &|u| {
         let one = cell(u, 0);
+        typed(u, 0, 2);
         put(u, 2, one)
     });
     differs("an entry in place of null", &honest, &other);
@@ -257,6 +263,7 @@ fn nobody_changes_a_table_for_themselves() {
     ));
     let other = change(&honest, &|u| {
         let one = cell(u, 0);
+        typed(u, 0, 11 + 4);
         put(u, 11 + 4, one)
     });
     differs("an entry for null", &honest, &other);
@@ -303,14 +310,14 @@ fn a_run_that_writes_to_a_table_has_a_proof() {
     stated::verify_hidden(&known_by, &proof).unwrap();
 }
 
-/// Instances of a module would have one table between them.
+/// The same with the system, where a program's lines reach the tables that go with its memory.
 #[test]
-fn a_program_beside_the_system_writes_to_no_table() {
-    let set = module("(table.set $t (i32.const 0) (ref.func $one)) (i32.const 0)");
-    let why = stated::process(&set, &[]).err().unwrap().to_string();
-    assert!(why.contains("table"), "{why}");
-    // Where it is only one that a run may start, the others have their proofs
-    let get = module("(ref.is_null (table.get $t (i32.const 0)))");
-    let beside = stated::process(&get, &[&set]).unwrap();
-    assert!(beside.others.is_empty());
+fn a_program_beside_the_system_writes_to_its_tables() {
+    let set = "(table.set $t (i32.const 2) (ref.func $three))".to_string();
+    let module = module(&(set + &call("$t", 2)));
+    let theirs = exec::run(of(), &module).unwrap();
+    assert!(matches!(theirs.result.outcome, Outcome::Exit(14)));
+    let program = stated::process(&module, &[]).unwrap();
+    let (_, name) = stated::run_process(&program, &module, of(), MOST).unwrap();
+    assert_eq!(name, theirs.stated.names.run);
 }

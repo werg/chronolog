@@ -3,11 +3,10 @@
  * (the reducer host's pool, docs/KERNEL_WORKER.md "Compute tasks"). A task is a pure function of
  * its input, named by `kind`, so where it runs (a pool worker, or the calling thread through the
  * pool's in-process endpoint) never changes its answer. This module holds what does not depend on
- * the pool: task definitions, the pool's size, the scheduling priorities, the jet wrapper and the
- * result equality the determinism tests and jet audits use.
+ * the pool: task definitions, the pool's size, the scheduling priorities and the
+ * result equality the determinism tests use.
  */
 import { perfCount } from '@chronolog/canonical'
-import type { ExecutionProfileId, JetRegistry } from './contracts.js'
 
 /**
  * Who waits for the work, most urgent first: this device's writes and queries, ingest of others'
@@ -19,8 +18,7 @@ export const COMPUTE_PRIORITIES: readonly ComputePriority[] = ['own', 'ingest', 
 /** A pure task: same input, same output, on every thread. */
 export interface ComputeTask<I = unknown, O = unknown> {
   readonly kind: string
-  /** `env.jets`: the jets the caller's registry sent (`runWithJets`), on whichever thread runs it. */
-  run(input: I, env: ComputeTaskEnv): O | Promise<O>
+  run(input: I): O | Promise<O>
   /** Buffers of the result a worker moves back instead of copying. */
   transferOut?(output: O): readonly ArrayBuffer[]
 }
@@ -44,15 +42,8 @@ export interface ComputeRunner {
   runBatch<I, O>(kind: string, items: readonly I[], options?: ComputeBatchOptions): Promise<O[]>
 }
 
-/** What a task gets beside its input. */
-export interface ComputeTaskEnv {
-  readonly jets?: JetRegistry
-}
-
 export interface ComputeRunOptions {
   readonly priority?: ComputePriority
-  /** The caller's jets: a worker gets the live worker-safe ones (`jetsForWorker`) and reports back. */
-  readonly jets?: JetRegistry
   /** Tasks of one chain run one after another, in the order they were submitted. */
   readonly chain?: string
   /** Input buffers to move to the worker instead of copying (the caller gives them up). */
@@ -77,7 +68,6 @@ export class ComputeSkippedError extends Error {
 
 export interface ComputeBatchOptions {
   readonly priority?: ComputePriority
-  readonly jets?: JetRegistry
   /** Items per part (default: two parts per worker, one part in process). */
   readonly partSize?: number
 }
@@ -117,47 +107,11 @@ export function keptProgramBytes(env: ComputeEnvironment = detectEnvironment()):
 }
 
 /** Run one task by its definition (a worker's or the in-process endpoint's side). */
-export function runComputeTask(tasks: ReadonlyMap<string, ComputeTask>, kind: string, input: unknown, env: ComputeTaskEnv = {}): unknown {
+export function runComputeTask(tasks: ReadonlyMap<string, ComputeTask>, kind: string, input: unknown): unknown {
   const task = tasks.get(kind)
   if (task === undefined) throw new Error(`COMPUTE_TASK_UNKNOWN: ${kind}`)
   perfCount(`compute.task:${kind}`)
-  return task.run(input, env)
-}
-
-export interface JetTaskOptions {
-  /** The canonical program the task runs. */
-  readonly programHash: string
-  readonly profileId?: ExecutionProfileId
-  /** The audit sampling key (default `programHash`), e.g. a fact id. */
-  readonly sampleKey?: string
-  /** Never use a jet (audit mode, docs/JETS.md). */
-  readonly auditMode?: boolean
-  /** Equality of two results for audits (default `sameComputeValue`). */
-  readonly sameResult?: (a: unknown, b: unknown) => boolean
-}
-
-/**
- * A task through a `JetRegistry` (docs/JETS.md): a registered, unquarantined jet for the program
- * answers, on whichever thread runs the task (a worker gets the session's live worker-safe jets and
- * its audit rate, `worker-jets.ts`); the registry's deterministic sampling decides an audit against
- * the canonical task, and a mismatch quarantines the jet (reported back to the session from a
- * worker) and returns the canonical answer. No jet, or audit mode: the canonical task.
- */
-export async function runWithJets<O>(jets: JetRegistry | null | undefined, canonical: () => Promise<O>, input: unknown, options: JetTaskOptions): Promise<O> {
-  if (jets === null || jets === undefined || options.auditMode === true) return canonical()
-  const jet = jets.resolve(options.programHash, options.profileId === undefined ? {} : { profileId: options.profileId })
-  if (jet === null) return canonical()
-  perfCount('compute.jet.hit')
-  const outcome = await jet.invoke(input, undefined)
-  if (!jets.shouldAudit(options.sampleKey ?? options.programHash)) return outcome.value as O
-  jets.recordAudit()
-  perfCount('compute.jet.audit')
-  const answer = await canonical()
-  if (!(options.sameResult ?? sameComputeValue)(outcome.value, answer)) {
-    perfCount('compute.jet.divergence')
-    jets.recordDivergence(jet, `compute task for ${options.programHash} differs from its canonical program`)
-  }
-  return answer
+  return task.run(input)
 }
 
 /** Structural equality of task results (bytes compared by value). */

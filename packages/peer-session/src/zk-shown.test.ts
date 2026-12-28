@@ -6,11 +6,15 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { Tree } from '@chronolog/state-tree'
 import { extractMapMessageWitness } from '@chronolog/state-tree/witnesses'
 import { encodeSeatStatement, extractSeatsListWitness, isZkSeatLoaded, loadZkSeat, proveMapMessage, proveSeat, ZK_SHOWN_VERIFIER_REF } from '@chronolog/zk-seat'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, groupEpoch, LogService } from './log-session.js'
+import { createLog, createLogIdentity, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
+import { ackDeliveredOutbox } from './outbox-courier.js'
 import { STANDARD_REGISTRY, ZK_SHOWN_VERIFIER_NAME } from './program-registry.js'
+
+vi.mock('./outbox-pending.js', async real => (await import('./courier.fixture.js')).withHeldCourier(await real()))
 
 const BALLOT_PROGRAM = `export default {
   reduce(state, tx) {
@@ -256,7 +260,6 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      outboxCourier: false,
     })
     open.push(app)
     app.session.setGroupKey('default', vaultKey)
@@ -486,11 +489,11 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     })
     expect((await badBal.materialized()).rejectionCode).toBe('shown:proof')
 
-    // 5. Outbox status telemetry + `app.drainOutbox()` GC-prunes BOTH ZK-claimed `rowA` and open-delivered `rowB`!
+    // 5. Outbox status telemetry + the acknowledgement prunes BOTH ZK-claimed `rowA` and open-delivered `rowB`!
     await expect.poll(async () => { await app.sync(); return app.session.finality().finalCount }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(3)
     expect(app.status.outbox).toEqual({ pending: 0, ackDue: 2, lastError: null })
-    const drained = await app.drainOutbox({ ack: true })
-    expect(drained.acked).toBe(2)
+    expect((await ackDeliveredOutbox(app)).acked).toBe(2)
+    await expect.poll(async () => { await app.sync(); return app.session.settledEngine('vault')!.outboxRows().size }, { timeout: 15_000, interval: 100 }).toBe(0)
     expect(app.status.outbox).toEqual({ pending: 0, ackDue: 0, lastError: null })
     expect(app.session.getEngine('vault').outboxRows().size).toBe(0)
 
@@ -517,7 +520,7 @@ it('gives a private row of the outbox once, also when what is shown beside it le
     creator: owner, finality, trustedIssuers: [service.publicKeyHex], initialGroups: [groupEpoch('default', vaultKey)],
     settings: { vault: { readers: { group: 'default' } } },
   })
-  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   open.push(app)
   app.session.setGroupKey('default', vaultKey)
   await app.sync()

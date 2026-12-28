@@ -7,7 +7,8 @@ import { guestContentStanding, credentialNote } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { createLog, createLogIdentity, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** Counts the writes the program takes and names who made the last one. */
 const BOOK = `export default {

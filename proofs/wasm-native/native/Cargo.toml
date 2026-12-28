@@ -1,0 +1,24 @@
+[package]
+name = "chronolog-wasm-native-native"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Makes the proofs of docs/WASM_NATIVE_PROOFS.md of any recorded run, as a program of the machine"
+
+[workspace]
+
+[[bin]]
+name = "chronolog-wasm-native-prover"
+path = "src/main.rs"
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../../system/core" }
+chronolog-wasm-native = { path = ".." }
+chronolog-wasm-native-checker = { path = "../checker" }
+rand = { version = "0.10.1", features = ["std_rng", "thread_rng"] }
+
+# The arithmetic is in small functions of upstream's crates: with this a proof takes three quarters of the time
+[profile.release]
+opt-level = 3
+lto = "thin"

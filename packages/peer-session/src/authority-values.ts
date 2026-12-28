@@ -30,7 +30,6 @@ const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', ...SETTING_NAM
 /** Whether `action` on `resource` is a seal a log may state. */
 export function validSeal(action: string, resource: string): boolean {
   if (action.startsWith('registry:')) return REGISTRY_NAME.test(action.slice('registry:'.length)) && resource === AUTHORITY_DOMAIN
-  if (action === 'authority_rules') return resource === AUTHORITY_DOMAIN
   if (action === 'role') return ROLE_NAME_RE.test(resource)
   if (action === 'grants') return targetKind(resource) !== null
   if (action === 'govern') return resource === PAGE
@@ -105,6 +104,7 @@ const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
   'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms', 'circle',
   'propose', 'voice', 'carry_out', 'outcome',
   'recovery_request', 'recovery_number', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh', 'seated', 'stands', 'present', 'signers_ask', 'signers_say',
+  'law_commit', 'law_show', 'law_convict',
 ])
 /** Whether `a` may be part of a proposal. */
 export function isProposable(a: AuthorityAssertion): boolean {

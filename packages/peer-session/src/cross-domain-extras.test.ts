@@ -2,7 +2,8 @@
  * End-to-end coverage for cross-domain ergonomics, automatic couriers, SQL joins,
  * and full ZK `Message` / `Total` / `showZk` helpers (`docs/CROSS_DOMAIN.md`).
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { courier } from './courier.fixture.js'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { blake3Sync, bytesToHex, utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { encodeUnnamed, MINUTE } from '@chronolog/authority/seats'
@@ -34,6 +35,9 @@ import {
   outboxReceiverKey,
   STANDARD_USES,
 } from './index.js'
+
+vi.mock('./outbox-pending.js', async real => (await import('./courier.fixture.js')).withHeldCourier(await real()))
+courier.held = false
 
 const open: LogApplicationSession[] = []
 afterEach(async () => {
@@ -93,7 +97,6 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       host,
       store: storeA,
       syncIntervalMs: 120,
-      outboxCourier: { minJitterMs: 20, maxJitterMs: 40, ack: true },
     })
     const appB = await LogApplicationSession.open({
       genesis: genesisB,
@@ -101,7 +104,6 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 120,
-      outboxCourier: { minJitterMs: 20, maxJitterMs: 40, ack: true },
     })
     open.push(appA, appB)
     await Promise.all([appA.sync(), appB.sync()])
@@ -146,15 +148,16 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       stopHear()
     }
 
-    // 3) Verify `LogService.deliverPublicOutbox` directly (reopen owner's device store with client auto-courier disabled!)
+    // 3) Verify `LogService.deliverPublicOutbox` directly (reopen owner's device store, and no device delivers)
     await appA.close()
+    courier.held = true
+    onTestFinished(() => { courier.held = false })
     const appNoCourier = await LogApplicationSession.open({
       genesis: genesisA,
       identity: owner,
       host,
       store: storeA,
       syncIntervalMs: 0,
-      outboxCourier: false,
     })
     open.push(appNoCourier)
     await appNoCourier.caughtUp()

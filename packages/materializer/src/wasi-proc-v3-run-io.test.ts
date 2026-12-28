@@ -112,7 +112,7 @@ describe('paths outside the drive', () => {
 
   it('makes, deletes and moves nothing there, and says which names cannot be one, in both hosts', async () => {
     // The program of the process proofs, which says what each number is
-    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/posix-v1/paths-outside.wasm', import.meta.url)))
+    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/posix-v1/paths-outside.wasm', import.meta.url)))
     const run = await both(new ContentAddressedStore({ store: new MemoryBytesStore() }), bytes)
     const there = '44 69 44 69 69 69 ', expected = `${there}${there}69 37 37 28 00 `
     expect((await run.once()).output).toMatchObject({ exitCode: 0, stdout: expected })
@@ -120,7 +120,7 @@ describe('paths outside the drive', () => {
   })
 
   it('reads no file through a descriptor that is open to write only, and says what each is open for, in both hosts', async () => {
-    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/posix-v1/access.wasm', import.meta.url)))
+    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/posix-v1/access.wasm', import.meta.url)))
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), mounted = drive(cas, { '/f': utf8('hello') })
     const run = await both(cas, bytes), expected = '00 64 08 00 08 02 00 00 66 00 74 00 00 00 00 02 00 74 00 00 08 '
     const once = await run.once(mounted), resident = await run.resident(mounted)
@@ -213,7 +213,8 @@ describe('programs started by their path', () => {
     const { run, mounted, hello } = await setup()
     const drive1 = mounted(hello)
     const result = await run.resident(drive1)
-    expect(result.output).toMatchObject({ status: 'exited', stdout: expected })
+    // A job's processes have modes: who may not run a file does not hear that it is no program (EACCES, not ENOEXEC)
+    expect(result.output).toMatchObject({ status: 'exited', stdout: expected.replace('44 45', '44 02') })
     expect(result.reads.entries['/bin/hello']).toMatch(/^[0-9a-f]{64}$/u)
     // Starting a program needs the authority to read it: outside `vfsAllow` the drive answers
     // ENOTCAPABLE (76) and records no read, while packages stay reachable.
@@ -230,7 +231,7 @@ describe('programs started by their path', () => {
 })
 
 describe('cold package and drive trees', () => {
-  const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+  const tool = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
 
   /** Deterministic printable text of exactly `n` bytes. */
   function text(n: number, seed: number): string {

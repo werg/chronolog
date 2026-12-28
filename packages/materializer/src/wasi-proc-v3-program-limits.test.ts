@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { runJournal, stateRun, utf8 } from '@chronolog/canonical'
+import { stateRun, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, type ChronologProgramLimits } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { HostFaultError } from './sandbox-errors.js'
@@ -9,7 +9,6 @@ import {
   executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { adoptWasiProcessProof, putWasiProcessProof, runWasiProcessForProof, type WasiProcessRun } from './wasi-process-proof.js'
-import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 
 // Per-program limits: a package's `tool.limits` bound each run of its commands, at any spawn
 // depth, within the descriptor's caps. Each case runs in a one-shot run and in a resident
@@ -258,15 +257,15 @@ describe('per-program limits', () => {
     // Adopting: a proof must name the package's own limits, not fewer or others.
     const d = await descriptor({ maxFuel: 1_000_000, maxMemoryBytes: 2 * PAGE })
     const adopt = async (run: WasiProcessRun) => adoptWasiProcessProof(cas, 'public', d, { args: ['hello'] }, await putWasiProcessProof(cas, {
-      profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: new Uint8Array([1, 0, 0, 0]), run,
+      proof: new Uint8Array([1, 0, 0, 0]), run,
     }))
     for (const other of [undefined, { maxFuel: 2_000_000, maxMemoryBytes: 2 * PAGE }, { maxFuel: 1_000_000 }]) {
       const { fields, ...run } = await prove(other)
       // Also if it says it was this program, as the packages differ by their limits
       const said = { ...run, fields: { ...fields, program: limited.fields.program } }
-      await expect(adopt({ ...said, stated: stateRun(run.invocation.salt, said.fields), journal: runJournal(stateRun(run.invocation.salt, said.fields).run) })).rejects.toThrow('WASI_PROCESS_INVOCATION_MISMATCH')
+      await expect(adopt({ ...said, stated: stateRun(run.invocation.salt, said.fields) })).rejects.toThrow('WASI_PROCESS_INVOCATION_MISMATCH')
     }
-    // Its own limits pass this check, and only the receipt, which is none, is refused
+    // Its own limits pass this check, and only the proof, which is none, is refused
     await expect(adopt(limited)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
   })
 })

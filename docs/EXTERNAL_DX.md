@@ -75,8 +75,9 @@ try {
 For a durable app, keep the identity, log ID and store across opens.
 After opening an existing log, await `caughtUp()` on the underlying
 `LogApplicationSession` before making decisions that depend on remote
-history. A page that shows what is there at once reads `status.arriving`: the
-domains it names answer as if they were empty until their data is here. See [log templates](TEMPLATES.md) for installing and updating bindings.
+history. A page that shows what is there at once reads `status.arriving`: in a view
+the domains it names are empty until their data is here. A `query`, a `simulate` and a
+write's `materialized()` wait for the checkpoint that is bringing it. See [log templates](TEMPLATES.md) for installing and updating bindings.
 
 ---
 
@@ -133,7 +134,7 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, and Shamir secret sharing (`./shamir`). |
 | `@chronolog/records` | Yes (`./native` is Node) | Merkle-DAG `ContentAddressedStore`, `MemoryBytesStore`, `NativeBytesStore` (`node:sqlite`), `IndexedDbBytesStore`, CAS maps/blobs/trees/packages, framed channels. |
 | `@chronolog/prolly` | Yes | History-independent Prolly Merkle search trees with O(Δ) diffs and compact inclusion/absence proofs (`./proof`). |
-| `@chronolog/datalog` | Yes | The [rule language](DATALOG_SPEC.md) that rights are written in, and its incremental engine. |
+| `@chronolog/datalog` | Yes | A [rule language](DATALOG_SPEC.md) for derived tables, and its incremental engine. |
 | `@chronolog/kernel` | Yes | The page-log domain fold (`DomainFoldEngine`), sovereign 3-layer fuel, compute pool, and content-intrinsic Negentropy reconciliation. |
 | `chronolog-db` | Yes | Deterministic Merkle-paged SQLite + FTS5 + `sqlite-vec` WebAssembly database over CAS. |
 | `@chronolog/materializer` | Yes | `QuickJsSandbox`, `WasmSandbox`, reducer hosts, `DerivationTable`, standard modules, and derivation evaluator for custom runtimes. Ships the Raft (`raft-rs`) and BFT (Malachite) step reactor as `./engine.wasm`, read and compiled only by `createWasiProtocolEngine` (`./protocol-wasi`). |
@@ -145,6 +146,6 @@ Every package below is built as a standalone, zero-native-build ESM package with
 
 - **Storage** — Pass a `BytesStore` to `LogApplicationSession.open`. A `MemoryBytesStore` only lasts for this process.
 - **Transport** — Expose a `LogService` with `createLogServiceHandler` and use `connectLogService` from `@chronolog/peer-session/mirror` for the remote host. See the [session guide](../packages/peer-session/README.md).
-- **Custom governance:** a page log's permissions are a Datalog rule set (`authority_rules`) it may replace, and standard programs (`chronolog/builders`, `chronolog/publications`, ...) are pinned on-log modules, not hardcoded rules. Bind your own, and freeze selected rules permanently with `seal` facts ([templates](TEMPLATES.md#freeze-a-binding)). Who decides about the log, by what rule and with what notice is its `quorum`, and a program of its own can count ([How a proposal is decided](AUTHORITY_MODEL.md#how-a-proposal-is-decided)).
+- **Custom governance:** a page log's permissions are grants of roles, and it defines its own roles and capabilities. Standard programs (`chronolog/builders`, `chronolog/publications`, ...) are pinned on-log modules, not hardcoded rules. Bind your own, and freeze selected rules permanently with `seal` facts ([templates](TEMPLATES.md#freeze-a-binding)). Who decides about the log, by what rule and with what notice is its `quorum`, and a program of its own can count ([How a proposal is decided](AUTHORITY_MODEL.md#how-a-proposal-is-decided)).
 - **Mirrors** — Use `createCasMirrorHandler` from `@chronolog/peer-session/mirror` for public content. Restrict which release trees it can serve. Keep private group keys on authorized devices.
-- **Custom runtime without `LogApplicationSession`:** Install `@chronolog/materializer`, `@chronolog/records`, and `chronolog-db` (or `@chronolog/prolly` + `@chronolog/datalog` + `@chronolog/kernel`) directly and wire your own session shell over `DomainFoldEngine` (`@chronolog/kernel`) or `LogService`.
+- **Custom runtime without `LogApplicationSession`:** Install `@chronolog/materializer`, `@chronolog/records`, and `chronolog-db` (or `@chronolog/prolly` + `@chronolog/kernel`) directly and wire your own session shell over `DomainFoldEngine` (`@chronolog/kernel`) or `LogService`.

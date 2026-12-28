@@ -3,7 +3,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
 import type { LogRefusal } from './log-own-writes.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -111,8 +112,13 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     // Reopened: still listed, and a refusal that came while the page was closed is listed too
     const again = await open()
     expect((await again.refusals()).map(r => r.operationId)).toEqual(['note.three', 'note.refuse'])
+    const over: unknown[] = []
+    again.onRefusal(({ operationId, withdrawn }) => over.push([operationId, withdrawn]))
     await again.acknowledgeRefusal('note.three')
     await again.acknowledgeRefusal('note.refuse')
+    // Whoever shows it hears that it is over, and an unknown one says nothing
+    await again.acknowledgeRefusal('note.none')
+    expect(over).toEqual([['note.three', true], ['note.refuse', true]])
     expect(await again.refusals()).toEqual([])
     // Written offline and closed before the writer's earlier write reached it: the next open learns the refusal
     const closedRefusal = await staleWrite(again, b, 'four', { operationId: 'note.four' })

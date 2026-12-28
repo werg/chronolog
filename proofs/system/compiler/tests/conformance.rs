@@ -1,11 +1,11 @@
 //! Differential conformance tests for `chronolog-wasm-compiler`.
 //!
-//! 1. Every case in `proofs/wasi/fixtures/rules-corpus.json` (all 236 fixed-width SIMD ops,
+//! 1. Every case in `proofs/system/fixtures/rules-corpus.json` (all 236 fixed-width SIMD ops,
 //!    NaN canonicalization, traps, weighted call depth, exact fuel) must match all TS engines
 //!    and the `wasmi` reference engine bit-for-bit.
-//! 2. Every case in `proofs/wasi/fixtures/cases.json` (104+ `posix/v1` cases including `fork()`,
+//! 2. Every case in `proofs/system/cases.json` (104+ `posix/v1` cases including `fork()`,
 //!    `setsid()`, 64 KiB cooperative pipes, `posix_spawn()`, `chronolog_proc.spawn`, per-program
-//!    limits, traps, and rejections) must commit the exact same journal bytes.
+//!    limits, traps, and rejections) must give the run the same name.
 //! 3. `fork()` must clone live instance state directly without replaying prior host calls.
 
 use chronolog_wasi_proof_core::cas::hex;
@@ -17,7 +17,7 @@ use std::time::Instant;
 
 #[test]
 fn compiler_matches_rules_corpus_exact() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("rules-corpus.json")).unwrap()).unwrap();
     assert_eq!(doc["rules"].as_str(), Some(chronolog_wasi_proof_core::meter::WASM_RULES_VERSION));
     let cases = doc["cases"].as_array().unwrap();
@@ -28,7 +28,6 @@ fn compiler_matches_rules_corpus_exact() {
         let wasm = chronolog_wasi_proof_core::host::base64_decode(case["wasmBase64"].as_str().unwrap()).unwrap();
         let inv = Invocation {
             args: vec!["corpus".into()],
-            cwd: "/mnt".into(),
             intent_id: "0".repeat(64),
             max_fuel: case["maxFuel"].as_u64().unwrap(),
             max_memory_bytes: case["maxMemoryBytes"].as_u64().unwrap(),
@@ -58,9 +57,9 @@ fn compiler_matches_rules_corpus_exact() {
 }
 
 #[test]
-fn compiler_matches_all_runtime_cases_json_journals() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
-    let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("../../system/cases.json")).unwrap()).unwrap();
+fn compiler_names_all_shared_cases_as_the_runtime() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
+    let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("../cases.json")).unwrap()).unwrap();
     let cases = cases.as_array().unwrap();
     assert!(cases.len() >= 100, "fixture list shrank: {}", cases.len());
     let mut matched = 0usize;
@@ -72,18 +71,18 @@ fn compiler_matches_all_runtime_cases_json_journals() {
         } else {
             let s = &case["scenario"];
             serde_json::json!({
-                "format": request::REQUEST_FORMAT, "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
+                "format": request::REQUEST_FORMAT, "module": s["module"], "args": s["args"], "env": {},
                 "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
-                "saltHex": "0".repeat(64), "placeHex": "", "byHex": "0".repeat(64),
+                "saltHex": "0".repeat(64), "placeHex": "",
             })
         };
         let (inv, module) = request::read(&input.to_string(), &dir).unwrap();
         let result = exec::run(inv, &module);
         // Programs with threads, or that load libraries, are the reference engine's
         let refused = if name.starts_with("threads-") { Some("wasi_ext.thread_start") } else if name.starts_with("libraries-") { Some("dynamic_linking") } else { case["unprovable"].as_str().or(case["refused"].as_str()) };
-        match (case["journal"].as_str().filter(|_| refused.is_none()), refused, result) {
-            (Some(journal), None, Ok(f)) if hex(&f.journal) == journal => matched += 1,
-            (Some(journal), None, Ok(f)) => failures.push(format!("{name}:\n  runtime  {journal}\n  compiler {}", hex(&f.journal))),
+        match (case["run"].as_str().filter(|_| refused.is_none()), refused, result) {
+            (Some(run), None, Ok(f)) if hex(&f.stated.names.run) == run => matched += 1,
+            (Some(run), None, Ok(f)) => failures.push(format!("{name}:\n  runtime  {run}\n  compiler {}", hex(&f.stated.names.run))),
             (Some(_), None, Err(e)) => failures.push(format!("{name}: compiler failed: {e}")),
             (_, Some(reason), Err(e)) => {
                 let import = reason.rsplit(':').next().unwrap();
@@ -94,7 +93,7 @@ fn compiler_matches_all_runtime_cases_json_journals() {
                 }
             }
             (_, Some(_), Ok(_)) => failures.push(format!("{name}: compiler proved an unprovable run")),
-            _ => failures.push(format!("{name}: fixture needs journal or unprovable")),
+            _ => failures.push(format!("{name}: fixture needs a run or unprovable")),
         }
     }
     eprintln!("cases.json parity: {matched}/{} exact matches (including all multi-process Turn & fork cases!)", cases.len());
@@ -109,7 +108,7 @@ fn fork_clones_coroutine_directly_without_replay() {
     use std::collections::BTreeMap;
     use std::rc::Rc;
 
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
     let wasm = std::fs::read(dir.join("wat/call-fork.wasm")).expect("call-fork.wasm");
     let compiled = Rc::new(compile_module(&wasm, 16 * 1024 * 1024, false, TargetArch::PortableIr).unwrap());
 
@@ -256,7 +255,7 @@ fn fork_clones_coroutine_directly_without_replay() {
 
 #[test]
 fn compile_speed_and_ir_density_smoke() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
     let tool = std::fs::read(dir.join("tool.wasm")).unwrap();
     let start = Instant::now();
     let compiled = compile_module(&tool, 16 * 1024 * 1024, false, TargetArch::Rv64Im).expect("compile tool.wasm");
@@ -295,7 +294,6 @@ fn a_program_that_loads_no_library_runs_like_with_the_linker() {
         let module = program(body);
         let of = || Invocation {
             args: vec!["counts".into()],
-            cwd: "/".into(),
             time_ms: 1_765_584_000_000,
             intent_id: "42".repeat(32),
             max_fuel: 100_000_000,

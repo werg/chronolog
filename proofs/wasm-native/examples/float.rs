@@ -47,7 +47,7 @@ fn cost(body: &str, ty: &str, rounds: usize, hiding: bool) -> [f64; 6] {
         .zip(&run.logs)
         .filter_map(|(c, log)| Some((c, (*log)?)))
         .collect();
-    let (columns, boundary) = (run.columns(), program.boundary(&run.shown));
+    let (columns, boundary) = (run.columns(), program.boundary(&run, &run.shown));
     let system = System::new(used, 1, hiding, 1);
     let mut out = [
         run.steps as f64,

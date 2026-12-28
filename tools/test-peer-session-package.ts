@@ -42,8 +42,8 @@ const metadata = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'u
 }
 assert.equal(metadata.dependencies['better-sqlite3'], undefined, 'package must have zero better-sqlite3 native dependency')
 assert.equal(metadata.dependencies['quickjs-emscripten-core'], '0.32.0')
-assert.equal(metadata.dependencies['@jitl/quickjs-ng-wasmfile-release-sync'], '0.32.0')
 assert.ok(metadata.exports['./sqlite-cas.wasm'])
+assert.ok(metadata.exports['./quickjs.wasm'])
 assert.ok(metadata.exports['./log-service'])
 assert.ok(metadata.exports['./effects'])
 assert.ok(metadata.exports['./reducer-types'])
@@ -95,6 +95,9 @@ const definesLiveView = Object.keys(both.metafile.inputs).filter(path => path.en
 assert.ok(definesLiveView.some(path => path.endsWith('/live-view.mjs')), '`./browser` and `./live-view` were not both bundled')
 assert.equal(both.outputFiles[0]!.text.match(/\bfunction createLiveView\d*\(/gu)?.length, 1, `A page holds the live view twice: ${definesLiveView.join(', ')}`)
 assert.match(await readFile(join(packageRoot, 'browser.mjs'), 'utf8'), /from ["']\.\/live-view\.mjs["']/u)
+// The connections come later, from a file of their own that needs no other
+assert.match(await readFile(join(packageRoot, 'browser.mjs'), 'utf8'), /import\(["']\.\/rtc-connections\.mjs["']\)/u)
+assert.doesNotMatch(await readFile(join(packageRoot, 'rtc-connections.mjs'), 'utf8'), /^\s*import\b/mu)
 
 // One that only asks for a passkey loads one small file too
 const passkey = await readFile(join(packageRoot, 'passkey.mjs'), 'utf8')

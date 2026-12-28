@@ -1,9 +1,9 @@
 # Proofs of WebAssembly as WebAssembly
 
-Status: every device takes these proofs, as it takes those of RISC Zero and SP1 ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)): profile `wasm-native/v1`. The prover (`proofs/wasm-native`) is a program for the command line, which no log starts by itself yet. **The construction is ours, and
-nobody outside has reviewed it.** It is published and in use so that it can be reviewed: [For reviewers](#for-reviewers) says what we claim, on what it rests, and where to look. How several proofs become one: [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
+Status: this is Chronolog's proof system for processes, and every device takes its proofs ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)): form `wasm-native/v1`. The prover (`proofs/wasm-native`) is a program for the command line, and a session has it for its private steps. **The construction is ours, and
+nobody outside has reviewed it yet.** It is published and in use so that it can be reviewed: [For reviewers](#for-reviewers) says what we claim, on what it rests, and where to look. How several proofs become one: [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 
-Today a run is proved by an interpreter (or a translated program) that itself runs on a RISC-V machine. Every WebAssembly instruction then costs many instructions of that machine. Here the instructions of WebAssembly are what is proved. The proof uses hashes and binary fields only, so a quantum computer doesn't break it.
+The usual way to prove such a run is an interpreter, or a translated program, on a proved RISC-V machine. Every WebAssembly instruction then costs many instructions of that machine. Here the instructions of WebAssembly are what is proved. The proof uses hashes and binary fields only, so a quantum computer doesn't break it.
 
 ## What a proof says
 
@@ -20,33 +20,66 @@ With both, a name is about a real module, though nobody but the prover knows whi
 
 A run may also trap, run out of fuel, or have too many calls in each other. Its name then says which of these it was and all that it had cost (its limit, if the fuel ran out in an instruction or a call), and has no output, as by the reference. How much of the fuel was for instructions only an exit says.
 
-**Runs with files** have proofs ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)) that no device checks yet: a check takes about 200 MB as WebAssembly, and a Worker has 128. Such a proof is refused by name (`WASI_PROCESS_PROOF_WITH_FILES`).
+**Runs with files** have proofs ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)), which a device checks by the roots of the modules that the run knew. The certificate names these modules (`modules`). A proof that isn't folded has at most 2 MiB, which is one shard. Longer runs go into one folded proof ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)), with up to 16 modules: programs that start others, and libraries.
 
 What has no proof yet is refused, and never proved differently: `table.set` in a program that runs beside the system, programs of more than 16.7 million lines (of ours only clang and llvm, with 22.6 and 19.4 million), and, without the system, every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
 ## Checking one
 
-`packages/materializer/assets/wasm-native-checker.wasm` is the checker: WebAssembly without imports, metered like the other two, pinned by its hash and by that of its sources. `node tools/build-wasm-native.ts` is the one command after a change: it builds the modules inside of proofs, the checker, its pins and the example proofs, and runs their tests. `verifyWasiProcessProof`, `adoptWasiProcessProof` and a derivation table use it
-through the same functions and options as for the other profiles. A Worker gives it to `installReceiptVerifierModule(module, 'wasm-native/v1')`, from `@chronolog/peer-session/wasm-native-checker-metered.wasm`.
+`packages/materializer/assets/wasm-native-checker.wasm` is the checker: WebAssembly without imports, metered, pinned by its hash and by that of its sources. `node tools/build-wasm-native.ts` is the one command after a change: it builds the modules inside of proofs, the checker, its pins and the example proofs, and runs their tests. `verifyWasiProcessProof`, `adoptWasiProcessProof` and a derivation table use it
+it. A Worker gives it to `installProcessProofVerifier(module)`, from `@chronolog/peer-session/wasm-native-checker-metered.wasm`.
 
-- **A known program** (`engine: 'program'`). The run has to open `program`. The device reads the module by that hash, at most 2 MiB, and the checker lowers it itself. So a proof answers a derivation for a device that was told nothing, as long as the module that was proved is there: for a program that
+- **A known program** (`engine: 'program'`). The run has to open `program`. The device reads the module by that hash, and the checker makes the module's root itself (see below). So a proof answers a derivation for a device that was told nothing, as long as the module that was proved is there: for a program that
   the runtime lowers first (threads, exceptions), it is not in the program's package, and whoever proved it has to publish it.
 - **A hidden program** (`engine: 'hidden-program'`). `image` is its commitment. The proof of the run doesn't show that the commitment is of a real module, nor that this is the module that the run names: a prover could commit to other code beside the name of a known program. The translation shows that. No
-  certificate carries one yet, because it has 18 to 26 MB. So such a proof is refused (`WASI_PROCESS_JET_UNTRUSTED`) unless the device names the commitment in `trustedJetImages`, having checked its translation (`stated::verify_translation`).
-- **Nothing in a proof or its certificate chooses what is trusted.** The closing module, the chips, the classes of sizes, the rate and the number of queries are in the checker. A proof says only how large its tables are.
-- **The verdict** says `hiding: 'own-claim'`: we say why it hides, and nobody else has checked that.
+  certificate carries one yet, because it has 18 to 26 MB. So such a proof is refused (`WASI_PROCESS_PROGRAM_UNTRUSTED`) unless the device names the commitment in `hiddenPrograms`, having checked its translation (`stated::verify_translation`).
+- **Folded, both of these have one proof whatever number of shards they take** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)), and it is smaller than one that isn't folded. A certificate looks the same. Inside, a known program is a hidden one with a salt that everybody has, and the checker
+  makes its commitment from the module. That is no way around `hiddenPrograms`: as a hidden program's image, this commitment is as unknown to a device as any other. A folded translation has one proof, too, and `chronolog_zk_verify_translation` checks it; certificates don't have it yet.
+- **Nothing in a proof or its certificate chooses what is trusted.** The closing module, the chips, the classes of sizes, the rate and the number of queries are in the checker, and so are the circuits of folded proofs (`folded.pins`). A proof says only how large its tables are.
+- **What it hides**: we say why, and nobody else has checked that. Of a run with secrets a proof shows its class and its number of shards. A folded one shows one of a few sizes, which are such pairs in steps of two, so never more. The proofs inside of it don't hide, and never leave the prover.
 
 The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof, and with whether the system is a part of it. A proof of another version is refused.
 
 **What a check takes.** The module has 2.3 MB, or 3.2 MB metered; a page loads it with the first such proof. The four fixtures, on one thread of a busy laptop: 1 to 1.5 s, about 440,000 of the 4,000,000 units of fuel that one check may use (`ZK_VERIFY_BUDGET`), and 80 MB of memory, at most 96. A Worker has
-128 MB for everything: one check at a time fits, two don't. The lines of the program aren't pinned in these proofs: the checker keeps nothing from one check to the next and would make the commitment to them each time, for more than twice the memory.
+128 MB for everything: one check at a time fits, two don't.
+
+Most of that memory is the circuit around a hiding proof, whose products are filled up to a power of two. A run with the system and one other module has 93,000 and each further module adds 660, so with 30 it is 113,000. The limit is 2^17 = 131,072 (`MOST_PRODUCTS`): the prover hands out no proof that needs more, and no device takes one. What binds first is the 2 MiB that a proof may have (`wire::hand_out`): each module's tables are opened by themselves, which takes 50 KB for a tiny module and about 130 KB for a large one. A run of `private-balance` that knows 10 tiny modules has 1.95 MB, and one with 30 would have 2.9. Both limits refuse with a reason that begins with "too large", and only a folded proof can say such a run. `tools/test-wasm-native-checker-memory.ts` checks every example proof within 96 MiB, and the build runs it.
+
+**By what a check knows a module.** A module's lines and first cells are in two pinned tables, and a check has their **root** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md), "Modules that all know"). The roots of our own modules (`seal.wasm`, `translate.wasm`, `system.wasm`, `slices.wasm`) are constants of the checker (`proofs/wasm-native/own.roots`, which `cargo run --example own_roots` writes and a test compares). That of any other module comes from one of two places:
+
+- **The checker makes it** (`chronolog_zk_root`), from nothing but the module and what it runs beside. It takes lanes four at a time, so the commitment adds little to what the lowering takes. As WebAssembly: 12 MiB for a module of 121 KB, 44 to 68 for 380 KB, 71 for 641 KB, 130 for 1.02 MB. All devices give a checker 96 MiB, so ordinary programs fit up to about 640 KB. How much one takes hangs on its code. Modules of more than 1,000,000 bytes are refused before that (`MAX_MODULE_BYTES`), since none of them fits. A device keeps the roots that it made (`moduleRoots`), and a check costs the same fuel whether it had one or not.
+- **A list has it** (`parseModuleRoots`, the option `moduleRoots`), written by the checker's example `roots`. This is for larger modules. Whoever writes the list is trusted like the checker: with a wrong root, any run could be said to be a module's.
+
+What one device takes, every device takes: they all run the same checker with the same memory.
 
 ## In a session and in the OS
 
 - **`app.privateStep` makes the proof of its own run** ([PRIVATE_STATE.md](PRIVATE_STATE.md#the-owners-side)). The prover is WebAssembly without imports too (`proofs/wasm-native/prover`, `node tools/build-wasm-native-prover.ts`), and is loaded with the first proof. Nobody has to trust it.
   Each proof has a worker of its own (`WasiRunLane.prove`), one after another, whose memory goes with it. On one thread, in Node and in Chromium: 7 to 8 s and 0.5 GB for a step of `private-balance`, 47 to 61 s and 2.9 GB for one of
   `private-notes` (`node tools/test-wasm-native-prover.ts`, on a busy ARM server). A phone has no 2.9 GB for a page. A longer run doesn't fit into the 4 GB of a WebAssembly module: `proven` is refused as `PRIVATE_STEP_TOO_LARGE` once the run was made, before anything is proved, and the log keeps the step without a proof.
-- **`zk verify`** (`proofs/system/zk`) checks such a proof for a program in the OS, and no other kind. It asks with `chronolog_proc.zk_verify_module(proof, run, module)`, or with `zk_verify` and the commitment for a hidden program (`--trust`). A run that makes such a call has no proof itself yet.
+- **`zk verify`** (`proofs/system/zk`) checks such a proof for a program in the OS, and no other kind. It asks with `chronolog_proc.zk_verify_module(proof, run, module)`, or with `zk_verify` and the commitment for a hidden program (`--trust`). Where the certificate names other `modules` or a `batchRef`, they go along ([Inside of a process](WASI_PROCESS_PROOFS.md#the-verifier)). A run that makes such a call has no proof itself yet.
+
+- **Whether there will be a proof** is asked without making one: `checkWasmNative(asked)` runs what is asked and answers with the run's name, or throws what `proveWasmNative` would.
+
+## Of any run, on a machine
+
+`proofs/wasm-native/native` is the prover as a program of the machine, `chronolog-wasm-native-prover`. It takes what the session's prover doesn't: runs with files of the drive, libraries and started programs, and long ones. Its proofs are folded, so there is one of at most 2 MiB however long the run.
+
+```sh
+cd proofs/wasm-native/native && cargo build --release      # target/release/chronolog-wasm-native-prover
+chronolog-wasm-native-prover check request.json            # one line of JSON, or why there is no proof
+chronolog-wasm-native-prover prove request.json out        # the same line, out/proof.bin and out/modules/
+```
+
+`request.json` is the `input` of `runWasiProcessForProof`. From Node, `@chronolog/materializer/native-prover` does the rest:
+
+```ts
+const recorded = await runWasiProcessForProof({ cas, descriptor, inputs, context, partition })
+const { proof, modules } = await proveWasmNativeWith(prover, recorded, cas, { workDir })   // or checkWasmNativeWith(prover, recorded, { workDir })
+const certificate = await putWasiProcessProof(cas, { proof, modules, run: recorded })
+```
+
+A refusal is `WASM_NATIVE_NO_PROOF: <why>` or `WASM_NATIVE_TOO_LARGE: <why>`, anything else `WASM_NATIVE_PROVER_FAILED`. A folded proof has places for 16 modules at most. A device that checks one makes the roots of modules up to 1,000,000 bytes itself and needs a list (`moduleRoots`) for larger ones. `node --import tsx tools/test-wasm-native-native-prover.ts` builds it, proves two runs and checks them as a device does.
 
 ## Left before it is the default for private state
 
@@ -54,8 +87,8 @@ What programs with private state need and don't have yet:
 
 1. **Translations of hidden programs in a certificate**, folded to the size of one proof. Until then a hidden program is taken only by who checked its translation elsewhere. Programs that all may know, with hidden runs, don't need it.
 2. **Proofs inside of runs** (`given`). `private-history` checks another proof, and has no proof here. It needs folding, and a proof of a run that asks `zk_verify_module`.
-3. **Checks of runs with files**, and proofs of runs that start other programs.
-4. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it.
+3. **Runs with more than 16 modules** in a folded proof: one more set of places.
+4. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it. The list of circuits, too, is of one source, and changes with the chips, the classes and the modules inside.
 
 ## How it works
 
@@ -73,10 +106,11 @@ What programs with private state need and don't have yet:
   - A line that isn't listed isn't there. The cells of a chunk that isn't listed are cut out of the chain of cells, so a run that touches one has no proof, and nobody can call it zero.
   - Chunks that aren't what the hash names are missing. That is no verdict: with the content the answer may be another.
   - The checker has the hash of the system's file built in (`system.open`), and the caller gives those of the programs. A proof never brings the hash of its own program.
-  - A device lowers a module of up to 2 MB itself for its hash (`chronolog_zk_file_hash`). Pairs for larger ones come from a list that anybody can make again: `cargo run --release --example file_hash <module.wasm>..`.
-  - This is for one proof of a small public command that isn't folded: `cp` has 1.3 MB of proof and 1.8 MB of chunks. A run of Python (88 million steps) uses 12.4 MB of chunks and doesn't fit one proof. Long runs, slices of jobs and hidden arguments go through a fold, which opens one root per module inside, so a device gets no chunks. Slices (`slices.rs`) take no listed programs.
+  - A device lowers a module of up to 1,000,000 bytes itself for its hash (`chronolog_zk_file_hash`; a library has two, for programs with exceptions and without). Pairs for larger ones come from a list that anybody can make again: `cargo run --release --example file_hash <module.wasm>..`.
+  - No module has tables in such a proof: the lines and cells are on the boundary. The other way to check a run without lowering its modules is by their roots (above), which show neither.
+  - This is for one proof of a small public command that isn't folded. Measured before modules had their own tables: `cp` has 1.3 MB of proof and 1.8 MB of chunks. A run of Python (88 million steps) uses 12.4 MB of chunks and doesn't fit one proof. Long runs, slices of jobs and hidden arguments go through a fold, which opens one root per module inside, so a device gets no chunks. Slices (`slices.rs`) take no listed programs.
 - **The commitment** (`wide.rs`). All tables lie in one array with 16 numbers in each row. Each of these 16 lanes is encoded by itself, and a leaf of the hash tree holds one position of all lanes and of a mask, which is one more lane of random numbers. Upstream hides an array under a mask as long as the array, with two numbers to a leaf. That took 28 times the memory of the tables; this takes about 7 times, with a fifth of the hashing.
-- **Opening** (`opening.rs`). Every chip ends in claims on its table. A sumcheck over the seven coordinates within a field element brings all of them together, and one over the whole array leaves a single point. There the prover says, hidden, what each lane has. Random weights then bring lanes and mask together into one polynomial that is as random as the mask, and upstream's BaseFold opens that in the open. Where it reads the codeword, the leaf of the tables is opened and brought together by the same weights.
+- **Opening** (`opening.rs`). Every chip ends in claims on its table. A sumcheck over the seven coordinates within a field element brings all of them together, and one over the whole array leaves a single point. Pinned columns lie in arrays of their own, one for each module that a run knows: what each has at that point is added up with random factors, so claims are switched from bits to field elements once, however many modules there are. There the prover says, hidden, what each lane has. Random weights then bring lanes and mask together into one polynomial that is as random as the mask, and upstream's BaseFold opens that in the open. Where it reads the codeword, the leaf of the tables is opened and brought together by the same weights.
 - **Sizes** (`sizes.rs`). Tables just large enough would tell roughly how often each kind of instruction ran. So all tables of a proof with a secret grow together, by one list for known programs, one for hidden ones and one for translations, each fitted to measured runs. Only the class shows, which is how much is committed to for each shard as a power of two, and the number of shards. A program that does much more of one thing than the measured ones pays with a larger class or more shards. A public run of a known program has tables that just fit, because anybody can run it again and count. Tables and the array have a power of two of rows; where some tables are just too large for half the array, their chips get a second, smaller table instead of one twice as large.
 - **Shards.** The array of a shard, with the random rows that hide what queries see, fills a power of two. A run too large for the prover's memory is spread over several proofs of the same kind. The bus connects them all, so any row can be in any shard. First all shards are committed to, then the numbers for the products are drawn from all of these commitments, and then each is proved by itself. A shard shows only how its own two products differ, and all of these together must come out even. Random numbers that each shard sends to the next hide that. In 7 shards `private-notes` takes 0.5 GB of memory instead of 1.4, but twice as long, and 1.1 MB for each shard.
 - **What a prover holds.** Memory depends on the size of a shard and hardly on how many there are: 356 MB for one shard of 2^22 words and 391 MB for nine (`tests/memory.rs`). As WebAssembly on one thread, `private-notes` in one shard of at most 2^25 words takes 1.9 GiB, and `private-balance` 0.4 GiB. Three things keep it there.
@@ -99,7 +133,7 @@ What programs with private state need and don't have yet:
 
 ## Checks
 
-`cargo test --release` in `proofs/wasm-native`. Format with `cargo fmt -p chronolog-wasm-native -p chronolog-wasm-lower`: `--all` rewrites `proofs/wasi` and `rust/core` too. A proof takes 1 to 3 GB of memory, so the tests run one after the other. To make proofs, build with `--profile prover`: it links with optimisation across crates and saves a quarter of the time.
+`cargo test --release` in `proofs/wasm-native`. Format with `cargo fmt -p chronolog-wasm-native -p chronolog-wasm-lower`: `--all` rewrites `rust/core` and `proofs/system` too. A proof takes 1 to 3 GB of memory, so the tests run one after the other. To make proofs, build with `--profile prover`: it links with optimisation across crates and saves a quarter of the time.
 
 - `tests/long.rs`: the tables of a run that makes its rows again are those of a run that keeps them, for every shard, in any order and with few snapshots. `tests/process.rs` has the same for a run that forks.
 - `tests/memory.rs`: nine shards take less than a quarter more memory than one.
@@ -107,7 +141,7 @@ What programs with private state need and don't have yet:
 - `tests/reference.rs`: every integer instruction with awkward operands, memory at every offset and size, growth, tables, branches and calls, and two of the sealed programs give the same output, exit code and fuel as the reference interpreter, and have a proof that holds.
 - `tests/ends.rs`: traps of every kind, at the last byte that is there and at the next one, calls at the greatest depth and one deeper, and four programs with every amount of fuel from none to more than enough have the reference's names. Proofs of a trap, of the end of the fuel and of too many calls hold, also of a hidden program, and look like that of an exit. Rows of an end that didn't come don't pass, nor does fuel of instructions that is said to be of calls, or the other way round.
 - `tests/floats.rs`: every instruction of floating point, with awkward operands and with random ones, also such whose rounding hangs on a single bit at any place, gives the reference's bits; conversions trap where it does; and proofs hold for these results, of a hidden program too, and for no other result, width, rounding, NaN or way to go. `tests/float.rs` does the same with single rows, by many more operands, and has a search for ways around the constraints: it changes something that the prover brings along and then whatever else breaks fewer of them. Both print the seed of what is random (`SEED`).
-- `tests/stated.rs`: a run has the name that the other provers give it, also with refused input, with just enough fuel and in too little memory. A proof holds for its name and for no other. A list of arguments that nobody can give has no proof. Hidden programs: the translation gives the commitment that native code gives, and a line, a cell or an end that the file doesn't have breaks the proof.
+- `tests/stated.rs`: a run has the name that the reference gives it, also with refused input, with just enough fuel and in too little memory. A proof holds for its name and for no other. A list of arguments that nobody can give has no proof. Hidden programs: the translation gives the commitment that native code gives, and a line, a cell or an end that the file doesn't have breaks the proof.
 - `tests/vectors.rs`: every instruction on vectors gives what the reference gives, for lanes at their limits and random ones, and for floats of every kind, with operands that are known before the run and others, and for memory at the last place that there is and the next one.
 - `tests/slots.rs`: random functions with many locals, deep stacks, calls, branches, loops and vectors end as by the reference, with shared slots and without; functions too large to do without them have a proof. In builds with debug assertions a second, independent check follows every value from where it is written to where it is read.
 - `src/sizes.rs`: every class commits to just as much as it says, and has room for the rows. In `tests/stated.rs`, proofs of two runs that did different things have the same sizes and lengths.
@@ -122,10 +156,11 @@ An independent reading of the code (2026-12-27) and our own found seven ways to 
 
 The checker has its own tests:
 
-- `checker/tests/refusals.rs`: four proofs hold (`fixtures/`: a public run, a hidden one and a hidden program of `private-balance`, and a public run of `private-notes`). Refused are: each with another run's name or another's proof; another program, also one that differs only in a section that does
-  nothing; a known program shown as a hidden one and the reverse; another commitment; every byte before the proof itself and 136 places in the proofs changed, by two bits each; cut, longer, and with another number of shards; each table larger, smaller, missing or added; every other class; another version.
+- `checker/tests/refusals.rs`: these proofs hold (`fixtures/`): a public run, a hidden one and a hidden program of `private-balance`, a public run of `private-notes`, two folded runs of `private-balance` with a folded translation, one proof for a list of folded ones, and a folded command that starts another program. Refused are: each with another run's name or another's proof; another program, also one that differs only in a section that does
+  nothing; a known program shown as a hidden one and the reverse; another commitment; every byte before the proof itself and 136 places in the proofs changed, by two bits each; cut, longer, and with another number of shards; each table larger, smaller, missing or added; every other class; another version. Of
+  folded ones: each with another name, program or commitment, of another size, with a byte changed, cut or longer; a known program's commitment as a hidden one; a proof for a list with another list, another order, or one entry less; and the command with one module less, more, twice, in the other order, or with roots for proofs that aren't folded.
 - `packages/materializer/src/wasi-process-wasm-native.test.ts`: the same as certificates, and as answers to derivations by a device without any option.
-- `node tools/test-receipt-verifier.ts`: the same verdict and fuel in Node, Chromium and workerd.
+- `node tools/test-process-proofs.ts`: the same verdict and fuel in Node, Chromium and workerd.
 - `node tools/make-wasm-native-proofs.ts` makes the fixtures again. A proof has random numbers in it, so its bytes differ each time.
 
 ## For reviewers
@@ -139,7 +174,7 @@ node tools/make-wasm-native-proofs.ts                                           
 cd proofs/wasm-native && cargo test --release                                     # the prover's tests (1 to 3 GB)
 cd checker && cargo test --release                                                # what the checker refuses
 cd ../../.. && node tools/build-wasm-native-checker.ts && git diff --exit-code    # the shipped checker is the one of these sources (x86-64 Linux)
-node tools/test-receipt-verifier.ts                                               # three engines
+node tools/test-process-proofs.ts                                               # three engines
 ```
 
 A false proof that is taken is worth an issue, and so is a step towards one: a row that no execution has and the chips allow is enough.
@@ -188,7 +223,3 @@ How often programs do them, by the kinds of `float.rs`: `sqlite3` with 120 rows 
 For a hidden `private-balance`, which has no floating point, the two tables add 118 KB to a proof of 1.28 MB; a difference in time was within the noise (8.6 to 8.9 core seconds with them, 8.5 to 9.0 without).
 
 A translation is proved once for a program. With upstream's commitment and 3 cores of the ARM server, that of `private-balance` took 500 s (11 shards, 13.3 MB together, 12.7 GB of memory) and that of `private-notes` 628 s (14 shards, 16.9 MB, 13.1 GB). They are checked in 0.7 and 1.0 s. With our commitment and hidden sizes the laptop takes 54 s for the first (14 shards, 18.2 MB, 4.2 GB) and 60 s for the second (20 shards, 26.1 MB, 4.8 GB), and checks each in about 0.5 s.
-
-RISC Zero's fastest way, a guest translated ahead of time for one program, proved `private-notes` in 23 minutes and `private-balance` in 8, on GitHub's runners and with starting up included. Its verifier doesn't need the program, and its proof is folded into 225 KB, which is part of what that time buys.
-
-Before runs had names, the proof made the reference's journal, which is JSON. That took about 2 s whatever the program was.

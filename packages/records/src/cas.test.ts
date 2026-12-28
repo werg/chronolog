@@ -135,6 +135,55 @@ describe('ContentAddressedStore', () => {
   })
 })
 
+describe('trees that are here whole', () => {
+  const count = (store: MemoryBytesStore) => {
+    const read: string[] = [], get = store.get.bind(store)
+    store.get = key => { if (key.startsWith('cas/pub/')) read.push(key); return get(key) }
+    return read
+  }
+  const tree = async (cas: ContentAddressedStore, seed: number) => {
+    const leaves: string[] = []
+    for (let i = 0; i < 20; i++) leaves.push(await cas.put(Uint8Array.of(seed, i), [], 'public'))
+    const mid = await cas.put(Uint8Array.of(seed, 100), leaves.slice(0, 10), 'public')
+    return { leaves, mid, root: await cas.put(Uint8Array.of(seed, 200), [mid, ...leaves.slice(10)], 'public') }
+  }
+
+  it('are known as they are stored from the leaves up, also to the next page, which reads none of their nodes', async () => {
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), { root, mid } = await tree(cas, 1)
+    expect([cas.isWhole(root), cas.isWhole(mid)]).toEqual([true, true])
+    // One whose link isn't here isn't
+    expect(cas.isWhole(await cas.put(Uint8Array.of(9), [root, 'ab'.repeat(32)], 'public'))).toBe(false)
+    await cas.keepWhole(1)
+    const next = new ContentAddressedStore({ store }), read = count(store)
+    expect(next.isWhole(root)).toBe(false)
+    await next.loadWhole()
+    expect([next.isWhole(root), next.isWhole(mid), read]).toEqual([true, true, []])
+  })
+
+  it('are looked at again after a deletion elsewhere, and those that a collection found reachable stay known', async () => {
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), kept = await tree(cas, 1), lost = await tree(cas, 2)
+    await cas.keepWhole(1)
+    await cas.retention.commit({ owners: [{ owner: 'app', roots: [kept.root] }] })
+    const other = new ContentAddressedStore({ store })
+    expect(await other.deleteNodes([lost.leaves[0]!], 'public')).toBe(1)
+    await cas.observeSweeps()
+    expect(cas.isWhole(lost.root)).toBe(false)
+    const next = new ContentAddressedStore({ store })
+    await next.loadWhole()
+    expect([next.isWhole(kept.root), next.isWhole(lost.root), next.isWhole(lost.mid)]).toEqual([true, false, false])
+  })
+
+  it('say nothing of a batch that was given up', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), batch = cas.beginBatch(), since = cas.readCacheIdentity
+    const leaf = cas.putSync(Uint8Array.of(1), [], 'public'), root = cas.putSync(Uint8Array.of(2), [leaf], 'public')
+    cas.noteWhole([root], since)
+    expect(cas.isWhole(root)).toBe(true)
+    cas.rollbackBatch(batch)
+    cas.noteWhole([root], since)
+    expect(cas.isWhole(root)).toBe(false)
+  })
+})
+
 describe('immutable CAS read budgets and visibility', () => {
   it('uses one store read for concurrent cold callers and returns isolated bytes', async () => {
     const store = new MemoryBytesStore()
@@ -358,6 +407,28 @@ describe('ContentAddressedStore.hydrateTree retained bound', () => {
     // The root and three of the forty large leaves are in memory: the rest is read again
     expect(await run()).toBe(37)
     expect(reader.cacheBytes).toBeLessThanOrEqual(8 * MiB)
+  })
+
+  it('a store that is slow to answer is asked for four batches at once, and their nodes come in the order asked for', async () => {
+    const store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store })
+    const hashes = await Promise.all(Array.from({ length: 1000 }, (_, i) => writer.put(new TextEncoder().encode(`node ${i}`), [], 'public')))
+    let under = 0, most = 0, batches = 0
+    const slow = Object.assign(Object.create(store) as MemoryBytesStore, { getMany: async (keys: readonly string[]) => {
+      most = Math.max(most, under += 1)
+      // The first to be asked is the last to answer
+      await new Promise(resolve => setTimeout(resolve, 20 - 2 * batches++))
+      under -= 1
+      return Promise.all(keys.map(key => store.get(key)))
+    } })
+    const text = (nodes: readonly ({ readonly bytes: Uint8Array } | null)[]) => nodes.map(node => node === null ? null : new TextDecoder().decode(node.bytes))
+    const absent = 'f'.repeat(64), asked = [...hashes.slice(0, 500), absent, ...hashes.slice(500)]
+    const wanted = [...Array.from({ length: 500 }, (_, i) => `node ${i}`), null, ...Array.from({ length: 500 }, (_, i) => `node ${500 + i}`)]
+    expect(text(await new ContentAddressedStore({ store: slow }).getMany(asked, 'public'))).toEqual(wanted)
+    expect([batches, most]).toEqual([8, 4])
+    batches = 0
+    const stored = await new ContentAddressedStore({ store: slow }).getStoredMany(asked.map(hash => ({ hash, partition: 'public' as const })))
+    expect(stored.map(body => body !== null)).toEqual(wanted.map(node => node !== null))
+    expect([batches, most]).toEqual([8, 4])
   })
 
   it('content deleted while a reader held it is not in the cache after it', async () => {

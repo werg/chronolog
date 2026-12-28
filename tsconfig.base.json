@@ -16,6 +16,7 @@
     "noImplicitOverride": true,
     "useUnknownInCatchVariables": true,
     "verbatimModuleSyntax": true,
+    "jsx": "react-jsx",
     "esModuleInterop": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
@@ -44,6 +45,9 @@
       ],
       "@chronolog/derivations": [
         "./packages/derivations/src/index.ts"
+      ],
+      "@chronolog/derivations/clean-fork": [
+        "./packages/derivations/src/clean-fork.ts"
       ],
       "@chronolog/protocol": [
         "./packages/protocol/src/index.ts"
@@ -81,17 +85,11 @@
       "@chronolog/materializer/quickjs-sandbox": [
         "./packages/materializer/src/quickjs-sandbox.ts"
       ],
+      "@chronolog/materializer/quickjs-interpreter": [
+        "./packages/materializer/src/quickjs-interpreter.ts"
+      ],
       "@chronolog/materializer/sandbox-errors": [
         "./packages/materializer/src/sandbox-errors.ts"
-      ],
-      "@chronolog/materializer/receipt-verifier-artifact": [
-        "./packages/materializer/src/receipt-verifier-artifact.ts"
-      ],
-      "@chronolog/materializer/machine-bridge": [
-        "./packages/materializer/src/machine-bridge.ts"
-      ],
-      "@chronolog/materializer/machine-name": [
-        "./packages/materializer/src/machine-name.ts"
       ],
       "@chronolog/materializer/derivation": [
         "./packages/materializer/src/derivation.ts"
@@ -135,6 +133,9 @@
       "@chronolog/materializer/pinned-wasm-compile": [
         "./packages/materializer/src/pinned-wasm-compile.ts"
       ],
+      "@chronolog/materializer/batch-messages": [
+        "./packages/materializer/src/batch-messages.ts"
+      ],
       "@chronolog/materializer/batch-program": [
         "./packages/materializer/src/batch-program.ts"
       ],
@@ -164,6 +165,9 @@
       ],
       "@chronolog/transport-webrtc": [
         "./packages/transport-webrtc/src/index.ts"
+      ],
+      "@chronolog/transport-webrtc/signal-messages": [
+        "./packages/transport-webrtc/src/signal-messages.ts"
       ],
       "@chronolog/transport-webrtc/native": [
         "./packages/transport-webrtc/src/native.ts"
@@ -197,6 +201,9 @@
       ],
       "@chronolog/authority/definition": [
         "./packages/authority/src/definition.ts"
+      ],
+      "@chronolog/authority/rights": [
+        "./packages/authority/src/rights.ts"
       ],
       "@chronolog/authority/seats": [
         "./packages/authority/src/seats.ts"
@@ -290,6 +297,9 @@
       ],
       "@chronolog/verify/lean": [
         "./packages/verify/src/lean.ts"
+      ],
+      "@chronolog/verify/lean-checkers": [
+        "./packages/verify/src/lean-checkers.ts"
       ]
     }
   }

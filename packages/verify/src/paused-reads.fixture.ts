@@ -58,7 +58,8 @@ export async function bindReader(app: LogApplicationSession, program: WasmContin
  */
 export async function runReader(app: LogApplicationSession, descriptorRef: string, pid: string, name = pid): Promise<void> {
   const send = async (command: string, args: Record<string, JsonValue>): Promise<void> => {
-    const op = await app.submit({ updates: [{ topic: 'procs', input: { command, arguments: args } }], attest: true })
+    const op = await app.submit({ updates: [{ topic: 'procs', input: { command, arguments: args } }] })
+    await app.session.publishAttestations()
     await app.sync()
     const { outcome } = await op.materialized()
     if (outcome !== 'accepted') throw new Error(`READER_${command.toUpperCase()}_${outcome}`)

@@ -6,9 +6,9 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { continuationBuildKey, isContinuationBuildOf } from './program-builds.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivationTableOptions, type DerivePolicy } from './derivation-table.js'
-import { parseMachineHotPages } from './machine-hot-pages.js'
+import { parseHotPages } from './hot-pages.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { FoldInterruptedError, type UsageVector } from '@chronolog/kernel'
 import {
@@ -176,6 +176,33 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     expect(waited.pauses).toBeGreaterThan(3)
     expect(again.restarts).toBeGreaterThan(0)
     expect(again.pauses).toBe(0)
+  })
+
+  it('pages loaded while it waits go into its memory: a program that goes back and forth in more than the store holds has each loaded once', async () => {
+    // The second step reads one page of each 1 MiB block, then the next of each, 64 times over
+    const s = await setup('io', true, `(module
+      (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32))) (memory (export "memory") ${IMAGE_PAGES / 16})
+      (func (export "_start") (local $p i32) (local $round i32) (local $sum i32)
+        (loop $l (i32.store (local.get $p) (i32.add (local.get $p) (i32.const 1))) (br_if $l (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const ${PAGE}))) (i32.const ${at(IMAGE_PAGES)}))))
+        (drop (call $wait (i32.const 0)))
+        (loop $rounds
+          (local.set $p (i32.mul (local.get $round) (i32.const ${at(1)})))
+          (loop $l (local.set $sum (i32.add (local.get $sum) (i32.load (local.get $p)))) (br_if $l (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const ${at(256)}))) (i32.const ${at(IMAGE_PAGES)}))))
+          (br_if $rounds (i32.lt_u (local.tee $round (i32.add (local.get $round) (i32.const 1))) (i32.const 64))))
+        (i32.store (i32.const ${at(900)}) (local.get $sum))
+        (drop (call $wait (i32.const 0)))))`)
+    const step = async (memory: 'lazy' | 'eager') => {
+      clearWarmContinuationInstances()
+      resetPerfCounters()
+      const { output } = await s.run(new ContentAddressedStore({ store: s.store, maxCacheBytes: 2 * 1024 * 1024 }), { checkpointRoot: s.checkpoint }, memory)
+      return { output, pauses: perfCounters()['wasi-proc-v3.page-pause'] ?? 0 }
+    }
+    const lazy = await step('lazy'), eager = await step('eager')
+    expect(lazy.output).toMatchObject({ status: 'suspended' })
+    expect(lazy.output).toEqual(eager.output)
+    // One for each block, and a few while the blocks were still small
+    expect(lazy.pauses).toBeGreaterThan(7)
+    expect(lazy.pauses).toBeLessThan(48)
   })
 
   it('a call that takes input waits for the pages it touches before it begins: it takes the input once', async () => {
@@ -413,8 +440,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000,
     }, 'public')
     const usage: UsageVector[] = []
-    // Audit mode here too: the process-wide memo of pure runs would answer with another test's store's nodes
-    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')), auditMode: true }
+    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')) }
     const t = new DerivationTable({
       cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' },
       onUsage: u => { usage.push(u) },
@@ -424,6 +450,8 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     let checkpoint: JsonValue | undefined
     for (const stdin of [null, 'xy', 'z']) {
       const request = step({ ...(checkpoint !== undefined ? { checkpointRoot: checkpoint } : {}), ...(stdin !== null ? { deliveries: [{ kind: 'stdin', data: stdin }] } : {}) })
+      // The process-wide memo of pure runs would answer with another test's store's nodes
+      clearPureWasiProcV3Memo()
       await t.resolve(request)
       const answer = t.known(request)!
       answers.push(answer)
@@ -445,8 +473,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
       }
     }
     const usage: UsageVector[] = []
-    // Audit mode: the process-wide memo of pure runs must not answer for the replica
-    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')), auditMode: true }
+    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')) }
     const t = new DerivationTable({
       cas, sandbox, allowed: new Set([o.fn]), policy, claims,
       onUsage: u => { usage.push(u) }, fetchClaimNodes: copy, ...hooks,
@@ -454,6 +481,8 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     const resolve = async (request: ReturnType<Origin['step']>): Promise<DerivationAnswer> => {
       for (let i = 0; i < 256; i++) {
         try {
+          // The process-wide memo of pure runs must not answer for the replica
+          clearPureWasiProcV3Memo()
           await t.resolve(request)
           return t.known(request)!
         } catch (err) {
@@ -477,7 +506,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     const o = await origin()
     const second = o.answers[1]!
     expect(second.hotPagesRef ?? 'none').toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
-    const sets = parseMachineHotPages((await o.cas.get(hex(second.hotPagesRef!), 'public'))!.bytes)!
+    const sets = parseHotPages((await o.cas.get(hex(second.hotPagesRef!), 'public'))!.bytes)!
     expect(sets).toHaveLength(1)
     expect(sets[0]!.pages).toEqual(expect.arrayContaining([5, 77, 300, 400, 500, 700, 800]))
     // Advice: nothing a run computes names it

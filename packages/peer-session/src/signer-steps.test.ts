@@ -8,7 +8,8 @@ import type { AuthorityAssertion } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const ADA = 'acct:ada', DAY = 24 * 60 * 60 * 1000
 const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e: { code?: string; message: string }) => e.code ?? e.message)

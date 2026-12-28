@@ -2,7 +2,7 @@
  * What a process sees of the files: its table from names to places (docs/WASI_PROCESSES.md, "What a process sees of the files"). The rules are
  * in `rust/file-view`, for every host and for proofs; this is how the hosts here call them.
  */
-import { compileWasmSync, instantiateWasm, unpack } from '@chronolog/canonical'
+import { compileWasmSync, instantiateShipped, unpack } from '@chronolog/canonical'
 import { FILE_VIEW_WASM } from './file-view-wasm.js'
 
 interface Exports {
@@ -19,6 +19,7 @@ interface Exports {
   mounted(view: number, size: number): number
   rows(view: number): number
   listed(view: number, size: number): void
+  mounts(view: number): void
   own(view: number): number
   next(view: number, size: number): number
 }
@@ -36,7 +37,7 @@ const ROOM = 16_384
 
 /** The views of one job. */
 export class FileViews {
-  readonly #calls = instantiateWasm(compiled ??= compileWasmSync(unpack(FILE_VIEW_WASM), 'file-view')).exports as unknown as Exports
+  readonly #calls = instantiateShipped(compiled ??= compileWasmSync(unpack(FILE_VIEW_WASM), 'file-view'), 'file-view').exports as unknown as Exports
   #room = 0
   #input = new Uint8Array(0)
 
@@ -83,6 +84,11 @@ export class FileViews {
     const said = this.#said().split('\0')
     return Array.from({ length: said.length >> 1 }, (_, i) => [said[2 * i]!, said[2 * i + 1]!])
   }
+  mounts(view: number): (Place & { readonly at: string })[] {
+    this.#calls.mounts(view)
+    const said = this.#said().split('\0')
+    return Array.from({ length: Math.floor(said.length / 3) }, (_, i) => ({ at: said[3 * i]!, path: said[3 * i + 1]!, readOnly: said[3 * i + 2] === 'r' }))
+  }
   own(view: number): FileView { return new FileView(this, this.#calls.own(view)) }
   next(view: number, mounts: readonly Mount[]): FileView | number {
     const made = this.#calls.next(view, this.#put(mounts.map(mount => {
@@ -120,6 +126,8 @@ export class FileView {
   covers(name: string): boolean { return this.views.mounted(this.id, name) >= 2 }
   /** What is mounted in the directory `name`. */
   listed(name: string): (readonly [name: string, place: string])[] { return this.views.listed(this.id, name) }
+  /** Everything that is mounted, in its order: what `/proc/<pid>/mountinfo` is made of. */
+  mounts(): readonly (Place & { readonly at: string })[] { return this.views.mounts(this.id) }
   /** The same for a process that is to have a table of its own: it cannot take apart what it was given. */
   own(): FileView { return this.views.own(this.id) }
   /** The table with these mounts, all at once, or the errno. Nothing in it is not in this one. */

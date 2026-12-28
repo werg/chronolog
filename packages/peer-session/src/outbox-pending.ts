@@ -6,15 +6,6 @@ import { blake3Sync, utf8 } from '@chronolog/canonical'
 import { parseOutboxReceiverKey } from '@chronolog/kernel'
 import type { LogApplicationSession } from './log-application.js'
 
-export interface OutboxCourierOptions {
-  /** Minimum jitter (ms) for non-author fallback couriers (default 1000). */
-  readonly minJitterMs?: number
-  /** Maximum jitter (ms) for non-author fallback couriers (default 4000). */
-  readonly maxJitterMs?: number
-  /** Whether to automatically prune delivered rows via `ackOutbox` once final (default true). */
-  readonly ack?: boolean
-}
-
 export interface OutboxScheduleInfo {
   /** At least one pending row was authored by this device (author-first 0 ms fast path). */
   readonly ownDue: boolean
@@ -28,22 +19,18 @@ export interface OutboxScheduleInfo {
   readonly ackCount: number
 }
 
-/** Deterministic per-(device, row) jitter in `[minMs, maxMs]` to prevent multi-member stampedes. */
-export function courierJitterMs(deviceId: string, rowId: string, minMs = 1_000, maxMs = 4_000): number {
-  if (maxMs <= minMs) return minMs
+/** How long this device leaves another's row to its author, 1 to 4 s: for each device and row another time, so that not all deliver it at once. */
+function courierJitterMs(deviceId: string, rowId: string): number {
   const h = blake3Sync(utf8(`${deviceId}\0${rowId}`))
   const v = ((h[0]! << 8) | h[1]!) / 65_535
-  return Math.round(minMs + v * (maxMs - minMs))
+  return Math.round(1_000 + v * 3_000)
 }
 
 /**
  * O(1)-idle check for pending intra-log outbox deliveries and lazy acks.
  * When every settled domain has an empty `out` map, allocates nothing and returns all-idle.
  */
-export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCourierOptions = {}): OutboxScheduleInfo {
-  const minMs = options.minJitterMs ?? 1_000
-  const maxMs = options.maxJitterMs ?? 4_000
-  const wantAck = options.ack !== false
+export function hasPendingOutbox(app: LogApplicationSession): OutboxScheduleInfo {
   let ownDue = false
   let otherDelayMs: number | null = null
   let ackDue = false
@@ -64,14 +51,13 @@ export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCour
       if (app.session.peerDomain(target.domain) === undefined) continue
       const targetEngine = app.session.getEngine(target.domain)
       const targetMarks = targetEngine.onceMarks()
-      const targetSettled = wantAck ? app.session.settledEngine(target.domain) : undefined
-      const settledMarks = targetSettled?.onceMarks()
+      const settledMarks = app.session.settledEngine(target.domain)?.onceMarks()
 
       for (const row of rowsById.values()) {
         const mNames = app.session.outboxOnceMarkNames(sourceDomain, receiverKey, row, target.topic)
         const deliveredMark = mNames.find(m => targetMarks.peek(m) !== null)
         if (deliveredMark !== undefined) {
-          if (wantAck && settledMarks?.peek(deliveredMark) != null) {
+          if (settledMarks?.peek(deliveredMark) != null) {
             ackDue = true
             ackCount++
           }
@@ -81,7 +67,7 @@ export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCour
         if (row.author === app.id) {
           ownDue = true
         } else {
-          const d = courierJitterMs(app.id, row.id, minMs, maxMs)
+          const d = courierJitterMs(app.id, row.id)
           if (otherDelayMs === null || d < otherDelayMs) otherDelayMs = d
         }
       }

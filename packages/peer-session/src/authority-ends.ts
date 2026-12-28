@@ -4,7 +4,8 @@
  * (docs/AUTHORITY_MODEL.md §2.14). Everything here comes from the registers, so it is the same on every device.
  */
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
-import { ANYONE, cohortsOf, cohortUntil, domainOf, isSomebody, NEVER, NOT_HELD, PAGE, rightUntil, SIGNED_IN, subjectKind, topicTarget } from '@chronolog/authority'
+import { ANYONE, isSomebody, NEVER, NOT_HELD, PAGE, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget } from '@chronolog/authority'
+import { cohortsOf, cohortUntil, rightUntil } from './authority-rights.js'
 import { authorityStateOf, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
 
 /** How long an end may wait for others, so that one vote closes past them all: as long can somebody still date back. */
@@ -27,7 +28,7 @@ export function endsIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, doma
   const state = authorityStateOf(genesis, regs), whole = domain === AUTHORITY_DOMAIN
   // Of the authority all that any domain has: none is final past it
   const targets = new Set(whole ? [PAGE, ...regs.domainPrivacy.keys()].map(at => (at === PAGE ? PAGE : topicTarget(at))) : [topicTarget(domain)])
-  for (const target of [...[...regs.grants.values()].map(g => g.target), ...regs.cuts]) if (whole || domainOf(state, target) === domain) targets.add(target)
+  for (const target of [...[...regs.grants.values()].map(g => g.target), ...regs.cuts]) if (whole || (targetKind(target) === 'topic' && regs.domainOf(targetName(target)) === domain)) targets.add(target)
   // Whoever only reads writes nothing
   const caps = [...new Set([...regs.roleDefs.values()].flatMap(r => r.caps))].filter(cap => cap !== 'read')
   const asked = [...targets].flatMap(target => caps.map(cap => [cap, target] as const))

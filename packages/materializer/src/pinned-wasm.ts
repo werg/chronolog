@@ -7,7 +7,7 @@
  * (`instrumentWasmModule`): fuel metering on every block, NaN canonicalization, a call-depth budget,
  * and linear memory clamped to `memoryMaxBytes`. `forbidFloats` refuses float types and
  * instructions outright. A module that imports anything is refused: a pinned program sees only its
- * input bytes, so its answer is a function of them alone. Each call runs in a fresh instance, so no
+ * input bytes, so its answer is a function of them alone. (Batch programs have `words`, and a runner of their own.) Each call runs in a fresh instance, so no
  * state survives from one call to the next and every replica computes the same answer.
  *
  * ## ABI
@@ -35,6 +35,7 @@ import {
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_GROW_REFUSED_GLOBAL_EXPORT,
 } from './wasm-reader.js'
+import type { WasmInstrumentationOptions } from './wasm-instrumentation.js'
 
 /** What one kind of pinned program is for: counted separately. */
 export type PinnedWasmKind = 'hook' | 'verifier'
@@ -76,6 +77,8 @@ export interface PinnedWasmOptions {
   readonly exports: readonly string[]
   /** Refuse float types and instructions. */
   readonly forbidFloats?: boolean
+  /** It asks the host by these words, and its instances begin each call anew (`WasmInstrumentationOptions.words`). Always the same object for the same words. */
+  readonly words?: NonNullable<WasmInstrumentationOptions['words']>
 }
 
 /** A compiled pinned program. */
@@ -101,13 +104,13 @@ export type PinnedWasmOutcome =
 const COMPILED = new Map<string, PinnedWasm>()
 const MAX_COMPILED = 64
 
-const PINNED_WASM_OPTIONS = optionKeys<PinnedWasmOptions>()(['memoryMaxBytes', 'exports', 'forbidFloats'])
+const PINNED_WASM_OPTIONS = optionKeys<PinnedWasmOptions>()(['memoryMaxBytes', 'exports', 'forbidFloats', 'words'])
 const PINNED_WASM_CALL_OPTIONS = optionKeys<PinnedWasmCallOptions>()(['kind', 'maxInstructions', 'result', 'maxOutputBytes'])
 
 /** The cache key of a compile: refuses an options key it does not know, which would key a default (`forbidFloat`). */
 export const pinnedKey = (ref: string, options: PinnedWasmOptions, where: string): string => {
   assertKnownOptions(options, PINNED_WASM_OPTIONS, where)
-  return `${ref}|${options.memoryMaxBytes}|${options.forbidFloats === true ? 'nofloat' : 'float'}|${[...options.exports].sort().join(',')}`
+  return `${ref}|${options.memoryMaxBytes}|${options.forbidFloats === true ? 'nofloat' : 'float'}|${options.words === undefined ? '' : options.words.module}|${[...options.exports].sort().join(',')}`
 }
 
 /** The engine failed at a module that is valid and within every limit: this device's failure, never the module's. */
@@ -115,7 +118,7 @@ export const compileFault = (ref: string, cause: unknown): HostFaultError => new
 
 /** Check a compiled module against the profile, count the load and cache it. */
 export function admitPinned(key: string, ref: string, module: WebAssembly.Module, options: PinnedWasmOptions): PinnedWasm {
-  if (WebAssembly.Module.imports(module).length > 0) throw new PinnedWasmRejectedError(ref, 'a pinned program imports nothing')
+  if (options.words === undefined && WebAssembly.Module.imports(module).length > 0) throw new PinnedWasmRejectedError(ref, 'a pinned program imports nothing')
   const exported = new Map(WebAssembly.Module.exports(module).map(e => [e.name, e.kind]))
   if (exported.get('memory') !== 'memory') throw new PinnedWasmRejectedError(ref, 'missing memory export')
   for (const name of ['alloc', ...options.exports]) {

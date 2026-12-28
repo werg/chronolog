@@ -89,9 +89,6 @@ export function takeRun(bytes: Uint8Array): HandedRun | null {
   return at === bytes.length ? { leaves, ...namesOf(leaves), open } : null
 }
 
-/** What a proof of a run shows: its name. If the run could take other proofs for shown, then the image by which it did follows, since no program knows its own. */
-export const runJournal = (run: Uint8Array, by?: Uint8Array): Uint8Array => by === undefined || by.every(byte => byte === 0) ? run : concat([run, by])
-
 /** The fields that are opened, if they are those of `run`. Null: something here isn't. */
 export function openRun(run: Uint8Array, leaves: readonly Uint8Array[], open: Readonly<Partial<Record<RunField, OpenField>>>): Partial<Record<RunField, Uint8Array>> | null {
   if (leaves.length !== 16 || leaves.some(leaf => leaf.length !== 32) || !same(namesOf(leaves).run, run)) return null
@@ -110,8 +107,8 @@ function text(value: string): Uint8Array {
 }
 /** `args`, as a program gets them. */
 export const runArgs = (args: readonly string[]): Uint8Array => concat(args.map(text))
-/** `environment`: the time, then the id that random numbers come from, the folder, and each variable, all with a zero after them. The names are in the order of their bytes. */
-export function runEnvironment(timeMs: number, id: string, folder: string, variables: Readonly<Record<string, string>>): Uint8Array {
+/** `environment`: the time, then the id that random numbers come from, and each variable, all with a zero after them. The names are in the order of their bytes. */
+export function runEnvironment(timeMs: number, id: string, variables: Readonly<Record<string, string>>): Uint8Array {
   const sorted = Object.entries(variables).map(([name, value]) => {
     if (name.includes('=')) throw new CanonicalError('INVALID_RUN', 'A variable has no = in its name')
     return { name: utf8(name), all: text(`${name}=${value}`) }
@@ -119,7 +116,7 @@ export function runEnvironment(timeMs: number, id: string, folder: string, varia
     const at = a.name.findIndex((byte, i) => byte !== b.name[i])
     return at < 0 ? a.name.length - b.name.length : a.name[at]! - (b.name[at] ?? -1)
   })
-  return concat([u64(timeMs), text(id), text(folder), ...sorted.map(v => v.all)])
+  return concat([u64(timeMs), text(id), ...sorted.map(v => v.all)])
 }
 export const runLimits = (fuel: number, memoryBytes: number): Uint8Array => u64(fuel, memoryBytes)
 /** `fuel`: all that a run took, and how much of that was for its instructions. The latter is zero for a run that did not exit. */

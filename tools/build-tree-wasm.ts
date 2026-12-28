@@ -11,6 +11,7 @@ import console from 'node:console'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { builtHere, NOT_TO_COMMIT } from './lib/built-on.ts'
+import { lockedFor } from './lib/crate-lock.ts'
 import { packedMatches, packedSource } from './lib/packed-wasm.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -25,7 +26,8 @@ const MODULES = [
     args: [] as readonly string[],
     exports: [
       ...READ, 'build', 'edit', 'covered', 'record', 'recorded', 'key_of', 'keys_at', 'written_with', 'keys_of_edit', 'keys_hash', 'holds', 'seats', 'show_seat',
-      ...['new', 'free', 'open', 'release', 'keep', 'load', 'place', 'build', 'edit', 'whole', 'keys', 'proof', 'write'].map(name => `nodes_${name}`),
+      'whole_value',
+      ...['new', 'free', 'open', 'release', 'keep', 'load', 'place', 'build', 'edit', 'edit_with', 'told', 'whole', 'keys', 'list', 'differ', 'proof', 'write', 'write_after'].map(name => `nodes_${name}`),
     ],
   },
   { name: 'tree-check', args: ['--no-default-features'] as readonly string[], exports: [...READ] },
@@ -33,7 +35,7 @@ const MODULES = [
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
 
 async function sourceDigest(): Promise<{ readonly files: string[]; readonly sha256: string }> {
-  const files = ['Cargo.toml', 'Cargo.lock']
+  const files = ['Cargo.toml']
   for (const crate of ['tree', 'tree-wasm']) {
     const entries = await readdir(join(core, crate, 'src'), { recursive: true })
     files.push(`${crate}/Cargo.toml`, ...entries.filter(f => f.endsWith('.rs')).map(f => `${crate}/src/${f.replaceAll('\\', '/')}`))
@@ -41,6 +43,7 @@ async function sourceDigest(): Promise<{ readonly files: string[]; readonly sha2
   files.sort()
   const h = createHash('sha256').update(FLAGS)
   for (const f of files) h.update(`${f}\0`).update((await readFile(join(core, f), 'utf8')).replaceAll('\r\n', '\n')).update('\0')
+  h.update(lockedFor(await readFile(join(core, 'Cargo.lock'), 'utf8'), ['chronolog-tree-wasm']))
   h.update((await readFile(join(root, 'rust-toolchain.toml'), 'utf8')).replaceAll('\r\n', '\n'))
   return { files: files.map(f => `rust/core/${f}`), sha256: h.digest('hex') }
 }

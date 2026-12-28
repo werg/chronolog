@@ -10,10 +10,10 @@ import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS
 function program(body: string): Uint8Array {
   const module = binaryen.parseText(`(module
     (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
-    (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+    (import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
     (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
     (import "wasi_ext" "proc_kill" (func $kill (param i32 i32) (result i32)))
-    (import "wasi_ext" "sig_catch" (func $catch (param i32 i32) (result i32)))
+    (import "wasi_ext" "sig_catch" (func $catch (param i32 i32 i32 i32) (result i32)))
     (import "wasi_ext" "sig_next" (func $next (param i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
@@ -34,7 +34,7 @@ function program(body: string): Uint8Array {
       (i32.load (i32.const 32)))
     ;; A read of a pipe that nobody else writes to: it waits for ever
     (func $stuck
-      (drop (call $pipe (i32.const 40)))
+      (drop (call $pipe (i32.const 40) (i32.const 0)))
       (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
       (drop (call $read (i32.load (i32.const 40)) (i32.const 0) (i32.const 1) (i32.const 8))))
     (func $spin (loop $l (drop (call $yield)) (br $l)))
@@ -94,7 +94,7 @@ it('lets what ends nothing by default pass, and keeps what a process takes itsel
   // SIGCHLD to a child that then exits 3
   expect((await run(`${child('(drop (call $yield))')} ${kill(PID, 17)} (call $wait ${PID})`)).stdout).toBe('00 00 03 ')
   // It takes SIGTERM (bit 14): sent twice it is there once, and SIGKILL ends it all the same
-  const takes = `(drop (call $catch (i32.const 16640) (i32.const 0))) (drop (call $yield))
+  const takes = `(drop (call $catch (i32.const 16640) (i32.const 0) (i32.const 0) (i32.const 0))) (drop (call $yield))
     (drop (call $next (i32.const 44))) (call $num (i32.load (i32.const 44)))
     (drop (call $next (i32.const 44))) (call $num (i32.load (i32.const 44)))`
   expect((await run(`${child(takes)} ${kill(PID, 15)} ${kill(PID, 15)} (call $wait ${PID})`)).stdout).toBe('00 00 15 00 00 03 ')
@@ -107,7 +107,7 @@ it('ends a process that signals itself, as a death by that signal', async () => 
 })
 
 it('has neither without the profile', async () => {
-  expect((await run(`${kill('(i32.const 1)', 15)} (call $num (call $catch (i32.const 0) (i32.const 0)))`, false)).stdout).toBe('52 52 ')
+  expect((await run(`${kill('(i32.const 1)', 15)} (call $num (call $catch (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))`, false)).stdout).toBe('52 52 ')
 })
 
 it('lets a time limit run out while another process computes, after the work of that much time', async () => {
@@ -142,8 +142,8 @@ it('lets a time limit run out at once where all that are beside it wait', async 
 })
 
 /** The child takes SIGTERM itself and says so through the pipe at 16, then `does`. */
-const handles = (does: string) => `(drop (call $pipe (i32.const 16))) (drop (call $pipe (i32.const 24)))
-  ${child(`(drop (call $catch (i32.const 16384) (i32.const 0)))
+const handles = (does: string) => `(drop (call $pipe (i32.const 16) (i32.const 0))) (drop (call $pipe (i32.const 24) (i32.const 0)))
+  ${child(`(drop (call $catch (i32.const 16384) (i32.const 0) (i32.const 0) (i32.const 0)))
     (drop (call $close (i32.load (i32.const 28))))
     (i32.store (i32.const 0) (i32.const 512)) (i32.store (i32.const 4) (i32.const 1))
     (drop (call $write (i32.load (i32.const 20)) (i32.const 0) (i32.const 1) (i32.const 8)))
@@ -196,8 +196,8 @@ it('waits for any child, the one that ended first before the others', async () =
 it('sends a parent that takes SIGCHLD the end of a child, which ends another wait but not the one for that child', async () => {
   const taken = '(drop (call $next (i32.const 44))) (call $num (i32.load (i32.const 44)))'
   const body = (mask: number) => `
-    (drop (call $catch (i32.const ${mask}) (i32.const 0)))
-    (drop (call $pipe (i32.const 40)))
+    (drop (call $catch (i32.const ${mask}) (i32.const 0) (i32.const 0) (i32.const 0)))
+    (drop (call $pipe (i32.const 40) (i32.const 0)))
     (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
     ${child('')}
     ;; It holds both ends of this pipe, so that nothing but the signal ends the read
@@ -206,14 +206,14 @@ it('sends a parent that takes SIGCHLD the end of a child, which ends another wai
     (call $wait ${PID})`
   expect((await run(body(1 << 16))).stdout).toBe('06 17 00 03 ')
   // In waitpid it hears of the child first, and has the signal then
-  expect((await run(`(drop (call $catch (i32.const ${1 << 16}) (i32.const 0))) ${child('')} (call $wait ${PID}) ${taken} ${taken}`)).stdout).toBe('00 03 17 00 ')
+  expect((await run(`(drop (call $catch (i32.const ${1 << 16}) (i32.const 0) (i32.const 0) (i32.const 0))) ${child('')} (call $wait ${PID}) ${taken} ${taken}`)).stdout).toBe('00 03 17 00 ')
   // One that does not take it hears nothing: the read is a deadlock
   expect(await run(body(0))).toEqual({ rejected: 'wasi:deadlock' })
 })
 
-/** The program of the process proofs (`proofs/wasi/fixtures/posix-v1/groups.wat`), which says what each number is. */
+/** The program of the process proofs (`proofs/system/fixtures/posix-v1/groups.wat`), which says what each number is. */
 const GROUPS = '01 01 02 01 02 01 71 63 28 71 59 59 00 71 00 15 00 15 71 10 10 05 05 71 09 63 00 15 15 71 '
 it('keeps process groups and sessions, and gives a signal to a whole group', async () => {
-  const groups = new Uint8Array(await readFile(new URL('../../../proofs/wasi/fixtures/posix-v1/groups.wasm', import.meta.url)))
+  const groups = new Uint8Array(await readFile(new URL('../../../proofs/system/fixtures/posix-v1/groups.wasm', import.meta.url)))
   expect(await run(groups)).toMatchObject({ stdout: GROUPS, signal: 15, exitCode: 143 })
 })

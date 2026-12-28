@@ -53,6 +53,10 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly intent?: string
   readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
   /**
+   * What the topics above this one say to the write, the highest first: those whose program has `config.phases` with `admit` in it and gave something (`given` in its result).
+   */
+  readonly above?: readonly { readonly topic: string; readonly given: ReducerJsonValue }[]
+  /**
    * Rows of other logs that the write shows (docs/SHOWN.md), checked before the command runs: each `root` is what `by` says, and the rows stand under it. `of` is the
    * name of a source of this domain, `[log, domain]` for one that introduced itself, or null: then `by` is null too, and only `root` says what it is.
    * Bytes are lowercase hex. A row that is `taken` was taken by nobody before.
@@ -135,6 +139,8 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   }
   /** Check whether `actor` (defaults to `tx.author`) holds a capability in the log's authority grants. */
   can(capability: ReducerCapability, actor?: string): boolean
+  /** Check whether `program` is shown (and unconvicted) to keep `law` in the log's authority (`AuthorityRegisters.shown`). */
+  lawShown(program: string, law: string): { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null
   /** Immediately reject the current operation with a deterministic machine code. */
   reject(code: string, detail?: string): never
   /** Look up the last accepted operation ID that mutated `topic`. */

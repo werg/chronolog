@@ -4,31 +4,34 @@ import { exactNames, needsBindingSync, syncBinding } from './binding-sync.js'
 import { domainLabel, settingsOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
-import { assertKnownOptions, bytesToHex, optionKeys, ROOT_TOPIC, setOwn, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, ROOT_TOPIC, setOwn, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import {
   reconstructCleanForkDb,
   type CleanForkReconstructionResult,
-} from '@chronolog/derivations'
+} from '@chronolog/derivations/clean-fork'
 import {
   encodeKernelCbor,
   FoldInterruptedError,
+  TopicPageMiss,
   type FoldRow,
-  type AuthorityOracle,
+  type LogRules,
   type CommandOutcomeRecord,
   type DomainFoldEngine,
   type DomainFoldState,
   type DomainProgram,
+  type DomainRows,
   type EntryStatement,
   type LogEntry,
 } from '@chronolog/kernel'
 import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
 import { opensWrites, type AuthorityAssertion, type BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
-import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
 import { forkBaseTailDigest, type LogBranchExportCasOptions, type LogBranchExportedCasNode, type SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
+import { domainCut } from './log-session-states.js'
 import type { DerivationAnswer, MissingContent } from '@chronolog/materializer/derivation-table'
 import type { ProgramBuilds } from '@chronolog/materializer'
 import type {
@@ -36,9 +39,11 @@ import type {
   DomainLogGenesis,
   LogSettings,
   CandidateState,
+  CommandSimulation,
   CandidateOptions,
   CandidateSimulationOptions,
   DomainCandidate,
+  StateSnapshot,
   LogSessionOptions,
   SessionForkOptions,
   SessionForkResult,
@@ -50,6 +55,7 @@ import { haveKeys, openOwn, refusePrivate } from './log-session-authoring.js'
 import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
+import type { DomainWithDrafts, DraftSays } from './log-drafts.js'
 import type { BlobAsked } from './process-prefetch.js'
 
 export interface LogSessionBranchesAccess {
@@ -66,6 +72,9 @@ export interface LogSessionBranchesAccess {
   readonly keyOf: LogSession['keyOf']
   readonly wantKeys: LogSession['wantKeys']
   queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs?: ModulePrograms | null): Promise<unknown>
+  readonly captureSnapshot: LogSession['captureSnapshot']
+  readonly queryAtSnapshot: LogSession['queryAtSnapshot']
+  commitmentParts(engines: ReadonlyMap<string, DomainFoldEngine>): Pick<StateSnapshot, 'authorityRoot' | 'bindingsRoot' | 'stateRoot'>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
   readonly identity: LogSession['identity']
@@ -79,10 +88,9 @@ export interface LogSessionBranchesAccess {
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   /** Writes this device prepares that an abort may stop, by id. */
   readonly abortable: Map<string, AbortSignal>
-  suppressPendingAttestations: number
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
   foldRows(engine: DomainFoldEngine, domain: string, rows: readonly { readonly id: string; readonly entry: LogEntry; readonly t: number }[]): Promise<readonly CommandOutcomeRecord[]>
-  makeAuthorityOracle(): AuthorityOracle
+  trialOf(domain: string, entry: LogEntry): FoldRow
   ensureDerivations(): Promise<void>
   readonly deriveOptions: NonNullable<LogSessionOptions['modules']>['derive']
   readonly derivations: DerivationModule | null
@@ -128,20 +136,20 @@ export interface LogSessionBranchesAccess {
  * says and what it is written on: the same write simulated and then applied is the same entry, and finds the same runs.
  */
 async function isolatedEntry(session: LogSessionBranchesAccess, spec: DomainRecord, engine: DomainFoldEngine, parts: Parameters<SessionBranchEngine['apply']>[0], options: CandidateSimulationOptions) {
-  const at = options.authorTimeMs ?? session.now()
+  const at = options.authorTimeMs ?? session.now(), by = options.by?.id ?? session.identity.id
   const draft = {
-    at, commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input })), notes: session.guestCredentialNotes(spec),
+    at, commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input })), notes: options.by?.notes ?? session.guestCredentialNotes(spec),
     expects: options.expects ?? [], content: [...options.content ?? []].sort(), family: options.family ?? null, shown: options.shown?.rows ?? [],
     // What it would do once its author agreed
     approved: true,
   }
   const key: Uint8Array = sha256Sync(encodeKernelCbor([spec.domain, draft, options.request ?? null, parts.map(p => engine.getTopicLastOp(p.topic))]))
-  const said = { ...draft, request: options.request ?? { id: bytesToHex(key) } }, { entry } = openOwn(session, spec.domain, said, key)
+  const said = { ...draft, request: options.request ?? { id: bytesToHex(key) } }, { entry } = openOwn(session, spec.domain, said, key, by)
   // Whose signatures its commands carry, as `stageAuthored` names them and has their keys: a batch program refuses an entry that leaves one out
-  const signers = engine.signersOf(entry).filter(id => bytesToHex(id) !== session.identity.id)
+  const signers = engine.signersOf(entry).filter(id => bytesToHex(id) !== by)
   if (signers.length === 0) return { entry, key: bytesToHex(key) }
   await haveKeys(session, signers)
-  return { entry: openOwn(session, spec.domain, { ...said, signers }, key).entry, key: bytesToHex(key) }
+  return { entry: openOwn(session, spec.domain, { ...said, signers }, key, by).entry, key: bytesToHex(key) }
 }
 
 /** Candidates and local branches both fold one isolated entry. Only
@@ -152,7 +160,8 @@ async function foldIsolated(
   engine: DomainFoldEngine,
   parts: Parameters<SessionBranchEngine['apply']>[0],
   options: CandidateSimulationOptions,
-  policy: { readonly authority: AuthorityOracle; readonly scratch?: FoldScratch },
+  /** `rules`: what else holds where it is tried. */
+  policy: { readonly rules?: (rules: LogRules) => LogRules; readonly scratch?: FoldScratch } = {},
 ) {
   const { signal } = options, { scratch } = policy
   signal?.throwIfAborted()
@@ -162,9 +171,8 @@ async function foldIsolated(
   if (isPublic && scratch === undefined) await refusePrivate(session.claimed, declaredContent(entry, 'public'))
   await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
-  if (!scratch) session.suppressPendingAttestations++
   try {
-    const outcomes = await session.fold(engine, [{ entry, authorityPosition: Number.MAX_SAFE_INTEGER, authority: policy.authority, applies: true }], undefined, scratch)
+    const row = session.trialOf(spec.domain, entry), outcomes = await session.fold(engine, [{ ...row, rules: policy.rules?.(row.rules) ?? row.rules, applies: true }], undefined, scratch)
     signal?.throwIfAborted()
     // Each with what its command answered (`CommandOutcomeRecord.result`) and sent to other topics
     return { factId, outcomes: outcomes.map(o => ({ ...engine.getOutcome(o.factId, o.index) ?? o, ...(o.applies === undefined ? {} : { applies: o.applies }) })), key }
@@ -173,7 +181,6 @@ async function foldIsolated(
     throw error
   } finally {
     if (signal && session.abortable.get(factId) === signal) session.abortable.delete(factId)
-    if (!scratch) session.suppressPendingAttestations--
   }
 }
 
@@ -196,12 +203,14 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
   for (const [topic, p] of overrides) {
     if (session.domainOf(topic) !== domain || !session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
     if (session.modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
+    // Under the interpreter that the topic has, or that it would get now
+    const registers = session.authorityView?.latest().registers, bound = registers?.bindingOf(topic)
+    const { interpreter, interpreterRef } = bound === undefined || bound.interpreterRef === BATCH_INTERPRETER_REF
+      ? { interpreter: DEFAULT_INTERPRETER, interpreterRef: registers?.registry.get(DEFAULT_INTERPRETER)?.at(-1)?.ref ?? session.genesis.interpreter } : bound
     const binding: BindRegister = {
       topics: [topic], domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
       ...(p.config !== undefined ? { config: p.config } : {}),
-      // A candidate runs under this client's own runtime
-      interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF,
-      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0, boundMs: [0], sinceMs: 0,
+      interpreter, interpreterRef, programHash: bindingProgramHash({ ...p, interpreterRef }), revision: 0, boundMs: [0], sinceMs: 0,
     }
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)
@@ -224,10 +233,16 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
       const guest = domainLabel(spec) === 'public' && !session.mayWriteIn(spec.domain) &&
         session.authorityView !== null && opensWrites(session.authorityView.latest().registers)
       const engine = base.clone()
-      const { factId, outcomes } = await foldIsolated(session, spec, engine, parts, guest ? { ...options, family: null } : options, { authority: session.makeAuthorityOracle() })
-      return { ...view(engine), factId, outcomes }
+      const { factId, outcomes } = await foldIsolated(session, spec, engine, parts, guest ? { ...options, family: null } : options)
+      return { ...view(engine), factId, outcomes, onlyRead: outcomes.length === parts.length && outcomes.every(o => o.status === 'accepted' && !o.applies?.length) && !changes(base.rows(), engine.rows()) }
     },
   }
+}
+
+/** Whether a command did more than answer: what it answered and that somebody asked is no change (`keep` and `result` of a program). */
+function changes(before: DomainRows, after: DomainRows): boolean {
+  return [after.states.changedSince(before.states), after.programs.changedSince(before.programs), after.own.changedSince(before.own), after.deadlines.changedSince(before.deadlines),
+    after.out.changedSince(before.out)].some(names => names.next().done !== true)
 }
 
 export interface SessionOpenBranchOptions {
@@ -373,28 +388,25 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     readonly outcomes: readonly CommandOutcomeRecord[]
     readonly next: DomainFoldEngine
   } | null = null
-  const statesOf = (engine: DomainFoldEngine, parts: readonly { readonly topic: string }[]): Record<string, unknown> => {
-    const states = engine.topicStates(true)
-    return Object.fromEntries(parts.map(p => [p.topic, states.get(p.topic)]))
-  }
   const foldOn = async (
     engine: DomainFoldEngine,
     parts: Parameters<SessionBranchEngine['apply']>[0],
     options: Parameters<SessionBranchEngine['apply']>[1],
   ) => {
     if (!parts.length) throw new SessionError('BRANCH_EMPTY')
-    const base = session.makeAuthorityOracle()
-    const authority: AuthorityOracle = !guestElevate ? base : {
-      ...base,
-      // Local writes are admitted as guests without granting any ctx.can capability. Existing
-      // membership and role checks and program policy still apply. Include
-      // instance-template children (e.g. proc-tree/<pid>) so
-      // private persisted branches can spawn processes on read-only logs.
-      guest: (request, topic, position, timeMs) => base.guest?.(request, topic, position, timeMs) ??
-        (engine.getBinding(topic) !== undefined || engine.instanceTemplate(topic) !== undefined
-          ? { account: base.account?.(session.identity.id, position) ?? null }
-          : undefined),
-    }
+    // Local writes are admitted as guests without granting any ctx.can capability. Existing
+    // membership and role checks and program policy still apply. Include
+    // instance-template children (e.g. proc-tree/<pid>) so
+    // private persisted branches can spawn processes on read-only logs.
+    const elevated = (rules: LogRules): LogRules => ({
+      ...rules,
+      admit: (entry, topic) => {
+        const standing = rules.admit(entry, topic)
+        if (standing?.guest !== undefined || standing?.joins !== undefined || (engine.getBinding(topic) === undefined && engine.instanceTemplate(topic) === undefined)) return standing
+        const account = rules.person(entry)
+        return { ...standing, ...(account === null ? {} : { account }), guest: { account } }
+      },
+    })
     // Branch commands are always for this log alone. A caller cannot name a
     // family or a request of the parent through a branch submission.
     const { authorTimeMs, expects, content, signal } = options ?? {}
@@ -404,10 +416,13 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       ...(content !== undefined && { content }),
       ...(signal !== undefined && { signal }),
     }, {
-      authority,
+      ...(guestElevate && { rules: elevated }),
       ...(overlayPrograms && { scratch: { cas: overlayPrograms.options.cas, signal: abort.signal } }),
     })
   }
+  /** Whether something of it is to stay: a write that may only read leaves nothing if it did. */
+  const keeps = (before: DomainFoldEngine, after: DomainFoldEngine, outcomes: readonly CommandOutcomeRecord[], options: Parameters<SessionBranchEngine['apply']>[1]) =>
+    options?.mayOnlyRead !== true || outcomes.some(o => o.applies?.length) || changes(before.rows(), after.rows())
   const advance = (
     head: () => DomainFoldEngine,
     commit: ((next: DomainFoldEngine) => void) | null,
@@ -424,10 +439,11 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       })
       // Another apply may have used it up, or moved the head, meanwhile
       if (lastSimulation?.key === key && lastSimulation.base === head()) {
-        const hit = lastSimulation
+        const hit = lastSimulation, topicStates = await namedStates(hit.next, options.states)
         lastSimulation = null
-        commit?.(hit.next)
-        return { factId: hit.factId, accepted: true, outcomes: hit.outcomes, topicStates: statesOf(head(), parts) }
+        const stored = keeps(hit.base, hit.next, hit.outcomes, options)
+        if (stored) commit?.(hit.next)
+        return { factId: hit.factId, accepted: true, stored, outcomes: hit.outcomes, topicStates }
       }
     }
     if (use === 'apply') lastSimulation = null
@@ -435,35 +451,52 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     const { factId, outcomes, key } = await foldOn(next, parts, options)
     abort.signal.throwIfAborted()
     const accepted = outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
+    // A one-shot simulation reports the attempted state. A persistent
+    // cursor reports its last accepted state on rejection.
+    const topicStates = await namedStates(accepted || commit === null ? next : baseEngine, options?.states)
+    const stored = accepted && commit !== null && keeps(baseEngine, next, outcomes, options)
     if (accepted) {
-      commit?.(next)
+      if (stored) commit(next)
       if (use === 'simulate' && cachePreview && head() === baseEngine) {
         lastSimulation = { base: baseEngine, key, factId, outcomes, next }
       }
     }
-    // A one-shot simulation reports the attempted state. A persistent
-    // cursor reports its last accepted state on rejection.
-    return { factId, accepted, outcomes, topicStates: statesOf(commit ? head() : next, parts) }
+    return { factId, accepted, stored, outcomes, topicStates }
   }
+  /** A read that may need content of the log which neither it nor the branch has here: that goes into the overlay. */
+  const reading = async (read: () => Promise<unknown>): Promise<unknown> => {
+    const programs = overlayPrograms, tried = new Set<string>()
+    for (;;) {
+      abort.signal.throwIfAborted()
+      try {
+        const value = await read()
+        abort.signal.throwIfAborted()
+        return value
+      } catch (err) {
+        if (programs === null || !(err instanceof Error) || !('code' in err) || err.code !== 'MISSING_DEPENDENCY' ||
+            !('hash' in err) || typeof err.hash !== 'string' || tried.has(err.hash)) throw err
+        tried.add(err.hash)
+        if (await fetchOverlay([err.hash]) === 0) throw err
+      }
+    }
+  }
+  const casHere = () => (overlayPrograms ?? session.modulePrograms)?.options.cas
   return {
     domain,
+    get cas() { return casHere() },
     topicState: topic => active().getTopicState(topic),
-    query: async (topic, input) => {
-      const engine = active()
-      const programs = overlayPrograms
-      const tried = new Set<string>()
-      for (;;) {
-        try {
-          const value = await session.queryEngine(engine, topic, input, programs ?? undefined)
-          abort.signal.throwIfAborted()
-          return value
-        } catch (err) {
-          if (programs === null || !(err instanceof Error) || !('code' in err) || err.code !== 'MISSING_DEPENDENCY' ||
-              !('hash' in err) || typeof err.hash !== 'string' || tried.has(err.hash)) throw err
-          tried.add(err.hash)
-          if (await fetchOverlay([err.hash]) === 0) throw err
-        }
-      }
+    query: (topic, input) => {
+      const engine = active(), programs = overlayPrograms
+      return reading(() => session.queryEngine(engine, topic, input, programs ?? undefined))
+    },
+    view: () => {
+      // A write puts another engine in its place, so this one stays as it is
+      const engine = active(), programs = overlayPrograms ?? session.modulePrograms, cas = casHere()
+      if (cas === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
+      const cut = domainCut(session.claimed.states, engine, hash => programs?.get(hash, domain)), now = session.captureSnapshot()
+      const snapshot: StateSnapshot = { ...now, ...session.commitmentParts(new Map([[domain, engine]])), domains: new Map([[domain, cut]]) }
+      const beside: StateSnapshot = { ...snapshot, domains: new Map([...now.domains, [domain, cut]]) }
+      return { snapshot, cas, query: (topic, input) => reading(() => session.queryAtSnapshot(beside, topic, input)) }
     },
     openPreview: () => {
       let head = active()
@@ -493,6 +526,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       const parentCas = session.modulePrograms?.options.cas
       const branchOverlay = overlayPrograms?.options.cas.overlayStore
       if (parentCas === undefined || branchOverlay == null) return 0
+      await overlayPrograms!.options.cas.assertStored()
       return parentCas.promoteOverlay(branchOverlay)
     },
     clearOverlay: async (): Promise<void> => {
@@ -560,21 +594,61 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
 /**
  * What a write would do, without making it: an entry is made as `authorCommand` makes it and
  * folded into a candidate of the domain at this device's local cut (`openCandidate`), never
- * stored, sent or shown to the live engine. Returns each part's outcome and the touched topics'
- * state after it.
+ * stored, sent or shown to the live engine. Returns each part's outcome and the states after it of
+ * the topics in `states`.
  */
 export async function simulateCommand(session: LogSessionBranchesAccess, params: CandidateSimulationOptions & {
   /** Reject (`fact-unfinished`) rather than answer where the command rests on an entry not folded yet. */
   readonly trial?: boolean
+  readonly states?: readonly string[]
   readonly domain: string
   readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
-}): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
-  const { domain, parts, trial, ...options } = params
+}): Promise<CommandSimulation> {
+  const { domain, parts, trial, states, ...options } = params
   const candidate = await openCandidate(session, domain, { trial: trial === true })
   const run = await candidate.simulate(parts, options)
-  const topicStates: Record<string, unknown> = {}
-  for (const topic of new Set(params.parts.map(p => p.topic))) setOwn(topicStates, topic, run.topicState(topic))
-  return { outcomes: run.outcomes, topicStates }
+  return { outcomes: run.outcomes, topicStates: await namedStates({ getTopicState: topic => run.topicState(topic) }, states), onlyRead: run.onlyRead }
+}
+
+/** `domain` as this device has it, with `drafts` on it, each as the entry of its author. What one of them is refused for leaves the others as they are. */
+export async function withDrafts(session: LogSessionBranchesAccess, domain: string, drafts: readonly { readonly by: PrincipalId; readonly says: DraftSays }[], trial: boolean): Promise<DomainWithDrafts> {
+  const spec = session.domainSpecs.get(domain)
+  if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+  const live = session.engines.get(domain)!, family = drafts.some(d => d.says.family) ? (await session.familyRootIfCopy()).familyRootLogId ?? session.logId : null
+  let engine = trial ? live.trial() : live.ahead.clone()
+  await session.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+  const refused: (string | null)[] = []
+  for (const { by, says } of drafts) {
+    const next = engine.clone()
+    try {
+      const { outcomes } = await foldIsolated(session, spec, next, says.commands, {
+        by: { id: by, notes: says.notes }, authorTimeMs: says.atMs, request: { id: says.request }, expects: says.expects, content: says.content, family: says.family ? family : null,
+      })
+      const not = outcomes.find(o => o.status !== 'accepted')
+      refused.push(not === undefined ? null : not.reason ?? not.status)
+      engine = next
+    } catch (error) {
+      if (error instanceof FoldInterruptedError && error.reason === 'fact-unfinished') throw error
+      // It can't run here yet, or is no entry at all: the others can
+      refused.push(error instanceof FoldInterruptedError ? error.reason : error instanceof Error ? error.message : String(error))
+    }
+  }
+  return { refused, query: (topic, input) => session.queryEngine(engine, topic, input), topicState: topic => engine.getTopicState(topic) }
+}
+
+/** Copies of the states of the topics that a caller named. One that is still in storage is loaded. */
+async function namedStates(at: Pick<DomainFoldEngine, 'getTopicState'>, topics: readonly string[] = []): Promise<Readonly<Record<string, unknown>>> {
+  const states: Record<string, unknown> = {}
+  for (const topic of topics) {
+    let held: unknown
+    try { held = at.getTopicState(topic) } catch (error) {
+      if (!(error instanceof TopicPageMiss)) throw error
+      await error.page.hydrate()
+      held = at.getTopicState(topic)
+    }
+    setOwn(states, topic, structuredClone(held))
+  }
+  return states
 }
 
 /** This device's current view of a domain, named as a fork base: its final prefix, then the tail its live fold holds. */

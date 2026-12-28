@@ -2,8 +2,8 @@ import { written } from './entries.fixture.js'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
-  MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox,
-  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putMachineDescriptor, putWasiProcV3Descriptor,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, QuickJsSandbox,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putHostDescriptor, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, readBlobDag, type BytesStore } from '@chronolog/records'
 import * as persistence from './log-session-persistence.js'
@@ -14,7 +14,8 @@ import { IDLE_CONTENT_LIMIT } from './idle-prefetch.js'
 import { createLiveView } from './live-view.js'
 import { PREVIEW_MAX_BYTES, previewsOf, previewNote } from './log-previews.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 import { connectLogService, createLogServiceHandler, type LogServiceApi } from './log-service.js'
 
@@ -41,7 +42,7 @@ export default {
 };
 `
 
-const MACHINE_REDUCER = `
+const HOST_REDUCER = `
 import { derive } from 'chronolog:derive';
 export default {
   reduce(state, tx, ctx) {
@@ -58,7 +59,7 @@ async function pageLog(context: TestContext, reducer: string, descriptorOf: (app
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner' })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-    derive: { ...EXECUTE, attest: 'all' }, ...(ownerSandbox === undefined ? {} : { sandbox: ownerSandbox }) })
+    derive: EXECUTE, ...(ownerSandbox === undefined ? {} : { sandbox: ownerSandbox }) })
   context.onTestFinished(() => app.close())
   await app.sync()
   const descriptor = await descriptorOf(app)
@@ -161,8 +162,9 @@ describe('lazy against eager replicas', () => {
     for (const stdin of ['one', 'two', 'three']) {
       const stdinRef = casRef((await putBlobDag(app.cas, utf8(stdin), 'public')).hash)
       inputs.push(stdinRef)
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdinRef } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdinRef } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
+    await app.session.publishAttestations()
     await app.sync()
     // A write that took longer than its window to arrive is written again, and its step runs again
     expect(app.costs().executedSteps).toBe(3 + (perfCounters()['session.ownWrite.rewritten:late'] ?? 0))
@@ -205,17 +207,17 @@ describe('lazy against eager replicas', () => {
     // The owner's device answers its first derivation falsely and claims that answer
     vi.spyOn(lying, 'invoke').mockImplementation(async input =>
       input.method === 'derive' && ++derives === 1 ? { ok: true, value: { output: 99, reads: {} } } : honest(input))
-    const { app, open } = await pageLog(context, MACHINE_REDUCER, async a => putMachineDescriptor(a.cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
-      emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
+    const { app, open } = await pageLog(context, HOST_REDUCER, async a => putHostDescriptor(a.cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
       host: { module: casRef(await a.cas.put(utf8(`export default {
         derive({ inputs }) { return { output: inputs.n, reads: {} }; },
         query() { return true; }
-      };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+      };`), [], 'public')), imports: {} }, maxFuel: 1_000_000,
     }), lying)
     for (const n of [1, 2]) {
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
+    await app.session.publishAttestations()
     await app.sync()
     expect(await app.query('process', null)).toEqual([99, 2])
 
@@ -248,17 +250,17 @@ describe('lazy against eager replicas', () => {
     // The owner's device answers its first derivation falsely and claims that answer
     vi.spyOn(lying, 'invoke').mockImplementation(async input =>
       input.method === 'derive' && ++derives === 1 ? { ok: true, value: { output: 99, reads: {} } } : honest(input))
-    const { app, open } = await pageLog(context, MACHINE_REDUCER, async a => putMachineDescriptor(a.cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
-      emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
+    const { app, open } = await pageLog(context, HOST_REDUCER, async a => putHostDescriptor(a.cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
       host: { module: casRef(await a.cas.put(utf8(`export default {
         derive({ inputs }) { return { output: inputs.n, reads: {} }; },
         query() { return true; }
-      };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+      };`), [], 'public')), imports: {} }, maxFuel: 1_000_000,
     }), lying)
     for (const n of [1, 2]) {
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
+    await app.session.publishAttestations()
     await app.sync()
     expect(await app.query('process', null)).toEqual([99, 2])
 
@@ -605,20 +607,20 @@ describe('lazy against eager replicas', () => {
     let derives = 0
     vi.spyOn(lying, 'invoke').mockImplementation(async input =>
       input.method === 'derive' && ++derives === 1 ? { ok: true, value: { output: 99, reads: {} } } : honest(input))
-    const { app, open } = await pageLog(context, MACHINE_REDUCER, async a => putMachineDescriptor(a.cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
-      emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
+    const { app, open } = await pageLog(context, HOST_REDUCER, async a => putHostDescriptor(a.cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
       host: { module: casRef(await a.cas.put(utf8(`export default {
         derive({ inputs }) { return { output: inputs.n, reads: {} }; },
         query() { return true; }
-      };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+      };`), [], 'public')), imports: {} }, maxFuel: 1_000_000,
     }), lying)
     const ids: string[] = []
     for (const n of [1, 2]) {
-      const op = await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true, preview: { bytes: new Uint8Array([n, n, n]), mediaType: 'image/png' } })
+      const op = await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], preview: { bytes: new Uint8Array([n, n, n]), mediaType: 'image/png' } })
       expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
       ids.push(op.id)
     }
+    await app.session.publishAttestations()
     await app.sync()
     const lazy = await open(TRUST)(new MemoryBytesStore())
     const { serveLogApplication, connectLogApplication } = await import('./log-owner.js')
@@ -679,8 +681,9 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     // A fact naming content beside its input: what a replica following the topic may read next
     const attachment = await putBlobDag(log.app.cas, new Uint8Array(20_000).map((_, i) => i * 7), 'public')
     for (const stdin of ['one', 'two']) {
-      expect(await (await log.app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(attachment.hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await log.app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(attachment.hash) } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
+    await log.app.session.publishAttestations()
     await log.app.sync()
     return { ...log, programHash, attachmentHash: attachment.hash }
   }
@@ -731,7 +734,8 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
       const bytes = new Uint8Array(size)
       for (let at = 0; at < size; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
       hash = (await putBlobDag(app.cas, bytes, 'public')).hash
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin: 'three', attachment: casRef(hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin: 'three', attachment: casRef(hash) } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
+      await app.session.publishAttestations()
       await app.sync()
     }
     const slow = slowHost(host)
@@ -757,7 +761,8 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     for (let at = 0; at < bytes.length; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
     const { hash } = await putBlobDag(app.cas, bytes, 'public')
     const run = async (stdin: string) => {
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(hash) } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
+      await app.session.publishAttestations()
       await app.sync()
     }
     const store = new MemoryBytesStore(), identity = createLogIdentity(), fetched: number[] = []

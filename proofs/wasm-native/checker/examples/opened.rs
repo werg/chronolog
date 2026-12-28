@@ -42,7 +42,7 @@ fn main() {
     let proof = opened::prove(&program, &module, of, MOST_STEPS, MOST_WORDS, rng()).expect("a proof");
     println!("{} shards proved in {:?}", proof.shards.proofs.len(), start.elapsed());
     let hashes = opened::hashes(&program).concat();
-    if let Some(hash) = file_hash(&module) {
+    if let Some(hash) = file_hash(&module, false) {
         assert_eq!(hash, hashes[..32], "the hash that a device makes itself");
         std::fs::create_dir_all(&args[3]).expect("a directory");
         std::fs::write(Path::new(&args[3]).join("module.bin"), &module).expect("written");

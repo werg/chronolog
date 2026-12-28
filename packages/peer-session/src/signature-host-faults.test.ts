@@ -18,7 +18,8 @@ import type { LogApplicationSession } from './log-application.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { encodePeerFactMessage, memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { closePagesAfterEach, meshPage, SECRET } from './log-peer-mesh-fixture.js'
-import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import type { DomainRecord } from './log-session-types.js'
 import { sealGroupLockbox } from './log-session-identity.js'
 import { encodeLogWire } from './log-wire.js'
@@ -113,7 +114,6 @@ describe('the authority view', () => {
     whole.ingest([...base, ...joins])
     expect(encodeLogWire(view.latest().registers.toRecord())).toBe(encodeLogWire(whole.latest().registers.toRecord()))
     expect(encodeLogWire(view.latest().registers.toRecord())).not.toBe(before)
-    expect(view.latest().evaluation).toEqual(whole.latest().evaluation)
   })
 })
 

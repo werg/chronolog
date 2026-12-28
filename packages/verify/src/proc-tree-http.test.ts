@@ -8,7 +8,7 @@ import {
 } from '@chronolog/materializer'
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { MemoryBytesStore } from '@chronolog/records'
+import { MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { requestDigest as exchangeDigest, type ListedExchange } from '../../materializer/src/wasi-exchange.js'
 import { $, num, program } from '../../materializer/src/wasi-job-test-fixture.js'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
@@ -43,7 +43,7 @@ const LATE = Symbol('late')
 
 function fence(row: ProcessRow) {
   const { stepId, incarnation, checkpointRoot } = row.pendingContinuation
-  return { consumedStepId: stepId, expectedCheckpointRoot: checkpointRoot, incarnation }
+  return { consumedStepId: stepId, checkpoint: parseCasRef(checkpointRoot), incarnation }
 }
 
 interface FixtureProgram {
@@ -71,7 +71,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-    derive: { policy: { mode: 'execute' }, attest: 'all' },
+    derive: { policy: { mode: 'execute' } },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -95,6 +95,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   /** Submit a command and return its outcome as folded here: the next command acts on that provisional state. */
   async function send(command: string, args: Record<string, JsonValue> = {}, authorTimeMs?: number) {
     const op = await submitOnly(command, args, authorTimeMs)
+    await app.session.publishAttestations()
     await app.sync()
     return provisionally(op.materialized())
   }
@@ -118,7 +119,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     await admitPrincipal(host, genesis.logId, { admitter: identity, principalHex: who.id, role: 'writer', accountId })
     const replica = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all', claimAnySize: true },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => replica.close())
     await replica.sync()
@@ -132,7 +133,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   async function reopen(mode: 'execute' | 'trust') {
     const replica = await LogApplicationSession.open({
       genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 }, attest: false },
+      derive: { policy: mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 } },
     })
     context.onTestFinished(() => replica.close())
     await replica.sync()

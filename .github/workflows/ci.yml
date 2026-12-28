@@ -59,7 +59,7 @@ jobs:
         shell: bash
         run: |
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
+          rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --target wasm32-wasip1 --no-self-update
       - name: Cache Rust protocol builds
         uses: actions/cache@v4
         with:
@@ -78,7 +78,7 @@ jobs:
       # The committed WebAssembly is what these sources give on this kind of machine (tools/lib/built-on.ts)
       - run: node tools/build-finality-verifiers.ts --check
       - run: node tools/build-sealed-programs.ts --check
-      - run: node tools/build-zk-seat.ts --check
+      - run: node tools/build-zk-seat.ts && git diff --exit-code -- packages/zk-seat packages/peer-session/src/program-registry.ts
       - run: node tools/build-tree-wasm.ts && git diff --exit-code -- packages/state-tree
       - run: node tools/protocol-cargo.ts test --locked --manifest-path rust/file-view/Cargo.toml && node tools/build-file-view.ts --check
       - run: npx tsx tools/compare-rust.ts signers 1000 && npx tsx tools/compare-rust.ts shown 600

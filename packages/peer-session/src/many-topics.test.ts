@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { perfCounters } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const visited = (): number => perfCounters()['kernel.shared-map.visited'] ?? 0
 const sum: DomainProgram = {

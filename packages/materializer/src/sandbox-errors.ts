@@ -1,8 +1,6 @@
 import { HostFaultError, type RuntimeManifest } from '@chronolog/protocol'
-import type { MerklePageSize } from '@chronolog/records'
 
 const MISSING_DEP_BRAND = Symbol.for('chronolog.MissingDependencyError')
-const MISSING_PAGE_FILE_BRAND = Symbol.for('chronolog.MissingPageFileError')
 const MISSING_CONTENT_TREE_BRAND = Symbol.for('chronolog.MissingContentTreeError')
 const MISSING_CONTENT_NODES_BRAND = Symbol.for('chronolog.MissingContentNodesError')
 const OP_TIMEOUT_BRAND = Symbol.for('chronolog.OperationalTimeoutError')
@@ -42,35 +40,14 @@ export class PendingWasmCompileError extends Error {
 }
 
 /**
- * Uncatchable host-level signal that a whole Merkle page file read (a machine device snapshot or
- * boot bundle) hit an unloaded node. Carrying `pageFileRoot` lets the sandbox stream the entire
- * file asynchronously in one pass (or ask the session to fetch the file's whole closure once)
- * instead of re-reading from byte 0 on every 512-node read-ahead boundary.
- */
-export class MissingPageFileError extends MissingDependencyError {
-  readonly [MISSING_PAGE_FILE_BRAND] = true
-  constructor(
-    hash: string,
-    readonly pageFileRoot: string,
-    readonly pageSize: MerklePageSize,
-    parent?: string,
-  ) {
-    super(hash, 'cas', parent)
-    this.name = 'MissingPageFileError'
-  }
-  static override [Symbol.hasInstance](value: unknown): boolean {
-    return typeof value === 'object' && value !== null && (MISSING_PAGE_FILE_BRAND in value || Object.prototype.isPrototypeOf.call(MissingPageFileError.prototype, value))
-  }
-}
-
-/**
  * A read inside a content tree a WASI run reads as a whole (a mounted package, a drive file, a
  * program) hit an unloaded node. The run loads the tree under `treeRoot` in batches
  * (`hydrateTree`) before it restarts, so a cold run restarts once per tree, not once per node.
  */
 export class MissingContentTreeError extends MissingDependencyError {
   readonly [MISSING_CONTENT_TREE_BRAND] = true
-  constructor(hash: string, readonly treeRoot: string) {
+  /** `within`: the larger tree that a device without this content asks the log for, in one request. */
+  constructor(hash: string, readonly treeRoot: string, readonly within: string = treeRoot) {
     super(hash, 'cas')
     this.name = 'MissingContentTreeError'
   }
@@ -89,7 +66,8 @@ export class MissingContentTreeError extends MissingDependencyError {
 export class MissingContentNodesError extends MissingDependencyError {
   readonly [MISSING_CONTENT_NODES_BRAND] = true
   readonly nodes: readonly string[]
-  constructor(hash: string, nodes: readonly string[] = []) {
+  /** `within`: the tree that a device without these nodes asks the log for, in one request, in place of them. */
+  constructor(hash: string, nodes: readonly string[] = [], readonly within?: string) {
     super(hash, 'cas')
     this.name = 'MissingContentNodesError'
     this.nodes = [...new Set([hash, ...nodes])].sort()
@@ -202,14 +180,6 @@ export class ReducerStuckError extends Error {
   }
 }
 
-/** A replay that asked a different machine call than the attempt before: the log is reset; run again. */
-export class MachineReplayDivergedError extends Error {
-  constructor(detail: string) {
-    super(`MACHINE_REPLAY_DIVERGED:${detail}`)
-    this.name = 'MachineReplayDivergedError'
-  }
-}
-
 /** True for the host engine's own native stack overflow (V8/JSC/SpiderMonkey `RangeError`/`InternalError`). */
 export function isHostStackOverflow(err: unknown): boolean {
   return err instanceof Error && (err.name === 'RangeError' || err.name === 'InternalError') && /call stack|too much recursion/i.test(err.message)
@@ -232,3 +202,6 @@ export class WasmContinuationPagesMissingError extends MissingDependencyError {
     return typeof value === 'object' && value !== null && PAGES_MISSING_BRAND in value
   }
 }
+
+/** A checkpoint that no run made: the step is refused with `wasi:invalid_checkpoint`. */
+export class InvalidCheckpointError extends Error {}

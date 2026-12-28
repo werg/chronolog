@@ -1,15 +1,19 @@
 import { assertKnownOptions, optionKeys, ROOT_TOPIC } from '@chronolog/canonical'
-import type { BytesStore } from '@chronolog/records'
+import { putBlobDag, readBlobDag, type BytesStore } from '@chronolog/records'
 import { SessionError } from './operation-error.js'
 import { BranchHistory, branchEntry } from './branch-history.js'
 import { branchWrite } from './branch-write.js'
 import type { BranchJournal } from './branch-journal.js'
 import type { BranchBase } from './past-reads.js'
-import type { LogApplicationSession, LogSimulation, LogSubmission } from './log-application.js'
+import { collectContentChunks, contentRootOf, isPublicBlobReference, MAX_BLOB_BYTES } from './content-bytes.js'
+import type { LogApplicationSession, LogPlaceView, LogSimulation, LogSubmission } from './log-application.js'
 import {
   commandOfUpdate, mapBranchOutcomes,
   type LogBranch, type LogBranchConflict, type LogBranchOptions, type LogBranchRebaseResult, type SessionBranchEngine,
 } from './log-branch.js'
+
+/** The view of what a branch holds, whose last write was `last`. */
+type ViewOf = (at: ReturnType<SessionBranchEngine['view']>, last: string) => LogPlaceView
 
 interface LocalBranchParent {
   readonly journal: BranchJournal | undefined
@@ -21,18 +25,22 @@ interface LocalBranchParent {
   onChange(listener: () => void): () => void
   closed(): boolean
   release(handle: LogBranch): void
+  readonly content: LogApplicationSession['content']
+  readonly isPublic: boolean
+  readonly view: ViewOf
 }
 
 const LOG_BRANCH_OPTIONS = optionKeys<LogBranchOptions>()(['topic', 'shared', 'scratchpad', 'persist', 'follow', 'at', 'onRebase'])
 
 /** `LogApplicationSession.branch`. */
-export async function branchOf(app: LogApplicationSession, options: LogBranchOptions, { store, opened, closed, shared, checkExpectations }: {
+export async function branchOf(app: LogApplicationSession, options: LogBranchOptions, { store, opened, closed, shared, checkExpectations, view }: {
   readonly store: BytesStore
   /** The local branches that are open. */
   readonly opened: Set<LogBranch>
   readonly closed: () => boolean
   readonly shared: (domain: string, at: BranchBase | undefined) => Promise<LogBranch>
   readonly checkExpectations: (domain: string, expects: LogSubmission['expects']) => void
+  readonly view: ViewOf
 }): Promise<LogBranch> {
   assertKnownOptions(options, LOG_BRANCH_OPTIONS, 'LogApplicationSession.branch')
   const { session, logId } = app, domain = session.domainOf(options.topic ?? ROOT_TOPIC)
@@ -63,6 +71,7 @@ export async function branchOf(app: LogApplicationSession, options: LogBranchOpt
     onChange: listener => app.onChange(listener),
     closed,
     release: handle => opened.delete(handle),
+    content: app.content, isPublic: app.content.visibilityFor(domain) === 'public', view,
   })
   if (closed()) { await branch.close(); throw new Error('SESSION_CLOSED') }
   opened.add(branch)
@@ -92,7 +101,7 @@ async function openLocalBranch(engine: SessionBranchEngine, parent: LocalBranchP
     })
     const res = await apply(parts, submission)
     return {
-      factId: res.factId, accepted: res.accepted,
+      factId: res.factId, accepted: res.accepted, stored: res.stored,
       outcomes: mapBranchOutcomes(parts, res.outcomes), states: res.topicStates,
     }
   }
@@ -177,7 +186,7 @@ async function openLocalBranch(engine: SessionBranchEngine, parent: LocalBranchP
     },
     submit: (submission) => mutate(async () => {
       const res = await run((parts, options) => engine.apply(parts, options), submission)
-      if (res.accepted) {
+      if (res.stored) {
         pending.push(branchEntry(submission, res))
         await persistState()
         history.notify()
@@ -185,12 +194,44 @@ async function openLocalBranch(engine: SessionBranchEngine, parent: LocalBranchP
       return res
     }),
     write: branchWrite(submission => branch.submit(submission)),
-    query: async (topic, input) => {
+    query: async <T>(topic: string, input: unknown = null) => {
       await tail
       active()
-      return engine.query(topic, input)
+      return await engine.query(topic, input) as T
     },
-    topicState: topic => { active(); return engine.topicState(topic) },
+    topic: <T>(name: string) => { active(); return structuredClone(engine.topicState(name)) as T | undefined },
+    readView: async () => {
+      await tail
+      active()
+      return parent.view(engine.view(), pending.at(-1)?.factId ?? '')
+    },
+    content: {
+      put: async (input, options = {}) => {
+        active()
+        const { cas } = engine
+        if (!parent.isPublic || options.visibility === 'private' || cas === undefined) return parent.content.put(input, options.visibility === undefined ? { topic: domain, ...options } : options)
+        const bytes = input instanceof Uint8Array ? input : await collectContentChunks(input, MAX_BLOB_BYTES, options.signal)
+        const { hash } = await putBlobDag(cas, bytes, 'public')
+        return { profile: 'chronolog-blob-v2', visibility: 'public', hash, bytes: bytes.byteLength, mediaType: options.mediaType ?? 'application/octet-stream' }
+      },
+      get: async (target, options = {}) => {
+        active()
+        const here = await parent.content.get(target, { ...options, localOnly: true })
+        if (here !== null) return here
+        const { cas } = engine, own = cas === undefined || (typeof target !== 'string' && !isPublicBlobReference(target)) ? null : await readBlobDag(cas, typeof target === 'string' ? target : contentRootOf(target), 'public').catch(() => null)
+        if (own !== null) {
+          const from = options.offset ?? 0, part = own.subarray(from, options.length === undefined ? undefined : from + options.length)
+          if (options.maxBytes !== undefined && part.byteLength > options.maxBytes) throw new Error('CONTENT_READ_LIMIT_EXCEEDED')
+          return part.slice()
+        }
+        return options.localOnly === true ? null : parent.content.get(target, options)
+      },
+      has: async target => {
+        active()
+        const { cas } = engine, own = cas === undefined ? null : await cas.getRaw(typeof target === 'string' ? target : contentRootOf(target), 'public')
+        return own !== null || parent.content.has(target)
+      },
+    },
     simulate: async (submission): Promise<LogSimulation> => {
       submission.signal?.throwIfAborted()
       await tail
@@ -199,7 +240,7 @@ async function openLocalBranch(engine: SessionBranchEngine, parent: LocalBranchP
       const { outcomes, states } = await run(engine.simulate, { ...submission, authorTimeMs })
       return { outcomes, states, authorTimeMs }
     },
-    subscribe: history.subscribe,
+    onChange: history.subscribe,
     rebase: () => mutate(replay),
     rollback: (toIndex: number) => mutate(async () => {
       if (!Number.isSafeInteger(toIndex) || toIndex < 0 || toIndex > pending.length) {

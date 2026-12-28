@@ -1,13 +1,10 @@
+import { openRules } from './log-rules.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, principalIdHexSync, principalIdSync } from '@chronolog/canonical'
 import { entryBy } from './entry.fixture.js'
 import type { LogEntry } from './log-entry.js'
-import {
-  authorHeadKey,
-  DomainFoldEngine,
-  type AuthorityOracle,
-  type DomainProgram,
-} from './domain-fold.js'
+import { authorHeadKey, DomainFoldEngine, type DomainProgram } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 
 describe('the id of a key (docs/ENTRY_FORMAT.md §4)', () => {
   it('is what other code computes from the same bytes', () => {
@@ -36,7 +33,7 @@ describe('an exported state', () => {
 
 describe('the author register is keyed by the author\'s id', () => {
   const seed = new Uint8Array(32).fill(11)
-  const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
+  const authority: LogRules = openRules({}, 10_000)
   const fact = (time: number, topic: string): LogEntry => entryBy(seed, time, { commands: [{ topic, command: 'append', input: time }] })
   const first = fact(1, 'a'), second = fact(2, 'b'), { by } = first
   const seen: unknown[] = []
@@ -58,7 +55,7 @@ describe('the author register is keyed by the author\'s id', () => {
   it('keeps one head per author through commit, export, import and clone', async () => {
     seen.length = 0
     const fold = engine()
-    await fold.fold([first, second].map(entry => ({ entry, authority, authorityPosition: 0 })))
+    await fold.fold([first, second].map(entry => ({ entry, rules: authority })))
     expect(seen).toEqual([{ by, previous: null }, { by, previous: first.id }])
     const state = fold.exportState()
     expect(state.authorLastOps).toEqual([[by, second.id, 2]])
@@ -76,7 +73,7 @@ describe('the author register is keyed by the author\'s id', () => {
     const fold = new DomainFoldEngine({ domain: 'app', label: 'public', logId: 'a'.repeat(64) })
     fold.registerProgram({ hash: '8'.repeat(64), reduce(state) { kept.push(state); return { state } } })
     fold.bindInitial('a', '8'.repeat(64), state)
-    await fold.fold([{ entry: first, authority, authorityPosition: 0 }])
+    await fold.fold([{ entry: first, rules: authority }])
     expect(kept.map(v => JSON.stringify(v))).toEqual([JSON.stringify(state)])
     expect(JSON.stringify(fold.getTopicState('a'))).toBe(JSON.stringify(state))
   })
@@ -88,7 +85,7 @@ describe('the author register is keyed by the author\'s id', () => {
 
   it('refuses a state whose author register is keyed by anything longer than an id', async () => {
     const fold = engine()
-    await fold.fold([{ entry: first, authority, authorityPosition: 0 }])
+    await fold.fold([{ entry: first, rules: authority }])
     const state = fold.exportState()
     const byKey = { ...state, authorLastOps: [[by.repeat(61), first.id, 1] as const] }
     expect(() => engine().importState(byKey)).toThrow('FOLD_STATE_INVALID')

@@ -5,17 +5,17 @@
  * The worker's own script calls `serveLiveTopic(self)`. It runs a bound reducer from the binding, and asks the page for content that
  * it reads. Programs that keep a memory of their own (a process of the OS) are given by name.
  */
-import { ContentAddressedStore, MemoryBytesStore, type CasPartition } from '@chronolog/records'
+import { ContentAddressedStore, giveContent, PortBytesStore } from '@chronolog/records'
 import type { FactLabel } from '@chronolog/kernel'
 import type { BindRegister } from './datalog-authority.js'
 import { createModuleProgram } from './log-programs.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { boundReduce, reducerProgram, type LiveProgram } from './live-topic-program.js'
-import { LiveRun, type LiveRunner, type LiveRunOptions, type LiveSealing, type LiveReport, type LiveView } from './live-topic-run.js'
+import { LiveRun, type LiveKept, type LiveRunner, type LiveRunOptions, type LiveSealing, type LiveReport, type LiveView } from './live-topic-run.js'
 
 /** A `Worker`, a `MessagePort`, or a worker's own global. */
 export interface LivePort {
-  postMessage(message: unknown): void
+  postMessage(message: unknown, transfer?: Transferable[]): void
   addEventListener(type: 'message', listener: (event: { readonly data: unknown }) => void): void
   removeEventListener(type: 'message', listener: (event: { readonly data: unknown }) => void): void
   start?(): void
@@ -34,14 +34,13 @@ interface Answer { readonly liveAnswer: number; readonly value?: unknown; readon
 class Questions {
   #next = 0
   readonly #open = new Map<number, { readonly done: (value: unknown) => void; readonly failed: (error: Error) => void }>()
-  constructor(readonly name: 'liveAnswer' | 'contentAnswer') {}
   ask(post: (id: number) => void): Promise<unknown> {
     const id = this.#next++
     return new Promise((done, failed) => { this.#open.set(id, { done, failed }); post(id) })
   }
   /** Whether `data` was an answer. */
   take(data: unknown): boolean {
-    const answer = data as Record<string, unknown> | null, id = answer?.[this.name]
+    const answer = data as Record<string, unknown> | null, id = answer?.['liveAnswer']
     if (typeof id !== 'number') return false
     const waits = this.#open.get(id)
     this.#open.delete(id)
@@ -57,35 +56,29 @@ const messageOf = (cause: unknown): string => cause instanceof Error ? cause.mes
 /** The worker's side. `programs` are those a page may name instead of its topic's reducer. `cas` is the page's content, from which a program loads what it needs. */
 export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string, (args: unknown, cas: ContentAddressedStore) => Promise<LiveProgram> | LiveProgram>> = {}): void {
   let run: LiveRun | null = null, spent = 0
-  const content = new Questions('contentAnswer')
-  /** Content of the page, kept here once asked for. Each node is checked against its hash as it comes. */
-  const given = new MemoryBytesStore(), giving = new ContentAddressedStore({ store: given })
-  class Asking extends MemoryBytesStore {
-    override async get(key: string): Promise<Uint8Array | null> {
-      const [, part, hash] = /(pub|priv)\/([0-9a-f]{64})$/u.exec(key) ?? []
-      // What else a store holds is about itself: with the other one's count of its writes it could never write
-      const here = await super.get(key) ?? (hash === undefined ? null : await given.get(key))
-      if (here !== null || hash === undefined) return here
-      const partition: CasPartition = part === 'pub' ? 'public' : 'private'
-      const raw = await content.ask(id => { port.postMessage({ liveContent: hash, partition, id }) }) as Uint8Array | null
-      if (raw === null) return null
-      await giving.putRaw(hash, raw, partition)
-      return given.get(key)
-    }
+  /** Content of the page, which a program reads through a store of its own: what it read it holds, checked, for as long as it runs. */
+  let asking: PortBytesStore | null = null
+  const contentOfPage = (): ContentAddressedStore => {
+    asking?.close(new Error('LIVE_CLOSED'))
+    asking = new PortBytesStore(port)
+    // What a program writes is read here and nowhere else
+    const cas = new ContentAddressedStore({ store: asking, compressWrites: false })
+    cas.retainReads()
+    return cas
   }
-  const open = async (what: LiveSource, options: LiveRunOptions, state: unknown): Promise<LiveView> => {
+  const open = async (what: LiveSource, options: LiveRunOptions, state: unknown, kept?: LiveKept): Promise<LiveView> => {
     let program: LiveProgram
     if ('program' in what) {
       if (!Object.hasOwn(programs, what.program)) throw new Error(`LIVE_PROGRAM_UNKNOWN:${what.program}`)
-      program = await programs[what.program]!(what.args, new ContentAddressedStore({ store: new Asking() }))
+      program = await programs[what.program]!(what.args, contentOfPage())
     } else {
       // Only a worker that runs one needs it, and a page loads this file too
       const { binding, logId, at } = what, { QuickJsSandbox } = await import('@chronolog/materializer')
-      const bound = createModuleProgram({ ...binding, programHash: bindingProgramHash(binding) }, { logId, cas: new ContentAddressedStore({ store: new Asking() }), sandbox: new QuickJsSandbox() })
+      const bound = createModuleProgram({ ...binding, programHash: bindingProgramHash(binding) }, { logId, cas: contentOfPage(), sandbox: new QuickJsSandbox() })
       program = reducerProgram(boundReduce(() => bound, at, fuel => { spent = Math.max(spent, fuel) }))
     }
     run?.close()
-    run = await LiveRun.open(program, options, state)
+    run = await LiveRun.open(program, options, state, kept)
     return run.view()
   }
   const calls: Record<Call, (...args: never[]) => unknown> = {
@@ -93,10 +86,9 @@ export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string,
     step: async (step: Parameters<LiveRun['step']>[0]) => ({ report: await run!.step(step), spent }),
     logged: (state: unknown) => run!.logged(state),
     sealing: (all: boolean, most?: number) => run!.sealing(all, most),
-    close: () => { run?.close(); run = null; port.removeEventListener('message', listen) },
+    close: () => { run?.close(); run = null; asking?.close(new Error('LIVE_CLOSED')); port.removeEventListener('message', listen) },
   }
   const listen = ({ data }: { readonly data: unknown }): void => {
-    if (content.take(data)) return
     const asked = data as Partial<Asked> | null
     if (typeof asked?.live !== 'string' || !Object.hasOwn(calls, asked.live)) return
     const { live, id, args } = asked as Asked
@@ -109,18 +101,16 @@ export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string,
 }
 
 /** The session's side: a run in a worker, used as one that is here. It reads content from `cas`. */
-export async function connectLiveRun(port: LivePort, what: LiveSource, options: LiveRunOptions, state: unknown, cas: ContentAddressedStore, spent?: (fuelPerTick: number) => void): Promise<{ readonly run: LiveRunner; readonly view: LiveView }> {
-  const questions = new Questions('liveAnswer')
+export async function connectLiveRun(port: LivePort, what: LiveSource, options: LiveRunOptions, state: unknown, cas: Pick<ContentAddressedStore, 'getStoredMany'>, spent?: (fuelPerTick: number) => void, kept?: LiveKept): Promise<{ readonly run: LiveRunner; readonly view: LiveView }> {
+  const questions = new Questions(), giving = giveContent(port, cas)
   const listen = ({ data }: { readonly data: unknown }): void => {
-    if (questions.take(data)) return
-    const wants = data as { readonly liveContent?: unknown; readonly partition?: unknown; readonly id?: unknown } | null
-    if (typeof wants?.liveContent !== 'string') return
-    cas.getRaw(wants.liveContent, wants.partition === 'public' ? 'public' : 'private').then(value => { port.postMessage({ contentAnswer: wants.id, value }) }, (error: unknown) => { port.postMessage({ contentAnswer: wants.id, error: messageOf(error) }) })
+    questions.take(data)
   }
+  const leave = (): void => { port.removeEventListener('message', listen); giving() }
   port.addEventListener('message', listen)
   port.start?.()
   const call = (live: Call, ...args: readonly unknown[]): Promise<unknown> => questions.ask(id => { port.postMessage({ live, id, args } satisfies Asked) })
-  const view = await call('open', what, options, state) as LiveView
+  const view = await call('open', what, options, state, kept).catch((error: unknown) => { leave(); throw error }) as LiveView
   return {
     view,
     run: {
@@ -133,7 +123,7 @@ export async function connectLiveRun(port: LivePort, what: LiveSource, options: 
       sealing: (all, most) => call('sealing', all, most) as Promise<LiveSealing | null>,
       close() {
         call('close').catch(() => undefined)
-        port.removeEventListener('message', listen)
+        leave()
         questions.fail(new Error('LIVE_CLOSED'))
       },
     },

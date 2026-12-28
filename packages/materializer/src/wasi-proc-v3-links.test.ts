@@ -1,5 +1,5 @@
 import binaryen from 'binaryen'
-import { expect, it } from 'vitest'
+import { expect, it, type TestContext } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
@@ -19,7 +19,7 @@ import { PackageMounts } from './wasi-proc-v3-vfs.js'
 
 type Entry = { path: string; kind: 'file' | 'dir' | 'symlink'; target?: string; text?: string }
 /** One call of the program: what it prints is its errno, and for `cat` and `readlink` the text after it. */
-type Step = readonly ['mkdir' | 'rmdir' | 'unlink' | 'make' | 'create' | 'cat' | 'open' | 'readlink' | 'stat' | 'lstat' | 'spawn' | 'number' | 'close' | 'sync' | 'datasync', string] | readonly ['link', string, string] | readonly ['symlink' | 'rename', string, string]
+type Step = readonly ['mkdir' | 'rmdir' | 'unlink' | 'make' | 'create' | 'cat' | 'open' | 'readlink' | 'stat' | 'lstat' | 'inode' | 'spawn' | 'number' | 'close' | 'sync' | 'datasync', string] | readonly ['link', string, string] | readonly ['symlink' | 'rename', string, string]
 
 /** A program that makes these calls in order. A file it makes holds "x". */
 function program(steps: readonly Step[]): Uint8Array {
@@ -38,6 +38,7 @@ function program(steps: readonly Step[]): Uint8Array {
       case 'rename': return `(call $num (call $rename (i32.const 3) ${text(path)} (i32.const 3) ${text(to)}))`
       case 'stat': case 'lstat': return `(call $num (call $stat (i32.const 3) (i32.const ${what === 'stat' ? 1 : 0}) ${text(path)} (i32.const 700)))
         (call $num (i32.load8_u (i32.const 716)))`
+      case 'inode': return `(call $num (call $stat (i32.const 3) (i32.const 0) ${text(path)} (i32.const 700))) (call $hex (i64.load (i32.const 708)))`
       case 'open': return `(call $num ${open(path, 0, 0)})`
       case 'make': return `(call $num ${open(path, 1, 1)}) (call $put (i32.load (i32.const 32)) ${text('x')})`
       case 'create': return `(call $num ${open(path, 1, 5)})`
@@ -80,6 +81,13 @@ function program(steps: readonly Step[]): Uint8Array {
       (i32.store8 (i32.const 513) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
       (i32.store8 (i32.const 514) (i32.const 32))
       (call $put (i32.const 1) (i32.const 512) (i32.const 3)))
+    (func $hex (param $n i64) (local $i i32) (local $c i32)
+      (i32.store8 (i32.const 520) (i32.const 35))
+      (loop $l
+        (local.set $c (i32.wrap_i64 (i64.and (i64.shr_u (local.get $n) (i64.extend_i32_u (i32.mul (i32.const 4) (i32.sub (i32.const 15) (local.get $i))))) (i64.const 15))))
+        (i32.store8 (i32.add (i32.const 521) (local.get $i)) (i32.add (local.get $c) (select (i32.const 87) (i32.const 48) (i32.gt_u (local.get $c) (i32.const 9)))))
+        (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 16))))
+      (call $put (i32.const 1) (i32.const 520) (i32.const 17)))
     (func (export "_start") ${calls.join('\n')})
     ${[...texts].map(([s, at]) => `(data (i32.const ${at}) "${s}")`).join('\n')})`)
   try {
@@ -111,7 +119,7 @@ async function everywhere(steps: readonly Step[], entries?: readonly Entry[]) {
   const once = await run(steps, entries === undefined ? {} : { entries }), step = await job(program(steps)), context = entries === undefined ? {} : { drive: { treeRoot: await driveOf(step.cas, entries) } }
   const whole = await step({ quantumFuel: 100_000_000 }, false, { context })
   expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: once.stdout })
-  const modeless = (commands: typeof once.commands) => commands?.map(({ command, arguments: { mode, ...rest } }) => command === 'mkdir' ? { command, arguments: rest } : { command, arguments: { ...rest, ...(mode === undefined ? {} : { mode }) } })
+  const modeless = (commands: typeof once.commands) => commands?.map(({ command, arguments: { mode, ino: _, ...rest } }) => command === 'mkdir' ? { command, arguments: rest } : { command, arguments: { ...rest, ...(mode === undefined ? {} : { mode }) } })
   if (entries !== undefined) expect(modeless(whole.commands as never)).toEqual(modeless(once.commands))
   else for (const cold of [false, true]) {
     const outputs = await jobSteps(step, 100, cold)
@@ -212,25 +220,19 @@ it('gives a job through a link only what it may reach by name', async () => {
   expect(JSON.stringify(reads)).not.toContain('"/secret"')
 })
 
-it('keeps the links of a job on the drive from step to step, for every device', async context => {
+/** A log with a drive and a process table, and `steps` as a job of it: `through` runs it to its end, `fuel` a step. */
+async function onDrive(context: TestContext, steps: readonly Step[]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'npm',
   })
   const open = async (who: typeof identity) => {
-    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
     context.onTestFinished(() => app.close())
     await app.sync()
     return app
   }
   const app = await open(identity), std = await seedStandardModules(app.cas)
-  const steps: Step[] = [
-    ['mkdir', 'mnt/m'], ['mkdir', 'mnt/m/.bin'], ['mkdir', 'mnt/m/tool'], ['make', 'mnt/m/tool/cli.js'], ['symlink', '../tool/cli.js', 'mnt/m/.bin/tool'], ['cat', 'mnt/m/.bin/tool'],
-    ['symlink', 'none', 'mnt/m/.bin/old'], ['rename', 'mnt/m/.bin/tool', 'mnt/m/.bin/old'], ['readlink', 'mnt/m/.bin/old'], ['cat', 'mnt/m/.bin/old'],
-    ['rename', 'mnt/m', 'mnt/n'], ['cat', 'mnt/n/.bin/old'], ['symlink', 'n/.bin', 'mnt/bin'], ['cat', 'mnt/bin/old'], ['unlink', 'mnt/bin/old'], ['cat', 'mnt/bin/old'], ['cat', 'mnt/n/tool/cli.js'],
-  ]
-  const { stdout } = await run(steps, { entries: [{ path: '/', kind: 'dir' }] })
-  expect(stdout).toBe('00 00 00 00 00 00 x 00 00 00 ../tool/cli.js 00 x 00 00 x 00 00 x 00 44  00 x ')
   const descriptor = await putWasiProcV3Descriptor(app.cas, {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...LIMITS,
     program: await putWasmContinuationProgram(app.cas, await compileWasmContinuation(program(steps), { allowWasi: true, residency: true, maxMemoryBytes: LIMITS.maxMemoryBytes, stackMemoryBytes: 64 * 1024 }), 'public'),
@@ -239,21 +241,62 @@ it('keeps the links of a job on the drive from step to step, for every device', 
   expect((await app.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await app.sync()
   const submit = async (command: string, args: JsonValue, topic = 'procs') => {
-    const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }], attest: true })
+    const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }] })
     await app.sync()
     expect((await op.finalized()).outcome).toBe('accepted')
   }
   const row = (on: LogApplicationSession) => on.query<{ status: string; stdout?: string }>('procs', { query: 'get', arguments: { pid: 'npm' } })
+  const stat = (on: LogApplicationSession, path: string) => on.query<{ ino?: number } | null>('vfs', { query: 'stat', arguments: { path } })
   await submit('writeFile', { path: '/there', text: 'A' }, 'vfs')
-  await submit('spawn', { pid: 'npm', capabilities: { vfsAllow: ['/mnt'] }, halt: { mode: 'quantum', quantumFuel: 300 }, spec: { format: 'chronolog-proc-spec/v1', program: { descriptor, entry: '_start' } } })
-  let count = 1
-  for (; (await row(app)).status !== 'exited' && count < 100; count++) await submit('step', { pid: 'npm' })
-  expect(count).toBeGreaterThan(2)
+  const through = async (quantumFuel: number): Promise<number> => {
+    await submit('spawn', { pid: 'npm', capabilities: { vfsAllow: ['/mnt'] }, halt: { mode: 'quantum', quantumFuel }, spec: { format: 'chronolog-proc-spec/v1', program: { descriptor, entry: '_start' } } })
+    let count = 1
+    for (; (await row(app)).status !== 'exited' && count < 100; count++) await submit('step', { pid: 'npm' })
+    return count
+  }
+  return { app, another: () => open(createLogIdentity()), row, stat, through }
+}
+
+it('keeps the links of a job on the drive from step to step, for every device', async context => {
+  const steps: Step[] = [
+    ['mkdir', 'mnt/m'], ['mkdir', 'mnt/m/.bin'], ['mkdir', 'mnt/m/tool'], ['make', 'mnt/m/tool/cli.js'], ['symlink', '../tool/cli.js', 'mnt/m/.bin/tool'], ['cat', 'mnt/m/.bin/tool'],
+    ['symlink', 'none', 'mnt/m/.bin/old'], ['rename', 'mnt/m/.bin/tool', 'mnt/m/.bin/old'], ['readlink', 'mnt/m/.bin/old'], ['cat', 'mnt/m/.bin/old'],
+    ['rename', 'mnt/m', 'mnt/n'], ['cat', 'mnt/n/.bin/old'], ['symlink', 'n/.bin', 'mnt/bin'], ['cat', 'mnt/bin/old'], ['unlink', 'mnt/bin/old'], ['cat', 'mnt/bin/old'], ['cat', 'mnt/n/tool/cli.js'],
+  ]
+  const { stdout } = await run(steps, { entries: [{ path: '/', kind: 'dir' }] })
+  expect(stdout).toBe('00 00 00 00 00 00 x 00 00 00 ../tool/cli.js 00 x 00 00 x 00 00 x 00 44  00 x ')
+  const { app, another, row, stat, through } = await onDrive(context, steps)
+  expect(await through(300)).toBeGreaterThan(2)
   expect(await row(app)).toMatchObject({ status: 'exited', stdout })
-  const peer = await open(createLogIdentity()), stat = (on: LogApplicationSession, path: string) => on.query('vfs', { query: 'stat', arguments: { path } })
+  const peer = await another()
   expect(await stat(app, '/bin')).toMatchObject({ kind: 'symlink', target: 'n/.bin' })
   for (const path of ['/bin', '/n/.bin/old', '/n/tool/cli.js', '/m']) expect(await stat(peer, path)).toEqual(await stat(app, path))
   expect(await row(peer)).toEqual(await row(app))
+})
+
+// A program tells by the inode whether two names are one file (cp, SQLite), so it may not change when a step ends
+for (const fuel of [2_500, 1_000_000]) it(`gives what a job makes on the drive inodes of their own, which they keep (${fuel} fuel a step)`, async context => {
+  const { app, another, row, stat, through } = await onDrive(context, [
+    ['mkdir', 'mnt/d'], ['inode', 'mnt/d'], ['make', 'mnt/a'], ['inode', 'mnt/a'], ['make', 'mnt/b'], ['inode', 'mnt/b'], ['symlink', 'b', 'mnt/l'], ['inode', 'mnt/l'], ['make', 'mnt/d/f'],
+    // What it replaces goes, and it stays what it was; a directory takes along what the step has made in it
+    ['rename', 'mnt/a', 'mnt/b'], ['inode', 'mnt/b'], ['rename', 'mnt/d', 'mnt/e'], ['inode', 'mnt/e'], ['inode', 'mnt/e/f'],
+    // Another file at the place of one that was moved
+    ['make', 'mnt/a'], ['inode', 'mnt/a'], ['make', 'mnt/there'], ['inode', 'mnt/there'],
+    ['inode', 'mnt/a'], ['inode', 'mnt/b'], ['inode', 'mnt/l'], ['inode', 'mnt/e'], ['inode', 'mnt/e/f'],
+  ])
+  const before = await stat(app, '/there')
+  expect(await through(fuel)).toBeGreaterThan(fuel === 2_500 ? 2 : 0)
+  const seen = [...(await row(app)).stdout!.matchAll(/#([0-9a-f]{16})/gu)].map(([, hex]) => parseInt(hex!, 16))
+  expect(seen).toHaveLength(14)
+  const [d, a, b, l, renamed, moved, below, again, there] = seen
+  expect([renamed, moved]).toEqual([a, d])
+  expect(new Set([d, a, b, l, below, again, there]).size).toBe(7)
+  expect(seen.slice(9)).toEqual([again, a, l, d, below])
+  expect(there).toBe(before!.ino)
+  const peer = await another()
+  for (const on of [app, peer]) {
+    expect(await Promise.all(['/a', '/b', '/l', '/e', '/e/f', '/there'].map(async path => (await stat(on, path))!.ino))).toEqual([again, a, l, d, below, there])
+  }
 })
 
 it('has neither without the profile', async () => {
@@ -293,7 +336,7 @@ it('shows a job the commands in /bin and /usr/bin and the packages in /usr, as i
     `(call $num (call $path_mkdir (i32.const 3) '/usr/new')) (call $num (call $path_unlink (i32.const 3) '/bin/tool'))`,
     `(call $num (call $path_open (i32.const 3) (i32.const 0) '/usr/bin/new' (i32.const 1) (i64.const 0x40) (i64.const 0x40) (i32.const 0) (i32.const 16)))`,
   ].join('\n')
-  expect(await prints(body, 100, packages)).toBe(`0 4 1032 0 4 1032 0 3 0 0 3 0 0 3 0 0 4 8 44 44 44 tool tool bin include lib share tool.h ${'1'.repeat(1024)}the restEOF 69 69 69 `)
+  expect(await prints(body, 100, packages)).toBe(`0 4 1032 0 4 1032 0 3 0 0 3 0 0 3 0 0 4 8 44 44 54 tool tool bin include lib share tool.h ${'1'.repeat(1024)}the restEOF 69 69 69 `)
   // Without packages the directories are there and empty
   expect(await prints(`${$('list', "'/bin'")} ${$('list', "'/usr'")} ${$('stat', "'/usr/bin/tool'")}`)).toBe('bin include lib share 44 ')
 })
@@ -367,15 +410,18 @@ it('syncs what is open, and answers EBADF for what is not', async () => {
   }
 })
 
-it('answers for /proc where the process table is a topic nothing was written to', async () => {
+it('answers for /sys/procs where the OS and its process table are topics nothing was written to', async () => {
   const d = await device()
-  const look = async (path: string, procs: unknown) => {
+  const look = async (path: string, topics: Record<string, unknown>) => {
     const wasm = program([['open', path]])
     const fn = await d.describeProgram(wasm, wasm, true)
-    return ((await d.table(fn)({}, { topics: { procs }, imports: {} } as never)).known.output as { stdout: string }).stdout
+    return ((await d.table(fn)({}, { topics, imports: {} } as never, { CHRONOLOG_OS_TOPIC: 'os' })).known.output as { stdout: string }).stdout
   }
-  expect(await look('proc/self/exe', undefined)).toBe('44 ')
-  expect(await look('proc/7/cmdline', { procs: { '7': { command: 'x' } } })).toBe('00 ')
+  const listed = [{ number: 7, topic: 'procs', pid: 'x' }]
+  expect(await look('sys/info/exe', { os: undefined, procs: undefined })).toBe('44 ')
+  expect(await look('sys/procs/7/cmdline', { os: undefined, procs: undefined })).toBe('44 ')
+  expect(await look('sys/procs/7/cmdline', { os: listed, procs: undefined })).toBe('44 ')
+  expect(await look('sys/procs/7/cmdline', { os: listed, procs: { argv: ['x'] } })).toBe('00 ')
 })
 
 it('makes no second name of a file, and says so as a file system without hard links does', async () => {

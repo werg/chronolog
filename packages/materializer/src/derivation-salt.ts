@@ -72,12 +72,6 @@ export async function openSaltedDerivationInput(input: DerivationSaltedInput, ke
   return casRef(hash)
 }
 
-/** Does `ref` match a salted input (for a member checking a guess or a known object)? */
-export async function saltedInputMatches(input: DerivationSaltedInput, ref: string, epochKey: Uint8Array): Promise<boolean> {
-  const salt = await hkdf(epochKey, 'chronolog/drv-salt/v1', input.group, input.epoch)
-  return saltedHash(salt, parseCasRef(ref)) === input.salted
-}
-
 /** Every input's ref by name, opening salted inputs with `keys`. */
 export async function resolveDerivationInputs(drv: ChronologDerivationNode, keys?: DerivationSaltKeys): Promise<Readonly<Record<string, string>>> {
   const entries: Array<readonly [string, string]> = []

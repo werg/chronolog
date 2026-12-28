@@ -2,7 +2,7 @@
 export const isTemplate = (name: string): boolean => name.includes('*')
 const NAME_PART = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/u
 /** Longest name of a topic that a command makes. */
-const MADE_NAME_BYTES = 160
+const MADE_NAME_BYTES = 512
 
 /**
  * The name that binds `topic` with others like it in its `domain`: every part is `*` but the first, or the whole name of the domain where
@@ -17,7 +17,7 @@ export function templateOf(topic: string, domain: string): string | undefined {
 /** Whether `topic` is one of those that `template` binds. */
 export const fitsTemplate = (topic: string, template: string): boolean => isTemplate(template) && templateOf(topic, template.slice(0, template.indexOf('/*'))) === template
 
-const TOPIC_NAME = /^(?!\/)[^\s\0]{1,256}(?<!\/)$/u, RESERVED = /^(?:authority|votes)(?:\/|$)/u
+const TOPIC_NAME = /^(?!\/)[^\s\0]{1,512}(?<!\/)$/u, RESERVED = /^(?:authority|votes)(?:\/|$)/u
 /** Whether a topic can have the name `name`: its place in the tree, from the root on (docs/TOPIC_TREE.md). `authority` and `votes` are no topics, nor is anything below them. */
 export const isTopicName = (name: string): boolean => TOPIC_NAME.test(name) && name.isWellFormed() && !RESERVED.test(name)
 

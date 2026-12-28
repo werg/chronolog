@@ -5,8 +5,7 @@
  * Pure data and checks: no Node or DOM imports, so it runs in browsers, Workers, Node and the
  * kernel worker alike.
  */
-import { encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
-import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
+import { encodeCanonicalCbor  } from '@chronolog/canonical'
 import { casRef, computeBlobDagHash } from '@chronolog/records'
 
 /** The eleven capabilities the runtime enforces (§2.3). Runtime names have no dot. */
@@ -249,11 +248,7 @@ export function roleSetBytes(roles: readonly RoleDefinition[], tag = STANDARD_RO
 /** The content address of the standard role set, which a genesis names. */
 export const STANDARD_ROLES_REF: string = casRef(computeBlobDagHash(roleSetBytes(STANDARD_ROLES)))
 
-// ---------------------------------------------------------------------------------------------
-// The standard rule set
-
-/**
- * The content address of the standard rule set's source (`STANDARD_AUTHORITY_RULES`, §2.6), which a
- * genesis names. The source stays with the Datalog engine, so its tests and benchmarks run it.
- */
-export const STANDARD_AUTHORITY_RULES_REF: string = casRef(computeBlobDagHash(utf8(STANDARD_AUTHORITY_RULES)))
+/** The end of what nobody holds: before every time. */
+export const NOT_HELD = -1
+/** Something, and until when. */
+export type Until<T extends string = string> = readonly [T, number]

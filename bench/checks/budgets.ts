@@ -61,6 +61,14 @@ export const BUDGET = {
     receivePublicViaPeerOnly: { signs: 2.25, verifiesDeployed: 3.81, verifyRequests: 4.75, requests: 7.25, serviceStoreReads: 6, signedBytes: 100, wireSent: 16500, wireReceived: 1000, dataLaneBytes: 4861, noticeTags: 3 },
   } as Record<string, Record<string, number>>,
   /**
+   * Ten keystrokes into a program with the quiet after them, in all (`op-costs.check.ts`; 2026-12-27): `computed` while somebody else is online who runs them too, `alone` with nobody there. Counts are exact, bytes are 48,430 and
+   * 88,894 with a fifth on top. Where each run was claimed on its own there were 20 entries.
+   */
+  keystrokes: {
+    computed: { entries: 10, claims: 0, entriesSigned: 10, handedIn: 10, bytesHandedIn: 58_000 },
+    alone: { entries: 11, claims: 1, entriesSigned: 11, handedIn: 11, bytesHandedIn: 107_000 },
+  },
+  /**
    * A device the service does not answer joining from a linked peer's checkpoint
    * (`cold-join.check.ts`): per tail fact, and the claims checked. Set 2026-12-14 from the design
    * (a tail fact folds provisionally, then final: 2; checked once: 1) with the usual headroom;
@@ -108,7 +116,9 @@ export const BUDGET = {
   /**
    * Code a page starts with, gzip bytes (`page-size.check.ts`), and with what its worker loads until a
    * session is open. Set 2026-12-24 from the measured size plus 3%. Room for something new comes from
-   * loading it when it is used, not from a higher limit.
+   * loading it when it is used, not from a higher limit. The one exception, 2026-12-28: the module that
+   * judges rights (74 KB) is asked before the first entry is read, so `worker` and `open` are the size with it plus 1%. The same day
+   * the connections' code left the tab's first script, and `tab` came down. CI's gzip gives some 200 bytes more than a Node with the system's zlib.
    */
-  pageSize: { tab: 37_500, worker: 668_500, open: 728_500 },
+  pageSize: { tab: 33_600, worker: 734_000, open: 789_500 },
 } as const

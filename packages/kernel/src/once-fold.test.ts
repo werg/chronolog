@@ -1,5 +1,7 @@
+import { openRules } from './log-rules.fixture.js'
 import { describe, expect, it } from 'vitest'
-import { type AuthorityOracle, type DomainProgram, DomainFoldEngine, type FoldRow, ProgramRejectedError } from './domain-fold.js'
+import { type DomainProgram, DomainFoldEngine, type FoldRow, ProgramRejectedError } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 import { entryBy } from './entry.fixture.js'
 import type { EntryDraft, LogEntry } from './log-entry.js'
 import { OnceMarks } from './once-marks.js'
@@ -11,10 +13,7 @@ const [phone, laptop, ben] = [33, 34, 35].map(n => new Uint8Array(32).fill(n)) a
 const entry = (at: number, draft: EntryDraft = {}, by = phone): LogEntry => entryBy(by, START + at, { log: LOG, commands: [{ topic: 'a', command: 'add', input: {} }], ...draft })
 const asks = (at: number, id: string, ends: number | null | undefined, more: EntryDraft = {}, by = phone): LogEntry => entry(at, { request: { id, ...(ends === undefined ? {} : { ends: ends === null ? null : START + ends }) }, ...more }, by)
 const [ann, annToo] = [entry(1).by, entry(1, {}, laptop).by]
-const oracle: AuthorityOracle = {
-  can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }),
-  account: by => (by === ann || by === annToo ? 'ann' : undefined),
-}
+const oracle: LogRules = openRules({ person: ({ by }) => (by === ann || by === annToo ? 'ann' : null) })
 function engine(parallel = true) {
   const e = new DomainFoldEngine({
     domain: 'app', label: 'public', logId: LOG,
@@ -29,7 +28,7 @@ function engine(parallel = true) {
   for (const t of ['a', 'b']) e.bindInitial(t, PROG, [])
   return e
 }
-const rows = (entries: readonly LogEntry[], more: Partial<FoldRow> = {}): FoldRow[] => entries.map(entry => ({ entry, authority: oracle, authorityPosition: 0, ...more }))
+const rows = (entries: readonly LogEntry[], more: Partial<FoldRow> = {}): FoldRow[] => entries.map(entry => ({ entry, rules: oracle, ...more }))
 const said = async (e: DomainFoldEngine, entries: readonly LogEntry[], more?: Partial<FoldRow>) => (await e.fold(rows(entries, more))).map(o => o.reason ?? o.status)
 
 describe('a request with an end', () => {

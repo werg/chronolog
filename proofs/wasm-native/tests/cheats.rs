@@ -1,6 +1,7 @@
 //! Runs that never happened, by whoever may choose every row freely: none has a proof.
 
 use chronolog_wasm_native::chip::Chip;
+use chronolog_wasm_native::lower;
 use chronolog_wasm_native::machine::{
     Class, FRAME, FUEL_BIT, Inst, Program, Run, Runs, Shards, Shown, Space, Unit, WINDOW, chips,
 };
@@ -39,6 +40,13 @@ fn program(lines: Vec<Inst>, memory_pages: u32) -> Program {
         ..Default::default()
     }
 }
+/// Tables that are large enough for the rows that were added.
+fn with_room(run: &mut Run) {
+    let rows = run.n_rows();
+    for (log, n) in run.logs.iter_mut().zip(rows.into_iter().map(|(_, n)| n)) {
+        *log = log.map(|log| log.max(n.next_power_of_two().ilog2() as usize));
+    }
+}
 fn used(run: &Run) -> Vec<(Chip, usize)> {
     chips()
         .into_iter()
@@ -46,22 +54,28 @@ fn used(run: &Run) -> Vec<(Chip, usize)> {
         .filter_map(|(c, log)| Some((c, (*log)?)))
         .collect()
 }
-fn sharded(run: &Run, n: usize, hiding: bool) -> (System, Shards<'_>) {
-    let shards = run.split(n, &mut rng());
+fn sharded<'a>(program: &'a Program, run: &'a Run, n: usize, hiding: bool) -> (System, Shards<'a>) {
+    let shards = run.split(program, n, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
     (System::new(used, 1, hiding, n), shards)
 }
 fn holds(program: &Program, run: &Run, shown: &Shown) -> bool {
-    let boundary = program.boundary(shown);
+    let boundary = program.boundary(run, shown);
     let holds = |hiding| {
         let system = System::new(used(run), 1, hiding, 1);
         let proof = system.prove(&[], &boundary, |_| run.columns(), rng());
         system.verify(&[], &boundary, &proof).is_ok()
     };
     let open = holds(false);
+    if !open && std::env::var("LOOK").is_ok() {
+        let (chips, columns) = (used(run), run.columns());
+        let all: Vec<_> = chips.iter().map(|(c, _)| c).zip(&columns).collect();
+        all.iter().filter_map(|(c, t)| c.check(t).err()).for_each(|e| println!("row: {e}"));
+        chronolog_wasm_native::bus::leftovers(&all, &boundary).iter().take(8).for_each(|l| println!("left: {l:x?}"));
+    }
     // The same rows in three proofs
-    let (system, shards) = sharded(run, 3, false);
+    let (system, shards) = sharded(program, run, 3, false);
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     assert_eq!(open, system.verify(&[], &boundary, &proof).is_ok());
     // With hiding nobody gets a proof out of the honest prover if there is none
@@ -200,6 +214,7 @@ fn a_cell_has_one_history() {
         other
             .rows_of("cells")
             .extend([on, 1, 0, cell, cell, 0, 0, time, 1]);
+        with_room(&mut other);
         others.push(other);
     }
     for run in others {
@@ -239,7 +254,7 @@ fn what_is_drawn_depends_on_what_is_shown() {
     let system = System::new(used(&run), 1, false, 1);
     // The same mask each time, so that only what is claimed can make a difference
     let same = || StdRng::seed_from_u64(1);
-    let prove = |shown: &Shown| system.prove(&[], &p.boundary(shown), |_| run.columns(), same());
+    let prove = |shown: &Shown| system.prove(&[], &p.boundary(&run, shown), |_| run.columns(), same());
     let proof = prove(&run.shown);
     assert!(proof == prove(&run.shown));
     assert!(
@@ -258,7 +273,7 @@ fn a_hiding_proof_is_another_one_each_time() {
     let (p, run) = (five(), five().run(&[], 10).unwrap());
     let system = System::new(used(&run), 1, true, 1);
     let [a, b] =
-        [(); 2].map(|()| system.prove(&[], &p.boundary(&run.shown), |_| run.columns(), rng()));
+        [(); 2].map(|()| system.prove(&[], &p.boundary(&run, &run.shown), |_| run.columns(), rng()));
     let (a, b) = (&a[0], &b[0]);
     let same = a
         .as_chunks::<8>()
@@ -406,9 +421,9 @@ fn a_step_of_blake3_is_done_and_not_otherwise() {
 fn shards_belong_together() {
     let p = five();
     let run = p.run(&[], 10).unwrap();
-    let boundary = p.boundary(&run.shown);
+    let boundary = p.boundary(&run, &run.shown);
     for hiding in [false, true] {
-        let (system, shards) = sharded(&run, 3, hiding);
+        let (system, shards) = sharded(&p, &run, 3, hiding);
         let [a, b] = [(); 2].map(|()| system.prove(&[], &boundary, |i| shards.columns(i), rng()));
         system.verify(&[], &boundary, &a).unwrap();
         let no = |proof: Vec<Vec<u8>>| assert!(system.verify(&[], &boundary, &proof).is_err());
@@ -417,7 +432,7 @@ fn shards_belong_together() {
         no(vec![a[0].clone(), a[1].clone(), a[1].clone()]);
         // The commitments of one, and the rest of another
         let mut mixed = a.clone();
-        let blinds = run.split(3, &mut rng());
+        let blinds = run.split(&p, 3, &mut rng());
         let other = system.prove(&[], &boundary, |i| blinds.columns(i), rng());
         mixed[1] = other[1].clone();
         no(mixed);
@@ -451,6 +466,8 @@ fn a_region_is_born_once() {
         let mut program = program(lines, 0);
         program.first.own = true;
         program.first.system = Some(0);
+        // There is one module besides, of which nothing is said
+        program.facts = vec![(Space::Facts.first_cell(), 1)];
         program
     };
     let end = LAST_NUMBERS[1];
@@ -479,9 +496,9 @@ fn a_region_is_born_once() {
         assert!(!holds(&program, &run, &run.shown), "{numbers:?}");
         // The same with the line of births as it would have to be, whatever order they had
         let rows = run.rows_of("bear");
-        let width = rows.len() / 4 / numbers.len();
+        let width = rows.len() / REGIONS.len() / numbers.len();
         for (kind, (first, bit)) in REGIONS.into_iter().enumerate() {
-            let mut of: Vec<usize> = (kind..4 * numbers.len()).step_by(4).collect();
+            let mut of: Vec<usize> = (kind..REGIONS.len() * numbers.len()).step_by(REGIONS.len()).collect();
             of.sort_by_key(|n| rows[n * width + 9]);
             let mut before = first ^ 1 << bit;
             for n in of {
@@ -499,5 +516,145 @@ fn a_region_is_born_once() {
             fine,
             "{numbers:?}, in order"
         );
+    }
+}
+
+/// Lines that say of these cells that nobody opens them, each from its first to its last one and whether they are of added pages, and then `then`.
+fn resting(ranges: &[(u64, u64, u64)], then: Vec<Inst>, pages: (u32, u32)) -> Program {
+    let mut lines = vec![];
+    let mut add = |i: Inst| {
+        let next = lines.len() as u32 + 1;
+        lines.push(Inst { next, ..i });
+    };
+    for (first, last, added) in ranges {
+        for (slot, v) in [(4, first), (5, last), (6, added)] {
+            add(inst(Class::Li, 0, slot, 0, 0, [*v, 0, 0]));
+        }
+        add(inst(Class::Rest, 4, 0, 5, 0, [6, 0, 0]));
+    }
+    then.into_iter().for_each(add);
+    let mut program = program(lines, pages.0);
+    program.first.max_pages = pages.1;
+    program.first.globals = vec![pages.1 as u64; 2 * (pages.1 > 0) as usize];
+    program
+}
+fn opened(program: &Program) -> Run {
+    use chronolog_wasm_native::machine::{Lie, Passes};
+    program.passes(&[], 1 << 10, u64::MAX, Some(Lie::Opened), Default::default()).unwrap()
+}
+
+/// Whoever says that nobody opens some cells says it for the whole run, and of cells that a memory has.
+#[test]
+fn cells_at_rest_are_not_opened() {
+    let first = MEMORY / 8;
+    let (added, end) = (first + 2 * 8192, first + 3 * 8192);
+    // Reads the memory at this cell, after it added its third page
+    let load = |cell: u64| {
+        vec![
+            inst(Class::Li, 0, 2, 0, 0, [added >> 13, 0, 0]),
+            inst(Class::Grow, 2, 0, 0, 0, [0; 3]),
+            inst(Class::Load, 0, 1, 7, 0, [cell * 8, u64::MAX, 0]),
+            inst(Class::Show, 0, 0, 1, 0, [0; 3]),
+            inst(Class::Halt, 0, 0, 0, 0, [0; 3]),
+        ]
+    };
+    let check = |ranges: &[(u64, u64, u64)], cell: u64, fine: bool| {
+        let p = resting(ranges, load(cell), (2, 3));
+        let run = opened(&p);
+        assert_eq!(holds(&p, &run, &run.shown), fine, "{ranges:x?} {cell:x}");
+        // The honest prover sees it too, unless it lies in no memory or on the other chain
+        if fine {
+            p.run(&[], 1 << 10).unwrap();
+        }
+    };
+    let at = first + 5000;
+    // All others, in any order, up to both ends and right beside the one that is opened
+    check(&[(first, at - 1, 0), (at + 1, added - 1, 0), (added, end - 1, 1)], at, true);
+    check(&[(at + 1, at + 9, 0), (at + 10, added - 1, 0), (first, at - 1, 0)], at, true);
+    check(&[(at, at, 0)], at + 1, true);
+    check(&[(first, added - 1, 0), (added, added + 6, 1), (added + 8, end - 1, 1)], added + 7, true);
+    // The one that is opened is among them: alone, as the first, in the middle or as the last one
+    for (from, to) in [(at, at), (at, at + 7), (at - 7, at + 7), (at - 7, at), (first, added - 1)] {
+        check(&[(from, to, 0)], at, false);
+        let p = resting(&[(from, to, 0)], load(at), (2, 3));
+        assert!(p.run(&[], 1 << 10).is_err());
+        // The same with the row before the cell's in the chain, and not after it
+        let mut run = opened(&p);
+        let before = {
+            let cells = run.rows_of("cells");
+            let n = cells.chunks(CELL).position(|r| r[3] == at).unwrap() * CELL;
+            let after = cells.chunks(CELL).position(|r| r[4] == at).unwrap() * CELL;
+            let before = std::mem::replace(&mut cells[n + 4], first - 1);
+            cells[n + 8] = 0;
+            (cells[after + 4], cells[after + 8]) = (to, 1);
+            assert_eq!(before, to);
+            [at, 1]
+        };
+        run.rows_of("rest")[13..15].copy_from_slice(&before);
+        assert!(!holds(&p, &run, &run.shown));
+    }
+    let new = added + 7;
+    for range in [(new, new, 1), (added, end - 1, 1)] {
+        check(&[range], new, false);
+    }
+    // Over the borders of the memory, and outside of all
+    check(&[(first - 1, at - 1, 0)], at, false);
+    check(&[(at + 1, added, 0)], at, false);
+    check(&[(at + 1, end - 1, 0)], at, false);
+    check(&[(end, end + 7, 0)], at, false);
+    // Of pages that are added there is one chain, over all memories ([`Outline::grown`]). It holds that nobody opens these, since no memory gets there; and it ends where the last memory does
+    let all = first + (lower::program::NUMBERS << (WINDOW + 1 - 3));
+    check(&[(added, end, 1)], at, true);
+    check(&[(added, all - 1, 1)], at, true);
+    check(&[(added, all, 1)], at, false);
+    check(&[(added, all + 1, 1)], at, false);
+    check(&[(first - 1, at, 1)], at, false);
+    // Nor does it help to go beyond the memory with a cell that is opened
+    check(&[(added, all - 1, 1)], new, false);
+    // Two that share a cell
+    check(&[(at + 1, at + 9, 0), (at + 9, at + 12, 0)], at, false);
+    // Neither of the chains, and that of the other pages
+    check(&[(at + 1, at + 9, 2)], at, false);
+    check(&[(added, added + 6, 0)], new, false);
+    // A page that was there at first isn't in the other chain, so this holds and says nothing of the cell that is opened: whoever takes the line has to know which pages were there (seal/system/src/slices.rs)
+    let p = resting(&[(at, at, 1)], load(at), (2, 3));
+    let run = opened(&p);
+    assert!(holds(&p, &run, &run.shown) && p.run(&[], 1 << 10).is_err());
+    // Nor are there cells between nowhere and nowhere
+    check(&[(at + 1, at, 0)], at, false);
+    check(&[(at + 9, at + 1, 0)], at, false);
+}
+
+/// A range that ends before it begins would lead the chain back, to a cell that was opened already.
+#[test]
+fn the_chain_of_cells_does_not_go_back() {
+    let slot = |n: u64| chronolog_wasm_native::lower::program::SLOTS | n;
+    // Beyond slot 1 nobody opens the next one, up to the one before it
+    for (from, to, fine) in [(slot(2), slot(2), true), (slot(2), slot(0), false)] {
+        let p = resting(&[(from, to, 0)], five().first.lines, (0, 0));
+        let mut run = opened(&p);
+        if fine {
+            assert!(holds(&p, &run, &run.shown));
+            continue;
+        }
+        // What is shown comes from a second slot 1, as in `a_cell_has_one_history`
+        let show = run.rows_of("show");
+        let (n, time) = (show.len(), show[3] + 1);
+        let written = std::mem::replace(&mut show[n - 1], 0);
+        show[n - 2] = 0;
+        run.rows_of("rest")[13..15].copy_from_slice(&[slot(1), 1]);
+        let cells = run.rows_of("cells");
+        let at = cells.chunks(CELL).position(|r| r[3] == slot(1)).unwrap() * CELL;
+        cells[at + 7] = written;
+        (cells[at + 4], cells[at + 8]) = (slot(0) - 1, 0);
+        let after = cells.chunks(CELL).position(|r| r[3] == slot(4)).unwrap() * CELL;
+        (cells[after + 4], cells[after + 8]) = (slot(1), 1);
+        cells.extend([1, 1, 0, slot(1), slot(0), 0, 0, time, 1]);
+        let shown = Shown { values: vec![(0, 0)], listed: None };
+        // All fits but for the one row
+        for ((chip, _), table) in used(&run).iter().zip(run.columns()) {
+            assert_eq!(chip.check(&table).is_err(), chip.name == "rest", "{}", chip.name);
+        }
+        assert!(!holds(&p, &run, &shown));
     }
 }

@@ -17,7 +17,7 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 
 | Step | Code | Why it holds |
 | --- | --- | --- |
-| The statement is bound before any challenge: shown words, boundary, hiding flag, chips and sizes, pinned root, number of shards. Several shards draw from all roots. | `system.rs` `about`, `shared`; `observe_words` first | Every item is hashed with a length. Rate and queries are fixed by the verifier. |
+| The statement is bound before any challenge: shown words, boundary, hiding flag, chips and sizes, the pinned root of each module, number of shards. Several shards draw from all roots. | `system.rs` `about`, `shared`; `observe_words` first | Every item is hashed with a length. Rate and queries are fixed by the verifier. |
 | The proof bytes are canonical. | `finalize`; the root is the first 32 bytes | `tests/attacks.rs` `every_byte_of_a_proof_counts`; `cheats.rs` `shards_belong_together` |
 | The commitment opens to tables. | `wide.rs` `verify` | Merkle binding and proximity. The lane weights are drawn after the lane values. |
 | Claims on bits become one point. | `opening.rs` | Sumchecks and ring switching. A table's weight is cut at its true length. |
@@ -39,6 +39,26 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 **The step that needed a salt.** A Merkle opening carries the sibling leaf's hash. FRI opens `C` on that sibling's coset, so whoever can predict all rows can solve the pad, recompute
 the sibling leaf, and confirm the guess. Name proofs were safe even before, because their rows always hold a 256-bit secret (the run's salt, or a hidden program's). `System` with `hiding` alone was not.
 **Fixed in `ab86c0fb2`:** a random salt of 128 bits in each leaf, hashed and never combined (`wide.rs` `a_leaf_beside_an_opened_one_tells_nothing`), for about 4 KB per proof.
+
+## Cells that nobody opened
+
+A line `Rest` (`machine.rs`, chip "rest") says of cells A to L that no row of the whole run opened any of them. The system uses it for pages of a job's saved memory that a slice never touched: they keep their hash, and are neither
+brought nor looked at.
+
+1. **What opens a cell.** Every access takes a tuple `MEM(cell, value, time)` away and puts one back, so each cell that is used has a first tuple. Three chips push one: `cells`, with a link of the first `CHAIN`; `grown cells`, with a link
+   of the second one, for a page that a `Grow` line added; and `inherited`, for a region that a `Bear` line began. No others do.
+2. **Links only rise.** A row of the first two chips pulls the number `before`, pushes `cell`, and holds `before < cell` over 64 bits. A `Rest` row pulls `before`, pushes L, and holds `before < A` and `A <= L`. So it is a rising link too.
+3. **How many cross a place.** The bus is balanced, so for each number c the links from below c to c or above are as many as the verifier's beginnings below c less its ends below c. A space from s to e, exclusive, begins at `s - 1` and
+   ends at `e`. The second word of a link says whether its number is a cell that is used, or only an end. The first chain ends with a 0 there and a `Rest` on it has a 1, so its last link is never a `Rest`. So for c in one space it is one link, and between two spaces none, if at least one number lies between the end of one space and the first cell of the next. `spaces()` has to hold that, and a test checks it.
+4. **So there is no room.** A link that opens c crosses c. So does a `Rest` with A <= c <= L, since `before < A <= c`. Both can't be.
+5. **Over a border.** A `Rest` that begins before its memory or ends after it would cross a place where no link does. An empty or reversed range would be a link that doesn't rise, and could make up for a second one: 2. forbids it. That
+   a place has one memory and several users (threads, or a copy that was mapped as shared) changes nothing: the cell is the same, and is opened once.
+6. **What the line doesn't say.** It speaks of one chain. The third word of a link says which, and every link keeps it. The pages that a module begins with are opened on the first chain only, since `memory.grow` adds only pages above them, and all
+   others on the second one only. A `Rest` on the second chain over a module's first pages holds and says nothing about them. So whoever uses it splits the range there, by the module that it compiled itself. And it says nothing about a region that was born, whose cells `inherited` opens: slices have one
+   process and none is born in them, and stages with more of them need another rule first.
+7. **Cells of the image.** The verifier gives the first value of each cell of a module's data. Its tuple has to be taken, so each is opened, and no `Rest` can cover one. A proof that lists what it used of its programs (`opened.rs`) leaves
+   the cells of all other chunks out of the spaces, so no link crosses them, a `Rest` neither. So a page with data can't be called untouched in the first slice of a job, where that would say that it's empty. The system doesn't rely on
+   this: in a first slice it asks for every page from the first to the last one with data (`sites::DATA`).
 
 ## Error in bits
 
@@ -64,7 +84,8 @@ Everything else is below 2^-115. A forger gets the worst step per hash tried. Th
 2. **Cap the sizes.** Classes stop at 29: class 30's code term is 2^-99. Every `System` computes its terms and refuses to exist above 2^-100 a step, and `stated` refuses such sizes before
    building anything. This allows 64 shards up to class 23, 20 for classes 24 and 25, 4 for 26 and 27, 2 for 28 and 1 for 29. Before this, a forger could pay once for huge tables (accepted
    down to 2^-73.5) and then try cheap hashes.
-3. **For longer translations:** two independent sets of β, γ for the bus. That squares its term, for about twice the bus's share of proving.
+3. **For more shards in a fold:** work before β, γ are drawn, at most 8 bits, after the commitments of all shards ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md#work-before-the-common-numbers)). The bus's error stays above 2^-100 there, and a
+   try costs more hashes for it. `Soundness` keeps both numbers, and no other step has work. Two independent sets of β, γ would square the term instead, for about twice the bus's share of proving.
 
 Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2^-100.03), and one proof sums to 2^-99 to 2^-98.2. `tests/limits.rs` checks every class with up to 65,536 shards, and the refusals. A fold of folds adds no worse step. WASM_NATIVE_FOLDING.md agrees, now with the zero-fingerprint half of the bus term.
 
@@ -79,28 +100,35 @@ Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2
   proof per chip.
 - Upstream's wrapper and m4 have no published proof that we know of.
 - The `8n/|F|` constant is our reading of the papers. It needs checking against their exact statements.
-- `grown cells` ends its chain on the end cell with no "used" bit. It is safe only because a grown cell needs a `grow` of its page, which the lowering never does beyond the maximum.
+- `grown cells` ends its chain on the end cell with nothing in the "used" word. It is safe only because a grown cell needs a `grow` of its page, which the lowering never does beyond the maximum.
 - Pinned columns aren't used by name proofs, only by folds, whose check is fixed by the verifier. Their root is bound in `about`.
 - BLAKE3 has 7 rounds, against SHA-256's 64. Using its compression with our own flags is beyond what BLAKE3's designers claim.
-- **32 bits.** The checker, `system.wasm` and `translate.wasm` run as wasm32, and the tests run on 64 bits. There, `as usize` cuts a number, sums and products of `usize` wrap in release, and `<<` loses high
-  bits, which `overflow-checks` doesn't see either (it checks only by how much one shifts). Two places are known, both as of `89bacee71`:
-  - `wasi_ext.map_shared` with an offset of 4 GiB or more (`host.rs`, `take_shared` and `give_shared`): the program would see the start of the file, where the reference has zeros. That is a false proof. Found by reading.
-  - The guards on sizes (`system_at`, `Soundness`, `shape`): with several shards, sizes pass that 64 bits refuse. The bus term is then 2^-95 or worse where we claim 2^-100. A table whose length wrapped is opened
-    as a shorter one, so we found no false proof from it. The lengths have to be summed in `u64` and bounded (2^28 elements) before anything else uses them, and `tuples * shards` counted in `u64`.
-  - One product is left that nothing bounds by itself: `size * n` in `live` (`lower/src/lib.rs`), the registers that live across blocks times the blocks. Were it to wrap, the lowering would take registers for dead that
-    aren't. In `translate.wasm` it can't: the loop over it would take more than the 2^29 steps of a proof. In the checker, only the 2 MB that a module may have and the checker's memory keep it below 2^32, and by our
-    estimate not by much. It should be a checked product.
+- **32 bits.** The checker, `system.wasm` and `translate.wasm` run as wasm32, and the tests run on 64 bits. What guards against numbers that are cut off or wrap is below, under Closed. What `<<` loses in the high bits is seen by none of it. No test runs the checker's own arithmetic at its limits as wasm32.
+
+## Closed
+
+These were in 0.9.0 and earlier, as far as those had the code, and in anything built from main before `da8c483a1`. Proofs from there are not to be trusted.
+
+- **The lowering lost a value** that a program puts in two places (`trim`). The checker makes its lines by the same lowering, so it took proofs of what the program doesn't compute. This could concern any program. Fixed in `da8c483a1`, with tests of the passes (`lower/src/passes.rs`).
+- **`wasi_ext.map_shared` from 4 GiB on** showed the start of the file, where the reference has zeros. Every number of 64 bits that becomes a size goes through `fit` now, which ends a run without a proof. `tools/check-proof-casts.ts` finds a cast that doesn't, and the workflow runs it. The checker
+  and the trusted modules are built with checks for overflow, so a sum that wraps ends them.
+- **The guards on sizes** passed what 64 bits refuse, with a bus term of 2^-95 or worse where we claim 2^-100. Tuples over all shards are counted in 64 bits, and `has_places` refuses a shard whose places don't fit into 32. We found no false proof from it.
+- **`size * n` in `live`** is a checked product. We found no program for which it would have wrapped.
+- **The environment:** a variable given twice counted once for the statement and once for the program. No list of a request may name anything twice. And `PWD` given or left out had one name for two runs; now nothing makes a `PWD` that wasn't given, and `proc_getcwd` says where a process is.
+
+Found by the same review in the next build, where runs read the log, and closed there (`e55de6de7`) before any of it came to main: the prover could give the fields of an answer in an order that the runtime doesn't show, and could give sealed content as it is stored, which the runtime opens or refuses; and the
+checker didn't look at whether a run was asked for with the log as files.
 
 ## What has been read
 
-For false proofs, line by line, with two questions: does the run depend on something that the statement doesn't say, and does the statement say something that nobody checked? Read as of `8a9671df4` to `89bacee71`; what changed since hasn't been.
+For false proofs, line by line, with two questions: does the run depend on something that the statement doesn't say, and does the statement say something that nobody checked? Read as of `8a9671df4` to `da8c483a1`, each part once: what changed in a part after it was read hasn't been.
 
 - **Read whole:** in `proofs/system/core/src` all but the files below; `seal/seal`, `seal/system`, `seal/runtime`, `seal/translate`, `seal/sha2`; `system/compiler/src/exec.rs` but for some conversions of floats; `frontend.rs` but for its table of SIMD opcodes; `run-statement`;
-  the checker's `lib.rs` and `wire.rs`; `sizes.rs`, `drawn.rs`.
-- **Read in part:** `lower/src/lib.rs` (imports, roles, bounds of memory, how a module's tables and data are laid out). For 32 bits: the arithmetic on sizes in `lower/` but for `vector.rs` and `float.rs`; `system.rs`, `bus.rs`, `opening.rs`, `stated.rs` and `wide.rs` where they compute sizes and places, and upstream's `layout_round`, FRI verifier and Merkle
+  the checker's `lib.rs` and `wire.rs`; `sizes.rs`, `drawn.rs`; `lower/`'s passes (`follow`, `live`, `trim`), `slots.rs`, `vector.rs` and `float.rs`; the folded form of proofs, as of `40d5e421e` of the next build.
+- **Read in part:** `lower/src/lib.rs` (imports, roles, bounds of memory, how a module's tables and data are laid out). For 32 bits: the arithmetic on sizes in `lower/`; `system.rs`, `bus.rs`, `opening.rs`, `stated.rs` and `wide.rs` where they compute sizes and places, and upstream's `layout_round`, FRI verifier and Merkle
   trees.
 - **Nobody has read:** `reference.rs`, `dylink.rs` and `request.rs` of the core (the reference and the native side only: a mistake there makes a test blind, not a proof false); `simd.rs`, `softfloat.rs`,
-  `ir.rs` and `abi.rs` of the compiler; upstream's ring switching and m4 for 32 bits; the passes of `lower/` (`live`, `trim`, `slots.rs`, `vector.rs`) for what they do to a program, which only tests show.
+  `ir.rs` and `abi.rs` of the compiler; upstream's ring switching and m4 for 32 bits.
 
 `private-balance` and `private-notes` import only `args_get`, `args_sizes_get`, `fd_read`, `fd_write` and `proc_exit`, and are proved without the system. The environment, time, answers and maps of files can't reach
-them. The guards on sizes above are in the checker that logs use for them.
+them. The lost value and the guards on sizes could.

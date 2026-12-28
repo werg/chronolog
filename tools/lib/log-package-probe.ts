@@ -9,7 +9,6 @@ import {
   createLiveView,
   createLog,
   createLogIdentity,
-  createSessionEffects,
   defineApplication,
   LogApplicationSession,
   LogService,
@@ -20,6 +19,7 @@ import {
 import {
   bindLogEffects,
   createEffectDeliverySupervisor,
+  createSessionEffects,
   createTransactionalEffectSink,
   effectPayloadDigest,
 } from '@chronolog/peer-session/effects'

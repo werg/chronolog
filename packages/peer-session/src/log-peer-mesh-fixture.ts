@@ -14,14 +14,15 @@ import { loadCommitteeEngine } from './native.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { wantedNeighbours } from './log-peer-mesh.js'
 import type { SettlementPolicy } from './log-anchors.js'
-import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
 import { serveWorkerWebRtcConnections, type WorkerWebRtcServer } from './worker-transport.js'
 
 export type Identity = ReturnType<typeof createLogIdentity>
 
 /** Service calls that pull facts: a paused device's are refused, so whatever it gets came over links. */
-const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'compareCopies', 'boot'])
+const PULLS = new Set<string>(['pullAfter', 'newsSince', 'entriesNamed', 'compareCopies', 'boot'])
 
 export interface Gate {
   paused: boolean

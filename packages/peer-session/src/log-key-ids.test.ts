@@ -1,7 +1,8 @@
 import { KEY_SCHEME } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { LogService, createLog, createLogIdentity } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, verifyLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
 import { LogSignals, type LogSignalsHost } from './log-signals.js'
 
@@ -26,7 +27,7 @@ function receiver(listed: Map<unknown, Uint8Array>, now: () => number = () => Da
     logId: LOG_ID, id: me.id, signingSeed: me.signingSeed, lifetime: lifetime.signal, now,
     mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: keyId => listed.get(keyId) ?? null,
     seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
-    relay: async () => undefined, wakeRelay: () => undefined,
+    relay: async () => undefined, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
   }
   const signals = new LogSignals(host)
   const heard: unknown[] = []
@@ -43,7 +44,7 @@ describe('signal frames by key id', () => {
       logId: LOG_ID, id: me.id, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
       mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: () => null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
-      relay: async frame => { relayed.push(frame) }, wakeRelay: () => undefined,
+      relay: async frame => { relayed.push(frame) }, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
     })
     await signals.send('chat', 'hi')
     expect(relayed).toHaveLength(1)

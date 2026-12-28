@@ -217,7 +217,7 @@ Postgres](LOGS_AND_POSTGRES.md).
 | Rules | `proof` | Until then |
 |---|---|---|
 | Ledger kernel and CRL predicates | The aim of the parallel study | `stood`, `signed` |
-| Authority (Datalog), admission, history, headers | Good second target: one fixed program that **every** log uses | `signed`, `rerun` |
+| Authority (the program of rights and the fold's checks), admission, history, headers | Good second target: one fixed program that **every** log uses | `signed`, `rerun` |
 | Reducers compiled from Rust to WebAssembly | Later, with a machine that proves WebAssembly | `rerun`, `signed`, `stood` |
 | JavaScript reducers | No plan | `rerun`, `signed`, `stood` |
 

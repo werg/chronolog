@@ -7,7 +7,7 @@ use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     lower,
-    machine::{Program, Run, Runs, Space, chips},
+    machine::{Run, Runs, Space, chips},
     sizes::{Kind, Sizes, of_class},
     stated::{self, Question},
     system::System,
@@ -17,9 +17,9 @@ use serde_json::Value;
 
 /// A case of the other provers' tests: its module, and what it is asked.
 fn case(name: &str) -> (Vec<u8>, Question) {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/fixtures");
     let cases: Value =
-        serde_json::from_slice(&std::fs::read(fixtures.join("../../system/cases.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(fixtures.join("../cases.json")).unwrap()).unwrap();
     let mut cases = cases.as_array().unwrap().iter();
     let input = &cases.find(|c| c["name"] == name).unwrap()["input"];
     let (asked, module) = request::read(&input.to_string(), &fixtures).unwrap();
@@ -30,7 +30,7 @@ fn case(name: &str) -> (Vec<u8>, Question) {
         salt: asked.salt,
         args: asked.args.into_iter().map(String::into_bytes).collect(),
         input: asked.stdin,
-        environment: statement::environment(time, &asked.intent_id, &asked.cwd, &variables)
+        environment: statement::environment(time, &asked.intent_id, &variables)
             .unwrap(),
         place: b"a log, a topic".to_vec(),
         max_fuel: asked.max_fuel,
@@ -43,7 +43,7 @@ fn by_reference(module: &[u8], of: &Question) -> (Digest, u64) {
     let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
     let (time, rest) = of.environment.split_at(8);
     let mut rest = rest.split(|b| *b == 0).map(text);
-    let (intent_id, cwd) = (rest.next().unwrap(), rest.next().unwrap());
+    let intent_id = rest.next().unwrap();
     let variables = rest.filter(|v| !v.is_empty());
     let asked = Invocation {
         args: of.args.iter().map(|a| text(a)).collect(),
@@ -54,7 +54,6 @@ fn by_reference(module: &[u8], of: &Question) -> (Digest, u64) {
                     .unwrap()
             })
             .collect(),
-        cwd,
         intent_id,
         time_ms: i64::from_le_bytes(time.try_into().unwrap()),
         stdin: of.input.clone(),
@@ -114,7 +113,7 @@ fn a_hidden_program_has_proofs() {
         panic!("a class")
     };
     let mut other = proof.clone();
-    let each = of_class(Kind::Hidden, class, proof.shards.proofs.len());
+    let each = of_class(Kind::Hidden, class, proof.shards.count());
     other.shards.sizes = Sizes::Each(each, vec![]);
     let said = stated::verify_hidden(&known_by, &other).unwrap_err().to_string();
     assert!(said.contains("tables of just its size"), "{said}");
@@ -130,7 +129,12 @@ fn a_hidden_program_has_proofs() {
         ..of
     };
     assert!(stated::run(&program, Some(&secret), &public, 1 << 24).is_err());
-    assert!(stated::run(&known, None, &public, 1 << 24).is_ok());
+    let (_, name, _) = stated::run(&known, None, &public, 1 << 24).unwrap();
+    // But for one that nobody hides, whose run has the same name as if it were known
+    let (open, by_all) = stated::in_the_open(&module).unwrap();
+    let (_, same, known_by) = stated::run(&open, Some(&by_all), &public, 1 << 24).unwrap();
+    assert_eq!((same, known_by), (name, stated::commitment(&open, &by_all)));
+    assert!(stated::hide(&module, *b"a program that everybody may see").is_err());
 }
 
 /// Rows of a hidden program that its file doesn't have, or that say something else.
@@ -138,18 +142,12 @@ fn a_hidden_program_has_proofs() {
 fn a_hidden_program_is_the_one_that_was_hashed() {
     let (module, of) = case("private-balance");
     let (program, secret) = stated::hide(&module, [7; 32]).unwrap();
-    // The lines of what closes the run come from the verifier here
-    let open = |program| Program {
-        pinned: false,
-        ..program
-    };
-    let program = open(program);
     let (run, ..) = stated::run(&program, Some(&secret), &of, 1 << 24).unwrap();
     let holds = |run: &Run| {
-        let shards = run.split(1, &mut rng());
+        let shards = run.split(&program, 1, &mut rng());
         let used = chips().into_iter().zip(&shards.sizes);
         let used = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
-        let boundary = open(stated::hidden()).boundary(&run.shown);
+        let boundary = stated::hidden().boundary(run, &run.shown);
         let system = System::new(used, 1, false, 1);
         let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
         system.verify(&[], &boundary, &proof).is_ok()

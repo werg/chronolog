@@ -15,6 +15,7 @@ export default tseslint.config(
       "dist/**",
       "node_modules/**",
       "packages/sqlite-cas/wasm/**",
+      "packages/materializer/wasm/**",
       "packages/sqlite-cas/vendor/**",
       // Historical pre-refactor prototype spikes (graduated into packages/; previously // @ts-nocheck)
       "spikes/shown/host/**",
@@ -61,7 +62,6 @@ export default tseslint.config(
       "**/*.fixture.ts",
       "packages/canonical/src/wasm-compile.ts",
       "packages/materializer/src/wasm-continuation-prototype.ts",
-      "packages/verify/src/worker-jets-fixture.ts",
       "tools/**",
       "examples/**",
       "spikes/**",

@@ -1,4 +1,4 @@
-import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore, type BytesStoreChange, type BytesStoreCondition, type BytesStoreEntry, type BytesStoreMutation, type BytesStoreWriteOptions } from './bytes-store.js'
+import type { BytesStore, BytesStoreCondition, BytesStoreEntry, BytesStoreMutation, BytesStoreWriteOptions } from './bytes-store.js'
 import {
   assertRecordKey,
   decodeRecordValueSync,
@@ -9,11 +9,9 @@ import {
 
 const TABLE = 'values'
 const STAGING = 'checkpoint-staging'
-const CHANGELOG = 'changelog'
-/** Holds the pruned changelog floor and one acknowledged-seq cursor per reading store instance (tab). */
-const CHANGELOG_META = 'changelog-meta'
-const FLOOR_KEY = 'floor'
-const CURSOR_PREFIX = 'cursor:'
+const META = 'changelog-meta'
+/** Under it in `META`: how many writes touched content bodies, which tells a tab that its read cache may be behind. */
+const GENERATION_KEY = 'cas-generation'
 const VERSION = 1
 const DEFAULT_READ_CACHE_BYTES = 32 * 1024 * 1024
 /**
@@ -22,36 +20,12 @@ const DEFAULT_READ_CACHE_BYTES = 32 * 1024 * 1024
  */
 const CAS_BODY_KEY = /^cas\/(?:pub|priv)\/[0-9a-f]{64}$/u
 
-interface MetaFloorRecord {
-  readonly floor: number
-  readonly casGen: number
-}
-
-function readFloorMeta(tx: IDBTransaction): () => MetaFloorRecord {
-  const floor = tx.objectStore(CHANGELOG_META).get(FLOOR_KEY)
-  return () => metaFloorOf(floor.result)
-}
-
-function readLatestSeq(tx: IDBTransaction): () => number {
-  const floor = tx.objectStore(CHANGELOG_META).get(FLOOR_KEY)
-  const last = tx.objectStore(CHANGELOG).openKeyCursor(null, 'prev')
-  return () => {
-    const key = last.result?.key
-    return Math.max(typeof key === 'number' ? key : 0, metaFloorOf(floor.result).floor)
-  }
-}
+const generationOf = (value: unknown): number => typeof value === 'number' ? value : 0
 
 function bumpCasGen(tx: IDBTransaction): void {
-  const meta = tx.objectStore(CHANGELOG_META)
-  const req = meta.get(FLOOR_KEY)
-  req.onsuccess = () => {
-    const cur = metaFloorOf(req.result)
-    meta.put({ floor: cur.floor, casGen: cur.casGen + 1 }, FLOOR_KEY)
-  }
+  const meta = tx.objectStore(META), read = meta.get(GENERATION_KEY)
+  read.onsuccess = () => { meta.put(generationOf(read.result) + 1, GENERATION_KEY) }
 }
-
-const DEFAULT_CHANGELOG_WINDOW = 65_536
-const DEFAULT_CURSOR_TTL_MS = 24 * 60 * 60 * 1000
 
 export interface IndexedDbBytesStoreOpenOptions {
   /** Fail with APPLICATION_DATA_STORAGE_MISSING instead of creating a fresh database. */
@@ -59,34 +33,20 @@ export interface IndexedDbBytesStoreOpenOptions {
   /**
    * Bytes of content-addressed bodies (`cas/pub/<hash>`, `cas/priv/<hash>`) this handle keeps from its
    * reads, key overhead included (default 32 MiB); 0 turns the cache off. A cached body is served
-   * while this handle holds the store's shared lock, whose taking reads the store's latest change
-   * seq: any write since (another tab's too: every writer takes the exclusive lock) empties it.
+   * while this handle holds the store's shared lock, whose taking reads how often bodies were written:
+   * any such write since (another tab's too: every writer takes the exclusive lock) empties it.
    */
   readonly readCacheBytes?: number
-  /** Maximum changelog entries retained behind the latest seq, even when a tab has not acknowledged them. */
-  readonly changelogWindow?: number
-  /** A tab cursor that has not polled `readChangesSince` for this long no longer holds back pruning. */
-  readonly cursorTtlMs?: number
-}
-
-/** `readChangesSince` result; `reset` means the cursor fell below the pruned floor and the caller must fully rescan. */
-export interface IndexedDbChangesResult {
-  readonly latestSeq: number
-  readonly changes: readonly BytesStoreChange[]
-  readonly reset: boolean
 }
 
 /**
- * Multi-tab ACID IndexedDB BytesStore with atomic delta changelog and configurable durability.
- *
- * The changelog is pruned on every `readChangesSince` call: entries at or below
- * the minimum seq acknowledged by every live reading tab are deleted, and the
- * log never retains more than `changelogWindow` entries behind the latest seq.
- * A reader whose cursor fell below the pruned floor (window overflow, or a tab
- * frozen past `cursorTtlMs`) receives `reset: true` with no changes and must
- * rescan the store instead of applying deltas.
+ * Multi-tab ACID IndexedDB BytesStore with configurable durability. A write stores its values and nothing about
+ * them: a page on a new device keeps thousands of content nodes before it can show or send anything, and a row
+ * beside each would double what it waits for.
  */
 export class IndexedDbBytesStore implements BytesStore {
+  readonly conditionalBatchLimit = 2048
+  readonly packsValues = true
   readonly #database: IDBDatabase
   readonly #locks = globalThis.navigator?.locks
   readonly #lockName: string
@@ -95,21 +55,15 @@ export class IndexedDbBytesStore implements BytesStore {
   #cacheSize = 0
   #cacheGen = -1
   #releaseLease: (() => void) | undefined
-  readonly #cursorKey = CURSOR_PREFIX + crypto.randomUUID()
-  readonly #changelogWindow: number
-  readonly #cursorTtlMs: number
-  #cursorRegistered = false
   #pending: Promise<void> = Promise.resolve()
   #closing: Promise<void> | undefined
   #closed = false
   #invalid: Error | undefined
 
-  private constructor(database: IDBDatabase, name: string, changelogWindow: number, cursorTtlMs: number, readCacheBytes: number) {
+  private constructor(database: IDBDatabase, name: string, readCacheBytes: number) {
     this.#database = database
     this.#lockName = 'chronolog-data:' + name
     this.#readCacheBytes = readCacheBytes
-    this.#changelogWindow = changelogWindow
-    this.#cursorTtlMs = cursorTtlMs
     database.onversionchange = () => {
       this.#invalid = new Error('INDEXEDDB_STORE_VERSION_CHANGED')
       this.#releaseLease?.()
@@ -118,11 +72,9 @@ export class IndexedDbBytesStore implements BytesStore {
     }
   }
 
-  static open(name: string, {
-    create = true, readCacheBytes = DEFAULT_READ_CACHE_BYTES, changelogWindow = DEFAULT_CHANGELOG_WINDOW, cursorTtlMs = DEFAULT_CURSOR_TTL_MS,
-  }: IndexedDbBytesStoreOpenOptions = {}): Promise<IndexedDbBytesStore> {
+  static open(name: string, { create = true, readCacheBytes = DEFAULT_READ_CACHE_BYTES }: IndexedDbBytesStoreOpenOptions = {}): Promise<IndexedDbBytesStore> {
     if (typeof indexedDB === 'undefined') return Promise.reject(new Error('BROWSER_STORAGE_BACKEND_UNSUPPORTED'))
-    if (!Number.isSafeInteger(readCacheBytes) || readCacheBytes < 0 || !Number.isSafeInteger(changelogWindow) || changelogWindow < 1 || !Number.isSafeInteger(cursorTtlMs) || cursorTtlMs < 0)
+    if (!Number.isSafeInteger(readCacheBytes) || readCacheBytes < 0)
       return Promise.reject(new Error('INDEXEDDB_STORE_OPTIONS_INVALID'))
     return new Promise((resolve, reject) => {
       let blocked = false, missing = false
@@ -134,8 +86,7 @@ export class IndexedDbBytesStore implements BytesStore {
           request.transaction?.abort()
           return
         }
-        for (const name of [TABLE, STAGING, CHANGELOG_META]) request.result.createObjectStore(name)
-        request.result.createObjectStore(CHANGELOG, { autoIncrement: true })
+        for (const name of [TABLE, STAGING, META]) request.result.createObjectStore(name)
       }
       request.onerror = () => {
         reject(missing ? new Error('APPLICATION_DATA_STORAGE_MISSING') : request.error ?? new Error('INDEXEDDB_STORE_OPEN_FAILED'))
@@ -143,7 +94,7 @@ export class IndexedDbBytesStore implements BytesStore {
       request.onblocked = () => { blocked = true; reject(new Error('INDEXEDDB_STORE_BLOCKED')) }
       request.onsuccess = () => {
         if (blocked) request.result.close()
-        else resolve(new IndexedDbBytesStore(request.result, name, changelogWindow, cursorTtlMs, readCacheBytes))
+        else resolve(new IndexedDbBytesStore(request.result, name, readCacheBytes))
       }
     })
   }
@@ -177,10 +128,10 @@ export class IndexedDbBytesStore implements BytesStore {
     // (facts, outbox, cursors) never bump casGen, so the immutable CAS body cache stays hot.
     if (validate) {
       const hit = this.#cache.has(key)
-      const { casGen, raw } = await this.#readTx(hit ? [CHANGELOG_META] : [TABLE, CHANGELOG_META], tx => {
-        const meta = readFloorMeta(tx)
+      const { casGen, raw } = await this.#readTx(hit ? [META] : [TABLE, META], tx => {
+        const generation = tx.objectStore(META).get(GENERATION_KEY)
         const request = hit ? undefined : tx.objectStore(TABLE).get(key)
-        return () => ({ casGen: meta().casGen, raw: request?.result as unknown })
+        return () => ({ casGen: generationOf(generation.result), raw: request?.result as unknown })
       })
       if (casGen !== this.#cacheGen) this.#clearCache()
       this.#cacheGen = casGen
@@ -199,11 +150,12 @@ export class IndexedDbBytesStore implements BytesStore {
     return this.#decodeRead(key, raw)
   }
 
-  #decodeRead(key: string, raw: unknown): Uint8Array | null {
+  /** `lease`: the one it was read under. What another tab may have changed since isn't kept. */
+  #decodeRead(key: string, raw: unknown, lease = this.#releaseLease): Uint8Array | null {
     if (raw === undefined) return null
     if (!(raw instanceof Uint8Array) || raw.length > MAX_RECORD_ENVELOPE_BYTES) throw new Error('INDEXEDDB_VALUE_CORRUPT')
     const value = decodeRecordValueSync(key, raw, 'INDEXEDDB_VALUE_CORRUPT')
-    if (this.#releaseLease === undefined || !this.#cacheable(key)) return value
+    if (lease === undefined || lease !== this.#releaseLease || !this.#cacheable(key)) return value
     this.#cacheValue(key, value)
     return value.slice()
   }
@@ -237,9 +189,9 @@ export class IndexedDbBytesStore implements BytesStore {
     if (captured.length > 128) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
     for (const key of captured) assertRecordKey(key)
     if (captured.length === 0) return Promise.resolve([])
-    return this.#enqueue(async () => {
-      const hasCacheable = this.#readCacheBytes > 0 && captured.some(k => this.#cacheable(k))
-      if (hasCacheable && this.#releaseLease !== undefined) {
+    return this.#beside(async () => {
+      const hasCacheable = this.#readCacheBytes > 0 && captured.some(k => this.#cacheable(k)), lease = this.#releaseLease
+      if (hasCacheable && lease !== undefined) {
         const missingIndices: number[] = []
         const out: (Uint8Array | null)[] = Array.from({ length: captured.length }, () => null)
         for (let i = 0; i < captured.length; i++) {
@@ -260,7 +212,7 @@ export class IndexedDbBytesStore implements BytesStore {
         })
         for (let j = 0; j < missingIndices.length; j++) {
           const idx = missingIndices[j]!
-          out[idx] = this.#decodeRead(captured[idx]!, raw[j])
+          out[idx] = this.#decodeRead(captured[idx]!, raw[j], lease)
         }
         return out
       }
@@ -283,9 +235,8 @@ export class IndexedDbBytesStore implements BytesStore {
     const durability = options?.durability ?? 'relaxed'
     const touchesCas = CAS_BODY_KEY.test(key)
     return this.#enqueue(async () => {
-      await this.#writeTx(touchesCas ? [TABLE, CHANGELOG, CHANGELOG_META] : [TABLE, CHANGELOG], durability, tx => {
+      await this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
         tx.objectStore(TABLE).put(raw, key)
-        tx.objectStore(CHANGELOG).add({ key, deleted: false })
         if (touchesCas) bumpCasGen(tx)
         return () => undefined
       })
@@ -301,7 +252,7 @@ export class IndexedDbBytesStore implements BytesStore {
     const key = condition?.key, expected = condition?.expected ?? null
     if (key !== undefined) assertRecordKey(key)
     if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
-    if (condition !== null && changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
+    if (condition !== null && changes.length > this.conditionalBatchLimit) throw new Error('BYTES_STORE_BATCH_LIMIT')
     const before = expected === null ? null : Uint8Array.from(expected)
     const encoded = new Map<string, Uint8Array | null>()
     for (const change of changes) {
@@ -315,15 +266,13 @@ export class IndexedDbBytesStore implements BytesStore {
     return this.#enqueue(async () => {
       let failure: unknown
       try {
-        return await this.#writeTx(touchesCas ? [TABLE, CHANGELOG, CHANGELOG_META] : [TABLE, CHANGELOG], durability, tx => {
+        return await this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
           const table = tx.objectStore(TABLE)
           let written = false
           const write = (): void => {
-            const log = tx.objectStore(CHANGELOG)
             for (const [mutationKey, raw] of encoded) {
               if (raw === null) table.delete(mutationKey)
               else table.put(raw, mutationKey)
-              log.add({ key: mutationKey, deleted: raw === null })
             }
             if (touchesCas) bumpCasGen(tx)
             written = true
@@ -372,12 +321,10 @@ export class IndexedDbBytesStore implements BytesStore {
     const durability = options?.durability ?? 'relaxed'
     const touchesCas = encoded.some(entry => CAS_BODY_KEY.test(entry.key))
     return this.#enqueue(async () => {
-      await this.#writeTx(touchesCas ? [TABLE, CHANGELOG, CHANGELOG_META] : [TABLE, CHANGELOG], durability, tx => {
+      await this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
         const table = tx.objectStore(TABLE)
-        const log = tx.objectStore(CHANGELOG)
         for (const entry of encoded) {
           table.put(entry.value, entry.key)
-          log.add({ key: entry.key, deleted: false })
         }
         if (touchesCas) bumpCasGen(tx)
         return () => undefined
@@ -389,9 +336,8 @@ export class IndexedDbBytesStore implements BytesStore {
     assertRecordKey(key)
     const durability = options?.durability ?? 'relaxed'
     const touchesCas = CAS_BODY_KEY.test(key)
-    return this.#enqueue(() => this.#writeTx(touchesCas ? [TABLE, CHANGELOG, CHANGELOG_META] : [TABLE, CHANGELOG], durability, tx => {
+    return this.#enqueue(() => this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
       tx.objectStore(TABLE).delete(key)
-      tx.objectStore(CHANGELOG).add({ key, deleted: true })
       if (touchesCas) bumpCasGen(tx)
       return () => undefined
     }))
@@ -406,12 +352,10 @@ export class IndexedDbBytesStore implements BytesStore {
       for (let i = 0; i < unique.length; i += 128) {
         const chunk = unique.slice(i, i + 128)
         const touchesCas = chunk.some(k => CAS_BODY_KEY.test(k))
-        await this.#writeTx(touchesCas ? [TABLE, CHANGELOG, CHANGELOG_META] : [TABLE, CHANGELOG], durability, tx => {
+        await this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
           const table = tx.objectStore(TABLE)
-          const log = tx.objectStore(CHANGELOG)
           for (const key of chunk) {
             table.delete(key)
-            log.add({ key, deleted: true })
           }
           if (touchesCas) bumpCasGen(tx)
           return () => undefined
@@ -431,16 +375,14 @@ export class IndexedDbBytesStore implements BytesStore {
       encoded.push({ key: entry.key, value: encodeRecordValueSync(entry.key, entry.value) })
     }
     const touchesCas = encoded.some(entry => CAS_BODY_KEY.test(entry.key))
-    return this.#enqueue(() => this.#writeTx(touchesCas ? [TABLE, CHANGELOG, CHANGELOG_META] : [TABLE, CHANGELOG], 'strict', tx => {
+    return this.#enqueue(() => this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], 'strict', tx => {
       const table = tx.objectStore(TABLE)
-      const log = tx.objectStore(CHANGELOG)
       let initialized = false
       const count = table.count()
       count.onsuccess = () => {
         if (count.result !== 0) return
         for (const entry of encoded) {
           table.add(entry.value, entry.key)
-          log.add({ key: entry.key, deleted: false })
         }
         if (touchesCas) bumpCasGen(tx)
         initialized = true
@@ -522,86 +464,6 @@ export class IndexedDbBytesStore implements BytesStore {
     } finally { release(); await owner }
   }
 
-  /** Latest assigned change seq; never below the pruned floor, even when the whole changelog was pruned. */
-  async latestChangeSeq(): Promise<number> {
-    return this.#enqueue(() => this.#readTx([CHANGELOG, CHANGELOG_META], readLatestSeq))
-  }
-
-  /**
-   * Read up to 4096 changes after `afterSeq`, acknowledge `afterSeq` for this
-   * store instance, and prune entries every live reader has acknowledged (or
-   * that fell outside the retention window). Returns `reset: true` when
-   * `afterSeq` is below the pruned floor: deltas were lost and the caller must
-   * rescan, then resume from `latestSeq`.
-   */
-  async readChangesSince(afterSeq: number): Promise<IndexedDbChangesResult> {
-    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) return Promise.reject(new Error('BYTES_STORE_SEQ_INVALID'))
-    const now = Date.now(), window = this.#changelogWindow, ttl = this.#cursorTtlMs, cursorKey = this.#cursorKey
-    this.#cursorRegistered = true
-    return this.#enqueue(() => this.#writeTx([CHANGELOG, CHANGELOG_META], 'relaxed', tx => {
-      const log = tx.objectStore(CHANGELOG), meta = tx.objectStore(CHANGELOG_META)
-      const changes: BytesStoreChange[] = []
-      let result: IndexedDbChangesResult | undefined
-      let observedCasGen = 0
-      const floorRequest = meta.get(FLOOR_KEY)
-      floorRequest.onsuccess = () => {
-        const floorMeta = metaFloorOf(floorRequest.result)
-        const floor = floorMeta.floor
-        observedCasGen = floorMeta.casGen
-        const last = log.openKeyCursor(null, 'prev')
-        last.onsuccess = () => {
-          const lastKey = last.result?.key
-          const latest = Math.max(floor, typeof lastKey === 'number' ? lastKey : 0)
-          if (afterSeq < floor) {
-            // The deltas between afterSeq and floor are gone; after its rescan this reader is at `latest`.
-            meta.put({ seq: latest, at: now }, cursorKey)
-            result = { latestSeq: latest, changes, reset: true }
-            return
-          }
-          let latestSeq = afterSeq
-          const req = log.openCursor(IDBKeyRange.lowerBound(afterSeq, true))
-          req.onsuccess = () => {
-            const cursor = req.result
-            if (cursor !== null) {
-              const seq = typeof cursor.key === 'number' ? cursor.key : 0
-              const val = cursor.value as { readonly key?: unknown; readonly deleted?: unknown } | undefined
-              if (seq > latestSeq) latestSeq = seq
-              if (val && typeof val.key === 'string') changes.push({ seq, key: val.key, deleted: val.deleted === true })
-              if (changes.length < 4096) { cursor.continue(); return }
-            }
-            result = { latestSeq, changes, reset: false }
-            meta.put({ seq: afterSeq, at: now }, cursorKey)
-            prune(floor, latest)
-          }
-        }
-      }
-      const prune = (floor: number, latest: number): void => {
-        let minAck = latest
-        const cursors = meta.openCursor(IDBKeyRange.bound(CURSOR_PREFIX, CURSOR_PREFIX + '\uffff'))
-        cursors.onsuccess = () => {
-          const cursor = cursors.result
-          if (cursor !== null) {
-            const value = cursor.value as { readonly seq?: unknown; readonly at?: unknown } | undefined
-            const seq = value?.seq, at = value?.at
-            if (typeof seq !== 'number' || typeof at !== 'number' || at < now - ttl) cursor.delete()
-            else if (seq < minAck) minAck = seq
-            cursor.continue()
-            return
-          }
-          const target = Math.min(latest, Math.max(minAck, latest - window))
-          if (target <= floor) return
-          log.delete(IDBKeyRange.upperBound(target))
-          meta.put({ floor: target, casGen: observedCasGen }, FLOOR_KEY)
-        }
-      }
-      return () => {
-        if (result === undefined) throw new Error('INDEXEDDB_CHANGELOG_READ_FAILED')
-        if (result.reset || observedCasGen !== this.#cacheGen) this.#clearCache()
-        return result
-      }
-    }))
-  }
-
   async entries(): Promise<readonly BytesStoreEntry[]> {
     const entries: BytesStoreEntry[] = []
     for await (const entry of this.iterateEntries()) entries.push(entry)
@@ -625,8 +487,8 @@ export class IndexedDbBytesStore implements BytesStore {
           const raw = encodeRecordValueSync(entry.key, entry.value)
           await this.#writeTx([STAGING], 'relaxed', tx => { tx.objectStore(STAGING).add(raw, prefix + entry.key); return () => undefined })
         }
-        committed = await this.#writeTx([TABLE, STAGING, CHANGELOG, CHANGELOG_META], 'strict', tx => {
-          const table = tx.objectStore(TABLE), staging = tx.objectStore(STAGING), log = tx.objectStore(CHANGELOG)
+        committed = await this.#writeTx([TABLE, STAGING, META], 'strict', tx => {
+          const table = tx.objectStore(TABLE), staging = tx.objectStore(STAGING)
           let initialized = false
           const count = table.count()
           count.onsuccess = () => {
@@ -644,7 +506,6 @@ export class IndexedDbBytesStore implements BytesStore {
               const key = (entry.key as string).slice(prefix.length)
               if (CAS_BODY_KEY.test(key)) touchedCas = true
               table.add(entry.value, key)
-              log.add({ key, deleted: false })
               entry.continue()
             }
           }
@@ -660,30 +521,36 @@ export class IndexedDbBytesStore implements BytesStore {
   close(): Promise<void> {
     if (this.#closing !== undefined) return this.#closing
     this.#closed = true
-    this.#closing = this.#pending.then(async () => {
+    this.#closing = this.#pending.then(() => Promise.allSettled(this.#reading)).then(async () => {
       this.#releaseLease?.()
       this.#clearCache()
-      // Release this tab's changelog cursor so it no longer holds back pruning.
-      if (this.#cursorRegistered && this.#invalid === undefined) {
-        try {
-          await this.#writeTx([CHANGELOG_META], 'relaxed', tx => {
-            tx.objectStore(CHANGELOG_META).delete(this.#cursorKey); return () => undefined
-          })
-        } catch { /* An expired cursor is evicted by the TTL instead. */ }
-      }
       this.#database.close()
     })
     return this.#closing
   }
 
   #enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const task = this.#afterPending(work)
+    this.#pending = task.then(() => undefined, () => undefined)
+    return task
+  }
+
+  #afterPending<T>(work: () => Promise<T>): Promise<T> {
     if (this.#closed) return Promise.reject(new Error('INDEXEDDB_STORE_CLOSED'))
     if (this.#invalid !== undefined) return Promise.reject(this.#invalid)
-    const task = this.#pending.then(() => {
+    return this.#pending.then(() => {
       if (this.#invalid !== undefined) throw this.#invalid
       return work()
     })
-    this.#pending = task.then(() => undefined, () => undefined)
+  }
+
+  /** The reads under way that nothing waits for but `close`. */
+  readonly #reading = new Set<Promise<unknown>>()
+  /** Read after what was asked before, and side by side with other reads: a thread that is busy gets to each answer late, and thousands of nodes come in many. */
+  #beside<T>(read: () => Promise<T>): Promise<T> {
+    const task = this.#afterPending(read), over = (): void => { this.#reading.delete(task) }
+    this.#reading.add(task)
+    task.then(over, over)
     return task
   }
 
@@ -737,10 +604,6 @@ export class IndexedDbBytesStore implements BytesStore {
       transaction.onerror = () => { /* The abort event carries the transaction failure. */ }
     })
   }
-}
-
-function metaFloorOf(value: unknown): MetaFloorRecord {
-  return value === undefined ? { floor: 0, casGen: 0 } : value as MetaFloorRecord
 }
 
 /** Scratch-only conformance probe; never opens the device's actual database. */

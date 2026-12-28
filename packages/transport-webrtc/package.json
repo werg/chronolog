@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./native": "./src/native.ts"
+    "./native": "./src/native.ts",
+    "./signal-messages": "./src/signal-messages.ts"
   },
   "dependencies": {
     "@chronolog/records": "workspace:*"

@@ -1,7 +1,7 @@
 /**
  * The page-log reducer pool keeps a session responsive (docs/KERNEL_WORKER.md, docs/PERFORMANCE.md).
  *
- * While a long derivation (a `chronolog:derive` run whose machine host spins) folds in one domain on
+ * While a long derivation (a `chronolog:derive` run whose host spins) folds in one domain on
  * a reducer worker (and while a long `wasi-proc-v3` derivation runs as a derivation job), the session still ingests a peer's fact, answers a local query and makes an
  * ordinary write visible in another domain: none of them waits for the long call. The nearest
  * interrupted case: the same host without workers (its in-process endpoint) finishes all three only
@@ -9,10 +9,9 @@
  * calls waited; the measured latencies are printed for docs/PERFORMANCE.md.
  */
 import { give, held } from '../../peer-session/src/entries.fixture.js'
-import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
-  MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor, QuickJsSandbox, type ReducerSandbox,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor, QuickJsSandbox, type ReducerSandbox,
 } from '@chronolog/materializer'
 import { createWorkerReducerHost, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter } from '@chronolog/kernel'
@@ -24,12 +23,12 @@ import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session
 import { sharedPolicy } from '../../peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../peer-session/src/log-application.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
-import { LogService, LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
+import { LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
+import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
 import { wasiSpinWasm } from './wasi-spin-fixture.js'
 
-const EMULATOR = new Uint8Array(readFileSync(new URL('../../materializer/assets/machine/riscv-reactor.wasm', import.meta.url)))
 const COUNTER = `export default {
   reduce(state, tx) { return { ok: true, state: { n: ((state && state.n) || 0) + Number(tx.payload.by) } }; },
   query(state, input) { return input && input.kind === 'n' ? ((state && state.n) || 0) : state; },
@@ -83,10 +82,9 @@ async function logSetup() {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const pkg = async (name: string, source: string, builtins: readonly ChronologBuiltinName[]) =>
     (await putPackageDag(cas, { name, version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins }, 'public')).ref
-  const emulator = await cas.put(EMULATOR, [], 'public')
-  const descriptor = await putMachineDescriptor(cas, {
-    format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
-    host: { module: await pkg('test/spin-host', HOST, ['chronolog:machine']), imports: {} }, maxRamBytes: 1 << 20, maxFuel: 4_000_000_000,
+  const descriptor = await putHostDescriptor(cas, {
+    format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
+    host: { module: await pkg('test/spin-host', HOST, []), imports: {} }, maxFuel: 4_000_000_000,
   })
   const setupSandbox = new QuickJsSandbox()
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: setupSandbox } })
@@ -124,7 +122,7 @@ interface LongCall {
   readonly expected: Record<string, unknown>
 }
 
-const machineCall = (spin: number): LongCall => ({ topic: 'slow/calc', warm: { a: 0, spin: 10 }, long: { a: 7, spin }, expected: { out: { sum: 7 } } })
+const hostCall = (spin: number): LongCall => ({ topic: 'slow/calc', warm: { a: 0, spin: 10 }, long: { a: 7, spin }, expected: { out: { sum: 7 } } })
 const wasiCall = (which: 1 | 2): LongCall => ({
   // The in-process control must exercise the synchronous spin after async Wasm compilation.
   // Warm that binary with a separate intent so the measured call executes it again.
@@ -148,7 +146,7 @@ const poolGrew = (pool: WorkerReducerHost, workers: number, longDone: () => bool
 async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, call: LongCall, ready: (longDone: () => boolean) => Promise<void>) {
   const app = await LogApplicationSession.open({
     genesis: fixture.genesis, identity: fixture.owner, host: fixture.service, store: new MemoryBytesStore(), cas: fixture.cas,
-    syncIntervalMs: 0, prefetch: false, reducerHost, derive: { policy: { mode: 'execute' }, attest: false },
+    syncIntervalMs: 0, prefetch: false, reducerHost, derive: { policy: { mode: 'execute' } },
   })
   try {
     await app.sync()
@@ -202,7 +200,7 @@ describe('a long reducer call never stalls the page-log session', () => {
       const warmup = pool.sandbox({})
       await waitFor(() => pool.workersReady, 'the first worker', 60_000, () => pool.poolStats())
       warmup.dispose()
-      const onPool = await duringLongCall(fixture, pool, machineCall(60_000_000), async longDone => {
+      const onPool = await duringLongCall(fixture, pool, hostCall(60_000_000), async longDone => {
         // The derivation runs on a worker of its own once the pool grew; its spare is ready for the next call
         await waitFor(poolGrew(pool, 3, longDone), 'the derivation worker and a spare', 60_000, () => pool.poolStats())
         await new Promise(resolve => setTimeout(resolve, 50))
@@ -222,7 +220,7 @@ describe('a long reducer call never stalls the page-log session', () => {
       // The nearest interrupted case: the same host without workers runs the long call on the session thread
       const inProcess = createWorkerReducerHost()
       hosts.push(inProcess)
-      const onThread = await duringLongCall(fixture, inProcess, machineCall(6_000_000), async () => {
+      const onThread = await duringLongCall(fixture, inProcess, hostCall(6_000_000), async () => {
         await new Promise(resolve => setTimeout(resolve, 20))
       })
       console.log('[reducer-pool] in process', JSON.stringify({ ...onThread, stats: inProcess.poolStats() }))
@@ -292,7 +290,7 @@ describe('reducer pool overhead and workers on demand', () => {
           expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
           authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
           factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: `op${i}` },
-          effectiveTimeMs: 1_000 + i, clockMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [], shown: [],
+          effectiveTimeMs: 1_000 + i, clockMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [], above: [], shown: [],
         } as unknown as FoldContext
         state = (await program.reduce(state, 'add', { by: 1 }, ctx)).state
         fuel += meter.totalFuel

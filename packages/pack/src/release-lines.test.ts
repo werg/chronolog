@@ -1,13 +1,15 @@
 /** Bindings that follow a release line: whoever may write puts in what is out, and nothing but that (docs/SHOWN.md §3). */
 import { PAGE } from '@chronolog/authority'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { casRef, MemoryBytesStore } from '@chronolog/records'
+import { casRef, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import {
-  createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy, type AuthorityAssertion, type LogPrincipalIdentity,
+  buildLogGenesis, createLog, createLogIdentity, genesisLogId, LogApplicationSession, LogService, notaryPolicy, type AuthorityAssertion, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
+import { lawId, signLawClaim } from '@chronolog/peer-session/log-service'
 import { approvedBy } from '@chronolog/peer-session/testing'
 import { afterEach, describe, expect, it } from 'vitest'
+import { refOf, SAYS_OTHERWISE } from '../../materializer/src/quickjs-builds.fixture.js'
 import { createReleaseChannelLog, RELEASE_STREAMS, ReleaseChannelClient, type StageEntryInput } from './index.js'
 
 const open: LogApplicationSession[] = []
@@ -36,7 +38,7 @@ async function syncing<T>(app: LogApplicationSession, what: Promise<T>): Promise
   try { return await what } finally { clearInterval(syncs) }
 }
 
-async function world(signers?: Parameters<typeof createLog>[1]['signers']) {
+async function world(signers?: Parameters<typeof createLog>[1]['signers'], interpreter?: Uint8Array) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const session = async (genesis: Parameters<typeof LogApplicationSession.open>[0]['genesis'], identity: LogPrincipalIdentity, kept = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: kept, syncIntervalMs: 0, sandbox: new QuickJsSandbox() })
@@ -47,10 +49,11 @@ async function world(signers?: Parameters<typeof createLog>[1]['signers']) {
   const [maker, owner, writer, reader] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const finality = notaryPolicy(host.info().voterId, { quietMs: 200, intervalMs: 0 })
   const lineGenesis = await createReleaseChannelLog(host, { creator: maker, finality }), line = await session(lineGenesis, maker), channel = await ReleaseChannelClient.bind(line)
-  const genesis = await createLog(host, {
-    creator: owner, finality, trustedIssuers: [host.identity.publicKeyHex], ...(signers === undefined ? {} : { signers }),
-  })
+  const about = { creator: owner, finality, trustedIssuers: [host.identity.publicKeyHex], ...(signers === undefined ? {} : { signers }) }
+  const named = interpreter === undefined ? null : { ...buildLogGenesis({ ...about, createdAtMs: Date.now() }).genesis, interpreter: refOf(interpreter) }
+  const genesis = named === null ? await createLog(host, about) : await host.openLog({ genesis: { ...named, logId: genesisLogId(named) } })
   const page = await session(genesis, owner)
+  if (interpreter !== undefined) await page.session.publishContent([(await putBlobDag(page.cas, interpreter, 'public')).hash])
   const says = async (app: LogApplicationSession, ...a: AuthorityAssertion[]) => { const res = await app.session.submitAuthority(a); await app.sync(); return res }
   for (const [who, role] of [[writer, 'writer'], [reader, 'reader']] as const) {
     expect(await says(page, { relation: 'admit', principalHex: who.id }, { relation: 'grant', subject: `pid:${who.id}`, role, target: PAGE })).toMatchObject({ ok: true })
@@ -125,6 +128,33 @@ describe('a binding that follows a release line', () => {
     expect(await tries(a, {})).toBe('AUTHORITY_RELEASE')
   }, 90_000)
 
+  it('brings no program that isn\'t shown to keep the laws of the topic', async () => {
+    const w = await world(), own = await w.session(w.lineGenesis, createLogIdentity()), { session } = w.page, digest = (label: string) => bytesToHex(sha256Sync(utf8(label)))
+    const law = lawId({ checker: digest('checker'), asks: ['keeps(', ')'], shell: null, of: 'answer' })
+    await session.setLawPolicy({ liars: 0, checkers: [w.owner.publicKeyHex] })
+    const show = async (program: string) => {
+      const said = { law, program, proof: digest(`proof ${program}`), marks: digest('marks') }
+      await session.commitLawCheck(said)
+      await session.showLaw({ program, law, by: 'claims', from: said.proof, marks: said.marks, claims: [signLawClaim(w.genesis.logId, w.owner, said)] })
+    }
+    const bound = session.authority!.latest().registers.bindings.get('notes')!
+    await show(bound.programHash)
+    await w.page.rebindTopic({ topic: 'notes', module: bound.module, config: { kept: true }, laws: [law] })
+    await w.release('1.1.0', notes(1, '!'), { stateSchemaVersion: '1' })
+    const { releaseNews } = await import('../../peer-session/src/release-news.js')
+    let news!: Awaited<ReturnType<typeof releaseNews>>[number]
+    await until(async () => { await w.line.sync(); await own.sync(); news = (await releaseNews(session.authority!.latest().registers, own))[0]!; return news.shown !== null }, true)
+    const says = news.says as Extract<AuthorityAssertion, { readonly relation: 'rebind' }>
+    await own.session.fetchContent(news.content)
+    await w.page.cas.putManyVerified(await own.cas.collectSubgraph(news.content, { allowedPartition: 'public' }))
+    await session.publishContent(news.content)
+    const tries = async () => { const res = await session.submitAuthority([says], { shown: news.shown! }); return res.ok ? 'in' : res.code }
+    expect(await tries()).toBe('AUTHORITY_LAW_NOT_SHOWN')
+    await show(session.programToBind({ module: says.module, config: { kept: true } }).program)
+    expect(await tries()).toBe('in')
+    expect(session.authority!.latest().registers.bindings.get('notes')).toMatchObject({ module: says.module, laws: [law] })
+  }, 90_000)
+
   it('brings its releases without an approval where the topic asks for one, and only the owner\'s approval changes the line', async () => {
     const passkey = createLogIdentity(), origin = 'https://home.example', approved = approvedBy(passkey, origin)
     const w = await world({ proofs: { [passkey.id]: 'passkey' } }), a = await w.session(w.genesis, w.writer)
@@ -154,6 +184,14 @@ describe('a binding that follows a release line', () => {
     const late = await w.session(w.genesis, w.reader)
     expect([late.topic('notes'), a.topic('notes')]).toEqual([{ form: 2, notes: ['one>2', 'new'] }, { form: 2, notes: ['one>2', 'new'] }])
   }, 90_000)
+
+  it('converts under the interpreter of the log, also where the device was built with another', async () => {
+    const w = await world(undefined, SAYS_OTHERWISE), a = await w.session(w.genesis, w.writer)
+    await w.write(a, 'first')
+    await w.release('2.0.0', notes(2), await w.converts(['1'], 2, 'try { before.none = 1n / 0n } catch (e) { before.notes = before.notes.map(n => `${n}, ${e.message}`) }'))
+    await w.hears(a, 1)
+    expect(a.topic('notes')).toMatchObject({ form: 2, notes: ['first, BigInt division by null>2'] })
+  }, 60_000)
 
   it('keeps the program and the state where converting fails, says so, and takes the next release that can', async () => {
     const w = await world(), a = await w.session(w.genesis, w.writer)

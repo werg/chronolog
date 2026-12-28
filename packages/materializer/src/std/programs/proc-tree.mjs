@@ -23,7 +23,7 @@ import { getOwn } from '../../../../canonical/src/own-key.ts';
  *   at. A resize, a step, or any other process's write moves nothing it names.
  * - A step, non-HTTP delivery, signal or resize may name `expectedProcess` (the addressed PID's
  *   stateRoot and incarnation). Check it after permissions, before forwarding or stepping. A step's
- *   `fence` must hold as well.
+ *   `fence` (`incarnation`, `consumedStepId` and `checkpoint`, the checkpoint's bare hash) must hold as well.
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
  *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
@@ -328,10 +328,12 @@ function checkExpectedProcess(proc, expected) {
   return null;
 }
 
+// `checkpoint` is the checkpoint's bare hash. A `cas:` reference in a command is content that the
+// command brings along: each step would send the whole memory that the step before it changed.
 function matchesFence(proc, fence) {
   return proc.pendingContinuation && fence && typeof fence === 'object' &&
     fence.incarnation === proc.incarnation &&
-    fence.expectedCheckpointRoot === proc.checkpointRoot &&
+    typeof fence.checkpoint === 'string' && `cas:sha256-${fence.checkpoint}` === proc.checkpointRoot &&
     fence.consumedStepId === proc.pendingContinuation.stepId &&
     !Object.hasOwn(proc.consumedSteps, fence.consumedStepId);
 }
@@ -647,7 +649,7 @@ function stepInputs(cur, proc, quantumFuel, tx) {
       ...(capabilities.topicWrites ? { topicWrites: capabilities.topicWrites.filter(t => t !== cur.drive && t !== tx.updates?.[tx.updateIndex]?.topic) } : {}),
       entry: proc.entry,
       args: proc.args,
-      ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.checkpointRoot === null && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
+      ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.checkpointRoot === null && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
       fuelPolicy: proc.halt.fuelPolicy,
       maxFuel: proc.halt.maxFuel,
       quantumFuel,
@@ -663,6 +665,7 @@ function stepInputs(cur, proc, quantumFuel, tx) {
     ...(proc.packages ? { packages: proc.packages } : {}),
     timeMs: clockOf(tx, proc),
     intentId: tx.opId,
+    elapsedMs: clockOf(tx, proc) - proc.startedMs,
   };
 }
 
@@ -679,7 +682,12 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   const context = driveState != null ? { drive: driveState } : {};
   const inputs = stepInputs(cur, proc, quantumFuel, tx);
   const { deliveries, left } = takeInbox(inputs, proc.inbox);
-  const out = derive({ fn: proc.descriptorRef, inputs: withDeliveries(inputs, deliveries), context });
+  const run = withDeliveries(inputs, deliveries);
+  // A start is asked for without the time and the id, so that it is one run for everybody who starts the program like this,
+  // and with them only for a program that looks at either
+  const { timeMs: _time, intentId: _id, elapsedMs: _elapsed, ...start } = run;
+  let out = proc.checkpointRoot === null ? derive({ fn: proc.descriptorRef, inputs: { ...start, quantum: { ...start.quantum, shared: true } }, context }) : undefined;
+  if (out === undefined || out?.rejected === 'wasi:needs_time_and_id') out = derive({ fn: proc.descriptorRef, inputs: run, context });
   if (!out || out.rejected !== undefined) {
     return { ok: false, code: 'proc:' + String(out?.rejected ?? 'quantum_failed') };
   }
@@ -842,6 +850,9 @@ export const procTreeComponent = {
           return { ok: false, code: 'proc:invalid_initial_root' };
         }
       }
+      // The checkpoint of a job that had run for so long: what it waits for goes on from there
+      const initialElapsedMs = input.initialElapsedMs ?? 0;
+      if (!Number.isSafeInteger(initialElapsedMs) || initialElapsedMs < 0) return { ok: false, code: 'proc:invalid_initial_elapsed' };
       if (input.initialStdout !== undefined && (typeof input.initialStdout !== 'string' || input.initialStdout.length > STEP_STDOUT_LIMIT)) {
         return { ok: false, code: 'proc:invalid_initial_stdout' };
       }
@@ -868,7 +879,6 @@ export const procTreeComponent = {
         args: Array.isArray(input.args) ? input.args : [],
         argv: Array.isArray(input.argv) ? input.argv.map(String) : [pid],
         env: input.env && typeof input.env === 'object' && !Array.isArray(input.env) ? input.env : {},
-        cwd: typeof input.cwd === 'string' && input.cwd.startsWith('/') ? input.cwd : '/mnt',
         tty: parseTty(input.tty),
         initialStdin: typeof input.stdin === 'string' ? input.stdin : '',
         status: 'running',
@@ -894,6 +904,8 @@ export const procTreeComponent = {
         nextDeadlineMs: null,
         vmgenid: sha256('vmgenid:' + pid + ':' + tx.opId),
         createdAtMs: clockOf(tx),
+        // Where its waits and its monotonic clock count from, also in a fork
+        startedMs: clockOf(tx) - initialElapsedMs,
         lastTimeMs: clockOf(tx),
         /** @type {string | null} */
         stateRoot: null,

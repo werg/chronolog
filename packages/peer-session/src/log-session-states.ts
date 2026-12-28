@@ -1,11 +1,14 @@
 /** The states of a session's domains as trees (domain-tree.ts), where their parts are kept (kept-parts.ts), and how the keys of private ones are found. */
-import { FoldInterruptedError, TopicPage, type DomainRows, type FactLabel, type LogEntry, type SharedMap } from '@chronolog/kernel'
+import { bytesToHex, templateOf } from '@chronolog/canonical'
+import { FoldInterruptedError, TopicPage, type DomainFoldEngine, type DomainRows, type FactLabel, type LogEntry, type SharedMap } from '@chronolog/kernel'
 import type { BatchKey } from '@chronolog/materializer/batch-program'
 import { contentResourceHashes, MemoryBytesStore, sealedContentIds, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import { Tree } from '@chronolog/state-tree'
-import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateRef, type TopicStore } from './domain-tree.js'
+import { ContentPlaceMissing, DomainTree, stateKeyOf, treeTopicPath, treeTopicSkeleton, type StateKey, type StateRef, type TopicStore } from './domain-tree.js'
 import type { BindRegister } from './datalog-authority.js'
+import type { LogProgram } from './log-programs.js'
 import type { LogRows } from './log-rows.js'
+import type { DomainCut } from './log-session-types.js'
 import { KeptParts } from './kept-parts.js'
 import { ContentPlaces } from './log-sealed-content.js'
 import type { ContentAnswer } from './log-service-runtime.js'
@@ -28,8 +31,8 @@ export interface ContentAccess {
   bindings(): readonly BindRegister[]
   /** The states of the public domains, by topic. */
   openStates(): Iterable<ReadonlyMap<string, unknown>>
-  /** Fetches nodes into `cas` that are called so in the clear, such as sealed copies: with `links` also all that they link. */
-  fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<unknown>
+  /** Fetches nodes into `cas` that are called so in the clear, such as sealed copies: with `links` also all that they link (optionally capped to one bounded `maxBytes` closure RTT). */
+  fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean, maxBytes?: number): Promise<unknown>
 }
 
 export interface DomainStatesAccess extends ContentAccess {
@@ -58,6 +61,19 @@ export interface TopicKeys {
   readonly epoch: number
   /** The keys of a topic's place in the domain's state, of all epochs until then: what stands there may be from any of them. */
   readonly of: (topic: string) => readonly BatchKey[]
+}
+
+/** What `engine` holds, as a read view shows it. `program` finds a program by its hash. */
+export function domainCut(states: DomainStates, engine: DomainFoldEngine, program: (hash: string) => LogProgram | undefined, atMs = Number.MAX_SAFE_INTEGER): DomainCut {
+  const { domain, label } = engine, rows = engine.rows(), topicPrograms = engine.topicPrograms()
+  return {
+    label, topicPrograms, stateRoot: bytesToHex(states.root(domain, rows, atMs)), states: engine.topicStates(true),
+    programOf: topic => {
+      const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic, domain) ?? '')
+      return hash === undefined ? undefined : program(hash)
+    },
+    topicRoots: states.topicRoots(domain, rows, atMs), foldHeads: engine.foldHeads(), results: engine.topicResults(),
+  }
 }
 
 export class DomainStates {
@@ -177,7 +193,8 @@ export class DomainStates {
       let own = made.get(topic)
       if (own === undefined) {
         if (made.size >= TOPIC_KEYS_KEPT) made.delete(made.keys().next().value!)
-        made.set(topic, own = tree.keysAt(['tree', topic]).map((key, i) => ({ number: all[i]!.epoch, ...key })))
+        const skel = Tree.of(treeTopicSkeleton(topic), all)
+        try { made.set(topic, own = skel.keysAt(treeTopicPath(topic)).map((key, i) => ({ number: all[i]!.epoch, ...key }))) } finally { skel.release() }
       }
       return own
     } }
@@ -299,8 +316,8 @@ export class DomainStates {
   async sealContent(domain: string, key: StateKey, hashes: readonly string[], most = Infinity): Promise<Copies | null> { return (await this.content()).seal(domain, key, hashes, most) }
   async openClaimed(...asked: Parameters<PrivateContent['openClaimed']>): Promise<void> { return (await this.content()).openClaimed(...asked) }
   /** Opens into `cas` what of `hashes` lies sealed, with `links` also all that is below. The answer is what lies in the clear (`PrivateContent.open`). */
-  async openInto(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<readonly string[]> {
-    return this.privateDomains().length === 0 ? hashes : (await this.content()).open(cas, hashes, links)
+  async openInto(cas: ContentAddressedStore, hashes: readonly string[], links: boolean, maxBytes?: number): Promise<readonly string[]> {
+    return this.privateDomains().length === 0 ? hashes : (await this.content()).open(cas, hashes, links, maxBytes)
   }
 
   /** Those of `hashes` that the service may be asked for (`PrivateContent.askable`). In a log without private domains all are. */

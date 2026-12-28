@@ -1,7 +1,7 @@
 //! What a run costs to prove, in numbers that don't depend on how busy the computer is: rows, words, tuples, and what of them is padding, by chip. With `PROVE=1` it is proved as well, and every phase says its
 //! time, the processor time of all threads, allocations, and memory. Built with a copy of Binius64 that counts (`examples/count/upstream.sh`), also products and compressions.
 //!
-//! `count <case of proofs/wasi/fixtures/cases.json>` or `count <module.wasm> <stdin file or -> [arg..]`. `REPEAT=n`: its input so many times over. `HIDDEN=1`: the program is hidden too. `TRANSLATION=1`: its
+//! `count <case of proofs/system/cases.json>` or `count <module.wasm> <stdin file or -> [arg..]`. `REPEAT=n`: its input so many times over. `HIDDEN=1`: the program is hidden too. `TRANSLATION=1`: its
 //! translation instead. `MOST=n`: at most 2^n words in a shard (25). `RUNS=1`: one line for each of the runs that we compare by.
 
 use std::{
@@ -53,15 +53,15 @@ static HEAP: Counting = Counting;
 
 /// A case of the tests, by its name.
 fn case(name: &str) -> Result<(Vec<u8>, Question), Error> {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
-    let cases: Value = serde_json::from_slice(&std::fs::read(fixtures.join("cases.json"))?)?;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/fixtures");
+    let cases: Value = serde_json::from_slice(&std::fs::read(fixtures.join("../cases.json"))?)?;
     let mut cases = cases.as_array().ok_or("no list of cases")?.iter();
     let input = &cases.find(|c| c["name"] == name).ok_or("no such case")?["input"];
     let (asked, module) = request::read(&input.to_string(), &fixtures)?;
     let all = asked.env_list();
     let variables: Vec<_> = all.iter().filter_map(|v| v.split_once('=')).collect();
     let time = asked.time_ms as u64;
-    let environment = statement::environment(time, &asked.intent_id, &asked.cwd, &variables)
+    let environment = statement::environment(time, &asked.intent_id, &variables)
         .ok_or("variables that no run has")?;
     let of = Question {
         salt: asked.salt,

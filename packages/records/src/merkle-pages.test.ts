@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from './bytes-store.js'
 import { ContentAddressedStore } from './cas.js'
 import {
@@ -8,6 +8,7 @@ import {
   MERKLE_PAGE_SIZE,
   MerklePageFile,
   prefetchMerklePages,
+  readMerklePageFile,
   reconstructMerklePageTree,
   tryDecodeMerklePageManifest,
 } from './merkle-pages.js'
@@ -300,4 +301,73 @@ it('compares a page that the store no longer holds in memory by its hash, withou
   for (let i = 0; i < COUNT; i++) expect([file.matchesPage(i, page(i)), file.matchesPage(i, page(i + 1))]).toEqual([true, false])
   expect(read.size).toBe(6)
   expect(() => file.readRange(MERKLE_PAGE_SIZE, 1)).toThrow()
+})
+
+it('replaces whole pages with one hash each, to the root that writing the changed ones gives', async () => {
+  const COUNT = 80, store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store }), batch = writer.beginBatch()
+  const page = (n: number): Uint8Array => { const bytes = new Uint8Array(MERKLE_PAGE_SIZE); new DataView(bytes.buffer).setUint32(8, n); return bytes }
+  const before = Array.from({ length: COUNT }, (_, i) => page(i % 7 === 0 ? 0 : i)), after = before.map((bytes, i) => i % 5 === 0 ? page(1000 + i) : i === 13 ? page(0) : bytes)
+  const first = new MerklePageFile({ dbRoot: null, cas: writer, partition: 'public', onMissingCas: throwMissing })
+  before.forEach((bytes, i) => { first.writeFrom(i * MERKLE_PAGE_SIZE, bytes) })
+  const root = first.commit()
+  await writer.flushBatch(batch)
+
+  const plain = new MerklePageFile({ dbRoot: root, cas: writer, partition: 'public', onMissingCas: throwMissing })
+  after.forEach((bytes, i) => { if (bytes !== before[i]) plain.writeFrom(i * MERKLE_PAGE_SIZE, bytes) })
+  const expected = plain.commit()
+
+  // A device that holds the tree and not the pages
+  const cas = new ContentAddressedStore({ store })
+  await prefetchMerklePages(cas, root, before.map((_, i) => i), { partition: 'public', leaves: false, fetch: hashes => cas.ensureLoadedMany(hashes, 'public') })
+  const file = new MerklePageFile({ dbRoot: root, cas, partition: 'public', onMissingCas: throwMissing })
+  resetPerfCounters()
+  const given = after.map(bytes => bytes.slice())
+  const changed = given.flatMap((bytes, i) => file.replacePage(i, bytes) ? [i] : [])
+  expect(changed).toEqual(after.flatMap((bytes, i) => bytes !== before[i] ? [i] : []))
+  given.forEach(bytes => bytes.fill(9))
+  // The pages that are not zeros, the two nodes over them, the root and the manifest: each once
+  const root2 = file.commit()
+  expect(perfCounters()['cas.hash']).toBe(after.filter(bytes => bytes.some(byte => byte !== 0)).length + 4)
+  expect(root2).toBe(expected)
+  // What is replaced and then written to, or cut off, is as if written at first
+  const both = [new MerklePageFile({ dbRoot: root, cas, partition: 'public', onMissingCas: throwMissing }), new MerklePageFile({ dbRoot: root, cas, partition: 'public', onMissingCas: throwMissing })] as const
+  expect(both[0].replacePage(1, page(500))).toBe(true)
+  expect(both[0].replacePage(79, page(501))).toBe(true)
+  both[1].writeFrom(MERKLE_PAGE_SIZE, page(500))
+  for (const one of both) {
+    one.writeFrom(MERKLE_PAGE_SIZE + 3, new Uint8Array([7]))
+    one.truncate(70 * MERKLE_PAGE_SIZE + 9)
+  }
+  expect(both[0].commit()).toBe(both[1].commit())
+})
+
+it('waits five times for the 612 nodes of a file, however it is read whole', async () => {
+  const store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store }), batch = writer.beginBatch()
+  const file = new MerklePageFile({ dbRoot: null, cas: writer, partition: 'public', onMissingCas: throwMissing })
+  const bytes = new Uint8Array(600 * MERKLE_PAGE_SIZE)
+  for (let i = 0; i < 600; i++) new DataView(bytes.buffer).setUint32(i * MERKLE_PAGE_SIZE, i + 1)
+  file.writeFrom(0, bytes)
+  const root = file.commit()
+  await writer.flushBatch(batch)
+  let under = 0, waits = 0, asked = 0
+  const slow = Object.assign(Object.create(store) as MemoryBytesStore, { getMany: async (keys: readonly string[]) => {
+    if (under++ === 0) waits += 1
+    asked += keys.length
+    await new Promise(resolve => setTimeout(resolve, 5))
+    under -= 1
+    return Promise.all(keys.map(key => store.get(key)))
+  } })
+  const ways: Record<string, (cas: ContentAddressedStore) => Promise<unknown>> = {
+    readMerklePageFile: async cas => (await readMerklePageFile(cas, root, ['public']))?.bytes,
+    hydrateTree: async cas => { const release = cas.retainReads(); try { return await cas.hydrateTree(root, 'public') } finally { release() } },
+    reachable: async cas => (await cas.reachable([root])).size,
+  }
+  const seen: Record<string, unknown> = {}
+  for (const [name, read] of Object.entries(ways)) {
+    waits = asked = 0
+    const got = await read(new ContentAddressedStore({ store: slow }))
+    seen[name] = [got instanceof Uint8Array ? Buffer.compare(got, bytes) : got, asked, waits]
+  }
+  // The manifest, its root, ten nodes, then 512 pages and 88. A manifest is asked for alone, by whichever way
+  expect(seen).toEqual({ readMerklePageFile: [0, 612, 5], hydrateTree: [true, 612, 5], reachable: [612, 612, 5] })
 })

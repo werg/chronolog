@@ -36,7 +36,8 @@ const TOUCHED: Readonly<Record<string, Readonly<Record<string, Touched>>>> = {
   // Made at home
   env: Object.fromEntries(Object.keys(DYNAMIC_LINK_FUNCTIONS).map(name => [name, none])),
   wasi_ext: {
-    fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), fd_chmod: none, path_mkfifo: path(1), fifo_opened: none, pipe: at(0, 8), dup2: none, waitpid: args => [[args[1]!, args[0]! > 0 ? 4 : 8]], proc_ids: at(0, 8), proc_group: at(1, 8), setpgid: none, tty_group: at(1, 4), tty_set_group: none, tty_info: at(1, 8), tty_size_set: none, tty_control: none, watch_open: at(1, 4), watch_add: all(path(2), at(5, 4)), watch_remove: none, proc_kill: none, sig_catch: none, fd_lock: none, futex_wait: none, futex_wake: none, sig_next: at(0, 4),
+    fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), path_hold: all(path(2), at(4, 4)), fd_chmod: none, path_mkfifo: path(1), fifo_opened: none, pipe: at(0, 8), dup2: none, waitpid: args => [[args[1]!, args[0]! > 0 ? 4 : 8]], proc_ids: at(0, 8), proc_group: at(1, 8), setpgid: none, tty_group: at(1, 4), tty_set_group: none, tty_info: at(1, 8), tty_size_set: none, tty_control: none, watch_open: at(1, 4), watch_add: all(path(2), at(5, 4)), watch_remove: none, event_open: at(2, 4), sig_open: at(4, 4), epoll_open: at(1, 4), epoll_ctl: none,
+    epoll_wait: args => [[args[1]!, Math.min(4096, Math.max(0, args[2]!)) * 16], [args[4]!, 4]], proc_kill: none, sig_catch: none, sig_mask: at(3, 8), sig_state: at(0, 16), fd_lock: none, fd_flags: at(2, 4), proc_chdir: path(1), proc_getcwd: all(path(0), at(2, 4)), proc_umask: at(1, 4), futex_wait: none, futex_wake: none, sig_next: at(0, 4),
     sock_accept: at(1, 4), sock_send: all(path(1), path(4), at(6, 4)), sock_recv: all(path(1), path(4), at(6, 12)),
     sock_send_fds: all(path(1), path(4), words(6), at(8, 4)), sock_recv_fds: all(path(1), path(4), words(6), at(8, 16)),
   },

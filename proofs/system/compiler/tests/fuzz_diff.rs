@@ -305,7 +305,6 @@ fn random_modules_end_and_run_out_of_fuel_at_the_unit() {
     let mut ok_traps = 0usize;
     let make_inv = |max_fuel: u64| Invocation {
         args: vec!["fuzz".into()],
-        cwd: "/mnt".into(),
         intent_id: "0".repeat(64),
         max_fuel,
         max_memory_bytes: 4 * 65_536,

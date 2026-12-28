@@ -7,12 +7,13 @@ import type { DomainLogGenesis } from './log-session-types.js'
 import type { VotersThen } from './voting-periods.js'
 import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority, each where it counts; index registers by time. */
-import type { ReferenceResult } from '@chronolog/datalog'
-import { lazyRecord, type Ballot, type GuestStanding, type LogEntry } from '@chronolog/kernel'
-import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { lazyRecord, type Ballot, type LawStands, type LogEntry, type LogRules, type Standing } from '@chronolog/kernel'
+import { bytesToHex, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
+import { isLawShown, shownId } from './laws.js'
 import type { Circles } from './circles.js'
-import { can as canOn, capsOf, holdsWithin, NOT_HELD, PAGE, targetKind, topicTarget, withinUntil, type AuthorityState } from '@chronolog/authority'
+import { NOT_HELD, PAGE, targetKind, topicTarget } from '@chronolog/authority'
+import { can as canOn, capsOf, holdsWithin, withinUntil, type AuthorityState } from './authority-rights.js'
 import { domainFactKey, factsNamedIn, signedInAs, trusting,
   AuthorityRegisters,
   applyAuthorityEntry,
@@ -21,18 +22,17 @@ import { domainFactKey, factsNamedIn, signedInAs, trusting,
   mayVoice,
   voterName,
   authorityPrincipals,
-  authorityRulesOf,
   interpreterRefusal,
   registryAt,
   introducing,
   endsOf,
   authorityStateOf,
+  withheldFrom,
   canDecideDerivation,
   capable,
   deviceSubjectOf,
   domainFinalityAt,
   domainPrivacyAt,
-  evaluationOf,
   expiriesBefore,
   guestLimitsOf,
   guestStanding,
@@ -41,7 +41,6 @@ import { domainFactKey, factsNamedIn, signedInAs, trusting,
   signsAs,
   stopsVoting,
   votersFrom,
-  type AuthorityFoldSession,
   type RulesOrder,
   type BindRegister,
   type GuestEntry,
@@ -49,16 +48,15 @@ import { domainFactKey, factsNamedIn, signedInAs, trusting,
 } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
-import { laneOfPolicy, RULE_SOURCE_MAX_BYTES, settlesTopics } from './domain-records.js'
+import { signersOf } from './signed-root.js'
+import { laneOfPolicy, settlesTopics } from './domain-records.js'
 import { holdsFromMs, VOTING_PERIODS } from './periods.js'
-import { utf8 } from '@chronolog/canonical'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
 
 export interface AuthorityAt {
   readonly timeMs: number
   readonly registers: AuthorityRegisters
-  readonly evaluation: ReferenceResult
-  /** What the evaluator reads at this time (`@chronolog/authority` `can`, `capsOf`, `holders`). */
+  /** What rights are asked of (`can`, `capsOf`, `holdersOf` of `authority-rights.ts`). */
   readonly state: AuthorityState
 }
 
@@ -72,7 +70,7 @@ export function resourceTarget(logId: string, resource: string): string {
 }
 
 /**
- * The words programs still ask in until reducers ask the evaluator itself (docs/AUTHORITY_MODEL.md
+ * The words programs still ask in until reducers ask for a right at a target (docs/AUTHORITY_MODEL.md
  * §5): each capability on the page as the action name `logCapabilitiesOf` maps to program words.
  */
 const PROGRAM_ACTIONS: Readonly<Record<string, string>> = { read: 'read', write: 'write', admit: 'admit', courier: 'deliver_keys', bind: 'bind', govern: 'admin' }
@@ -102,8 +100,7 @@ function sameSigners(before: AuthorityRegisters, beforeMs: number, next: Authori
   if (held?.before === before) return held.same
   const [a, b] = [before, next] as unknown as readonly Record<string, unknown>[]
   const keyed = (v: unknown): v is ReadonlyMap<unknown, unknown> => v instanceof Map || v instanceof Set
-  const rules = authorityRulesOf(next)
-  const same = !rules.inputs.has('target_parent') && rules.ref === authorityRulesOf(before).ref && Object.keys(b!).every(field => {
+  const same = Object.keys(b!).every(field => {
     const [was, is] = [a![field], b![field]]
     return NO_SAY.has(field) || was === is || (keyed(was) && keyed(is) && [...keysChanged(was, is)].length === 0)
   }) && !endsOf(next).some(end => end >= beforeMs && end < nextMs)
@@ -132,6 +129,9 @@ export class AuthorityBeforeBaseError extends Error {
   }
 }
 
+/** Where an entry is judged: up to which time rights that end hold, up to where the changes of the rules count (`position` without it), and its own date. */
+export interface RulesPlace { readonly position: number; readonly placeMs?: number; readonly dateMs: number }
+
 export class LogAuthorityView {
   readonly #genesis: DomainLogGenesis
   readonly #initial: AuthorityRegisters
@@ -154,14 +154,11 @@ export class LogAuthorityView {
   /** Facts refused as late (`decideVotes`): never folded. */
   #excluded: ReadonlySet<string> = new Set()
   #timeline: ReturnType<typeof foldLogAuthority> | undefined
-  #fold: AuthorityFoldSession | undefined
   readonly #times = new Map<number | string, AuthorityAt>()
   /** `snapshots()` as a list, for as long as they stay as they are. */
   #steps: (readonly [number, AuthorityRegisters])[] | undefined
   #version = 0
-  /** A fold that this device could not finish may have left a part of itself in `#fold`: the next one starts again. */
-  #torn = false
-  /** Program bodies authority entries carried inline (registry entries, rule sets, hooks), checked against their refs. */
+  /** Program bodies authority entries carried inline (registry entries), checked against their refs. */
   readonly programs = new ProgramBodies()
 
   readonly #onEntry: ((id: string) => void) | undefined
@@ -200,8 +197,8 @@ export class LogAuthorityView {
     if (base.inlineBodies !== undefined) {
       for (const [ref, bytes] of Object.entries(base.inlineBodies)) {
         try {
-          checkInlineProgram(ref, bytes, Math.max(PROGRAM_INLINE_MAX_BYTES, RULE_SOURCE_MAX_BYTES))
-          this.programs.putInline(ref, bytes, Math.max(PROGRAM_INLINE_MAX_BYTES, RULE_SOURCE_MAX_BYTES))
+          checkInlineProgram(ref, bytes, PROGRAM_INLINE_MAX_BYTES)
+          this.programs.putInline(ref, bytes, PROGRAM_INLINE_MAX_BYTES)
         } catch {
           // Ignore mismatched inline bodies; the fold refuses any entry referencing them
         }
@@ -219,7 +216,6 @@ export class LogAuthorityView {
   #orUndo(fold: () => void, undo: () => void): void {
     try { fold() } catch (error) {
       undo()
-      this.#torn = true
       throw error
     }
   }
@@ -275,7 +271,7 @@ export class LogAuthorityView {
       fresh.push(entry)
     }
     if (fresh.length > 0) {
-      this.#orUndo(() => { if (this.#torn || !this.#extend(fresh)) this.#refold() }, () => {
+      this.#orUndo(() => { if (!this.#extend(fresh)) this.#refold() }, () => {
         // Not folded, so not held: they are new when they come again
         for (const { id } of fresh) this.#entries.delete(id)
       })
@@ -294,21 +290,16 @@ export class LogAuthorityView {
     const rows = this.#open(fresh)
     if (rows.length > 0 && rows[0]!.t <= timeline.latestTimeMs) return false
     const rules = authorityGenesisOf(this.#genesis)
-    let { registers, evaluation, latestTimeMs } = timeline
-    const fold = this.#fold
+    let { registers, latestTimeMs } = timeline
     const snapshots = new Map(timeline.snapshots)
     for (const { entry, t } of rows) {
       latestTimeMs = Math.max(latestTimeMs, t)
-      const result = applyAuthorityEntry(rules, registers, evaluation, entry, t, fold, this.#check())
-      if (result.ok) {
-        registers = result.registers
-        if (fold === undefined) evaluation = result.evaluation
-      }
+      const result = applyAuthorityEntry(rules, registers, entry, t, this.#check())
+      if (result.ok) registers = result.registers
       snapshots.set(t, registers)
     }
-    if (fold !== undefined) evaluation = fold.snapshot()
     this.#rows.push(...rows)
-    this.#timeline = { registers, evaluation, latestTimeMs, snapshots, fold: fold! }
+    this.#timeline = { registers, latestTimeMs, snapshots }
     this.#moved()
     this.#version++
     return true
@@ -353,7 +344,7 @@ export class LogAuthorityView {
   place(ids: readonly string[], order: Omit<RulesOrder, 'recent'>): void {
     const rows = placedAfter(this.#closedMs, ids.flatMap(id => this.#entries.get(id) ?? [])), before = this.settled()!, next = this.#rows[this.#done + rows.length]
     // Mostly the entries stand as they were folded on arrival
-    const asFolded = !this.#torn && rows.every(({ entry, t }, i) => { const is = this.#rows[this.#done + i]; return is?.entry.id === entry.id && is.t === t }) && (next === undefined || next.t > order.atMs)
+    const asFolded = rows.every(({ entry, t }, i) => { const is = this.#rows[this.#done + i]; return is?.entry.id === entry.id && is.t === t }) && (next === undefined || next.t > order.atMs)
     const { snapshots } = asFolded ? this.#timeline! : foldLogAuthority(this.#genesis, rows, { throughMs: this.#closedMs, registers: before }, this.#check())
     let registers = before
     for (const { entry: { id }, t } of rows) { this.#placed.set(id, t); this.#settled.set(t, registers = snapshots.get(t)!) }
@@ -394,13 +385,8 @@ export class LogAuthorityView {
       }
     }
     for (const statement of entry.says) {
-      if (statement.relation !== 'registry_entry' && statement.relation !== 'authority_rules') continue
-      const a = assertionOf(statement)
-      if (a?.relation === 'registry_entry' && a.body !== undefined) keep(a.ref, a.body, a.registry === 'rules' ? RULE_SOURCE_MAX_BYTES : PROGRAM_INLINE_MAX_BYTES)
-      if (a?.relation === 'authority_rules') {
-        if (a.source !== undefined) keep(a.rules, utf8(a.source), RULE_SOURCE_MAX_BYTES)
-        for (const hook of [a.hooks?.authorize, a.hooks?.post]) if (hook !== undefined) keep(hook.ref, hook.wasm, PROGRAM_INLINE_MAX_BYTES)
-      }
+      const a = statement.relation === 'registry_entry' ? assertionOf(statement) : null
+      if (a?.relation === 'registry_entry' && a.body !== undefined) keep(a.ref, a.body, PROGRAM_INLINE_MAX_BYTES)
     }
   }
 
@@ -454,8 +440,6 @@ export class LogAuthorityView {
     this.#timeline = folded
     this.#rows = rows
     this.#done = 0
-    this.#fold = folded.fold
-    this.#torn = false
     this.#moved()
     this.#version++
   }
@@ -475,7 +459,7 @@ export class LogAuthorityView {
 
   /** Whether `entry` would change what the authority says if somebody said it at `atMs`, after all there is. */
   wouldChange(entry: LogEntry, atMs: number): boolean {
-    const { registers, evaluation, timeMs } = this.latest(), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), registers, evaluation, entry, Math.max(atMs, timeMs + 1), undefined, this.#check())
+    const { registers, timeMs } = this.latest(), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), registers, entry, Math.max(atMs, timeMs + 1), this.#check())
     return applied.ok && whatItSays(applied.registers) !== whatItSays(registers)
   }
 
@@ -483,7 +467,7 @@ export class LogAuthorityView {
   whyWithout(entry: LogEntry): { readonly code: string; readonly reason: string } | null {
     const t = this.positionOf(entry)
     if (t - 1 < this.startsAtMs) return null
-    const before = this.atTime(t - 1), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), before.registers, before.evaluation, entry, t, undefined, this.#check())
+    const before = this.atTime(t - 1), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), before.registers, entry, t, this.#check())
     return applied.ok ? null : { code: applied.code, reason: applied.reason }
   }
 
@@ -605,8 +589,7 @@ export class LogAuthorityView {
     if (cached) return cached
     const registers = this.registersAt(placeMs)
     const genesis = authorityGenesisOf(this.#genesis)
-    const evaluation = perfTime('fold.authority.at', () => evaluationOf(genesis, registers))
-    const at = { timeMs, registers, evaluation, state: authorityStateOf(genesis, registers, evaluation) }
+    const at = { timeMs, registers, state: perfTime('fold.authority.at', () => authorityStateOf(genesis, registers)) }
     if (this.#times.size > 64) this.#times.clear()
     this.#times.set(key, at)
     return at
@@ -621,9 +604,77 @@ export class LogAuthorityView {
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
   }
 
-  /** By which rule `domain` goes by another log under this name (`AuthorityOracle.source`). */
-  source(domain: string, name: string, cutTimeMs: number, placeMs?: number): Readonly<Record<string, unknown>> | null {
-    return this.atTime(cutTimeMs, placeMs).registers.domainSources.get(domainSourceKey(domain, name)) ?? null
+  /** Whether `program` is shown to keep `law`, and not convicted since. */
+  lawShown(program: string, law: string, { position, placeMs }: Omit<RulesPlace, 'dateMs'>): LawStands | null {
+    const regs = this.atTime(position, placeMs).registers
+    if (!isLawShown(regs.shown, program, law)) return null
+    const { by, from, output, atMs } = regs.shown.get(shownId(program, law))!
+    return { by, from, output, atMs }
+  }
+
+  /** Whether a law that `topic` is held to isn't shown of the program that runs there (`LogRules.unshown`). */
+  unshown(topic: string, programHash: string, { position, placeMs }: Omit<RulesPlace, 'dateMs'>): boolean {
+    const regs = this.atTime(position, placeMs).registers, name = regs.templateOf(topic)
+    const last = regs.bindingOf(topic) ?? (name === undefined ? undefined : regs.bindingOf(name))
+    // Where the next program waits for its time, the one before goes on under the laws that it had
+    const runs = last?.programHash === programHash ? last : last?.earlier?.findLast(b => b.programHash === programHash) ?? last
+    return runs?.laws?.some(law => !isLawShown(regs.shown, programHash, law)) === true
+  }
+
+  /** By what right the author of `entry` writes `topic`, a topic of `domain`: a member's, a guest's, or none. */
+  standing(entry: LogEntry, topic: string, domain: string, { position, placeMs, dateMs }: RulesPlace): Standing | null {
+    const { registers: regs, state, timeMs } = this.atTime(position, placeMs)
+    if (isJoined(regs, entry.by)) {
+      if (!canOn(state, deviceSubjectOf(entry.by), 'write', resourceTarget(this.#genesis.logId, topic), timeMs)) return null
+      const account = regs.accountOf(entry.by)
+      return account === undefined ? {} : { account }
+    }
+    const found = guestStanding(authorityGenesisOf(this.#genesis), regs, entry, topic, dateMs)
+    if (found === undefined) return null
+    const { joins, ...guest } = found, account = guest.account === null ? {} : { account: guest.account }
+    return joins === undefined ? { ...account, guest: { ...guest, limits: guestLimitsOf(regs, domain) } } : { ...account, joins: wordsOf(joins.caps, guest.account ?? undefined, regs.capabilities, false) }
+  }
+
+  /**
+   * What the root of the log says in `domain` to whoever folds an entry: by the changes up to `placeMs`, for what had ended by `position` (`atTime`).
+   * `dateMs` is the entry's own date, for a sign-in that it carries.
+   */
+  rulesAt(domain: string, place: RulesPlace, session: Pick<LogRules, 'fuel' | 'proven'> & { readonly signedIn: (entry: LogEntry) => void }): LogRules {
+    const { position, placeMs, dateMs } = place, at = this.atTime(position, placeMs), { registers: regs, state, timeMs } = at, genesis = authorityGenesisOf(this.#genesis), logId = this.#genesis.logId
+    return {
+      ...(session.proven === undefined ? {} : { proven: session.proven }),
+      fuel: session.fuel,
+      admit: (entry, topic) => {
+        const standing = this.standing(entry, topic, domain, place)
+        if (standing === null) return null
+        if (standing.guest?.account != null) session.signedIn(entry)
+        const approved = regs.approval?.on.includes(topicTarget(topic)) === true ? approvedHere(regs, entry) : undefined, ballot = this.#ballot(entry.by, topic, domain, at)
+        return { ...standing, ...(approved === undefined ? {} : { approved }), ...(ballot === undefined ? {} : { ballot }) }
+      },
+      person: entry => regs.accountOf(entry.by) ?? signedInAs(trusting(genesis, regs), entry, dateMs),
+      can: (who, cap, resource) => canOn(state, deviceSubjectOf(who), cap, resourceTarget(logId, resource), timeMs),
+      domainOf: name => this.domainOf(name, placeMs ?? position),
+      reserved: name => { const own = regs.settings.get(name); return regs.bindingOf(name) !== undefined || (own !== undefined && own.by === undefined) },
+      introduces: (author, account, topic) => introducing(genesis, regs, author, account, topic, domain, timeMs),
+      interpreter: name => (interpreterRefusal(regs, name, domain, timeMs + 1) === null ? registryAt(regs, name, timeMs + 1)?.ref ?? null : null),
+      source: name => regs.domainSources.get(domainSourceKey(domain, name)) ?? null,
+      signers: () => ({ log: hexToBytes(logId), signers: signersOf(logId, regs) }),
+      lawShown: (program, law) => this.lawShown(program, law, place),
+      unshown: (topic, programHash) => this.unshown(topic, programHash, place),
+      words: () => this.grants(position, placeMs),
+      declared: () => this.declaredCapabilities(position, placeMs),
+    }
+  }
+
+  /** Which open vote on a proposal of this log `topic` is of (its second part names it), where the voices stand in `domain`, and who `author` is there. */
+  #ballot(author: PrincipalId, topic: string, domain: string, { registers, timeMs }: AuthorityAt): Ballot | undefined {
+    if (registers.quorum?.votes !== domain) return undefined
+    const vote = topic.split('/')[1], p = [...registers.proposals.values()].find(p => p.vote !== undefined && p.vote === vote)
+    if (p === undefined || p.passed !== undefined || timeMs > p.expiresAtMs) return undefined
+    return {
+      vote: p.vote!, kinds: [...new Set(p.assertions.map(a => a.relation))].sort(), openedMs: p.proposedAtMs, expiresMs: p.expiresAtMs, people: p.people!,
+      voter: mayVoice(authorityGenesisOf(this.#genesis), registers, p, author) ? voterName(this.#genesis.logId, approverKey(registers, author)) : null,
+    }
   }
 
   /** Whether `principalHex` writes anything now, in `domain` or on the whole page (`holdsWithin`). */
@@ -657,10 +708,9 @@ export class LogAuthorityView {
   }
 
   /**
-   * By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`), and the declared names and the circles it was
-   * made with: these may change and leave the evaluation as it was.
+   * By how many rights have ended by the table's time (`expiriesBefore`).
    */
-  readonly #grants = new WeakMap<ReferenceResult, Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>>()
+  readonly #grants = new WeakMap<AuthorityRegisters, Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>>()
 
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
@@ -670,8 +720,8 @@ export class LogAuthorityView {
   grants(cutTimeMs: number, placeMs?: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs, placeMs)
     const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs, placeMs).join()}`, { circles } = at.registers
-    let tables = this.#grants.get(at.evaluation)
-    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>())
+    let tables = this.#grants.get(at.registers)
+    if (tables === undefined) this.#grants.set(at.registers, tables = new Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>())
     const known = tables.get(key)
     if (known?.circles === circles) return known.table
     const principals = authorityPrincipals(at.registers), words = new Map<string, readonly string[]>()
@@ -679,7 +729,7 @@ export class LogAuthorityView {
       let held = words.get(p)
       if (held !== undefined || !principals.has(p as PrincipalId)) return held ?? []
       const subject = deviceSubjectOf(p)
-      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities, at.state.withheld(subject) === null)
+      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.registers.accountOf(p), at.registers.capabilities, withheldFrom(at.registers, subject) === null)
       if (caps.includes('read')) for (const [id, circle] of circles) if (circle.has(p as PrincipalId)) caps.push(id)
       words.set(p, held = caps)
       return held
@@ -688,20 +738,6 @@ export class LogAuthorityView {
     const table = lazyRecord({ has, names: () => [...principals].sort().filter(has), get: wordsFor })
     tables.set(key, { circles, table })
     return table
-  }
-
-  /**
-   * The standing of a key that has not joined writing `topic` at `cutTimeMs` (`guestStanding`), from
-   * the entry itself: a guest's, or, on a page open to it, a joining member's with its role's words.
-   */
-  guest(entry: GuestEntry, topic: string, domain: string, cutTimeMs: number, timeMs: number, placeMs?: number): GuestStanding | undefined {
-    const at = this.atTime(cutTimeMs, placeMs)
-    // A joined device writes as itself: the common case answers from one lookup
-    if (isJoined(at.registers, entry.by)) return undefined
-    const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, entry, topic, timeMs)
-    if (standing === undefined) return undefined
-    const { joins, ...guest } = standing
-    return joins === undefined ? { ...guest, limits: guestLimitsOf(at.registers, domain) } : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities, false) } }
   }
 
   /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its entry carries). */
@@ -713,33 +749,6 @@ export class LogAuthorityView {
     const at = this.atTime(cutTimeMs)
     return canDecideDerivation(authorityGenesisOf(this.#genesis), at.registers, signerHex, opts)
   }
-
-  /**
-   * Whether `entry` was approved as this log asks for (`approvedHere`); undefined where nothing of `topic` needs that at `cutTimeMs`. What a program does
-   * also goes by the logs that its domain takes the word of, so a guarded topic guards all of these names (`source/<name>`).
-   */
-  approved(entry: LogEntry, topic: string, cutTimeMs: number, domain: string, placeMs?: number): boolean | undefined {
-    const { registers } = this.atTime(cutTimeMs, placeMs), { approval } = registers
-    if (approval === null) return undefined
-    const guarded = approval.on.includes(topicTarget(topic))
-    return guarded ? approvedHere(registers, entry) : undefined
-  }
-
-  /** Which open vote on a proposal of this log `topic` is of (its second part names it), where the voices stand in `domain`, and who `author` is there (`ReducerTx.ballot`). */
-  ballot(author: string, topic: string, cutTimeMs: number, domain: string, placeMs?: number): Ballot | undefined {
-    const { registers } = this.atTime(cutTimeMs, placeMs)
-    if (registers.quorum?.votes !== domain) return undefined
-    const vote = topic.split('/')[1], p = [...registers.proposals.values()].find(p => p.vote !== undefined && p.vote === vote)
-    if (p === undefined || p.passed !== undefined || cutTimeMs > p.expiresAtMs) return undefined
-    const by = principalOf(author), speaks = mayVoice(authorityGenesisOf(this.#genesis), registers, p, by)
-    return {
-      vote: p.vote!, kinds: [...new Set(p.assertions.map(a => a.relation))].sort(), openedMs: p.proposedAtMs, expiresMs: p.expiresAtMs, people: p.people!,
-      voter: speaks ? voterName(this.#genesis.logId, approverKey(registers, by)) : null,
-    }
-  }
-
-  /** The account that the author of `entry` signed in as with the entry itself, or null. */
-  signedIn(entry: GuestEntry, timeMs: number): string | null { return signedInAs(trusting(authorityGenesisOf(this.#genesis), this.atTime(timeMs).registers), entry, timeMs) }
 
   /** The account member device `deviceHex` signed in as at `cutTimeMs`, if any. */
   account(deviceHex: string, cutTimeMs: number, placeMs?: number): string | undefined {
@@ -762,26 +771,6 @@ export class LogAuthorityView {
   hidden(domain: string, id: string): number | undefined {
     const { hidden } = this.latest().registers
     return hidden.size === 0 ? undefined : hidden.get(domainFactKey(domain, id))
-  }
-
-  isSealed(action: string, resource: string, cutTimeMs: number, placeMs?: number): boolean {
-    return this.atTime(cutTimeMs, placeMs).registers.isSealed(action, resource)
-  }
-
-  /** `AuthorityOracle.introduces`. */
-  introduces(author: string, account: string | null, topic: string, domain: string, cutTimeMs: number, placeMs?: number): ReturnType<typeof introducing> {
-    return introducing(authorityGenesisOf(this.#genesis), this.atTime(cutTimeMs, placeMs).registers, author, account, topic, domain, cutTimeMs)
-  }
-
-  /** The interpreter that `domain` lists under `name`, by its ref; null: none. */
-  interpreter(name: string, domain: string, cutTimeMs: number, placeMs?: number): string | null {
-    const regs = this.atTime(cutTimeMs, placeMs).registers
-    return interpreterRefusal(regs, name, domain, cutTimeMs + 1) === null ? registryAt(regs, name, cutTimeMs + 1)?.ref ?? null : null
-  }
-
-  reservedTopic(name: string, cutTimeMs: number, placeMs?: number): boolean {
-    const { registers } = this.atTime(cutTimeMs, placeMs), own = registers.settings.get(name)
-    return registers.bindingOf(name) !== undefined || (own !== undefined && own.by === undefined)
   }
 
   /** The domain that `name` is in, or was at the place `placeMs` in the rules (docs/ONE_TREE.md). */

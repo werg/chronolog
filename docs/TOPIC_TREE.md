@@ -1,7 +1,7 @@
 # Topics as a tree
 
-A topic's name is its place in a tree: `games/duel/board` is below `games/duel`, which is below `games`. Rights go down the tree. State, programs and lookups don't: every topic
-is found by its full name, and nothing above it is read or run when it changes.
+A topic's name is its place in a tree: `games/duel/board` is below `games/duel`, which is below `games`. Rights go down the tree. State and lookups don't: every topic
+is found by its full name. A program above a topic runs with its changes only where it says so ([What stands above has a say](#what-stands-above-has-a-say)).
 
 ## What goes down
 
@@ -85,13 +85,39 @@ What stands beside an introduced topic (`OwnTopic`, under `own` in the domain's 
 - **What nobody introduces.** A name that the log bound by its authority or gave settings in the genesis (one that a member began is theirs to introduce) (`REDUCER_IS_THE_LOGS`), one that is in another domain than the write (`TOPIC_IN_DOMAIN`), and names by which a binding knows whose commands it takes
   (`takesFrom`, `takesOutboxFrom`), a bound family (`account/*`) or the log's votes. A family leaves its names free with `config.introduce: true`.
 - **`takesFrom` of an introduced reducer** names topics that are there or below it (`REDUCER_TAKES_UNKNOWN`). A topic that takes commands from a family takes those of an introduced one in it only for that one's owner.
+- **Nobody introduces a topic above others that are there** (`REDUCER_ABOVE_OTHERS`), nor above a bound family, since it would have a say in all below it. Whoever holds `bind` may.
 - **`bind`** still belongs to the log's administrators. It may take over an introduced topic, whose state stays.
 
 A log that keeps reducers to its administrators redefines the `writer` role without `introduce`. What writers introduced before stays, and is no longer theirs to change.
 
+## What stands above has a say
+
+A topic whose program is bound or introduced with `config.phases` is asked about every write to the topics below it. `phases` names one or both:
+
+| Command | When | Its input | What it writes |
+| --- | --- | --- | --- |
+| `admit` | Before anything of the entry runs, from the top down | `{ below: [{ index, topic, command, input }] }` | Stays, whatever comes of the entry |
+| `settle` | When all has run, from the bottom up | The same, each with its `result`, and `sent`: what topics below sent on | Counts together with the work, or not at all |
+
+```ts
+reduce(state, tx) {
+  if (tx.intent === 'admit') return state.closed ? { ok: true, keep: true, result: { refuse: 'closed' } } : { ok: true, keep: true, result: { given: { limit: state.limit } } }
+  // ... its own commands
+}
+```
+
+- **Its `result` answers.** `refuse` with a reason stops the entry: `NOT_ADMITTED:<topic>: <reason>`, and then nothing of it runs, or `NOT_SETTLED:<topic>: <reason>`, and then none of the work counts. A program that rejects (`ok: false`) says no as well.
+  `given` is what the programs below are told, as `tx.above: [{ topic, given }]`, the highest first.
+- **A layer at a time.** All topics of one depth are asked, and after a no the next layer isn't.
+- **Only the fold asks.** An entry that carries `admit` or `settle` itself is refused, and so is a topic that sends one (`PHASE_ONLY_BY_FOLD:<topic>`).
+- **Nothing gets around it.** What one topic sends another (`applies`) is refused where somebody above the receiver wasn't asked about this entry (`APPLY_NOT_ADMITTED`).
+- **It sends nothing itself** while it is asked (`PHASE_SENDS`).
+- **It costs.** Each question is a run, paid from the entry's fuel. A program that answers with `keep: true` leaves what is below it side by side. One that writes its state puts all of it in one line.
+- **It ends where an order ends.** Topics above in another domain aren't asked. A batch program asks those below it by itself ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md#programs-below-a-program)), with the same two names and the same meaning.
+
 ## Where this goes
 
-Nothing below is built yet.
+Nothing below is built yet, but for guards, which are `config.phases` above.
 
 **What of [ONE_TREE.md](ONE_TREE.md) isn't there yet.** The outbox has an address of its own.
 What stays true: one write is atomic, and one program reads another's state, only within one order.

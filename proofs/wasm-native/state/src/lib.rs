@@ -99,31 +99,110 @@ pub fn put_page(to: &mut [u64; PAGE_WORDS], bytes: &[u8; PAGE]) {
     *last = before | (PAGE_END[0] as u64) << 8 | 0x80 << 16;
 }
 
-fn links(out: &mut Vec<u8>, all: &[Digest]) {
-    let n = all.len() as u8;
-    if n < 24 {
-        out.push(0x80 | n);
-    } else {
-        out.extend([0x98, n]);
+/// Whether two hashes are the same, by words: a proof has steps for each look.
+fn same(a: &Digest, b: &Digest) -> bool {
+    let differ = a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0);
+    differ.fold(0, |all, (a, b)| all | u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b)) == 0
+}
+
+/// A message, put together by words wherever its parts begin.
+struct Packed {
+    words: Vec<[u8; 8]>,
+    /// What there is of the next word, and how many bits.
+    next: u64,
+    bits: u32,
+}
+impl Packed {
+    fn with_room(bytes: usize) -> Self {
+        Self { words: Vec::with_capacity(bytes / 8 + 1), next: 0, bits: 0 }
     }
-    for link in all {
-        out.extend([0x58, 0x20]);
-        out.extend(link);
+    /// The lowest bytes of `v`, fewer than eight. It has nothing above them.
+    fn few(&mut self, v: u64, bytes: u32) {
+        self.next |= v << self.bits;
+        self.bits += 8 * bytes;
+        if self.bits >= 64 {
+            self.words.push(self.next.to_le_bytes());
+            self.bits -= 64;
+            self.next = v >> (8 * bytes - self.bits);
+        }
+    }
+    fn all(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        let (mut next, bits) = (self.next, self.bits);
+        self.words.extend(words.iter().map(|w| {
+            let w = u64::from_le_bytes(*w);
+            let word = next | w << bits;
+            // Nothing is left if the word fits as it is
+            next = w >> 1 >> (63 - bits);
+            word.to_le_bytes()
+        }));
+        self.next = next;
+        rest.iter().for_each(|b| self.few((*b).into(), 1));
+    }
+    fn hash(mut self, hash: Hash) -> Digest {
+        let len = self.words.len() * 8 + self.bits as usize / 8;
+        self.words.push(self.next.to_le_bytes());
+        hash(&[&self.words.as_flattened()[..len]])
+    }
+    /// The list of what a node links to.
+    fn links<'a>(&mut self, all: impl ExactSizeIterator<Item = &'a Digest>) {
+        let n = all.len() as u64;
+        if n < 24 {
+            self.few(0x80 | n, 1);
+        } else {
+            self.few(0x98 | n << 8, 2);
+        }
+        for link in all {
+            self.few(0x2058, 2);
+            self.all(link);
+        }
     }
 }
+
+/// The places of those that aren't holes, in the order of their hashes and each hash once.
+fn in_order(children: &Children) -> Vec<u8> {
+    // The first 58 bits and the place are enough to put them in order, unless somebody has looked for hashes that begin alike
+    const PLACE: u64 = CHILDREN as u64 - 1;
+    let key = |(i, c): (u64, &Digest)| {
+        let first = u64::from_be_bytes(*c.first_chunk().expect("32 bytes"));
+        (first & !PLACE) | i
+    };
+    let some = (0..).zip(children).filter(|(_, c)| !same(c, &HOLE));
+    let mut keys: Vec<u64> = some.map(key).collect();
+    keys.sort_unstable();
+    let of = |key: u64| &children[(key & PLACE) as usize];
+    let mut out: Vec<u8> = Vec::with_capacity(keys.len());
+    let mut before: Option<u64> = None;
+    for key in keys {
+        if let Some(last) = before.filter(|last| (last ^ key) <= PLACE) {
+            if same(of(last), of(key)) {
+                continue;
+            }
+            return in_order_by_all(children);
+        }
+        out.push((key & PLACE) as u8);
+        before = Some(key);
+    }
+    out
+}
+#[cold]
+fn in_order_by_all(children: &Children) -> Vec<u8> {
+    let mut all: Vec<u8> = (0..CHILDREN as u8).filter(|i| children[*i as usize] != HOLE).collect();
+    all.sort_unstable_by_key(|i| children[*i as usize]);
+    all.dedup_by_key(|i| children[*i as usize]);
+    all
+}
 fn node(hash: Hash, children: &Children) -> Digest {
-    let mut all: Vec<Digest> = children.iter().filter(|c| **c != HOLE).copied().collect();
+    let all = in_order(children);
     if all.is_empty() {
         return HOLE;
     }
-    all.sort_unstable();
-    all.dedup();
-    let mut message = Vec::with_capacity(25 + CHILDREN * 32 + 2 + 34 * all.len());
-    message.extend(NODE);
-    message.extend([0x82, 0x59, 0x08, 0x00]);
-    children.iter().for_each(|c| message.extend(c));
-    links(&mut message, &all);
-    hash(&[&message])
+    let mut message = Packed::with_room(NODE.len() + 4 + CHILDREN * 32 + 2 + 34 * all.len());
+    message.all(NODE);
+    message.few(0x0008_5982, 4);
+    message.all(children.as_flattened());
+    message.links(all.iter().map(|i| &children[*i as usize]));
+    message.hash(hash)
 }
 
 /// How many levels of nodes lie over the pages of a memory.
@@ -173,20 +252,13 @@ impl Pages {
             json.extend(b"null");
         }
         json.push(b'}');
-        let mut message = Vec::with_capacity(json.len() + 64);
-        message.extend(NODE);
+        let mut message = Packed::with_room(json.len() + 64);
+        message.all(NODE);
         // More than 23 bytes and fewer than 256
-        message.extend([0x82, 0x58, json.len() as u8]);
-        message.extend(json);
-        links(
-            &mut message,
-            if whole {
-                core::slice::from_ref(&self.root)
-            } else {
-                &[]
-            },
-        );
-        Ok(hash(&[&message]))
+        message.few(0x5882 | (json.len() as u64) << 16, 3);
+        message.all(&json);
+        message.links(self.root[..].as_chunks::<32>().0[..whole as usize].iter());
+        Ok(message.hash(hash))
     }
 }
 
@@ -216,43 +288,58 @@ impl<N: Nodes> Follow<'_, N> {
                 let [page] = pages else {
                     return Err(Broken::Pages);
                 };
-                return if page.was == was {
+                return if same(&page.was, &was) {
                     Ok(page.is)
                 } else {
                     Err(Broken::Tree)
                 };
             }
         }
+        let old = was;
         let mut children = match was {
-            Some(HOLE) | None => [HOLE; CHILDREN],
+            None => [HOLE; CHILDREN],
+            Some(was) if same(&was, &HOLE) => [HOLE; CHILDREN],
             Some(was) => {
                 let children = self.nodes.children(&was);
-                if node(self.hash, &children) != was {
+                if !same(&node(self.hash, &children), &was) {
                     return Err(Broken::Tree);
                 }
                 children
             }
         };
-        let each = 1u64 << (6 * (level - 1));
-        let mut rest = pages;
-        for (i, child) in children.iter_mut().enumerate() {
-            let (from, to) = (first + i as u64 * each, first + (i as u64 + 1) * each);
-            let n = rest.iter().take_while(|p| u64::from(p.number) < to).count();
-            let (here, after) = rest.split_at(n);
-            rest = after;
-            // Only the first child of a node over the old root has something of the old tree
+        // So many pages lie under a child, as a power of two
+        let each = 6 * (level - 1);
+        let (mut rest, mut unchanged, mut next) = (pages, true, 0);
+        // The first child of a node over the old root has the old tree, whether any of its pages changed or not. Of the others only those are looked at that did
+        while !rest.is_empty() || was.is_none() && next == 0 {
+            let of = |p: &Page| u64::from(p.number).checked_sub(first).map(|n| n >> each);
+            let i = match rest.first() {
+                Some(page) if was.is_some() || next > 0 => of(page).ok_or(Broken::Pages)?,
+                _ => 0,
+            };
+            if i < next || i >= CHILDREN as u64 {
+                return Err(Broken::Pages);
+            }
+            next = i + 1;
+            let n = rest.iter().take_while(|p| of(p) == Some(i)).count();
+            let (here, after) = rest.split_at(n); rest = after;
+            #[allow(clippy::cast_possible_truncation)] // It is less than CHILDREN
+            let child = &mut children[i as usize];
             let was = if was.is_none() && i == 0 {
                 None
             } else {
                 Some(*child)
             };
-            *child = self.node(level - 1, from, was, here)?;
+            let new = self.node(level - 1, first + (i << each), was, here)?;
+            unchanged &= same(&new, child);
+            *child = new;
         }
-        if !rest.is_empty() {
-            return Err(Broken::Pages);
+        // It hashed to that already
+        if let Some(old) = old.filter(|_| unchanged) {
+            return Ok(old);
         }
         let made = node(self.hash, &children);
-        if made != HOLE {
+        if !same(&made, &HOLE) {
             self.nodes.made(&made, &children);
         }
         Ok(made)
@@ -325,5 +412,83 @@ impl State<'_> {
             &self.fuel.to_le_bytes(),
             &self.host,
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hashes that begin alike are found by whoever looks long enough, and pages with the same bytes have the same one.
+    #[test]
+    fn children_are_in_order_whatever_they_begin_with() {
+        let mut children = [HOLE; CHILDREN];
+        for (i, c) in children.iter_mut().enumerate().skip(3) {
+            *c = [(i * 37 % 11) as u8; 32];
+        }
+        // Of two that are the same either will do
+        let hashes = |children: &Children, all: Vec<u8>| -> Vec<Digest> { all.iter().map(|i| children[*i as usize]).collect() };
+        assert_eq!(hashes(&children, in_order(&children)), hashes(&children, in_order_by_all(&children)));
+        assert_eq!(in_order(&children).len(), 10);
+        // They differ in the last of the first 64 bits, or only at the end, and lie the other way round
+        for at in [7, 31] {
+            let mut children = children;
+            for (i, last) in [(20, 9), (40, 8), (50, 9)] {
+                children[i] = [5; 32];
+                children[i][at] = last;
+            }
+            let order = hashes(&children, in_order(&children));
+            assert_eq!(order, hashes(&children, in_order_by_all(&children)));
+            assert!(order.is_sorted_by(|a, b| a < b));
+        }
+    }
+
+    #[test]
+    fn a_message_is_the_same_however_it_is_put_together() {
+        fn first(parts: &[&[u8]]) -> Digest {
+            let mut out = [0; 32];
+            let all = parts.concat();
+            out[..all.len()].copy_from_slice(&all);
+            out[31] = all.len() as u8;
+            out
+        }
+        for before in 0..9 {
+            for bytes in 0..20 {
+                let all: Vec<u8> = (1..=before + bytes).collect();
+                let mut whole = Packed::with_room(0);
+                let mut parts = Packed::with_room(0);
+                whole.all(&all);
+                all[..before as usize].iter().for_each(|b| parts.few((*b).into(), 1));
+                parts.all(&all[before as usize..]);
+                assert_eq!(whole.hash(first), first(&[&all]));
+                assert_eq!(parts.hash(first), first(&[&all]));
+            }
+        }
+    }
+
+    #[test]
+    fn pages_come_once_and_in_order() {
+        struct None;
+        impl Nodes for None {
+            fn children(&mut self, _: &Digest) -> Children {
+                unreachable!()
+            }
+        }
+        let hash: Hash = |parts| {
+            let sum = parts.concat().iter().fold(1u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+            let mut out = [1; 32];
+            out[..8].copy_from_slice(&sum.to_le_bytes());
+            out
+        };
+        let nothing = Pages { bytes: 0, root: HOLE };
+        let of = |numbers: &[u32]| {
+            let page = |n: &u32| Page { number: *n, was: HOLE, is: [2; 32] };
+            let pages: Vec<Page> = numbers.iter().map(page).collect();
+            follow(hash, &nothing, 1 << 24, &pages, &mut None)
+        };
+        assert!(of(&[0, 3, 64, 4095]).is_ok());
+        for numbers in [&[3, 0][..], &[3, 3], &[64, 3, 65], &[64, 65, 3], &[3, 64, 5], &[4096], &[4096, 3]] {
+            assert_eq!(of(numbers), Err(Broken::Pages), "{numbers:?}");
+        }
     }
 }

@@ -5,7 +5,8 @@ import {
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { LogApplicationSession, type LogOperation } from './log-application.js'
-import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore } from '@chronolog/records'
 import { notaryPolicy } from './log-anchors.js'
@@ -51,7 +52,7 @@ describe('reading the machine at a past moment', () => {
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'reader', accountId: 'bob' })
     type Policy = { readonly mode: 'execute' } | { readonly mode: 'claims-only'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
     const open = async (identity: typeof alice, policy: Policy, store = new MemoryBytesStore()) => {
-      const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, derive: { policy, attest: 'all' } })
+      const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, derive: { policy } })
       context.onTestFinished(() => app.close())
       await app.sync()
       return app
@@ -83,6 +84,7 @@ describe('reading the machine at a past moment', () => {
     await record(await writer.write('process', 'run', { stdin: 'hello' }))
     // rm -rf /proj
     await record(await writer.write('vfs', 'delete', { command: 'delete', arguments: { path: '/proj' } }))
+    await writer.session.publishAttestations()
     await writer.sync()
     expect(moments.map(m => m.files)).toEqual([['/proj/a.txt'], ['/proj/a.txt', '/proj/b.txt'], ['/proj/a.txt', '/proj/b.txt'], []])
     expect(moments[2]!.process).toMatchObject({ runs: 1, text: 'echo\0hello' })

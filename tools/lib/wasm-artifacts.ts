@@ -58,6 +58,15 @@ export const WASM_ARTIFACTS: readonly WasmArtifact[] = [
     target: 'wasm32-unknown-unknown',
   },
   {
+    id: 'rights.wasm',
+    workspacePath: 'packages/authority/wasm/rights.wasm',
+    tarballPath: 'wasm/rights.wasm',
+    exportPath: './rights.wasm',
+    cargoManifest: 'rust/core/Cargo.toml',
+    cargoLock: 'rust/core/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
+  {
     id: 'tree-check.wasm',
     workspacePath: 'packages/state-tree/wasm/tree-check.wasm',
     tarballPath: 'wasm/tree-check.wasm',
@@ -77,6 +86,12 @@ export const WASM_ARTIFACTS: readonly WasmArtifact[] = [
     target: 'wasm32-wasip1',
   },
   {
+    id: 'quickjs.wasm',
+    workspacePath: 'packages/materializer/wasm/quickjs.wasm',
+    tarballPath: 'wasm/quickjs.wasm',
+    exportPath: './quickjs.wasm',
+  },
+  {
     id: 'zk-seat.wasm',
     workspacePath: 'packages/zk-seat/assets/zk-seat.wasm',
     tarballPath: 'wasm/zk-seat.wasm',
@@ -84,24 +99,6 @@ export const WASM_ARTIFACTS: readonly WasmArtifact[] = [
     cargoManifest: 'rust/zk-seat/Cargo.toml',
     cargoLock: 'rust/zk-seat/Cargo.lock',
     target: 'wasm32-wasip1',
-  },
-  {
-    id: 'receipt-verifier-metered.wasm',
-    workspacePath: 'packages/materializer/assets/receipt-verifier-metered.wasm',
-    tarballPath: 'wasm/receipt-verifier-metered.wasm',
-    exportPath: './receipt-verifier-metered.wasm',
-    cargoManifest: 'proofs/wasi/Cargo.toml',
-    cargoLock: 'proofs/wasi/Cargo.lock',
-    target: 'wasm32-unknown-unknown',
-  },
-  {
-    id: 'sp1-receipt-verifier-metered.wasm',
-    workspacePath: 'packages/materializer/assets/sp1-receipt-verifier-metered.wasm',
-    tarballPath: 'wasm/sp1-receipt-verifier-metered.wasm',
-    exportPath: './sp1-receipt-verifier-metered.wasm',
-    cargoManifest: 'proofs/wasi/sp1/verifier/Cargo.toml',
-    cargoLock: 'proofs/wasi/sp1/verifier/Cargo.lock',
-    target: 'wasm32-unknown-unknown',
   },
   {
     id: 'wasm-native-checker-metered.wasm',
@@ -112,7 +109,19 @@ export const WASM_ARTIFACTS: readonly WasmArtifact[] = [
     cargoLock: 'proofs/wasm-native/checker/Cargo.lock',
     target: 'wasm32-unknown-unknown',
   },
+  {
+    id: 'wasm-passes.wasm',
+    workspacePath: 'packages/materializer/assets/wasm-passes.wasm',
+    tarballPath: 'wasm/wasm-passes.wasm',
+    exportPath: './wasm-passes.wasm',
+    cargoManifest: 'proofs/system/Cargo.toml',
+    cargoLock: 'proofs/system/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
 ]
+
+/** What the two proof checkers in `@chronolog/ui` are built of. */
+export const LEAN_CHECKER_MANIFESTS = ['program', 'second'].map(name => `specs/lean/${name}/Cargo.toml`)
 
 /** Deduplicated Cargo manifests + targets backing bundled WASM artifacts. */
 export const WASM_CARGO_MANIFESTS: readonly WasmCargoManifest[] = (() => {
@@ -161,7 +170,7 @@ const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === res
 if (isMain) {
   const root = resolve(import.meta.dirname, '../..')
   if (process.argv.includes('--fetch')) {
-    const manifests = [...new Set(WASM_CARGO_MANIFESTS.map(m => m.manifest))]
+    const manifests = [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS])]
     for (const manifest of manifests) {
       process.stdout.write(`Fetching locked Cargo crates for ${manifest}...\n`)
       execFileSync(process.execPath, ['tools/protocol-cargo.ts', 'fetch', '--locked', '--manifest-path', manifest], {
@@ -170,7 +179,7 @@ if (isMain) {
       })
     }
   } else if (process.argv.includes('--list-manifests')) {
-    for (const manifest of [...new Set(WASM_CARGO_MANIFESTS.map(m => m.manifest))]) {
+    for (const manifest of [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS])]) {
       process.stdout.write(`${manifest}\n`)
     }
   } else {

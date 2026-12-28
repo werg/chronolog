@@ -4,7 +4,7 @@
 //! program can't have seen it. A run with grants, effects or anything read besides its input has no proof here, so those fields are empty.
 
 use chronolog_run_statement::{End, FIELDS, Field, PROCESS_RULES, fuel, head, key, names, outcome};
-use chronolog_wasm_lower::program::{Ended, HEADER, LINE, Space};
+use chronolog_wasm_lower::program::{Ended, HEADER, LINE, OPEN, Space};
 use runtime::{Message, blake3_of, bytes, commitment, must, number, say};
 
 type Digest = [u8; 32];
@@ -60,8 +60,8 @@ pub extern "C" fn _start() {
     let salt = from_prover(0);
     let hidden = number(Space::Facts, 96) == 1;
     let module = if hidden {
-        // Who can try a program can see whether it is this one
-        must(salt != [0; 32]);
+        // Who can try a program can see whether it is this one, unless nobody hides it
+        must(salt != [0; 32] || from_prover(32) == *OPEN);
         from_prover(64)
     } else {
         let mut out = [0; 32];

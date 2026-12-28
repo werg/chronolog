@@ -25,8 +25,9 @@ interface ProverExports {
   readonly memory: WebAssembly.Memory
   readonly chronolog_prover_alloc: (size: number) => number
   readonly chronolog_prover_prove: (asked: number, length: number, mostWords: number) => bigint
+  readonly chronolog_prover_look: (asked: number, length: number, mostWords: number) => bigint
 }
-export interface WasmNativeProved { readonly run: Uint8Array; readonly receipt: Uint8Array }
+export interface WasmNativeProved { readonly run: Uint8Array; readonly proof: Uint8Array }
 
 let compiled: Promise<WebAssembly.Module> | undefined
 const proverModule = (): Promise<WebAssembly.Module> => compiled ??= (async () => {
@@ -34,21 +35,34 @@ const proverModule = (): Promise<WebAssembly.Module> => compiled ??= (async () =
   return compileWasm(await unpackAhead(WASM_NATIVE_PROVER_WASM), 'wasm-native-prover')
 })().catch((error: unknown) => { compiled = undefined; throw error })
 
-/**
- * Proves on this thread, which does nothing else meanwhile: seconds for a small program, up to a minute for a larger one. A session does it on a worker (`WasiRunLane.prove`).
- * What has no proof yet is refused (`WASM_NATIVE_NO_PROOF`), and so is a private run that is too large for this memory (`WASM_NATIVE_TOO_LARGE`), as soon as it was run and before anything is proved.
- */
-export async function proveWasmNative(asked: Uint8Array, mostWords = MOST_WORDS): Promise<WasmNativeProved> {
+async function asks(what: 'chronolog_prover_prove' | 'chronolog_prover_look', asked: Uint8Array, mostWords: number): Promise<Uint8Array> {
   const exports = instantiateWasm(await proverModule()).exports as unknown as ProverExports
   const at = exports.chronolog_prover_alloc(asked.length) >>> 0
   new Uint8Array(exports.memory.buffer, at, asked.length).set(asked)
   let answer: bigint
-  try { answer = BigInt.asUintN(64, exports.chronolog_prover_prove(at, asked.length, mostWords)) }
+  try { answer = BigInt.asUintN(64, exports[what](at, asked.length, mostWords)) }
   catch (error) { throw new Error(`WASM_NATIVE_PROVER_FAILED: with ${exports.memory.buffer.byteLength / 2 ** 20} MiB of memory`, { cause: error }) }
   const bytes = new Uint8Array(exports.memory.buffer, Number(answer & 0xffff_ffffn), Number((answer >> 32n) & 0x7fff_ffffn)).slice()
   if (answer >> 63n === 1n) {
     const why = new TextDecoder().decode(bytes)
     throw new Error(`${why.startsWith('too large') ? 'WASM_NATIVE_TOO_LARGE' : 'WASM_NATIVE_NO_PROOF'}: ${why}`)
   }
-  return { run: bytes.slice(0, 32), receipt: bytes.slice(64) }
+  return bytes
+}
+
+/**
+ * Proves on this thread, which does nothing else meanwhile: seconds for a small program, up to a minute for a larger one. A session does it on a worker (`WasiRunLane.prove`).
+ * What has no proof yet is refused (`WASM_NATIVE_NO_PROOF`), and so is a private run that is too large for this memory (`WASM_NATIVE_TOO_LARGE`), as soon as it was run and before anything is proved.
+ */
+export async function proveWasmNative(asked: Uint8Array, mostWords = MOST_WORDS): Promise<WasmNativeProved> {
+  const bytes = await asks('chronolog_prover_prove', asked, mostWords)
+  return { run: bytes.slice(0, 32), proof: bytes.slice(64) }
+}
+
+/**
+ * Whether `proveWasmNative` would make a proof of this, and if not why, by the same errors: the run is run, and nothing is proved. Seconds at most. Returns the run's name. Of a public run close to the limit of the
+ * memory it can say `WASM_NATIVE_TOO_LARGE` although there is a proof.
+ */
+export async function checkWasmNative(asked: Uint8Array, mostWords = MOST_WORDS): Promise<{ readonly run: Uint8Array }> {
+  return { run: await asks('chronolog_prover_look', asked, mostWords) }
 }

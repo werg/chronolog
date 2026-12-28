@@ -5,7 +5,8 @@ import { createWorkerReducerHost, type WorkerReducerHost } from '@chronolog/mate
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { startPrograms, type NamedProgram } from './log-programs.js'
-import { LogService, createLog, createLogIdentity } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { createSourceReducerHost } from './test-reducer-host.js'
 
 // A page's programs start while its log is still being asked for, and on a reducer worker that comes

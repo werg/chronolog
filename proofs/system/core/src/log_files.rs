@@ -1,10 +1,10 @@
 //! The log as files (`ChronologFs` in `packages/materializer/src/wasi-chronolog-fs.ts`): `/src`, `/www`, `/db` and `/sys`, as a tree that
 //! is read. A folder only says which question of the log a path is: what is there is made of the answer, or is content that the answer names
-//! by hash. So all of it follows from the statement's reads, as with the drive. What a run may write there, and `/proc`, is not proved.
+//! by hash. So all of it follows from the statement's reads, as with the drive. What a run may write there is not proved.
 
 use crate::content::{Content, Hash, Nodes, Stored};
 use crate::host::Stop;
-use crate::json::{decode_utf8, js_cmp, Json};
+use crate::json::{array_index, decode_utf8, js_cmp, Json};
 use crate::log::{content_hash, unusual, Log};
 use crate::vfs::{digest_str, parse_cas_ref, parse_hex32, DirItem, NodeKind, Stat, ERRNO_ACCES, ERRNO_NOENT, ERRNO_ROFS};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// `CHRONOLOG_FS_ROOTS`.
-pub const ROOTS: [&str; 5] = ["db", "proc", "src", "sys", "www"];
+pub const ROOTS: [&str; 4] = ["db", "src", "sys", "www"];
 
 /// Nodes and texts of source trees that are not read yet are paid for: the bytes of each, for the call to charge.
 #[derive(Default)]
@@ -102,16 +102,12 @@ fn trim(text: &str) -> &str {
     text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
 }
 
-/// Whether an object lists the field `name` before all others, in the order of their numbers.
-fn is_index(name: &str) -> bool {
-    name.parse::<u32>().is_ok_and(|n| n != u32::MAX && format!("{n}") == name)
-}
 /// The fields of an object to which these were given in turn.
 fn assigned(fields: impl IntoIterator<Item = (String, Json)>) -> Json {
     let (mut numbers, mut names): (BTreeMap<u32, Json>, Vec<(String, Json)>) = Default::default();
     for (name, value) in fields {
-        if is_index(&name) {
-            numbers.insert(name.parse().expect("a number"), value);
+        if let Some(n) = array_index(&name) {
+            numbers.insert(n, value);
         } else if let Some(slot) = names.iter_mut().find(|(at, _)| *at == name) {
             slot.1 = value;
         } else {
@@ -206,7 +202,6 @@ impl Tree<'_> {
             "db" => self.stat_db(sub),
             "www" => self.stat_www(sub),
             "sys" => self.stat_sys(sub),
-            _ if sub == "/" => Ok(self.dir("/proc")),
             _ => Err(broken(path)),
         }
     }
@@ -785,6 +780,7 @@ impl Tree<'_> {
     }
     fn stat_sys(&mut self, sub: &str) -> Result<Option<Found>, Stop> {
         let path = if sub == "/" { String::from("/sys") } else { format!("/sys{sub}") };
+        not_stated(sub)?;
         if matches!(sub, "/" | "/log" | "/cas" | "/topics") {
             return Ok(self.dir(&path));
         }
@@ -815,8 +811,9 @@ impl Tree<'_> {
         Ok(if topics.iter().any(|topic| topic == rest || topic.starts_with(&within)) { self.dir(&path) } else { None })
     }
     fn list_sys(&mut self, sub: &str) -> Result<Option<Vec<DirItem>>, Stop> {
+        not_stated(sub)?;
         match sub {
-            "/" => return Ok(Some(["cas", "log", "topics"].map(|name| item(name, NodeKind::Dir, &format!("/sys/{name}"))).into())),
+            "/" => return Ok(Some(["cas", "info.json", "log", "procs", "topics"].map(|name| item(name, if name == "info.json" { NodeKind::File } else { NodeKind::Dir }, &format!("/sys/{name}"))).into())),
             "/log" => return Ok(Some(alloc::vec![item("topics.json", NodeKind::File, "/sys/log/topics.json")])),
             "/cas" => return Ok(Some(Vec::new())),
             _ => {}
@@ -844,6 +841,12 @@ impl Tree<'_> {
         // The runtime numbers these without `/sys`
         Ok(Some(sorted(names.iter().map(|(name, kind)| item(name, *kind, &joined(sub, name))).collect())))
     }
+}
+
+/// The processes of the OS, and what the run was started with, are not in its statement.
+fn not_stated(sub: &str) -> Result<(), Stop> {
+    let name = sub.split('/').nth(1).unwrap_or("");
+    if matches!(name, "info.json" | "procs") { Err(broken(&format!("/sys/{name}"))) } else { Ok(()) }
 }
 
 /// What of `sub` is below `dir`, `/` for `dir` itself.

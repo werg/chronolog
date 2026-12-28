@@ -1,12 +1,11 @@
 // Heavy builtins load lazily: providers, the device runtime, their state and progress
 export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'
-export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
+export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin } from '@chronolog/materializer/builtin-runtime'
 export {
-  detectHostJetAbi, getDefaultJetRegistry, JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, setDefaultJetRegistry,
-  type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryDiagnostics, type JetRegistryOptions, type QuarantinedJetInfo,
+  getDefaultVerifierJetRegistry, VerifierJetRegistry, setDefaultVerifierJetRegistry,
+  type JetDivergenceRecord, type VerifierJetRegistryDiagnostics, type VerifierJetRegistryOptions,
 } from '@chronolog/kernel'
 export * from './definition.js'
-export * from './device.js'
 export * from '@chronolog/authority'
 // The fact kernel, Prolly trees and Datalog, from this one entry (the portable authority codec carries none of them).
 export * from '@chronolog/prolly'
@@ -52,8 +51,6 @@ export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
 export * from './live-view.js'
 export * from './view-store.js'
 export { VOTES_TOPICS, votesBinding } from './votes-binding.js'
-export * from './event-forwarder.js'
-export * from './checkpoint.js'
 export * from './tools.js'
 export type * from './content.js'
 export {
@@ -100,6 +97,8 @@ export {
 export { installMLDSA65Module, preloadMLDSA65 } from '@chronolog/protocol'
 export { stateRootOf, type StateRef } from './domain-tree.js'
 export { installStateTree, preloadStateTree } from '@chronolog/state-tree'
+/** The module that says who may do what (`rights.wasm`): installed the same way. */
+export { installRights, preloadRights } from '@chronolog/authority/rights'
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
 
 export { MLKEM_PUBLIC_KEY_BYTES, MLKEM_SEED_BYTES, MLKEM_ENCAPSULATED_KEY_BYTES, generateMlKemKeyPair, mlkemPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
@@ -107,10 +106,55 @@ export * from './application-binding.js'
 
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
+export {
+  LAW_CHECKER_FORMAT,
+  MAX_BIND_LAWS,
+  MAX_LAW_ARG_BYTES,
+  MAX_LAW_ARGS,
+  MAX_LAW_ASK_BYTES,
+  MAX_LAW_CHECKER_STEPS,
+  MAX_LAW_CHECKERS,
+  MAX_LAW_REASON_BYTES,
+  isLaw,
+  isLawChecker,
+  isLawShown,
+  lawCheckersMap,
+  lawClaimMessage,
+  lawCommit,
+  lawId,
+  lawProofKey,
+  lawRefuteMessage,
+  lemmaProgramId,
+  parseLawPolicy,
+  putLawChecker,
+  readLawChecker,
+  shownId,
+  signLawClaim,
+  signLawRefutation,
+  verifyLawClaim,
+  verifyLawRefutation,
+  type Law,
+  type LawChecker,
+  type LawCheckerStep,
+  type LawClaim,
+  type LawConviction,
+  type LawPolicy,
+  type LawProofCheck,
+  type LawProofCheckInput,
+  type LawProofCheckResult,
+  type ShownRecord,
+} from './laws.js'
+export {
+  LogService,
+  SIGNAL_RING_SIZE,
+  SIGNAL_TTL_MS,
+  createLogAuthorityCache,
+  contentOfLog,
+} from './log-service-runtime.js'
 export { publicNames, type PublicName } from './public-name.js'
 export { restoreLog, type LogHistorySource } from './log-restore.js'
-export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
-export type { BatchAdopted, BatchAdoptStep, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchLimits, BatchPlace, BatchPlaceToGoOn, BatchRefused, BatchRow, BatchStarted } from '@chronolog/materializer/batch-program'
+export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery, type PlaceBelow, type TakeChanges } from './batch-config.js'
+export type { BatchAdopted, BatchAdoptStep, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchHeld, BatchLimits, BatchPlace, BatchPlaceToGoOn, BatchRefused, BatchRow, BatchStarted } from '@chronolog/materializer/batch-program'
 export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './authority-index.js'
@@ -165,18 +209,16 @@ export type { RecoveryNumber } from './log-recovery.js'
 export type { RecoveryGuardianSpec } from './recovery-shares.js'
 export { seatSecretsIn } from './seat-secrets.js'
 export { standingOf, type LogStanding, type StandingGuard, type StandingRecovery } from './authority-standing.js'
-export {
-  createSessionEffects,
-  readSessionEffects,
-  type EffectReleasePage,
-  type EffectReleaseRequest,
-  type EffectReleaseResult,
-  type EffectSettlement,
-  type EffectSource,
-  type LogEffectReader,
-  type LogSessionEffects,
-  type SessionEffectsOptions,
-  type VerifiedEffectRelease,
+export type {
+  EffectReleasePage,
+  EffectReleaseRequest,
+  EffectReleaseResult,
+  EffectSettlement,
+  EffectSource,
+  LogEffectReader,
+  LogSessionEffects,
+  SessionEffectsOptions,
+  VerifiedEffectRelease,
 } from './effect-release.js'
 export type {
   LogEffectDeliveryPass,
@@ -188,6 +230,7 @@ export type {
   EffectSinkContract,
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
+export { can, capsOf, holdersOf, holdsWithin, lacksOf, withinUntil } from './authority-rights.js'
 export { bindingProgramHash, programBytes, releaseBytes, releaseDigest } from './named-bytes.js'
 export * from './program-registry.js'
 export * from './negentropy-index.js'
@@ -217,18 +260,6 @@ import type { checkSequenceHeader as checkHeader } from './sequence-runtime.js'
 /** Whether a proof certifies a batch's header, from these bytes alone (docs/SOVEREIGN_DOMAINS.md §7). */
 export const checkSequenceHeader = async (...args: Parameters<typeof checkHeader>): ReturnType<typeof checkHeader> => (await import('./sequence-runtime.js')).checkSequenceHeader(...args)
 export {
-  DEFAULT_MAX_ZK_PROOF_BYTES, DEFAULT_OPTIMISTIC_TIMING, MAX_ZK_PROOF_BYTES, OPTIMISTIC_FINALITY_PROFILE, PQ_STARK_PROOF_SYSTEMS, ZK_VALIDITY_FINALITY_PROFILE,
-  OptimisticFinalityVerifier, ZkValidityFinalityVerifier, isOptimisticPolicy, isSovereignFinalityPolicy, isZkValidityPolicy,
-  optimisticAssertionDigest, optimisticDisputeMessage, optimisticGenesisHead, optimisticPolicy, optimisticPolicyProblem, optimisticProposers,
-  resolveZkValidityRegistryEntry, signOptimisticAssertion, signOptimisticDispute, sovereignFinalityBinding, sovereignFinalityPolicyProblem,
-  verifyOptimisticAssertion, verifyOptimisticDispute, zkValidityPolicy, zkValidityPolicyProblem, zkValidityPublicInputsCommitment,
-  type OptimisticAssertion, type OptimisticAssertionBody, type OptimisticDispute, type OptimisticDisputeBody, type OptimisticFaultKind,
-  type OptimisticFinalitySnapshot, type OptimisticPolicy, type OptimisticPolicyOptions, type PqStarkProofSystem,
-  type SovereignFinalityBinding, type SovereignFinalityPolicy, type SovereignMember,
-  type ZkStarkProofChecker, type ZkValidityFinalitySnapshot, type ZkValidityPolicy, type ZkValidityPolicyOptions,
-  type ZkValidityProof, type ZkValidityPublicInputs,
-} from './finality-sovereign.js'
-export {
   BACKUP_RESTORE_EQUIVOCATION_WARNING, IndexedDbStepJournal, MemoryStrictStepJournal, SeatKeyVault, StrictIndexedDbBytesStore, StrictMemoryBytesStore,
   acquireSingleTabSeatLock, checkPersistentSeatStorage, createMemorySeatLockProvider, seatLockName,
   type AcquireSingleTabSeatLockOptions, type IndexedDbStepJournalOpenOptions, type MemoryStrictStepJournalOpenOptions, type PersistentSeatStorageReport,
@@ -252,8 +283,8 @@ export {
   type OutboxRow,
   type OutboxTarget,
 } from '@chronolog/kernel'
-// A session does all of this itself (`deliverOutbox`, `ackOutbox`, `readExport`, `sqlJoin`), and loads it when it is first needed
+// A session does all of this itself (messages between domains, `readExport`, `sqlJoin`), and loads it when it is first needed
 export type { OutboxAckResult, OutboxCourierResult } from './outbox-courier.js'
-export type { OutboxCourierOptions, OutboxScheduleInfo } from './outbox-pending.js'
+export type { OutboxScheduleInfo } from './outbox-pending.js'
 export type { ExportCacheStats } from './domain-exports.js'
 export type { SqlJoinCacheStats, SqlJoinResult, SqlJoinSources } from './sql-join.js'

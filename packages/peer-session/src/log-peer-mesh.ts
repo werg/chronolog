@@ -6,9 +6,9 @@
  *
  * Who is online comes from presence. Each device links its ring neighbourhood among the online
  * readers, ordered by key (`wantedNeighbours`: ring neighbours at a few geometric distances, at
- * most `maxNeighbours`, every pair while there are at most `maxNeighbours + 1`), plus, for each
+ * most `MAX_NEIGHBOURS`, every pair while there are at most `MAX_NEIGHBOURS + 1`), plus, for each
  * signal topic it joined, the same neighbourhood among that topic's members (at most
- * `maxGroupNeighbours` each), plus peers asked for with `connect` (a call's members). The relation
+ * `MAX_GROUP_NEIGHBOURS` each), plus peers asked for with `connect` (a call's members). The relation
  * is symmetric, so both ends dial each other (`connectLogPeer` needs both). Dials are queued, three
  * at once, with jittered exponential backoff after a failure; a closed link is redialled while it
  * is still wanted; a link to a peer that stops being a reader is closed.
@@ -24,6 +24,7 @@
  */
 import type { PrincipalId } from '@chronolog/canonical'
 import { backoffMs } from './backoff.js'
+import { DueWork } from './due-work.js'
 import { votedOn } from './entry-log.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { hostFaultIn } from '@chronolog/crypto'
@@ -36,12 +37,12 @@ import type { LogSession } from './log-session.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { ApplicationWorkerEndpoint } from './worker-transport.js'
 
-export const DEFAULT_MAX_NEIGHBOURS = 8
-export const DEFAULT_MAX_GROUP_NEIGHBOURS = 8
-export const DEFAULT_MAX_LINKS = 16
+const MAX_NEIGHBOURS = 8
+const MAX_GROUP_NEIGHBOURS = 8
+const MAX_LINKS = 16
 /** Links among those who settle something together and tag their votes: with so many each vote gets to 500 of them in three steps (vote-spread.ts). */
 const VOTER_NEIGHBOURS = 14
-export const DEFAULT_DIAL_CONCURRENCY = 3
+const DIAL_CONCURRENCY = 3
 /** Failures a protocol violation counts as: the violating peer is held `retry.baseMs · 2^5` (capped at `retry.maxMs`, less up to a quarter). */
 const VIOLATION_FAILURES = 5
 
@@ -69,14 +70,6 @@ export interface LogPeersOptions {
    * `serveWorkerWebRtcConnections`; links are opened with `connectWorkerLogPeer`.
    */
   readonly endpoint?: ApplicationWorkerEndpoint
-  /** Ring neighbours linked among the online readers (default 8). */
-  readonly maxNeighbours?: number
-  /** Neighbours linked among each joined topic's members (default 8). */
-  readonly maxGroupNeighbours?: number
-  /** Links held at most (default 16). */
-  readonly maxLinks?: number
-  /** Dials in flight at once (default 3). */
-  readonly dialConcurrency?: number
   /** One dial's rendezvous and negotiation (default 30 s). */
   readonly timeoutMs?: number
   /**
@@ -154,7 +147,7 @@ export function overlayDistances(n: number, fanout: number): number[] {
  * `overlayDistances` in both directions, at most `max`. Symmetric: a wants b exactly when b wants
  * a, for the same set.
  */
-export function wantedNeighbours<K extends string>(self: K, devices: Iterable<K>, max = DEFAULT_MAX_NEIGHBOURS): Set<K> {
+export function wantedNeighbours<K extends string>(self: K, devices: Iterable<K>, max = MAX_NEIGHBOURS): Set<K> {
   const ring = [...new Set([...devices, self])].sort()
   const others = ring.filter(id => id !== self)
   if (others.length <= max) return new Set(others)
@@ -189,10 +182,6 @@ const LAST_WORD_MS = 1_000
 /** The mesh behind `app.peers`. Its maps are keyed by member (`signalMember`: device and session). */
 export class LogPeerMesh {
   readonly #host: LogPeerMeshHost
-  readonly #maxNeighbours: number
-  readonly #maxGroupNeighbours: number
-  readonly #maxLinks: number
-  readonly #concurrency: number
   readonly #retryBase: number
   readonly #retryMax: number
   readonly #lingerMs: number
@@ -200,7 +189,7 @@ export class LogPeerMesh {
   readonly #dialing = new Set<string>()
   readonly #queue: string[] = []
   readonly #failures = new Map<string, number>()
-  readonly #holds = new Map<string, ReturnType<typeof setTimeout>>()
+  readonly #holds = new DueWork()
   /** Members (device and session) held after a failure whose hello was already answered in this hold (one answer per hold). */
   readonly #answeredInHold = new Set<string>()
   /** Devices (each of their online sessions is wanted) and members asked for with `connect`, counted. */
@@ -222,10 +211,6 @@ export class LogPeerMesh {
 
   constructor(host: LogPeerMeshHost, options: LogPeersOptions = {}) {
     this.#host = host
-    this.#maxNeighbours = bounded(options.maxNeighbours ?? DEFAULT_MAX_NEIGHBOURS, 1, 64, 'maxNeighbours')
-    this.#maxGroupNeighbours = bounded(options.maxGroupNeighbours ?? DEFAULT_MAX_GROUP_NEIGHBOURS, 1, 64, 'maxGroupNeighbours')
-    this.#maxLinks = bounded(options.maxLinks ?? DEFAULT_MAX_LINKS, 1, 64, 'maxLinks')
-    this.#concurrency = bounded(options.dialConcurrency ?? DEFAULT_DIAL_CONCURRENCY, 1, 16, 'dialConcurrency')
     this.#retryBase = bounded(options.retry?.baseMs ?? 1_000, 1, 600_000, 'retry.baseMs')
     this.#retryMax = bounded(options.retry?.maxMs ?? 60_000, this.#retryBase, 3_600_000, 'retry.maxMs')
     this.#lingerMs = bounded(options.lingerMs ?? 10_000, 0, 600_000, 'lingerMs')
@@ -296,7 +281,6 @@ export class LogPeerMesh {
     this.#pauseStop.abort(Object.assign(new Error('LOG_NETWORK_PAUSED'), { code: 'LOG_NETWORK_PAUSED' }))
     this.#wanted = new Map()
     this.#queue.length = 0
-    for (const timer of this.#holds.values()) clearTimeout(timer)
     this.#holds.clear()
     this.#answeredInHold.clear()
     this.#accepted.clear()
@@ -460,28 +444,28 @@ export class LogPeerMesh {
       if (!this.#host.isReader(peer)) continue
       for (const e of online) if (key === peer ? e.device === peer : id(e) === key) add(id(e), 'requested')
     }
-    for (const member of wantedNeighbours(me, online.map(id), this.#maxNeighbours)) add(member, 'neighbour')
+    for (const member of wantedNeighbours(me, online.map(id), MAX_NEIGHBOURS)) add(member, 'neighbour')
     const groupTopics = new Set([...this.#host.signals.joined(), ...this.#host.session.interests.joined()])
     for (const topic of groupTopics) {
       if (topic === LOG_ALL_TOPICS) continue
       const members = online.filter(e => e.topics.includes(topic)).map(id)
       if (members.length === 0) continue
-      for (const member of wantedNeighbours(me, members, this.#maxGroupNeighbours)) add(member, `group:${topic}`)
+      for (const member of wantedNeighbours(me, members, MAX_GROUP_NEIGHBOURS)) add(member, `group:${topic}`)
     }
     const settling = new Set(this.#host.session.tags?.settling())
     if (settling.has(device)) for (const member of wantedNeighbours(me, online.filter(e => settling.has(e.device)).map(id), VOTER_NEIGHBOURS)) add(member, 'group:voters')
-    // At most maxLinks: requested (0), then shared topic/signal groups (1), then background ring neighbours (2).
+    // At most MAX_LINKS: requested (0), then shared topic/signal groups (1), then background ring neighbours (2).
     // Reserve a small floor of ring neighbours so global mesh connectivity stays intact under heavy group focus.
     const isGroup = (reasons: string[]) => reasons.some(r => r.startsWith('group:'))
     const rank = (reasons: string[]) => reasons.includes('requested') ? 0 : isGroup(reasons) ? 1 : 2
     const sorted = [...wanted].sort((a, b) => rank(a[1]) - rank(b[1]) || (a[0] < b[0] ? -1 : 1))
-    if (sorted.length <= this.#maxLinks) return new Map(sorted)
-    const ringFloor = Math.min(2, this.#maxNeighbours, this.#maxLinks)
-    const kept = sorted.slice(0, this.#maxLinks)
+    if (sorted.length <= MAX_LINKS) return new Map(sorted)
+    const ringFloor = Math.min(2, MAX_NEIGHBOURS, MAX_LINKS)
+    const kept = sorted.slice(0, MAX_LINKS)
     const ringCount = kept.filter(([, r]) => r.includes('neighbour')).length
     if (ringCount < ringFloor) {
       const need = ringFloor - ringCount
-      const extraRings = sorted.slice(this.#maxLinks).filter(([, r]) => r.includes('neighbour')).slice(0, need)
+      const extraRings = sorted.slice(MAX_LINKS).filter(([, r]) => r.includes('neighbour')).slice(0, need)
       if (extraRings.length > 0) {
         let replace = extraRings.length
         for (let i = kept.length - 1; i >= 0 && replace > 0; i--) {
@@ -490,7 +474,7 @@ export class LogPeerMesh {
             replace -= 1
           }
         }
-        kept.push(...extraRings.slice(0, this.#maxLinks - kept.length))
+        kept.push(...extraRings.slice(0, MAX_LINKS - kept.length))
       }
     }
     return new Map(kept)
@@ -525,9 +509,9 @@ export class LogPeerMesh {
       else recheck = Math.min(recheck, due - now)
     }
     // Over capacity: drop links this device does not want, whoever dialed them
-    if (this.#links.size > this.#maxLinks) {
+    if (this.#links.size > MAX_LINKS) {
       for (const [peer, link] of [...this.#links]) {
-        if (this.#links.size <= this.#maxLinks) break
+        if (this.#links.size <= MAX_LINKS) break
         if (!this.#wanted.has(peer) && !this.#manual.has(peer)) this.#retire(peer, link)
       }
     }
@@ -555,20 +539,11 @@ export class LogPeerMesh {
     return [...this.#wanted.keys()].sort((a, b) => requested(a) - requested(b) || distance(a) - distance(b) || (a < b ? -1 : 1))
   }
 
-  #recheck: ReturnType<typeof setTimeout> | null = null
-  #recheckAt = Infinity
+  readonly #recheck = new DueWork()
 
   /** Reconcile again in `ms` (an earlier recheck already set stands; a later one is brought forward). */
   #recheckIn(ms: number): void {
-    if (this.#stop.signal.aborted) return
-    const at = this.#host.now() + ms
-    if (this.#recheck !== null) {
-      if (this.#recheckAt <= at) return
-      clearTimeout(this.#recheck)
-    }
-    this.#recheckAt = at
-    this.#recheck = setTimeout(() => { this.#recheck = null; this.#recheckAt = Infinity; this.#reconcileSoon() }, ms + 1)
-    ;(this.#recheck as { unref?: () => void }).unref?.()
+    this.#recheck.in('look', ms + 1, () => { this.#reconcileSoon() })
   }
 
   #enqueue(peer: string): void {
@@ -577,7 +552,7 @@ export class LogPeerMesh {
   }
 
   #pump(): void {
-    while (this.#inFlight < this.#concurrency && this.#queue.length > 0) {
+    while (this.#inFlight < DIAL_CONCURRENCY && this.#queue.length > 0) {
       const peer = this.#queue.shift()!
       if (!this.#wanted.has(peer) || this.#links.has(peer) || this.#dialing.has(peer)) continue
       void this.#dial(peer)
@@ -603,9 +578,9 @@ export class LogPeerMesh {
     if (s.authorId === this.#host.id || !this.#host.isReader(s.authorId)) return
     const peer = signalMember(s.authorId, s.session)
     if (this.#links.has(peer) || this.#dialing.has(peer)) return
-    if (!this.#wanted.has(peer) && this.#links.size + this.#dialing.size >= this.#maxLinks) return
+    if (!this.#wanted.has(peer) && this.#links.size + this.#dialing.size >= MAX_LINKS) return
     // Negotiations in flight are bounded too (the peer's hellos keep coming: it is answered later)
-    if (this.#dialing.size >= this.#concurrency * 2) return
+    if (this.#dialing.size >= DIAL_CONCURRENCY * 2) return
     // A peer held after a failure is answered once per hold: an answer is itself a dial, whose
     // hello the peer answers in turn, so answering every hello of a pair whose links always fail
     // (no WebRTC, ICE that never connects) would ping-pong rendezvous through the relay unthrottled
@@ -658,13 +633,10 @@ export class LogPeerMesh {
     const failures = (this.#failures.get(peer) ?? 0) + 1
     this.#failures.set(peer, failures)
     const delay = Math.max(minimumMs, backoffMs(failures - 1, { baseMs: this.#retryBase, maxMs: this.#retryMax, jitter: 0.25 }))
-    const timer = setTimeout(() => {
-      this.#holds.delete(peer)
+    this.#holds.in(peer, delay, () => {
       this.#answeredInHold.delete(peer)
       this.#reconcileSoon()
-    }, delay)
-    ;(timer as { unref?: () => void }).unref?.()
-    this.#holds.set(peer, timer)
+    })
   }
 
   #open(device: PrincipalId, session: string, connection: LogPeerLinkConnection, accepted: boolean): void {
@@ -769,9 +741,8 @@ export class LogPeerMesh {
     const links = [...this.#links]
     this.#stop.abort(new Error('LOG_PEERS_CLOSED'))
     for (const off of this.#unsubscribe) off()
-    if (this.#recheck !== null) clearTimeout(this.#recheck)
-    for (const timer of this.#holds.values()) clearTimeout(timer)
-    this.#holds.clear()
+    this.#recheck.end()
+    this.#holds.end()
     this.#answeredInHold.clear()
     this.#links.clear()
     for (const [, link] of links) {

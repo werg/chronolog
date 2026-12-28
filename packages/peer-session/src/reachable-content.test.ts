@@ -6,7 +6,7 @@ import { utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
 import { casRef, contentResourceHashes, decodeCasNode, putBlobDag } from '@chronolog/records'
 import { expect, it } from 'vitest'
-import type { LogService } from './log-session.js'
+import type { LogService } from './log-service-runtime.js'
 import { caught, copies, page, push, writes } from './runs.fixture.js'
 
 /** An app's own program with tables. */

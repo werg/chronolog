@@ -1,22 +1,16 @@
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { builtAgain, OWN_BUILD } from '../../materializer/src/quickjs-builds.fixture.js'
 import { stateRootOf } from './domain-tree.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
 import { sequencerPolicy } from './settled-sequence.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
-import {
-  LogService,
-  LogSession,
-  admitPrincipal,
-  createLog,
-  createLogIdentity,
-  type DomainLogGenesis,
-  type LogPrincipalIdentity,
-} from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, now?: () => number) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -263,7 +257,8 @@ describe('bind on a bound topic', () => {
     const reader = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
     await reader.bootFromHost()
     expect(stateRootOf(reader.getEngine())).toBe(stateRootOf(a.session.getEngine()))
-    expect([pulls.mock.calls.length, content.mock.calls.length]).toEqual([0, 1])
+    // Both came with the answer to `boot`
+    expect([pulls.mock.calls.length, content.mock.calls.length]).toEqual([0, 0])
     await post(a.session, 'second')
     await a.session.syncWithHost()
     await reader.syncWithHost()
@@ -325,13 +320,14 @@ describe('bind on a bound topic', () => {
 })
 
 describe('the interpreter a binding runs under', () => {
-  it('a topic rebound to another interpreter build has its writes refused as vm:module_rejected; rebound to QuickJS it runs again, and a rotated entry leaves the binding on its ref', async () => {
+  it('a topic rebound to another interpreter build runs under it with its state kept, and a rotated entry leaves the binding on its ref', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { creator: owner })
     const a = await device(host, genesis, owner)
     const v1 = await put(a.cas, 1)
-    const other = programRef(utf8('another reducer runtime build'))
+    const body = builtAgain('for a rebound topic'), other = programRef(body)
+    for (const build of [body, OWN_BUILD]) await putBlobDag(a.cas, build, 'public')
     expect((await a.session.bindTopic({ topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
     const binding = () => a.session.bindings().find(b => b.topics.includes('board'))
     expect(binding()).toMatchObject({ interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF })
@@ -340,18 +336,20 @@ describe('the interpreter a binding runs under', () => {
       { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: other, profile: REDUCER_SANDBOX_PROFILE },
       { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'other-js'].sort() },
     ])).ok).toBe(true)
-    // The same module under another interpreter is another program: its writes are refused here
+    // The same module under another interpreter is another program
+    const before = boundHash(a.session)
     expect(await a.session.rebindTopic({ topic: 'board', module: v1, interpreter: 'other-js' })).toMatchObject({ ok: true, submitted: true })
     expect(binding()).toMatchObject({ interpreter: 'other-js', interpreterRef: other, revision: 1 })
-    const refused = await a.session.authorCommand({ topic: 'board', command: 'post', input: { text: 'two' } })
-    expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected', reason: expect.stringMatching(/^vm:module_rejected: interpreter other-js /u) })
-    // The nearest accepted write: back under QuickJS the topic runs, its state kept
-    expect(await a.session.rebindTopic({ topic: 'board', module: v1 })).toMatchObject({ ok: true, submitted: true })
+    expect(boundHash(a.session)).not.toBe(before)
+    await post(a.session, 'two')
+    // Rotating its entry moves no binding: the topic keeps the ref it resolved to
+    expect((await a.session.submitAuthority([{ relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: QUICKJS_INTERPRETER_REF, profile: REDUCER_SANDBOX_PROFILE }])).ok).toBe(true)
     await post(a.session, 'three')
-    // Rotating the QuickJS entry moves no binding: the topic keeps the ref it resolved to
-    expect((await a.session.submitAuthority([{ relation: 'registry_entry', registry: 'interpreter', name: DEFAULT_INTERPRETER, ref: other, profile: REDUCER_SANDBOX_PROFILE }])).ok).toBe(true)
-    await post(a.session, 'four')
+    expect(binding()?.interpreterRef).toBe(other)
+    // Bound again under the name, it runs what the name stands for now
+    expect(await a.session.rebindTopic({ topic: 'board', module: v1, interpreter: 'other-js' })).toMatchObject({ ok: true, submitted: true })
     expect(binding()?.interpreterRef).toBe(QUICKJS_INTERPRETER_REF)
-    expect(a.session.getEngine().getTopicState('board')).toEqual([{ v: 1, text: 'one' }, { v: 1, text: 'three' }, { v: 1, text: 'four' }])
+    await post(a.session, 'four')
+    expect(a.session.getEngine().getTopicState('board')).toEqual(['one', 'two', 'three', 'four'].map(text => ({ v: 1, text })))
   }, 120_000)
 })

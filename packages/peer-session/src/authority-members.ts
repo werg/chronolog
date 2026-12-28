@@ -4,7 +4,7 @@
  * next, so a fact costs what it changes and not what the page has. It also says whom and what a fact changed,
  * which is all that seats and audiences are made anew from.
  */
-import { NEVER, accountSubject, directCohort, isOwnCohort, isSomebody, jobCohort, keyringSubject, orgSubject, type Until } from '@chronolog/authority'
+import { NEVER, accountSubject, directCohort, isSomebody, jobCohort, keyringSubject, orgSubject, type Until } from '@chronolog/authority'
 import type { AuthorityRegistersRecord, WorksFor } from './datalog-authority.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
@@ -192,15 +192,3 @@ export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_R
   for (const who of [...people]) for (const subject of workers.all.get(who)?.keys() ?? []) people.add(subject)
   return { devices: devices.all, workers: workers.all, keyrings: keyrings.all, members: members.all, memberOf, setGrants, leading, ends, changes: { people, named, ways } }
 }
-
-const own = (cohorts: readonly Until[], which: boolean): readonly Until[] => cohorts.filter(([c]) => isOwnCohort(c) === which)
-/** What the evaluator asks (`AuthorityFacts`). */
-export const memberFacts = (members: Members) => ({
-  devicesOf: (account: string): readonly string[] => [...(members.devices.get(`acct:${account}`)?.keys() ?? [])],
-  keyringsOf: (scope: string): readonly string[] => [...(members.keyrings.get(scope)?.keys() ?? [])],
-  membersOf: (group: string): readonly Until[] => [...(members.members.get(group) ?? [])],
-  inDirect: (cohort: string): readonly Until[] => [...(members.members.get(cohort) ?? [])],
-  memberOf: (who: string): readonly Until[] => own(members.memberOf.get(who) ?? NOWHERE, false),
-  directOf: (who: string): readonly Until[] => own(members.memberOf.get(who) ?? NOWHERE, true),
-  grantsOf: (subject: string, target: string): readonly Until[] => members.setGrants.get(setTarget(subject, target)) ?? NOWHERE,
-})

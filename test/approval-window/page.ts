@@ -5,7 +5,8 @@ import { draftParts, entriesMessage, copiesRoot, entryId, entryRoot, type EntryD
 import { openApproval, type ApprovalObject, type ApprovalWindow } from '../../packages/peer-session/src/approval.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { notaryPolicy } from '../../packages/peer-session/src/log-anchors.js'
-import { createLog, createLogIdentity, LogService } from '../../packages/peer-session/src/log-session.js'
+import { createLog, createLogIdentity } from '../../packages/peer-session/src/log-session.js'
+import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '../../packages/records/src/index.js'
 
 const LOG = 'a'.repeat(64), owner = createLogIdentity(), CREATOR = owner.id, objects = new Map<string, Uint8Array>()

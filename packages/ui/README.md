@@ -1,0 +1,141 @@
+# `@chronolog/ui`
+
+Apps over a log, written and proved in Lean, with the elements of Material UI and Radix UI. The owner of a log says once, in words, what each command means. A Guard beside the device's key lets a command
+through only if just these words stood where somebody acted. That holds for every app, proved or not. What an author proves is what their app does over time. What all this trusts, and what
+it doesn't promise, is in [PROVABLE_APPS.md](https://github.com/werg/chronolog/blob/main/docs/PROVABLE_APPS.md).
+
+## An app of your own
+
+It needs Node 24.5 and Lean by [elan](https://github.com/leanprover/elan).
+
+```sh
+npm install @chronolog/ui @chronolog/peer-session
+mkdir app && cd app && cp ../node_modules/@chronolog/ui/lean/lean-toolchain .
+```
+
+`app/lakefile.toml`:
+
+```toml
+name = "app"
+defaultTargets = ["Mine"]
+
+[[require]]
+name = "ui"
+path = "../node_modules/@chronolog/ui/lean"
+
+[[lean_lib]]
+name = "Mine"
+```
+
+`app/Mine.lean` can begin as a copy of `lean/Stars.lean` of this package, the smallest app, with `Mine` for `Stars`. Then, in `app`:
+
+```sh
+npx chronolog-ui try Mine             # two people's screens side by side, proved or not. Open the address that it says
+npx chronolog-ui spec Mine            # what a log asks of each release: the owner makes it, whenever the rules, the promise or the libraries change
+npx chronolog-ui release Mine         # the app with its proof, held to that spec
+npx chronolog-ui all Mine Other       # both of these, for several apps
+npx chronolog-ui page Mine <folder>   # a page for Tendriller: the rules, the spec and the release, and no code
+```
+
+The files are in `out/`. The first of these commands builds the Lean library, which takes a minute or two.
+
+## A module
+
+A module `Board` has these names:
+
+| Name | What it is | Whose it is |
+|---|---|---|
+| `Board.rules` | `Rules`: the state, the commands, what they do (`apply`) and what they mean (`means`). Or `Signed`: `means`, and which bytes a command is, for a program of another kind. Or `Together`: one of each, and `Acts`, what an owner does to the log itself | the log's owner's |
+| `Board.same_effect` | The proof of `rules.SameEffect`: the same words always do the same. `spec` doesn't go on without it | the log's owner's |
+| `Board.promise` | A law over everything that an app sends, links to and shows pictures of, from its start on (`HistoryLaw`) | the log's owner's |
+| `Board.app` | The model, the view, and what comes of each event | the author's, new in each release |
+| `Board.keeps` | The proof of `app.KeepsHistory promise` | the author's, new in each release |
+
+An app over a topic gets its owner's acts (people and roles, invitations, new versions) under it so, as `Tasks.lean` does with `Board`:
+
+```lean
+def rules : Together := Owner.beside Board.rules
+theorem same_effect : rules.SameEffect := Owner.beside_same_effect Board.same_effect
+def app : App rules := Owner.under Board.app
+def promise : HistoryLaw rules := quiet rules
+theorem keeps : app.KeepsHistory promise := (Owner.under_silent Board.silent).keeps
+```
+
+Only an administrator sees them. `Owner.under_did` says that nothing of that part writes to the topic. For `Together`, `App.together` makes one app of three, and what is proved of each holds for the whole
+(`App.together_did`, `App.together_ledger`, `App.Quiet.together`).
+
+An app over a `Signed` is also one over any number of them, such as all ledgers that somebody has. The page names them, and `several` (`@chronolog/ui/device`) says where each is:
+
+```lean
+def rules : Signed := Pay.rules.many
+theorem same_effect : rules.SameEffect := Signed.many_same_effect plain Pay.same_effect
+def app : App rules := Pay.app.many
+theorem keeps : app.KeepsHistory (quiet rules) := (App.Quiet.many Pay.silent).keeps
+```
+
+`plain` says that all commands stand on a button or on a sheet, since the name of the one that a command is for has to be read with it. By `App.many_part`, what is proved of all that `Pay` sends holds for each of them.
+
+State and commands are plain data: structures, inductive types, lists, options, numbers, texts and bytes, without functions or proofs in them.
+
+`means` gives a `Sentence`, or nothing if the command can't be sent now. Its `kind` says where it may stand:
+
+| Kind | Where | What has to be read there |
+|---|---|---|
+| `action` | A button, or what is dragged and where to | The title |
+| `input` | A control that sends what is set | Its label and what it is set to |
+| `form` | A form | The title, each field with what is in it, and the button |
+| `sheet` | The Guard's own sheet, over the page | All of it. An app asks for it from any button (`sendSheet`), and the Guard puts it up by itself for what the owner wants there |
+
+A name in a sentence says who gave it (`NameSource`), since anybody can call themselves "Ada". A command also has in it what somebody saw (`remove (key) (title)`), and `apply` refuses it if that is no longer so.
+
+## Views
+
+JSX, as in React, with the properties that the libraries have. `{.each xs key f}`, `{.when b x}` and `match` stand where JavaScript has `map`, `&&` and `? :`.
+
+```lean
+<Button variant="contained" send={Command.mk m.chosen} after={.cleared}>{words m.chosen}</Button>
+```
+
+`onClick`, `onChange` and the like make an event for the app's own `next`. `send`, `sendForm` and `sendSheet` hand a command to the Guard, and the words on such a button are the owner's, whatever the app
+writes there. `<Img cas={hash} alt="…"/>` shows public content of the log; no other address is ever asked for a picture. `Gallery.lean` has nearly every element.
+
+What there is stands in `Ui/elements.json` and `Ui/radix.json`, made of the types of the installed libraries. The libraries themselves are trusted. What they may be given isn't: no `dangerouslySetInnerHTML`, no
+functions, no addresses.
+
+Lean's `String.toNat?`, `String.contains` and a few others can't be computed on a device. The command `take` says so.
+
+## On a log
+
+```ts
+import { bindReleases, release } from '@chronolog/ui/release'
+import { bindRules } from '@chronolog/ui/bind'
+import { checkers } from '@chronolog/ui/lean'
+import { makeApp } from '@chronolog/ui/app'
+
+await bindRules(app, 'board', makeApp(program, 'Board').reducer)   // once, for an app with `Rules`
+await bindReleases(app, 'releases', await checkers(), spec)        // once
+await release(app, 'releases', id, file)                           // each version, by whoever has the capability `publisher`
+```
+
+Two kernels that share no code have to take the proofs, on the log as on this computer: nanoda in `lean-program.wasm` and con-ron in `lean-second.wasm`.
+
+An app needn't be the log's own. Whoever may write offers another one over the same rules (`offer`), and a page lists it. `chosen` has the device of whoever picks it check it, and runs it with the same Guard. It
+holds the app to as many specs as the device has: the log's, and one for each law that its user asks for beside it. Such a law is a theorem of the app's module: `chronolog-ui spec Mine always_can_stop` makes its
+spec, and `chronolog-ui release Mine always_can_stop` a release that has both proofs.
+
+## Over something else than a topic
+
+An app whose commands are signed bytes for another program (`Signed`), such as a ledger's, needs to be told what it is tried over. Such a project has a script of its own that calls the same commands:
+
+```ts
+import { main } from '@chronolog/ui/cli'
+
+await main({ over: async module => ({ … }), page: module => ({ … }), beside: async () => ({ … }) })
+```
+
+`over` is what `try` runs such an app over, `page` what a page's configuration says of it, and `beside` what Tendriller is to have beside this package (`chronolog-ui tendriller <folder>`).
+
+## In the source tree
+
+`pnpm tsx tools/build-ui-lean.ts --check` builds the library and the apps in `lean`, proves all of it and compares it with `fixtures`; `--update` writes them anew. The tests in browsers are in `test`:
+`pnpm tsx packages/ui/test/board.ts chromium`, or `firefox` or `webkit`.

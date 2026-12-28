@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
-  MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox, putMachineDescriptor,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, QuickJsSandbox, putHostDescriptor,
 } from '@chronolog/materializer'
 import { createLog, createLogIdentity, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
@@ -17,13 +17,12 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const writer = new QuickJsSandbox(), verifier = new QuickJsSandbox()
   try {
-    const descriptor = await putMachineDescriptor(cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
-      emulator: casRef(await cas.put(utf8('unused'), [], 'public')),
+    const descriptor = await putHostDescriptor(cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
       host: { module: casRef(await cas.put(utf8(`export default {
         derive({ inputs }) { return { output: inputs.n, reads: {} }; },
         query() { return true; }
-      };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+      };`), [], 'public')), imports: {} }, maxFuel: 1_000_000,
     })
     const reducer = await putPackageDag(cas, {
       name: 'test/claim-release', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' },
@@ -46,11 +45,12 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     let written = 0
     vi.spyOn(writer, 'invoke').mockImplementation(async input =>
       input.method === 'derive' && ++written === 1 ? { ok: true, value: { output: 99, reads: {} } } : run(input))
-    const author = new LogSession({ logId, genesis, identity, host, now, modules: { cas, sandbox: writer } })
+    const author = new LogSession({ logId, genesis, identity, host, now, modules: { cas, sandbox: writer, derive: { policy: { mode: 'execute' } } } })
     await author.bootFromHost()
     expect((await author.bindTopic({ topic: 'calc', module: reducer.ref, imports: {},
       config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
-    await author.authorCommand({ topic: 'calc', command: 'run', input: {}, attest: true })
+    await author.authorCommand({ topic: 'calc', command: 'run', input: {} })
+    await author.publishAttestations()
     await author.syncWithHost()
     // The service lists the write, then closes its window: the reader finds it final
     await host.vote(logId)

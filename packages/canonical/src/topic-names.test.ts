@@ -4,7 +4,10 @@ import { domainLookup, fitsTemplate, isBindName, isTopicName, nameInKey, templat
 describe('the names of topics', () => {
   it('are places in one tree, and never the rules, the votes or anything below them', () => {
     expect(['notes', 'team/plans', 'a/b/c', 'authority-notes', 'votesx', 'team/votes', 'x/authority', 'ä'].filter(name => !isTopicName(name))).toEqual([])
-    expect(['', '/', '/notes', 'notes/', 'a b', 'authority', 'authority/x', 'votes', 'votes/a', 'votes//', 'x'.repeat(257), '\ud800'].filter(isTopicName)).toEqual([])
+    expect(['', '/', '/notes', 'notes/', 'a b', 'authority', 'authority/x', 'votes', 'votes/a', 'votes//', 'x'.repeat(513), '\ud800'].filter(isTopicName)).toEqual([])
+    const deepPart = `money/book/thing/${'a'.repeat(64)}/strategies/${'b'.repeat(64)}`
+    expect(isTopicName(deepPart)).toBe(true)
+    expect(templateOf(deepPart, 'money')).toBe('money/*/*/*/*/*')
     expect(['account/*', 'totals/*/*', 'notes', 'team/ledger/*/*'].filter(name => !isBindName(name))).toEqual([])
     expect(['*', 'account/*/x', 'votes/*'].filter(isBindName)).toEqual([])
   })

@@ -18,7 +18,8 @@ import {
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, putTreeDag } from '@chronolog/records'
 import { describe, expect, it, type TestContext } from 'vitest'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const fixture = (name: string): Uint8Array =>
   new Uint8Array(readFileSync(new URL(`../../materializer/src/fixtures/dynamic-linking/${name}`, import.meta.url)))
@@ -33,7 +34,7 @@ export default {
   query(state) { return state ?? []; }
 };`
 
-type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*' | ReadonlySet<string>; threshold: number }; attest?: false | 'all'; verify?: VerifySetting }
+type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*' | ReadonlySet<string>; threshold: number }; verify?: VerifySetting }
 const TRUST = { mode: 'trust', trustedSigners: '*', threshold: 1 } as const
 
 async function page(context: TestContext, pins?: (main: WasmContinuationProgram) => Record<string, WasmContinuationProgram>) {
@@ -62,7 +63,7 @@ async function page(context: TestContext, pins?: (main: WasmContinuationProgram)
     await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
     return identity
   }
-  const a = await device(owner, { policy: { mode: 'execute' }, attest: 'all' })
+  const a = await device(owner, { policy: { mode: 'execute' } })
   const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
   const main = await compileWasmContinuation(fixture('main.wasm'), { ...limits, allowWasi: true })
   const lib = (await putTreeDag(a.cas, Object.fromEntries(['liba.so', 'libb.so'].map(n => [n, fixture(n)])), 'public')).ref
@@ -90,6 +91,7 @@ async function page(context: TestContext, pins?: (main: WasmContinuationProgram)
     clearPureWasiProcV3Memo()
     resetPerfCounters()
     await s.authorCommand({ topic: 'proc', command: 'run', input: { stdin, run: String(++runs) } })
+    await s.publishAttestations()
     await s.syncWithHost()
     return (await s.query('proc', null) as string[]).at(-1)
   }
@@ -228,6 +230,7 @@ describe('program builds as claimed derivations', () => {
     expect(await a.kept()).toEqual([first.key])
     // Again on A: its own build, nothing compiled
     expect(await a.session.buildContinuation(at, source, io)).toMatchObject({ compiled: false, key: first.key, programRef: first.programRef })
+    await a.session.publishAttestations()
     await a.session.syncWithHost()
     // B trusts A's claim and fetches the program; C verifies builds and compiles the same one
     const b = await device(await writer(), { policy: TRUST })
@@ -258,6 +261,7 @@ describe('program builds as claimed derivations', () => {
       return bytes
     }
     const small = await a.session.buildContinuation(at, program(1 << 20), io), large = await a.session.buildContinuation(at, program(33 << 20), io)
+    await a.session.publishAttestations()
     await a.session.syncWithHost()
     const b = await device(await writer(), { policy: TRUST }), builds = await b.session.programBuilds(at)
     expect([small, large].map(({ key }) => builds.claims(key).length)).toEqual([1, 0])

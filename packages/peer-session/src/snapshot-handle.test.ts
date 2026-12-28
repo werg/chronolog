@@ -3,7 +3,8 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { connectLogApplication, serveLogApplication, type LogOwnerPort } from './log-owner.js'
 
 const COUNTER_MODULE = `

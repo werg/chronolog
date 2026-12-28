@@ -3,6 +3,7 @@ import { type CheckpointBaseRecord, type EarlierVotes, type LogCheckpointBase, r
 import { KeptParts } from './kept-parts.js'
 import { ownBaseOn, partsNamed, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import type { KeptEntry } from './entry-log.js'
+import type { LiveKept } from './live-topic-run.js'
 import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
 import type { DomainLogGenesis, GivenEntry, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { WholeKey } from './log-keys.js'
@@ -159,6 +160,8 @@ export interface LoadedSessionState {
   readonly setAside: ReadonlyMap<string, number>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly addedToRestored: AddedToRestored | null
+  /** `putInterpreterThere`. */
+  readonly interpreterThere: boolean
   readonly genesis: DomainLogGenesis
   /** The first entries of a log made here that no host has yet; null: one has it. */
   readonly begins: readonly GivenEntry[] | null
@@ -329,6 +332,13 @@ export class LogSessionStore {
   }
 
   putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${nameInKey(domain)}`, snapshot) }
+  /** What this device played live on `topic` that the log doesn't have yet (live-topic.ts). */
+  putLive(topic: string, kept: LiveKept): void { this.#put(`lr/${nameInKey(topic)}`, JSON.stringify(kept)) }
+  async live(topic: string): Promise<LiveKept | undefined> {
+    await this.#chain
+    const bytes = await this.#store.get(`${this.#prefix}lr/${nameInKey(topic)}`)
+    return bytes === null ? undefined : JSON.parse(decodeKernelCbor(bytes) as string) as LiveKept
+  }
   dropFoldSnapshot(domain: string): void { this.#del(`fs/${nameInKey(domain)}`) }
   /** The parts that the records standing there name: another session over this store may have written them. */
   async namedParts(domain: string): Promise<readonly string[]> {
@@ -378,6 +388,9 @@ export class LogSessionStore {
   putVoidEntry(domain: string, entryId: string): void {
     this.#put(`ve/${nameInKey(domain)}/${entryId}`, true)
   }
+
+  /** The service holds the interpreter that the genesis names (`LogSession.carryInterpreter`), or may lack it again. */
+  putInterpreterThere(there: boolean): void { if (there) this.#put('ip', true); else this.#del('ip') }
 
   putAddedToRestored(added: AddedToRestored): void { this.#put('ar', added) }
 
@@ -672,7 +685,7 @@ export class LogSessionStore {
     const peerCheckpoints = new Map<string, LogCheckpoint>()
     const setAside = new Map<string, number>()
     const serviceCursors = new Map<string, ServiceCursor>()
-    let addedToRestored: AddedToRestored | null = null, begins: readonly GivenEntry[] | null = null
+    let addedToRestored: AddedToRestored | null = null, begins: readonly GivenEntry[] | null = null, interpreterThere = false
     const outbox: StoredOutboxItem[] = []
     const waiting: KeptEntry[] = []
     const refusals: StoredRefusal[] = []
@@ -685,6 +698,8 @@ export class LogSessionStore {
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
       const parts = rest.split('/')
+      // Read by whoever opens the run again
+      if (parts[0] === 'lr') continue
       if (parts[0] === 'mp') { if (parts[1]! < partsUntil) oldParts.push(e.key); continue }
       const value = decodeKernelCbor(e.value)
       switch (parts[0]) {
@@ -704,6 +719,7 @@ export class LogSessionStore {
         case 'gp': setAside.set(decodeURIComponent(parts[1]!), value as number); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'bg': begins = value as readonly GivenEntry[]; break
+        case 'ip': interpreterThere = true; break
         case 'ar': addedToRestored = value as AddedToRestored; break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'w': waiting.push(value as KeptEntry); break
@@ -740,7 +756,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, setAside, serviceCursors, addedToRestored, genesis, begins, waiting, outbox, refusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, setAside, serviceCursors, addedToRestored, interpreterThere, genesis, begins, waiting, outbox, refusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

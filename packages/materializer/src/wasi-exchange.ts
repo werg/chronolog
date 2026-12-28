@@ -10,6 +10,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, parseCasRef } from '@chronolog/records'
 import { parseJson } from './guest-memory.js'
 import type { PagedFile, StoredContent } from './paged-file.js'
+import { InvalidCheckpointError } from './sandbox-errors.js'
 import { ENTRY_BYTES } from './wasi-held.js'
 import type { PipeBytes, ProcessSchedule } from './process-schedule.js'
 
@@ -299,7 +300,7 @@ export class Exchanges {
     }
   }
   restore(state: StoredExchanges, load: (body: StoredContent) => PagedFile, schedule: ProcessSchedule): void {
-    if (state.open.length > MAX_EXCHANGES || state.open.some(({ pipe, asks }) => asks !== undefined && !schedule.state(pipe).writers)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+    if (state.open.length > MAX_EXCHANGES || state.open.some(({ pipe, asks }) => asks !== undefined && !schedule.state(pipe).writers)) throw new InvalidCheckpointError()
     this.#nextId = state.nextId
     for (const { lineBase64 = '', writes, ...x } of state.open) {
       const line = base64ToBytes(lineBase64)

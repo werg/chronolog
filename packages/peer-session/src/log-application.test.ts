@@ -7,7 +7,8 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
-import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { LogEntrance } from './log-entrance.js'
@@ -51,7 +52,28 @@ const rowsOf = async (app: LogApplicationSession) =>
   (await app.query<{ rows: { id: string }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })).rows.map(r => r.id)
 
 describe('the application session over a log service', () => {
-  it('uses complete boot pages once and still polls every domain on explicit sync', async () => {
+  it('a write still on its way when the page closes reaches the others', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
+    const genesis = await createLog(host, { creator: identity })
+    const slow = new Proxy(host, { get(target, key) {
+      const value = Reflect.get(target, key, target) as unknown
+      if (typeof value !== 'function') return value
+      if (key !== 'submitEntries') return value.bind(target)
+      return async (...args: unknown[]) => { await new Promise(resolve => setTimeout(resolve, 300)); return await (value as (...a: unknown[]) => unknown).apply(target, args) }
+    } })
+    const app = await LogApplicationSession.open({ host: slow, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce: (state, tx) => ({ ok: true, state: [...state, tx.payload] }), query: state => state }'), [], 'public')}`
+    expect(await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).toMatchObject({ ok: true })
+    await app.sync()
+    for (const n of [1, 2]) await (await app.submit({ updates: [{ topic: 'notes', input: { n } }] })).materialized()
+    await app.close()
+    const other = await LogApplicationSession.open({ host, genesis, identity: createLogIdentity(), store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await other.sync()
+    expect((await other.query<unknown[]>('notes', null))).toHaveLength(2)
+    await other.close()
+  })
+
+  it('uses complete boot pages once and still asks for every domain on explicit sync, in one request', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
@@ -59,9 +81,10 @@ describe('the application session over a log service', () => {
     const genesis = await createLog(host, { creator: identity, initialGroups: [groupEpoch(group, secret)], settings: { vfs: { readers: { group } } } })
     // Count only client requests. The service also calls its own pullAfter
     // to return the authority page with the owner's wrap key submission.
-    const pulls = vi.fn(host.pullAfter.bind(host))
+    const pulls = vi.fn(host.pullAfter.bind(host)), news = vi.fn(host.newsSince.bind(host))
     const link = new Proxy(host, { get(target, key) {
       if (key === 'pullAfter') return pulls
+      if (key === 'newsSince') return news
       const value = Reflect.get(target, key, target) as unknown
       return typeof value === 'function' ? value.bind(target) : value
     } })
@@ -70,9 +93,10 @@ describe('the application session over a log service', () => {
     await app.caughtUp()
     const domains = [AUTHORITY_DOMAIN, 'vfs', '/'].sort()
     expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual([])
-    pulls.mockClear()
+    pulls.mockClear(); news.mockClear()
     await app.sync()
-    expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual(domains)
+    expect(news.mock.calls.map(call => Object.keys(call[1]).sort())).toEqual([domains])
+    expect(pulls.mock.calls).toEqual([])
     await app.close()
   })
 
@@ -2084,7 +2108,9 @@ describe('joining a log', () => {
     // A forged token (another key) is no invite
     await expect(by.join({ inviteToken: 'ab'.repeat(32) })).rejects.toThrow('AUTHORITY_INVITE_INVALID')
     // An expired one is refused at the authority clock
-    const old = await a.createInvite({ role: 'writer', expiresAtMs: Date.now() - 1 })
+    await expect(a.createInvite({ role: 'writer', expiresAtMs: Date.now() - 1 })).rejects.toThrow('this invitation is over already')
+    const overAt = Date.now() + 1_000, old = await a.createInvite({ role: 'writer', expiresAtMs: overAt })
+    await new Promise(resolve => setTimeout(resolve, overAt - Date.now() + 5))
     await expect(by.join({ inviteToken: old.token })).rejects.toThrow('AUTHORITY_INVITE_EXPIRED')
 
     // The host's sign-in attestation admits with what the page grants signed-in accounts (writer)
@@ -2220,8 +2246,8 @@ describe('approval mode and the owner account', () => {
     await bp.sync()
     expect(bp.isAdministrator()).toBe(true)
     // A writer can change neither
-    await expect(bg.setAdmissionMode('attested')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
-    await expect(bg.grant({ subject: 'acct:acct:owner', role: 'owner' })).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    await expect(bg.setAdmissionMode('approval')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    await expect(bg.grant({ subject: 'acct:acct:owner', role: 'admin' })).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
     for (const s of [a, bg, bh, bp, bs]) await s.close()
   }, 120_000)
 
@@ -2420,7 +2446,7 @@ describe('a session served over a message port', () => {
     expect((await remote.history({ cursor: page.next })).commands.length).toBeGreaterThan(0)
     // A simulation folds into a fork: the live state and the log do not change
     const before = remote.topic<unknown[]>('notes')!.length
-    const sim = await remote.simulate({ operationId: 'owner-preview', authorTimeMs: Date.now(), updates: [{ topic: 'notes', command: 'add', input: { text: 'what if' } }] })
+    const sim = await remote.simulate({ operationId: 'owner-preview', authorTimeMs: Date.now(), updates: [{ topic: 'notes', command: 'add', input: { text: 'what if' } }], states: ['notes'] })
     expect(sim.outcomes).toMatchObject([{ topic: 'notes', command: 'add', outcome: 'accepted', reason: null }])
     expect((sim.states.notes as unknown[]).at(-1)).toEqual({ text: 'what if' })
     await remote.sync()
@@ -2851,7 +2877,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     // The admin may not remove a holder of the group: removing a key needs everything it holds
     const ad = await open(admin)
     await ad.sync()
-    await expect(ad.removeDevice(w2.id)).rejects.toThrow(/AUTHORITY_UNAUTHORIZED: removing this key needs \w+ on keys:/u)
+    await expect(ad.removeDevice(w2.id)).rejects.toThrow(/AUTHORITY_UNAUTHORIZED: it takes \w+ on keys:/u)
     // The owner may, and holds the group: it rotates it with the removal, never leaving it stale
     await a.removeDevice(w2.publicKeyHex)
     expect(epoch()).toBe(keyed + 1)

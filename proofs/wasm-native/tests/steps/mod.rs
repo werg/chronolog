@@ -59,12 +59,43 @@ pub fn run_of(
     shards: usize,
     seed: u64,
 ) -> (System, Boundary, Vec<Vec<u8>>) {
+    run_as(statement, products, pinned, shards, seed, false)
+}
+#[allow(dead_code)]
+pub fn run_as(
+    statement: &[u64],
+    products: bool,
+    pinned: Option<u64>,
+    shards: usize,
+    seed: u64,
+    hiding: bool,
+) -> (System, Boundary, Vec<Vec<u8>>) {
+    let (system, boundary, proof) = run_after(statement, products, pinned, shards, seed, hiding, 0, None);
+    system.verify(statement, &boundary, &proof).unwrap();
+    (system, boundary, proof)
+}
+
+/// Makes the work for so many of the shards' commitments. What a prover does with it may be something else.
+pub type Work<'a> = &'a dyn Fn(&dyn Fn(usize) -> Vec<u8>) -> Vec<u8>;
+/// The same with work of so many bits before what the shards draw in common, which may be too little: nobody looks whether the proof holds.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_after(
+    statement: &[u64],
+    products: bool,
+    pinned: Option<u64>,
+    shards: usize,
+    seed: u64,
+    hiding: bool,
+    bits: usize,
+    work: Option<Work>,
+) -> (System, Boundary, Vec<Vec<u8>>) {
     let log = 7;
     let mut chips = vec![(step(products), log)];
     if pinned.is_some() {
         chips.push((note(), 4));
     }
-    let mut system = System::new(chips, 2, false, shards);
+    let mut system = System::with_work(chips, 2, hiding, shards, bits);
     let pins = pinned.map(|word| {
         let pins = [1, 5, 1, word];
         (system.pin(&[vec![], pins.to_vec()]), pins)
@@ -94,10 +125,9 @@ pub fn run_of(
         all.extend(pins.iter().map(|(_, pins)| note().fill_pinned(pins, &[3, 4], 4)));
         all
     };
-    let pinned = pins.as_ref().map(|p| &p.0);
+    let pinned: Vec<_> = pins.iter().map(|p| &p.0).collect();
     let rng = StdRng::seed_from_u64(seed);
-    let proof = system.prove_pinned(pinned, statement, &boundary, columns, rng);
-    system.verify(statement, &boundary, &proof).unwrap();
+    let proof = system.prove_by(&pinned, statement, &boundary, columns, work, rng);
     (system, boundary, proof)
 }
 

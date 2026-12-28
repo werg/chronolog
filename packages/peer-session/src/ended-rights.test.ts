@@ -11,7 +11,8 @@ import { AUTHORITY_DOMAIN, type AuthorityAssertion } from './datalog-authority.j
 import { reconcilePeerSessions } from './index.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { votesBy } from './votes.fixture.js'
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR, QUIET = 500

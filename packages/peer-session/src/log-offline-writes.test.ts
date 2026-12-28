@@ -6,7 +6,8 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession, type LogOperation } from './log-application.js'
 import { createPseudonym } from './log-session-identity.js'
 import { SIGNED_AHEAD_ENTRIES } from './log-session-wire-limits.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import type { BootResponse, StoredLogEntry } from './log-session-types.js'
 
 /**

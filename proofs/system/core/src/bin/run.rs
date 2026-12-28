@@ -1,4 +1,4 @@
-//! `run <request.json>`: the journal of a run, as the reference says it, or why it is refused. `--output`: what came of it.
+//! `run <request.json>`: the name of a run, as the reference states it, or why it is refused. `--output`: what came of it.
 
 use chronolog_wasi_proof_core::{cas::hex, reference, request};
 
@@ -11,7 +11,7 @@ fn main() -> Result<(), String> {
     if args.iter().any(|a| a == "--output") {
         println!("{}", finished.output());
     } else {
-        println!("{}", hex(&finished.journal));
+        println!("{}", hex(&finished.stated.names.run));
     }
     Ok(())
 }

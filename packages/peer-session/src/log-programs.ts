@@ -6,11 +6,11 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { APPLY, DEADLINES_PER_COMMAND, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
+import { APPLY, DEADLINES_PER_COMMAND, PHASES, type Phase, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
-import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { contentResourceHashes, parseCasRef, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import type { BatchBinding, BatchModules } from './batch-binding.js'
@@ -149,7 +149,7 @@ type Says = Pick<EntryDraft, 'commands' | 'says'>
 /**
  * The content an entry names: what its command inputs reference (`contentResourceHashes`:
  * `cas:` references, blob and authored-content descriptors), and the module, imports, config and initial state of the topics it binds (`bind`,
- * such as `config.derive.descriptors`).
+ * such as `config.derive.descriptors`), and the interpreter that a registry entry names without its body.
  */
 export function namedContent(entry: Says): readonly string[] {
   return contentResourceHashes(namedValues(entry))
@@ -168,7 +168,8 @@ function namedValues({ commands = [], says = [] }: Says): unknown[] {
     value === null || typeof value !== 'object' ? [] : names.map(name => (value as Record<string, unknown>)[name] ?? null)
   return [
     ...commands.map(c => c.input),
-    ...says.flatMap(s => s.relation === 'bind' || s.relation === 'rebind' ? [...fields(s, 'module', 'imports', 'config', 'state'), ...fields({ value: fields(s, 'release')[0] ?? null }, 'converter')] : []),
+    ...says.flatMap(s => s.relation === 'bind' || s.relation === 'rebind' ? [...fields(s, 'module', 'imports', 'config', 'state'), ...fields({ value: fields(s, 'release')[0] ?? null }, 'converter')]
+      : s.relation === 'registry_entry' && fields(s, 'registry')[0] === 'interpreter' && fields(s, 'body')[0] === null ? fields(s, 'ref').filter(ref => ref !== BATCH_INTERPRETER_REF) : []),
   ]
 }
 
@@ -228,6 +229,10 @@ function bindingStart(binding: NamedProgram, label: string, options: { readonly 
   }
 }
 
+/** The interpreter of a binding as a call names it: only one that this device wasn't built with. */
+export const interpreterOf = ({ interpreterRef }: Pick<BindRegister, 'interpreterRef'>): Pick<ReducerInvocationInput, 'interpreter'> =>
+  interpreterRef === QUICKJS_INTERPRETER_REF ? {} : { interpreter: interpreterRef }
+
 /** A program as its `bind` names it. */
 export type NamedProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>
 
@@ -252,10 +257,7 @@ export async function startPrograms(programs: readonly NamedProgram[], options: 
 /** A fold program for one on-log binding. */
 export function createModuleProgram(binding: BindRegister, options: ModuleProgramOptions): ModuleProgram {
   if (binding.programHash !== bindingProgramHash(binding)) throw new Error('PROGRAM_BINDING_HASH_MISMATCH')
-  // Only the reducer runtime this client embeds runs a binding: another interpreter's programs are
-  // refused, the same way on every replica of this build (the fold commits it as a refusal)
-  const unrunnable = binding.interpreterRef === QUICKJS_INTERPRETER_REF ? null
-    : new ProgramRejectedError('vm:module_rejected', `interpreter ${binding.interpreter} (${binding.interpreterRef || 'unresolved'}) does not run here`)
+  if (binding.interpreterRef === BATCH_INTERPRETER_REF) throw new Error(`BATCH_PROGRAM_NOT_READY:${binding.programHash}`)
   type Nested = NonNullable<ReducerInvocationInput['topicBindings']>[string]
   /** What a nested read of a topic runs, one object for each program: a worker is sent it once. */
   const nestedOf = new Map<string, Nested>()
@@ -267,6 +269,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     const made: Nested = {
       module: b.module,
       export: b.exportName,
+      ...interpreterOf(b),
       ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
       ...(b.imports !== run!.imports && JSON.stringify(b.imports) !== JSON.stringify(run!.imports) ? { imports: b.imports } : {}),
     }
@@ -288,6 +291,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     const bindings = topicBindings(topicPrograms)
     return {
       ...bindingStart(run!, label, options),
+      ...interpreterOf(run!),
       // A module that imports `chronolog:derive` loads for reads too
       ...(derive !== undefined ? { derive } : {}),
       // The binding's signed config, deep-frozen as `ctx.config` (part of the program hash)
@@ -308,6 +312,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   const results = (binding.config as { results?: unknown } | null)?.results
   // `config.takesFrom`: the topics whose writes this one takes (kernel `DomainProgram.takesFrom`)
   const takesFrom = (binding.config as { takesFrom?: unknown } | null)?.takesFrom
+  // `config.phases`: what it says of the writes to the topics below its own (kernel `Phase`)
+  const phases = (binding.config as { phases?: unknown } | null)?.phases
   // `config.takesOutboxFrom`: the cross-domain / cross-log senders whose outbox deliveries this topic accepts
   const takesOutboxFrom = (binding.config as { takesOutboxFrom?: unknown } | null)?.takesOutboxFrom
   // `config.clockBehindMs`: how old the clock may be that a run saw (kernel `DomainProgram.clockBehindMs`)
@@ -319,6 +325,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     // `config.approves`: only entries whose author was asked (kernel `DomainProgram.approves`)
     ...((binding.config as { approves?: unknown } | null)?.approves === true ? { approves: true } : {}),
     ...(Array.isArray(takesFrom) && takesFrom.every((v): v is string => typeof v === 'string') ? { takesFrom } : {}),
+    ...(Array.isArray(phases) && phases.length > 0 && phases.every((v): v is Phase => PHASES.includes(v as Phase)) ? { phases } : {}),
     ...(Array.isArray(takesOutboxFrom) && takesOutboxFrom.every((v): v is string => typeof v === 'string') ? { takesOutboxFrom } : {}),
     ...(Number.isSafeInteger(clockBehindMs) && (clockBehindMs as number) > 0 ? { clockBehindMs: clockBehindMs as number } : {}),
     ...(exportsSpec !== null ? { exports: exportsSpec } : {}),
@@ -328,16 +335,17 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     ...(Number.isSafeInteger(results) && (results as number) >= 0 && (results as number) <= RESULTS_MAX ? { results: results as number } : {}),
     binding,
     async reduce(state, command, input, ctx) {
-      if (unrunnable !== null) throw unrunnable
       // Programs find their command in the input too: there as well, only the fold hands on what another topic sent
       const asked = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
       if (ctx.from === undefined && (asked?.command === APPLY || asked?.action === APPLY)) throw new ProgramRejectedError(`APPLY_ONLY_BY_FOLD:${ctx.topic}`)
+      if (Array.isArray(phases) && [asked?.command, asked?.action].some(said => said !== undefined && said !== command && phases.includes(said))) throw new ProgramRejectedError(`PHASE_ONLY_BY_FOLD:${ctx.topic}`)
       if (run === undefined) await opened()
       const host = derive
       const declared = ctx.label === 'public' || ctx.content.length === 0 || options.declared === undefined ? declaredContent({ commands: ctx.updates, says: [], content: ctx.content, takes: null }, ctx.label)
         : await options.declared(options.cas, binding.domain, ctx)
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), declaredCapabilities: ctx.declaredCapabilities(), foldHeads: ctx.foldHeads() }),
+        ...(ctx.lawShown === undefined ? {} : { lawShown: (program: string, law: string) => ctx.lawShown!(program, law) }),
         // A step runs only on state that stays: where the fold may still change what this read, it reads again first
         ...(host === undefined ? {} : { derive: {
           answer: (request, view, factId) => host.answer(request, view, factId),
@@ -364,6 +372,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           operationId: ctx.request.id,
           intent: command,
           visibility: ctx.label === 'public' ? 'public' : 'encrypted',
+          // What the topics above say to it (`admit`)
+          ...(ctx.above.length > 0 ? { above: ctx.above.map(({ topic, given }) => ({ topic, given: given as JsonValue })) } : {}),
           // What it shows of other logs, checked
           ...(ctx.shown.length > 0 ? { shown: ctx.shown.map(givenJson) } : {}),
           // The entry's commands and this one's place among them
@@ -415,7 +425,6 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       }
     },
     async query(state, input, queryOptions) {
-      if (unrunnable !== null) throw unrunnable
       if (run === undefined) await opened()
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
@@ -516,7 +525,6 @@ export class ModulePrograms {
     const key = JSON.stringify([binding.domain, binding.programHash])
     let program = this.#programs.get(key)
     if (program === undefined) {
-      if (binding.interpreterRef === BATCH_INTERPRETER_REF && this.options.batch !== undefined) throw new Error(`BATCH_PROGRAM_NOT_READY:${binding.programHash}`)
       program = createModuleProgram(binding, this.options)
       this.#programs.set(key, program)
     }
@@ -543,6 +551,7 @@ export class ModulePrograms {
         known = {
           module: b.module,
           export: b.exportName,
+          ...interpreterOf(b),
           ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
           imports: b.imports,
         }
@@ -553,10 +562,16 @@ export class ModulePrograms {
     return lazyRecord({ has: topic => lookup(topic) !== undefined, names: () => programs.keys(), get: topic => lookup(topic)! })
   }
 
-  /** Content hashes of the binding's module and import targets absent from the CAS, and of what a batch program begins with. */
-  async missing(binding: BindRegister): Promise<readonly string[]> {
+  /** Interpreters that the CAS has whole. */
+  readonly #interpretersHere = new Set<string>()
+
+  /**
+   * Content hashes of the binding's module, import targets and interpreter absent from the CAS. `begins`: and of what a batch program begins with, for whoever fetches all of it at once.
+   * Nobody else waits for that: where a state is there already, nothing begins (`BatchBinding.first` asks for it where something does).
+   */
+  async missing(binding: BindRegister, begins = false): Promise<readonly string[]> {
     const { module, imports } = this.#runs(binding), refs = new Set<string>([module, ...Object.values(imports)])
-    if (binding.interpreterRef === BATCH_INTERPRETER_REF && typeof binding.initialState === 'string') refs.add(binding.initialState)
+    if (begins && binding.interpreterRef === BATCH_INTERPRETER_REF && typeof binding.initialState === 'string') refs.add(binding.initialState)
     const converter = binding.takes?.migrationProgram
     for (const ref of [converter?.pkgRef, converter?.testPkgRef]) if (ref !== undefined) refs.add(ref)
     const absent: string[] = []
@@ -564,6 +579,11 @@ export class ModulePrograms {
       const m = /^cas:sha256-([0-9a-f]{64})$/u.exec(ref)
       if (m === null) continue
       if (!(await this.options.cas.ensureLoaded(m[1]!))) absent.push(m[1]!)
+    }
+    const { interpreter } = binding.interpreterRef === BATCH_INTERPRETER_REF ? {} : interpreterOf(binding)
+    if (interpreter !== undefined && !this.#interpretersHere.has(interpreter)) {
+      if (await (await import('./interpreter-in-log.js')).interpreterIsHere(this.options.cas, interpreter)) this.#interpretersHere.add(interpreter)
+      else absent.push(parseCasRef(interpreter))
     }
     return absent
   }

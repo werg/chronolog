@@ -1,67 +1,189 @@
 //! Whether a program has a run with this name: the check of `chronolog_wasm_native::stated` with the interface that `packages/materializer/src/receipt-runtime.ts` expects of a checker, and no imports.
 //!
-//! The program is one that the caller has, or one that is hidden and known by its commitment. That a commitment is of a real module is another proof (`stated::Translation`), which this doesn't check.
+//! The program is one that the caller has, or one that is hidden and known by its commitment. That a commitment is of a real module is another proof, for which there is [`translated`].
 //! Whatever goes wrong inside is a panic, and that ends the module: a caller takes nothing but the answer 1 for a yes.
 
 pub mod wire;
 
 use chronolog_wasm_native::{
-    Error,
-    machine::Program,
+    batch,
+    folded::{self, Folded, What},
+    listed::Beside,
+    machine::MOST_MODULES,
+    modules::Rooted,
     opened,
-    stated::{self, Commitment, Proof},
+    slice_chain,
+    stated::{self, Commitment, Proof, Shards},
     used::Why,
 };
-use wire::With;
+use wire::{Read, With};
 
-/// The largest module that is taken.
-pub const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
+/// The largest module that is taken. There is no room to lower a larger one, and that ends the checker anyway, on every device alike, for they all give it the same memory. How much room a module takes hangs on
+/// its code: ordinary programs of 640 KB fit. Whoever has the root of a larger one from a list needs no room for it.
+pub const MAX_MODULE_BYTES: usize = 1_000_000;
 
 /// By whom the run is.
 pub enum By<'a> {
     Module(&'a [u8]),
+    /// Those that the run knows, the program first, by their roots from a list that the caller trusts as it trusts this checker: a root of anything else than a module's own lines would let its runs say anything.
+    Roots(&'a [Listed]),
     Hidden(Commitment),
 }
 
-/// What is proved and checked of a module that all may know.
-///
-/// The lines aren't pinned. A commitment to them takes as much room as the run's own tables, and a checker, which keeps nothing from one check to the next, would make it each time.
-pub fn program(module: &[u8]) -> Result<Program, Error> {
-    stated::program(module).map(unpinned)
-}
-/// Of a hidden program, too, the lines that all may know are only those that close a run.
-pub fn unpinned(program: Program) -> Program {
-    let pinned = false;
-    Program { pinned, ..program }
+/// A module's root, and what runs beside it there: its lines are others for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub beside: Beside,
+    pub root: Rooted,
 }
 
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
-    let (Ok(run), Some((with, shards))) = (run.try_into(), wire::read(proof)) else {
-        return false;
-    };
-    if with != With::Names {
+    if matches!(by, By::Module(module) if module.len() > MAX_MODULE_BYTES) {
         return false;
     }
-    match by {
-        By::Module(module) => {
-            if module.len() > MAX_MODULE_BYTES {
-                return false;
+    match wire::read(proof) {
+        Some(Read::Shards(With::Slice, shards)) if !matches!(by, By::Hidden(_)) => {
+            let Ok(shows): Result<[u8; 96], _> = run.try_into() else { return false };
+            slice_shards_hold(shards, shows, by)
+        }
+        Some(Read::Folded(What::Slice, proof)) => {
+            let Ok(shows): Result<[u8; 96], _> = run.try_into() else { return false };
+            match by {
+                By::Roots(all) => folded_slice_holds(&proof, shows, all),
+                _ => false,
             }
-            let proof = Proof {
-                run,
-                program: None,
-                shards,
-            };
-            program(module).is_ok_and(|p| stated::verify(&p, &proof).is_ok())
         }
-        By::Hidden(program) => {
-            let proof = Proof {
-                run,
-                program: Some(program),
-                shards,
-            };
-            stated::verify_hidden_by(&unpinned(stated::hidden()), &program, &proof).is_ok()
+        other => {
+            let Ok(run): Result<[u8; 32], _> = run.try_into() else { return false };
+            match other {
+                Some(Read::Shards(With::Names, shards)) => shards_hold(Beside::Nothing, shards, run, by),
+                // Only by roots: how many modules a run knows stands nowhere else
+                Some(Read::Shards(With::System, shards)) if matches!(by, By::Roots(_)) => shards_hold(Beside::System, shards, run, by),
+                Some(Read::Folded(What::Run, proof)) => folded_holds(&proof, run, by),
+                Some(Read::Folded(What::Process, proof)) => match by {
+                    By::Roots(all) => process_holds(&proof, run, all),
+                    _ => false,
+                },
+                _ => false,
+            }
         }
+    }
+}
+
+fn slice_shards_hold(shards: Shards, shows: [u8; 96], by: By) -> bool {
+    match by {
+        By::Module(module) => stated::rooted(Beside::Slices, module, false)
+            .is_ok_and(|root| stated::verify_slice_by(&stated::checked_by(Beside::Slices, &[root]), &shows, &shards).is_ok()),
+        By::Roots(all) => {
+            let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::Slices).map(|m| m.root).collect();
+            roots.len() == all.len()
+                && (1..=MOST_MODULES).contains(&roots.len())
+                && stated::verify_slice_by(&stated::checked_by(Beside::Slices, &roots), &shows, &shards).is_ok()
+        }
+        By::Hidden(_) => false,
+    }
+}
+
+fn folded_slice_holds(proof: &Folded, shows: [u8; 96], all: &[Listed]) -> bool {
+    let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::FoldedSlice).map(|m| m.root).collect();
+    if roots.is_empty() || roots.len() != all.len() {
+        return false;
+    }
+    folded::slice_list(proof.size.into(), &roots).is_ok_and(|list| {
+        folded::verify(What::Slice, &[&shows[..], &list.known_by()].concat(), proof).is_ok()
+    })
+}
+
+/// Whether a `SliceChain` proof holds for `statement = [runs_root(32), from_state(32), to_state(32)]`,
+/// `step_count`, and the given `Beside::FoldedSlice` module roots (for `size`).
+pub fn slice_chain_holds(proof: &[u8], statement: &[u8], step_count: u32, size: u8, all: &[Listed]) -> bool {
+    let Ok(shows): Result<[u8; 96], _> = statement.try_into() else {
+        return false;
+    };
+    let runs: [u8; 32] = shows[..32].try_into().unwrap();
+    let from: [u8; 32] = shows[32..64].try_into().unwrap();
+    let to: [u8; 32] = shows[64..96].try_into().unwrap();
+    let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::FoldedSlice).map(|m| m.root).collect();
+    if roots.is_empty() || roots.len() != all.len() {
+        return false;
+    }
+    let Some(Read::SliceChain(proof)) = wire::read(proof) else {
+        return false;
+    };
+    folded::slice_list(size.into(), &roots)
+        .is_ok_and(|list| slice_chain::verify(&runs, &from, &to, step_count, &list.known_by(), &proof).is_ok())
+}
+
+fn shards_hold(beside: Beside, shards: Shards, run: [u8; 32], by: By) -> bool {
+    let hidden = match by {
+        By::Module(_) | By::Roots(_) => None,
+        By::Hidden(program) => Some(program),
+    };
+    let proof = Proof {
+        run,
+        program: hidden,
+        shards,
+    };
+    match by {
+        // Of our own modules there are only constants here, so all that is lowered is the caller's
+        By::Module(module) => stated::rooted(beside, module, false)
+            .is_ok_and(|root| stated::verify_by(&stated::checked_by(beside, &[root]), &proof).is_ok()),
+        By::Roots(all) => {
+            // Only beside the system there can be others
+            let n = if beside == Beside::System { 1..=MOST_MODULES } else { 1..=1 };
+            let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == beside).map(|m| m.root).collect();
+            roots.len() == all.len() && n.contains(&roots.len()) && stated::verify_by(&stated::checked_by(beside, &roots), &proof).is_ok()
+        }
+        By::Hidden(program) => stated::verify_hidden(&program, &proof).is_ok(),
+    }
+}
+
+/// What a program that isn't hidden is known by in folded proofs. Whoever has the module can make it.
+pub fn known_by(module: &[u8]) -> Option<Commitment> {
+    if module.len() > MAX_MODULE_BYTES {
+        return None;
+    }
+    let (program, secret) = stated::in_the_open(module).ok()?;
+    stated::commitment(&program, &secret)
+}
+
+/// The circuits of folded proofs are for hidden programs. One that is known is hidden by a salt that everybody has, and what it is known by is made here from the module, never taken from anyone.
+fn folded_holds(proof: &Folded, run: [u8; 32], by: By) -> bool {
+    let program = match by {
+        By::Hidden(program) => Some(program),
+        By::Module(module) => known_by(module),
+        // That takes the module
+        By::Roots(_) => None,
+    };
+    program.is_some_and(|program| {
+        folded::verify(What::Run, &[run, program].concat(), proof).is_ok()
+    })
+}
+
+/// A run with the system says the list of its modules by their places. The list is made here, of those that the caller names and trusts, with nothing in the places that are left.
+fn process_holds(proof: &Folded, run: [u8; 32], all: &[Listed]) -> bool {
+    let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::Folded).map(|m| m.root).collect();
+    if roots.is_empty() || roots.len() != all.len() {
+        return false;
+    }
+    folded::list(proof.size.into(), &roots).is_ok_and(|list| folded::verify(What::Process, &[run, list.known_by()].concat(), proof).is_ok())
+}
+
+/// Whether what a hidden program is known by was made of a real module, lowered by the rules, and of its hash. Without that a run could be of other code than of the module that its name has.
+pub fn translated(proof: &[u8], program: &[u8]) -> bool {
+    match wire::read(proof) {
+        Some(Read::Folded(What::Translation, proof)) => {
+            folded::verify(What::Translation, program, &proof).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Whether everything in a list holds (`wire::read_list`), by one proof for all of it.
+pub fn all_hold(proof: &[u8], list: &[u8]) -> bool {
+    match (wire::read(proof), wire::read_list(list)) {
+        (Some(Read::Batch(proof)), Some(list)) => batch::verify(&list, &proof).is_ok(),
+        _ => false,
     }
 }
 
@@ -73,16 +195,19 @@ pub const REFUSED: u32 = 0;
 pub const HOLDS: u32 = 1;
 pub const MISSING: u32 = 2;
 
-/// The hash of a module's open file, for who has the module.
-pub fn file_hash(module: &[u8]) -> Option<[u8; 32]> {
+/// The hash of a module's open file, for who has the module. `exceptions`: for a library, the one for programs with exceptions.
+pub fn file_hash(module: &[u8], exceptions: bool) -> Option<[u8; 32]> {
     if module.len() > MAX_MODULE_BYTES {
         return None;
     }
-    opened::file_of(module).ok().map(|file| opened::hash_of(&file))
+    opened::file_of(module, exceptions).ok().map(|file| opened::hash_of(&file))
 }
 
 /// Whether the program of the first of these files has a run with this name, in which it may start those of the others. `files`: their hashes. `chunks`: what `opened::supply` gives of them.
 pub fn holds_by_files(proof: &[u8], run: &[u8], files: &[u8], chunks: &[u8]) -> u32 {
+    if chunks.len() > MAX_CHUNKS_BYTES || files.len() > wire::MAX_BYTES {
+        return REFUSED;
+    }
     let (Ok(run), Some((shards, used))) = (run.try_into(), wire::read_opened(proof)) else {
         return REFUSED;
     };
@@ -163,6 +288,115 @@ pub unsafe extern "C" fn chronolog_zk_verify_image(
     u32::from(holds(proof, run, By::Hidden(image)))
 }
 
+/// That everything in a list holds.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_batch(
+    proof: *const u8,
+    proof_len: usize,
+    list: *const u8,
+    list_len: usize,
+) -> u32 {
+    let (proof, list) = unsafe { (bytes(proof, proof_len), bytes(list, list_len)) };
+    u32::from(all_hold(proof, list))
+}
+
+/// Writes 32 bytes to `to`: what a program that isn't hidden is known by in such a list. 0 if this isn't a module that there are proofs of.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_known_by(module: *const u8, module_len: usize, to: *mut u8) -> u32 {
+    match known_by(unsafe { bytes(module, module_len) }) {
+        Some(known_by) if !to.is_null() => {
+            unsafe { core::ptr::copy_nonoverlapping(known_by.as_ptr(), to, 32) };
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// That what a hidden program is known by, `image`, belongs to a module.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_translation(
+    proof: *const u8,
+    proof_len: usize,
+    image: *const u8,
+) -> u32 {
+    let (proof, image) = unsafe { (bytes(proof, proof_len), bytes(image, 32)) };
+    u32::from(translated(proof, image))
+}
+
+/// By the modules with these roots (`wire::read_roots`), which are from a list that the caller trusts.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_roots(
+    proof: *const u8,
+    proof_len: usize,
+    run: *const u8,
+    run_len: usize,
+    roots: *const u8,
+    roots_len: usize,
+) -> u32 {
+    let (proof, run, roots) = unsafe { (bytes(proof, proof_len), bytes(run, run_len), bytes(roots, roots_len)) };
+    u32::from(wire::read_roots(roots).is_some_and(|roots| holds(proof, run, By::Roots(&roots))))
+}
+
+/// Writes to `to` what [`chronolog_zk_verify_roots`] takes for this module, 35 bytes. `beside`: 1 for a run that only has a name, 2 for one with the system, 3 for a slice, 4 for a folded one with the system, 5 for a folded slice; `exceptions`: 1 for a library of programs
+/// with exceptions, else 0. 0 if there are no such proofs of this module.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_root(module: *const u8, module_len: usize, beside: u32, exceptions: u32, to: *mut u8) -> u32 {
+    let beside = match beside {
+        1 => Beside::Nothing,
+        2 => Beside::System,
+        3 => Beside::Slices,
+        4 => Beside::Folded,
+        5 => Beside::FoldedSlice,
+        _ => return 0,
+    };
+    let module = unsafe { bytes(module, module_len) };
+    if exceptions > 1 || module.len() > MAX_MODULE_BYTES || to.is_null() {
+        return 0;
+    }
+    let Ok(root) = stated::rooted(beside, module, exceptions == 1) else {
+        return 0;
+    };
+    let root = wire::write_root(&Listed { beside, root });
+    unsafe { core::ptr::copy_nonoverlapping(root.as_ptr(), to, root.len()) };
+    1
+}
+
+/// Verifies a `SliceChain` proof for `statement = [runs_root(32), from_state(32), to_state(32)]` (96 bytes),
+/// `step_count`, and `size` against `Beside::FoldedSlice` roots.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_slice_chain(
+    proof: *const u8,
+    proof_len: usize,
+    statement: *const u8,
+    statement_len: usize,
+    step_count: u32,
+    size: u32,
+    roots: *const u8,
+    roots_len: usize,
+) -> u32 {
+    let Ok(size) = u8::try_from(size) else { return 0 };
+    let (proof, statement, roots) = unsafe {
+        (
+            bytes(proof, proof_len),
+            bytes(statement, statement_len),
+            bytes(roots, roots_len),
+        )
+    };
+    u32::from(wire::read_roots(roots).is_some_and(|roots| slice_chain_holds(proof, statement, step_count, size, &roots)))
+}
+
 /// By this module.
 /// # Safety
 /// The pointers are to as many bytes as is said.
@@ -185,19 +419,21 @@ pub unsafe extern "C" fn chronolog_zk_verify_module(
     u32::from(holds(proof, run, By::Module(module)))
 }
 
-/// Writes the hash by which [`chronolog_zk_verify_file`] knows this module, 32 bytes, and says 1. 0: it is no module by the rules, or too large to be lowered here.
+/// Writes the hash by which [`chronolog_zk_verify_file`] knows this module, 32 bytes, and says 1. `exceptions`: 1 for a library of programs with exceptions, else 0. 0: it is no module by the rules, or too large to be
+/// lowered here.
 /// # Safety
 /// The pointers are to as many bytes as is said.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chronolog_zk_file_hash(
     module: *const u8,
     module_len: usize,
+    exceptions: u32,
     out: *mut u8,
 ) -> u32 {
-    if module.is_null() || out.is_null() {
+    if exceptions > 1 || module.is_null() || out.is_null() {
         return 0;
     }
-    let Some(hash) = file_hash(unsafe { bytes(module, module_len) }) else {
+    let Some(hash) = file_hash(unsafe { bytes(module, module_len) }, exceptions == 1) else {
         return 0;
     };
     unsafe { core::ptr::copy_nonoverlapping(hash.as_ptr(), out, hash.len()) };

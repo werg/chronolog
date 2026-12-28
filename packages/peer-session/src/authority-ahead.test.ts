@@ -13,7 +13,8 @@ import { AUTHORITY_DOMAIN, createAuthorityEntry, displayNameKey, type AuthorityA
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, type LogPrincipalIdentity } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { handIn } from './entries.fixture.js'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'

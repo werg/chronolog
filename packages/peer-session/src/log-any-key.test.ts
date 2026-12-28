@@ -99,7 +99,7 @@ it('a write with any key is held by the service, and new devices show it, from t
 it('a tab and a simulation take a topic of any name, and nobody has rights by an inherited name', async () => {
   const { open } = await page(), app = await open()
   await app.write('constructor', 'put', { a: 1 })
-  const simulated = await app.simulate({ updates: [{ topic: 'constructor', command: 'put', input: { b: 2 } }] })
+  const simulated = await app.simulate({ updates: [{ topic: 'constructor', command: 'put', input: { b: 2 } }], states: ['constructor'] })
   expect(Object.keys(simulated.states)).toEqual(['constructor'])
   expect(simulated.states['constructor']).toMatchObject({ list: [{ a: 1 }, { b: 2 }] })
 

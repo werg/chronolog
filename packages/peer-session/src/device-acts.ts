@@ -2,7 +2,8 @@
  * What a page does now and then about who somebody is: a device is confirmed, or takes a page back (docs/AUTHORITY_MODEL.md §2.15), a keyring is enrolled, somebody is invited or goes, and
  * who signs for the log is changed. Loaded with the first of these, so a page that starts has none of it.
  */
-import { accountSubject, askNow, CONFIRMED_CAPABILITIES, fromOf, standsAlone, subjectKind, subjectsOf, type SignerChange } from '@chronolog/authority'
+import { accountSubject, askNow, CONFIRMED_CAPABILITIES, fromOf, standsAlone, subjectKind, type SignerChange } from '@chronolog/authority'
+import { subjectsOf } from './authority-rights.js'
 import { bytesToHex, decodeUtf8, principalOf, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import type { BytesStore } from '@chronolog/records'
@@ -66,7 +67,7 @@ const keyringError = (code: string, reason: string): Error => Object.assign(new 
 export function confirmNeeds({ genesis, app: { id: device }, keyTime }: DeviceActsDesk, now: Now): ConfirmNeeds | null {
   const { registers: regs, state } = now, at = keyTime(now)
   const who = confirmersOf(genesis, regs, state, device, at)
-  const has = new Set(subjectsOf(state, deviceSubjectOf(device), at)), more = [...regs.grants.values()].some(g => has.has(g.subject) && (g.untilMs ?? at) >= at && state.roleCaps(g.role)?.some(cap => CONFIRMED_CAPABILITIES.has(cap)) === true)
+  const has = new Set(subjectsOf(state, deviceSubjectOf(device), at)), more = [...regs.grants.values()].some(g => has.has(g.subject) && (g.untilMs ?? at) >= at && regs.roleDefs.get(g.role)?.caps.some(cap => CONFIRMED_CAPABILITIES.has(cap)) === true)
   if (who === null || !more) return null
   const passkeys = who.keys.filter(key => regs.signers.proofs[key] === 'passkey' || regs.keyringScopes.get(key) === 'passkey').length
   const asked = [...regs.signersAsks.values()].find(a => a.author === device && a.since !== null), dueMs = asked === undefined ? null : askNow({ signers: regs.signers, before: regs.signersBefore }, asked).dueMs

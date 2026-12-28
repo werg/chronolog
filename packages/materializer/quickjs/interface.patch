@@ -1,0 +1,38 @@
+--- a/c/interface.c
++++ b/c/interface.c
+@@ -200,6 +200,8 @@
+  */
+ void QTS_RuntimeSetMemoryLimit(JSRuntime *rt, size_t limit) {
+   JS_SetMemoryLimit(rt, limit);
++  /* The package doesn't: garbage in cycles goes first, so that what a sandbox measures against its limit is what the program holds */
++  JS_RunGC(rt);
+ }
+ 
+ /**
+@@ -531,9 +533,14 @@
+ 
+ void qts_free_buffer(JSRuntime *unused_rt, void *unused_opaque, void *ptr) { free(ptr); }
+ 
++/* since quickjs-ng 0.13 one function frees and resizes a buffer; ours never grow (a greatest length of 0) */
++static void *qts_resize_buffer(JSRuntime *rt, void *opaque, void *ptr, size_t size) {
++  if (size == 0) { free(ptr); return NULL; }
++  return realloc(ptr, size);
++}
+ JSValue *QTS_NewArrayBuffer(JSContext *ctx, JSVoid *buffer, size_t length) {
+   return jsvalue_to_heap(
+-      JS_NewArrayBuffer(ctx, (uint8_t *)buffer, length, qts_free_buffer, NULL, false));
++      JS_NewArrayBuffer(ctx, (uint8_t *)buffer, length, 0, qts_resize_buffer, NULL, false));
+ }
+ 
+ JSValue *QTS_NewFloat64(JSContext *ctx, double num) {
+@@ -1241,8 +1248,8 @@
+ #endif
+ 
+ // interrupt: QuickJS -> C
+-int qts_interrupt_handler(JSRuntime *rt, void *_unused) {
+-  return qts_host_interrupt_handler(rt);
++int qts_interrupt_handler(JSContext *ctx, void *_unused) {
++  return qts_host_interrupt_handler(JS_GetRuntime(ctx));
+ }
+ 
+ // interrupt: Host -> QuickJS

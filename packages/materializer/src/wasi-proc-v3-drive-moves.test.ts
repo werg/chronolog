@@ -93,6 +93,8 @@ const guest = (resident: boolean) => {
       (call $print ${ptr('bar')})
       (call $ok ${open('d', 2)})
       (call $ok (call $dir (i32.load (i32.const 0)) (i32.const 8192) (i32.const 512) (i64.const 0) (i32.const 20)))
+      ;; Without the inodes of its two entries, whose names have one letter
+      (i64.store (i32.const 8200) (i64.const 0)) (i64.store (i32.const 8225) (i64.const 0))
       (call $print (i32.const 8192) (i32.load (i32.const 20)))
       ${resident ? `(loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
       (call $print ${ptr('bar')})
@@ -166,7 +168,8 @@ it('stages the commands before each rename, then a move, and sees the moved entr
   // The committed file read where the moves took it, and the moved directory lists it
   expect(moved).toBe('A')
   expect(direntNames(utf8(listing!))).toEqual(['a', 'g'])
-  expect(output.commands).toEqual(STAGED)
+  // What it made has inodes that the step chose, but for what it made last and nobody has asked about
+  expect(output.commands).toEqual(STAGED.map(({ command, arguments: args }) => ({ command, arguments: command === 'move' ? args : { ...args, ino: expect.any(Number) } })))
   // Its bytes were never read (no read of its pages), only its entry, where it stood
   expect(result.reads.entries).toHaveProperty('/note/a')
   expect(result.reads.entries).not.toHaveProperty('/note/e/a')
@@ -184,7 +187,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   const open = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: false },
+      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => app.close())
     await app.sync()
@@ -201,7 +204,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   await app.sync()
   const update = (topic: string, command: string, args: JsonValue): TopicUpdate => ({ topic, input: { command, arguments: args } })
   const submit = async (...updates: TopicUpdate[]) => {
-    const op = await app.submit({ updates, attest: true })
+    const op = await app.submit({ updates })
     await app.sync()
     return op.finalized()
   }
@@ -225,6 +228,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   expect((await submit(update('procs', 'deliver', { pid: 'mover', kind: 'message', data: 'go', step: true }))).outcome).toBe('accepted')
   const done = await app.query('procs', { query: 'get', arguments: { pid: 'mover' } })
   expect(done).toMatchObject({ status: 'exited', stdout: expect.stringMatching(/\|A$/u) })
+  await app.session.publishAttestations()
   // A fresh peer that executes each step, and one that takes the attested answers, replay the log
   // to the same drive and process
   for (const peer of [await open(createLogIdentity()), await open(createLogIdentity(), true)]) {
@@ -269,7 +273,7 @@ it('a one-shot run moves as a resident step does: the same answers, the same com
 
 type VectorOp = readonly [string, ...string[]]
 interface VectorCase { readonly name: string; readonly drive: readonly Record<string, JsonValue>[] | null; readonly ops: readonly VectorOp[]; readonly expect?: JsonValue }
-const VECTOR = resolve(import.meta.dirname, '../../../proofs/wasi/fixtures/vfs-moves.json')
+const VECTOR = resolve(import.meta.dirname, '../../../proofs/system/fixtures/vfs-moves.json')
 
 /** Run one case of the shared vector on the one-shot namespace: each op's answer, the staged commands, the reads and the committed entries and listings the run looked at. */
 function runVectorCase(c: VectorCase) {

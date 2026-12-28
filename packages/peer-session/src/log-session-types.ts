@@ -1,3 +1,4 @@
+import type { BatchBound } from '@chronolog/materializer/batch-program'
 import type { BlobReference } from './content-bytes.js'
 import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
@@ -8,9 +9,9 @@ import type { VoteFork } from './vote-book.js'
 import type { CommitteeKind } from './sequence-member.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
-import type { CleanForkReconstructionResult } from '@chronolog/derivations'
-import type { ComputeRunner, DomainFoldEngine, GuestLimits, JetRegistry } from '@chronolog/kernel'
-import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
+import type { CleanForkReconstructionResult } from '@chronolog/derivations/clean-fork'
+import type { ComputeRunner, DomainFoldEngine, GuestLimits, VerifierJetRegistry } from '@chronolog/kernel'
+import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, EntryStatement, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { NegentropyMessage } from '@chronolog/kernel/negentropy'
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
@@ -165,10 +166,15 @@ export interface DomainLogGenesis {
   readonly seed: string
   readonly creator: PrincipalId
   readonly createdAtMs: number
-  /** The authority rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
-  readonly authorityRules: string
+  /** The program that says who may do what in the log (a CAS ref: `RIGHTS_REF`). */
+  readonly rights: string
   /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
   readonly roles: string
+  /**
+   * The interpreter of the log's JavaScript reducers (a CAS ref): the build that the device which made it came with, whose body the log
+   * holds like that of any other program (docs/SOVEREIGN_DOMAINS.md §4). It is the entry `quickjs` of the registry until another one replaces it.
+   */
+  readonly interpreter: string
   /**
    * What the page grants from its start, besides the creator's `owner` grant on the page: a
    * signed-in page grants `@signed-in` a role, an open page `@anyone` (docs/AUTHORITY_MODEL.md §4).
@@ -352,8 +358,8 @@ export interface BootResponse {
   readonly groupEpochs: Readonly<Record<string, string>>
   readonly lockboxes: readonly GroupLockbox[]
   /**
-   * Heavy builtins the hosting service expects this log's page to use (`chronolog:sqlite`,
-   * `chronolog:machine`): the client prefetches their code at low priority (`BuiltinRuntime`).
+   * Heavy builtins the hosting service expects this log's page to use (`chronolog:sqlite`):
+   * the client prefetches their code at low priority (`BuiltinRuntime`).
    * A hint, never a grant: what programs may use is what their bindings say.
    */
   readonly prefetch?: readonly string[]
@@ -377,6 +383,8 @@ export interface ContentUnavailable {
   readonly code: 'CONTENT_UNAVAILABLE'
   readonly missing: readonly string[]
   readonly reason: string
+  /** The device that handed it in found one of them nowhere either. No service says that. */
+  readonly nowhere?: true
 }
 
 /** An entry handed to a service. `lockboxes`: of the epochs that an entry of the authority starts or lists. They are kept with it, and it is taken only with all of them. */
@@ -410,6 +418,8 @@ export interface SelfAdmitted {
   readonly lockboxes: readonly GroupLockbox[]
   readonly genesis: DomainLogGenesis | null
   readonly standing: LogStanding | null
+  /** Optional first boot answer piggybacked onto `selfAdmit` when the caller supplied a `BootRequest` and became readable. */
+  readonly boot?: BootResponse
 }
 
 /** `deduplicated`: the log says it already, in another entry, and this one was not stored. */
@@ -516,6 +526,8 @@ export interface TransferredCasNode {
   readonly hash: string
   readonly encoded: Uint8Array
   readonly partition: 'public' | 'private'
+  /** What it links, in an answer to who asked for that (`getContent`'s `links`). */
+  readonly links?: readonly string[]
 }
 
 export interface PutContentBody {
@@ -642,6 +654,9 @@ export interface BatchPayloadBound {
   readonly topics: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add' }[]
 }
 
+/** What a program says of an input that it is to be asked below another one (`LogSession.boundBelow`). */
+export type BatchBoundBelow = Pick<BatchBound, 'fuel' | 'uses' | 'signers'>
+
 export interface BatchFinalState {
   readonly state: StateRef
   readonly topicsRoot: Uint8Array
@@ -666,33 +681,42 @@ export type RebindTopicResult =
   /** `assertions`: where the log decides together, what to propose for the same change. The program is at the service already. */
   | Extract<AuthorityFactResult, { readonly ok: false }> & { readonly assertions?: readonly AuthorityAssertion[] }
 
-export interface LogSessionSnapshot {
-  readonly pinId: number
+/** The state of one domain at a moment, of the log or of a branch: all that a read of it goes by. */
+export interface DomainCut {
+  readonly label: string
+  readonly stateRoot: string
+  readonly states: ReadonlyMap<string, unknown>
+  /** The program hash each bound topic runs. */
+  readonly topicPrograms: ReadonlyMap<string, string>
+  /** The program a topic runs, if this device can run it. */
+  programOf(topic: string): LogProgram | undefined
+  /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
+  readonly topicRoots: ReadonlyMap<string, string>
+  /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `LogEntry.expects` names it. */
+  readonly foldHeads: DomainFoldHeads
+  /** The results each topic keeps at the capture. */
+  readonly results: (topic: string) => readonly WriteResult[]
+}
+
+/** What a read view shows. */
+export interface StateSnapshot {
   readonly stateRoot: string
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
-  readonly domains: ReadonlyMap<string, {
-    readonly label: string
-    readonly stateRoot: string
-    readonly states: ReadonlyMap<string, unknown>
-    /** The program hash each bound topic runs. */
-    readonly topicPrograms: ReadonlyMap<string, string>
-    /** The program a topic runs, if this device can run it. */
-    programOf(topic: string): LogProgram | undefined
-    /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
-    readonly topicRoots: ReadonlyMap<string, string>
-    /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `LogEntry.expects` names it. */
-    readonly foldHeads: DomainFoldHeads
-    /** The results each topic keeps at the capture. */
-    readonly results: (topic: string) => readonly WriteResult[]
+  readonly domains: ReadonlyMap<string, DomainCut>
+  readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
+  /** The program capabilities the log declares, as of the capture. */
+  readonly declaredCapabilities: readonly string[] | undefined
+}
+
+/** A snapshot of the log itself, which also knows what it folded and how final that is. */
+export interface LogSessionSnapshot extends StateSnapshot {
+  readonly domains: ReadonlyMap<string, DomainCut & {
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
     readonly folded: FoldedCut
     /** What this state rests on (`LogReadView.evidenceForDomain`), as of the capture. */
     readonly evidence: DomainReadEvidence
   }>
-  readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
-  /** The program capabilities the log declares, as of the capture. */
-  readonly declaredCapabilities: readonly string[] | undefined
 }
 
 /**
@@ -827,8 +851,19 @@ export interface CandidateSimulationOptions {
   /** Content ids the write declares beyond its parts' references (`LogSubmission.content`): what its programs may read. */
   readonly content?: readonly string[]
   readonly shown?: ShownWithKeys
+  /** Whose write it is, and what the entry says of that: this device's, if nothing is said. */
+  readonly by?: { readonly id: PrincipalId; readonly notes: readonly EntryStatement[] }
   /** Stops a one-shot run of this simulation on a run lane at once (`modules.derive.runLane`); it then rejects with the reason. */
   readonly signal?: AbortSignal
+}
+
+/** What a write would do (`LogSession.simulateCommand`). */
+export interface CommandSimulation {
+  readonly outcomes: readonly CommandOutcomeRecord[]
+  /** Those of the topics that the caller named (`states`). */
+  readonly topicStates: Readonly<Record<string, unknown>>
+  /** Each command was accepted, kept the state it found (`keep: true`) and sent nothing to another topic: it answers, and changes nothing. */
+  readonly onlyRead: boolean
 }
 
 /** An isolated candidate of one domain (`LogSession.openCandidate`): its base state, and what writes do to it. */
@@ -838,7 +873,7 @@ export interface DomainCandidate extends CandidateState {
   simulate(
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
     options?: CandidateSimulationOptions,
-  ): Promise<CandidateState & { readonly factId: string; readonly outcomes: readonly CommandOutcomeRecord[] }>
+  ): Promise<CandidateState & { readonly factId: string; readonly outcomes: readonly CommandOutcomeRecord[]; readonly onlyRead: boolean }>
 }
 
 /** A command a state folded (`LogSession.foldedCommands`): final or provisional. */
@@ -942,7 +977,7 @@ export interface LogSessionOptions {
    * same without them. The standard verifiers' jets answer from the finality runtime's own registry
    * and are never registered here (`LogSession.finalityJetDiagnostics`).
    */
-  readonly finalityJets?: JetRegistry | null
+  readonly finalityJets?: VerifierJetRegistry | null
   /**
    * Run topics bound on-log (`bind` assertions) to pinned modules: the content store holding (and
    * receiving) their code, and the reducer sandbox that runs it. Without them, only `programs`
@@ -959,13 +994,7 @@ export interface LogSessionOptions {
      */
     readonly derive?: {
       readonly policy: DerivePolicy
-      /**
-       * Claim what this device runs, for others to take. The claims go in an entry of their own, some time after the write:
-       * - `'own'`: what it ran for its own writes. A write can say otherwise (`submit`'s `attest`).
-       * - `'all'`: also what it ran while it folded the writes of others.
-       */
-      readonly attest?: false | 'own' | 'all'
-      /** Which jet images this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
+      /** Which hidden programs, and which roots of modules, this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
       readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
       /**
        * Which answers taken from claims this replica runs itself (`VerificationPolicy`), before a
@@ -977,41 +1006,11 @@ export interface LogSessionOptions {
        */
       readonly verify?: VerifySetting
       /**
-       * `trust` only: how long a derivation of another device's fact that nobody has claimed yet
-       * stays unexecuted here (the late-claim grace). Meanwhile the domain's fold stops before that
-       * fact (`interruptedFolds`, reason `derivation-pending`; `pendingDerivations`): it is shown as
-       * pending, never refused, and the reducer never sees it. The fold goes on from that fact when
-       * a claim for it arrives, when the time passes (checked on sync), when this device writes to
-       * the domain, on `resolvePending`, or before a release. Omitted: it runs at once.
-       * `Infinity`: only on need. Never applies to this device's own facts, or to
-       * a `claims-only` replica (which waits instead).
-       */
-      readonly deferUnclaimedMs?: number
-      /**
-       * Claim every run this device executes. Otherwise it leaves out one whose content is new to the others and larger than the run was long: fetching it would take
-       * them longer than running it. For a log where some never run anything (`claims-only`): until somebody claims such a run, or a checkpoint has it, they wait.
-       */
-      readonly claimAnySize?: boolean
-      /**
        * Where a write this device prepares with an `AbortSignal` runs its one-shot derivations
        * (`createWasiRunLane`): on a thread an abort ends at once. Without it such a run finishes
        * before the abort takes effect.
        */
       readonly runLane?: NonNullable<DerivationTableOptions['runLane']>
-      /**
-       * Opt-in background SP1 prover worker (`wasi-sp1-prover serve`). When configured, every
-       * locally executed public-domain `wasi-proc-v3` derivation is proved asynchronously in a
-       * deduplicated concurrency-1 background queue and published on-log via
-       * `wasiProcessProofClaimNote` (plus `wasiSp1VkNote` if this device's word counts and it
-       * has not given it on the build yet).
-       */
-      readonly sp1Prover?: {
-        readonly url: string
-        readonly bearerToken?: string
-        readonly allowSp1HostImports?: boolean
-        readonly onProved?: (info: { readonly domain: string; readonly drvHash: string; readonly vkHash: string }) => void
-        readonly onError?: (error: unknown) => void
-      }
     }
   }
   /**
@@ -1158,6 +1157,8 @@ export interface SettledCommand {
     /** Its outcome in the settled fold; absent until the fold reached it. */
     readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
     readonly reason?: string
+    /** The topic whose program refused it, if that is one below `topic` (docs/BATCH_PROGRAMS.md, "Programs below a program"). */
+    readonly at?: string
   }[]
 }
 
@@ -1250,6 +1251,13 @@ export interface DomainFinality {
   readonly forks: readonly VoteFork[]
   /** For a domain that is or was on the `settled-sequence` lane. `policy` is then null while a sequence policy is in force. */
   readonly sequence?: DomainSequence
+}
+
+/** What a device has of a domain from a service (`LogService.newsSince`): its cursors there, and the head of the last certificate it saw there. */
+export interface DomainReached {
+  readonly entries: string
+  readonly votes: string
+  readonly head?: string
 }
 
 /** A page of a domain's certificates a service holds (`LogService.certificatesAfter`). */

@@ -12,22 +12,26 @@ export const pureExternals: string[] = [
   'node:*',
   'module',
   'quickjs-emscripten-core',
-  '@jitl/quickjs-ng-wasmfile-release-sync',
   // The resumable compiler loads it on first use.
   'binaryen',
 ]
 
 // `./live-view` is for pages that show a session of their own and need nothing else of `./browser`,
-// `./passkey` for any page, also one without a log, `./approval` for one that asks its owner, and `./approval-window` is the window they see.
-const browserThreadNames = new Set(['browser', 'live-view', 'passkey', 'approval', 'approval-window'])
+// `./rtc-connections` is what `./browser` loads when it serves connections, `./passkey` for any page, also one without a log, `./approval` for one that asks its owner, and `./approval-window` is the window they see.
+const browserThreadNames = new Set(['browser', 'live-view', 'rtc-connections', 'passkey', 'approval', 'approval-window'])
 
-/** `./browser` takes the live view from `./live-view`'s file: a page that uses both holds it once. */
-export const LIVE_VIEW = './live-view.mjs'
-const liveViewFile: Plugin = {
-  name: 'live-view-file',
+/**
+ * What `./browser`, which is one file, takes from files of their own: the live view, which a page that uses both entries holds once,
+ * and the connections, which a tab needs only after its first script.
+ */
+export const BESIDE_BROWSER: readonly string[] = ['./live-view.mjs', './rtc-connections.mjs']
+const besideBrowser: Plugin = {
+  name: 'beside-browser',
   setup(b) {
-    b.onResolve({ filter: /^\.\/live-view\.js$/ }, args =>
-      (args.kind === 'entry-point' ? undefined : { path: LIVE_VIEW, external: true, sideEffects: false }))
+    b.onResolve({ filter: /^\.\/[\w-]+\.js$/ }, ({ kind, path }) => {
+      const file = path.replace(/\.js$/u, '.mjs')
+      return kind === 'entry-point' || !BESIDE_BROWSER.includes(file) ? undefined : { path: file, external: true, sideEffects: false }
+    })
   },
 }
 
@@ -45,6 +49,31 @@ export function portableEntries(root: string): Record<string, string> {
 }
 
 /**
+ * Defer the embedded `tree.wasm` base64 payload (~189 KB raw / ~105 KB br) out of the static
+ * startup closure of portable `@chronolog/peer-session` bundles: callers that stream
+ * `state-tree.wasm` and call `installStateTree(module)` never download or parse the base64 chunk,
+ * while callers that rely on `await preloadStateTree()` load it transparently on demand.
+ */
+const lazyStateTreeWasm = (root: string): Plugin => ({
+  name: 'lazy-state-tree-wasm',
+  setup(b) {
+    const stateTreeIndex = join(root, 'packages/state-tree/src/index.ts')
+    const treeWasmPath = join(root, 'packages/state-tree/src/tree-wasm.ts')
+    b.onResolve({ filter: /^\.\/tree-wasm\.js$/ }, args => {
+      if (args.importer === stateTreeIndex) {
+        return { path: 'lazy-tree-wasm', namespace: 'chronolog-lazy-state-tree' }
+      }
+      return undefined
+    })
+    b.onLoad({ filter: /^lazy-tree-wasm$/, namespace: 'chronolog-lazy-state-tree' }, () => ({
+      contents: `export const TREE_WASM = { async: () => import(${JSON.stringify(treeWasmPath)}).then(m => m.TREE_WASM) };`,
+      resolveDir: join(root, 'packages/state-tree/src'),
+      loader: 'js',
+    }))
+  },
+})
+
+/**
  * Bundles them in memory. Browser main-thread entries (`browserThreadNames`) are each one file, so
  * browser main threads never inherit shared chunks from worker/Node entries (`index`, `kernel`,
  * `worker`) that run in a separate realm and would otherwise defeat tree-shaking.
@@ -54,6 +83,7 @@ export async function bundlePortableEntries(
   outdir: string,
 ): Promise<{ readonly bundled: PortableBundleResult; readonly browserBundled: PortableBundleResult }> {
   const entries = Object.entries(portableEntries(root))
+  const lazyWasm = lazyStateTreeWasm(root)
   const bundle = (browserThread: boolean): Promise<PortableBundleResult> => build({
     entryPoints: Object.fromEntries(entries.filter(([name]) => browserThreadNames.has(name) === browserThread)),
     outdir,
@@ -71,7 +101,7 @@ export async function bundlePortableEntries(
     external: pureExternals,
     outExtension: { '.js': '.mjs' },
     chunkNames: browserThread ? 'chunks/browser-[name]-[hash]' : 'chunks/[name]-[hash]',
-    plugins: browserThread ? [liveViewFile] : [],
+    plugins: browserThread ? [besideBrowser, lazyWasm] : [lazyWasm],
   })
   const [bundled, browserBundled] = await Promise.all([bundle(false), bundle(true)])
   return { bundled, browserBundled }
@@ -83,9 +113,9 @@ export async function bundlePortableEntries(
  */
 const later = [
   {
-    // Durable storage, QuickJS, SQLite-CAS and the machine bridge
+    // Durable storage, QuickJS, SQLite-CAS and the derivations
     entries: ['index', 'browser', 'worker'],
-    inputs: /^(?:packages\/peer-session\/src\/(?:browser-capabilities|content)\.ts|packages\/materializer\/src\/(?:quickjs-sandbox|machine-bridge|machine-derivation|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u,
+    inputs: /^(?:packages\/peer-session\/src\/(?:browser-capabilities|content)\.ts|packages\/materializer\/src\/(?:quickjs-sandbox|host-descriptor|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u,
   },
   {
     // What only members who vote and may lie need (log-session-members.ts)
@@ -95,12 +125,19 @@ const later = [
   {
     // A page's tab takes no part in the log by itself
     entries: ['browser'],
-    inputs: /^packages\/peer-session\/src\/(?:browser-device|log-service-runtime|log-application)\.ts$/u,
+    inputs: /^packages\/peer-session\/src\/(?:log-service-runtime|log-application)\.ts$/u,
   },
   {
-    // `log-service` opens the page's session: SQLite-CAS comes from its provider (`builtin-providers.ts`)
-    entries: ['log-service', 'webrtc'],
+    // `log-service` and `log-client` open the page's session: SQLite-CAS comes from its provider (`builtin-providers.ts`)
+    entries: ['log-service', 'log-client', 'webrtc'],
     inputs: /^packages\/sqlite-cas\//u,
+  },
+  {
+    // Browser/Worker client (`log-client`) never loads server hosting (`LogService`, HTTP handler,
+    // host copies, R2 object store), main-thread UI views (`live-view`, `view-store`, `tools`),
+    // or the embedded base64 `tree-wasm.ts` binary.
+    entries: ['log-client'],
+    inputs: /^(?:packages\/peer-session\/src\/(?:log-service-runtime|log-service-handler|log-host-copies|object-bytes-store|live-view|view-store|application-binding|tools)\.ts|packages\/state-tree\/src\/tree-wasm\.ts)$/u,
   },
   {
     // What runs processes, and the standard programs' texts
@@ -108,14 +145,14 @@ const later = [
     inputs: /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u,
   },
   {
-    // The checkers of process proofs and the prover, 400 kB to 1.3 MB each: they load with the first call that needs them
+    // The verifier of process proofs and the prover, 1 MB and more: each loads with the first call that needs them
     entries: ['index', 'browser', 'worker', 'log-service', 'effects', 'proofs', 'reducer-worker', 'rules'],
-    inputs: /^packages\/materializer\/src\/(?:(?:sp1-)?receipt-verifier|wasm-native-(?:checker|prover))-wasm\.ts$/u,
+    inputs: /^packages\/materializer\/src\/wasm-native-(?:checker|prover)-wasm\.ts$/u,
   },
   {
-    // Who only reads a log's rules gets no session
+    // Who only reads a log's rules gets no session, and of the interpreter only its name
     entries: ['rules'],
-    inputs: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs|wasi))/u,
+    inputs: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs(?!-interpreter-artifact\.ts$)|wasi))/u,
   },
 ] as const
 

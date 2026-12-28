@@ -56,8 +56,8 @@ describe('the finality budget', () => {
   it('1,000 writes and 20 votes: no call on write, one call per vote, at most one evaluation each', async () => {
     const opened = await delta(() => openLog())
     const { clock, session } = opened.value
-    // The program compiled once, in the background, while the jet answered
-    expect(opened.counts['programs.loads']).toBe(1)
+    // The jet answers, so the program is not compiled
+    expect(opened.counts['programs.loads']).toBe(0)
 
     const writes = await delta(async () => {
       for (let i = 0; i < 1_000; i++) {

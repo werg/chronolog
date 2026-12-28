@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
-import { JetRegistry } from '@chronolog/kernel'
+import { VerifierJetRegistry } from '@chronolog/kernel'
 import { callPinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { compilePinnedWasm } from '@chronolog/materializer/pinned-wasm-compile'
 import fc from 'fast-check'
@@ -182,14 +182,14 @@ describe('anchor-quorum: the pinned program against its jet', () => {
   })
 
   it("the registry's audit sampling runs the program beside the jet and quarantines a divergent jet", () => {
-    const registry = new JetRegistry({ auditSampleRate: 1 })
+    const registry = new VerifierJetRegistry({ auditSampleRate: 1 })
     const divergent: VerifierJet = {
       ...(ANCHOR_QUORUM_JET as unknown as VerifierJet),
       jetId: 'test/divergent-anchor-quorum',
-      invoke: (call, ctx) => {
-        const out = (ANCHOR_QUORUM_JET as unknown as VerifierJet).invoke(call, ctx) as Extract<ReturnType<VerifierJet['invoke']>, { readonly value: unknown }>
-        const d = out.value.decision
-        return d === null || d.finalThroughMs === null ? out : { ...out, value: { ...out.value, decision: { ...d, finalThroughMs: d.finalThroughMs - 1 } } }
+      invoke: call => {
+        const out = (ANCHOR_QUORUM_JET as unknown as VerifierJet).invoke(call)
+        const d = out.decision
+        return d === null || d.finalThroughMs === null ? out : { ...out, decision: { ...d, finalThroughMs: d.finalThroughMs - 1 } }
       },
     }
     registry.register(divergent)
@@ -208,12 +208,12 @@ describe('anchor-quorum: the pinned program against its jet', () => {
     // The jet said 89, the program 90: the program's answer stands and the jet is quarantined
     expect(runtime.record('notes').finalThroughMs).toBe(90)
     expect(registry.isQuarantined('test/divergent-anchor-quorum')).toBe(true)
-    expect(registry.diagnostics().divergences[0]).toMatchObject({ jetId: 'test/divergent-anchor-quorum', programHash: ANCHOR_QUORUM_JET.programHash, profileId: 'finality-verifier-v1' })
+    expect(registry.diagnostics().divergences[0]).toMatchObject({ jetId: 'test/divergent-anchor-quorum', programHash: ANCHOR_QUORUM_JET.programHash })
     expect(registry.diagnostics().audits).toBeGreaterThan(0)
     // Quarantined: later calls run in the sandbox and answer the same as before
     runtime.evidence('notes', { kind: 'vote', by: a, place: 2, at: 200, closed: 190, lists: [] })
     runtime.evaluate('notes', { held, bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed: () => [] })
     expect(runtime.record('notes').finalThroughMs).toBe(190)
-    expect(registry.resolve(ANCHOR_QUORUM_JET.programHash, { profileId: 'finality-verifier-v1' })).toBeNull()
+    expect(registry.resolve(ANCHOR_QUORUM_JET.programHash)).toBeNull()
   })
 })

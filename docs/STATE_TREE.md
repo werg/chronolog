@@ -30,6 +30,9 @@ of its own (written `K_…`), so no node can pass for one of another use. Any BL
 
 **A map** places an entry by the hash of its key, one bit a level.
 - A key is hashed with its kind (text, bytes, whole number), so `1` and `"1"` are two keys.
+- **The key of an amount** has a kind of its own (4) before that, and the key of a map of amounts another (5). Under the one stands only a whole number that isn't below zero, under the other only a map with such
+  keys. An amount is a path's last step, and from the first map of amounts on there are no other keys on the way. So a path says by itself whether it leads to an amount, or can have some below it. In an entry
+  such a step is the list `[4, key]` or `[5, key]`. A value that is written as a whole has none in it: each amount is written by itself.
 - A part of the tree with exactly one entry *is* that leaf; an empty part is a constant. So the shape depends only
   on the content, never on the order of changes.
 - A path has about log2(n) + 1.3 steps of 32 bytes: under 1 KB among a million entries (computed). A key is
@@ -48,7 +51,7 @@ to one member shows no other. A string or byte value over 4 KB is a list of 4 KB
 late, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
 ones would have two roots.
 
-- An item is the root of a small map: `id`, the entry's, and `parts`, what came of each of its commands: `answer`, or `refused` with why, or `unfinished`. So one field can be shown
+- An item is the root of a small map: `id`, the entry's, and `parts`, what came of each of its commands: `answer`, or `refused` with why (and `at`, where a program below refused), or `unfinished`. So one field can be shown
   without the others. Who signed the entry, its topics, commands and input aren't said again: the id stands for them, and [the entry's own parts](ENTRY_FORMAT.md) show each of
   them under it. A list finds an item by its number, so whoever shows an outcome must know its place.
 - Whoever goes on with the list needs only its right edge, one digest a level. The state holds that beside the list's root, 100 to 700 bytes, and not the items. Payer and payee
@@ -58,12 +61,11 @@ ones would have two roots.
 - A path stays good under later closed roots only in a domain without `withdraw`. A path from an early root is good for that root alone, because an entry with an earlier date
   moves all items behind it.
 
-**The topics of a [batch program](BATCH_PROGRAMS.md)** stand under a member of their own, `tree`, each by the root of its own tree. The others stand under `topic`, and no topic
-under both. What a program failed to put into a topic stands under `waiting`, by topic, in the order of the log; a topic for which nothing waits is not there.
+**The topics of a [batch program](BATCH_PROGRAMS.md)** stand under a member of their own, `tree`, nested hierarchically by `/`-separated topic segments, with each leaf topic's own tree stored under the empty-string key `""` (alongside any sub-topic children) and empty intermediate directories pruned canonically. The others stand under `topic`, and no topic under both.
 
-- The digest of the member `tree` is the root of a tree that has these topics and nothing else. So a path through all topics of a program needs nothing of the rest of the domain.
+- The digest of the member `tree` is the root of a tree that has these topics and nothing else, and any prefix `tree / seg_1 / ... / seg_k` (such as `book`) has a single **branch root** covering that topic and everything below it, independent of sibling topics outside the branch (`proveBranch`). Modelled in `specs/tla/BranchRoots.tla`.
+- Topic names may be up to 512 UTF-8 bytes so multi-layer sub-program paths fit cleanly.
 - Nobody but the program's module looks into such a topic. Only the module knows which content its rows name; a value that looks like the name of content is none by itself.
-- What waits is part of the state: two domains that differ in nothing else have two roots.
 - When a topic goes over from one kind of program to the other, one step takes it out of the one member and puts it into the other.
 
 **The authority state** is a tree of the same kind. Its registers stand in maps and lists. Beside them the
@@ -188,7 +190,7 @@ reason too. Whoever checks a request takes its limits from `Limits::of`. Nobody 
 **No such bound:** "all entries of a map" and "everything between A and B". They are as large as what others wrote. A
 stretch of `n` items of a list has one: `n` items, and two digests a level beside them.
 
-**Rule: a step that somebody must be able to show elsewhere reads single places only.** This is kept by what the program is given, not by care. In a checkable domain its state has `get`
+**Rule: a step that somebody must be able to show elsewhere reads single places only.** A batch program may list too, since each name it hears is paid with the evidence for it ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md#the-words)). Elsewhere this is kept by what the program is given, not by care. In a checkable domain its state has `get`
 and `edit` by path and nothing that lists or searches; asking for a whole map gives its digest and count. So a step
 that lists is refused where it tries, on every machine alike, and never becomes part of a state. chronolog-ledger works like this already: a transaction names its accounts and objects beforehand, and listing a table is an error, both
 when a checkable ledger runs a step itself and when somebody else runs it again. The reads of an ordinary page's reducer are not known beforehand. So no exit may rest on one.

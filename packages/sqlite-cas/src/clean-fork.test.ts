@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { reconstructCleanForkDb } from '@chronolog/derivations'
+import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from './index.js'
 

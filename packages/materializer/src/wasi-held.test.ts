@@ -92,12 +92,19 @@ describe('a copy of an open file', () => {
 
 describe('the cache of programs runs built', () => {
   it('lets the one used longest ago go past its bytes, and keeps the last whatever its size', () => {
-    const cache = new ProgramCache<{ bytes: Uint8Array }>(100), program = (size: number) => ({ bytes: new Uint8Array(size) })
+    const cache = new ProgramCache<{ bytes: Uint8Array }>(() => 100), program = (size: number) => ({ bytes: new Uint8Array(size) })
     for (const key of ['a', 'b', 'c']) cache.set(key, program(30))
     cache.get('a')
     cache.set('d', program(30))
     expect(['a', 'b', 'c', 'd'].map(key => cache.get(key) !== undefined)).toEqual([true, false, true, true])
+    // One with no room at all counts for half: beside it others stay up to the other half, and starting one of them doesn't cost it
     cache.set('large', program(500))
-    expect(['a', 'c', 'd', 'large'].map(key => cache.get(key) !== undefined)).toEqual([false, false, false, true])
+    expect(['a', 'c', 'd', 'large'].map(key => cache.get(key) !== undefined)).toEqual([false, false, true, true])
+    cache.set('e', program(30))
+    expect(['d', 'large', 'e'].map(key => cache.get(key) !== undefined)).toEqual([false, true, true])
+    // Not used for longest, it goes like any other
+    cache.get('e')
+    cache.set('f', program(30))
+    expect(['large', 'e', 'f'].map(key => cache.get(key) !== undefined)).toEqual([false, true, true])
   })
 })

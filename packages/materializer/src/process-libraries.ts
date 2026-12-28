@@ -7,8 +7,10 @@ import { PAUSE_EXPORTED, PAUSE_MODULE, pauseDeep, type PausingCode } from './was
 import type { ProcessImage } from './process-image.js'
 import { readGlobals, writeGlobals, type StoppableInstances, type StoppableProgram } from './wasm-stoppable-calls.js'
 
+/** What another thread needs of a build that stops: it opens the program from there (`stoppableProgram`). */
+export interface SentProgram { /** What `openPausing` reads. */ readonly source: Uint8Array; readonly exactTraps?: boolean; /** The build, compiled: an engine gives a worker the code it has. */ readonly module: WebAssembly.Module }
 /** A library's build, opened and compiled. `key` names it: its source and memory cap. */
-export interface OpenLibrary { readonly key: string; readonly build: Uint8Array; readonly program: StoppableProgram; readonly module: WebAssembly.Module; /** For a program with exact traps. */ exact?: OpenLibrary }
+export interface OpenLibrary extends SentProgram { readonly key: string; readonly program: StoppableProgram; /** For a program with exact traps. */ exact?: OpenLibrary }
 /** Those a process has loaded, by the hash of their source. */
 export type Libraries = ReadonlyMap<string, OpenLibrary>
 

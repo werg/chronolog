@@ -5,10 +5,12 @@ import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, CreateDomainLogOptions, EntryReceipt } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { assertGenesisRecords, settingsOf } from './domain-records.js'
-import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
+import { PAGE, SIGNED_IN, STANDARD_ROLES_REF } from '@chronolog/authority'
+import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import { genesisBytes, readGenesis } from './genesis-parts.js'
+import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
   return authorTimeMs ?? (await service.info()).nowMs
@@ -60,8 +62,9 @@ export function buildLogGenesis(
     seed: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
     creator: options.creator.id,
     createdAtMs,
-    authorityRules: STANDARD_AUTHORITY_RULES_REF,
+    rights: RIGHTS_REF,
     roles: STANDARD_ROLES_REF,
+    interpreter: QUICKJS_INTERPRETER_REF,
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
     signers: genesisSigners(options.creator.publicKeyHex, info.voterId, options.signers),
     settings: settingsOf(options.settings ?? {}, options.finality ?? DEFAULT_SETTLEMENT),

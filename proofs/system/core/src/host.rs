@@ -10,17 +10,19 @@
 //! through [`Spawner`], exactly as the runtime runs it.
 //!
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
-//! different program): `/proc` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
+//! different program): `/proc`, `/sys/procs` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
 //! safe integers.
 
 use crate::content::{Content, Hash};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
 use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
+use crate::script::{program_of, starts_another, Holds, Not, ProgramFiles, SCRIPT_HEAD};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
+use crate::signals::{Begins, Signals};
 use crate::sockets::{self, Passed, Endpoint, EndpointKind, Net};
 use crate::vfs::{self, NodeKind, Stat, Vfs};
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -67,9 +69,11 @@ const ERRNO_OPNOTSUPP: u32 = 58;
 const ERRNO_NXIO: u32 = 60;
 const ERRNO_PERM: u32 = 63;
 const ERRNO_NOTTY: u32 = 59;
+const ERRNO_CONNRESET: u32 = 15;
 const ERRNO_PIPE: u32 = 64;
 const ERRNO_ROFS: u32 = 69;
-const SIGNALS_NOT_CAUGHT: u64 = (1u64 << 8) | (1u64 << 18); // SIGKILL (9), SIGSTOP (19)
+const ERRNO_RANGE: u32 = 68;
+pub const SIGCHLD: i32 = 17;
 const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 const FILETYPE_DIRECTORY: u8 = 3;
 const FILETYPE_REGULAR_FILE: u8 = 4;
@@ -82,7 +86,9 @@ pub trait Instance {
     fn set_fuel(&mut self, value: i64);
     /// The program asks whether its turn is over (`Shared::turn_over`) at the next place for it once no more fuel than this is left.
     fn set_turn_end(&mut self, _fuel: i64) {}
-    /// Whether the program can start threads (`docs/THREADS.md`), on an engine that knows them.
+    /// Whether the program can't stop where it is: it may have to run whole, or the host has called what runs. The runtime then has others go on from within its call.
+    fn stays(&mut self) -> bool;
+    /// Whether the program can start threads (`docs/THREADS.md`) where it is, on an engine that knows them.
     fn has_threads(&mut self) -> Result<bool, Stop> {
         unsupported("wasi_ext.thread_start (the reference image proves runs with threads)")
     }
@@ -274,6 +280,8 @@ pub struct OpenFd {
     data: Content,
     /// A drive file as the run found it, which no write has changed yet: `PagedFile`'s base.
     base: bool,
+    /// Unflushed `/mnt` write pending flush on close (matching `QuantumFd.dirty` in `wasi-proc-v3-quantum.ts`).
+    dirty: bool,
     package_dir: Option<Vec<vfs::DirItem>>,
     /// Which file it is: descriptions with the same number share its content.
     file: usize,
@@ -284,7 +292,7 @@ pub struct OpenFd {
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: data.into(), base: false, package_dir: None, file: 0, detached: false, request: Vec::new() }
+        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: data.into(), base: false, dirty: false, package_dir: None, file: 0, detached: false, request: Vec::new() }
     }
     /// The root directory, which a program has open at 3 when it starts.
     fn root() -> OpenFd {
@@ -307,13 +315,30 @@ pub(crate) struct Sink {
     stderr_total: u64,
 }
 
-/// `ExtDescriptors`: a process's descriptor table.
+/// In place of a descriptor: the directory of the process, as on Linux.
+const AT_FDCWD: i32 = -100;
+/// The descriptor is closed for a program that takes the place of the one that has it, or that is started.
+const CLOEXEC: i32 = 0x80000;
+/// The umask that every run begins with.
+const FIRST_UMASK: i32 = 0o022;
+/// `WASM_ENGINE_LIMITS.module_size`: no longer file starts anything.
+const MODULE_BYTES: i64 = 1 << 30;
+
+/// `ExtDescriptors`: a process's descriptor table, and what else a process hands on to one that it starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Table {
     files: BTreeMap<i32, usize>,
     handles: BTreeMap<i32, u32>,
     /// The pipe ends that answer `EAGAIN` instead of waiting (`O_NONBLOCK`).
     nonblock: BTreeSet<i32>,
+    /// Those that a program which takes this one's place, or is started, does not get.
+    cloexec: BTreeSet<i32>,
+    /// The description of the directory where paths begin that don't begin with `/`: a rename moves it. A process and its copies may have one.
+    cwd: usize,
+    /// The permissions that nothing gets which the process makes.
+    umask: i32,
+    /// For a table that no program has yet: the signals that it begins with.
+    begins: Begins,
     net: usize,
     pub pid: i32,
     pub ppid: i32,
@@ -321,6 +346,10 @@ pub struct Table {
 }
 
 impl Table {
+    /// The signals that the program begins with which gets it.
+    pub fn begins(&self) -> Begins {
+        self.begins
+    }
     fn free(&self, start: i32) -> i32 {
         (start.max(0)..MAX_FDS).find(|&fd| fd != ROOT_FD && !self.files.contains_key(&fd) && !self.handles.contains_key(&fd)).unwrap_or(-1)
     }
@@ -377,8 +406,10 @@ pub struct Shared {
     pub(crate) anon_buffers: Vec<Vec<u8>>,
     /// Per-process `MAP_SHARED` mapping tables, keyed by PID.
     pub(crate) all_maps: BTreeMap<i32, ProcessMaps>,
-    /// Per-process caught signal mask (`sig_catch`) and queued signals (`sig_next`), keyed by PID.
-    pub(crate) signals: BTreeMap<i32, (u64, VecDeque<i32>)>,
+    /// What each process does with signals, by PID: none that does nothing special.
+    pub(crate) signals: BTreeMap<i32, Signals>,
+    /// The directory in which the run's first process ended, if it is there and not `/`, where every run begins.
+    pub(crate) last: Option<String>,
     /// PIDs killed by another process via `proc_kill` since the last turn check.
     pub killed_pids: Vec<u32>,
     /// Signal that ended the root process (other than `SIGXCPU`), if any.
@@ -391,6 +422,11 @@ pub struct Shared {
     pub(crate) proven: Option<(crate::statement::Proven, [u8; 32])>,
     /// The proofs that the run took, each once: the image and the SHA-256 of the journal.
     pub(crate) given: Vec<([u8; 32], [u8; 32])>,
+    /// Optional slice fuel floor for quantum-stepped execution: when set, `turn_over` stops the slice
+    /// as soon as `inst.fuel() <= floor`.
+    pub quantum_floor: Option<i64>,
+    /// Set to `true` by `turn_over` when the slice reached `quantum_floor`.
+    pub slice_stopped: bool,
 }
 
 impl Shared {
@@ -399,6 +435,42 @@ impl Shared {
         let taken = (image, crate::statement::sha256(&[journal]));
         if !self.given.contains(&taken) {
             self.given.push(taken);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn open_file_for_test(&mut self, path: &str, bytes: Vec<u8>) -> usize {
+        let idx = self.descs.len();
+        self.descs.push(OpenFd {
+            refs: 1,
+            kind: FdKind::File,
+            path: String::from(path),
+            writable: true,
+            write_only: false,
+            append: false,
+            offset: 0,
+            data: Content::from(bytes),
+            base: false,
+            dirty: false,
+            package_dir: None,
+            file: idx,
+            detached: false,
+            request: Vec::new(),
+        });
+        idx
+    }
+
+    #[doc(hidden)]
+    pub fn insert_maps_for_test(&mut self, pid: i32, pm: ProcessMaps) {
+        self.all_maps.insert(pid, pm);
+    }
+
+    #[doc(hidden)]
+    pub fn mapping_file_desc_for_test(&self, pid: i32, addr: u32) -> Option<usize> {
+        let pm = self.all_maps.get(&pid)?;
+        match pm.maps.get(&addr)?.target {
+            SharedTarget::File { desc, .. } => Some(desc),
+            SharedTarget::Anon(_) => None,
         }
     }
     pub fn used(&self) -> u64 {
@@ -562,10 +634,19 @@ impl Shared {
     /// `beginTurn`: a process has a whole turn from here on, once it has paid for what it takes (`take_shared`).
     pub fn begin_turn(&mut self, inst: &mut dyn Instance) {
         let left = inst.fuel();
-        inst.set_turn_end(if left > PROCESS_TURN_FUEL as i64 { left - PROCESS_TURN_FUEL as i64 } else { -1 });
+        let regular = if left > PROCESS_TURN_FUEL as i64 { left - PROCESS_TURN_FUEL as i64 } else { -1 };
+        let floor = self.quantum_floor.map_or(regular, |q| regular.max(q));
+        inst.set_turn_end(floor);
     }
     /// `poll`: `pid`, which is at a place where it may stop, has used its turn. Whether it stops, since others wait for theirs.
     pub fn turn_over(&mut self, pid: u32, inst: &mut dyn Instance) -> bool {
+        if let Some(q) = self.quantum_floor {
+            if inst.fuel() <= q {
+                self.sync_from(inst).expect("no more used than was there");
+                self.slice_stopped = true;
+                return true;
+            }
+        }
         if !self.schedule.contended() {
             self.begin_turn(inst);
             return false;
@@ -585,7 +666,7 @@ impl Shared {
         }
         self.charge(units)
     }
-    pub(crate) fn charge_host(&mut self, inst: &mut dyn Instance, bytes: u64) -> Result<(), Stop> {
+    pub fn charge_host(&mut self, inst: &mut dyn Instance, bytes: u64) -> Result<(), Stop> {
         self.charge_call(inst, bytes, 0)
     }
 
@@ -603,13 +684,12 @@ impl Shared {
 
     /// Read a file from the VFS for `dlopen` (`DynamicLinkHost.readFile`), recording VFS reads and
     /// charging `HOST_CALL_FUEL + hostBytesFuel(st.size)` exactly as `wasi-proc-v3.ts` does.
-    #[cfg(feature = "reference")]
-    pub(crate) fn read_dl_file(
+    pub fn read_dl_file(
         &mut self,
         inst: &mut dyn Instance,
         named: &str,
         max_module_size: u64,
-    ) -> Result<Result<Option<Vec<u8>>, alloc::string::String>, Stop> {
+    ) -> Result<Result<Option<Content>, alloc::string::String>, Stop> {
         let path = match self.vfs.resolve(named, true)? {
             Ok(p) => p,
             Err(_) => return Ok(Ok(None)),
@@ -625,13 +705,13 @@ impl Shared {
         }
         self.charge_host(inst, st.size as u64)?;
         if let Some(d) = self.descs.iter().find(|d| d.opens(&path)) {
-            return Ok(Ok(Some(d.data.whole()?)));
+            return Ok(Ok(Some(d.data.clone())));
         }
         if let Some(file) = self.vfs.open_stored(&path)? {
-            return Ok(Ok(Some(file.whole()?)));
+            return Ok(Ok(Some(file)));
         }
         let (overlay, _) = self.vfs.read_overlay(&path);
-        Ok(Ok(Some(overlay.whole()?)))
+        Ok(Ok(Some(overlay)))
     }
     /// `chargeHost(bytes, items)`: a call, the bytes it moves and the list it walks.
     fn charge_call(&mut self, inst: &mut dyn Instance, bytes: u64, items: u64) -> Result<(), Stop> {
@@ -658,6 +738,11 @@ impl Shared {
 
     pub fn sink_output(&self, sink: usize) -> (&[u8], &[u8]) {
         (&self.sinks[sink].stdout, &self.sinks[sink].stderr)
+    }
+    /// Takes stdout/stderr written during the current slice while preserving cumulative totals.
+    pub fn take_sink_delta(&mut self, sink: usize) -> (Vec<u8>, Vec<u8>) {
+        let s = &mut self.sinks[sink];
+        (core::mem::take(&mut s.stdout), core::mem::take(&mut s.stderr))
     }
     /// Whether more was written to one of them than the runtime takes.
     pub fn sink_overflows(&self, sink: usize) -> bool {
@@ -696,9 +781,11 @@ impl Shared {
         self.descs.push(OpenFd::new(FdKind::Stdout, "/dev/stdout", true, true, Vec::new()));
         self.descs.push(OpenFd::new(FdKind::Stderr, "/dev/stderr", true, true, Vec::new()));
         self.descs.push(OpenFd::root());
+        // Every run begins there
+        self.descs.push(OpenFd::new(FdKind::Dir, "/", true, false, Vec::new()));
         self.nets.push(Net::new());
         let files = (0..4).map(|fd| (fd, base + fd as usize)).collect();
-        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes { 0 } else { 4 } }
+        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), cloexec: BTreeSet::new(), cwd: base + 4, umask: FIRST_UMASK, begins: Begins::default(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes { 0 } else { 4 } }
     }
 
     /// `FileLocks.take`: flock's operations on the description `desc`; with 16, whether it could be taken.
@@ -733,8 +820,11 @@ impl Shared {
     }
 
     fn close(&mut self, table: &mut Table, fd: i32) -> u32 {
+        table.cloexec.remove(&fd);
         match table.handles.remove(&fd) {
             Some(id) => {
+                let schedule = &self.schedule;
+                self.nets[table.net].closing(id, false, &|pipe| schedule.state(pipe).0 > 0);
                 let ends = self.nets[table.net].endpoints.get(&id).map(Endpoint::ends).unwrap_or_default();
                 for end in ends {
                     self.schedule.close(table.pid as u32, end);
@@ -747,6 +837,15 @@ impl Shared {
             }
             None => {
                 if let Some(desc) = table.files.remove(&fd) {
+                    let d = &mut self.descs[desc];
+                    if d.dirty && !d.detached && d.kind == FdKind::File {
+                        if let Some((false, sub)) = overlay_slot(&d.path) {
+                            if !self.vfs.drive.mounted {
+                                self.vfs.flushed_paths.insert(sub);
+                            }
+                        }
+                        d.dirty = false;
+                    }
                     self.let_go(table.net, Passed::File(desc), false);
                     ERRNO_SUCCESS
                 } else {
@@ -759,7 +858,10 @@ impl Shared {
     /// One descriptor less for an endpoint or an open file. `kept`: it was on its way, and no process had it.
     fn let_go(&mut self, net: usize, fd: Passed, kept: bool) {
         let (ends, files) = match fd {
-            Passed::Handle(id) => self.nets[net].release(id, kept),
+            Passed::Handle(id) => {
+                let schedule = &self.schedule;
+                self.nets[net].release(id, kept, &|pipe| schedule.state(pipe).0 > 0)
+            }
             Passed::File(desc) => (Vec::new(), Vec::from([desc])),
         };
         for end in ends {
@@ -868,6 +970,38 @@ impl Shared {
         for fd in held {
             self.close(table, fd);
         }
+        // The first job's network is the first
+        if table.pid == 1 && table.net == 0 {
+            self.last = Some(&self.descs[table.cwd]).filter(|dir| !dir.detached && dir.path != "/").map(|dir| dir.path.clone());
+        }
+        self.descs[table.cwd].refs -= 1;
+    }
+
+    /// The process of `table` goes on in the directory at `path`.
+    fn enter(&mut self, table: &mut Table, path: &str, detached: bool) {
+        let dir = OpenFd { detached, ..OpenFd::new(FdKind::Dir, path, true, false, Vec::new()) };
+        if self.descs[table.cwd].refs == 1 {
+            self.descs[table.cwd] = dir;
+        } else {
+            self.descs[table.cwd].refs -= 1;
+            self.descs.push(dir);
+            table.cwd = self.descs.len() - 1;
+        }
+    }
+    /// The same in the directory `found`, if it is one: an errno.
+    fn enters(&mut self, table: &mut Table, found: Result<String, u32>) -> HostResult {
+        let path = match found {
+            Ok(path) => path,
+            Err(errno) => return Ok(errno),
+        };
+        Ok(match self.vfs.shown(&path)?.map(|st| st.kind) {
+            None => ERRNO_NOENT,
+            Some(NodeKind::Dir) => {
+                self.enter(table, &path, false);
+                ERRNO_SUCCESS
+            }
+            Some(_) => ERRNO_NOTDIR,
+        })
     }
 
     /// `table.inherit(pid)`: the slots are copied; every endpoint gains a reference.
@@ -877,31 +1011,11 @@ impl Shared {
             ep.refs += 1;
             *ep.holders.entry(pid).or_default() += 1;
         }
-        for &desc in table.files.values() {
+        for &desc in table.files.values().chain([&table.cwd]) {
             self.descs[desc].refs += 1;
         }
-        Table { files: table.files.clone(), handles: table.handles.clone(), nonblock: BTreeSet::new(), net: table.net, pid, ppid: table.pid, first: table.first }
-    }
-
-    /// Whether a catchable signal is queued for `pid`.
-    pub(crate) fn signalled(&self, pid: i32) -> bool {
-        self.signals.get(&pid).is_some_and(|(_, q)| !q.is_empty())
-    }
-
-    /// Queue `signal` for `pid` if it catches it. Returns true if caught.
-    pub fn queue_signal(&mut self, pid: i32, signal: i32) -> bool {
-        if !(1..=64).contains(&signal) {
-            return false;
-        }
-        let entry = self.signals.entry(pid).or_default();
-        if ((entry.0 >> (signal - 1) as u32) & 1) == 0 {
-            return false;
-        }
-        if !entry.1.contains(&signal) {
-            entry.1.push_back(signal);
-        }
-        self.schedule.interrupt_process(pid as u32);
-        true
+        let begins = self.hands_on(table.pid);
+        Table { files: table.files.clone(), handles: table.handles.clone(), nonblock: BTreeSet::new(), cloexec: table.cloexec.clone(), cwd: table.cwd, umask: table.umask, begins, net: table.net, pid, ppid: table.pid, first: table.first }
     }
 
     /// Copy `parent`'s shared memory mappings to `child` on `fork`.
@@ -911,30 +1025,9 @@ impl Shared {
         }
     }
 
-    /// Copy `parent`'s caught signal mask to `child` on `fork`, with an empty pending queue.
-    pub fn fork_signals(&mut self, parent: i32, child: i32) {
-        let caught = self.signals.get(&parent).map_or(0, |&(mask, _)| mask);
-        if caught != 0 {
-            self.signals.insert(child, (caught, VecDeque::new()));
-        } else {
-            self.signals.remove(&child);
-        }
-    }
-
-    /// Reset caught signal dispositions on `proc_exec` while preserving any queued pending signals.
-    pub fn exec_signals(&mut self, pid: i32) {
-        if let Some((caught, _)) = self.signals.get_mut(&pid) {
-            *caught = 0;
-        }
-    }
-
-    /// Drop per-process shared maps and signal state when a process ends or calls `proc_exec`.
+    /// Drop per-process shared maps when a process ends or calls `proc_exec`.
     pub fn drop_maps(&mut self, pid: i32) {
         self.all_maps.remove(&pid);
-    }
-
-    pub fn drop_signals(&mut self, pid: i32) {
-        self.signals.remove(&pid);
     }
 
     /// Resolve a guest address to a local or shared futex word.
@@ -1288,6 +1381,8 @@ fn list_fuel(count: u64) -> u64 {
 struct Room {
     ptr: i32,
     cap: i32,
+    /// Of the call, `CLOEXEC` among them.
+    flags: i32,
     received: u32,
     /// Some had no room.
     lost: bool,
@@ -1443,7 +1538,7 @@ fn resolve_path(sh: &mut Shared, path: &str, follow: bool) -> Result<Result<Stri
             Ok(at) => at,
             Err(errno) => return Ok(Err(errno)),
         };
-        match sh.vfs.stat(&at)? {
+        match sh.vfs.shown(&at)? {
             None => return Ok(Err(ERRNO_NOENT)),
             Some(st) if st.kind != NodeKind::Dir => return Ok(Err(ERRNO_NOTDIR)),
             Some(_) => {}
@@ -1481,7 +1576,6 @@ pub struct Launch {
     pub args: Vec<String>,
     /// `{ ...defaults, ...env }`, insertion order with later keys overriding.
     pub env: Vec<(String, String)>,
-    pub cwd: String,
 }
 
 fn merge_env(base: &[(String, String)], over: &[(String, String)]) -> Vec<(String, String)> {
@@ -1495,14 +1589,9 @@ fn merge_env(base: &[(String, String)], over: &[(String, String)]) -> Vec<(Strin
     out
 }
 
-/// `{ PWD: cwd, ...env }`: a program that is given no `PWD` has its folder there, and hands it on like one that it was given.
-pub fn env_in(cwd: &str, env: &[(String, String)]) -> Vec<(String, String)> {
-    merge_env(&[(String::from("PWD"), String::from(cwd))], env)
-}
-
-/// `Object.entries(env_in(cwd, env)).sort().map(([k, v]) => `${k}=${v}`)`.
-pub fn env_list(cwd: &str, env: &[(String, String)]) -> Vec<String> {
-    let mut entries = env_in(cwd, env);
+/// `Object.entries(env).sort().map(([k, v]) => `${k}=${v}`)`.
+pub fn env_list(env: &[(String, String)]) -> Vec<String> {
+    let mut entries = env.to_vec();
     entries.sort_by(|a, b| js_cmp(&a.0, &b.0));
     entries.into_iter().map(|(k, v)| alloc::format!("{k}={v}")).collect()
 }
@@ -1511,9 +1600,8 @@ pub fn env_list(cwd: &str, env: &[(String, String)]) -> Vec<String> {
 pub struct Process {
     args: Vec<Vec<u8>>,
     env_bytes: Vec<Vec<u8>>,
-    /// The variables, `PWD` among them, for children that inherit them.
+    /// The variables, for children that inherit them.
     env: Vec<(String, String)>,
-    cwd: String,
     rng_counter: u64,
     last_out: Vec<u8>,
     table: Table,
@@ -1524,22 +1612,880 @@ pub struct Process {
     sent: BTreeMap<u32, u64>,
 }
 
-impl Process {
-    #[cfg(feature = "reference")]
-    pub(crate) fn cwd(&self) -> &str {
-        &self.cwd
+/// First `/tmp` inode allocated in sliced/quantum jobs (matches `TMP_FIRST_INO = 2 ** 30` in `wasi-proc-v3-quantum.ts`).
+pub const TMP_FIRST_INO: i64 = 1 << 30;
+const BLOB_FILE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Computes the exact `chronolog-proc-tmp/v4` CAS node hash matching `writeProcTmp` in `wasi-proc-v3-quantum.ts`.
+/// Returns `Ok(None)` when `/tmp` holds no files, directories, or symlinks (ignoring `"/"`).
+pub fn compute_tmp_root(
+    tmp_next_ino: i64,
+    nodes: &BTreeMap<String, crate::vfs::OverlayNode>,
+) -> Result<Option<[u8; 32]>, &'static str> {
+    use crate::cas::{blob_dag_hash, cas_node_hash, cas_ref};
+    use crate::json::Json;
+    use crate::vfs::NodeKind;
+
+    let mut dirs: Vec<Json> = Vec::new();
+    let mut files: Vec<Json> = Vec::new();
+    let mut symlinks: Vec<Json> = Vec::new();
+    let mut links: Vec<[u8; 32]> = Vec::new();
+
+    for (path, node) in nodes {
+        if path == "/" {
+            continue;
+        }
+        let mtime_str = alloc::format!(
+            "{}",
+            node.mtime_ns.unwrap_or_else(|| (i128::from(node.updated_at_ms) * 1_000_000) as u64)
+        );
+        match node.kind {
+            NodeKind::Dir => {
+                dirs.push(Json::Array(alloc::vec![
+                    Json::Str(path.clone()),
+                    Json::Int(node.ino),
+                    Json::Int(node.mode),
+                    Json::Str(mtime_str),
+                ]));
+            }
+            NodeKind::File => {
+                let bytes = node.bytes.start(u64::MAX).map_err(|_| "tmp_file_read")?;
+                if bytes.len() > BLOB_FILE_MAX_BYTES {
+                    return Err("unsupported_large_tmp_file");
+                }
+                let hash = blob_dag_hash(&bytes);
+                let len = bytes.len() as i64;
+                let mode_json = if node.unset {
+                    if node.program {
+                        Json::Str(String::from("program"))
+                    } else {
+                        Json::Null
+                    }
+                } else {
+                    Json::Int(node.mode)
+                };
+                files.push(Json::Array(alloc::vec![
+                    Json::Str(path.clone()),
+                    Json::Int(node.ino),
+                    Json::Str(cas_ref(&hash)),
+                    Json::Int(len),
+                    Json::Int(len),
+                    mode_json,
+                    Json::Str(mtime_str),
+                ]));
+                links.push(hash);
+            }
+            NodeKind::Symlink => {
+                let target = node.target.as_ref().ok_or("tmp_symlink_missing_target")?;
+                symlinks.push(Json::Array(alloc::vec![
+                    Json::Str(path.clone()),
+                    Json::Int(node.ino),
+                    Json::Str(target.clone()),
+                    Json::Str(mtime_str),
+                ]));
+            }
+            NodeKind::Device => return Err("unsupported_tmp_device"),
+        }
     }
-    #[cfg(feature = "reference")]
-    pub(crate) fn env_var(&self, key: &str) -> Option<&str> {
+
+    if dirs.is_empty() && files.is_empty() && symlinks.is_empty() {
+        return Ok(None);
+    }
+
+    links.sort();
+    links.dedup();
+    let doc = Json::Object(alloc::vec![
+        (String::from("dirs"), Json::Array(dirs)),
+        (String::from("files"), Json::Array(files)),
+        (String::from("format"), Json::Str(String::from("chronolog-proc-tmp/v4"))),
+        (String::from("nextIno"), Json::Int(tmp_next_ino)),
+        (String::from("symlinks"), Json::Array(symlinks)),
+    ]);
+    let bytes = doc.canonical_string().into_bytes();
+    Ok(Some(cas_node_hash(&bytes, &links)))
+}
+
+/// One `/tmp` node supplied by the prover to restore `Vfs::tmp_nodes`, verified against `tmp_root` (`chronolog-proc-tmp/v4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TmpNodeSnapshot {
+    pub path: String,
+    pub kind: u8,
+    pub ino: i64,
+    pub mode: i64,
+    pub mtime_ns: u64,
+    pub unset: bool,
+    pub program: bool,
+    pub bytes: Vec<u8>,
+    pub target: Option<String>,
+}
+
+/// Content blobs and `/tmp` nodes brought by the prover to restore a `HostProcessState`.
+/// Every content blob is verified against its `ContentRef.hash`, and `tmp_nodes` + `tmp_next_ino` against `tmp_root` (`chronolog-proc-tmp/v4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRestoreData {
+    pub blobs: BTreeMap<[u8; 32], Vec<u8>>,
+    pub tmp_next_ino: i64,
+    pub tmp_nodes: Vec<TmpNodeSnapshot>,
+}
+
+impl Default for HostRestoreData {
+    fn default() -> Self {
+        Self {
+            blobs: BTreeMap::new(),
+            tmp_next_ino: TMP_FIRST_INO,
+            tmp_nodes: Vec::new(),
+        }
+    }
+}
+
+impl HostRestoreData {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.blobs.len() as u32).to_le_bytes());
+        for (hash, bytes) in &self.blobs {
+            out.extend_from_slice(hash);
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out.extend_from_slice(&self.tmp_next_ino.to_le_bytes());
+        out.extend_from_slice(&(self.tmp_nodes.len() as u32).to_le_bytes());
+        for node in &self.tmp_nodes {
+            out.extend_from_slice(&(node.path.len() as u32).to_le_bytes());
+            out.extend_from_slice(node.path.as_bytes());
+            out.push(node.kind);
+            out.extend_from_slice(&node.ino.to_le_bytes());
+            out.extend_from_slice(&node.mode.to_le_bytes());
+            out.extend_from_slice(&node.mtime_ns.to_le_bytes());
+            out.push(u8::from(node.unset) | (u8::from(node.program) << 1));
+            out.extend_from_slice(&(node.bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&node.bytes);
+            match &node.target {
+                None => out.push(0),
+                Some(t) => {
+                    out.push(1);
+                    out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+                    out.extend_from_slice(t.as_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode(mut bytes: &[u8]) -> Result<Self, &'static str> {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8], &'static str> {
+            let (h, t) = b.split_at_checked(n).ok_or("host_restore_eof")?;
+            *b = t;
+            Ok(h)
+        }
+        let u32_le = |b: &mut &[u8]| -> Result<u32, &'static str> {
+            Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()))
+        };
+        let u64_le = |b: &mut &[u8]| -> Result<u64, &'static str> {
+            Ok(u64::from_le_bytes(take(b, 8)?.try_into().unwrap()))
+        };
+        let i64_le = |b: &mut &[u8]| -> Result<i64, &'static str> {
+            Ok(i64::from_le_bytes(take(b, 8)?.try_into().unwrap()))
+        };
+        let n_blobs = u32_le(&mut bytes)? as usize;
+        let mut blobs = BTreeMap::new();
+        for _ in 0..n_blobs {
+            let hash: [u8; 32] = take(&mut bytes, 32)?.try_into().unwrap();
+            let len = u32_le(&mut bytes)? as usize;
+            let data = take(&mut bytes, len)?.to_vec();
+            blobs.insert(hash, data);
+        }
+        let tmp_next_ino = i64_le(&mut bytes)?;
+        let n_tmp = u32_le(&mut bytes)? as usize;
+        let mut tmp_nodes = Vec::with_capacity(n_tmp.min(4096));
+        for _ in 0..n_tmp {
+            let plen = u32_le(&mut bytes)? as usize;
+            let path = String::from_utf8(take(&mut bytes, plen)?.to_vec()).map_err(|_| "host_restore_utf8")?;
+            let kind = take(&mut bytes, 1)?[0];
+            let ino = i64_le(&mut bytes)?;
+            let mode = i64_le(&mut bytes)?;
+            let mtime_ns = u64_le(&mut bytes)?;
+            let flags = take(&mut bytes, 1)?[0];
+            if flags & !3 != 0 {
+                return Err("host_restore_flags");
+            }
+            let blen = u32_le(&mut bytes)? as usize;
+            let data = take(&mut bytes, blen)?.to_vec();
+            let target = match take(&mut bytes, 1)?[0] {
+                0 => None,
+                1 => {
+                    let tlen = u32_le(&mut bytes)? as usize;
+                    Some(String::from_utf8(take(&mut bytes, tlen)?.to_vec()).map_err(|_| "host_restore_utf8")?)
+                }
+                _ => return Err("host_restore_tag"),
+            };
+            tmp_nodes.push(TmpNodeSnapshot {
+                path,
+                kind,
+                ino,
+                mode,
+                mtime_ns,
+                unset: flags & 1 != 0,
+                program: flags & 2 != 0,
+                bytes: data,
+                target,
+            });
+        }
+        if !bytes.is_empty() {
+            return Err("host_restore_trailing");
+        }
+        Ok(Self { blobs, tmp_next_ino, tmp_nodes })
+    }
+}
+
+impl Process {
+    /// Captures the content blobs and `/tmp` nodes needed to restore a `snapshot_host_state` checkpoint.
+    pub fn snapshot_restore_data(&self, sh: &Shared) -> HostRestoreData {
+        use crate::cas::blob_dag_hash;
+        use crate::vfs::NodeKind;
+        let mut blobs = BTreeMap::new();
+        for (&fd, &desc_idx) in &self.table.files {
+            if fd < 0 { continue; }
+            let d = &sh.descs[desc_idx];
+            if d.kind == FdKind::File {
+                let bytes = d.data.start(u64::MAX).unwrap_or_default();
+                let hash = blob_dag_hash(&bytes);
+                blobs.entry(hash).or_insert(bytes);
+            }
+        }
+        if let Some(pm) = sh.all_maps.get(&self.table.pid) {
+            for m in pm.maps.values() {
+                if let crate::shared_maps::SharedTarget::File { desc, .. } = m.target {
+                    if let Some(d) = sh.descs.get(desc) {
+                        if d.kind == FdKind::File {
+                            let bytes = d.data.start(u64::MAX).unwrap_or_default();
+                            let hash = blob_dag_hash(&bytes);
+                            blobs.entry(hash).or_insert(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        for node in sh.vfs.mnt_overlay.values() {
+            if node.kind == NodeKind::File {
+                let bytes = node.bytes.start(u64::MAX).unwrap_or_default();
+                let hash = blob_dag_hash(&bytes);
+                blobs.entry(hash).or_insert(bytes);
+            }
+        }
+        let mut tmp_nodes = Vec::new();
+        for (path, node) in &sh.vfs.tmp_nodes {
+            if path == "/" {
+                continue;
+            }
+            let bytes = if node.kind == NodeKind::File {
+                node.bytes.start(u64::MAX).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            tmp_nodes.push(TmpNodeSnapshot {
+                path: path.clone(),
+                kind: node.kind as u8,
+                ino: node.ino,
+                mode: node.mode,
+                mtime_ns: node.mtime_ns.unwrap_or_else(|| (i128::from(node.updated_at_ms) * 1_000_000) as u64),
+                unset: node.unset,
+                program: node.program,
+                bytes,
+                target: node.target.clone(),
+            });
+        }
+        HostRestoreData {
+            blobs,
+            tmp_next_ino: sh.vfs.tmp_next_ino.unwrap_or(TMP_FIRST_INO),
+            tmp_nodes,
+        }
+    }
+
+    /// A long-running job gives a new descriptor the lowest free number, as the runtime does: it counts none up.
+    pub(crate) fn takes_lowest_free(&mut self) {
+        self.table.first = 0;
+    }
+
+    /// Restores this process's host-side state from a canonical `HostProcessState` and verified `HostRestoreData`.
+    /// Refuses any unsupported field by name; verifies every content blob against its `ContentRef.hash`
+    /// and `/tmp` against its `chronolog-proc-tmp/v4` `tmp_root`.
+    pub fn restore_host_state(
+        &mut self,
+        sh: &mut Shared,
+        state: &crate::state_format::HostProcessState,
+        data: &HostRestoreData,
+    ) -> Result<(), &'static str> {
+        use crate::cas::blob_dag_hash;
+        use crate::state_format::BuiltinFd;
+        use crate::vfs::{NodeKind, OverlayNode};
+
+        if state.terminal.is_some() {
+            return Err("unsupported_terminal_state");
+        }
+        if !state.locks.is_empty() {
+            return Err("unsupported_locks_state");
+        }
+        if state.poll_since.is_some() {
+            return Err("unsupported_poll_since_state");
+        }
+        if state.cwd_name.is_some() {
+            return Err("unsupported_cwd_name_state");
+        }
+        sh.vfs.flushed_paths = state.flushed_paths.iter().cloned().collect();
+
+        // 1. Verify and restore /tmp nodes against exact `chronolog-proc-tmp/v4` tmp_root
+        sh.vfs.tmp_nodes.clear();
+        sh.vfs.tmp_nodes.insert(
+            String::from("/"),
+            OverlayNode {
+                kind: NodeKind::Dir,
+                ino: 2,
+                mode: 0o777,
+                bytes: Content::default(),
+                base: false,
+                target: None,
+                updated_at_ms: sh.time_ms,
+                mtime_ns: None,
+                unset: false,
+                program: false,
+                phase: None,
+            },
+        );
+        sh.vfs.tmp_next_ino = Some(data.tmp_next_ino);
+        let mut prev_path: Option<&str> = None;
+        for node in &data.tmp_nodes {
+            if node.path == "/" {
+                return Err("tmp_root_invalid_entry");
+            }
+            if prev_path.is_some_and(|p| p >= node.path.as_str()) {
+                return Err("tmp_nodes_unsorted");
+            }
+            prev_path = Some(&node.path);
+            let kind = match node.kind {
+                0 => NodeKind::File,
+                1 => NodeKind::Dir,
+                2 => NodeKind::Symlink,
+                _ => return Err("tmp_node_kind"),
+            };
+            sh.vfs.tmp_nodes.insert(
+                node.path.clone(),
+                OverlayNode {
+                    kind,
+                    ino: node.ino,
+                    mode: node.mode,
+                    bytes: Content::from(node.bytes.clone()),
+                    base: false,
+                    target: node.target.clone(),
+                    updated_at_ms: sh.time_ms,
+                    mtime_ns: Some(node.mtime_ns),
+                    unset: node.unset,
+                    program: node.program,
+                    phase: None,
+                },
+            );
+        }
+        let computed_tmp_root = compute_tmp_root(data.tmp_next_ino, &sh.vfs.tmp_nodes)?;
+        if computed_tmp_root != state.tmp_root {
+            return Err("tmp_root_mismatch");
+        }
+
+        // 2. Verify and restore /mnt overlay files, dirs, symlinks, modes, times, and deletes
+        let fetch_blob = |cref: &crate::state_format::ContentRef| -> Result<Vec<u8>, &'static str> {
+            if cref.paged {
+                return Err("unsupported_paged_content_ref");
+            }
+            let bytes = data.blobs.get(&cref.hash).ok_or("missing_content_blob")?;
+            if bytes.len() as u64 != cref.size || blob_dag_hash(bytes) != cref.hash {
+                return Err("content_blob_hash_mismatch");
+            }
+            Ok(bytes.clone())
+        };
+        sh.vfs.mnt_overlay.clear();
+        sh.vfs.mnt_deleted.clear();
+        sh.vfs.modes.clear();
+        sh.vfs.times.clear();
+        for (p, m) in &state.modes {
+            sh.vfs.modes.insert(p.clone(), i64::from(*m));
+        }
+        for (p, t) in &state.times {
+            sh.vfs.times.insert(p.clone(), *t);
+        }
+        match state.changed_ns {
+            Some(ns) => {
+                sh.vfs.shown_ns = ns;
+                sh.vfs.changed = true;
+            }
+            None => {
+                sh.vfs.changed = false;
+            }
+        }
+        let mut next_ino = 1000i64;
+        for (path, cref) in &state.overlay_files {
+            let bytes = fetch_blob(cref)?;
+            let mode = sh.vfs.modes.get(path).copied();
+            let mtime_ns = sh.vfs.times.get(path).copied();
+            sh.vfs.mnt_overlay.insert(
+                path.clone(),
+                OverlayNode {
+                    kind: NodeKind::File,
+                    ino: next_ino,
+                    mode: mode.unwrap_or(if cref.program { 0o755 } else { 0o644 }),
+                    bytes: Content::from(bytes),
+                    base: false,
+                    target: None,
+                    updated_at_ms: sh.time_ms,
+                    mtime_ns,
+                    unset: mode.is_none(),
+                    program: cref.program,
+                    phase: Some(0),
+                },
+            );
+            next_ino += 1;
+        }
+        for path in &state.overlay_dirs {
+            let mode = sh.vfs.modes.get(path).copied().unwrap_or(0o755);
+            let mtime_ns = sh.vfs.times.get(path).copied();
+            sh.vfs.mnt_overlay.insert(
+                path.clone(),
+                OverlayNode {
+                    kind: NodeKind::Dir,
+                    ino: next_ino,
+                    mode,
+                    bytes: Content::from(Vec::new()),
+                    base: false,
+                    target: None,
+                    updated_at_ms: sh.time_ms,
+                    mtime_ns,
+                    unset: false,
+                    program: false,
+                    phase: Some(0),
+                },
+            );
+            next_ino += 1;
+        }
+        for (path, target) in &state.symlinks {
+            let mtime_ns = sh.vfs.times.get(path).copied();
+            sh.vfs.mnt_overlay.insert(
+                path.clone(),
+                OverlayNode {
+                    kind: NodeKind::Symlink,
+                    ino: next_ino,
+                    mode: 0o777,
+                    bytes: Content::from(Vec::new()),
+                    base: false,
+                    target: Some(target.clone()),
+                    updated_at_ms: sh.time_ms,
+                    mtime_ns,
+                    unset: false,
+                    program: false,
+                    phase: Some(0),
+                },
+            );
+            next_ino += 1;
+        }
+        for path in &state.deleted_paths {
+            sh.vfs.mnt_deleted.insert(path.clone());
+        }
+
+        // 3. Streams, counters, cwd, umask, nonblock, cloexec
+        sh.wrote_before(self.sink, state.written);
+        self.rng_counter = state.rng_counter;
+        self.next_fd = if state.next_fd == 0 { 4 } else { state.next_fd as i32 };
+        // A saved state is a long-running job's
+        self.takes_lowest_free();
+        self.table.umask = state.umask as i32;
+        self.table.nonblock = state.nonblock.iter().map(|&f| f as i32).collect();
+        if state.stdin_nonblock {
+            self.table.nonblock.insert(0);
+        }
+        self.table.cloexec = state.cloexec.iter().map(|&f| f as i32).collect();
+        if let Some(cwd_desc) = sh.descs.get_mut(self.table.cwd) {
+            match &state.cwd {
+                Some(path) => {
+                    cwd_desc.path = path.clone();
+                    cwd_desc.detached = false;
+                }
+                None => {
+                    cwd_desc.detached = true;
+                }
+            }
+        }
+
+        // 4. Open file descriptors and aliases
+        // When `state.open_fds` has no builtin 0..=3 entries (plain non-ext snapshot), keep fresh stdio/preopen 0..=3
+        // with `state.unread` on stdin, and add any extra `fd > 3` or negative backing fds.
+        let has_builtins = state.open_fds.iter().any(|f| f.fd >= 0 && f.fd <= 3);
+        let mut fd_to_desc: BTreeMap<i32, usize> = BTreeMap::new();
+        if has_builtins {
+            self.table.files.clear();
+        } else {
+            // Update fd 0 with unread stdin and keep 0..=3, clearing any higher fds
+            self.table.files.retain(|&fd, _| (0..=3).contains(&fd));
+            if let Some(&stdin_idx) = self.table.files.get(&0) {
+                sh.descs[stdin_idx].data = Content::from(state.unread.clone());
+                sh.descs[stdin_idx].offset = 0;
+            }
+            for (&fd, &desc_idx) in &self.table.files {
+                fd_to_desc.insert(fd, desc_idx);
+            }
+        }
+        for f in &state.open_fds {
+            let (kind, bytes) = match f.builtin {
+                BuiltinFd::Stdin => (FdKind::Stdin, state.unread.clone()),
+                BuiltinFd::Stdout => (FdKind::Stdout, Vec::new()),
+                BuiltinFd::Stderr => (FdKind::Stderr, Vec::new()),
+                BuiltinFd::Preopen => (FdKind::Preopen, Vec::new()),
+                BuiltinFd::Chronolog => (FdKind::Chronolog, Vec::new()),
+                BuiltinFd::Device => (FdKind::Device, Vec::new()),
+                BuiltinFd::None if f.directory => (FdKind::Dir, Vec::new()),
+                BuiltinFd::None => {
+                    if let Some(prior_fd) = f.content_of {
+                        let &prior_idx = fd_to_desc.get(&prior_fd).ok_or("invalid_content_of_fd")?;
+                        let b = sh.descs[prior_idx].data.start(u64::MAX).map_err(|_| "content_of_read")?;
+                        (FdKind::File, b)
+                    } else if let Some(cref) = f.content.as_ref() {
+                        (FdKind::File, fetch_blob(cref)?)
+                    } else if f.path.starts_with("/pkg/") {
+                        // Read-only package files are stored in-place (`inPlace: true` in TS): reopen from packages.
+                        let c = sh.vfs.open_stored(&f.path).map_err(|_| "missing_pkg_open_fd")?.ok_or("missing_pkg_open_fd")?;
+                        let b = c.start(u64::MAX).map_err(|_| "pkg_open_fd_read")?;
+                        (FdKind::File, b)
+                    } else {
+                        return Err("missing_open_fd_content");
+                    }
+                }
+            };
+            let desc_idx = sh.descs.len();
+            sh.descs.push(OpenFd {
+                refs: 1,
+                kind,
+                path: f.path.clone(),
+                writable: f.writable,
+                write_only: f.write_only,
+                append: f.append,
+                offset: if f.builtin == BuiltinFd::Stdin { 0 } else { f.offset as i64 },
+                data: Content::from(bytes),
+                base: !f.dirty && kind == FdKind::File,
+                dirty: f.dirty,
+                package_dir: None,
+                file: desc_idx,
+                detached: f.detached,
+                request: Vec::new(),
+            });
+            if f.fd >= 0 {
+                self.table.files.insert(f.fd, desc_idx);
+            }
+            fd_to_desc.insert(f.fd, desc_idx);
+        }
+        for &(alias_fd, target_fd) in &state.aliases {
+            let &desc_idx = fd_to_desc.get(&(target_fd as i32)).ok_or("invalid_fd_alias")?;
+            sh.descs[desc_idx].refs += 1;
+            self.table.files.insert(alias_fd as i32, desc_idx);
+        }
+
+        // 5. Signals
+        match &state.signals {
+            Some(sigs) => {
+                sh.signals.insert(self.table.pid, Signals::from_state(sigs));
+            }
+            None => {
+                sh.signals.remove(&self.table.pid);
+            }
+        }
+
+        // 6. Shared memory mappings — resolve every `m.shared_fd` through `fd_to_desc` (never raw old internal indices)
+        if state.mappings.is_empty() {
+            sh.all_maps.remove(&self.table.pid);
+        } else {
+            let mut pm = ProcessMaps::default();
+            for m in &state.mappings {
+                let &desc = fd_to_desc.get(&m.shared_fd).ok_or("invalid_mapping_shared_fd")?;
+                pm.maps.insert(
+                    m.addr,
+                    SharedMap {
+                        addr: m.addr,
+                        len: m.len,
+                        prot: m.prot,
+                        offset: m.offset,
+                        target: SharedTarget::File { desc, file_id: desc },
+                        writable: (m.prot & 2) != 0,
+                        region: m.region,
+                        behind: m.behind,
+                    },
+                );
+            }
+            sh.all_maps.insert(self.table.pid, pm);
+        }
+
+        Ok(())
+    }
+
+    /// Snapshots this process's host-side state into canonical `HostProcessState` for slice checkpoints.
+    /// Refuses with a named error if any live state cannot be represented faithfully in the format.
+    pub fn snapshot_host_state(
+        &self,
+        sh: &Shared,
+        link: Option<crate::state_format::LinkState>,
+    ) -> Result<crate::state_format::HostProcessState, &'static str> {
+        use crate::cas::blob_dag_hash;
+        use crate::state_format::{BuiltinFd, ContentRef, HostProcessState, OpenFdState, SharedMapState};
+        use crate::vfs::NodeKind;
+
+        // Refuse any live state that the binary format cannot represent faithfully
+        if !sh.vfs.moves.is_empty() {
+            return Err("unsupported_drive_moves");
+        }
+        if !sh.vfs.sealed.is_empty() {
+            return Err("unsupported_sealed_phases");
+        }
+        if sh.vfs.nix_nodes.keys().any(|k| k != "/") {
+            return Err("unsupported_nix_nodes");
+        }
+        if !sh.anon_buffers.is_empty() {
+            return Err("unsupported_anon_shared_maps");
+        }
+        if !self.sent.is_empty() {
+            return Err("unsupported_pending_pipe_write");
+        }
+        if !self.table.handles.is_empty() {
+            return Err("unsupported_ext_handles");
+        }
+
+        let content_ref = |c: &crate::content::Content, program: bool| -> Result<ContentRef, &'static str> {
+            let bytes = c.start(u64::MAX).map_err(|_| "content_read_failed")?;
+            if bytes.len() > BLOB_FILE_MAX_BYTES {
+                return Err("unsupported_paged_file_in_slice_state");
+            }
+            let hash = blob_dag_hash(&bytes);
+            Ok(ContentRef {
+                hash,
+                size: bytes.len() as u64,
+                stored: bytes.len() as u64,
+                paged: false,
+                program,
+            })
+        };
+
+        let cwd = self.cwd(sh).map(String::from);
+        let signals = sh.signals.get(&self.table.pid).map(|s| s.to_state());
+        let has_maps = sh.all_maps.get(&self.table.pid).is_some_and(|pm| !pm.maps.is_empty());
+        let stdin_nonblock = self.table.nonblock.contains(&0);
+        let nonblock: Vec<u32> = self.table.nonblock.iter().filter(|&&f| f >= 0).map(|&f| f as u32).collect();
+        let cloexec: Vec<u32> = self.table.cloexec.iter().filter(|&&f| f >= 0).map(|&f| f as u32).collect();
+
+        // Check whether any default 0..=3 descriptor was altered/closed/aliased or any ext feature was used
+        let standard_stdio = (0..=3i32).all(|fd| {
+            self.table.files.get(&fd).is_some_and(|&i| match fd {
+                0 => sh.descs[i].kind == FdKind::Stdin,
+                1 => sh.descs[i].kind == FdKind::Stdout,
+                2 => sh.descs[i].kind == FdKind::Stderr,
+                3 => sh.descs[i].kind == FdKind::Preopen,
+                _ => false,
+            })
+        });
+        let has_aliases = {
+            let mut seen = alloc::collections::BTreeSet::new();
+            self.table.files.values().any(|&idx| !seen.insert(idx))
+        };
+        let ext_used = sh.posix_processes
+            || !standard_stdio
+            || has_aliases
+            || !nonblock.is_empty()
+            || !cloexec.is_empty()
+            || cwd.as_deref() != Some("/")
+            || self.table.umask != 0o022
+            || signals.is_some()
+            || has_maps;
+
+        let mut open_fds = Vec::new();
+        let mut seen_desc: BTreeMap<usize, i32> = BTreeMap::new();
+        let mut aliases = Vec::new();
+        let push_desc = |fd_num: i32,
+                         desc_idx: usize,
+                         open_fds: &mut Vec<OpenFdState>,
+                         seen_desc: &mut BTreeMap<usize, i32>|
+         -> Result<(), &'static str> {
+            let d = &sh.descs[desc_idx];
+            if !d.request.is_empty() {
+                return Err("unsupported_chronolog_request");
+            }
+            if d.package_dir.is_some() {
+                return Err("unsupported_package_dir_fd");
+            }
+            seen_desc.insert(desc_idx, fd_num);
+            let builtin = match d.kind {
+                FdKind::Stdin => BuiltinFd::Stdin,
+                FdKind::Stdout => BuiltinFd::Stdout,
+                FdKind::Stderr => BuiltinFd::Stderr,
+                FdKind::Preopen => BuiltinFd::Preopen,
+                FdKind::Chronolog => BuiltinFd::Chronolog,
+                FdKind::Device => BuiltinFd::Device,
+                FdKind::File | FdKind::Dir => BuiltinFd::None,
+            };
+            let is_dir = d.kind == FdKind::Dir;
+            // Read-only `/pkg/...` files are saved in-place (`inPlace: true` in TS), with `content: None`.
+            let in_place = d.kind == FdKind::File && d.path.starts_with("/pkg/");
+            let content = if d.kind == FdKind::File && !in_place {
+                Some(content_ref(&d.data, false)?)
+            } else {
+                None
+            };
+            open_fds.push(OpenFdState {
+                fd: fd_num,
+                builtin,
+                path: d.path.clone(),
+                name: None,
+                read_only: false,
+                writable: d.writable,
+                write_only: d.write_only,
+                append: d.append,
+                dirty: d.dirty,
+                directory: is_dir,
+                detached: d.detached,
+                offset: d.offset.max(0) as u64,
+                content,
+                content_of: None,
+            });
+            Ok(())
+        };
+
+        for (&fd, &desc_idx) in &self.table.files {
+            if fd < 0 {
+                continue;
+            }
+            if !ext_used && fd <= 3 {
+                continue;
+            }
+            if let Some(&first_fd) = seen_desc.get(&desc_idx) {
+                aliases.push((fd as u32, first_fd as u32));
+                continue;
+            }
+            push_desc(fd, desc_idx, &mut open_fds, &mut seen_desc)?;
+        }
+
+        // Snapshot shared memory mappings via `seen_desc`, adding negative backing fds for closed-after-mmap files
+        let mut mappings = Vec::new();
+        if let Some(pm) = sh.all_maps.get(&self.table.pid) {
+            for m in pm.maps.values() {
+                let shared_fd = match m.target {
+                    crate::shared_maps::SharedTarget::Anon(_) => return Err("unsupported_anon_shared_maps"),
+                    crate::shared_maps::SharedTarget::File { desc, .. } => {
+                        if let Some(&existing) = seen_desc.get(&desc) {
+                            existing
+                        } else {
+                            let neg_fd = -1 - open_fds.len() as i32;
+                            push_desc(neg_fd, desc, &mut open_fds, &mut seen_desc)?;
+                            neg_fd
+                        }
+                    }
+                };
+                mappings.push(SharedMapState {
+                    addr: m.addr,
+                    len: m.len,
+                    prot: m.prot,
+                    offset: m.offset,
+                    shared_fd,
+                    region: m.region,
+                    behind: m.behind,
+                });
+            }
+        }
+        // Keep open_fds sorted by fd ascending (matching TS `encodeCheckpointProcessState`)
+        open_fds.sort_by_key(|f| f.fd);
+
+        let mut overlay_files = Vec::new();
+        let mut overlay_dirs = Vec::new();
+        let mut symlinks = Vec::new();
+        for (path, node) in &sh.vfs.mnt_overlay {
+            match node.kind {
+                NodeKind::File => overlay_files.push((path.clone(), content_ref(&node.bytes, node.program)?)),
+                NodeKind::Dir => overlay_dirs.push(path.clone()),
+                NodeKind::Symlink => {
+                    if let Some(target) = &node.target {
+                        symlinks.push((path.clone(), target.clone()));
+                    }
+                }
+                NodeKind::Device => return Err("unsupported_mnt_device"),
+            }
+        }
+        let deleted_paths: Vec<String> = sh.vfs.mnt_deleted.iter().cloned().collect();
+        let tmp_root = compute_tmp_root(sh.vfs.tmp_next_ino.unwrap_or(TMP_FIRST_INO), &sh.vfs.tmp_nodes)?;
+
+        let mut modes_map: BTreeMap<String, u32> = sh
+            .vfs
+            .modes
+            .iter()
+            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p))
+            .map(|(p, &m)| (p.clone(), m as u32))
+            .collect();
+        for (p, node) in &sh.vfs.mnt_overlay {
+            if !node.unset && node.kind == NodeKind::File {
+                modes_map.insert(p.clone(), node.mode as u32);
+            }
+        }
+        let modes: Vec<(String, u32)> = modes_map.into_iter().collect();
+        let times: Vec<(String, u64)> = sh
+            .vfs
+            .times
+            .iter()
+            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p))
+            .map(|(p, &t)| (p.clone(), t))
+            .collect();
+        let flushed_paths: Vec<String> = sh.vfs.flushed_paths.iter().cloned().collect();
+        let changed_ns = sh.vfs.changed.then_some(sh.vfs.shown_ns);
+
+        // A table that gives the lowest free number counts none up
+        let next_fd = if self.table.first == 0 || open_fds.is_empty() && !ext_used {
+            0
+        } else {
+            self.next_fd.max(0) as u32
+        };
+
+        Ok(HostProcessState {
+            unread: self.unread(sh).to_vec(),
+            written: sh.written(self.sink),
+            stdin_nonblock,
+            terminal: None,
+            link,
+            cwd,
+            cwd_name: None,
+            umask: self.table.umask as u32,
+            next_fd,
+            aliases,
+            nonblock,
+            cloexec,
+            open_fds,
+            overlay_files,
+            deleted_paths,
+            overlay_dirs,
+            flushed_paths,
+            modes,
+            times,
+            symlinks,
+            tmp_root,
+            locks: Vec::new(),
+            changed_ns,
+            rng_counter: self.rng_counter,
+            poll_since: None,
+            signals,
+            mappings,
+        })
+    }
+
+    /// The path of its directory, if that was not removed.
+    pub fn cwd<'a>(&self, sh: &'a Shared) -> Option<&'a str> {
+        let dir = &sh.descs[self.table.cwd];
+        (!dir.detached).then_some(&*dir.path)
+    }
+    pub fn env_var(&self, key: &str) -> Option<&str> {
         self.env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
     pub fn build(launch: Launch, table: Table, sink: usize, depth: u32) -> Process {
         Process {
             args: launch.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
-            env_bytes: env_list(&launch.cwd, &launch.env).into_iter().map(String::into_bytes).collect(),
-            env: env_in(&launch.cwd, &launch.env),
-            cwd: launch.cwd,
+            env_bytes: env_list(&launch.env).into_iter().map(String::into_bytes).collect(),
+            env: launch.env,
             rng_counter: 0,
             last_out: Vec::new(),
             table,
@@ -1557,7 +2503,6 @@ impl Process {
             args: self.args.clone(),
             env_bytes: self.env_bytes.clone(),
             env: self.env.clone(),
-            cwd: self.cwd.clone(),
             rng_counter: 0,
             last_out: self.last_out.clone(),
             table,
@@ -1580,6 +2525,16 @@ impl Process {
     pub fn pid(&self) -> i32 {
         self.table.pid
     }
+    #[doc(hidden)]
+    pub fn insert_fd_for_test(&mut self, fd: i32, desc: usize) {
+        self.table.files.insert(fd, desc);
+    }
+
+    #[doc(hidden)]
+    pub fn get_fd_for_test(&self, fd: i32) -> Option<usize> {
+        self.table.files.get(&fd).copied()
+    }
+
     pub fn table_mut(&mut self) -> &mut Table {
         &mut self.table
     }
@@ -1597,6 +2552,21 @@ impl Process {
             Some((Content::Held(bytes), at)) => bytes.get(crate::fit(at.max(0) as u64)..).unwrap_or(&[]),
             // Of a job in slices neither is so
             _ => unreachable!("input that isn't held"),
+        }
+    }
+
+    /// Appends newly arrived bytes to stdin (fd 0) when resuming a slice with additional input.
+    pub fn append_stdin(&self, sh: &mut Shared, more: &[u8]) {
+        if more.is_empty() {
+            return;
+        }
+        if let Some(&idx) = self.table.files.get(&0) {
+            let desc = &mut sh.descs[idx];
+            if let Content::Held(bytes) = &desc.data {
+                let mut next = bytes.as_ref().to_vec();
+                next.extend_from_slice(more);
+                desc.data = Content::from(next);
+            }
         }
     }
 
@@ -1628,12 +2598,19 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn resolve_rel(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32, follow: bool, follow_slash: bool) -> Result<Result<(String, bool), u32>, Stop> {
         let base = match self.entry(sh, dir_fd) {
-            _ if self.is_root(sh, dir_fd) => "/",
-            Some(dir) if dir.kind == FdKind::Dir => &dir.path,
+            _ if dir_fd == AT_FDCWD => Some(self.table.cwd),
+            _ if self.is_root(sh, dir_fd) => None,
+            Some(dir) if dir.kind == FdKind::Dir => Some(self.table.files[&dir_fd]),
             _ => return Ok(Err(ERRNO_INVAL)),
         };
         let rel = read_str(mem, ptr, len)?;
-        if rel.is_empty() {
+        Self::resolve_from(sh, base, rel, follow, follow_slash)
+    }
+
+    /// The same for the path `rel` that counts from the directory `base`, or from the root.
+    fn resolve_from(sh: &mut Shared, base: Option<usize>, rel: String, follow: bool, follow_slash: bool) -> Result<Result<(String, bool), u32>, Stop> {
+        let (base, removed) = base.map_or(("/", false), |i| (&*sh.descs[i].path, sh.descs[i].detached));
+        if rel.is_empty() || removed && !rel.starts_with('/') {
             return Ok(Err(ERRNO_NOENT));
         }
         let slash = vfs::names_directory(&rel);
@@ -1654,11 +2631,15 @@ impl Process {
     /// `resolveRel` for a call that looks at what is there: a directory's name names no file.
     #[allow(clippy::too_many_arguments)]
     fn resolve_there(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32, follow: bool, follow_slash: bool) -> Result<Result<String, u32>, Stop> {
-        let (full, slash) = match self.resolve_rel(sh, mem, dir_fd, ptr, len, follow, follow_slash)? {
+        let found = self.resolve_rel(sh, mem, dir_fd, ptr, len, follow, follow_slash)?;
+        Self::there(sh, found)
+    }
+    fn there(sh: &mut Shared, found: Result<(String, bool), u32>) -> Result<Result<String, u32>, Stop> {
+        let (full, slash) = match found {
             Ok(found) => found,
             Err(errno) => return Ok(Err(errno)),
         };
-        if slash && sh.vfs.stat(&full)?.is_some_and(|st| st.kind != NodeKind::Dir) {
+        if slash && sh.vfs.shown(&full)?.is_some_and(|st| st.kind != NodeKind::Dir) {
             return Ok(Err(ERRNO_NOTDIR));
         }
         Ok(Ok(full))
@@ -1701,6 +2682,37 @@ impl Process {
         }
         sh.unlock_path(self.table.net, path);
     }
+    /// The directory at `path` is removed or replaced: nothing is found from it any more.
+    fn detach_directory(sh: &mut Shared, path: &str) {
+        for d in sh.descs.iter_mut().filter(|d| d.refs > 0 && d.kind == FdKind::Dir && d.path == path) {
+            d.detached = true;
+        }
+    }
+    /// What is known of the directory or device that the description `i` is of.
+    fn stat_open(sh: &mut Shared, i: usize) -> Result<Option<Stat>, Stop> {
+        if sh.descs[i].detached {
+            return Ok(Some(Stat { kind: NodeKind::Dir, ino: 10, size: 0, mode: 0o755, updated_at_ms: 0, mtime_ns: None, target: None, read_only: false, committed: false }));
+        }
+        let path = sh.descs[i].path.clone();
+        sh.vfs.shown(&path)
+    }
+
+    /// `fd` is new: whether a program that takes this one's place gets it.
+    fn made(&mut self, fd: i32, flags: i32) {
+        if flags & CLOEXEC != 0 {
+            self.table.cloexec.insert(fd);
+        }
+    }
+    /// The process that runs ends by `signal`, if there is one, in place of the answer of its call.
+    fn unless(sh: &mut Shared, inst: &mut dyn Instance, signal: Option<i32>) -> HostResult {
+        match signal {
+            None => Ok(ERRNO_SUCCESS),
+            Some(signal) => {
+                sh.sync_from(inst)?;
+                turn(Turn::KillSelf(signal))
+            }
+        }
+    }
 
     /// Change the content of the file and of all who have it open: `keep` bytes of it stay at most.
     fn mutate_file(sh: &mut Shared, index: usize, keep: u64, f: impl FnOnce(&mut Vec<u8>)) -> Result<(), Stop> {
@@ -1719,13 +2731,20 @@ impl Process {
                 }
             }
         }
+        let is_mnt = matches!(overlay_slot(&path), Some((false, _)));
         let d = &mut sh.descs[index];
         f(d.data.to_change(keep)?);
         d.base = false;
+        if is_mnt {
+            d.dirty = true;
+        }
         let data = d.data.clone();
         for i in sharers {
             sh.descs[i].data = data.clone();
             sh.descs[i].base = false;
+            if is_mnt {
+                sh.descs[i].dirty = true;
+            }
         }
         Ok(())
     }
@@ -1790,6 +2809,10 @@ impl Process {
             return unsupported("source that is read outside of a call");
         }
         let answer = self.answer(sh, sp, inst, module, field, args);
+        if sh.vfs.log.uncounted() {
+            let used = sh.used() + sh.left().saturating_sub(inst.fuel().max(0) as u64);
+            sh.vfs.log.count(used);
+        }
         // The runtime charges for each directory of `/src` as it reads it, and where the fuel ends there it has read no more
         let units: u64 = owed(sh).into_iter().map(|bytes| host_fuel(bytes, 0)).sum();
         if units > 0 {
@@ -1954,7 +2977,7 @@ impl Process {
                     set_u64(mem, p + 32, size)?;
                     return Ok(ERRNO_SUCCESS);
                 }
-                let Some(st) = sh.vfs.shown(&path)? else { return Ok(vfs::ERRNO_NOENT) };
+                let Some(st) = Self::stat_open(sh, i)? else { return Ok(vfs::ERRNO_NOENT) };
                 write_filestat(inst.memory(), p, &st)?;
                 Ok(ERRNO_SUCCESS)
             }
@@ -1975,9 +2998,9 @@ impl Process {
                 self.fd_read(sh, inst, s(0), u(1), u(2), u(3), None)
             }
             ("wasi_snapshot_preview1", "fd_pread") => {
-                let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File || sh.descs[i].write_only {
-                    return Ok(ERRNO_BADF);
+                let refused = self.position_errno(sh, s(0), false);
+                if refused != ERRNO_SUCCESS {
+                    return Ok(refused);
                 }
                 let offset = big(3);
                 if offset < 0 || offset > crate::json::MAX_SAFE_INTEGER {
@@ -1992,9 +3015,9 @@ impl Process {
                 self.fd_write(sh, inst, s(0), u(1), u(2), u(3), None)
             }
             ("wasi_snapshot_preview1", "fd_pwrite") => {
-                let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File || !sh.descs[i].writable {
-                    return Ok(ERRNO_BADF);
+                let refused = self.position_errno(sh, s(0), true);
+                if refused != ERRNO_SUCCESS {
+                    return Ok(refused);
                 }
                 let offset = big(3);
                 if offset < 0 || offset > crate::json::MAX_SAFE_INTEGER {
@@ -2139,7 +3162,7 @@ impl Process {
                             set_u64(mem, p + 32, size)?;
                             return Ok(ERRNO_SUCCESS);
                         }
-                        let Some(st) = sh.vfs.stat(&path)? else { return Ok(vfs::ERRNO_NOENT) };
+                        let Some(st) = Self::stat_open(sh, i)? else { return Ok(vfs::ERRNO_NOENT) };
                         write_filestat(inst.memory(), p, &st)?;
                         return Ok(ERRNO_SUCCESS);
                     }
@@ -2166,9 +3189,15 @@ impl Process {
                 match field {
                     "path_create_directory" => {
                         sh.sync_vfs_clock();
-                        sh.vfs.mkdir(&full, 0o755)
+                        sh.vfs.mkdir(&full, i64::from(0o777 & !self.table.umask))
                     }
-                    "path_remove_directory" => sh.vfs.unlink(&full, true),
+                    "path_remove_directory" => {
+                        let rc = sh.vfs.unlink(&full, true)?;
+                        if rc == vfs::ERRNO_SUCCESS {
+                            Self::detach_directory(sh, &full);
+                        }
+                        Ok(rc)
+                    }
                     _ => {
                         let rc = sh.vfs.unlink(&full, false)?;
                         if rc == vfs::ERRNO_SUCCESS {
@@ -2202,6 +3231,7 @@ impl Process {
                 let rc = sh.vfs.rename(&from, &to)?;
                 if rc == vfs::ERRNO_SUCCESS && from != to {
                     self.detach(sh, &to);
+                    Self::detach_directory(sh, &to);
                     // What is open of what moved goes with it
                     for ep in sh.nets[self.table.net].endpoints.values_mut() {
                         if let Some(next) = ep.fifo.as_deref().and_then(|at| vfs::moved_path(at, &from, &to)) {
@@ -2429,6 +3459,9 @@ impl Process {
             }
             ("wasi_ext", "pipe") => {
                 sh.charge_host(inst, 0)?;
+                if s(1) & !CLOEXEC != 0 {
+                    return Ok(ERRNO_INVAL);
+                }
                 if !valid(inst.memory(), s(0), 8) {
                     return Ok(ERRNO_FAULT);
                 }
@@ -2443,6 +3476,8 @@ impl Process {
                 let writer = sh.nets[net].create_pipe_end((pipe, PipeSide::Write));
                 sh.hold(&mut self.table, r, reader);
                 sh.hold(&mut self.table, w, writer);
+                self.made(r, s(1));
+                self.made(w, s(1));
                 let mem = inst.memory();
                 set_u32(mem, u64::from(u(0)), r as u32)?;
                 set_u32(mem, u64::from(u(0)) + 4, w as u32)?;
@@ -2450,12 +3485,23 @@ impl Process {
             }
             ("wasi_ext", "dup2") => {
                 sh.charge_host(inst, 0)?;
+                if s(2) & !CLOEXEC != 0 || s(2) != 0 && s(0) == s(1) {
+                    return Ok(ERRNO_INVAL);
+                }
                 // No `flush` host hook in a run: the replaced description needs no write-back.
-                Ok(sh.dup2(&mut self.table, s(0), s(1)))
+                let rc = sh.dup2(&mut self.table, s(0), s(1));
+                if rc == ERRNO_SUCCESS {
+                    self.made(s(1), s(2));
+                }
+                Ok(rc)
             }
             ("wasi_ext", "posix_spawn") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), Some(s(6))),
             ("wasi_ext", "proc_exec") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), None),
             ("wasi_ext", "waitpid") => {
+                // One that only looks has the others go on first there, which nothing here can
+                if s(2) & 1 != 0 && sh.schedule.contended() && inst.stays() {
+                    return unsupported("wait of a program that cannot stop");
+                }
                 sh.charge_host(inst, 0)?;
                 if s(2) & !11 != 0 {
                     return Ok(ERRNO_INVAL);
@@ -2504,6 +3550,7 @@ impl Process {
                 }
                 Ok(match sh.schedule.start_thread(self.table.pid as u32) {
                     Ok(tid) => {
+                        sh.thread_begins(self.table.pid, tid);
                         inst.start_thread(tid, u(0));
                         tid
                     }
@@ -2563,19 +3610,18 @@ impl Process {
                 if (19..=22).contains(&sig) {
                     return unsupported("a signal to stop");
                 }
-                const NOT_ENDING: &[i32] = &[17, 18, 23, 28];
+                // The one that runs comes last
                 for at in targets {
-                    if sh.queue_signal(at as i32, sig) || NOT_ENDING.contains(&sig) {
+                    if !sh.send_signal(at as i32, sig) {
                         continue;
                     }
                     if at as i32 == self.table.pid {
-                        sh.sync_from(inst)?;
-                        return turn(Turn::KillSelf(sig));
+                        return Self::unless(sh, inst, Some(sig));
                     }
                     let parent = sh.schedule.parent_of(at);
                     if sh.schedule.kill_other(at, sig) {
                         if let Some(p) = parent {
-                            sh.queue_signal(p as i32, 17); // SIGCHLD
+                            sh.send_signal(p as i32, SIGCHLD);
                         }
                         sh.killed_pids.push(at);
                     }
@@ -2587,8 +3633,105 @@ impl Process {
                 if !sh.posix_processes {
                     return Ok(ERRNO_NOSYS);
                 }
-                let mask = (u64::from(u(0)) | (u64::from(u(1)) << 32)) & !SIGNALS_NOT_CAUGHT;
-                sh.signals.entry(self.table.pid).or_default().0 = mask;
+                let ends = sh.dispose(self.table.pid, halves(u(0), u(1)), halves(u(2), u(3)));
+                Self::unless(sh, inst, ends)
+            }
+            ("wasi_ext", "sig_mask") => {
+                sh.charge_host(inst, 0)?;
+                if !sh.posix_processes {
+                    return Ok(ERRNO_NOSYS);
+                }
+                if !(0..=2).contains(&s(0)) {
+                    return Ok(ERRNO_INVAL);
+                }
+                if !valid(inst.memory(), s(3), 8) {
+                    return Ok(ERRNO_FAULT);
+                }
+                let (before, ends) = sh.mask(self.table.pid, s(0), halves(u(1), u(2)));
+                set_u64(inst.memory(), u64::from(u(3)), before)?;
+                Self::unless(sh, inst, ends)
+            }
+            ("wasi_ext", "sig_state") => {
+                sh.charge_host(inst, 0)?;
+                if !sh.posix_processes {
+                    return Ok(ERRNO_NOSYS);
+                }
+                if !valid(inst.memory(), s(0), 16) {
+                    return Ok(ERRNO_FAULT);
+                }
+                let (waiting, ignored) = sh.signals.get(&self.table.pid).map_or((0, 0), Signals::state);
+                set_u64(inst.memory(), u64::from(u(0)), waiting)?;
+                set_u64(inst.memory(), u64::from(u(0)) + 8, ignored)?;
+                Ok(ERRNO_SUCCESS)
+            }
+            ("wasi_ext", "proc_chdir") => {
+                sh.charge_host(inst, u64::from(u(2)))?;
+                let fd = s(0);
+                if u(2) != 0 || fd == AT_FDCWD {
+                    let found = self.resolve_there(sh, inst.memory(), fd, u(1), u(2), true, true)?;
+                    return sh.enters(&mut self.table, found);
+                }
+                if self.is_root(sh, fd) {
+                    return sh.enters(&mut self.table, Ok(String::from("/")));
+                }
+                match self.entry(sh, fd) {
+                    Some(dir) if dir.kind == FdKind::Dir => {
+                        let (path, detached) = (dir.path.clone(), dir.detached);
+                        sh.enter(&mut self.table, &path, detached);
+                        Ok(ERRNO_SUCCESS)
+                    }
+                    None if !self.table.handles.contains_key(&fd) => Ok(ERRNO_BADF),
+                    _ => Ok(ERRNO_NOTDIR),
+                }
+            }
+            ("wasi_ext", "proc_getcwd") => {
+                let path = self.cwd(sh).map(|path| path.as_bytes().to_vec());
+                let fits = path.as_ref().filter(|path| path.len() as u64 <= u64::from(u(1)));
+                sh.charge_host(inst, fits.map_or(0, |path| path.len() as u64))?;
+                if !valid(inst.memory(), s(0), i64::from(u(1))) || !valid(inst.memory(), s(2), 4) {
+                    return Ok(ERRNO_FAULT);
+                }
+                let Some(bytes) = &path else { return Ok(ERRNO_NOENT) };
+                set_u32(inst.memory(), u64::from(u(2)), bytes.len() as u32)?;
+                let Some(path) = fits else { return Ok(ERRNO_RANGE) };
+                set_bytes(inst.memory(), path, u64::from(u(0)))?;
+                Ok(ERRNO_SUCCESS)
+            }
+            ("wasi_ext", "proc_umask") => {
+                sh.charge_host(inst, 0)?;
+                if !sh.posix_processes {
+                    return Ok(ERRNO_NOSYS);
+                }
+                if s(0) != -1 && s(0) & !0o777 != 0 {
+                    return Ok(ERRNO_INVAL);
+                }
+                if !valid(inst.memory(), s(1), 4) {
+                    return Ok(ERRNO_FAULT);
+                }
+                set_u32(inst.memory(), u64::from(u(1)), self.table.umask as u32)?;
+                if s(0) != -1 {
+                    self.table.umask = s(0);
+                }
+                Ok(ERRNO_SUCCESS)
+            }
+            ("wasi_ext", "fd_flags") => {
+                sh.charge_host(inst, 0)?;
+                let (fd, flags) = (s(0), s(1));
+                if !self.table.files.contains_key(&fd) && !self.table.handles.contains_key(&fd) {
+                    return Ok(ERRNO_BADF);
+                }
+                if !(-1..=1).contains(&flags) {
+                    return Ok(ERRNO_INVAL);
+                }
+                if !valid(inst.memory(), s(2), 4) {
+                    return Ok(ERRNO_FAULT);
+                }
+                set_u32(inst.memory(), u64::from(u(2)), u32::from(self.table.cloexec.contains(&fd)))?;
+                match flags {
+                    0 => self.table.cloexec.remove(&fd),
+                    1 => self.table.cloexec.insert(fd),
+                    _ => false,
+                };
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_ext", "fd_lock") => {
@@ -2647,7 +3790,7 @@ impl Process {
             ("wasi_ext", "sock_bind") => self.ext_sock_bind(sh, inst, s(0), s(1), s(2)),
             ("wasi_ext", "sock_connect") => self.ext_sock_connect(sh, inst, s(0), s(1), s(2)),
             ("wasi_ext", "sock_listen") => self.ext_sock_listen(sh, inst, s(0), s(1)),
-            ("wasi_ext", "sock_accept") => self.ext_sock_accept(sh, inst, s(0), s(1)),
+            ("wasi_ext", "sock_accept") => self.ext_sock_accept(sh, inst, s(0), s(1), s(2)),
             ("wasi_ext", "sock_shutdown") => self.ext_sock_shutdown(sh, inst, s(0), s(1)),
             ("wasi_ext", "sock_name") => self.ext_sock_name(sh, inst, s(0), s(1), s(2), s(3), s(4)),
             ("wasi_ext", "sock_send") => self.ext_sock_send(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), 0, 0, s(6)),
@@ -2707,7 +3850,7 @@ impl Process {
                     return Ok(ERRNO_PERM);
                 }
                 sh.sync_vfs_clock();
-                sh.vfs.write_file_shared(&full, Content::default(), false, Some(vfs::MODE_FIFO | i64::from(u(3))))
+                sh.vfs.write_file_shared(&full, Content::default(), false, Some(vfs::MODE_FIFO | i64::from(s(3) & !self.table.umask)))
             }
             ("wasi_ext", "fifo_opened") => {
                 sh.charge_host(inst, 0)?;
@@ -2739,7 +3882,7 @@ impl Process {
                     return Ok(ERRNO_FAULT);
                 }
                 let sig = if field == "sig_next" {
-                    sh.signals.get_mut(&self.table.pid).and_then(|(_, q)| q.pop_front()).unwrap_or(0) as u32
+                    sh.next_signal(self.table.pid) as u32
                 } else {
                     0
                 };
@@ -2777,12 +3920,29 @@ impl Process {
         bytes
     }
 
+    /// `positionErrno` of `wasi-devices.ts`: whether a descriptor can be read (or written) at a position, as on Linux. 0, or why not.
+    fn position_errno(&self, sh: &Shared, fd: i32, writing: bool) -> u32 {
+        const ERRNO_SPIPE: u32 = 70;
+        if self.table.handles.contains_key(&fd) {
+            return ERRNO_SPIPE;
+        }
+        let Some(&i) = self.table.files.get(&fd) else { return ERRNO_BADF };
+        let d = &sh.descs[i];
+        match d.kind {
+            FdKind::Dir | FdKind::Preopen if writing => ERRNO_BADF,
+            FdKind::Dir | FdKind::Preopen => vfs::ERRNO_ISDIR,
+            FdKind::File | FdKind::Device if (if writing { !d.writable } else { d.write_only }) => ERRNO_BADF,
+            FdKind::File | FdKind::Device => ERRNO_SUCCESS,
+            _ => ERRNO_SPIPE,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fd_read(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, iovs: u32, iovs_len: u32, nread: u32, at: Option<i64>) -> HostResult {
         let Some(&i) = self.table.files.get(&fd) else { return Ok(ERRNO_BADF) };
         let kind = sh.descs[i].kind;
         if !matches!(kind, FdKind::Stdin | FdKind::File | FdKind::Device | FdKind::Chronolog) {
-            return Ok(if at.is_none() && kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
+            return Ok(if kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
         }
         if sh.descs[i].write_only {
             return Ok(ERRNO_BADF);
@@ -2905,6 +4065,9 @@ impl Process {
         if cookie < 0 {
             return Ok(ERRNO_INVAL);
         }
+        if sh.descs[i].detached {
+            return Ok(ERRNO_NOENT);
+        }
         let path = sh.descs[i].path.clone();
         let items = match sh.descs[i].package_dir.clone() {
             Some(items) => items,
@@ -2954,13 +4117,26 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn path_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, dir_fd: i32, lookup: i32, path_ptr: u32, path_len: u32, oflags: i32, rights: u64, fdflags: i32, out_fd: u32) -> HostResult {
         sh.charge_host(inst, u64::from(path_len))?;
+        let rc = self.opens(sh, inst.memory(), dir_fd, lookup, path_ptr, path_len, oflags, rights, fdflags)?;
+        if rc != ERRNO_SUCCESS {
+            return Ok(rc);
+        }
+        let fd = self.next_fd - 1;
+        self.made(fd, fdflags);
+        set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
+        Ok(ERRNO_SUCCESS)
+    }
+
+    /// Opens what a path leads to as the descriptor before `next_fd`: an errno.
+    #[allow(clippy::too_many_arguments)]
+    fn opens(&mut self, sh: &mut Shared, mem: &[u8], dir_fd: i32, lookup: i32, path_ptr: u32, path_len: u32, oflags: i32, rights: u64, fdflags: i32) -> HostResult {
         let exclusive = (oflags & 5) == 5;
         let follow = (lookup & 1) != 0 && !exclusive;
         // `O_CREAT` of a directory's name makes nothing
         let found = if oflags & 1 == 0 {
-            self.resolve_there(sh, inst.memory(), dir_fd, path_ptr, path_len, follow, true)?
+            self.resolve_there(sh, mem, dir_fd, path_ptr, path_len, follow, true)?
         } else {
-            match self.resolve_rel(sh, inst.memory(), dir_fd, path_ptr, path_len, follow, false)? {
+            match self.resolve_rel(sh, mem, dir_fd, path_ptr, path_len, follow, false)? {
                 Ok((full, true)) => Err(match sh.vfs.stat(&vfs::parent_of(&full))? {
                     None => ERRNO_NOENT,
                     Some(above) if above.kind == NodeKind::Dir => vfs::ERRNO_ISDIR,
@@ -2982,7 +4158,6 @@ impl Process {
                 return Ok(ERRNO_NOENT);
             }
             self.next_fd = fd + 1;
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         let creat = oflags & 1 != 0;
@@ -3004,7 +4179,6 @@ impl Process {
                 return Ok(vfs::ERRNO_ISDIR);
             }
             self.install(sh, fd, OpenFd::new(FdKind::Dir, &full, false, false, Vec::new()));
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         if sh.vfs.shows_log(&full) {
@@ -3015,10 +4189,10 @@ impl Process {
             let kind = if opened.stat.kind == NodeKind::Dir { FdKind::Dir } else { FdKind::File };
             let desc = OpenFd { data: opened.content, base: true, file: sh.descs.len(), write_only: !reads, ..OpenFd::new(kind, &full, false, append, Vec::new()) };
             self.install(sh, fd, desc);
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         let mut st = sh.vfs.stat(&full)?;
+        let is_new = st.is_none();
         if st.is_some() && creat && excl {
             return Ok(ERRNO_EXIST);
         }
@@ -3027,7 +4201,9 @@ impl Process {
                 return Ok(ERRNO_NOENT);
             }
             sh.sync_vfs_clock();
-            let rc = sh.vfs.write_file(&full, Vec::new())?;
+            // By the first umask it has the mode of any new file, by which a linked program can run (`madeWith`)
+            let mode = (self.table.umask != FIRST_UMASK).then(|| i64::from(0o666 & !self.table.umask));
+            let rc = sh.vfs.write_file_shared(&full, Content::default(), false, mode)?;
             if rc != ERRNO_SUCCESS {
                 return Ok(rc);
             }
@@ -3045,7 +4221,6 @@ impl Process {
                 return Ok(vfs::ERRNO_ISDIR);
             }
             self.install(sh, fd, OpenFd::new(FdKind::Dir, &full, !st.read_only, false, Vec::new()));
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         if st.kind == NodeKind::Device {
@@ -3067,14 +4242,13 @@ impl Process {
                     self.next_fd = fd + 1;
                 }
             }
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         if trunc && st.read_only {
             return Ok(ERRNO_ROFS);
         }
         // A file without its owner's write bit is opened to read. One made here is written through this descriptor
-        let sealed = !st.read_only && st.mode & 0o200 == 0 && !sh.superuser;
+        let sealed = !is_new && !st.read_only && st.mode & 0o200 == 0 && !sh.superuser;
         if sealed && (trunc || rights & RIGHT_FD_WRITE != 0) {
             return Ok(ERRNO_ACCES);
         }
@@ -3083,7 +4257,6 @@ impl Process {
             let rc = self.open_fifo(sh, &full, fd, reads, writes, fdflags & 4 != 0);
             if rc == ERRNO_SUCCESS {
                 self.next_fd = fd + 1;
-                set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             }
             return Ok(rc);
         }
@@ -3100,7 +4273,7 @@ impl Process {
                 None => sh.vfs.read_overlay(&full),
             },
         };
-        if trunc {
+        if trunc && !is_new {
             for d in sh.descs.iter_mut().filter(|d| d.opens(&full)) {
                 d.data = data.clone();
                 d.base = false;
@@ -3113,9 +4286,9 @@ impl Process {
         }
         let writable = !st.read_only && !sealed && writes;
         let file = shared.map_or(sh.descs.len(), |i| sh.descs[i].file);
-        let desc = OpenFd { data, base, file, write_only: !reads, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
+        let dirty = (is_new || trunc) && matches!(overlay_slot(&full), Some((false, _)));
+        let desc = OpenFd { data, base, dirty, file, write_only: !reads, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
         self.install(sh, fd, desc);
-        set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
@@ -3222,7 +4395,7 @@ impl Process {
             set_u64(mem, p + 32, size)?;
             return Ok(ERRNO_SUCCESS);
         }
-        let Some(st) = sh.vfs.shown(&path)? else { return Ok(vfs::ERRNO_NOENT) };
+        let Some(st) = Self::stat_open(sh, i)? else { return Ok(vfs::ERRNO_NOENT) };
         let mem = inst.memory();
         Self::write_posix_mode(mem, p, &st)?;
         write_filestat(mem, p, &st)?;
@@ -3301,7 +4474,28 @@ impl Process {
                 if ep.writes.is_none() { mask |= POLLOUT; }
             }
         }
+        if ep.broken { mask |= POLLIN | POLLOUT | POLLERR; }
         mask
+    }
+
+    /// Whether nothing more comes, and whether that is a hang-up: that nothing more goes out, either. What has no halves is only the second.
+    fn ends(sh: &Shared, ep: &sockets::Endpoint, mask: u32) -> (bool, bool) {
+        const POLLERR: u32 = 8;
+        const POLLHUP: u32 = 16;
+        let stream = ep.kind == EndpointKind::Socket && ep.sock_type == sockets::STREAM;
+        if matches!(ep.kind, EndpointKind::Read | EndpointKind::Write) {
+            return (false, mask & (POLLHUP | POLLERR) != 0);
+        }
+        if ep.kind == EndpointKind::Socket && ep.peer_address.is_none() {
+            return (false, stream && ep.backlog.is_none());
+        }
+        let ended = mask & POLLHUP != 0 || ep.reads.is_none() && stream;
+        let closed = match ep.writes {
+            None => true,
+            Some(_) if ep.domain == sockets::INET => ep.lost,
+            Some(wp) => !sh.schedule.state(wp).2,
+        };
+        (ended, ended && closed)
     }
 
     /// `WasiExt.poll`, once that much time more has passed: the events, or that none is there yet.
@@ -3378,7 +4572,17 @@ impl Process {
                             let pipe_id = if write { ep.writes } else { ep.reads }.unwrap_or(0);
                             let (len, room, _, _) = sh.schedule.state(pipe_id);
                             let nbytes = if write { room as u64 } else { len as u64 };
-                            events.push(event(if mask & POLLERR != 0 { ERRNO_PIPE } else { 0 }, nbytes, mask & (POLLHUP | POLLERR) != 0));
+                            let (_, closed) = Self::ends(sh, &ep, mask);
+                            let error = if ep.broken {
+                                ERRNO_CONNRESET
+                            } else if mask & POLLERR != 0 {
+                                ERRNO_PIPE
+                            } else if closed && ep.peer_address.is_none() && ep.kind == EndpointKind::Socket {
+                                ERRNO_NOTCONN
+                            } else {
+                                0
+                            };
+                            events.push(event(error, nbytes, closed || mask & POLLERR != 0));
                         }
                     } else {
                         events.push(match self.entry(sh, fd) {
@@ -3571,6 +4775,20 @@ impl Process {
         if kind == EndpointKind::Socket && (!peer_set || listening) {
             return Ok(ERRNO_NOTCONN);
         }
+        // `WasiExt.hears`: a Unix socket's writes don't tell, what came before is read first, and a write that had put something in answers with that
+        if sh.nets[net].endpoints[&ep_id].broken {
+            let pid = self.table.pid as u32;
+            let hears = if write {
+                domain == sockets::INET && self.sent.get(&sh.schedule.thread().unwrap_or(pid)).is_none_or(|&size| size == 0)
+            } else {
+                pipe.is_none_or(|p| sh.schedule.state(p).0 == 0)
+            };
+            if hears {
+                sh.nets[net].endpoints.get_mut(&ep_id).expect("ep").broken = false;
+                sh.schedule.interrupted(pid);
+                return Ok(ERRNO_CONNRESET);
+            }
+        }
         if write && domain == sockets::INET && !lost {
             if let Some(p) = pipe {
                 if !sh.schedule.state(p).2 {
@@ -3643,6 +4861,7 @@ impl Process {
                     self.table.files.insert(slot, desc);
                 }
             }
+            self.made(slot, room.flags);
             set_u32(inst.memory(), u64::from(room.ptr as u32) + u64::from(room.received) * 4, slot as u32)?;
             room.received += 1;
         }
@@ -3851,8 +5070,9 @@ impl Process {
         }
     }
 
-    fn ext_sock_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, domain: i32, sock_type: i32, out: i32) -> HostResult {
+    fn ext_sock_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, domain: i32, kind: i32, out: i32) -> HostResult {
         sh.charge_host(inst, 0)?;
+        let sock_type = kind & !CLOEXEC;
         if domain != sockets::UNIX && domain != sockets::INET {
             return Ok(ERRNO_AFNOSUPPORT);
         }
@@ -3870,12 +5090,14 @@ impl Process {
         let reads = (sock_type == sockets::DGRAM).then(|| sh.schedule.pipe(self.table.pid as u32));
         let id = sh.nets[net].create_socket(domain, sock_type, reads, None);
         sh.hold(&mut self.table, fd, id);
+        self.made(fd, kind);
         set_u32(inst.memory(), u64::from(out as u32), fd as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
-    fn ext_sock_pair(&mut self, sh: &mut Shared, inst: &mut dyn Instance, sock_type: i32, out: i32) -> HostResult {
+    fn ext_sock_pair(&mut self, sh: &mut Shared, inst: &mut dyn Instance, kind: i32, out: i32) -> HostResult {
         sh.charge_host(inst, 0)?;
+        let sock_type = kind & !CLOEXEC;
         if sock_type != sockets::STREAM && sock_type != sockets::DGRAM {
             return Ok(ERRNO_INVAL);
         }
@@ -3987,8 +5209,11 @@ impl Process {
         let there = sh.schedule.pipe(pid);
         let back = sh.schedule.pipe(pid);
         let other_id = sh.nets[net_idx].create_socket(domain, sockets::STREAM, Some(there), Some(back));
+        // An accepted socket takes `SO_LINGER` over from the one that listens
+        let breaks = to_id.is_some_and(|id| sh.nets[net_idx].endpoints[&id].breaks);
         let other_ends = {
             let other = sh.nets[net_idx].endpoints.get_mut(&other_id).expect("other");
+            other.breaks = breaks;
             other.address = Some(peer_addr);
             other.peer_address = Some(own_addr);
             other.peer = Some(ep_id);
@@ -4051,7 +5276,7 @@ impl Process {
         Ok(ERRNO_SUCCESS)
     }
 
-    fn ext_sock_accept(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, out: i32) -> HostResult {
+    fn ext_sock_accept(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, out: i32, flags: i32) -> HostResult {
         sh.charge_host(inst, 0)?;
         let ep_id = match self.socket_ep(sh, fd) {
             Ok(id) => id,
@@ -4065,7 +5290,7 @@ impl Process {
         if sock_type != sockets::STREAM {
             return Ok(ERRNO_OPNOTSUPP);
         }
-        if !listening {
+        if !listening || flags & !CLOEXEC != 0 {
             return Ok(ERRNO_INVAL);
         }
         if !valid(inst.memory(), out, 4) {
@@ -4087,6 +5312,7 @@ impl Process {
         let other_id = sh.nets[net_idx].endpoints.get_mut(&ep_id).expect("ep").pending.remove(0);
         let other_ends = sh.nets[net_idx].endpoints[&other_id].ends();
         sh.hold(&mut self.table, accepted, other_id);
+        self.made(accepted, flags);
         for end in other_ends {
             sh.schedule.open(pid, end);
             sh.schedule.leave(end);
@@ -4101,10 +5327,16 @@ impl Process {
             Ok(id) => id,
             Err(e) => return Ok(e),
         };
-        if !(1..=3).contains(&how) {
-            return Ok(ERRNO_INVAL);
-        }
         let ep = sh.nets[self.table.net].endpoints.get_mut(&ep_id).expect("ep");
+        match how {
+            0 | 4 => {
+                ep.breaks = how == 4;
+                return Ok(ERRNO_SUCCESS);
+            }
+            8 => return Ok(if core::mem::take(&mut ep.broken) { ERRNO_CONNRESET } else { ERRNO_SUCCESS }),
+            1..=3 => {}
+            _ => return Ok(ERRNO_INVAL),
+        }
         if ep.peer_address.is_none() {
             return Ok(ERRNO_NOTCONN);
         }
@@ -4211,7 +5443,7 @@ impl Process {
             Ok(id) => id,
             Err(e) => return Ok(e),
         };
-        if (flags & !(sockets::RECV_PEEK | sockets::DONT_WAIT)) != 0 || fds_cap < 0 || fds_cap as usize > sockets::MAX_SCM_RIGHTS {
+        if (flags & !(sockets::RECV_PEEK | sockets::DONT_WAIT | if counts { CLOEXEC } else { 0 })) != 0 || fds_cap < 0 || fds_cap as usize > sockets::MAX_SCM_RIGHTS {
             return Ok(ERRNO_INVAL);
         }
         if !valid(inst.memory(), ptr, i64::from(len)) || !valid(inst.memory(), addr_ptr, i64::from(cap))
@@ -4220,7 +5452,7 @@ impl Process {
         }
         let sock_type = sh.nets[self.table.net].endpoints[&ep_id].sock_type;
         let vectors = [(u64::from(ptr as u32), len as u64)];
-        let mut room = Room { ptr: fds_ptr, cap: fds_cap, received: 0, lost: false };
+        let mut room = Room { ptr: fds_ptr, cap: fds_cap, flags, received: 0, lost: false };
         if sock_type == sockets::DGRAM {
             let rc = self.recv_dgram(sh, inst, ep_id, fd, &vectors, out, flags, Some((addr_ptr, cap)), Some(&mut room))?;
             if rc != ERRNO_SUCCESS {
@@ -4464,8 +5696,7 @@ impl Process {
         }
         sh.charge_host(inst, (path_len + len + count * 12) as u64)?;
         let Some(path) = ext_text(inst.memory(), path_ptr, path_len) else { return Ok(ERRNO_INVAL) };
-        // An absolute path, as the caller resolved it against its own working directory.
-        if !path.starts_with('/') || path.contains('\0') {
+        if path.contains('\0') {
             return Ok(ERRNO_NOENT);
         }
         let Some(arg_text) = ext_text(inst.memory(), argv, len) else { return Ok(ERRNO_INVAL) };
@@ -4482,7 +5713,6 @@ impl Process {
             None => sh.replacement(&self.table),
         };
         let mut env: Option<Vec<(String, String)>> = None;
-        let mut cwd: Option<String> = None;
         let mut max_fuel: Option<u64> = None;
         let mut group: Option<i32> = None;
         let mut started = None;
@@ -4493,12 +5723,17 @@ impl Process {
                     let mem = inst.memory();
                     (get_i32(mem, at)?, get_i32(mem, at + 4)?, get_i32(mem, at + 8)?)
                 };
+                let signals = halves(from as u32, to as u32);
                 let rc = if op == 1 {
-                    sh.dup2(&mut child, from, to)
+                    let rc = sh.dup2(&mut child, from, to);
+                    child.cloexec.remove(&to);
+                    rc
                 } else if op == 2 && to == 0 {
                     sh.close(&mut child, from)
-                } else if op == 3 || op == 4 {
-                    launch_option(sh, inst, op, from, to, max_env_bytes, &mut env, &mut cwd)?
+                } else if op == 3 {
+                    launch_environment(sh, inst, from, to, max_env_bytes, &mut env)?
+                } else if op == 4 {
+                    starts_at(sh, inst, from, to, &mut child)?
                 } else if op == 5 {
                     let fuel = u64::from(to as u32) << 32 | u64::from(from as u32);
                     max_fuel = Some(fuel);
@@ -4506,6 +5741,12 @@ impl Process {
                 } else if op == 6 && to == 0 && from >= -1 && out.is_some() {
                     group = Some(from);
                     if sh.schedule.may_start_in(self.table.pid as u32, from) { 0 } else { ERRNO_PERM }
+                } else if op == 7 && sh.posix_processes {
+                    child.begins.blocked = signals;
+                    0
+                } else if op == 8 && sh.posix_processes {
+                    child.begins.ignored &= !signals;
+                    0
                 } else {
                     ERRNO_INVAL
                 };
@@ -4513,43 +5754,21 @@ impl Process {
                     return Ok(rc);
                 }
             }
+            for fd in core::mem::take(&mut child.cloexec) {
+                sh.close(&mut child, fd);
+            }
             // A libc looks for its files there, and asks what it may do with them
             if !child.files.contains_key(&ROOT_FD) && !child.handles.contains_key(&ROOT_FD) {
                 child.files.insert(ROOT_FD, sh.descs.len());
                 sh.descs.push(OpenFd::root());
             }
-            let resolved = match sh.vfs.resolve(&path, true)? {
-                Ok(p) => p,
-                Err(errno) => return Ok(errno),
+            let mut files = Startable { sh: &mut *sh, inst: &mut *inst, cwd: child.cwd };
+            let (exe, args) = match program_of(&path, args.clone(), &mut files) {
+                Ok(found) => found,
+                Err(Not::Found(errno)) => return Ok(errno),
+                Err(Not::Stop(stop)) => return Err(stop),
             };
-            let mapped = if sh.posix_processes {
-                if let Some(rest) = resolved.strip_prefix("/usr/bin/").or_else(|| resolved.strip_prefix("/bin/")) {
-                    alloc::format!("/pkg/{rest}")
-                } else {
-                    resolved.clone()
-                }
-            } else {
-                resolved.clone()
-            };
-            let Some(name) = package_command(&mapped) else {
-                // The runtime runs a program file by its path; posix/v1 proves no such run.
-                return match sh.vfs.stat(&resolved)? {
-                    None => Ok(ERRNO_NOENT),
-                    Some(_) => unsupported("wasi_ext.posix_spawn of a program file"),
-                };
-            };
-            let Some(pkg) = sh.package_ref(name).map(String::from) else {
-                return Ok(ERRNO_NOENT);
-            };
-            let exe = match sh.resolve(&pkg, name) {
-                Err(_) if sh.vfs.packages.only_files(name)? => return Ok(ERRNO_NOEXEC),
-                exe => exe?,
-            };
-            let launch = Launch {
-                args: args.clone(),
-                env: merge_env(&sh.executables[exe].env, env.as_deref().unwrap_or(&self.env)),
-                cwd: cwd.clone().unwrap_or_else(|| self.cwd.clone()),
-            };
+            let launch = Launch { args, env: merge_env(&sh.executables[exe].env, env.as_deref().unwrap_or(&self.env)) };
             started = Some((exe, launch));
             Ok(ERRNO_SUCCESS)
         })();
@@ -4623,11 +5842,7 @@ impl Process {
             Some(Json::Object(m)) => m.iter().map(|(k, v)| Ok((k.clone(), js_string(v)?))).collect::<Result<_, Stop>>()?,
             _ => self.env.clone(),
         };
-        let cwd = match req.get("cwd") {
-            Some(Json::Str(c)) => c.clone(),
-            _ => self.cwd.clone(),
-        };
-        let launch = Launch { args, env: merge_env(&sh.executables[exe].env, &base_env), cwd };
+        let launch = Launch { args, env: merge_env(&sh.executables[exe].env, &base_env) };
         let child = Process::root(sh, launch, stdin);
         let child = Process { depth: self.depth + 1, ..child };
         let sink = child.sink;
@@ -4654,26 +5869,38 @@ impl Process {
     }
 }
 
-/// `WasiExt.launchOption`: a replaced environment (3) or working directory (4).
-#[allow(clippy::too_many_arguments)]
-fn launch_option(sh: &mut Shared, inst: &mut dyn Instance, op: i32, ptr: i32, len: i32, max_env_bytes: i32, env: &mut Option<Vec<(String, String)>>, cwd: &mut Option<String>) -> HostResult {
-    if len < 0 || len > (if op == 3 { max_env_bytes } else { 4096 }) || (op == 4 && len < 1) {
-        return Ok(ERRNO_INVAL);
+/// `WasiExt.actionText`: the text of a start's action, whose bytes are paid, or an errno.
+fn action_text(sh: &mut Shared, inst: &mut dyn Instance, ptr: i32, len: i32, bounds: core::ops::RangeInclusive<i32>) -> Result<Result<String, u32>, Stop> {
+    if !bounds.contains(&len) {
+        return Ok(Err(ERRNO_INVAL));
     }
     if !valid(inst.memory(), ptr, i64::from(len)) {
-        return Ok(ERRNO_FAULT);
+        return Ok(Err(ERRNO_FAULT));
     }
     sh.charge_host(inst, len as u64)?;
-    let Some(text) = ext_text(inst.memory(), ptr, len) else { return Ok(ERRNO_INVAL) };
-    if op == 3 && len > 0 && !text.ends_with('\0') {
+    Ok(ext_text(inst.memory(), ptr, len).ok_or(ERRNO_INVAL))
+}
+
+/// `WasiExt.startsAt`: the child starts in another directory (4), which counts from the one that it would have.
+fn starts_at(sh: &mut Shared, inst: &mut dyn Instance, ptr: i32, len: i32, child: &mut Table) -> HostResult {
+    let text = match action_text(sh, inst, ptr, len, 1..=4096)? {
+        Ok(text) if text.contains('\0') => return Ok(ERRNO_INVAL),
+        Ok(text) => text,
+        Err(errno) => return Ok(errno),
+    };
+    let found = Process::resolve_from(sh, Some(child.cwd), text, true, true)?;
+    let found = Process::there(sh, found)?;
+    sh.enters(child, found)
+}
+
+/// `WasiExt.environment`: replaced variables (3).
+fn launch_environment(sh: &mut Shared, inst: &mut dyn Instance, ptr: i32, len: i32, max_env_bytes: i32, env: &mut Option<Vec<(String, String)>>) -> HostResult {
+    let text = match action_text(sh, inst, ptr, len, 0..=max_env_bytes)? {
+        Ok(text) => text,
+        Err(errno) => return Ok(errno),
+    };
+    if len > 0 && !text.ends_with('\0') {
         return Ok(ERRNO_INVAL);
-    }
-    if op == 4 {
-        if !text.starts_with('/') || text.contains('\0') {
-            return Ok(ERRNO_INVAL);
-        }
-        *cwd = Some(text);
-        return Ok(ERRNO_SUCCESS);
     }
     let mut map: Vec<(String, String)> = Vec::new();
     if len > 0 {
@@ -4688,6 +5915,118 @@ fn launch_option(sh: &mut Shared, inst: &mut dyn Instance, op: i32, ptr: i32, le
     }
     *env = Some(map);
     Ok(ERRNO_SUCCESS)
+}
+
+/// Signals 1-32 and 33-64 as one mask.
+fn halves(low: u32, high: u32) -> u64 {
+    u64::from(low) | u64::from(high) << 32
+}
+
+/// What a process starts: the programs of packages, and scripts that such a program reads (`startOf`).
+struct Startable<'a> {
+    sh: &'a mut Shared,
+    inst: &'a mut dyn Instance,
+    /// The description of the directory where paths begin that don't begin with `/`.
+    cwd: usize,
+}
+
+struct Place {
+    path: String,
+    called: String,
+    command: Option<String>,
+}
+
+impl From<Stop> for Not<Stop> {
+    fn from(stop: Stop) -> Self {
+        Not::Stop(stop)
+    }
+}
+
+impl Startable<'_> {
+    /// Whether a file with this mode may be run.
+    fn may_run(&self, mode: i64) -> bool {
+        !self.sh.posix_processes || mode & if self.sh.superuser { 0o111 } else { 0o100 } != 0
+    }
+    /// The first bytes of the file at `path`.
+    fn head(&mut self, path: &str) -> Result<Vec<u8>, Stop> {
+        let sh = &mut *self.sh;
+        let file = match sh.descs.iter().find(|d| d.opens(path)) {
+            Some(open) => open.data.clone(),
+            None => match sh.vfs.open_stored(path)? {
+                Some(file) => file,
+                None => sh.vfs.read_overlay(path).0,
+            },
+        };
+        let mut head = alloc::vec![0; crate::fit(file.len().min(SCRIPT_HEAD as u64))];
+        file.read(0, &mut head)?;
+        sh.vfs.note_read(path);
+        Ok(head)
+    }
+}
+
+impl ProgramFiles for Startable<'_> {
+    type Place = Place;
+    type Program = usize;
+    type Stop = Stop;
+
+    fn find(&mut self, called: &str, interpreter: bool) -> Result<Place, Not<Stop>> {
+        let found = Process::resolve_from(self.sh, Some(self.cwd), String::from(called), true, true)?;
+        let path = Process::there(self.sh, found)??;
+        let bin = path.strip_prefix("/usr/bin/").or_else(|| path.strip_prefix("/bin/")).filter(|_| self.sh.posix_processes);
+        let command = package_command(&bin.map_or_else(|| path.clone(), |rest| alloc::format!("/pkg/{rest}"))).map(String::from);
+        if let Some(name) = &command {
+            self.sh.package_ref(name).ok_or(ERRNO_NOENT)?;
+        } else {
+            let st = self.sh.vfs.stat(&path)?.ok_or(ERRNO_NOENT)?;
+            if st.kind != NodeKind::File || vfs::is_fifo(st.kind, st.mode) || interpreter && !self.may_run(st.mode) {
+                return Err(ERRNO_ACCES.into());
+            }
+        }
+        Ok(Place { path, called: String::from(called), command })
+    }
+
+    fn read(&mut self, Place { path, called, command }: Place) -> Result<Holds<usize>, Not<Stop>> {
+        let Some(name) = command else {
+            let st = self.sh.vfs.stat(&path)?.ok_or(ERRNO_NOENT)?;
+            let mode = st.mode;
+            if st.size > MODULE_BYTES {
+                return Err(if self.may_run(mode) { ERRNO_NOEXEC } else { ERRNO_ACCES }.into());
+            }
+            let head = self.head(&path)?;
+            self.sh.charge_host(self.inst, head.len() as u64)?;
+            return if head.starts_with(b"\0asm") {
+                // The runtime runs a program file by its path; posix/v1 proves no such run.
+                unsupported("wasi_ext.posix_spawn of a program file").map_err(Not::Stop)
+            } else if !self.may_run(mode) {
+                Err(ERRNO_ACCES.into())
+            } else if starts_another(&head) {
+                Ok(Holds::Another { head, path: called })
+            } else {
+                Err(ERRNO_NOEXEC.into())
+            };
+        };
+        let package = self.sh.package_ref(&name).map(String::from).ok_or(ERRNO_NOENT)?;
+        let exe = self.sh.resolve(&package, &name);
+        // A command that is no program may be a script, whose file its interpreter finds in `/bin`
+        let file = alloc::format!("/bin/{name}");
+        let no_program = match exe {
+            Ok(exe) => return Ok(Holds::Program(exe)),
+            Err(stop) => stop,
+        };
+        if self.sh.vfs.stat(&file)?.is_none_or(|st| st.kind != NodeKind::File) {
+            return Err(if self.sh.vfs.packages.only_files(&name)? { ERRNO_NOEXEC.into() } else { Not::Stop(no_program) });
+        }
+        let head = self.head(&file)?;
+        // A program that whoever proves this didn't name
+        if head.starts_with(b"\0asm") {
+            return Err(Not::Stop(no_program));
+        }
+        if !starts_another(&head) {
+            return Err(ERRNO_NOEXEC.into());
+        }
+        self.sh.charge_host(self.inst, head.len() as u64)?;
+        Ok(Holds::Another { head, path: if path.starts_with("/pkg/") { file } else { called } })
+    }
 }
 
 /// `packageCommand`: the package `/pkg/<name>` names, or none for any other path.

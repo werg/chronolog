@@ -1,6 +1,6 @@
 ---- MODULE ProcessSchedule ----
 \* The schedule of the processes of a job (docs/WASI_PROCESSES.md): `packages/materializer/src/process-schedule.ts`, and
-\* `proofs/wasi/core/src/schedule.rs`, which follows it call for call for the jobs that a proof can run: those of one step.
+\* `proofs/system/core/src/schedule.rs`, which follows it call for call for the jobs that a proof can run: those of one step.
 \*
 \*   - One process runs at a time. A child runs before its parent, which is next. The child of a parent that cannot
 \*     stop where it is runs after those that are ready.

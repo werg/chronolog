@@ -74,13 +74,13 @@ export async function privateStep(app: LogApplicationSession, lane: Pick<WasiRun
   const shown = await send('run', showWasiProcessRun(run, to.opens))
   const prove = async (): Promise<LogOperation> => {
     const ending = signal === undefined ? app.signal : AbortSignal.any([app.signal, signal]), asked = wasmNativeAsk(run, module)
-    const { run: name, receipt } = await (lane === undefined ? proveWasmNative(asked) : lane.prove(asked, ending)).catch((error: unknown) => {
+    const { run: name, proof } = await (lane === undefined ? proveWasmNative(asked) : lane.prove(asked, ending)).catch((error: unknown) => {
       throw String(error).includes('WASM_NATIVE_TOO_LARGE') ? refused('PRIVATE_STEP_TOO_LARGE', 'this device can\'t prove so long a run. The log has the step, without a proof') : error
     })
     ending.throwIfAborted()
     // The prover ran the program itself. If it came to another run, the log would refuse the proof
     if (bytesToHex(name) !== bytesToHex(run.stated.run)) throw refused('PRIVATE_STEP_PROOF', 'the proof is of another run')
-    const certificate = await putWasiProcessProof(own, { profile: 'wasm-native/v1', engine: 'program', image: programHash, receipt, run, open: to.opens })
+    const certificate = await putWasiProcessProof(own, { proof, run, open: to.opens })
     return send('proof', utf8(JSON.stringify(await wasiProcessProofBundle(own, certificate))))
   }
   const proven = prove()

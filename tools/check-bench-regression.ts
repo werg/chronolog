@@ -13,6 +13,7 @@
  *   6. Page-log authority: an admission costs the rules the same work at 250 and 500 members (counter).
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
+import { RIGHTS_REF, rightsWork } from '@chronolog/authority/rights'
 import './lib/contain-tmp.ts'
 import { readFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
@@ -25,10 +26,8 @@ import {
   ANYONE,
   PAGE,
   SIGNED_IN,
-  STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   admitAs,
-  evaluationOf,
   LogApplicationSession,
   LogService,
   type LogSession,
@@ -41,6 +40,7 @@ import {
   createAuthorityEntry,
   createLog,
   replayAuthority,
+  QUICKJS_INTERPRETER_REF,
 } from '@chronolog/peer-session'
 import type { AuthorityAssertion, AuthorityGenesis } from '@chronolog/peer-session'
 import { encodeLogWire } from '../packages/peer-session/src/log-wire.js'
@@ -55,7 +55,7 @@ import type { ProllyEntry } from '@chronolog/prolly'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { seedStandardModules } from '@chronolog/materializer'
-import { reconstructCleanForkDb } from '@chronolog/derivations'
+import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
 
 function assert(cond: boolean, message: string): void {
   if (!cond) throw new Error(`BENCH_REGRESSION: ${message}`)
@@ -145,19 +145,19 @@ async function checkProllyOlogNMutationAndDiff(): Promise<Record<string, number>
 
 /**
  * A page log's authority: admit `members` devices (50 per fact), then time `samples` single-device
- * admission facts end to end (`evaluationOf` + `applyAuthorityEntry`, signature check included)
+ * admission facts end to end (`applyAuthorityEntry`, signature check included)
  * and record how many rows the rules looked at and changed for each. Devices carry 1952-byte (3904-hex) keys, as
  * ML-DSA-65 devices do.
  */
-function measureAuthorityAdmission(members: number, samples: number): { readonly medianMs: number; readonly fuel: number; readonly replayMs: number } {
+function measureAuthorityAdmission(members: number, samples: number): { readonly medianMs: number; readonly reads: number; readonly replayMs: number } {
   const owner = createLogIdentity()
   const logId = bytesToHex(sha256Sync(utf8(`bench:authority-admission:${members}`)))
   const genesis: AuthorityGenesis = {
     logId,
     creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
-    authorityRules: STANDARD_AUTHORITY_RULES_REF,
-    roles: STANDARD_ROLES_REF,
+    rights: RIGHTS_REF,
+    roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }, { subject: ANYONE, role: 'reader', target: PAGE }],
     trustedIssuers: [],
     maxAttestationSkewMs: 300_000,
@@ -170,49 +170,49 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   let regs = AuthorityRegisters.initial(genesis)
   let t = 1_000
   const history: { entry: ReturnType<typeof createAuthorityEntry>['said']; timeMs: number }[] = []
-  const submit = (assertions: AuthorityAssertion[]): { readonly ms: number; readonly fuel: number } => {
+  const submit = (assertions: AuthorityAssertion[]): { readonly ms: number; readonly reads: number } => {
     t += 1
     const { said: entry } = createAuthorityEntry({ logId, author: owner, authorTimeMs: t, assertions })
-    const start = performance.now()
-    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), entry, t)
+    const before = rightsWork.reads, start = performance.now()
+    const res = applyAuthorityEntry(genesis, regs, entry, t)
     const ms = performance.now() - start
     assert(res.ok, `authority admission rejected: ${JSON.stringify(res)}`)
     if (!res.ok) throw new Error('unreachable')
     regs = res.registers
     history.push({ entry, timeMs: t })
-    return { ms, fuel: res.evaluation.work }
+    return { ms, reads: rightsWork.reads - before }
   }
   const bulk = members - samples
   for (let i = 0; i < bulk; i += 50) {
     submit(Array.from({ length: Math.min(50, bulk - i) }, (_, k) => admitAs(device(i + k), 'writer')).flat())
   }
   const times: number[] = []
-  const fuels: number[] = []
+  const reads: number[] = []
   for (let i = bulk; i < members; i++) {
     const r = submit(admitAs(device(i), 'writer'))
     times.push(r.ms)
-    fuels.push(r.fuel)
+    reads.push(r.reads)
   }
   times.sort((a, b) => a - b)
-  fuels.sort((a, b) => a - b)
+  reads.sort((a, b) => a - b)
   const r0 = performance.now()
   const replayed = replayAuthority(genesis, history)
   const replayMs = performance.now() - r0
   assert(replayed.rejected === 0 && replayed.registers.devices.size === members + 1, 'authority replay must reproduce every admission')
-  return { medianMs: times[times.length >> 1]!, fuel: fuels[fuels.length >> 1]!, replayMs }
+  return { medianMs: times[times.length >> 1]!, reads: reads[reads.length >> 1]!, replayMs }
 }
 
 function checkAuthorityAdmissionScaling(): Record<string, number> {
   const at250 = measureAuthorityAdmission(250, 20)
   const at500 = measureAuthorityAdmission(500, 20)
-  // Counter: the incremental engine maintains one admission in O(changed), whatever the membership
-  assert(at500.fuel <= at250.fuel * 1.5, `authority admission fuel must not grow with members: ${at250.fuel} at 250, ${at500.fuel} at 500`)
+  // One admission reads the same rows, whatever the membership
+  assert(at500.reads === at250.reads, `an admission must not read more with more members: ${at250.reads} at 250, ${at500.reads} at 500`)
   const round = (x: number): number => Math.round(x * 100) / 100
   return {
     admitMs250: round(at250.medianMs),
     admitMs500: round(at500.medianMs),
-    admitFuel250: at250.fuel,
-    admitFuel500: at500.fuel,
+    admitReads250: at250.reads,
+    admitReads500: at500.reads,
     replay500Ms: Math.round(at500.replayMs),
   }
 }

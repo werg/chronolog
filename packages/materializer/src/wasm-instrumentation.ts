@@ -1,8 +1,10 @@
 /** Shared bytecode metering; production admission is the default and remains fixed. */
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { HostFaultError } from './sandbox-errors.js'
+import { callParams } from './wasm-call-types.js'
 import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, opFuel, simdOpInfo, VAL_V128, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
+import { rustMeterWasmModule } from './wasm-passes.js'
 
 export * from './wasm-reader.js'
 export { WASM_RULES_VERSION } from './wasm-rules.js'
@@ -14,6 +16,8 @@ export interface InstrumentationPolicy {
   readonly poll?: NativeWasmPollHook | undefined
   /** See `WasmInstrumentationOptions.fixedMemories`. */
   readonly fixedMemories?: boolean
+  /** See `WasmInstrumentationOptions.words` and `.interpreter`. */
+  readonly restarts?: boolean
 }
 
 /** A compiler-created, zero-argument import gated until instance registration. */
@@ -52,19 +56,6 @@ const WASM_BULK_BYTES_SHIFT = 6
 const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
 export const WASI_EXT_IMPORT_MODULE = 'wasi_ext'
-// Each call returns a single i32. Only the offset of `map_shared` and the time of `futex_wait` are i64.
-const wasiExtParams = new Map<string, number>([
-  ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['proc_exec', 6], ['waitpid', 3], ['map_shared', 5], ['map_move', 3],
-  ['munmap', 2], ['mprotect', 3], ['msync', 3], ['sock_open', 3], ['sock_pair', 2], ['sock_bind', 3],
-  ['sock_listen', 2], ['sock_accept', 2], ['sock_connect', 3], ['sock_shutdown', 2], ['sock_name', 5], ['sock_send', 7], ['sock_recv', 7],
-  ['sock_send_fds', 9], ['sock_recv_fds', 9],
-  ['fd_stat', 2], ['path_stat', 5],
-  ['tty_get', 2], ['tty_set', 3], ['sig_next', 1], ['proc_ids', 1], ['fork', 2], ['setsid', 1],
-  ['proc_group', 2], ['setpgid', 2], ['tty_group', 2], ['tty_set_group', 2], ['tty_info', 2], ['tty_size_set', 3], ['tty_control', 2],
-  ['watch_open', 2], ['watch_add', 6], ['watch_remove', 2],
-  ['path_chmod', 4], ['fd_chmod', 2], ['path_mkfifo', 4], ['fifo_opened', 1], ['proc_kill', 2], ['sig_catch', 2], ['fd_lock', 2],
-  ['thread_start', 1], ['thread_exit', 0], ['thread_interrupt', 1], ['futex_wait', 2], ['futex_wake', 2],
-])
 export const PROC_IMPORT_MODULE = 'chronolog_proc'
 export const ALLOWED_PROC_IMPORTS = new Set([
   'log_query', 'sql_query', 'sql_exec', 'source_query', 'source_push', 'user_lookup', 'topic_write',
@@ -321,6 +312,7 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
   }
   if (op >= 0x20 && op <= 0x26) {
     if (policy.native && (op === 0x25 || op === 0x26)) throw new WasmModuleRejectedError('native_table_state')
+    if (policy.restarts && op === 0x26) throw new WasmModuleRejectedError('table_state')
     r.u32(); return -1
   }
   if (op >= 0x28 && op <= 0x3e) {
@@ -363,7 +355,11 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
       memoryIndex(r, policy)
       return sub
     }
-    if (sub === 9) { r.u32(); return sub }
+    if (sub === 9) {
+      if (policy.restarts) throw new WasmModuleRejectedError('segment_state')
+      r.u32()
+      return sub
+    }
     if (sub === 10) {
       memoryIndex(r, policy)
       memoryIndex(r, policy)
@@ -655,17 +651,57 @@ export interface WasmInstrumentationOptions {
    * process that is stopped and resumed saves its first memory only.
    */
   readonly fixedMemories?: boolean
+  /**
+   * An interpreter of reducers (`quickjs-interpreter.ts`), whose imports and exports the caller has checked: it takes its memory
+   * and its host functions from the bridge and has a start function, which runs before the host can set the counter. So the counter
+   * begins with this many instructions. Each call begins with the memory written anew, so it is held to what `words` is, and has one
+   * mutable global, its stack pointer.
+   */
+  readonly interpreter?: { readonly instructions: bigint }
+  /**
+   * A program whose instance begins each call as it was compiled (batch-machine.ts). It may import these functions of the host and no others, each as `parameters` and
+   * `results` say (value types). Its mutable globals are exported (`isWasmStateGlobal`), so that they can be put back. Whatever else it could keep something in is refused.
+   */
+  readonly words?: { readonly module: string; readonly functions: ReadonlyMap<string, readonly [parameters: readonly number[], results: readonly number[]]> }
   /** How deep calls may nest. `WASM_MAX_CALL_DEPTH`, or more for an engine that keeps the program's frames off its own stack. */
   readonly maxCallDepth?: number
 }
+
+const STATE_GLOBAL = '__chronolog_global_'
+/** Whether an export is one of the module's own mutable globals (`WasmInstrumentationOptions.words`, `.interpreter`). */
+export const isWasmStateGlobal = (name: string): boolean => name.startsWith(STATE_GLOBAL)
 
 const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsym', 2], ['dlclose', 1], ['dlerror', 0], ['dl_param_counts', 3]])
 
 export type InstrumentWasmOptions = WasmInstrumentationOptions
 
+const policyOf = ({ forbidFloats, fixedMemories, words, interpreter }: InstrumentWasmOptions): InstrumentationPolicy => {
+  const restarts = words !== undefined || interpreter !== undefined
+  return forbidFloats !== true && fixedMemories !== true && !restarts ? PRODUCTION_ADMISSION
+    : { native: false, ...(forbidFloats === true ? { forbidFloats } : {}), ...(fixedMemories === true ? { fixedMemories } : {}), ...(restarts ? { restarts } : {}) }
+}
+
+const usesRustMeter = (_options: InstrumentWasmOptions, analyse?: AnalyseBody): boolean =>
+  analyse === undefined
+
+const rejectRustMeter = (reason: string): never => { throw new WasmModuleRejectedError(reason) }
+
+function checkEngineMultiMemory(bytes: Uint8Array, options: InstrumentWasmOptions): void {
+  if (options.fixedMemories === true && !WebAssembly.validate(bytes as Uint8Array<ArrayBuffer>)
+      && !engineRunsSeveralMemories() && declaresSeveralMemories(bytes)) {
+    throw new HostFaultError('wasm: this engine runs modules with one memory only')
+  }
+}
+
 export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): { readonly maxMemoryBytes: number } {
-  const policy: InstrumentationPolicy = options.forbidFloats !== true && options.fixedMemories !== true ? PRODUCTION_ADMISSION
-    : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}) }
+  if (usesRustMeter(options)) {
+    const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
+    if (clampPages !== null && (!Number.isSafeInteger(clampPages) || clampPages < 0)) throw new Error('WASM_MEMORY_MAX_INVALID')
+    checkEngineMultiMemory(bytes, options)
+    const { maxMemoryBytes } = rustMeterWasmModule(bytes, { ...options, validateOnly: true }, rejectRustMeter)
+    return { maxMemoryBytes }
+  }
+  const policy = policyOf(options)
   return rewriteWasm(bytes, options, policy, 'validate-only')
 }
 
@@ -674,8 +710,13 @@ export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOpt
  * by the outcome, the memory, or the counters, whether it returns, traps or runs out of fuel (`tightenWasmModule`).
  */
 export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}, analyse?: AnalyseBody): InstrumentedWasm {
-  const policy: InstrumentationPolicy = options.forbidFloats !== true && options.fixedMemories !== true ? PRODUCTION_ADMISSION
-    : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}) }
+  if (usesRustMeter(options, analyse)) {
+    const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
+    if (clampPages !== null && (!Number.isSafeInteger(clampPages) || clampPages < 0)) throw new Error('WASM_MEMORY_MAX_INVALID')
+    checkEngineMultiMemory(bytes, options)
+    return rustMeterWasmModule(bytes, options, rejectRustMeter)
+  }
+  const policy = policyOf(options)
   const result = rewriteWasm(bytes, options, policy, 'rewrite', analyse)
   if (policy.forbidFloats) rewriteWasm(result.bytes, options, policy, 'validate-output')
   return { bytes: result.bytes, maxMemoryBytes: result.maxMemoryBytes }
@@ -829,7 +870,7 @@ function rewriteWasm(
           if (pt === VAL_V128) hasV128 = true
           parameterWeight += pt === VAL_V128 ? 4 : 1
         }
-        if (allowProcImports || options.linking !== undefined || analyse !== undefined) typeParams.push(body.subarray(paramsStart, s.pos))
+        if (allowProcImports || options.linking !== undefined || options.words !== undefined || analyse !== undefined) typeParams.push(body.subarray(paramsStart, s.pos))
         const results = s.u32()
         const resultTypes: number[] = []
         for (let j = 0; j < results; j++) {
@@ -870,21 +911,23 @@ function rewriteWasm(
           rewritten?.push(body.subarray(importStart, s.pos))
           continue
         }
-        const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
+        const allowedChronolog = options.words === undefined && mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
         const allowedExt = allowProcImports && mod === WASI_EXT_IMPORT_MODULE && kind === 0
         // The host's dl calls, any of them, in a main or a side module alike.
         const allowedDl = options.linking !== undefined && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)
         const allowedSide = side && mod === 'env' && kind === 0
+        const word = mod === options.words?.module && kind === 0 ? options.words.functions.get(field) : undefined
         const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 &&
           (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))
+        if (options.interpreter !== undefined && kind === 0x02) { memoryLimits(s); continue }
         if (policy.native && kind === 0x02) {
           const limits = memoryLimits(s)
           rewritten?.push(body.subarray(importStart, headerEnd), limits)
           continue
         }
-        if (!allowedChronolog && !allowedWasi && !allowedProc && !allowedExt && !allowedDl && !allowedSide &&
-            !(policy.native && kind === 0x00)) {
+        if (!allowedChronolog && !allowedWasi && !allowedProc && !allowedExt && !allowedDl && !allowedSide && word === undefined &&
+            !((policy.native || options.interpreter !== undefined) && kind === 0x00)) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
         const type = s.u32()
@@ -892,12 +935,15 @@ function rewriteWasm(
           throw new WasmModuleRejectedError('v128_boundary')
         }
         if (allowedExt) {
-          const params = typeParams[type], results = typeResults[type]
-          if (!params || !results || params.length !== wasiExtParams.get(field) ||
-              params.some((t, i) => t !== (field === 'map_shared' && i === 4 || field === 'futex_wait' && i === 1 ? 0x7e : 0x7f)) ||
+          const params = typeParams[type], results = typeResults[type], known = callParams(mod, field)
+          if (!params || !results || known === undefined || params.length !== known.length ||
+              params.some((t, i) => t !== (known[i] === 'I' ? 0x7e : 0x7f)) ||
               results.length !== 1 || results[0] !== 0x7f) {
             throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
           }
+        }
+        if (word !== undefined && !([[typeParams, word[0]], [typeResults, word[1]]] as const).every(([all, right]) => [...all[type] ?? []].join() === right.join())) {
+          throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
         }
         if (allowedDl) {
           const params = typeParams[type], results = typeResults[type]
@@ -954,7 +1000,9 @@ function rewriteWasm(
     } else if (id === 7) {
       const n = s.u32()
       for (let i = 0; i < n; i++) {
-        exportNames.add(s.name())
+        const name = s.name()
+        if (policy.restarts === true && name.startsWith(STATE_GLOBAL)) throw new WasmModuleRejectedError('reserved_export')
+        exportNames.add(name)
         const kind = s.byte()
         if (kind === 4) throw new WasmModuleRejectedError('tag_export_forbidden')
         const index = s.u32()
@@ -966,7 +1014,7 @@ function rewriteWasm(
         }
       }
     } else if (id === 8) {
-      if (!policy.native) throw new WasmModuleRejectedError('start_function')
+      if (!policy.native && options.interpreter === undefined) throw new WasmModuleRejectedError('start_function')
       startFunction = s.u32()
     } else if (policy.forbidFloats && (id === 9 || id === 11)) {
       // Inspect active segment offsets and element expressions, skipping opaque data bytes.
@@ -1012,6 +1060,10 @@ function rewriteWasm(
       while (!r.done) skipImmediates(r, r.byte(), policy)
     }
     return
+  }
+  if (options.interpreter !== undefined) {
+    const kept = globalTypes.filter(({ mutable }) => mutable === 1)
+    if (kept.length !== 1 || kept[0]!.type !== 0x7f) throw new WasmModuleRejectedError('interpreter_state')
   }
   if (exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || exportNames.has(WASM_DEPTH_GLOBAL_EXPORT) || exportNames.has(WASM_GROW_REFUSED_GLOBAL_EXPORT)) throw new WasmModuleRejectedError('reserved_export')
   if ((codeBodies?.length ?? 0) !== funcTypes.length - importedFuncs) throw new WasmModuleRejectedError('function_code_mismatch')
@@ -1060,13 +1112,19 @@ function rewriteWasm(
   const depthGlobal = fuelGlobal + 1
   const growGlobal = fuelGlobal + 2
   const globalIndex = (index: number): number => side && index >= importedGlobals ? index + 3 : index
-  const newGlobalEntries = side ? [] : [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
+  const newGlobalEntries = side ? [] : [[0x7e, 0x01, 0x42, ...encodeS64(options.interpreter?.instructions ?? 0n), 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
   const exportEntry = (name: string, globalIndex: number): number[] => {
     const bytes = utf8(name)
     return [...encodeU32(bytes.byteLength), ...bytes, 0x03, ...encodeU32(globalIndex)]
   }
   const newExportEntries = side ? [] : [
     exportEntry(WASM_FUEL_GLOBAL_EXPORT, fuelGlobal), exportEntry(WASM_DEPTH_GLOBAL_EXPORT, depthGlobal), exportEntry(WASM_GROW_REFUSED_GLOBAL_EXPORT, growGlobal),
+    ...policy.restarts !== true ? [] : globalTypes.flatMap(({ type, mutable }, i) => {
+      if (mutable === 0) return []
+      // No host can read or write one of these
+      if (type === VAL_V128 || isRefValType(type)) throw new WasmModuleRejectedError('global_state')
+      return [exportEntry(`${STATE_GLOBAL}${i}`, i)]
+    }),
   ]
 
   // Wrapper block types: none / single value type / a `[] -> results` type index (appended when the

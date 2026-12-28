@@ -34,6 +34,8 @@ export interface CasRetentionSnapshot {
 export interface CasRetentionNode { readonly hash: string; readonly partition: 'public' | 'private' }
 
 export const CAS_RETENTION_MAX_ROOTS = 65_536
+/** Trees remembered to be whole (`CasRetention.whole`), those found last. */
+export const CAS_RETENTION_MAX_WHOLE = 4096
 const NAMESPACE = 'cas-retention/v1/'
 const MAX_RETRIES = 128
 const MAX_BACKOFF_MS = 50
@@ -126,7 +128,7 @@ function decodeOwner(owner: string, bytes: Uint8Array): CasRetentionOwner {
   if (parent === owner || (bytes[4] === 1 && (count !== 0 || ownerGeneration(owner) !== null))) throw new Error('CAS_RETENTION_OWNER_CORRUPT')
   return Object.freeze({ owner, parent, roots: Object.freeze(roots), released: bytes[4] === 1 })
 }
-function captureUpdate(update: CasRetentionUpdate): Required<CasRetentionUpdate> {
+function captureUpdate(update: CasRetentionUpdate, limit: number): Required<CasRetentionUpdate> {
   const seen = new Set<string>()
   const owners = (update.owners ?? []).map(change => {
     const owner = validName(change.owner)
@@ -146,7 +148,7 @@ function captureUpdate(update: CasRetentionUpdate): Required<CasRetentionUpdate>
     if (typeof key !== 'string' || key.startsWith(NAMESPACE) || (value !== null && !(value instanceof Uint8Array))) throw new Error('CAS_RETENTION_WRITE_INVALID')
     return { key, value: value === null ? null : Uint8Array.from(value) }
   })
-  if (owners.length + writes.length + 1 > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
+  if (owners.length + writes.length + 1 > limit) throw new Error('BYTES_STORE_BATCH_LIMIT')
   return { owners, writes, requireActive: (update.requireActive ?? []).map(validName) }
 }
 
@@ -157,6 +159,8 @@ function captureUpdate(update: CasRetentionUpdate): Required<CasRetentionUpdate>
  */
 export class CasRetention {
   readonly supported: boolean
+  /** The most mutations one commit takes, its owners and the revision among them. */
+  readonly batchLimit: number
   readonly #store: BytesStore
   readonly #casPrefix: string
   readonly #prefix: string
@@ -170,6 +174,7 @@ export class CasRetention {
     if (this.#casPrefix.startsWith(NAMESPACE)) throw new Error('CAS_RETENTION_NAME_INVALID')
     this.#prefix = NAMESPACE + encodeURIComponent(this.#casPrefix) + '/'
     this.#revisionKey = this.#prefix + 'revision'
+    this.batchLimit = store.conditionalBatchLimit ?? BYTES_STORE_CONDITIONAL_BATCH_LIMIT
     this.supported = store.conditionalBatch !== undefined && (store.keys !== undefined || store.iteratePrefix !== undefined || store.entries !== undefined)
   }
   #assertSupported(): void { if (!this.supported) throw new Error('CAS_RETENTION_UNSUPPORTED') }
@@ -264,10 +269,28 @@ export class CasRetention {
     }
     throw new Error('CAS_RETENTION_CONTENTION')
   }
+  /**
+   * Trees said to be here whole, each node and all it links in public, as of `sweep`: nothing was deleted since. The latest last.
+   * Whoever opens a large tree again reads this instead of thousands of its nodes.
+   */
+  async whole(sweep: bigint): Promise<readonly string[]> {
+    if (!this.supported) return []
+    const bytes = await this.#store.get(this.#prefix + 'whole')
+    if (bytes === null || bytes.length < 8 || bytes.length % 32 !== 8 || new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(0) !== sweep) return []
+    return Array.from({ length: (bytes.length - 8) / 32 }, (_, i) => bytesToHex(bytes.subarray(8 + i * 32, 40 + i * 32)))
+  }
+  /** Says so of `roots`, whose nodes are all stored, for those who open this store later. `sweep`: the last deletion that whoever found them whole knew of. */
+  async noteWhole(roots: readonly string[], sweep: bigint): Promise<void> {
+    if (!this.supported || (await this.revision()).revision === 0n) return
+    const kept = [...new Set([...roots].reverse())].slice(0, CAS_RETENTION_MAX_WHOLE).reverse(), bytes = new Uint8Array(8 + kept.length * 32)
+    new DataView(bytes.buffer).setBigUint64(0, sweep)
+    kept.forEach((hash, i) => { bytes.set(hexToBytes(hash), 8 + i * 32) })
+    await this.#store.put(this.#prefix + 'whole', bytes, { durability: 'relaxed' })
+  }
   /** Return null on contention. Callers can rebuild prepared writes if the sweep epoch changed. */
   async tryCommit(revision: CasRetentionRevision, update: CasRetentionUpdate, options?: BytesStoreWriteOptions): Promise<CasRetentionRevision | null> {
     this.#assertSupported()
-    return this.#tryCommit(Object.freeze({ ...revision }), captureUpdate(update), options)
+    return this.#tryCommit(Object.freeze({ ...revision }), captureUpdate(update, this.batchLimit), options)
   }
   async #tryCommit(revision: CasRetentionRevision, update: Required<CasRetentionUpdate>, options?: BytesStoreWriteOptions): Promise<CasRetentionRevision | null> {
     const expected = revisionBytes(revision), next = nextRevision(revision, false)
@@ -331,7 +354,7 @@ export class CasRetention {
   /** Convenience retry for fixed writes/root changes. */
   async commit(update: CasRetentionUpdate, options?: BytesStoreWriteOptions): Promise<CasRetentionRevision> {
     this.#assertSupported()
-    const captured = captureUpdate(update)
+    const captured = captureUpdate(update, this.batchLimit)
     if (captured.owners.some(change => !('release' in change) && ownerGeneration(change.owner) === null && change.mode === 'replace')) throw new Error('CAS_RETENTION_REPLACEMENT_UNGUARDED')
     return this.#guarded(revision => this.#tryCommit(revision, captured, options))
   }
@@ -378,8 +401,8 @@ export class CasRetention {
   async createOwner(input: { readonly label: string; readonly roots: readonly string[]; readonly parent?: string; readonly writes?: readonly BytesStoreMutation[] }, options?: BytesStoreWriteOptions): Promise<{ readonly owner: string; readonly revision: CasRetentionRevision }> {
     this.#assertSupported()
     const label = validName(input.label), roots = rootsOf(input.roots), parent = input.parent === undefined ? undefined : validName(input.parent)
-    const writes = captureUpdate(input.writes === undefined ? {} : { writes: input.writes }).writes
-    if (writes.length + 2 > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
+    const writes = captureUpdate(input.writes === undefined ? {} : { writes: input.writes }, this.batchLimit).writes
+    if (writes.length + 2 > this.batchLimit) throw new Error('BYTES_STORE_BATCH_LIMIT')
     return this.#enqueue(async () => {
       for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
         const pause = contentionPause(attempt)

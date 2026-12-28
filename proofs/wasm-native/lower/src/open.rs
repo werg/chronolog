@@ -1,27 +1,24 @@
 //! The open file of a program: all that a checker has to know of a module, in chunks of 1,024 bytes of which it needs only those that a run used. BLAKE3 hashes such chunks as the leaves of a tree, so the
 //! file's plain hash is enough to check any of them.
 //!
-//! Every chunk stands for itself. A module is lowered to the same file wherever it lies among those of a run: a line says where it leads and not by which number, and a cell which of its module's it is.
-//! [`Lines::at`] and [`Cells::at`] give both their numbers.
+//! Every chunk stands for itself. A module is lowered to the same file wherever it lies among those of a run: its lines say only their numbers in the module, and its cells are those of the module in place 0,
+//! as the tables of its root have them too. Whoever reads them puts them in their place.
 //!
 //! ```text
-//! head    words: FORMAT, 1 for the system itself and else 0, where the system begins, chunks of the head, of lines, of cells, how many lines; pages, most pages, table; the program's globals of its memory and of itself; how many facts, facts
+//! head    words: FORMAT, 1 for the system itself and else 0, where the system begins, chunks of the head, of lines, of cells, how many lines; pages, most pages, table, 1 if it shares a table; the program's globals of its memory and of itself; its form; how many facts with lines and without, facts, facts
 //! lines   first line u32, how many u16, 0 u16; the lines
-//! cells   kind u8, 0 u8, runs u16, from u32, to u32; runs: how many zeros u32, how many values u16, the values
+//! cells   space u16, runs u16, from u32, to u32; runs: how many zeros u32, how many values u16, the values
 //! ```
-//! The cells between `from` and `to` that no run names are zero, and those of the chunks of one kind follow on each other without a gap. A run whose number has the highest bit is of entries of tables,
-//! which have a line in their lowest bits.
+//! A chunk of cells speaks for those of one space of the module from `from` to `to`, by how far they are from its first one. Those that no run names are zero, and the chunks of one space follow on each
+//! other without a gap. A run whose number has the highest bit is of entries of tables, which have the module's number in them, too.
 
-use crate::program::{
-    Class, Ended, FIRST_GLOBAL, GLOBALS, Inst, LINE_BITS, LINE_FUEL, MEMORY_MASK, OWNER_MASK, Unit,
-    floats::sum::WHERE,
-};
+use crate::program::{Class, Ended, GUEST_ROOM, Inst, LINE_BITS, LINE_FUEL, NOWHERE, floats::sum::WHERE};
 
 pub const CHUNK: usize = 1024;
 /// The first word. It changes with whatever changes the file.
-pub const FORMAT: u64 = u64::from_le_bytes(*b"wn-open1");
+pub const FORMAT: u64 = u64::from_le_bytes(*b"wn-open2");
 /// Words of the head before the facts.
-const HEAD: usize = 13;
+const HEAD: usize = 16;
 const LINES_HEAD: usize = 8;
 const CELLS_HEAD: usize = 12;
 /// Of how many values a run has: they are entries.
@@ -32,53 +29,14 @@ const ENTRIES: u64 = 1 << 15;
 pub struct Broken;
 type Read<T> = Result<T, Broken>;
 
-/// Where a program lies in a run: its first line, and the first cells of its globals, of its memory and of its tables.
-#[derive(Clone, Copy, Debug)]
-pub struct Place {
-    pub first_line: u64,
-    /// Its owner and its memory, as in a frame's word.
-    pub who: u64,
-    pub globals: u64,
-    pub memory: u64,
-    pub table: u64,
-    /// What its own entries of tables have besides what the file says.
-    pub entry: u64,
-}
-impl Unit {
-    pub fn place(&self) -> Place {
-        Place {
-            first_line: self.first_line(),
-            who: self.who,
-            globals: GLOBALS + (self.first_global + FIRST_GLOBAL) as u64,
-            memory: self.first_cell(),
-            table: self.first_entry,
-            entry: 0,
-        }
-    }
-}
-
+/// A cell of a module that isn't zero at first: in which of its spaces, how far from the first one, and what it has in place 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Kind {
-    /// What the program has as an owner, and with its memory.
-    Own = 0,
-    OfMemory = 1,
-    Memory = 2,
-    /// Entries of tables, and whatever else lies there.
-    Table = 3,
-}
-impl Kind {
-    pub const ALL: [Self; 4] = [Self::Own, Self::OfMemory, Self::Memory, Self::Table];
-
-    /// The first cell of this kind.
-    pub fn first(self, of_memory: u64, at: &Place) -> u64 {
-        match self {
-            Self::Own => at.globals + of_memory + (at.who & OWNER_MASK),
-            Self::OfMemory => at.globals + (at.who & MEMORY_MASK),
-            Self::Memory => at.memory,
-            Self::Table => at.table,
-        }
-    }
+pub struct Value {
+    pub space: usize,
+    pub at: u64,
+    pub value: u64,
+    /// Whether it is the entry of a table, which has the module's number in it, too.
+    pub entry: bool,
 }
 
 /// Where a line leads: so many lines further, or to a number that is the same for all programs. Those are the ends that the first one has for all, what closes a run, and what has no proof.
@@ -234,23 +192,24 @@ impl<'a> Lines<'a> {
     pub fn read(chunk: &'a [u8]) -> Read<Self> {
         let mut rest = Bytes(chunk);
         let (first, count) = (rest.number(4)? as u32, rest.number(4)?);
+        // None has the number of a line of another module
         let count = u16::try_from(count)
             .ok()
-            .filter(|n| *n > 0 && first < 1 << LINE_BITS)
+            .filter(|n| *n > 0 && first as u64 + *n as u64 <= NOWHERE as u64)
             .ok_or(Broken)?;
         Ok(Self { first, count, rest })
     }
-    /// Each line with its number, for a program that lies there.
-    pub fn at(mut self, at: &Place) -> impl Iterator<Item = Read<(u64, Inst)>> + use<'a> {
-        let (own, first) = (at.first_line, self.first);
+    /// Each line with its number in a run, for a module whose first line has this one.
+    pub fn at(mut self, own: u64) -> impl Iterator<Item = Read<(u64, Inst)>> + use<'a> {
+        let first = self.first;
         (first..first + self.count as u32).map(move |i| Ok((own + i as u64, self.rest.line(i)?)))
     }
 }
 
 /// A chunk of cells.
 pub struct Cells<'a> {
-    pub kind: Kind,
-    /// The cells of this kind that it speaks for.
+    pub space: usize,
+    /// The cells of this space that it speaks for.
     pub from: u32,
     pub to: u32,
     runs: u16,
@@ -259,35 +218,40 @@ pub struct Cells<'a> {
 impl<'a> Cells<'a> {
     pub fn read(chunk: &'a [u8]) -> Read<Self> {
         let mut rest = Bytes(chunk);
-        let kind = *Kind::ALL.get(rest.number(2)? as usize).ok_or(Broken)?;
+        let space = rest.number(2)? as usize;
         let runs = rest.number(2)? as u16;
         let [from, to] = [rest.number(4)? as u32, rest.number(4)? as u32];
         if from >= to {
             return Err(Broken);
         }
         Ok(Self {
-            kind,
+            space,
             from,
             to,
             runs,
             rest,
         })
     }
-    /// Every cell that isn't zero, in order, for a program that lies there.
-    pub fn at(mut self, of_memory: u64, at: &Place) -> Read<Vec<(u64, u64)>> {
-        let first = self.kind.first(of_memory, at);
+    /// Every cell that isn't zero, in order.
+    pub fn values(mut self) -> Read<Vec<Value>> {
         let mut cell = self.from as u64;
         let mut all = vec![];
         for _ in 0..self.runs {
             cell += self.rest.number(4)?;
             let count = self.rest.number(2)?;
-            let more = if count & ENTRIES != 0 { at.entry } else { 0 };
+            let entry = count & ENTRIES != 0;
             for _ in 0..count & !ENTRIES {
-                let v = self.rest.number(8)?;
-                if v == 0 || cell >= self.to as u64 {
+                let value = self.rest.number(8)?;
+                // An entry has something in any other place, whatever it has in place 0
+                if (value == 0 && !entry) || cell >= self.to as u64 {
                     return Err(Broken);
                 }
-                all.push((first + cell, v.checked_add(more).ok_or(Broken)?));
+                all.push(Value {
+                    space: self.space,
+                    at: cell,
+                    value,
+                    entry,
+                });
                 cell += 1;
             }
         }
@@ -306,14 +270,20 @@ pub struct Head {
     pub memory_pages: u32,
     pub max_pages: u32,
     pub table_len: u64,
+    /// Whether it has a table that it shares with libraries, or shares another one's.
+    pub linked: bool,
     /// How many globals the program has with its memory, and as an owner.
     pub globals: [u32; 2],
+    /// 0 for a program, 1 for a library, 2 for a library of programs with exceptions.
+    pub form: u32,
+    /// What the system has to know of the module if it has its lines, and if it has none, because the first program of the run has none either.
     pub facts: Vec<u64>,
+    pub bare: Vec<u64>,
 }
 impl Head {
     /// The head of a file, which is all of it for a module that isn't lowered: then the rules refuse it, or it has nowhere to begin.
     pub fn write(&self) -> Vec<u8> {
-        let head = (8 * (HEAD + self.facts.len())).div_ceil(CHUNK);
+        let head = (8 * (HEAD + self.facts.len() + self.bare.len())).div_ceil(CHUNK);
         let [_, lines, cells] = self.chunks.map(u64::from);
         let [of_memory, own] = self.globals.map(u64::from);
         let words = [
@@ -327,11 +297,14 @@ impl Head {
             self.memory_pages as u64,
             self.max_pages as u64,
             self.table_len,
+            self.linked as u64,
             of_memory,
             own,
+            self.form as u64,
             self.facts.len() as u64,
+            self.bare.len() as u64,
         ];
-        let words = words.iter().chain(&self.facts);
+        let words = words.iter().chain(&self.facts).chain(&self.bare);
         let mut out: Vec<u8> = words.flat_map(|w| w.to_le_bytes()).collect();
         out.resize(head * CHUNK, 0);
         out
@@ -359,11 +332,17 @@ impl Head {
         let chunks = [small()?, small()?, small()?];
         let lines = small()?;
         let [memory_pages, max_pages, table_len] = [small()?, small()?, small()?];
+        let linked = small()?;
         let globals = [small()?, small()?];
-        let n = small()? as usize;
+        let form = small()?;
+        let [n, m] = [small()? as usize, small()? as usize];
         if n > rest.0.len() / 8
-            || lines >= 1 << 26
+            || m > rest.0.len() / 8 - n
+            || lines >= NOWHERE
             || memory_pages > max_pages
+            || linked > 1
+            || globals.iter().map(|n| *n as u64).sum::<u64>() > GUEST_ROOM as u64
+            || form > 2
         {
             return Err(Broken);
         }
@@ -373,6 +352,7 @@ impl Head {
             _ => return Err(Broken),
         };
         let facts = (0..n).map(|_| rest.number(8)).collect::<Read<_>>()?;
+        let bare = (0..m).map(|_| rest.number(8)).collect::<Read<_>>()?;
         Ok(Self {
             system,
             chunks,
@@ -380,27 +360,22 @@ impl Head {
             memory_pages,
             max_pages,
             table_len: table_len as u64,
+            linked: linked == 1,
             globals,
+            form,
             facts,
+            bare,
         })
-    }
-    /// How many cells of a kind there are at first.
-    pub fn cells(&self, kind: Kind) -> u64 {
-        match kind {
-            Kind::Own => self.globals[1] as u64,
-            Kind::OfMemory => self.globals[0] as u64,
-            Kind::Memory => self.memory_pages as u64 * 8192,
-            Kind::Table => self.table_len,
-        }
     }
     pub fn total(&self) -> u64 {
         self.chunks.iter().map(|n| *n as u64).sum()
     }
 }
 
-/// The whole file. `facts`: what the system has to know of the module, where it lies left out.
-pub fn file(unit: &Unit, facts: &[u64]) -> Vec<u8> {
-    let own = 0..unit.lines.len() as u32;
+/// The whole file. `head`: what it says but for how many chunks and lines there are. `spaces`: how many cells each space of the module has that chunks speak for. `values`: every cell of them that isn't
+/// zero, by space and then by place.
+pub fn file(head: Head, all_lines: &[Inst], spaces: &[u64], values: &[Value]) -> Vec<u8> {
+    let own = 0..all_lines.len() as u32;
     let mut lines: Vec<u8> = vec![];
     let (mut chunk, mut first, mut one) = (vec![], 0u32, vec![]);
     let mut count = 0u32;
@@ -410,7 +385,7 @@ pub fn file(unit: &Unit, facts: &[u64]) -> Vec<u8> {
         lines.append(chunk);
         lines.resize(lines.len().next_multiple_of(CHUNK), 0);
     };
-    for (n, i) in (0..).zip(&unit.lines) {
+    for (n, i) in (0..).zip(all_lines) {
         one.clear();
         pack(i, n, &own, &mut one);
         if LINES_HEAD + chunk.len() + one.len() > CHUNK {
@@ -420,35 +395,19 @@ pub fn file(unit: &Unit, facts: &[u64]) -> Vec<u8> {
         chunk.append(&mut one);
         count += 1;
     }
-    close(&mut chunk, first, count);
+    if count > 0 {
+        close(&mut chunk, first, count);
+    }
 
-    let place = unit.place();
-    let of_memory = unit.of_memory as u64;
-    let entries = |cell: u64| {
-        unit.entries
-            .iter()
-            .any(|(first, n)| (*first..first + n).contains(&cell))
-    };
     let mut cells: Vec<u8> = vec![];
-    for kind in Kind::ALL {
-        let first = kind.first(of_memory, &place);
-        let end = match kind {
-            Kind::Own => (unit.globals.len() - unit.of_memory) as u64,
-            Kind::OfMemory => of_memory,
-            Kind::Memory => unit.memory_pages as u64 * 8192,
-            Kind::Table => unit.table_len,
-        };
-        let all = unit
-            .cells()
-            .filter(|(at, _)| (first..first + end).contains(at));
-        let mut all = all.map(|(at, v)| (at - first, v)).peekable();
+    for (space, &end) in spaces.iter().enumerate() {
+        let mut all = values.iter().filter(|v| v.space == space).peekable();
         let mut from = 0;
         while from < end {
             // Zeros before, whether they are entries, values
             let mut runs: Vec<(u32, bool, Vec<u64>)> = vec![];
             let (mut cell, mut used) = (from, CELLS_HEAD);
-            while let Some((at, v)) = all.peek().copied() {
-                let entry = kind == Kind::Table && entries(at);
+            while let Some(&&Value { at, value, entry, .. }) = all.peek() {
                 let joins = at == cell && runs.last().is_some_and(|r| r.1 == entry);
                 used += if joins { 8 } else { 14 };
                 if used > CHUNK {
@@ -457,14 +416,13 @@ pub fn file(unit: &Unit, facts: &[u64]) -> Vec<u8> {
                 if !joins {
                     runs.push(((at - cell) as u32, entry, vec![]));
                 }
-                let more = if entry { place.entry } else { 0 };
-                runs.last_mut().unwrap().2.push(v - more);
+                runs.last_mut().unwrap().2.push(value);
                 cell = at + 1;
                 all.next();
             }
             // Up to the next one that isn't zero
-            let to = all.peek().map_or(end, |(at, _)| *at);
-            cells.extend([kind as u8, 0]);
+            let to = all.peek().map_or(end, |v| v.at);
+            cells.extend((space as u16).to_le_bytes());
             cells.extend((runs.len() as u16).to_le_bytes());
             cells.extend((from as u32).to_le_bytes());
             cells.extend((to as u32).to_le_bytes());
@@ -478,20 +436,14 @@ pub fn file(unit: &Unit, facts: &[u64]) -> Vec<u8> {
             from = to;
         }
     }
-    let of_memory = of_memory as u32;
     let mut out = Head {
-        system: unit.system,
         chunks: [
             0,
             (lines.len() / CHUNK) as u32,
             (cells.len() / CHUNK) as u32,
         ],
-        lines: unit.lines.len() as u32,
-        memory_pages: unit.memory_pages,
-        max_pages: unit.max_pages,
-        table_len: unit.table_len,
-        globals: [of_memory, unit.globals.len() as u32 - of_memory],
-        facts: facts.to_vec(),
+        lines: all_lines.len() as u32,
+        ..head
     }
     .write();
     out.append(&mut lines);

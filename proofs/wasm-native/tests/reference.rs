@@ -15,7 +15,6 @@ use chronolog_wasm_native::{
 fn reference(wasm: &[u8], args: &[&str], stdin: &[u8]) -> (String, u64, u64) {
     let inv = Invocation {
         args: args.iter().map(|a| a.to_string()).collect(),
-        cwd: "/".into(),
         stdin: stdin.to_vec(),
         max_fuel: 1 << 40,
         max_memory_bytes: 1 << 26,
@@ -66,7 +65,7 @@ fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
         (instructions, fuel)
     );
     if prove {
-        let (system, boundary) = (System::new(used, 1, false, 1), program.boundary(&run.shown));
+        let (system, boundary) = (System::new(used, 1, false, 1), program.boundary(&run, &run.shown));
         let proof = system.prove(&[], &boundary, |_| columns.clone(), rng());
         system.verify(&[], &boundary, &proof).unwrap();
     }
@@ -515,30 +514,35 @@ fn an_entry_that_is_taken_back_is_not_called() {
     assert!(program.run(&lower::input(&[], &[]), 1 << 22).is_err());
 }
 
-/// An entry of a table has 16 bits for its function's type. With more shapes than that the last would pass for the first.
+/// A call through a table to a function of another type traps, however many types there are and however long they are.
 #[test]
-fn more_types_than_a_table_can_tell_apart_have_no_program() {
-    let module = |others: usize| {
-        let others: String = (0..others)
-            .map(|n| {
-                let one = |i: usize| ["i32", "i64", "f32", "f64"][n >> (2 * i) & 3];
-                let all: Vec<_> = (0..8).map(one).collect();
-                format!("(type (func (param {})))", all.join(" "))
-            })
-            .collect();
+fn every_type_is_told_apart_in_a_table() {
+    let compiled = |types: &str, first: &str, last: &str, args: &str, body: &str| {
         let text = format!(
-            r#"(module (type $first (func (result i32))) {others} (type $last (func (result i64)))
+            r#"(module (type $first (func {first})) {types} (type $last (func {last}))
               (memory 1) (table 1 funcref) (elem (i32.const 0) $f)
-              (func $f (type $last) (i64.const 7))
-              (func (export "_start") (drop (call_indirect (type $first) (i32.const 0)))))"#
+              (func $f (type $last) {body})
+              (func (export "_start") {args} (call_indirect (type $first) (i32.const 0)) drop))"#
         );
-        let wasm = wat::parse_str(text).unwrap();
-        compile_module(&wasm, 1 << 26, false, TargetArch::PortableIr).unwrap()
+        compile_module(&wat::parse_str(text).unwrap(), 1 << 26, false, TargetArch::PortableIr).unwrap()
     };
+    let others = |n: usize| -> String {
+        let one = |n: usize, i: usize| ["i32", "i64", "f32", "f64"][n >> (2 * i) & 3];
+        let of = |n| (0..8).map(|i| one(n, i)).collect::<Vec<_>>().join(" ");
+        (0..n).map(|n| format!("(type (func (param {})))", of(n))).collect()
+    };
+    let ends = |module: &_| lower::lower(module).unwrap().run(&lower::input(&[], &[]), 1 << 22).map(|_| ());
     // The last one has the number 65,537; `_start` has one of its own
-    assert!(lower::lower(&module(65_535)).is_err());
-    let few = lower::lower(&module(100)).unwrap();
-    assert!(few.run(&lower::input(&[], &[]), 1 << 22).is_err());
+    for n in [100, 65_535] {
+        let types = others(n);
+        assert!(ends(&compiled(&types, "(result i32)", "(result i64)", "", "(i64.const 7)")).is_err());
+        ends(&compiled(&types, "(result i32)", "(result i32)", "", "(i32.const 7)")).unwrap();
+    }
+    // Longer than one word can spell out: they differ in the last parameter alone
+    let long = |last: &str| format!("(param {} {last}) (result i32)", ["i32"; 30].join(" "));
+    let args = "(i32.const 1)".repeat(31);
+    assert!(ends(&compiled("", &long("i32"), &long("f32"), &args, "(i32.const 7)")).is_err());
+    ends(&compiled("", &long("i32"), &long("i32"), &args, "(i32.const 7)")).unwrap();
 }
 
 /// Modules that the reference never starts, or whose calls it refuses, aren't lowered.

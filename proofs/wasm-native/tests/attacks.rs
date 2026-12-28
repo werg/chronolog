@@ -5,6 +5,7 @@ use binius_core::{
     constraint_system::{ConstraintSystem, Operand, ValueSegment},
 };
 use chronolog_wasm_native::{
+    modules::Outline,
     chip::{Chip, Lin},
     machine::{Class, FRAME, Inst, Program, Runs, Unit, chips},
     system::System,
@@ -99,7 +100,7 @@ fn every_tag_has_one_length() {
     }
     let p = five();
     let run = p.run(&[], 10).unwrap();
-    let b = p.boundary(&run.shown);
+    let b = p.boundary(&run, &run.shown);
     for (tag, words) in b.push.iter().chain(&b.pull) {
         put(*tag, words.len(), "the boundary");
     }
@@ -107,11 +108,10 @@ fn every_tag_has_one_length() {
         chronolog_wasm_native::stated::hidden(),
         chronolog_wasm_native::stated::translation(),
     ] {
-        let program = Program {
-            pinned: false,
-            ..program
-        };
-        let b = program.boundary(&run.shown);
+        for (tag, words) in Outline::of(&program).boundary(&run.shown).push {
+            put(tag, words.len(), "a boundary with roots");
+        }
+        let b = program.boundary(&run, &run.shown);
         for (tag, words) in b.push.iter().chain(&b.pull) {
             put(*tag, words.len(), "a boundary of our own modules");
         }
@@ -147,7 +147,7 @@ fn five() -> Program {
 fn every_byte_of_a_proof_counts() {
     let p = five();
     let run = p.run(&[], 10).unwrap();
-    let boundary = p.boundary(&run.shown);
+    let boundary = p.boundary(&run, &run.shown);
     let used: Vec<(Chip, usize)> = chips()
         .into_iter()
         .zip(&run.logs)

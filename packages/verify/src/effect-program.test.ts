@@ -1,7 +1,7 @@
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession, LogService, createLog, createLogIdentity } from '@chronolog/peer-session'
-import { bindLogEffects } from '@chronolog/peer-session/effects'
+import { bindLogEffects, createSessionEffects } from '@chronolog/peer-session/effects'
 import { describe, expect, it } from 'vitest'
 import { effectPayloadDigest, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
 
@@ -45,7 +45,7 @@ describe('ordinary pinned effect decisions', () => {
       const intentions = (await app.query<{ intentions: Record<string, { id: string; payload: unknown }> }>('payments', null)).intentions
       const intent = Object.values(intentions)[0]!
       const input = { effectId: intent.id, destination: 'ledger', payloadDigest: effectPayloadDigest(intent.payload as never) }
-      const effects = app.effects()
+      const effects = createSessionEffects(app)
       const release = (value: typeof input) => effects.request(value)
       const read = () => app.query('effects', { query: 'release', arguments: { effectId: intent.id } })
 

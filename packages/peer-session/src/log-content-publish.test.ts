@@ -4,7 +4,8 @@ import { putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_PROFILE } from '@ch
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT } from '@chronolog/materializer/named-content'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
-import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { signHostRequest } from './datalog-authority.js'
 
 describe('content that waited for the service', () => {

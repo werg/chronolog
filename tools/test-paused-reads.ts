@@ -14,8 +14,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { chromium, firefox, webkit, type Browser } from '@playwright/test'
 import { build } from 'esbuild'
@@ -38,8 +37,7 @@ const workspace = resolve(import.meta.dirname, '..')
 const { outputFiles } = await build({ entryPoints: ['tools/lib/paused-reads-worker.ts'], absWorkingDir: workspace, tsconfig: resolve(workspace, 'tsconfig.base.json'),
   bundle: true, format: 'esm', platform: 'browser', target: 'es2022', external: ['module', 'binaryen'], write: false, logLevel: 'error' })
 const workerCode = outputFiles[0]!.contents
-const materializer = createRequire(join(workspace, 'packages/materializer/package.json'))
-const quickjs = await readFile(join(dirname(materializer.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json')), 'dist/emscripten-module.wasm'))
+const quickjs = await readFile(join(workspace, 'packages/materializer/wasm/quickjs.wasm'))
 
 /** The device's Worker, and `onDevice` for one method of it at a time. */
 const PAGE = `<!doctype html><meta charset="utf-8"><title>Paused reads</title><script>
@@ -71,7 +69,7 @@ const server = createServer((request, response) => {
     } else if (path === '/worker.js') {
       response.setHeader('Content-Type', 'text/javascript')
       response.end(workerCode)
-    } else if (path === '/emscripten-module.wasm') {
+    } else if (path === '/wasm/quickjs.wasm') {
       response.setHeader('Content-Type', 'application/wasm')
       response.end(quickjs)
     } else if (path === '/setup') response.end(setup)
@@ -90,7 +88,7 @@ origin = `http://127.0.0.1:${address.port}`
 const seeds = { signingSeed: new Uint8Array(32).fill(7), wrapSeed: new Uint8Array(64).fill(8) }, identity = createLogIdentity(seeds)
 const genesis = await createLog(service.service, { finality: notaryPolicy(service.service.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }),
   creator: identity, creatorAccountId: 'owner' })
-const node = await LogApplicationSession.open({ genesis, identity, host: service.service, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: 'all' } })
+const node = await LogApplicationSession.open({ genesis, identity, host: service.service, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
 await node.sync()
 const descriptorRef = await bindReader(node, await compileWasmContinuation(wat(readerText()), { ...READER_LIMITS, allowWasi: true, polls: 'io+fuel' }))
 setup = encodeLogWire({ genesis, seeds, descriptorRef } satisfies PausedReadsLog)

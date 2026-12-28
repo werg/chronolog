@@ -27,10 +27,16 @@ export interface TreeExports extends CheckExports {
   nodes_digest(tree: number, size: number): number
   nodes_build(nodes: number, size: number): number
   nodes_edit(nodes: number, tree: number, size: number): number
+  nodes_edit_with(nodes: number, tree: number, size: number): number
+  nodes_told(nodes: number, size: number): number
+  nodes_list(nodes: number, tree: number, size: number): number
+  nodes_differ(nodes: number, was: number, tree: number, size: number): number
+  whole_value(depth: number, size: number): number
   nodes_whole(nodes: number, tree: number, size: number): number
   nodes_keys(nodes: number, tree: number, size: number): number
   nodes_proof(tree: number, neighbours: number, size: number): number
   nodes_write(nodes: number, tree: number): number
+  nodes_write_after(nodes: number, tree: number, before: number): number
 }
 
 /**

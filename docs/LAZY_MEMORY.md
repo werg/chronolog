@@ -1,9 +1,8 @@
 # Lazy process memory
 
 A resumed process should fetch the memory pages its run touches, not its whole image. This page
-compares the ways to get there for the two kinds of process Chronolog runs, and recommends one for
-each. It is the U2 and U8 entry of the lazy replica audit (`LAZY_REPLICAS.md` on the lazy-replicas
-track).
+compares the ways to get there and recommends one. It is the U2 entry of the lazy replica audit
+(`LAZY_REPLICAS.md` on the lazy-replicas track).
 
 ## Where things stand
 
@@ -16,11 +15,6 @@ track).
   shared and bounded (`requestContent`), so the remaining cost is how many pages are fetched. A
   program compiled with the residency check (`residency: true`, opt-in) resumes lazily instead: see
   [Wasm continuations: residency check](#wasm-continuations-residency-check).
-- **Machines** (`riscv-linux-v1`, the RISC-V emulator) already fault pages lazily. Guest RAM is
-  read through `chronolog_pages.read`, and an emulator that exports `cm_resume` stops cleanly on a
-  missing page (`pageMissing`: the faulting instruction did not happen). The host then fetches the
-  page and continues the same machine (`machine-bridge.ts`). What machines lack is a working set to
-  prefetch. Every page a resume touches costs a round trip.
 
 Wasm has no page faults. Linear memory is one array. A load from a page that was never filled
 reads zeros, which is a wrong answer and not a fault. Every option for Wasm continuations therefore
@@ -78,9 +72,6 @@ instance's stack is suspended natively.
 
 A checkpoint records the pages the run touched, and a resume prefetches them in one bounded batch.
 
-- **Machines.** The emulator sees every page access, so it can record the touched set at no extra
-  cost (U8). A resume then fetches the working set in one request instead of one round trip per
-  fault, and lazy faulting still covers the rest. This is a pure win.
 - **Wasm continuations.** Without a residency check, a run cannot start with any page absent. A
   working set alone changes only the order of the full fetch, not its size. Recording reads also
   needs the check. Pages a quantum wrote come free, though: `writeDirtyMerkleMemory` already
@@ -90,38 +81,6 @@ A checkpoint records the pages the run touched, and a resume prefetches them in 
   stay out of the step's output and read set: two devices that recorded different sets agree on
   everything else. It can travel in the checkpoint node as unhashed advice, or as a separate node
   the checkpoint does not commit to.
-
-## Machines: recorded working sets
-
-Option D is in place for machines.
-
-- **Recording.** A machine records each RAM page it reads or writes through `chronolog_pages`: the
-  first `MACHINE_HOT_PAGES_MAX` (1024 pages, 4 MiB) it touches. The record costs nothing the guest
-  sees. At each checkpoint the sandbox keeps a working set, `{ from, to, pages }`, with the RAM root
-  the machine opened at and the roots it checkpointed to. The sandbox hands the sets to
-  `onMachineWorkingSets` once the invocation ends.
-- **Advice, not state.** `DerivationTable` stores a run's sets as one content node
-  (`chronolog-machine-hot-pages/v1`, at most 64 KiB, pages as runs, roots as bare hashes, no
-  links). The node is not part of the output, the read set or any key. The run's claim names it
-  beside its read set: `context: { reads, hotPages }`. Two replicas that recorded different sets
-  sign different claims of the same run, and those claims agree on everything that counts. Fetching
-  the node never pulls a RAM tree.
-- **Prefetch.** Before a machine run, the table looks at each content root the request names. It
-  finds advice for that root in one of two places:
-  - the claims of this run, which give its exact working set when this replica verifies it;
-  - the claim of the answer whose output named the root, for the next step.
-
-  The table fetches the pages under that root with `prefetchMerklePages`, one request per tree
-  level: the manifest, the interior nodes on the pages' paths, then the leaves. It fetches no
-  sibling and no subtree, and a root it ran from or to is never prefetched again.
-- **Cost.** Without advice, the fold's fault on the RAM root fetched the whole image, then ran
-  again. With advice, the run starts with the touched pages present: no restart, and one request per
-  tree level (five for a 256 MiB machine) after the advice node. A page the advice missed faults in as before.
-- **Determinism.** Fuel charges every node a run visits, whether the node was held or fetched, so
-  a prefetched page costs the guest what a faulted one did. A missing-page stop is never a
-  checkpoint (`MachineCallLog`). The sets stay out of outputs and read sets. Tests in
-  `materializer/src/machine-hot-pages.test.ts` compare the output root and usage vector of an eager
-  cold replica, a cold replica with the advice, and the replica that ran first.
 
 ## Wasm continuations: residency check
 
@@ -149,7 +108,9 @@ compiled with `compileWasmContinuation(bytes, { residency: true })`. It is **off
   the program waits in the call, where the engine can keep its stack ([a step pauses where it lacks
   content](WASI_PROCESSES.md#a-step-pauses-where-it-lacks-content)): nothing the step did is done again. For
   what the device does not hold, or on another engine, the attempt ends and the quantum runs
-  again from its checkpoint with the pages fetched (A).
+  again from its checkpoint with the pages fetched (A). All that is loaded while it waits goes into its
+  memory at once, and still counts as untouched until the program touches it: the store's cache may let go
+  of it before that.
 - **Speculation.** After a miss in guest code that waiting does not settle, the attempt goes on as if the absent pages held
   zeros, to learn the other pages it needs, and ends at the first host call that touches memory, at
   its end (an outcome, a trap or a stop alike), or after `WASM_CONTINUATION_SPECULATION_PAGES`
@@ -171,10 +132,14 @@ compiled with `compileWasmContinuation(bytes, { residency: true })`. It is **off
   previous image, and only pages the run touched are compared, so an untouched page is never
   written back. The `pageReads` charge stays `ceil(memoryBytes / 4096)`.
 - **Working sets.** A resident quantum records the pages it filled or wrote
-  (`QuantumWorkingSet`, `{ from, to, pages }` over the memory roots it resumed from and checkpointed
-  to). `DerivationTable` keeps them as machines' advice (`chronolog-machine-hot-pages/v1`), names
-  them in the claim beside its read set, and before a quantum runs prefetches the advised pages of
-  the memory root it resumes from, one request per tree level. A run with this advice starts with
+  (`WorkingSet`, `{ from, to, pages }` over the memory roots it resumed from and checkpointed
+  to, the first `HOT_PAGES_MAX`, 1024, pages). `DerivationTable` stores a run's sets as one content
+  node (`chronolog-hot-pages/v1`, at most 64 KiB, pages as runs, roots as bare hashes, no links),
+  which is not part of the output, the read set or any key. The run's claim names it beside its
+  read set, `context: { reads, hotPages }`: two replicas that recorded different sets sign claims of
+  the same run that agree on everything that counts. Before a quantum runs, the table prefetches
+  the advised pages of the memory root it resumes from, one request per tree level and no sibling
+  or subtree, and never the pages of a root it ran from or to. A run with this advice starts with
   its pages present and misses none of them.
 - **Determinism.** The output, read set, usage vector and fuel of a quantum are identical whether
   memory is lazy or eager, warm or cold, advised or not. Tests in
@@ -223,7 +188,7 @@ that safe is preemption:
   application's `prefetch: false` turn idle prefetch off for anyone who wants less.
 - **What, highest first.**
   1. What the page asks for: `app.prefetch(refs | { topic }, { priority: 'idle' })`, which returns
-     a handle whose `cancel()` drops the job. A topic means the pages its processes and machines
+     a handle whose `cancel()` drops the job. A topic means the pages its processes
      resume from next and the content its latest facts name.
   2. Working sets: a claimed answer that carries its claimers' advice (`hotPages`) hands it to
      the session (`onResumeAdvice`). `DerivationTable.prefetchAdvised` fetches those pages under
@@ -289,7 +254,6 @@ are unchanged, and so is the TLA+ state space.
 
 ## Recommendation
 
-- **Machines: D, done** (above).
 - **Wasm continuations: A with speculation, and D's prefetch, implemented and opt-in** (above).
   - The residency check sits in the pass that meters ([OWN_PAUSING.md](OWN_PAUSING.md)). Bulk
     operations (`memory.copy`, `memory.fill`) check every page of their range, and pages added by

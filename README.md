@@ -55,6 +55,7 @@ Next steps:
 - [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restarts and the admission trace.
 - [Building on Chronolog](docs/EXTERNAL_DX.md): the `chronolog` CLI (`npx --package @chronolog/pack chronolog init my-app --template counter`), TypeScript reducer types, npm dependencies and multi-peer tests.
 - [Session API](packages/peer-session/README.md): reads, writes, waits, named commands and queries.
+- [Drafts](docs/DRAFTS.md): what somebody types, seen by the others before it is written.
 
 ## The reservation demo
 
@@ -93,7 +94,7 @@ To run it from a checkout, use Node.js 24.5+ and pnpm 10.12.4: `pnpm install --f
 
 Tables can carry row-level write policies, and rows can be sealed to selected readers.
 
-**Permissions without a server.** Membership, grants and bindings are authority facts in the log, evaluated by one [Datalog authority model](docs/AUTHORITY_MODEL.md) at each operation's position in the order. A permission revoked at one point applies to everything after it, on every replica.
+**Permissions without a server.** Membership, grants and bindings are authority facts in the log, judged by one [authority model](docs/AUTHORITY_MODEL.md) at each operation's position in the order. A permission revoked at one point applies to everything after it, on every replica.
 
 **Encryption and blind hosting.** Private data is encrypted per **key group**: removing a reader starts a new key that they never get. Public control state is committed separately, so a host without keys can still store, sync and check it. All signatures and key exchange are post-quantum: ML-DSA-65 and ML-KEM-768 ([details](docs/POST_QUANTUM_CRYPTOGRAPHY.md)).
 
@@ -122,9 +123,10 @@ Most applications need only `@chronolog/peer-session`. The other packages are it
 | [`@chronolog/peer-session`](packages/peer-session/README.md) | The session API (`LogApplicationSession`, `LogSession`, `LogService`), sync, key groups, admission, browser and Node devices, content mirrors |
 | [`@chronolog/pack`](packages/pack/README.md) | The `chronolog` CLI, deterministic reducer bundling, a determinism linter, npm/JSR ingestion |
 | [`@chronolog/materializer`](packages/materializer/README.md) | The kernel's sandboxes (QuickJS-NG, WebAssembly), fuel and stack limits, standard modules |
+| [`@chronolog/ui`](packages/ui/README.md) | Apps written and proved in Lean, with Material UI and Radix UI, and a Guard beside the key ([what it is for](docs/PROVABLE_APPS.md)) |
 | [`chronolog-db`](packages/sqlite-cas/README.md) | Merkle-paged SQLite with full-text and vector search |
 | [`@chronolog/kernel`](packages/kernel/src/index.ts) | Signed entries, settlement clocks, fuel metering, Negentropy set reconciliation |
-| [`@chronolog/datalog`](packages/datalog/src/index.ts) | The rule language that rights are written in ([what it can say](docs/DATALOG_SPEC.md)) |
+| [`@chronolog/datalog`](packages/datalog/src/index.ts) | A rule language for derived tables ([what it can say](docs/DATALOG_SPEC.md)) |
 | [`@chronolog/prolly`](packages/prolly/src/index.ts) | Prolly trees with diffs and inclusion/absence proofs |
 | [`@chronolog/state-tree`](packages/state-tree/README.md) | Binary Merkle state tree (`tree.wasm`), single-place proofs, seats, `shown` and authority trees (not on npm; exported via `@chronolog/peer-session/shown`) |
 | [`@chronolog/home-identity`](packages/home-identity/README.md) | Faceted Home identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll`, and Sign in with Home (exported via `@chronolog/peer-session/home-identity`) |

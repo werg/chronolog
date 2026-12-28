@@ -18,7 +18,6 @@ fn main() {
     let asked = |fuel| Invocation {
         args: args[2..].to_vec(),
         stdin: stdin.clone(),
-        cwd: "/".into(),
         max_fuel: fuel,
         max_memory_bytes: 1 << 28,
         ..Default::default()
@@ -53,7 +52,7 @@ fn main() {
     let start = Instant::now();
     let proof =
         stated::prove_process(&program, &module, asked(good), MOST, 1 << 25, rng()).unwrap();
-    let shards = proof.shards.proofs.len();
+    let shards = proof.shards.count();
     let bytes: usize = proof.shards.proofs.iter().map(Vec::len).sum();
     println!(
         "proved in {:?}, {shards} shards, {bytes} bytes",

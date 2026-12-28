@@ -6,6 +6,7 @@
 import { decodeUtf8, joinBytes, utf8 } from '@chronolog/canonical'
 import type { PipeEnd, ProcessSchedule } from './process-schedule.js'
 import type { StoredContent } from './paged-file.js'
+import { InvalidCheckpointError } from './sandbox-errors.js'
 import { ENTRY_BYTES } from './wasi-held.js'
 
 export const IN_ACCESS = 0x1, IN_MODIFY = 0x2, IN_ATTRIB = 0x4, IN_CLOSE_WRITE = 0x8, IN_CLOSE_NOWRITE = 0x10, IN_OPEN = 0x20, IN_MOVED_FROM = 0x40, IN_MOVED_TO = 0x80,
@@ -283,12 +284,12 @@ export class Watches {
     this.#nextId = nextId
     this.#cookie = cookie
     for (const { id, pipe, nextWd } of open) {
-      if (!schedule.state(pipe).writers) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+      if (!schedule.state(pipe).writers) throw new InvalidCheckpointError()
       this.#open.set(id, { id, pipe, nextWd, watches: new Map() })
       schedule.feed(pipe, 'news')
     }
     const kept = list === undefined ? [] : listed(contentKey(list), () => load(list))
-    if (kept.length > MAX_WATCHES || kept.some(([id]) => !this.#open.has(id))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+    if (kept.length > MAX_WATCHES || kept.some(([id]) => !this.#open.has(id))) throw new InvalidCheckpointError()
     for (const [id, wd, mask, path] of kept) this.#has({ of: this.#open.get(id)!, wd, path, mask })
     this.#kept = list
     for (const { watches } of this.#open.values()) for (const watch of [...watches.values()]) if (!allowed(watch.path)) this.#ends(watch)

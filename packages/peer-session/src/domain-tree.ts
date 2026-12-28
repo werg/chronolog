@@ -5,7 +5,6 @@
  * |---|---|
  * | `topic`, `write` | by topic: its state, the id of its last accepted write |
  * | `tree` | by topic of a batch program: its state, a tree of its own that hangs here by its root. No topic stands here and under `topic` too |
- * | `waiting` | by topic of a batch program: what was added and the program could not put in, in the order of the log. Only where there is any |
  * | `program` | by topic, and by the name with a `*` that topics are made by: the hash of the program bound to it |
  * | `own` | by topic that somebody introduced: its reducer and whose it is (`OwnTopic`) |
  * | `results` | by topic: the results it keeps, by their numbers |
@@ -23,7 +22,7 @@
 import { bytesToHex, concatBytes, equalBytes, hexToBytes, fitsTemplate, isTemplate, sha256Sync, templateOf, utf8 } from '@chronolog/canonical'
 import { aes256GcmOpenSync, aes256GcmSealSync, epochKeyCommitment, hkdfSha256, throwHostFault } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer/state-node'
-import { contentMaps, contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
+import { contentMaps, contentResourceHashes, mayNameContent, sealedContentIds, type CasNode } from '@chronolog/records'
 import { ALLOWANCE_BYTES, EntryHistory, markPath, noRows, OnceMarks, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type OutboxRow, type OwnTopic, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
 import { type HistoryEnd, historyAfter, historyLength, outcomeRoot } from './domain-history.js'
 import type { ChainRow, LogRows } from './log-rows.js'
@@ -66,30 +65,99 @@ const NONCE = new Uint8Array(12)
 /** A key for each part and the places of the content it leads to: they say all that is sealed, so none ever seals two things. */
 const partKey = (key: StateKey, digest: Uint8Array, places: readonly string[]): Uint8Array => hkdfSha256(key.seal, digest, concatBytes(utf8('part'), ...places.map(hexToBytes)), 32)
 
-const EMPTY = { topic: {}, tree: {}, waiting: {}, program: {}, own: {}, write: {}, results: {}, last: {}, imported: {}, guests: {}, once: {} }
+const EMPTY = { topic: {}, tree: {}, program: {}, own: {}, write: {}, results: {}, last: {}, imported: {}, guests: {}, once: {} }
 const NOTHING = noRows()
+
+/** Path in `DomainTree` to a batch topic's own state tree (`['tree', ...segments, '']`).
+ *  Because no topic segment may be empty, `['tree', ...prefix.split('/')]` is a single Merkle node
+ *  whose digest commits to `prefix` and every topic below it, and nothing outside that branch. */
+export const treeTopicPath = (topic: string): Path => ['tree', ...topic.split('/'), '']
+/** Minimal nested `{}` skeleton under `tree` so `Tree.keysAt(treeTopicPath(topic))` finds every ancestor segment. */
+export const treeTopicSkeleton = (topic: string): Record<string, unknown> => ({
+  tree: topic.split('/').reduceRight<Record<string, unknown>>((acc, seg) => ({ [seg]: acc }), {}),
+})
+/** Path in `DomainTree` to the branch root of `prefix` and everything below it (`''` for all batch topics). */
+export const treeBranchPath = (prefix: string): Path => prefix === '' ? ['tree'] : ['tree', ...prefix.split('/')]
+/** Path relative to the root of `['tree']` (or relative to `prefix`) for a batch topic and optional inner steps. */
+export const topicPathInTree = (topic: string, ...sub: Path): Path => topic === '' ? ['', ...sub] : [...topic.split('/'), '', ...sub]
+
+/** Every non-empty `/`-prefix of every batch topic currently present in `states`. */
+function batchPrefixes(states: TopicState): Set<string> {
+  const out = new Set<string>()
+  for (const topic of states.keys()) {
+    const raw = states.raw(topic)
+    if (!(raw instanceof TopicTree) || raw.state === null) continue
+    const parts = topic.split('/')
+    for (let i = 1; i <= parts.length; i++) out.add(parts.slice(0, i).join('/'))
+  }
+  return out
+}
 
 const resultRow = (r: WriteResult): unknown => [hexToBytes(r.factId), r.operationId, hexToBytes(r.authorHex), r.timeMs, r.result]
 const resultRows = ({ first, kept }: TopicResults): Map<number, unknown> => new Map(kept.map((r, i) => [first + i, resultRow(r)]))
 
-/** The edits for one topic, in a private state or a public one. It stands under `topic`, or, with a batch program, under `tree` and `waiting`, and never under both. What was there and goes needn't be loaded. */
-function topicEdits(topic: string, before: TopicState, after: TopicState, isPrivate: boolean, out: Edit[]): void {
-  const was = before.has(topic) ? before.raw(topic) : undefined, now = after.has(topic) ? after.raw(topic) : undefined
-  const wasTree = was instanceof TopicTree ? was : null, nowTree = now instanceof TopicTree ? now : null, wasPlain = before.has(topic) && wasTree === null
-  const wasLoaded = wasPlain && (!(was instanceof TopicPage) || was.resident)
-  const at = (member: 'topic' | 'tree' | 'waiting'): Path => [member, topic]
-  if (after.has(topic) && nowTree === null) {
-    const value = residentValue(now) ?? null
-    if (wasLoaded) for (const edit of changes(residentValue(was) ?? null, value, at('topic'))) out.push(edit)
-    else out.push({ path: at('topic'), value })
-  } else if (wasPlain) out.push({ path: at('topic'), gone: true })
-  const from = wasTree?.state?.root, to = nowTree?.state?.root
-  if (to === undefined) { if (from !== undefined) out.push({ path: at('tree'), gone: true }) }
-  else if (from === undefined || !equalBytes(from, to)) out.push({ path: at('tree'), known: to, private: isPrivate })
-  const waited = wasTree?.waiting ?? [], waits = nowTree?.waiting ?? []
-  if (waits.length === 0) { if (waited.length > 0) out.push({ path: at('waiting'), gone: true }) }
-  else if (waited.length === 0) out.push({ path: at('waiting'), value: waits })
-  else for (const edit of changes(waited, waits, at('waiting'))) out.push(edit)
+/** Build nested `{}` maps under `prefix` for all new descendant prefixes in `created`. */
+function nestedEmptyMaps(prefix: string, created: ReadonlySet<string>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  const lead = `${prefix}/`
+  for (const p of created) {
+    if (!p.startsWith(lead)) continue
+    const segs = p.slice(lead.length).split('/')
+    let cur = out
+    for (const seg of segs) cur = (cur[seg] ??= {}) as Record<string, unknown>
+  }
+  return out
+}
+
+/** The edits for plain topics and batch topics, in a private state or a public one. Batch topics live under `['tree', ...segments, '']` so every prefix has one branch root. */
+function allTopicEdits(before: TopicState, after: TopicState, isPrivate: boolean, creates: Edit[], out: Edit[]): void {
+  const changed = [...after.changedSince(before)]
+  if (changed.length === 0) return
+  let anyTreeChange = false
+  for (const topic of changed) {
+    const was = before.has(topic) ? before.raw(topic) : undefined, now = after.has(topic) ? after.raw(topic) : undefined
+    const wasTree = was instanceof TopicTree ? was : null, nowTree = now instanceof TopicTree ? now : null, wasPlain = before.has(topic) && wasTree === null
+    const wasLoaded = wasPlain && (!(was instanceof TopicPage) || was.resident)
+    const atPlain: Path = ['topic', topic]
+    if (after.has(topic) && nowTree === null) {
+      const value = residentValue(now) ?? null
+      if (wasLoaded) for (const edit of changes(residentValue(was) ?? null, value, atPlain)) out.push(edit)
+      else out.push({ path: atPlain, value })
+    } else if (wasPlain) out.push({ path: atPlain, gone: true })
+    if (wasTree !== null || nowTree !== null) anyTreeChange = true
+  }
+  if (!anyTreeChange) return
+  const beforePre = batchPrefixes(before), afterPre = batchPrefixes(after)
+  // Create each maximal new branch subtree once (non-overlapping paths) before writing `known` leaves
+  const newPrefixes = new Set([...afterPre].filter(p => !beforePre.has(p)))
+  for (const p of newPrefixes) {
+    const slash = p.lastIndexOf('/')
+    const parent = slash < 0 ? '' : p.slice(0, slash)
+    if (parent === '' || !newPrefixes.has(parent)) {
+      creates.push({ path: treeBranchPath(p), value: nestedEmptyMaps(p, newPrefixes) })
+    }
+  }
+  // Update or remove each changed batch topic leaf; prune empty ancestor branches canonically
+  const pruned = new Set<string>()
+  for (const topic of changed) {
+    const was = before.has(topic) ? before.raw(topic) : undefined, now = after.has(topic) ? after.raw(topic) : undefined
+    const from = was instanceof TopicTree ? was.state?.root : undefined, to = now instanceof TopicTree ? now.state?.root : undefined
+    if (to !== undefined) {
+      if (from === undefined || !equalBytes(from, to)) out.push({ path: treeTopicPath(topic), known: to, private: isPrivate })
+    } else if (from !== undefined) {
+      if (afterPre.has(topic)) out.push({ path: treeTopicPath(topic), gone: true })
+      else {
+        const parts = topic.split('/')
+        let topGone = topic
+        for (let i = parts.length - 1; i >= 1; i--) {
+          const ancestor = parts.slice(0, i).join('/')
+          if (afterPre.has(ancestor)) break
+          topGone = ancestor
+        }
+        if (!pruned.has(topGone)) { pruned.add(topGone); out.push({ path: treeBranchPath(topGone), gone: true }) }
+      }
+    }
+  }
 }
 
 /** `log` as a value. */
@@ -128,7 +196,8 @@ function readHistory(value: unknown): EntryHistory {
 }
 
 /** The edits that lead from the tree of `before` to that of `after`: work for what is another object in the two, where one began as a copy of the other. */
-function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null, logAfter: LogRows | null, isPrivate: boolean, beforeHasExport = false): { readonly base: Edit[]; readonly records: Edit[] } {
+function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null, logAfter: LogRows | null, isPrivate: boolean, beforeHasExport = false): { readonly creates: Edit[]; readonly base: Edit[]; readonly records: Edit[] } {
+  const creates: Edit[] = []
   const out: Edit[] = []
   const records: Edit[] = []
   if (logBefore !== logAfter) {
@@ -140,7 +209,7 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
     out.push(after.history.count === 0 ? { path: ['history'], gone: true }
       : { path: ['history'], value: after.history.end<HistoryEnd>((from, entries) => historyAfter(from, entries.map(outcomeRoot))) })
   }
-  for (const topic of after.states.changedSince(before.states)) topicEdits(topic, before.states, after.states, isPrivate, out)
+  allTopicEdits(before.states, after.states, isPrivate, creates, out)
   for (const [at, was, now] of [['program', before.programs, after.programs], ['write', before.writes, after.writes]] as const) for (const key of now.changedSince(was)) {
     const id = now.get(key)
     out.push(id === undefined ? { path: [at, key], gone: true } : { path: [at, key], value: hexToBytes(id) })
@@ -264,12 +333,7 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
       }
     }
   }
-  return { base: out, records }
-}
-
-const addsOf = (value: unknown): readonly Uint8Array[] => {
-  if (!Array.isArray(value) || value.length === 0 || !value.every(add => add instanceof Uint8Array)) throw damaged('what waits for a topic')
-  return value
+  return { creates, base: out, records }
 }
 
 /** A map as the tree gives it: with text keys only it is an object, and so is an empty one. */
@@ -391,18 +455,17 @@ export class DomainTree {
     this.#tops.set(ref.root, ref)
     const tree = this.#parts.open(hexToBytes(ref.root))
     return this.#reading(tree, async () => {
-      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log, history, deadlines, exportKeys, outReceivers, own] = await Promise.all([
-        this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['tree'], 'keys'), this.#at(tree, ['waiting']), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']), this.#at(tree, ['guests']), this.#marksOf(tree),
+      const [names, trees, programs, writes, results, last, imported, guests, once, log, history, deadlines, exportKeys, outReceivers, own] = await Promise.all([
+        this.#at(tree, ['topic'], 'keys'), this.#collectTreeTopics(tree, []), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']), this.#at(tree, ['guests']), this.#marksOf(tree),
         this.#at(tree, ['log'], 'whole', null), this.#at(tree, ['history'], 'whole', null), this.#at(tree, ['deadlines'], 'whole', null), this.#at(tree, ['export'], 'keys', null), this.#at(tree, ['out'], 'keys', null), this.#at(tree, ['own']),
       ])
-      if ((trees as string[]).length > 0) await this.#topics.ready()
+      if (trees.length > 0) await this.#topics.ready()
       const states = new TopicState()
       for (const topic of names as string[]) states.set(topic, this.#page(tree, ['topic', topic], rows => rows.states.raw(topic), value => value))
-      const waits = new Map(entriesOf(waiting).map(([topic, adds]) => [topic as string, addsOf(adds)]))
-      for (const topic of new Set([...trees as string[], ...waits.keys()])) {
+      for (const topic of trees) {
         // One name has one state
         if (states.has(topic)) throw damaged(`${topic} stands under two members`)
-        states.set(topic, new TopicTree((trees as string[]).includes(topic) ? this.#treeAt(tree, topic) : null, waits.get(topic)))
+        states.set(topic, new TopicTree(this.#treeAt(tree, topic)))
       }
       const ids = (value: unknown) => new SharedMap(entriesOf(value).map(([topic, id]) => [topic as string, hexOf(id)]))
       const rows: DomainRows = {
@@ -480,18 +543,60 @@ export class DomainTree {
     return this.#reading(tree, async () => readLog(await this.#at(tree, ['log']))).finally(() => { this.#drop(tree) })
   }
 
+  /** Recursively collects all batch topic names under `['tree', ...prefix]` (each topic's state stands under `''`). */
+  async #collectTreeTopics(tree: PartsTree, prefix: readonly string[]): Promise<string[]> {
+    const keys = await this.#at(tree, ['tree', ...prefix], 'keys') as string[]
+    const out: string[] = []
+    if (prefix.length > 0 && keys.includes('')) out.push(prefix.join('/'))
+    const subs = keys.filter(k => k !== '')
+    if (subs.length > 0) {
+      const nested = await Promise.all(subs.map(seg => this.#collectTreeTopics(tree, [...prefix, seg])))
+      for (const list of nested) out.push(...list)
+    }
+    return out
+  }
+
   /**
    * What the state `ref` has at `path`, whose first step is a topic of a batch program: a witness that leads to `root`, the root over all those topics (what stands
    * at `tree`). It loads the parts on the way there and no others, also in the program's own tree. `witness` is null without a `path`.
    */
-  async proveTopics(ref: StateRef, path: Path | null, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly witness: Uint8Array | null }> {
+  async proveTopics(ref: StateRef, path: Path | null, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly witness: Uint8Array | null; readonly path?: Path }> {
     return this.#proving(ref, async (tree, until) => {
       const root = await until(() => this.#parts.digest(tree, ['tree']))
       if (root === null) throw damaged('it has no topics of batch programs')
       if (path === null) return { root, witness: null }
-      const topic = path.length === 0 ? null : await until(() => this.#parts.digest(tree, ['tree', path[0]!]))
-      const witness = await until(() => this.#parts.proof(tree, 1, ['tree', ...path], options), topic === null ? undefined : digest => this.#loadTopic(String(path[0]), digest))
-      return { root, witness }
+      const topicName = path.length === 0 ? null : String(path[0])
+      const fullPath = topicName === null ? ['tree'] : [...treeTopicPath(topicName), ...path.slice(1)]
+      const relPath = topicName === null ? [] : topicPathInTree(topicName, ...path.slice(1))
+      const topic = topicName === null ? null : await until(() => this.#parts.digest(tree, treeTopicPath(topicName)))
+      const witness = await until(() => this.#parts.proof(tree, 1, fullPath, options), topic === null ? undefined : digest => this.#loadTopic(topicName!, digest))
+      return { root, witness, path: relPath }
+    })
+  }
+
+  /**
+   * Branch hash and Merkle proof for `prefix` and everything below it.
+   * - With `path === null`: returns the branch's root (`branchRoot`, or null if absent) and a witness proving it inside `domainRoot` (`tree.root`).
+   * - With `path = [relTopic, ...sub]` (where `relTopic === ''` is `prefix` itself): returns a witness proving `[...relSegs, '', ...sub]` directly against `branchRoot`.
+   */
+  async proveBranch(ref: StateRef, prefix: string, path: Path | null, options?: { readonly neighbours?: boolean }): Promise<{ readonly domainRoot: Uint8Array; readonly branchRoot: Uint8Array | null; readonly path: Path; readonly witness: Uint8Array }> {
+    return this.#proving(ref, async (tree, until) => {
+      const bPath = treeBranchPath(prefix)
+      const branchRoot = await until(() => this.#parts.digest(tree, bPath))
+      if (path === null) {
+        const witness = await until(() => this.#parts.proof(tree, 0, bPath, options))
+        if (witness === null) throw damaged(`no proof for branch ${prefix}`)
+        return { domainRoot: tree.root, branchRoot, path: bPath, witness }
+      }
+      if (branchRoot === null) throw damaged(`branch ${prefix} is empty`)
+      const relTopic = String(path[0] ?? '')
+      const fullTopic = prefix === '' ? relTopic : relTopic === '' ? prefix : `${prefix}/${relTopic}`
+      const relPath = topicPathInTree(relTopic, ...path.slice(1))
+      const fullPath: Path = [...bPath, ...relPath]
+      const topic = await until(() => this.#parts.digest(tree, treeTopicPath(fullTopic)))
+      const witness = await until(() => this.#parts.proof(tree, bPath.length, fullPath, options), topic === null ? undefined : digest => this.#loadTopic(fullTopic, digest))
+      if (witness === null) throw damaged(`no proof for ${fullTopic} under ${prefix}`)
+      return { domainRoot: tree.root, branchRoot, path: relPath, witness }
     })
   }
 
@@ -499,9 +604,11 @@ export class DomainTree {
   async prove(ref: StateRef, paths: readonly Path[], options?: { readonly neighbours?: boolean }): Promise<Uint8Array> {
     return this.#proving(ref, async (tree, until) => {
       for (const path of paths) {
-        // In the tree of a batch program its own nodes lie
-        const topic = path[0] !== 'tree' || path.length < 3 ? null : await until(() => this.#parts.digest(tree, path.slice(0, 2)))
-        await until(() => this.#parts.proof(tree, 0, path, options), topic === null ? undefined : digest => this.#loadTopic(String(path[1]), digest))
+        // In the tree of a batch program its own nodes lie below the empty-string marker `''`
+        const emptyAt = path[0] === 'tree' ? path.indexOf('', 1) : -1
+        const topicName = emptyAt > 1 ? path.slice(1, emptyAt).map(String).join('/') : null
+        const topic = topicName === null || path.length <= emptyAt + 1 ? null : await until(() => this.#parts.digest(tree, path.slice(0, emptyAt + 1)))
+        await until(() => this.#parts.proof(tree, 0, path, options), topic === null ? undefined : digest => this.#loadTopic(topicName!, digest))
       }
       return until(() => this.#parts.proofOf(tree, paths, options))
     })
@@ -520,8 +627,8 @@ export class DomainTree {
   }
 
   /**
-   * Loads a part of a batch program's topic. What it says is only for the program: nobody looks here for content that it names. A program may keep its trees in
-   * nodes of another form than ours (`stateParts`). Then there are no witnesses below its topics. A fold looks for wrong nodes, not this.
+   * Loads a part of a batch program's topic. What it says is only for the program: nobody looks here for content that it names. A fold looks for
+   * wrong nodes, not this.
    */
   async #loadTopic(topic: string, digest: Uint8Array): Promise<void> {
     await this.#topics.ready()
@@ -529,14 +636,14 @@ export class DomainTree {
     if (part === null) throw damaged('not a part of a state')
     try { this.#parts.load(digest, part.bytes) } catch (error) {
       throwHostFault(error)
-      throw new Error(`BATCH_PROOF_FORMAT: a node of ${topic} is wrong, or its program keeps another kind of tree`, { cause: error })
+      throw damaged(`a wrong node of ${topic}`)
     }
     this.#links.set(bytesToHex(digest), { hash, links: part.links })
   }
 
   /** The state of a batch program's topic in `tree`, whose names are loaded. */
   #treeAt(tree: PartsTree, topic: string): TreeState {
-    const root = this.#parts.digest(tree, ['tree', topic])
+    const root = this.#parts.digest(tree, treeTopicPath(topic))
     if (root === null || 'found' in root) throw damaged(`the tree of ${topic}`)
     return this.#topicNodes.at(root, this.#placeOf(root))
   }
@@ -673,7 +780,7 @@ export class DomainTree {
   }
 
   /** The content that the values of a part name: a store keeps it as long as the part. */
-  #namesIn(bytes: Uint8Array): readonly string[] { return contentResourceHashes(valuesIn(bytes, this.#key !== undefined)) }
+  #namesIn(bytes: Uint8Array): readonly string[] { return mayNameContent(bytes) ? contentResourceHashes(valuesIn(bytes, this.#key !== undefined)) : [] }
 
   /** The part's own bytes, once it is sure that it leads to the content its values name and to nothing else: others keep whatever it leads to. */
   #readNames(bytes: Uint8Array, places: readonly string[]): Uint8Array {
@@ -714,17 +821,16 @@ export class DomainTree {
       if (n < near) [point, near] = [other, n]
     }
     log = log === undefined ? point.log : log
-    const { base, records } = edits(point.rows, rows, point.log, log, this.#key !== undefined, point.hasExport === true)
-    if (base.length === 0 && records.length === 0) {
+    const { creates, base, records } = edits(point.rows, rows, point.log, log, this.#key !== undefined, point.hasExport === true)
+    if (creates.length === 0 && base.length === 0 && records.length === 0) {
       this.#points = this.#points.filter(p => p !== point)
       return this.#keep({ rows, log, tree: point.tree, hasExport: rows.exports.size > 0 || (point.hasExport === true && rows.exports.size === 0) })
     }
-    const mid = base.length === 0 ? point.tree : this.#parts.with(point.tree, base)
-    if ('found' in mid) throw damaged('a part of a state that changed was not loaded')
-    let tree = mid
-    if (records.length > 0) {
-      const next = this.#parts.with(mid, records)
-      if (mid !== point.tree) this.#parts.release(mid)
+    let tree = point.tree
+    for (const step of [creates, base, records]) {
+      if (step.length === 0) continue
+      const next = this.#parts.with(tree, step)
+      if (tree !== point.tree) this.#parts.release(tree)
       if ('found' in next) throw damaged('a part of a state that changed was not loaded')
       tree = next
     }
@@ -736,6 +842,13 @@ export class DomainTree {
   /** The root of `rows`, with what the log goes by there if somebody is to sign it. */
   root(rows: DomainRows, log: LogRows | null = null): Uint8Array { return this.#point(rows, log).tree.root }
 
+  /** The branch root covering `prefix` and every batch topic below it (null if empty), without touching anything outside that branch. */
+  branchRoot(rows: DomainRows, prefix: string, log: LogRows | null = null): Uint8Array | null {
+    const digest = this.#parts.digest(this.#point(rows, log).tree, treeBranchPath(prefix))
+    if (digest !== null && 'found' in digest) throw damaged('a part on the way was not loaded')
+    return digest
+  }
+
   /** By topic, one digest over all that a query of it can read of it: state, results, program and last write. Work for what changed since it was asked last. */
   topicRoots(rows: DomainRows): SharedMap<string> {
     const { of, roots: last } = this.#topicRoots, roots = last.copy(), { tree } = this.#point(rows)
@@ -745,7 +858,7 @@ export class DomainTree {
       if (!rows.states.has(topic)) { roots.delete(topic); continue }
       // A batch program is bound to the name with the `*`, and its topics have no row of their own
       const own = rows.states.raw(topic) instanceof TopicTree, bound = own && !rows.programs.has(topic) ? boundBy(topic, rows.programs) : topic
-      const digests = (own ? [['tree', topic], ['waiting', topic], ['program', bound], ['write', topic]] : [['topic', topic], ['results', topic], ['program', topic], ['own', topic], ['write', topic]]).map(path => {
+      const digests = (own ? [treeTopicPath(topic), ['waiting', topic], ['program', bound], ['write', topic]] : [['topic', topic], ['results', topic], ['program', topic], ['own', topic], ['write', topic]]).map(path => {
         const digest = this.#parts.digest(tree, path)
         if (digest !== null && 'found' in digest) throw damaged('a part on the way was not loaded')
         return digest ?? new Uint8Array(32)

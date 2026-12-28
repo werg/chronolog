@@ -3,7 +3,7 @@
 //!
 //! What the fields hold for a process, where the form leaves that open:
 //!
-//! - `environment`: the variables as the program gets them (`PWD` is among them).
+//! - `environment`: the variables as the program gets them.
 //! - `grants`: stable JSON of what is not as it is without: `executables`, `packages`, `packageInodes`, `processes`, `programLimits`, `queriesLog`, `writes`. Empty if nothing is.
 //!   `executables` are the programs of `packages`, so a run that may start nothing has the same name whoever proves it.
 //! - `effects`: stable JSON of `commands`, `writes` and `cwd`, empty if the run left none of them.
@@ -42,7 +42,6 @@ pub struct Invocation {
     pub args: Vec<String>,
     /// The effective environment (`{ ...toolDefaults, ...inputs.env }`), any order.
     pub env: Vec<(String, String)>,
-    pub cwd: String,
     pub stdin: Vec<u8>,
     pub time_ms: i64,
     pub intent_id: String,
@@ -97,7 +96,7 @@ fn limits_json(l: &Limits) -> Option<Json> {
 
 impl Invocation {
     pub fn env_list(&self) -> Vec<String> {
-        crate::host::env_list(&self.cwd, &self.env)
+        crate::host::env_list(&self.env)
     }
 
     /// The run's first program's memory maximum (`wasiProgramMemory`).
@@ -195,14 +194,13 @@ impl Invocation {
         out.into_bytes()
     }
 
-    /// Wire encoding of the private guest input: `CWPI6`, then length-prefixed fields.
+    /// Wire encoding of the private guest input: `CWPI7`, then length-prefixed fields.
     pub fn encode(&self, module: &[u8]) -> Vec<u8> {
         let mut w = Wire(Vec::with_capacity(256 + module.len() + self.stdin.len()));
-        w.raw(b"CWPI6");
+        w.raw(b"CWPI7");
         w.bytes(module);
         w.strs(&self.args);
         w.pairs(&self.env);
-        w.str(&self.cwd);
         w.bytes(&self.stdin);
         w.raw(&self.time_ms.to_le_bytes());
         w.str(&self.intent_id);
@@ -299,11 +297,11 @@ impl Invocation {
     /// The same of bytes that an invocation begins, with those that follow it.
     pub fn decode_first(bytes: &[u8]) -> Option<(Invocation, Vec<u8>, &[u8])> {
         let mut r = WireReader { b: bytes, p: 0 };
-        if r.take(5)? != b"CWPI6" {
+        if r.take(5)? != b"CWPI7" {
             return None;
         }
         let module = r.bytes()?.to_vec();
-        let mut inv = Invocation { args: r.strs()?, env: r.pairs()?, cwd: r.string()?, stdin: r.bytes()?.to_vec(), ..Default::default() };
+        let mut inv = Invocation { args: r.strs()?, env: r.pairs()?, stdin: r.bytes()?.to_vec(), ..Default::default() };
         inv.time_ms = r.i64()?;
         inv.intent_id = r.string()?;
         inv.max_fuel = r.i64()? as u64;
@@ -549,6 +547,7 @@ pub struct RunResult {
     pub signal: Option<i32>,
     pub stdout: Stream,
     pub stderr: Stream,
+    /// The directory that the first process was in when it ended, if it is there and not `/`.
     pub cwd: Option<String>,
     pub commands: Vec<Json>,
     pub writes: Vec<(String, Vec<Json>)>,
@@ -611,7 +610,7 @@ fn output_value(r: &RunResult) -> Json {
 }
 
 /// `effects`.
-fn effects(r: &RunResult) -> Vec<u8> {
+pub fn effects(r: &RunResult) -> Vec<u8> {
     let mut entries = Vec::new();
     if !r.commands.is_empty() {
         entries.push(("commands", Json::Array(r.commands.clone())));
@@ -631,7 +630,7 @@ fn effects(r: &RunResult) -> Vec<u8> {
 }
 
 /// `reads`: the observed read set without `pure`, which an empty field says.
-fn reads(r: &RunResult) -> Vec<u8> {
+pub fn reads(r: &RunResult) -> Vec<u8> {
     match &r.reads {
         Json::Object(entries) if !entries.iter().any(|(k, v)| k == "pure" && matches!(v, Json::Bool(true))) => {
             Json::Object(entries.iter().filter(|(k, _)| k != "pure").cloned().collect()).canonical_string().into_bytes()
@@ -689,7 +688,7 @@ impl Invocation {
                 return None;
             }
             let time = u64::try_from(self.time_ms).ok()?;
-            Some((run::args(self.args.iter().map(|a| a.as_bytes()))?, run::environment(time, &self.intent_id, &self.cwd, &variables)?))
+            Some((run::args(self.args.iter().map(|a| a.as_bytes()))?, run::environment(time, &self.intent_id, &variables)?))
         };
         let (args, environment) = stated().ok_or_else(|| String::from(UNSTATED))?;
         let limits = run::limits(self.max_fuel, self.max_memory_bytes);

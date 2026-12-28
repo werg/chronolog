@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService, type LogServiceApi } from './log-session.js'
+import { createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import type { RelayedSignal } from './log-session-types.js'
 
 describe('the pushed signal stream', () => {

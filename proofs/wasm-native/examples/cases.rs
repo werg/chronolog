@@ -2,11 +2,15 @@
 //!
 //! With REQUESTS=folder it takes the requests in there instead (`<name>.json`, as `request::read` has them), and the name that a run should have is the one that the compiled reference gives it.
 //!
+//! With HIDE set, next to REQUESTS, the runs are hidden ones, and so are their proofs.
+//!
+//! With ROWS set it says how many rows each chip has.
+//!
 //! PART=i/n takes every n-th case from the i-th on, for several machines or processes.
 
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
-use chronolog_wasi_proof_core::request;
+use chronolog_wasi_proof_core::{reference, request};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
@@ -23,8 +27,8 @@ fn main() {
     let words = std::env::var("LOG_WORDS").map_or(24, |n| n.parse().unwrap());
     let (dir, cases) = match std::env::var_os("REQUESTS") {
         None => {
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
-            let cases = std::fs::read(dir.join("../../system/cases.json")).unwrap();
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/fixtures");
+            let cases = std::fs::read(dir.join("../cases.json")).unwrap();
             let cases: Vec<serde_json::Value> = serde_json::from_slice(&cases).unwrap();
             (dir, cases)
         }
@@ -66,25 +70,34 @@ fn one(
     prove: bool,
     words: usize,
 ) -> Result<String, String> {
-    let read = || request::read(&case["input"].to_string(), dir);
+    let hide = std::env::var_os("HIDE").is_some() && case["run"].is_null();
+    let read = || {
+        request::read(&case["input"].to_string(), dir).map(|(mut of, module)| {
+            if hide {
+                (of.salt, of.by) = ([7; 32], [9; 32]);
+            }
+            (of, module)
+        })
+    };
     let (of, module) = read()?;
-    let others: Vec<Vec<u8>> = of.executables.iter().map(|e| e.module.clone()).collect();
+    let others = stated::modules(&of);
     let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
     let start = Instant::now();
     let program = stated::process(&module, &others).map_err(|e| e.to_string())?;
     let lowered = start.elapsed();
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let journal = match case["journal"].as_str() {
-        Some(journal) => {
+    let run = match case["run"].as_str() {
+        Some(run) => {
             if std::env::var_os("THEIRS").is_some() {
                 let theirs = exec::run(read()?.0, &module).map_err(|e| format!("not in the reference: {e:?}"))?;
                 println!("{name}: {:?}, fuel {}", theirs.result.outcome, theirs.result.fuel_used);
             }
-            journal.into()
+            run.into()
         }
         None => {
-            let theirs = exec::run(read()?.0, &module)
-                .map_err(|e| format!("not in the reference: {e:?}"))?;
+            // The compiled reference has no libraries, and the interpreter is slow
+            let theirs = exec::run(read()?.0, &module).or_else(|_| Ok::<_, String>(reference::run(read()?.0, &module)?));
+            let theirs = theirs.map_err(|e| format!("not in the reference: {e:?}"))?;
             println!(
                 "{name}: {:?}, fuel {}",
                 theirs.result.outcome, theirs.result.fuel_used
@@ -100,25 +113,26 @@ fn one(
         "{steps} steps, lowered in {lowered:.2?}, ran in {:.2?}",
         start.elapsed()
     );
-    if hex(&said) != journal[..64] {
+    if hex(&said) != run {
         return Err("ANOTHER NAME".into());
+    }
+    // What the lists of sizes are fitted to (src/sizes.rs)
+    if std::env::var_os("ROWS").is_some() {
+        let (run, _) = stated::run_process(&program, &module, read()?.0, 1 << most).map_err(|e| e.to_string())?;
+        println!("rows {name} {:?}", run.n_rows());
     }
     if !prove {
         if std::env::var_os("LEFT").is_some() {
-            let program = chronolog_wasm_native::machine::Program {
-                pinned: false,
-                ..program.clone()
-            };
             let of = read()?.0;
             let (run, _) =
                 stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
             // What on the bus finds nothing that takes it. Slow
-            let shards = run.split(1, &mut rand::rng()).of(&program);
+            let shards = run.split(&program, 1, &mut rand::rng());
             let used = chips().into_iter().zip(&shards.sizes);
             let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
             let columns = shards.columns(0);
             let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-            let left = leftovers(&used, &program.boundary(&run.shown));
+            let left = leftovers(&used, &program.boundary(&run, &run.shown));
             for (tag, words, n) in left.iter().take(30) {
                 println!("  {tag} {n:+} {words:x?}");
             }
@@ -131,7 +145,7 @@ fn one(
         let of = read()?.0;
         let (run, _) =
             stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
-        let shards = run.split(1, &mut rand::rng()).of(&program);
+        let shards = run.split(&program, 1, &mut rand::rng());
         let used = chips().into_iter().zip(&shards.sizes);
         let used: Vec<_> = used.filter_map(|(c, log)| log.map(|_| c)).collect();
         for (c, t) in used.into_iter().zip(shards.columns(0)) {
@@ -140,17 +154,14 @@ fn one(
         }
         return Ok(out);
     }
-    // A proof has all rows of a run at once
-    if steps > 1 << 25 {
-        return Err("RIGHT, AND TOO LONG TO PROVE HERE".into());
-    }
     let start = Instant::now();
     let proof = stated::prove_process(&program, &module, read()?.0, 1 << 28, words, rand::rng())
         .map_err(|e| e.to_string())?;
     let proved = start.elapsed();
     let start = Instant::now();
     stated::verify(&program, &proof).map_err(|e| format!("a proof that doesn't hold: {e}"))?;
-    if hex(&proof.run) != journal[..64] {
+    let checked = start.elapsed();
+    if hex(&proof.run) != run {
         return Err("A PROOF OF ANOTHER NAME".into());
     }
     let mut other = proof.clone();
@@ -160,9 +171,18 @@ fn one(
     }
     let bytes: usize = proof.shards.proofs.iter().map(Vec::len).sum();
     out += &format!(
-        "; proved in {proved:.2?}, checked twice in {:.2?}, {} shards, {bytes} bytes",
-        start.elapsed(),
-        proof.shards.proofs.len()
+        "; {} lines of {} modules; proved in {proved:.2?}, checked in {checked:.2?}, {} shards, {bytes} bytes, {} GB at most",
+        program.known().map(|u| u.lines.len()).sum::<usize>(),
+        program.known().count(),
+        proof.shards.count(),
+        most_memory(),
     );
     Ok(out)
+}
+
+/// How much memory this process has had at most.
+fn most_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = status.lines().find_map(|l| l.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?.parse::<f64>().ok());
+    kb.map_or("?".into(), |kb| format!("{:.1}", kb / 1048576.0))
 }

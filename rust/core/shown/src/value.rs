@@ -181,8 +181,13 @@ impl<'a> Item<'a> {
     pub fn name(&self) -> Option<String> {
         is_name(self.text()?).then(|| self.text().unwrap().into())
     }
-    /// A step of a path as the state tree takes it: text, bytes or a whole number of 64 bits.
+    /// A step of a path as the state tree takes it: text, bytes or a whole number of 64 bits. The key of an amount is a list, `[4, step]`, and that of a map of
+    /// amounts `[5, step]`.
     pub fn step(&self) -> Option<Vec<u8>> {
+        if let Some([kind, key]) = self.list() {
+            let kind = kind.count().filter(|kind| matches!(kind, 4 | 5))? as u8;
+            return if key.list().is_some() { None } else { Some([&[kind], &key.step()?[..]].concat()) };
+        }
         match self.value {
             Value::Text(_) | Value::Bytes(_) | Value::Number(_) | Value::Below => {
                 chronolog_tree::cbor::key_step(self.raw).ok()
@@ -194,7 +199,8 @@ impl<'a> Item<'a> {
         let steps = self.list()?;
         (1..=256)
             .contains(&steps.len())
-            .then(|| steps.iter().map(Self::step).collect())?
+            .then(|| steps.iter().map(Self::step).collect::<Option<Vec<_>>>())?
+            .filter(|path| chronolog_tree::layout::path_ok(path))
     }
 }
 

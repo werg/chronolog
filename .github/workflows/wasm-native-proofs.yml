@@ -1,5 +1,6 @@
 # The trusted modules of the Wasm-native prover (seal, translate, system) are what their sources give. A verifier takes them in as they lie in
-# the repository, so a module that isn't its sources' would be trusted without anybody having read it. The prover's own tests need more memory
+# the repository, so a module that isn't its sources' would be trusted without anybody having read it. The same holds for the circuits that
+# check folded proofs (folded.pins). The prover's own tests need more memory
 # and time than this and run on our machines.
 name: Wasm-native proofs
 
@@ -24,16 +25,24 @@ concurrency:
 jobs:
   modules:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install the pinned Rust toolchain
+      - name: Install the pinned Rust toolchains
+        # The modules are built with the repository's, the prover has one of its own
         run: |
-          channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
+          for pin in rust-toolchain.toml proofs/wasm-native/rust-toolchain.toml; do
+            channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$pin")
+            rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
+          done
       - name: Build the trusted modules and compare them with those in the repository
         run: proofs/wasm-native/seal/build.sh --check
+      - name: Make the list of circuits for folded proofs and compare it with the one in the repository
+        working-directory: proofs/wasm-native
+        run: |
+          cargo run --locked --release --example folded
+          git diff --exit-code -- folded.pins
       - name: No number is cut off where sizes have 32 bits
         run: node tools/check-proof-casts.ts

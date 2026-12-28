@@ -290,7 +290,7 @@ describe('links between members', () => {
       logId, id: member.id, signingSeed: member.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
       mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: id => [author, third].find(k => k.id === id)?.publicKey ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
-      relay: async () => undefined, wakeRelay: () => undefined,
+      relay: async () => undefined, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
     })
     // A link onward to a third member, which records what is forwarded to it
     const onward: Uint8Array[] = []
@@ -348,7 +348,7 @@ describe('link frames and sibling tabs', () => {
       logId, id: device.id, signingSeed: device.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
       mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: id => [device, peer].find(k => k.id === id)?.publicKey ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
-      relay: async () => undefined, wakeRelay: () => undefined,
+      relay: async () => undefined, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
     }, { presenceTtlMs: 30_000, siblings })
     // A tab linked to the peer's one session, whose presence says it is in the room
     const linked = async (signals: LogSignals) => {

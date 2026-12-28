@@ -1,7 +1,8 @@
 /** What a domain makes of another log's steps, on every device alike: those who saw them in another order, at once, or began at a checkpoint (docs/SHOWN.md §4). */
+import { openRules } from '../../kernel/src/log-rules.fixture.js'
 import type { SignerChange } from '@chronolog/authority/signers'
 import { bytesToHex, NO_STEP, type StepName } from '@chronolog/canonical'
-import { decodeKernelCbor, DomainFoldEngine, encodeKernelCbor, type AuthorityOracle, type DomainFoldState, type DomainProgram, type LogEntry, type ShownCheck, type ShownRows } from '@chronolog/kernel'
+import { decodeKernelCbor, DomainFoldEngine, encodeKernelCbor, type LogRules, type DomainFoldState, type DomainProgram, type LogEntry, type ShownCheck, type ShownRows } from '@chronolog/kernel'
 import { sourceValue, type SourceRecord, type SourceRule } from '@chronolog/state-tree/shown'
 import { Tree } from '@chronolog/state-tree'
 import { describe, expect, it } from 'vitest'
@@ -11,7 +12,7 @@ import { AGAIN, KINDS, RULE, show, src } from '../../state-tree/src/shown.fixtur
 import { shownCheck } from './shown-check.js'
 
 const LOG = 'b'.repeat(64), PROG = '2'.repeat(64), ann = new Uint8Array(32).fill(33)
-const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }) }
+const authority: LogRules = openRules()
 /** Keeps under which step each command's rows stood, and what they said. */
 const program: DomainProgram = { hash: PROG, parallel: true, reduce: async (state, command, _input, { shown }) => ({ state: [...state as unknown[], [command, ...shown.map(s => [s.by!.step.hash.slice(0, 8), s.rows[0]!.value])]] }) }
 
@@ -29,7 +30,7 @@ function device(check: ShownCheck, from: DomainFoldState | null = null) {
   e.registerProgram(program)
   if (from === null) e.bindInitial('a', PROG, [])
   else e.importState(from)
-  const fold = async (facts: readonly Judged[]) => (await e.fold(facts.map(({ entry, rule }) => ({ entry, authority: { ...authority, source: () => rule }, authorityPosition: 0 })))).map(o => o.reason ?? o.status)
+  const fold = async (facts: readonly Judged[]) => (await e.fold(facts.map(({ entry, rule }) => ({ entry, rules: { ...authority, source: () => rule } })))).map(o => o.reason ?? o.status)
   return { fold, state: () => decodeKernelCbor(encodeKernelCbor(e.exportState())) as DomainFoldState, a: () => e.getTopicState('a'), record: () => e.getTopicState('source/home') as SourceRecord }
 }
 let clock = AT

@@ -10,9 +10,9 @@ import { LogSession } from './log-session.js'
 import type { PutContentRequest } from './log-session-types.js'
 import { caught, copies, fills, GROUP, KEYS, page, push, watched, writes } from './runs.fixture.js'
 
-const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: 'all' } as const
-/** For tests of how a result is sent, whatever it is worth. */
-const SENDS = { ...TRUST, claimAnySize: true } as const
+const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 } } as const
+/** A device that runs nothing: it waits for claims, whatever their size. */
+const RUNS_NOTHING = { runs: false, signers: 1, of: null } as const
 const KB = 1024
 
 /** The directory of the last commit. */
@@ -93,7 +93,8 @@ it('goes out after the entry that claims it, unless all of it is small', async (
     const value = Reflect.get(of, name, of) as unknown
     return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(of) : value
   } })
-  const app = await p.open(p.member, 1, SENDS, {}, own)
+  const app = await p.open(p.member, 1, TRUST, {}, own)
+  app.session.claimsAsked(p.owner.id, RUNS_NOTHING)
   requests.length = 0
   await p.run(app)
   await p.settle(app)
@@ -116,9 +117,10 @@ it('is looked for once and then made here, when its author left before sending i
     return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(of) : value
   } })
   const open = async () => {
-    const app = await LogApplicationSession.open({ genesis: p.genesis, identity: p.member, host: own, store, syncIntervalMs: 0, now: () => p.clock.t, derive: SENDS })
+    const app = await LogApplicationSession.open({ genesis: p.genesis, identity: p.member, host: own, store, syncIntervalMs: 0, now: () => p.clock.t, derive: TRUST })
     onTestFinished(() => app.close())
     app.session.setGroupKey('c7'.repeat(32), KEYS[0]!)
+    app.session.claimsAsked(p.owner.id, RUNS_NOTHING)
     await app.sync()
     return app
   }
@@ -128,7 +130,7 @@ it('is looked for once and then made here, when its author left before sending i
   await author.close()
   // Its author said that it claims it: nobody waits for that any more
   p.clock.t += 60_000
-  const asked = vi.spyOn(p.host, 'getContent'), other = await p.open(p.owner, 1, SENDS)
+  const asked = vi.spyOn(p.host, 'getContent'), other = await p.open(p.owner, 1, TRUST)
   await caught(other)
   expect(other.session.costs()).toMatchObject({ trustedSteps: 0, executedSteps: 1 })
   expect(await lastTree(other)).toBe(tree)
@@ -176,12 +178,13 @@ it.each([true, false])('counts what a run computed as work, not what it wrote (a
   expect(await lastTree(other)).toBe(await lastTree(p.a))
 })
 
-it.each([true, false])('is there for a device that runs nothing where every size is claimed (`claimAnySize`: %s)', async claimAnySize => {
-  const p = await page({ ...TRUST, claimAnySize }, [writes('/src/big', ready)])
+it.each([true, false])('is there for a device that runs nothing once that asked, whatever its size (asked: %s)', async asked => {
+  const p = await page(TRUST, [writes('/src/big', ready)])
+  if (asked) p.a.session.claimsAsked(p.member.id, RUNS_NOTHING)
   await p.run(p.a)
   await p.settle(p.a)
   const reader = await p.open(p.member, 1, { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } })
-  if (claimAnySize) {
+  if (asked) {
     await caught(reader)
     expect(await lastTree(reader)).toBe(await lastTree(p.a))
   } else expect([...reader.session.interruptedFolds.values()]).toMatchObject([{ reason: 'host-fault', message: expect.stringContaining('DERIVATION_AWAITING_ATTESTATION') as string }])

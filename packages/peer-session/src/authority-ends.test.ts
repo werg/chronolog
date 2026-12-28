@@ -1,6 +1,7 @@
 /** When rights end by the clock, and when a domain has to be closed past it. */
 import { describe, expect, it } from 'vitest'
-import { ANYONE, can, holdsWithin, PAGE, SIGNED_IN, withinUntil } from '@chronolog/authority'
+import { ANYONE, PAGE, SIGNED_IN } from '@chronolog/authority'
+import { can, holdsWithin, withinUntil } from './authority-rights.js'
 import { END_WAIT_MS, endsIn, openEnds } from './authority-ends.js'
 import { expectReplay, grant, HOUR, lend, member, MIN, page, pid, responsible, revoke, START, type Page } from './authority-page.fixture.js'
 import type { AuthorityAssertion, AuthorityGenesis } from './datalog-authority.js'
@@ -54,7 +55,7 @@ describe('ends of rights', () => {
     expect(ends(p)).toEqual([FRIDAY - 9, FRIDAY - 5, FRIDAY])
     p.ok(p.owner, [grant('acct:ann', 'writer'), grant('acct:cleo', 'admin'), responsible('job-1', 'cleo'), ...lend(key, 'ben', ['writer'])])
     expect(ends(p)).toEqual([FRIDAY - 5])
-    expect(p.state().accountOf(pid(key))).toBeUndefined()
+    expect(p.regs().accounts.get(key.id)).toBeUndefined()
   })
 
   it('wait for each other: one vote closes past all that have passed, an hour after the first, and at once where each device is approved', () => {
@@ -90,7 +91,7 @@ it('until when somebody writes in a domain is one answer, however they come to i
   p.ok(p.owner, [grant('acct:ben', 'writer', 'topic:team', FRIDAY), grant('acct:ben', 'writer', 'topic:team/plans', FRIDAY + 9), grant(SIGNED_IN, 'writer', 'topic:team/plans', FRIDAY + 1)])
   p.ok(p.owner, [grant('acct:cleo', 'admin'), { relation: 'target_policy', target: 'topic:team', inherit: false }, responsible('job-1', 'cleo'), ...lend(key, 'ben', ['writer'])])
   const seen = new Set<number>()
-  for (const subject of [...who.map(name => `acct:${name}`), `pid:${pid(key)}`, `pid:${createLogIdentity().id}`]) for (const domain of ['/', 'team']) {
+  for (const subject of [...who.map(name => `acct:${name}`), pid(key), `pid:${createLogIdentity().id}`]) for (const domain of ['/', 'team']) {
     const until = withinUntil(p.state(), subject, 'write', domain)
     seen.add(until)
     for (let at = FRIDAY - 1; at < FRIDAY + 12; at++) expect(holdsWithin(p.state(), subject, 'write', at, domain), `${subject} ${domain} ${at - FRIDAY}`).toBe(at <= until)

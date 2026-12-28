@@ -5,6 +5,7 @@ import {
   CAS_BLOB_ENCODING_HEADER,
   CAS_PACK_MAGIC,
   CAS_PACK_MEDIA_TYPE,
+  compressedCasBodyPlainLength,
   decodeCasNode,
   encodeCasPackEnd,
   encodeCasPackFrame,
@@ -56,8 +57,32 @@ async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uin
   return merged
 }
 
-function reply(status: number, body: unknown, cache = 'no-store'): Response {
-  return new Response(encodeLogValue(body) as BodyInit, { status, headers: { 'content-type': LOG_WIRE_TYPE, 'cache-control': cache } })
+function acceptsGzip(request: Request): boolean {
+  const encoding = request.headers.get('accept-encoding')
+  return encoding !== null && /\bgzip\b/iu.test(encoding)
+}
+
+function reply(status: number, body: unknown, cache = 'no-store', compress = false): Response {
+  const encoded = encodeLogValue(body)
+  if (compress && encoded.byteLength >= 1024 && typeof CompressionStream === 'function') {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoded)
+        controller.close()
+      },
+    }).pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)
+    return new Response(stream, {
+      status,
+      headers: {
+        'content-type': LOG_WIRE_TYPE,
+        'content-encoding': 'gzip',
+        'vary': 'Accept-Encoding',
+        'cache-control': cache,
+      },
+      encodeBody: 'manual',
+    } as ResponseInit)
+  }
+  return new Response(encoded as BodyInit, { status, headers: { 'content-type': LOG_WIRE_TYPE, 'cache-control': cache } })
 }
 
 /** `createLogServiceHandler(host, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
@@ -108,8 +133,8 @@ export function createLogServiceHandler(
       if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getContent uses GET' })
       return contentByGet(host, request)
     }
-    if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
-    if (request.method === 'GET' && method === 'boot') return bootByGet(host, new URL(request.url))
+    if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url), acceptsGzip(request))
+    if (request.method === 'GET' && method === 'boot') return bootByGet(host, new URL(request.url), acceptsGzip(request))
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
     if (request.headers.get('content-type') !== LOG_WIRE_TYPE) return reply(415, { error: `LOG_WIRE_TYPE: send ${LOG_WIRE_TYPE}` })
     // Allow one 4 MiB node, its link envelope, and signed root list (or the content sent with entries).
@@ -131,7 +156,7 @@ export function createLogServiceHandler(
     if (!Array.isArray(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: the body must be an argument list' })
     try {
       const result = await host.call(method as LogServiceMethod, args, options?.caller?.(request))
-      return reply(200, { result })
+      return reply(200, { result }, 'no-store', acceptsGzip(request))
     } catch (err) {
       return reply(400, { error: err instanceof Error ? err.message : String(err) })
     }
@@ -165,7 +190,7 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
       ? IMMUTABLE_CACHE : 'no-store'
-    return reply(200, { result }, cache)
+    return reply(200, { result }, cache, acceptsGzip(request))
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -190,6 +215,7 @@ function blobStreamResponse(
   contentType: string,
   wantGzip: boolean,
   rawContentLength?: number,
+  cacheControl = IMMUTABLE_CACHE,
 ): Response {
   if (wantGzip && typeof CompressionStream === 'function') {
     const compressed = stream.pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)
@@ -198,7 +224,7 @@ function blobStreamResponse(
       headers: {
         'content-type': contentType,
         [CAS_BLOB_ENCODING_HEADER]: 'gzip',
-        'cache-control': IMMUTABLE_CACHE,
+        'cache-control': cacheControl,
       },
     })
   }
@@ -207,7 +233,7 @@ function blobStreamResponse(
     headers: {
       'content-type': contentType,
       ...(rawContentLength !== undefined ? { 'content-length': String(rawContentLength) } : {}),
-      'cache-control': IMMUTABLE_CACHE,
+      'cache-control': cacheControl,
     },
   })
 }
@@ -249,16 +275,17 @@ async function blobByGet(
     const rootMap = await loadNodes([hash])
     const root = rootMap.get(hash)
     if (root === undefined) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
-    if (root.links.length > 0) {
-      // Never start a 200 stream while a root's subtree is incomplete (e.g. mid-upload loose root).
-      const { held } = await host.call('holdsContent', [logId, [hash]]) as Awaited<ReturnType<LogServiceApi['holdsContent']>>
-      if (!held.includes(hash)) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
-    }
+    // A graph still on its way here (children come first) has no root yet that vouches for it. A file of it isn't given: its reader couldn't tell that some is
+    // missing. A pack says where it ends, so it brings what is here, and the reader asks for the rest. Nobody keeps that answer
+    const whole = root.links.length === 0
+      || (await host.call('holdsContent', [logId, [hash]]) as Awaited<ReturnType<LogServiceApi['holdsContent']>>).held.includes(hash)
+    if (!whole && mediaType !== 'pack') return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
     if (mediaType === 'pack') {
       const maxPackBytes = handlerOptions?.maxStreamPackBytes ?? DEFAULT_MAX_STREAM_PACK_BYTES
       const maxPackNodes = handlerOptions?.maxStreamPackNodes ?? DEFAULT_MAX_STREAM_PACK_NODES
-      const prefetched = new Map<string, { readonly encoded: Uint8Array; readonly links: readonly string[] }>([
-        [hash, { encoded: root.encoded, links: root.links }],
+      // Each node goes as the log has it stored: this host neither packs it again nor unpacks it
+      const prefetched = new Map<string, { readonly body: Uint8Array; readonly plainBytes: number; readonly links: readonly string[] }>([
+        [hash, { body: root.encoded, plainBytes: root.encoded.byteLength, links: root.links }],
       ])
       const queue: string[] = [hash]
       const enqueued = new Set<string>([hash])
@@ -269,18 +296,17 @@ async function blobByGet(
             controller.enqueue(CAS_PACK_MAGIC)
             let emittedBytes = 0
             let emittedNodes = 0
-            let partial = false
+            let partial = false, gaps = false
             while (queue.length > 0 && !partial) {
               const batch = queue.splice(0, PACK_BFS_BATCH)
               let missing = batch.filter(h => !prefetched.has(h))
               while (missing.length > 0) {
-                const res = await host.call('getContent', [logId, missing, { closure: true, maxBytes: 2 * 1024 * 1024 }]) as Awaited<ReturnType<LogServiceApi['getContent']>>
+                const res = await host.call('getContent', [logId, missing, { encodings: ['deflate-raw'], closure: true, links: true }]) as Awaited<ReturnType<LogServiceApi['getContent']>>
                 let added = 0
                 for (const entry of res.nodes ?? []) {
                   if (prefetched.has(entry.hash) || emitted.has(entry.hash)) continue
-                  const plain = plainCasTransferBody(entry.hash, entry.encoded, MAX_STREAM_BLOB_BYTES)
-                  const decoded = decodeCasNode(plain)
-                  prefetched.set(entry.hash, { encoded: plain, links: decoded.links })
+                  const links = entry.links ?? decodeCasNode(plainCasTransferBody(entry.hash, entry.encoded, MAX_STREAM_BLOB_BYTES)).links
+                  prefetched.set(entry.hash, { body: entry.encoded, plainBytes: compressedCasBodyPlainLength(entry.encoded) ?? entry.encoded.byteLength, links })
                   added++
                 }
                 if (added === 0) break
@@ -289,15 +315,16 @@ async function blobByGet(
               for (const h of batch) {
                 const entry = prefetched.get(h)
                 prefetched.delete(h)
-                if (entry === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${h}`)
-                if (emittedNodes > 0 && (emittedNodes + 1 > maxPackNodes || emittedBytes + entry.encoded.byteLength > maxPackBytes)) {
+                if (entry === undefined && whole) throw new Error(`LOG_BLOB_NODE_MISSING:${h}`)
+                if (entry === undefined) { gaps = true; continue }
+                if (emittedNodes > 0 && (emittedNodes + 1 > maxPackNodes || emittedBytes + entry.plainBytes > maxPackBytes)) {
                   partial = true
                   break
                 }
-                controller.enqueue(encodeCasPackFrame(entry.encoded))
+                controller.enqueue(encodeCasPackFrame(entry.body))
                 emitted.add(h)
                 emittedNodes++
-                emittedBytes += entry.encoded.byteLength
+                emittedBytes += entry.plainBytes
                 for (const link of entry.links) {
                   if (!enqueued.has(link)) {
                     enqueued.add(link)
@@ -306,14 +333,15 @@ async function blobByGet(
                 }
               }
             }
-            controller.enqueue(encodeCasPackEnd(!partial))
+            controller.enqueue(encodeCasPackEnd(!partial && !gaps))
             controller.close()
           } catch (err) {
             controller.error(err)
           }
         },
       })
-      return blobStreamResponse(stream, contentType, wantGzip)
+      // Its nodes are compressed one by one already: once more takes as long as sending it, for 0.3 %
+      return blobStreamResponse(stream, contentType, false, undefined, whole ? IMMUTABLE_CACHE : 'no-store')
     }
     const tree = tryDecodeBlobTreeNode(root.bytes, root.links)
     if (tree === null) {
@@ -502,7 +530,7 @@ async function blobByGet(
  * withdrawn entry's body may stay in such a cache that long.
  * A signed (non-public) pull is a POST.
  */
-async function pullByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL): Promise<Response> {
+async function pullByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL, compress = false): Promise<Response> {
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
   const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
@@ -513,7 +541,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
     const result = (await host.call('pullAfter', args)) as { readonly more?: boolean }
     const cache = result.more === true ? `public, max-age=${PULL_CACHE_SETTLED_SECONDS}`
       : url.searchParams.has('s') ? `public, max-age=${PULL_CACHE_TAIL_SECONDS}` : 'no-store'
-    return reply(200, { result }, cache)
+    return reply(200, { result }, cache, compress)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -525,7 +553,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
  * bursts in a single edge hit without scanning R2 per visitor. Signed or cursor-resuming boots
  * stay `POST` (`no-store`).
  */
-async function bootByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL): Promise<Response> {
+async function bootByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL, compress = false): Promise<Response> {
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length !== 1) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET boot carries its arguments in a' })
   const req = args[0] as { reader?: unknown; cursors?: unknown } | null
@@ -540,7 +568,7 @@ async function bootByGet(host: { call(method: LogServiceMethod, args: readonly u
   }
   try {
     const result = await host.call('boot', args)
-    return reply(200, { result }, `public, max-age=${BOOT_CACHE_PUBLIC_SECONDS}`)
+    return reply(200, { result }, `public, max-age=${BOOT_CACHE_PUBLIC_SECONDS}`, compress)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }

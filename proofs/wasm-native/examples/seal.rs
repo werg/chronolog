@@ -37,7 +37,7 @@ fn main() -> Result<(), chronolog_wasm_native::Error> {
     println!("{} lines in {:?}", guest.lines.len(), start.elapsed());
     let size = |shards: &stated::Shards| {
         let bytes: usize = shards.proofs.iter().map(Vec::len).sum();
-        format!("{} shards: {bytes} bytes", shards.proofs.len())
+        format!("{} shards: {bytes} bytes", shards.count())
     };
     let start = Instant::now();
     let proof = stated::prove(&program, secret.as_ref(), &of, 1 << 32, words, rng())?;

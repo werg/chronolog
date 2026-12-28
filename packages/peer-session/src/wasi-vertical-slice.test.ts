@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { seedStandardModules } from '@chronolog/materializer'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 describe('chronolog/vfs on a log', () => {
   it('refuses to move a directory into its own subtree', async context => {

@@ -1,7 +1,8 @@
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 
 const messages = `export default {

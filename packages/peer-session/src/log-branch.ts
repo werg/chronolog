@@ -2,7 +2,9 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import type { CommandOutcomeRecord, DomainFoldState, EntryExpectation, TopicCommands } from '@chronolog/kernel'
 import type { DomainLogGenesis } from './log-session.js'
-import type { LogOperation, LogSimulation, LogSubmission } from './log-application.js'
+import type { ContentAddressedStore } from '@chronolog/records'
+import type { StateSnapshot } from './log-session-types.js'
+import type { LogAsking, LogContent, LogOperation, LogPlaceView, LogSimulation, LogSubmission, NamedStates } from './log-application.js'
 
 export type LogBranchUpdate = LogSubmission['updates'][number]
 /** What one update of a simulated or branch write came to. */
@@ -32,10 +34,13 @@ export interface LogBranchEntry {
 
 /** Result of submitting one command/update batch onto a branch. */
 export interface LogBranchSubmitResult {
-  readonly factId: string
+  /** `null`: it only read, on a shared branch, so there is no entry. */
+  readonly factId: string | null
   readonly accepted: boolean
+  /** Whether the branch has it now: it was accepted, and it did not only read (`mayOnlyRead`). */
+  readonly stored: boolean
   readonly outcomes: readonly LogBranchOutcome[]
-  /** Each topic the submission names, as it is after it (`topicState` gives any other). */
+  /** The topics that `states` of the submission named, as they are after it. */
   readonly states: Readonly<Record<string, unknown>>
 }
 
@@ -135,25 +140,30 @@ export interface LogBranch {
    * once for a one-shot run on a run lane (`derive.runLane`), and the branch keeps nothing of the
    * batch (no pending entry, no state change). `content` declares what its programs may read beyond
    * the references its updates carry, as for a log write (a CAS-staged `writeTree` names its files so).
+   * With `mayOnlyRead`, one that changed nothing leaves no entry.
    */
-  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'signal'> & Partial<Pick<LogAsking, 'mayOnlyRead'>> & NamedStates): Promise<LogBranchSubmitResult>
   /** Convenience single-topic write on the branch (mirrors `app.write`). */
-  write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
+  write(topic: string, command: string, input: unknown, options?: { readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
   /** Query a topic against the branch's current state. */
-  query(topic: string, input: unknown): Promise<unknown>
-  /** Read a topic's raw folded state from the branch. */
-  topicState(topic: string): unknown
+  query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  /** A topic's state on the branch. */
+  topic<T = unknown>(name: string): T | undefined
+  /** The branch as it is now, for several reads that belong together. It shows the topics of the branch's domain; programs that read other domains see them as they were then. */
+  readView(): Promise<LogPlaceView>
+  /** Content for the branch's writes. A local branch keeps what is put here to itself until `publish` (content for a private domain goes to the log, encrypted), and reads what its programs wrote. */
+  readonly content: Pick<LogContent, 'put' | 'get' | 'has'>
   /**
    * Preview a submission against the branch's current state without keeping its mutations. `signal`: as for `submit`.
    * On a local branch, with an `authorTimeMs`, the identical `submit` that follows is the entry this ran, so its
    * run, step ids and state are the ones previewed, and a second preview of it agrees.
    */
-  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'signal'>): Promise<LogSimulation>
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'signal'> & NamedStates): Promise<LogSimulation>
   /** Local only. Successive previews build on accepted batches at one snapshot.
    * Close the preview to release the snapshot. No journal or notifications. */
   openPreview?(): Promise<Pick<LogBranch, 'submit' | 'close'>>
-  /** Subscribe to branch state updates (local submits, rebases, or shared-branch syncs). */
-  subscribe(listener: () => void): () => void
+  /** Hear of changes of the branch (local submits, rebases, or shared-branch syncs). */
+  onChange(listener: () => void): () => void
   /** Rebase a local branch onto the parent log's current state (or sync a shared branch). */
   rebase(): Promise<LogBranchRebaseResult>
   /**
@@ -168,7 +178,7 @@ export interface LogBranch {
    * Promotes any locally created overlay CAS nodes before submitting and removes each entry only
    * after the parent accepts it.
    */
-  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean }): Promise<readonly LogOperation[]>
+  publish(options?: { readonly indices?: readonly number[] }): Promise<readonly LogOperation[]>
   /**
    * Read-only bounded export of reachable public CAS nodes for explicit opt-in promotion (for
    * example, transferring a locally executed checkpoint DAG before `spawn({ initialCheckpointRoot })`).
@@ -181,17 +191,34 @@ export interface LogBranch {
   destroy(): Promise<void>
 }
 
+/** What a caller reads and writes through, whether that is the log (`LogApplicationSession`) or a branch of it. */
+export interface LogPlace {
+  query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  readView(): Promise<LogPlaceView>
+  /** On the log it is sent; on a branch it is done when this resolves. `stored: false`: nothing came of it but an answer. */
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'signal'> & Partial<Pick<LogAsking, 'mayOnlyRead'>>): Promise<{ readonly stored: boolean }>
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'signal'> & NamedStates): Promise<LogSimulation>
+  onChange(listener: () => void): () => void
+  readonly content: Pick<LogContent, 'get' | 'has'>
+}
+
 /** Low-level stateful local branch engine exposed by `LogSession.openBranch`. */
 export interface SessionBranchEngine {
   readonly domain: string
   topicState(topic: string): unknown
   query(topic: string, input: unknown): Promise<unknown>
+  /** What it holds now, and reads of just that, whatever is written to it later. */
+  view(): { readonly snapshot: StateSnapshot; readonly cas: ContentAddressedStore; readonly query: (topic: string, input: unknown) => Promise<unknown> }
+  /** Where its programs read and write content. */
+  readonly cas: ContentAddressedStore | undefined
   apply: (
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly expects?: readonly EntryExpectation[]; readonly content?: readonly string[]; readonly signal?: AbortSignal },
+    options?: { readonly authorTimeMs?: number; readonly expects?: readonly EntryExpectation[]; readonly content?: readonly string[]; readonly signal?: AbortSignal; readonly states?: readonly string[]; readonly mayOnlyRead?: boolean },
   ) => Promise<{
     readonly factId: string
     readonly accepted: boolean
+    /** Whether the head moved on to it. */
+    readonly stored: boolean
     readonly outcomes: readonly CommandOutcomeRecord[]
     readonly topicStates: Readonly<Record<string, unknown>>
   }>

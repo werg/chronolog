@@ -44,7 +44,7 @@ async function sessions(context: TestContext, count: number, host = createSource
       await table.resolve(request)
       const counted = perfCounters()
       const { stdoutRef } = table.known(request)!.output as unknown as { stdoutRef: string }
-      return { blob: parseCasRef(stdoutRef), ran: counted['wasi-proc-v3.run.canonical'] ?? 0, remembered: counted['wasi-proc-v3.memo-hit'] ?? 0 }
+      return { blob: parseCasRef(stdoutRef), ran: counted['wasi-proc-v3.run'] ?? 0, remembered: counted['wasi-proc-v3.memo-hit'] ?? 0 }
     }
     // As on disk
     const read = (blob: string) => readBlobDag(new ContentAddressedStore({ store }), blob, 'public')

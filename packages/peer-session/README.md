@@ -16,10 +16,10 @@ Option bags refuse keys they do not know. `createLog`, `buildLogGenesis`, `LogSe
 `TypeError('OPTION_UNKNOWN:<key> (<where>)')` before doing any work. Nested bags are checked
 at their own level: `finality` and its `signers`, `readers` and `limits` in `settings`,
 `ingressRateLimit`, `modules` and `derive`, `checkpoints`, `peers` and `peers.retry`, and
-`presence`. The same holds for the devices (`openApplicationDevice`, `openBrowserDevice`),
+`presence`. The same holds for
 `connectLogApplication`, `connectLogPeer`, `createSessionEffects`, `createBuiltinRuntime`, the
 CAS mirror (`createCasMirrorHandler`, `createCasMirrorClient`, `createBytesStoreCasMirrorStore`),
-`notaryPolicy`, `sharedPolicy` and `committeePolicy`, the device checkpoints and their `limits`, and
+`notaryPolicy`, `sharedPolicy` and `committeePolicy`, and
 `LogSession.fork`, `LogSession.openBranch` and `app.branch`. A known key holding `undefined` is fine. Each entry's known keys are listed once
 with `optionKeys<T>()` from `@chronolog/canonical`, which fails to compile when the list and the
 type differ. `assertKnownOptions` applies the same check to your own bags.
@@ -44,9 +44,6 @@ import { LogEntrance } from '@chronolog/peer-session/entrance'
 const joined = await new LogEntrance({ host, logId, identity }).join(how, seat)
 if (joined.genesis !== null) app = await LogApplicationSession.open({ ...joined, identity, host, store })
 ```
-
-A device that opens a private log first and calls `app.join()` then passes `deferInitialSync: true` to `open`. The first
-sync would only be refused.
 
 More in [the authority model](../../docs/AUTHORITY_MODEL.md), chapter 11.
 
@@ -111,9 +108,9 @@ try {
 ```
 
 For shared applications, set `derive: { policy, attest: 'own' }` on
-`LogApplicationSession.open` to claim what this device's submissions came to. A write goes out before its programs run, and its claims follow.
-Readers can still execute unclaimed work without publishing a claim for each replay.
-A write can override this default with `attest: false`. Use `attest: 'all'` on a
+`LogApplicationSession.open`: the device claims what its submissions came to where others need it. A write goes out before its programs run, and whoever is online
+and able runs it too. Claims follow at once when a device asks for them, else together once it is quiet ([DERIVATIONS.md](../../docs/DERIVATIONS.md#where-derivations-appear)). `sync()` does not send them earlier; `close()` does.
+Readers can still execute unclaimed work without publishing a claim for each replay. Use `attest: 'all'` on a
 session that should also publish results it executes for other devices. The
 verification policy independently determines which results the device accepts.
 
@@ -133,10 +130,8 @@ it takes `snapshot.picture.expects` along. A change of evidence
 at an unchanged state root. Snapshots preserve bigints
 and byte arrays. Use `createViewStore` for local drafts. Browser storage persistence
 is opt-in through `requestPersistentStorage()`. `wipeBrowserProfile` deletes the
-profile's metadata, data and view databases.
+profile's data and view databases.
 
-`forwardSessionEvents` reconciles verified captured events against a durable delivery
-checkpoint. Use idempotent receivers because an interrupted delivery can repeat.
 `createSessionEffects` releases an effect only once its sealed release record is in
 its domain's final prefix. `readSessionEffects(session)` is its reading half for any
 `LogSession`, a replica without a service included.
@@ -161,6 +156,15 @@ journal, `reset()` clears pending edits and returns to the parent base, and
 `destroy()` deletes the save. Call `destroy()` while the handle is open.
 Stores with conditional batches reject stale journal writes. Reopen after
 `BRANCH_PERSIST_CONFLICT` to see the winning snapshot.
+
+A branch is read and written as the log is (`LogPlace`): `query`, `readView`, `submit`, `simulate`,
+`onChange` and `content`. Two things differ, because a branch has nobody else to wait for. Its `submit`
+answers with the outcomes, where the log's answers with an operation whose outcome comes later. And its
+views have no `readEvents` and `evidenceForDomain`: its writes are `branch.pending`, and none is final.
+What `content.put` stores on a local branch of a public domain stays there until `publish`.
+
+`simulate`, and a branch's `submit`, answer with the outcomes. Name the topics whose states you want
+too: `simulate({ updates, states: ['tasks'] })`.
 
 Use `branch.simulate(submission)` to try one command batch. For dependent
 batches, a local preview keeps its own temporary head. Only accepted batches
@@ -294,6 +298,7 @@ The main entry also reads content lists and blobs (`contentListNodes`, `contentR
 | Subpath | Purpose |
 | --- | --- |
 | `/browser`, `/worker` | Browser storage, tab ownership, log RPC and worker services |
+| `/rtc-connections` | What `/browser` loads by itself to serve WebRTC connections. A page that serves the package's files serves this one too |
 | `/live-view` | Reactive views (`createLiveView`, `createViewStore`) and stale picture snapshots (`LiveViewSnapshot`, `PagePictures`) |
 | `/log-service` | Host a log service, connect over HTTP or serve an application over a message port |
 | `/signing` | ML-DSA-65 and the signed-record codec (`signRecord`, `verifyRecord`, `createSigningIdentity`, `importSigningIdentity`, `exportSigningIdentity`) for a host, CLI or tab that signs or verifies without a session |
@@ -307,7 +312,7 @@ The main entry also reads content lists and blobs (`contentListNodes`, `contentR
 | `/short-number` | Four-digit ZRTP-style short authentication string exchange (`NumberCommitment`, `NumberAnswer`, `NumberOpening`, `NumberError`) for out-of-band device verification |
 | `/passkey` | Ask for or make a passkey, and derive, lock and unlock with it for a named purpose |
 | `/entrance` | Join a log, or come back to it with helpers, before a page is open: `LogEntrance`, `RecoveryNumbers`, guardians (`createGuardians`, `openRecoveryShare`, `deriveRecoveryKeyring`). A session loads it when it needs it |
-| `/proofs` | Explicit proof/receipt verifier helpers (`installReceiptVerifierModule`, `RECEIPT_VERIFIER_CAS_REF`, `SP1_RECEIPT_VERIFIER_CAS_REF`, `WASM_NATIVE_CHECKER_CAS_REF`, `ReceiptProof`, `ReceiptLimits`) |
+| `/proofs` | A run that somebody hands you: `verifyWasiProcessProof` with `wasiProcessOutput` and `wasiProcessFuel`, and `installProcessProofVerifier` for a Worker |
 | `/committee` | A committee member's seat (`joinCommittee`, `createCommitteeEngine`) and the journal of what a key signed (`ProtocolStepJournal`) |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |
 | `/sandbox` | `QuickJsSandbox`, for a page that makes its own sandbox. It comes without what runs processes, which `/kernel` loads too |
@@ -328,7 +333,8 @@ When installed from the published `@chronolog/peer-session` package (`pnpm packa
 | --- | --- |
 | `/sqlite-cas.wasm` | Deterministic SQLite + FTS5 + `sqlite-vec` CAS VFS runtime |
 | `/mldsa65.wasm` | FIPS 204 ML-DSA-65 signing and verification module |
+| `/rights.wasm` | Who may do what in a log (`installRights`) |
 | `/state-tree.wasm`, `/tree-check.wasm` | `@chronolog/state-tree` prover/builder (`installStateTree`) and lightweight proof verifier (`installTreeCheck`) |
 | `/engine.wasm` | Raft and Malachite WASI reactor bytes for `createCommitteeEngine` |
-| `/receipt-verifier-metered.wasm`, `/sp1-receipt-verifier-metered.wasm`, `/wasm-native-checker-metered.wasm` | Metered checkers of process proofs by RISC Zero, SP1 and our own prover, for `installReceiptVerifierModule` |
+| `/wasm-native-checker-metered.wasm` | The pinned verifier of process proofs, for `installProcessProofVerifier` |
 | `/zk-seat.wasm` | Plonky3 BLAKE3 STARK seat prover and verifier for `installZkSeatWasm` |

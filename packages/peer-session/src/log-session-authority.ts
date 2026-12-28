@@ -18,7 +18,8 @@ import { errorMessage } from './log-session-wire-limits.js'
 export interface LogSessionAuthorityAccess {
   passKeys(keys: readonly WholeKey[]): void
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
-  pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
+  pullDomain(domain: string, initialPage?: PullAfterResponse, told?: boolean): Promise<number>
+  askNews(): Promise<void>
   takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void>
   /** Hand the service the votes on `domain` held here that aren't among those `given` (`EntryLogs.again`). */
   repairServiceVotes(domain: string, given: ReadonlySet<string>): void
@@ -66,16 +67,18 @@ export interface LogSessionAuthorityAccess {
    * is checked and installed.
    */
   readonly bindingsAfterCheckpoint: Set<string>
+  /** A checkpoint is bringing `domains`, until the answer is called: whoever asks what they hold waits for that (`LogSession.arrived`). */
+  bringing(domains: readonly string[]): () => void
   /** Bind every topic the authority bound that an engine does not run yet (`onBindings` first). */
   applyNewBindings(): Promise<void>
 }
 
 /** Pull the authority's new facts: how many were new, and whether the log withdrew more facts with them (`foldWithoutWithdrawn`). */
-export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initialPage?: PullAfterResponse): Promise<{ readonly added: number; readonly withdrew: boolean }> {
+export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initialPage?: PullAfterResponse, told = false): Promise<{ readonly added: number; readonly withdrew: boolean }> {
   if (!session.host) return { added: 0, withdrew: false }
   const view = session.ensureAuthorityView()
     const withdrawnBefore = view.latest().registers.withdrawn.size
-    const added = await session.pullDomain(AUTHORITY_DOMAIN, initialPage)
+    const added = await session.pullDomain(AUTHORITY_DOMAIN, initialPage, told)
   return { added, withdrew: view.latest().registers.withdrawn.size > withdrawnBefore }
 }
 
@@ -143,6 +146,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
    * takes the domain.
    */
   readonly beforeCatchUp?: (response: BootResponse) => Promise<void | { readonly installing: Promise<void> }>
+  /** Optional boot response already fetched (e.g. piggybacked on `selfAdmit`) so this call skips a duplicate `/boot` RTT. */
+  readonly preloadedBoot?: BootResponse
 }): Promise<{
   readonly response: BootResponse
   readonly unwrappedLockboxCount: number
@@ -153,7 +158,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
 
   // Who asks without a name takes the answer that a cache has for everybody
-  const has = wantAuth && options?.checkpoints !== false && Object.keys(cursors).length === 0 ? await session.standardHere() : []
+  const has = wantAuth && options?.checkpoints !== false ? await session.standardHere() : []
   const bootOnce = (): Promise<BootResponse> => {
     const reader = wantAuth ? session.readRequest() : undefined
     return session.host!.boot({
@@ -166,10 +171,13 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     })
   }
   // What came along is kept in the store and not with the answer
-  const { content, ...answer } = await session.withHostClock(bootOnce).catch(async (err: unknown) => {
-    if (!errorMessage(err).startsWith('LOG_NOT_FOUND') || !await session.beginAtHost()) throw err
-    return session.withHostClock(bootOnce)
-  })
+  const preloaded = options?.preloadedBoot
+  const { content, ...answer } = preloaded !== undefined && Object.keys(cursors).length === 0
+    ? preloaded
+    : await session.withHostClock(bootOnce).catch(async (err: unknown) => {
+        if (!errorMessage(err).startsWith('LOG_NOT_FOUND') || !await session.beginAtHost()) throw err
+        return session.withHostClock(bootOnce)
+      })
   session.begun()
   const bestCheckpoints = Object.fromEntries(Object.entries(answer.bestCheckpoints).map(([domain, cp]) => [domain, cp === null ? null : checkpointWhole(cp, answer.votes[domain] ?? [])]))
   const response: BootResponse = { ...answer, bestCheckpoints, content: [] }
@@ -200,6 +208,11 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
         session.domainSpecs.has(domain) && !session.checkpointBases.has(domain) && !(session.entries.known.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
+    const arrived = session.bringing(deferred)
+    /** What the checkpoints left unbound (refused, failed, or not to be installed) binds now, and nobody waits any more. */
+    const bindRest = async (): Promise<void> => {
+      try { if (deferred.filter(domain => session.bindingsAfterCheckpoint.delete(domain)).length > 0) await session.applyNewBindings() } finally { arrived() }
+    }
     let statements: Promise<number> | undefined
     try {
       const authCp = response.bestCheckpoints[AUTHORITY_DOMAIN] ?? null
@@ -216,6 +229,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       }
     } catch (err) {
       for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
+      arrived()
       throw err
     }
     // Whoever waits for it hears of its failure
@@ -229,18 +243,11 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     try {
       installing = (await options?.beforeCatchUp?.(response))?.installing
     } finally {
-      if (deferred.length > 0 && installing === undefined) {
-        for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
-        await session.applyNewBindings()
-      }
+      if (installing === undefined) await bindRest()
     }
-    // Still installing: what it leaves unbound (a refused or failed checkpoint) binds once it ends
-    if (deferred.length > 0 && installing !== undefined) {
-      void installing.catch(() => undefined).then(async () => {
-        if (deferred.filter(domain => session.bindingsAfterCheckpoint.delete(domain)).length > 0) await session.applyNewBindings()
-      }).catch(() => undefined)
-    }
-    await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(async domain => {
+    // Still installing: the rest binds once that ends
+    if (installing !== undefined) void installing.catch(() => undefined).then(bindRest).catch(() => undefined)
+    const pages = await Promise.all(Object.keys(response.deltaEntries).filter(domain => session.domainSpecs.has(domain)).map(async domain => {
       const cursor = response.cursors?.[domain]
       // The delta starts at this device's cursor, or past the checkpoint the answer offered: only
       // usable if this device installed that checkpoint (otherwise it goes on from its cursor, or from the start)
@@ -248,8 +255,11 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       const page = firstPage(domain)
       const cutShort = response.firstPages[domain] !== undefined && bootFirstPage(response, domain) === undefined
       if (!page && !cutShort && cursor !== undefined) await session.takeBootDelta(domain, response, from)
-      await session.pullDomain(domain, page)
+      return [domain, page] as const
     }))
+    // Whoever comes back has the entries now. Votes came with none of them, and most domains have no new ones
+    if (pages.some(([domain, page]) => page === undefined && cursors[domain] !== undefined)) await session.askNews()
+    await Promise.all(pages.map(([domain, page]) => session.pullDomain(domain, page, true)))
     await statements
     return { response, unwrappedLockboxCount }
 }

@@ -7,7 +7,7 @@ use chronolog_wasm_native::{
     bus::leftovers,
     lower::{
         self,
-        open::{CHUNK, Cells, Head, Kind, Used},
+        open::{CHUNK, Cells, Head, Used},
         program::{GUEST_LINES, NAMED, Space},
     },
     machine::{Keep, Lie, Passes, Program, Run, Runs, Shown, chips},
@@ -71,7 +71,7 @@ fn request_of(module: &[u8], of: Invocation) -> Vec<(u64, u64)> {
 }
 /// What it is about where the rows don't come out even with each other.
 fn left(program: &Program, run: &Run) -> Vec<u64> {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
@@ -111,7 +111,7 @@ fn proofs_that_name_what_they_used_hold() {
     other.run[0] ^= 1;
     assert_eq!(verify(files, &other, &supplied), Err(Why::Refused));
     // Another program under its own hash
-    let another = vec![opened::file_of(&self::module("(call $exit (i32.const 10))")).unwrap()];
+    let another = vec![opened::file_of(&self::module("(call $exit (i32.const 10))"), false).unwrap()];
     if let Some(given) = opened::supply(&proof, &[&another[0]]) {
         assert_ne!(verify(&another, &proof, &given), Ok(()));
     }
@@ -124,11 +124,11 @@ fn case(name: &str) -> (Vec<u8>, Invocation) {
     let cases: serde_json::Value = serde_json::from_slice(&cases).unwrap();
     let mut cases = cases.as_array().unwrap().iter();
     let input = &cases.find(|c| c["name"] == name).unwrap()["input"];
-    let (of, module) = request::read(&input.to_string(), &here.join("../wasi/fixtures")).unwrap();
+    let (of, module) = request::read(&input.to_string(), &here.join("../system/fixtures")).unwrap();
     (module, of)
 }
 
-/// Each of several programs has a file of its own, and lies where the heads of those before it say.
+/// Each of several programs has a file of its own, and lies in the place that the file has among them.
 #[test]
 fn programs_that_start_others_name_the_files_of_all() {
     for name in ["limits-child-memory", "fuel-limits"] {
@@ -147,7 +147,7 @@ fn programs_that_start_others_name_the_files_of_all() {
         let mut turned = files.to_vec();
         turned.swap(0, 1);
         assert_eq!(verify(&turned, &proof, &supplied), Err(Why::Missing), "{name}");
-        // One less, and nobody lies where the list says
+        // One less, and the list is for more files
         assert_eq!(verify(&files[..1], &proof, &supplied), Err(Why::Refused), "{name}");
     }
 }
@@ -216,8 +216,7 @@ fn a_list_has_one_form() {
         let given: Vec<Used> = wanted.iter().map(|c| Used { chunk: *c, lines: vec![] }).collect();
         let supplied = used::supply(file, &given);
         let opened = Opened::check(&hashes[1], used, &mut &supplied[..])?;
-        let at = program.guest.as_ref().unwrap().place();
-        used::listed(&[(opened, at)], vec![used.to_vec()]).map_err(Why::from)
+        used::listed(&[(opened, 1)], vec![used.to_vec()]).map_err(Why::from)
     };
     let own = &honest[1];
     assert!(alone(own).is_ok() && own.len() > 2);
@@ -290,8 +289,7 @@ fn a_salt_and_a_list_do_not_go_together() {
 
     // One who tells the system that nothing is named, and then does
     let mut quiet = naming.clone();
-    let first = Space::Facts.first_cell();
-    quiet.facts.iter_mut().find(|(at, _)| *at == first).unwrap().1 &= !NAMED;
+    quiet.facts.retain(|(at, _)| *at != Space::Facts.first_cell() + NAMED);
     let run = quiet.run(&request_of(&module, salted()), MOST).unwrap();
     assert!(fits(&quiet, &run));
     let used = run.shown.listed.as_ref().unwrap().used.clone();
@@ -309,7 +307,7 @@ fn chunk_at(program: &Program, byte: u32) -> (u32, [u32; 2]) {
         .find_map(|(n, chunk)| {
             let c = Cells::read(chunk).unwrap();
             let bytes = [c.from, c.to].map(|at| at * 8);
-            (c.kind == Kind::Memory && (bytes[0]..bytes[1]).contains(&byte)).then_some((n, bytes))
+            (c.space == 0 && (bytes[0]..bytes[1]).contains(&byte)).then_some((n, bytes))
         })
         .expect("a chunk of memory")
 }
@@ -347,9 +345,10 @@ fn a_cell_beside_a_listed_chunk_is_no_zero() {
         let mut fewer = used.clone();
         fewer[1].retain(|u| u.chunk != left_out);
         let units = program.units();
-        let opened = units.iter().zip(program.files.iter()).zip(&fewer);
+        assert_eq!(units.len(), program.files.len());
+        let opened = (0..).zip(program.files.iter().zip(&fewer));
         let opened: Vec<_> = opened
-            .map(|((unit, file), used)| (Opened::of(file, used).unwrap(), unit.place()))
+            .map(|(n, (file, used))| (Opened::of(file, used).unwrap(), n))
             .collect();
         let listed = used::listed(&opened, fewer.clone()).unwrap();
         let mut run = program.run(&asked, MOST).unwrap();

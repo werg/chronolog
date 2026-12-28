@@ -5,7 +5,6 @@ import {
   profilePictures,
   wipeBrowserProfile,
 } from './browser-profile.js'
-import { BrowserMetadataStore } from './browser-metadata.js'
 import { connectTabWorkerOwner, createTabWorkerIdentity } from './browser-tab-owner.js'
 import type { LogRevision, LogApplicationStatus } from './log-application.js'
 
@@ -131,16 +130,13 @@ describe('wipeBrowserProfile', () => {
     await wipeBrowserProfile('p1') // idempotent
   })
 
-  it('closes connections still open in this context (device identity store, picture store)', async () => {
+  it('closes the picture store still open in this context', async () => {
     useFakeIndexedDb()
-    const metadata = await BrowserMetadataStore.open('p1')
-    await metadata.put('k', Uint8Array.of(1))
     const pictures = profilePictures('p1')
     await pictures.put('page', 'x')
     expect(await pictures.get('page')).toBe('x')
     await wipeBrowserProfile('p1')
     expect(await fakeIndexedDb.databases()).toEqual([])
-    await expect(metadata.get('k')).rejects.toThrow('BROWSER_METADATA_CLOSED')
   })
 
   it('rejects BROWSER_PROFILE_WIPE_BLOCKED when a foreign connection keeps a database open', async () => {

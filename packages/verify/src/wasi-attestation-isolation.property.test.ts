@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest'
 import { QuickJsSandbox, putWasiProcV3Descriptor, type ReducerInvocationInput } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession } from '../../peer-session/src/log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession } from '../../peer-session/src/log-session.js'
+import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { claimsAbout } from '../../peer-session/src/entries.fixture.js'
 
 const source = `
@@ -40,12 +41,13 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
         ` }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
       const owner = createLogIdentity(), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const genesis = await createLog(host, { creator: owner })
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
       await writer.bootFromHost()
       expect((await writer.bindTopic({ topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       const writes = await Promise.all(Array.from({ length: 4 }, (_, n) => writer.authorCommand({
-        topic: 'process', command: 'run', input: { n }, attest: true,
+        topic: 'process', command: 'run', input: { n },
       })))
+      await writer.publishAttestations()
       await writer.syncWithHost()
       for (const written of writes) expect(claimsAbout(writer, '/', written.factId)).toHaveLength(1)
       const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, genesis,
@@ -80,12 +82,13 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
       const owner = createLogIdentity(), key = generateEpochKey(), group = 'a1'.repeat(32)
       const store = new MemoryBytesStore(), host = new LogService({ identity: createLogIdentity(), store })
       const genesis = await createLog(host, { creator: owner, settings: { private: { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
       await writer.bootFromHost(); writer.setGroupKey(group, key)
       for (const domain of privateFirst ? ['private', 'public'] : ['public', 'private']) {
         expect((await writer.bindTopic({ topic: domain, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
-        const written = await writer.authorCommand({ topic: domain, command: 'run', input: {}, attest: true })
+        const written = await writer.authorCommand({ topic: domain, command: 'run', input: {} })
         expect(written.provisionalOutcome?.status).toBe('accepted')
+        await writer.publishAttestations()
         await writer.syncWithHost()
         const claims = claimsAbout(writer, writer.domainOf(domain), written.factId)
         expect(claims).toHaveLength(1)
@@ -129,7 +132,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
             return sandbox.invoke(input)
           },
         }
-        const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: gated } })
+        const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: gated, derive: { policy: { mode: 'execute' } } } })
         await writer.bootFromHost()
         for (const topic of ['left', 'right']) expect((await writer.bindTopic({ topic, module: module.ref, imports: {},
           config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
@@ -137,11 +140,12 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
         const inputs = domains.map(domain => ({ z: domain, a: value }))
         const pending = Promise.all(domains.map((domain, i) => writer.authorCommand({ topic: domain, command: 'run',
           // Deliberately noncanonical caller key order; both folds must see decoded bytes.
-          input: inputs[i], attest: true })))
+          input: inputs[i] })))
         await bothStarted
         // The write is signed by now, and says what the caller asked for then
         inputs[0]!.z = 'caller-mutated-after-signing'
         const writes = await pending
+        await writer.publishAttestations()
         await writer.syncWithHost()
         for (const [i, written] of writes.entries()) {
           expect(written.provisionalOutcome?.status).toBe('accepted')

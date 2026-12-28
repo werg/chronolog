@@ -2,12 +2,11 @@ export * from './std-modules.js'
 export * from './quickjs-sandbox.js'
 export { programOf, programStart, type ProgramStart } from './program-start.js'
 export * from './builtin-runtime.js'
-export * from './machine-bridge.js'
 export {
-  detectHostJetAbi, getDefaultJetRegistry, JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, setDefaultJetRegistry,
-  type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryDiagnostics, type JetRegistryOptions, type QuarantinedJetInfo,
+  getDefaultVerifierJetRegistry, VerifierJetRegistry, setDefaultVerifierJetRegistry,
+  type JetDivergenceRecord, type VerifierJetRegistryDiagnostics, type VerifierJetRegistryOptions,
 } from '@chronolog/kernel'
-export * from './machine-derivation.js'
+export * from './host-descriptor.js'
 export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export * from './wasi-proc-v3.js'
 export { describeWasiProcV3Writes } from './wasi-proc-v3-writes.js'
@@ -16,7 +15,6 @@ export * from './wasi-proc-v3-live.js'
 export { putWasiProcV3Derivation, type WasiProcV3Run } from './wasi-proc-v3-derivation.js'
 export * from './wasi-process-proof.js'
 export * from './wasm-compile-budget.js'
-export * from './wasi-process-proof-artifact.js'
 export * from './wasm-native-prover.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'
@@ -29,7 +27,8 @@ export {
   type ContinuationStatus, type ContinuationStep, type ContinuationView,
 } from './continuation-chain.js'
 export * from './job-slices.js'
-export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
+export * from './quickjs-interpreter-artifact.js'
+export { moduleRoots, parseModuleRoots, type ModuleRoots, type RunModule } from './module-roots.js'
 export * from './wasm-sandbox.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 export { lowerWasmThreads } from './wasm-threads-lowering.js'
@@ -52,11 +51,6 @@ export * from './reducer-worker.js'
 export * from './wasi-run-lane.js'
 
 
-export * from './receipt-verifier-artifact.js'
-export * from './sp1-receipt-verifier-artifact.js'
 export * from './wasm-native-checker-artifact.js'
-export * from './sp1-guest-artifacts.js'
-export * from './sp1-prover-client.js'
-export * from './sp1-vk-setup.js'
 export { readProofBlob as readSharingBlob } from './proof-blobs.js'
 export { decodeStateNode, encodeStateNode, type StateNode, type StatePart } from './state-node.js'

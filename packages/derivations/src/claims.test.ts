@@ -52,7 +52,7 @@ describe('claims and challenges as notes', () => {
 
     const drvOld: DerivationRecord = {
       format: 'chronolog-drv/v2',
-      profile: 'riscv-linux-v1',
+      profile: 'esm-quickjs',
       fn: `cas:sha256-${'a'.repeat(64)}`,
       inputs: [{ name: 'ram', ref: `cas:sha256-${'0'.repeat(64)}` }],
       params: { step: 1 },

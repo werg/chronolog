@@ -375,6 +375,8 @@ export const vfsComponent = {
       return code === null ? null : { ok: false, code };
     };
     const ops = [];
+    // A run chooses the inode of what it makes: its programs have seen it before the drive has the file
+    if (input.ino != null && !(Number.isSafeInteger(input.ino) && input.ino > 1)) return { ok: false, code: 'vfs:invalid_inode' };
 
     if (action === 'mkdir') {
       const path = normalizePath(input.path);
@@ -392,7 +394,7 @@ export const vfsComponent = {
         key: path,
         value: JSON.stringify({
           kind: 'dir',
-          ino: cur.nextIno++,
+          ino: input.ino ?? cur.nextIno++,
           path,
           mode: Number.isSafeInteger(input.mode) ? input.mode : 0o755,
           label: typeof input.label === 'string' ? input.label : null,
@@ -585,7 +587,7 @@ export const vfsComponent = {
       const nextVersion = (baseEntry ? Number(baseEntry.version) || 0 : 0) + 1;
       const entry = {
         kind: 'file',
-        ino: baseEntry ? baseEntry.ino : cur.nextIno++,
+        ino: input.ino ?? (baseEntry ? baseEntry.ino : cur.nextIno++),
         path: targetPath,
         ...(forkTarget ? { conflictOf: path } : {}),
         ...(ref !== undefined ? { ref } : {}),
@@ -630,7 +632,7 @@ export const vfsComponent = {
         key: path,
         value: JSON.stringify({
           kind: 'symlink',
-          ino: existing ? existing.ino : cur.nextIno++,
+          ino: input.ino ?? (existing ? existing.ino : cur.nextIno++),
           path,
           target,
           mode: 0o777,

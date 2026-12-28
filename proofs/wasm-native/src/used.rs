@@ -6,7 +6,13 @@
 
 use crate::{
     content::{self, Missing},
-    lower::open::{Broken, Cells, Head, Kind, Lines, Listed, Place, Used},
+    known::{Cell, Of, Span},
+    lower::{
+        self,
+        open::{Broken, Cells, Head, Lines, Listed, Used},
+    },
+    machine::{FIRST_GLOBAL, GLOBALS, LINE_BITS, Unit},
+    modules,
 };
 
 pub use crate::content::CHUNK;
@@ -29,6 +35,27 @@ impl From<Broken> for Why {
     fn from(_: Broken) -> Self {
         Self::Refused
     }
+}
+
+/// The spaces of the module in place `n` that the chunks of its file speak for, as the module in place 0 has them: those that are its own ([`modules::spans`]), and its globals, which lie in spaces that every
+/// place has.
+pub(crate) fn extents(unit: &Unit, n: u64) -> Vec<Span> {
+    let mut all = modules::spans(unit, n);
+    if n > 0 {
+        let first = GLOBALS + (unit.first_global + FIRST_GLOBAL) as u64;
+        let [own, end] = [unit.of_memory, unit.globals.len()].map(|i| first + i as u64);
+        for (first, end, of) in [(first, own, Of::Memory), (own, end, Of::Owner)] {
+            if first < end {
+                all.push(Span { first, end, of: Some(of) });
+            }
+        }
+    }
+    all
+}
+/// Where it is in the module's place: its first cell, and the one after its last.
+fn placed(space: &Span, n: u64) -> [u64; 2] {
+    let [before, end] = space.ends(n);
+    [before + 1, end]
 }
 
 /// A file of which some chunks are there: all of the head, and those that a run used.
@@ -101,14 +128,10 @@ impl<'a> Opened<'a> {
         Ok(Self { head, chunks })
     }
 
-    fn put(
-        &self,
-        place: &Place,
-        to: &mut Listed,
-        closed: &mut Vec<[u64; 2]>,
-    ) -> Result<(), Broken> {
+    /// What this says of the module in place `n`.
+    fn put(&self, n: u64, to: &mut Listed, closed: &mut Vec<[u64; 2]>) -> Result<(), Broken> {
         let [head, lines, _] = self.head.chunks;
-        let of_memory = self.head.globals[0] as u64;
+        let spaces = extents(&lower::outline(&self.head, n), n);
         let mut open: Vec<[u64; 2]> = vec![];
         for (chunk, used) in &self.chunks {
             if (head..head + lines).contains(&used.chunk) {
@@ -121,7 +144,7 @@ impl<'a> Opened<'a> {
                 {
                     return Err(Broken);
                 }
-                for (i, line) in chunk.at(place).enumerate() {
+                for (i, line) in chunk.at(n << LINE_BITS).enumerate() {
                     let line = line?;
                     if bit(i) {
                         to.lines.push(line);
@@ -129,18 +152,23 @@ impl<'a> Opened<'a> {
                 }
             } else {
                 let chunk = Cells::read(chunk)?;
-                if !used.lines.is_empty() || chunk.to as u64 > self.head.cells(chunk.kind) {
+                let space = spaces.get(chunk.space).ok_or(Broken)?;
+                if !used.lines.is_empty() || chunk.to as u64 > space.end - space.first {
                     return Err(Broken);
                 }
-                let first = chunk.kind.first(of_memory, place);
+                let [first, _] = placed(space, n);
                 open.push([chunk.from, chunk.to].map(|at| first + at as u64));
-                to.cells.extend(chunk.at(of_memory, place)?);
+                for v in chunk.values()? {
+                    let cell = Cell { at: space.first + v.at, value: v.value, of: space.of, entry: v.entry };
+                    let [at, value] = cell.in_place(n);
+                    to.cells.push((at, value));
+                }
             }
         }
         open.sort_unstable();
-        for kind in Kind::ALL {
-            let first = kind.first(of_memory, place);
-            let (mut from, end) = (first, first + self.head.cells(kind));
+        for space in &spaces {
+            let [first, end] = placed(space, n);
+            let mut from = first;
             for [start, to] in open.iter().filter(|[start, _]| (first..end).contains(start)) {
                 closed.push([from, *start]);
                 from = *to;
@@ -151,12 +179,12 @@ impl<'a> Opened<'a> {
     }
 }
 
-/// What the list of a run says, by the files and where each lies. A list that isn't in its one form is refused.
-pub fn listed(files: &[(Opened, Place)], used: Vec<Vec<Used>>) -> Result<Listed, Broken> {
+/// What the list of a run says, by the files and the place of each. A list that isn't in its one form is refused.
+pub fn listed(files: &[(Opened, u64)], used: Vec<Vec<Used>>) -> Result<Listed, Broken> {
     let mut all = Listed::default();
     let mut closed = vec![];
-    for (file, place) in files {
-        file.put(place, &mut all, &mut closed)?;
+    for (file, n) in files {
+        file.put(*n, &mut all, &mut closed)?;
     }
     closed.retain(|[from, to]| from < to);
     closed.sort_unstable();
@@ -174,23 +202,23 @@ pub fn listed(files: &[(Opened, Place)], used: Vec<Vec<Used>>) -> Result<Listed,
     Ok(all)
 }
 
-/// The chunks of a file that a run used: `read` says which lines, and `touched` has the cells in order.
+/// The chunks of a file that a run used, of the module in place `n`: `read` says which lines, and `touched` has the cells in order.
 pub fn chunks_of(
     file: &[u8],
-    place: &Place,
+    n: u64,
     read: impl Fn(u64) -> bool,
     touched: &[u64],
 ) -> Vec<Used> {
     let head = Head::read(&file[..Head::len(file).unwrap() * CHUNK]).unwrap();
-    let of_memory = head.globals[0] as u64;
+    let spaces = extents(&lower::outline(&head, n), n);
     let [first, lines, _] = head.chunks;
     let mut all = vec![];
-    for (n, chunk) in (0..).zip(file.chunks(CHUNK)).skip(first as usize) {
-        if n < first + lines {
+    for (number, chunk) in (0..).zip(file.chunks(CHUNK)).skip(first as usize) {
+        if number < first + lines {
             let chunk = Lines::read(chunk).unwrap();
             let mut bits = vec![0; (chunk.count as usize).div_ceil(8)];
             for i in (0..chunk.count as usize)
-                .filter(|i| read(place.first_line + chunk.first as u64 + *i as u64))
+                .filter(|i| read((n << LINE_BITS) + chunk.first as u64 + *i as u64))
             {
                 bits[i / 8] |= 1 << (i % 8);
             }
@@ -199,19 +227,19 @@ pub fn chunks_of(
             }
             if !bits.is_empty() {
                 all.push(Used {
-                    chunk: n,
+                    chunk: number,
                     lines: bits,
                 });
             }
         } else {
             let chunk = Cells::read(chunk).unwrap();
-            let first = chunk.kind.first(of_memory, place);
+            let [first, _] = placed(&spaces[chunk.space], n);
             let [from, to] = [chunk.from, chunk.to].map(|at| first + at as u64);
             let at = touched.partition_point(|c| *c < from);
             // One that speaks for a single cell can't be left out
             if touched.get(at).is_some_and(|c| *c < to) || to - from == 1 {
                 all.push(Used {
-                    chunk: n,
+                    chunk: number,
                     lines: vec![],
                 });
             }

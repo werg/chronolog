@@ -12,6 +12,7 @@
 
 - [Lifecycle of a write](authored-operation-set.md): what happens to a write on a page log, from authoring to a final outcome, with reactive views and checkpoints.
 - [Approvals](APPROVALS.md): what a log changes only when its owner agrees with a passkey, in a window that no page can reach.
+- [Apps with proofs](PROVABLE_APPS.md): an app in Lean that a log takes only with its proof, and a page where a command goes out only if its owner's words stood where somebody acted.
 - [Log templates](TEMPLATES.md): creating many page logs from one set of programs, and upgrading or freezing their bindings later.
 - [Forking](FORKS.md): local and settled forks of a page log, persistent child logs, and what a fork inherits.
 - [Going by another log](SHOWN.md): people from a team's log, a payment that counts elsewhere, and a page that follows a release line, with an example of each; then the exact form.
@@ -28,8 +29,8 @@
 
 ## Authority, domains and identity
 
-- [One authority model](AUTHORITY_MODEL.md): principals, capabilities, roles, grants, dominance, handles and the one shared evaluator (`can`, `capsOf`, `holders`, `checkGrant`), including authority-gated cross-log `source` assertions.
-- [Sovereign domains](SOVEREIGN_DOMAINS.md): per-domain ordering, finality, privacy, authority rule sets and jetted evaluation declared in the log's authority domain.
+- [One authority model](AUTHORITY_MODEL.md): principals, capabilities, roles, grants, dominance, handles and the one module that says who may do what (`can`, `capsOf`, `holdersOf`), including authority-gated cross-log `source` assertions.
+- [Sovereign domains](SOVEREIGN_DOMAINS.md): per-domain ordering, finality, privacy and jetted evaluation declared in the log's authority domain.
 - [Cross-domain and cross-log communication](CROSS_DOMAIN.md): shared-genesis multi-domain logs vs. separate logs, read-only cross-domain `query()`, state-tree `exports`, sibling `shown`, `outbox` auto-delivery, and ZK `shown` proofs.
 - [Independent owners](OWNER_SPACES.md): how logs separate authenticated application owners and how domains partition topics, privacy labels and finality lanes inside one log.
 - [What comes next in a topic](WHAT_COMES_NEXT.md): the signer voting rules for per-topic histories (`topic-histories.ts`, `place-histories.ts`, `place-voter.ts`), their models and tests.
@@ -77,10 +78,11 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [Between a log and Namlu's Postgres](LOGS_AND_POSTGRES.md) (design): values, entries and permissions of a private log shown to a database one at a time, hiding who, freshness, using something once without a name, and what a log can take from Postgres.
 - [One state tree for every domain](STATE_TREE.md): maps and lists in one binary tree as the state root of ledgers and pages, what it does to checkpoints and large values, and what a page author notices.
 - [Releases on a log](SOVEREIGN_UPDATES.md): a project's source, builds, checks and releases on a log of its own, which others are shown a release of.
-- [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
+- [WASI process proofs](WASI_PROCESS_PROOFS.md): what a run is as a statement, certificates, hidden runs, and how a device takes a proof for a derivation.
 - [One statement about a run](RUN_STATEMENT.md) (begun): what there is to say about a run, one name for it, and by what one goes.
-- [Proofs of WebAssembly as WebAssembly](WASM_NATIVE_PROOFS.md): instructions proved as they are, without a RISC-V machine below, and what a reviewer needs.
+- [Proofs of WebAssembly as WebAssembly](WASM_NATIVE_PROOFS.md): Chronolog's proof system: instructions proved as they are, and what a reviewer needs. It has had no outside review yet.
 - [Wasm-native proofs of runs with files and several programs](WASM_NATIVE_PROCESSES.md): the reference's own system as a trusted module in the same proof, and how started and forked programs will get theirs.
+- [Wasm-native proofs: what comes next](WASM_NATIVE_NEXT.md): the plan for provable programs in the sandbox, long runs, large libraries and one version of the passes.
 - [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.
 - [Consensus engines](CONSENSUS_ENGINES.md) (in progress): the Raft and Malachite cores, their drivers, durable step journal and lazily loaded WASI reactor, which certify batches for `settled-sequence` domains.
 
@@ -90,7 +92,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/state-tree`](../packages/state-tree/README.md): binary Merkle state tree (`tree.wasm` / `tree-check.wasm`), seat and right proofs, cross-log `shown` verification and `StateParts`.
 - [`@chronolog/home-identity`](../packages/home-identity/README.md): Design S faceted identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll` and Sign in with Home.
 - [`@chronolog/zk-seat`](../packages/zk-seat/README.md): Plonky3 BLAKE3 STARK seat prover and verifier (`zk-seat.wasm`).
-- [`@chronolog/datalog`](../packages/datalog/src/index.ts): the rule language that rights are written in, and its incremental engine.
+- [`@chronolog/datalog`](../packages/datalog/src/index.ts): a rule language for derived tables, and its incremental engine.
 - [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`LogApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.

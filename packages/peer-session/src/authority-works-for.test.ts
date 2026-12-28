@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { can, PAGE, SIGNED_IN, type AuthorityState } from '@chronolog/authority'
-import {
+import { PAGE, SIGNED_IN } from '@chronolog/authority'
+import { can, type AuthorityState } from './authority-rights.js'
+import { isAgentAccount,
   admitAs, inviteIdOf, isMember, seatDevices, signInviteRedeem, type AuthorityAssertion, type AuthorityGenesis, type KeyLimit,
 } from './datalog-authority.js'
 import { HOUR, LOG, START, accept, expectReplay, grant, lend, member, only, page, pid, responsible, revoke, secretOf } from './authority-page.fixture.js'
@@ -25,7 +26,7 @@ describe('a key that works for a person', () => {
     expect([has(PAGE), has('topic:notes'), has('topic:team/plans')]).toEqual(['read', 'read,write', 'read'])
     expect(p.regs().worksFor.get(pid(key))).toEqual({ person: 'ann', by: phone.id, page: 'choir.example' })
     // It has no seat of its own and is none of her devices
-    expect([p.seat(pid(key)), seatDevices(p.regs(), 'acct:ann'), p.state().accountOf(pid(key))]).toEqual([undefined, [pid(phone)], undefined])
+    expect([p.seat(pid(key)), seatDevices(p.regs(), 'acct:ann'), p.regs().accounts.get(key.id)]).toEqual([undefined, [pid(phone)], undefined])
     // Not more than she has, and not for somebody else
     expect(p.submit(phone, lend(other, 'ann', ['admin']))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(p.submit(phone, lend(other, 'boss', ['reader']))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
@@ -168,7 +169,7 @@ describe('a key that its person\'s sign-in limits', () => {
     p.join(phone, 'ann')
     expect(p.join(key, 'ann', [], undefined, limit)).toMatchObject({ ok: true })
     expect([caps(p.state(), pid(key), PAGE, p.now()), caps(p.state(), pid(key), 'topic:notes', p.now()), can(p.state(), pid(key), 'write', 'topic:notes', START + 5 * HOUR + 1)]).toEqual(['read', 'read,write', false])
-    expect([p.regs().worksFor.get(pid(key)), p.seat(pid(key)), p.state().accountOf(pid(key))]).toEqual([{ person: 'ann', by: key.id, page: 'choir.example' }, undefined, undefined])
+    expect([p.regs().worksFor.get(pid(key)), p.seat(pid(key)), p.regs().accounts.get(key.id)]).toEqual([{ person: 'ann', by: key.id, page: 'choir.example' }, undefined, undefined])
     expect(p.join(more, 'ann', [], undefined, { grants: [{ role: 'admin', target: PAGE }] })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     // The limit is part of what was signed
     const at = p.now(), said = { relation: 'join', accountId: 'ann', issuerHex: p.issuer.publicKeyHex, issuedAtMs: at, expiresAtMs: at + HOUR, signatureHex: '00' } as const
@@ -206,7 +207,7 @@ describe('a job', () => {
     expect([seatDevices(p.regs(), job), p.regs().worksFor.get(job)]).toEqual([[], { person: 'ann' }])
     p.ok(ann, only(accept(one, 'job-1', 'ann')))
     const seat = p.seat(job)!
-    expect([has(one), seat.cohorts.length, audience().until! > 0, p.state().accountKind!('job-1')]).toEqual(['read,write', 1, true, 'agent'])
+    expect([has(one), seat.cohorts.length, audience().until! > 0, isAgentAccount(p.regs(), 'job-1') ? 'agent' : 'person']).toEqual(['read,write', 1, true, 'agent'])
     // Another key for it: the one before is out, and it is the same job
     p.ok(ann, only(accept(two, 'job-1', 'ann')))
     expect([has(one), has(two), p.regs().revoked.has(one.id), p.seat(job)!.seat]).toEqual(['', 'read,write', true, seat.seat])

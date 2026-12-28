@@ -1,14 +1,14 @@
 /** A log's answers from our own proofs (docs/WASM_NATIVE_PROOFS.md): a device with nothing in its store and no option about proofs takes them, and takes no false one. */
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
-import { bytesToHex } from '@chronolog/canonical'
 import { putWasiProcessProof, QuickJsSandbox, wasiProcessProofClaimNote } from '@chronolog/materializer'
 import { DeriveKeyMemo } from '../../materializer/src/derive-bridge.js'
 import { type Case, FIXTURES, runScenario, scenarioStore } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag } from '@chronolog/records'
 import { written } from './entries.fixture.js'
 import { createLogIdentity } from './log-session-identity.js'
-import { createLog, LogService, LogSession } from './log-session.js'
+import { createLog, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const CASES = JSON.parse(readFileSync(`${FIXTURES}/../../system/cases.json`, 'utf8')) as Case[]
 const REDUCER = `
@@ -30,10 +30,10 @@ it('a new device takes the answers of private-balance and private-notes from a l
     const reducer = await putPackageDag(cas, { name: 'test/wasm-native', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
     const items = await Promise.all(['private-balance', 'private-notes'].map(async name => {
       const { saltHex: _salt, placeHex: _place, ...scenario } = CASES.find(c => c.name === name)!.scenario
-      const st = await scenarioStore(scenario, cas), run = await runScenario(scenario), receipt = new Uint8Array(readFileSync(`${FIXTURES}/../../wasm-native/fixtures/${name}-public/proof.bin`))
+      const st = await scenarioStore(scenario, cas), run = await runScenario(scenario), proof = new Uint8Array(readFileSync(`${FIXTURES}/../../wasm-native/fixtures/${name}-public/proof.bin`))
       const { profile, maxFuel, maxMemoryBytes } = st.descriptor, { drvHash } = new DeriveKeyMemo().keys({ fn: st.fn, inputs: st.inputs, context: st.context }, { profile, maxFuel, maxMemoryBytes })
-      const certify = (bytes: Uint8Array) => putWasiProcessProof(cas, { profile: 'wasm-native/v1', engine: 'program', image: bytesToHex(run.fields.program), receipt: bytes, run: { ...run, journal: run.stated.run } })
-      return { st, run, drvHash, good: await certify(receipt), bad: await certify(receipt.with(receipt.length >> 1, receipt[receipt.length >> 1]! ^ 1)) }
+      const certify = (bytes: Uint8Array) => putWasiProcessProof(cas, { proof: bytes, run })
+      return { st, run, drvHash, good: await certify(proof), bad: await certify(proof.with(proof.length >> 1, proof[proof.length >> 1]! ^ 1)) }
     }))
     /** What a device that never saw the log makes of it, if its answers have these proofs. */
     const read = async (which: 'good' | 'bad') => {
@@ -43,7 +43,7 @@ it('a new device takes the answers of private-balance and private-notes from a l
       expect((await writer.bindTopic({ topic: 'process', module: reducer.ref, imports: {}, config: { derive: { descriptors: items.map(i => i.st.fn) } } })).ok).toBe(true)
       await writer.publishContent([reducer.ref, ...items.flatMap(i => [i.st.fn, i[which].proof.receiptRef, i[which].runRef])].map(parseCasRef))
       for (const [index, { st }] of items.entries()) {
-        const { provisionalOutcome } = await writer.authorCommand({ topic: 'process', command: 'run', input: { which: index, inputs: st.inputs, context: st.context }, attest: false })
+        const { provisionalOutcome } = await writer.authorCommand({ topic: 'process', command: 'run', input: { which: index, inputs: st.inputs, context: st.context } })
         expect(provisionalOutcome?.status).toBe('accepted')
       }
       await writer.syncWithHost()

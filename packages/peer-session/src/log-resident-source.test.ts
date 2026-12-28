@@ -7,7 +7,8 @@ import { casRef, contentListNodes, contentListText, encodeGitCommitPayload, Memo
 import { EDITOR } from './source-editor.fixture.js'
 import type { BlobReference } from './content-bytes.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })
@@ -144,6 +145,8 @@ it('commits on what somebody else has changed meanwhile, and gives every device 
   const p = await page(), other = await p.open()
   await p.start()
   await p.type('1')
+  // It is with the host before the other device votes, which closes the time until then
+  await p.app.sync()
   await other.sync()
   const theirs = await p.push({ 'old/a': 'a' }, p.base, other)
   // This device has not heard of that when it ends the process

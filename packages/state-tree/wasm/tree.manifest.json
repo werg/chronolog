@@ -4,7 +4,6 @@
   "target": "wasm32-unknown-unknown",
   "flags": "-C target-feature=+simd128,+bulk-memory",
   "sources": [
-    "rust/core/Cargo.lock",
     "rust/core/Cargo.toml",
     "rust/core/tree-wasm/Cargo.toml",
     "rust/core/tree-wasm/src/lib.rs",
@@ -18,15 +17,16 @@
     "rust/core/tree/src/lib.rs",
     "rust/core/tree/src/nodes.rs",
     "rust/core/tree/src/nodes/differ.rs",
+    "rust/core/tree/src/nodes/list.rs",
     "rust/core/tree/src/nodes/tests.rs",
     "rust/core/tree/src/nodes/whole.rs",
     "rust/core/tree/src/seat.rs",
     "rust/core/tree/src/store.rs",
     "rust/core/tree/src/witness.rs"
   ],
-  "sourceSha256": "aa89bea385c7353e9e2ac868fd36cd1580c96a0f038d3257ecbc104b451dd9f8",
+  "sourceSha256": "66299c226b42395716040afcfc4ace5b5dc07ff8b8d7c5e2711fb6b6622cd387",
   "wasmSha256": {
-    "tree": "3985029beed0abac6193cdf53f372aa72b5f6d49ae78121630899324a14b8801",
-    "tree-check": "0a9446ac5e0fbf87c58097ebef945a63f51dcdb22e61145458c4632cb030a00a"
+    "tree": "cf9d8c1d2fd5186353ffea8fccf4382ae48269f90feb27f71cbb2c69e37cb1e3",
+    "tree-check": "7182ae0c998ff5ba8f945e2145aa1ea9f182669f675b86eecca774dd84ff18b9"
   }
 }

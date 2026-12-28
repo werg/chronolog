@@ -3,7 +3,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 import { publicNames } from './public-name.js'
 
@@ -277,6 +278,8 @@ describe('a fold interrupted by a fault of this device', () => {
     await new Promise(resolve => setTimeout(resolve, 1_500))
     expect(told.at(-1)).toMatchObject({ materialized: null, pending: { reason: 'host-fault', resting: true, message: expect.stringContaining('could not allocate memory') as string } })
     expect(await op.inspect()).toMatchObject({ status: 'provisional', materialized: null, pending: { reason: 'host-fault', resting: true } })
+    // Whoever waits for its outcome is told so, and the write stays
+    await expect(op.materialized()).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', operationId: op.operationId, interruption: { reason: 'host-fault', resting: true } })
     expect(runs).toBe(3)
     failing = false
     await page2.operations.retry(op.operationId)

@@ -18,7 +18,7 @@ function wasm(wat: string): Uint8Array {
 
 /** A program with the calls these tests use. `WHOLE` has no form that stops: a copy would lack what it did to its table. */
 const program = (body: string, extra = ''): Uint8Array => wasm(`(module
-  (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+  (import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
   (import "wasi_ext" "posix_spawn" (func $posix_spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
   (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
@@ -86,7 +86,7 @@ async function run(main: Uint8Array, packages: Record<string, Uint8Array> = {}, 
 }
 
 /** `a | b`, then the status of each. */
-const PIPELINE = `(drop (call $pipe (i32.const 16)))
+const PIPELINE = `(drop (call $pipe (i32.const 16) (i32.const 0)))
   (local.set $pid (call $spawn (i32.const 0) (i32.load (i32.const 20)) (i32.const 1) (i32.const 16)))
   (local.set $other (call $spawn (i32.const 8) (i32.load (i32.const 16)) (i32.const 0) (i32.const 16)))
   (drop (call $close (i32.load (i32.const 16)))) (drop (call $close (i32.load (i32.const 20))))
@@ -149,9 +149,22 @@ describe('processes side by side', () => {
     if (shell === 'whole') expect((await run(as(shell, asks(false)), packages, limited)).stdout).toBe('1000000 0 0 ')
   })
 
+  it('end alike whichever of them can stop', async () => {
+    const shells = [
+      PIPELINE,
+      // Writes into a pipe of its own what that holds, and then a byte more that nobody but it could read
+      `(drop (call $pipe (i32.const 16) (i32.const 0))) (call $num (call $write (i32.load (i32.const 20)) (i32.const 65536))) ${PIPELINE.replaceAll('(i32.const 16)', '(i32.const 24)').replaceAll('(i32.const 20)', '(i32.const 28)')}
+        (call $num (call $write (i32.load (i32.const 20)) (i32.const 1)))`,
+    ], ends = [{ exitCode: 0, stdout: '1000000 0 0 ' }, { rejected: 'wasi:deadlock' }]
+    for (const [i, shell] of shells.entries()) for (const forms of [0, 1, 2, 3, 4, 5, 6, 7]) {
+      const form = (bit: number) => (forms & bit) === 0 ? 'stops' : 'whole'
+      expect(await run(as(form(1), shell), { a: as(form(2), writes(20)), b: as(form(4), COUNTS) }), `${i} ${forms}`).toMatchObject(ends[i]!)
+    }
+  })
+
   it('hand a line to a dynamic program that waits for it, and get its answer', async () => {
     const main = new Uint8Array(readFileSync(new URL('./fixtures/dynamic-linking/main.wasm', import.meta.url)))
-    const shell = `(drop (call $pipe (i32.const 16)))
+    const shell = `(drop (call $pipe (i32.const 16) (i32.const 0)))
       (local.set $pid (call $spawn (i32.const 0) (i32.load (i32.const 16)) (i32.const 0) (i32.const 16)))
       (call $num (i32.const 1))
       (i32.store8 (i32.const 65536) (i32.const 113)) ;; q
@@ -174,7 +187,7 @@ describe('processes side by side', () => {
   it('use their own fuel limit, whatever the others use meanwhile', async () => {
     // Each child's own work is a third of its limit. Their sibling uses many times that.
     const limit = 30_000_000, busy = `(call $spin (i32.const 2000000)) (drop (call $read (i32.const 0) (i32.const 1))) (call $num (i32.const 5))`
-    const shell = program(`(drop (call $pipe (i32.const 16)))
+    const shell = program(`(drop (call $pipe (i32.const 16) (i32.const 0)))
       (local.set $pid (call $spawn (i32.const 0) (i32.load (i32.const 16)) (i32.const 0) (i32.const 16)))
       (call $spin (i32.const 30000000))
       (drop (call $close (i32.load (i32.const 20))))
@@ -187,7 +200,7 @@ describe('processes side by side', () => {
   })
 
   it('keep their memory when there are more than have an instance', async () => {
-    const output = await run(program(`(drop (call $pipe (i32.const 16)))
+    const output = await run(program(`(drop (call $pipe (i32.const 16) (i32.const 0)))
       (loop $again
         (drop (call $fork (i32.const 0) (i32.const 32)))
         (if (i32.eqz (i32.load (i32.const 32))) (then
@@ -211,7 +224,7 @@ describe('processes side by side', () => {
     const watch = `(i32.store8 (i32.const 208) (i32.const 1)) (i32.store (i32.const 216) (i32.const 0))
       (i32.store8 (i32.const 256) (i32.const 0)) (i64.store (i32.const 272) (i64.const 1000000000))`
     const child = (count: number) => as(form, `${watch} (drop (call $poll (i32.const 200) (i32.const 400) (i32.const ${count}) (i32.const 500))) (call $num (i32.load8_u (i32.const 410)))`)
-    const shell = (before: string) => program(`(drop (call $pipe (i32.const 16)))
+    const shell = (before: string) => program(`(drop (call $pipe (i32.const 16) (i32.const 0)))
       (local.set $pid (call $spawn (i32.const 0) (i32.load (i32.const 16)) (i32.const 0) (i32.const 16)))
       (call $num (i32.const 7)) ${before} (call $reap (local.get $pid))`)
     const says = '(drop (call $write (i32.load (i32.const 20)) (i32.const 1)))'

@@ -1,4 +1,4 @@
-import { concatBytes, decodeUtf8, hexToBytes, PROCESS_RULES, readOutcome, runArgs, runEnvironment, runFuel, runLimits, runOutcome, setOwn, utf8, type RunField } from '@chronolog/canonical'
+import { concatBytes, decodeUtf8, hexToBytes, PROCESS_RULES, readOutcome, runArgs, runEnvironment, runFuel, runLimits, runOutcome, setOwn, sha256Sync, utf8, type RunField } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, parseCasRef, type ChronologProgramLimits } from '@chronolog/records'
 import type { WasiProcV3Descriptor, WasiProcV3Reads } from './wasi-proc-v3.js'
@@ -33,7 +33,6 @@ export interface WasiProcessInvocation {
   readonly args: readonly string[]
   /** Effective environment, after tool defaults. */
   readonly env: Readonly<Record<string, string>>
-  readonly cwd: string
   readonly stdin: Uint8Array
   readonly timeMs: number
   readonly intentId: string
@@ -83,6 +82,8 @@ export function normalizeWasiProcessInvocation(
 ): WasiProcessInvocation {
   if (!isRecord(inputs) || stdin === null) throw new Error('WASI_PROCESS_INPUT_INVALID')
   if (isRecord(inputs.quantum)) throw new Error('WASI_PROCESS_QUANTUM_UNSUPPORTED')
+  // They choose what `/src`, `/db` and `/www` show, and a statement has no place for them
+  if (inputs.chronologFs !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:chronologFs')
   const salt = options.salt ?? new Uint8Array(32)
   if (salt.length !== 32) throw new Error('WASI_PROCESS_SALT_INVALID')
   const env: Record<string, string> = isRecord(inputs.env)
@@ -97,7 +98,6 @@ export function normalizeWasiProcessInvocation(
   return {
     args: Array.isArray(inputs.args) ? inputs.args.map(String) : [],
     env: { ...(options.toolEnv ?? {}), ...env },
-    cwd: typeof inputs.cwd === 'string' && inputs.cwd.startsWith('/') ? inputs.cwd : '/mnt',
     stdin,
     timeMs: typeof inputs.timeMs === 'number' && Number.isSafeInteger(inputs.timeMs) ? inputs.timeMs : 0,
     intentId: typeof inputs.intentId === 'string' ? inputs.intentId : '0'.repeat(64),
@@ -116,15 +116,16 @@ export function normalizeWasiProcessInvocation(
   }
 }
 
-/** The sorted `K=V` environment the guest receives (`PWD` first set from `cwd`). */
-export function wasiProcessEnvList(inv: Pick<WasiProcessInvocation, 'cwd' | 'env'>): string[] {
-  return Object.entries({ PWD: inv.cwd, ...inv.env })
+/** The sorted `K=V` environment the guest receives. */
+export function wasiProcessEnvList(inv: Pick<WasiProcessInvocation, 'env'>): string[] {
+  return Object.entries(inv.env)
     .sort(([a], [b]) => jsCompare(a, b))
     .map(([k, v]) => `${k}=${v}`)
 }
 
-/** A proof that a run took: by which image, and the SHA-256 of its journal. */
-export interface GivenProof { readonly image: Uint8Array; readonly journalSha256: Uint8Array }
+
+/** A proof that a run took: what the program is known by, and the name of its run. */
+export interface GivenProof { readonly image: Uint8Array; readonly run: Uint8Array }
 
 /** `grants`: stable JSON of what is not as it is without, empty if nothing is. */
 function grants(inv: WasiProcessInvocation): Uint8Array {
@@ -152,11 +153,10 @@ const some = (doc: Record<string, JsonValue>): Uint8Array => Object.keys(doc).le
 type QuestionField = 'program' | 'rules' | 'args' | 'input' | 'environment' | 'grants' | 'limits' | 'place'
 /** The fields of the question: whoever adopts an answer makes them from what they asked themselves. */
 export function wasiProcessQuestion(module: string, inv: WasiProcessInvocation, place: Uint8Array): Record<QuestionField, Uint8Array> {
-  const variables = { PWD: inv.cwd, ...inv.env }
   let args: Uint8Array, environment: Uint8Array
   try {
     args = runArgs(inv.args)
-    environment = runEnvironment(inv.timeMs, inv.intentId, inv.cwd, variables)
+    environment = runEnvironment(inv.timeMs, inv.intentId, inv.env)
   } catch (error) { throw new Error('WASI_PROCESS_NOT_PROVABLE:unstated', { cause: error }) }
   return { program: hexToBytes(parseCasRef(module)), rules: utf8(PROCESS_RULES), args, input: inv.stdin, environment, grants: grants(inv), limits: runLimits(inv.maxFuel, inv.maxMemoryBytes), place }
 }
@@ -204,7 +204,7 @@ export function wasiProcessFields(run: {
     })),
     state: new Uint8Array(),
     fuel: runFuel(run.fuelUsed, typeof usage === 'number' ? usage : 0),
-    given: concatBytes(...(run.given ?? []).flatMap(g => [g.image, g.journalSha256])),
+    given: concatBytes(...(run.given ?? []).flatMap(g => [g.image, sha256Sync(g.run)])),
   }
 }
 

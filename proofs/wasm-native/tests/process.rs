@@ -2,12 +2,18 @@
 
 use std::path::Path;
 
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, content::CasNode, request, statement::Invocation};
+use chronolog_wasi_proof_core::{
+    cas::{blob_dag_hash, cas_ref},
+    content::CasNode,
+    host::Executable,
+    request,
+    statement::{Invocation, Outcome},
+};
 use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, CLAIMED, Class, GLOBALS, Keep, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
+    machine::{CLAIMED, Class, GLOBALS, Keep, Lie, MEMORY_MASK, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, TABLES, chips},
     stated,
     system::System,
 };
@@ -32,7 +38,6 @@ fn module(items: &str, body: &str) -> Vec<u8> {
 fn asked() -> Invocation {
     Invocation {
         args: ["prog", "one"].map(String::from).to_vec(),
-        cwd: "/".into(),
         time_ms: 1_765_584_000_000,
         intent_id: "42".repeat(32),
         max_fuel: 1 << 20,
@@ -47,16 +52,14 @@ fn case(name: &str) -> (Vec<u8>, Invocation) {
     let cases: Value = serde_json::from_slice(&cases).unwrap();
     let mut cases = cases.as_array().unwrap().iter();
     let input = &cases.find(|c| c["name"] == name).unwrap()["input"];
-    let (of, module) = request::read(&input.to_string(), &here.join("../wasi/fixtures")).unwrap();
+    let (of, module) = request::read(&input.to_string(), &here.join("../system/fixtures")).unwrap();
     (module, of)
 }
 /// The verifier gives the lines by itself here, so that every number is there to be looked at.
 fn program(module: &[u8], of: &Invocation) -> Program {
-    let others: Vec<&[u8]> = of.executables.iter().map(|e| &e.module[..]).collect();
-    Program {
-        pinned: false,
-        ..stated::process(module, &others).unwrap()
-    }
+    let others = stated::modules(of);
+    let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
+    stated::process(module, &others).unwrap()
 }
 /// What the prover brings, as an honest one would.
 fn request_of(module: &[u8], mut of: Invocation) -> Vec<(u64, u64)> {
@@ -68,27 +71,26 @@ fn request_of(module: &[u8], mut of: Invocation) -> Vec<(u64, u64)> {
 
 /// Whether all that rows say to each other comes out even.
 fn fits(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let left = leftovers(&used, &program.boundary(&run.shown));
+    let left = leftovers(&used, &program.boundary(run, &run.shown));
     left.iter().take(6).for_each(|l| println!("left: {l:x?}"));
     left.is_empty()
 }
 fn holds(program: &Program, run: &Run, hiding: bool) -> bool {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
-    let boundary = program.boundary(&run.shown);
+    let boundary = program.boundary(run, &run.shown);
     let system = System::new(used, 1, hiding, 1);
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     system.verify(&[], &boundary, &proof).is_ok()
 }
 /// Whether the verifier that everybody uses takes a proof of these rows, open and hiding. `None`: the prover gets none out of them, as where a row by itself is wrong.
 fn accepted(program: &Program, run: &Run) -> [Option<bool>; 2] {
-    let program = Program { pinned: true, ..program.clone() };
     let name = lower::output(&run.shown, 0).try_into().unwrap();
     [true, false].map(|open| {
         let make = || stated::prove_run(&program, run, open, 1 << 24, rng());
@@ -162,7 +164,9 @@ fn a_call_is_answered_by_the_system() {
     let run = deaf.run(&asked, MOST).unwrap();
     assert!(!fits(&honest, &run));
     let mut facts = honest.clone();
-    let begins = facts.facts.iter().position(|(_, v)| *v & OWNER_MASK != 0 && *v >> 58 == ALONE >> 58);
+    // The frame that the program begins in. The system adds the numbers of the owner to it
+    let frame = honest.guest.as_ref().unwrap().first_frame() & !(OWNER_MASK | MEMORY_MASK);
+    let begins = facts.facts.iter().position(|(_, v)| *v == frame);
     facts.facts[begins.unwrap()].1 ^= 3 << OWNER;
     if let Ok(run) = facts.run(&asked, MOST) {
         assert!(!fits(&honest, &run));
@@ -171,11 +175,15 @@ fn a_call_is_answered_by_the_system() {
 /// The first word that the system keeps for itself.
 const SYSTEM_CELL: u64 = lower::program::SYSTEM_MEMORY / 8 + 200;
 
+/// A program from `proofs`.
+fn wasm(name: &str) -> Vec<u8> {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../{name}.wasm"))).unwrap()
+}
+
 /// Wherever a program writes or reads, it is in its own frames, globals, tables and memory, and nowhere does it go on but in its own lines. Only imports and ends reach the border.
 #[test]
 fn lines_of_a_program_name_only_what_is_its_own() {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
-    let modules = ["tool", "pipeline", "sum", "notes", "filter"].map(|n| std::fs::read(here.join(format!("{n}.wasm"))).unwrap());
+    let modules = ["system/fixtures/tool", "system/fixtures/pipeline", "system/fixtures/sum", "system/fixtures/notes", "system/fixtures/filter"].map(wasm);
     let far = module("", "(drop (i64.load offset=4294967295 (i32.const -1))) (i64.store offset=4294967295 (i32.const -1) (i64.const 1))");
     for module in modules.iter().chain([&far]) {
         let program = stated::process(module, &[]).unwrap();
@@ -198,7 +206,7 @@ fn lines_of_a_program_name_only_what_is_its_own() {
             if matches!(i.class, Class::Load | Class::Store) {
                 let memory = Space::Memory.base() | 1 << WINDOW;
                 let ours = (memory..memory + (1 << 32)).contains(&i.c[0]);
-                let table = i.c[0] >> 56 == Space::Table as u64;
+                let table = i.c[0] >> TABLES == (memory | 1 << TABLES) >> TABLES;
                 assert!(ours || table && i.class == Class::Load, "{what}");
             }
             if matches!(i.class, Class::Put | Class::Get) && n >= functions {
@@ -253,23 +261,23 @@ fn files_are_those_under_the_root() {
 fn sizes_past_4_gib_are_the_runtimes() {
     let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
-    for name in ["shared-from-4-gib", "far-sums", "folder-of-a-child"] {
+    for name in ["shared-from-4-gib", "far-sums", "carries-pwd"] {
         named_by_the_runtime(&cases, name);
     }
 }
-/// The log as files, and pipes that are full.
+/// The log as files and asked much, a job's devices, and pipes that are full.
 #[test]
 fn folders_of_the_log_are_the_runtimes() {
     let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
-    for name in ["log-in-the-root", "log-source", "log-source-branches", "log-site", "log-database", "log-topics", "own-pipe", "own-pipe-stops", "job-devices"] {
+    for name in ["log-in-the-root", "log-source", "log-source-branches", "log-site", "log-database", "log-topics", "own-pipe", "own-pipe-stops", "job-devices", "asks-300", "asks-long"] {
         named_by_the_runtime(&cases, name);
     }
 }
 fn named_by_the_runtime(cases: &[Value], name: &str) {
     let (module, of) = case(name);
     let (_, said) = stated::run_process(&program(&module, &of), &module, of, MOST).unwrap();
-    let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["journal"].as_str().unwrap();
+    let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["run"].as_str().unwrap();
     assert_eq!(said.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
 }
 
@@ -326,6 +334,32 @@ fn forks() -> (Vec<u8>, Invocation) {
     (module, asked())
 }
 
+/// Every process that begins with a program has the tables that this has at first, and what one of them writes there stays with it. A program that writes to tables can't fork by the rules.
+#[test]
+fn processes_have_tables_of_their_own() {
+    let items = r#"(type $i (func (param i32) (result i32))) (table $t 2 funcref) (elem (table $t) (i32.const 0) func $one $two)
+        (func $one (type $i) (i32.add (local.get 0) (i32.const 1))) (func $two (type $i) (i32.add (local.get 0) (i32.const 2)))"#;
+    // It ends with 0 if the first entry was as it is in the module, and then what was put there
+    let entry = "(call_indirect $t (type $i) (i32.const 40) (i32.const 0))";
+    let body = format!("(i32.store (i32.const 0) (i32.sub {entry} (i32.const 41))) (table.set $t (i32.const 0) (ref.func $two)) (call $exit (i32.add (i32.load (i32.const 0)) (i32.sub {entry} (i32.const 42))))");
+    let child = module(items, &body);
+    // This starts it three times
+    let started = || {
+        let (tool, mut of) = case("spawn-json");
+        of.executables.iter_mut().for_each(|e| e.module = child.clone());
+        (tool, of)
+    };
+    let (tool, of) = started();
+    let program = program(&tool, &of);
+    let theirs = exec::run(started().1, &tool).unwrap();
+    let (run, name) = stated::run_process(&program, &tool, of, MOST).unwrap();
+    assert_eq!(name, theirs.stated.names.run);
+    assert!(fits(&program, &run));
+    // The first of them is the program's first state itself, and at the end comes a birth of nobody
+    let bear = chips().into_iter().find(|c| c.name == "bear").unwrap();
+    assert_eq!(run.clone().rows_of("bear").len() / bear.n_inputs, REGIONS.len() * 3);
+}
+
 /// Every row by itself, and all that they say to each other.
 fn sound(program: &Program, run: &Run) -> bool {
     let used = chips().into_iter().zip(&run.logs).filter_map(|(c, log)| log.map(|_| c));
@@ -345,7 +379,7 @@ fn a_child_begins_as_its_parent_was() {
     assert!(sound(&program, &honest));
     // A long run makes the same rows again
     let tables = |run: &Run| -> Vec<Vec<u64>> {
-        let shards = run.split(3, &mut StdRng::seed_from_u64(1)).of(&program);
+        let shards = run.split(&program, 3, &mut StdRng::seed_from_u64(1));
         let all = (0..3).flat_map(|i| shards.columns(i));
         all.map(|c| c.words).collect()
     };
@@ -398,10 +432,11 @@ fn a_child_begins_as_its_parent_was() {
     }
     // Every birth is above the one before it, and what it says of that one is true
     let bears = honest.clone().rows_of("bear").clone();
-    let width = bears.len() / 8;
+    let width = bears.len() / (2 * REGIONS.len());
     let [at_to, at_before] = [9, width - 2];
     // One kind after the other: the child, and the end
-    assert_eq!(bears[4 * width + at_before], bears[at_to]);
+    let end = REGIONS.len() * width;
+    assert_eq!(bears[end + at_before], bears[at_to]);
     let changed = |change: &dyn Fn(&mut Vec<u64>)| {
         let mut run = honest.clone();
         change(run.rows_of("bear"));
@@ -410,7 +445,6 @@ fn a_child_begins_as_its_parent_was() {
         run.logs[bear] = run.logs[bear].map(|log| log + 1);
         run
     };
-    let end = 4 * width;
     for (what, run) in [
         ("a child is left out", changed(&|r| r[end + at_before] = r[at_before])),
         ("an end that isn't above", changed(&|r| r[end + at_before] = r[end + at_to])),
@@ -431,7 +465,7 @@ fn a_child_begins_as_its_parent_was() {
     let last = inherited.len() - WIDTH;
     inherited[last + seen] = n;
     let bear = run.rows_of("bear");
-    let width = bear.len() / 8;
+    let width = bear.len() / (2 * REGIONS.len());
     let line = bear.chunks_mut(width).find(|r| r[9] == row[to]).unwrap();
     assert_eq!(line[width - 1], n);
     line[width - 1] += 1;
@@ -441,12 +475,12 @@ fn a_child_begins_as_its_parent_was() {
 
 /// What finds nobody to take it, by kind.
 fn uneven(program: &Program, run: &Run) -> std::collections::BTreeSet<u64> {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let left = leftovers(&used, &program.boundary(&run.shown));
+    let left = leftovers(&used, &program.boundary(run, &run.shown));
     left.into_iter().map(|(tag, ..)| tag).collect()
 }
 
@@ -543,11 +577,9 @@ fn a_proof_in_a_run_is_for_who_folds_it() {
 /// A module's lines are the same wherever it stands among those of a run, so one table of them serves every run that may start it.
 #[test]
 fn lines_say_nothing_of_their_modules_place() {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
-    for name in ["tool", "filter"] {
-        let module = std::fs::read(here.join(format!("{name}.wasm"))).unwrap();
-        let module = compile_module(&module, 1 << 32, true, TargetArch::PortableIr).unwrap();
-        let [first, other] = [1, 77].map(|number| lower::beside(&module, lower::At { number, entries: 0 }).unwrap());
+    for name in ["system/fixtures/tool", "system/fixtures/filter"] {
+        let module = compile_module(&wasm(name), 1 << 32, true, TargetArch::PortableIr).unwrap();
+        let [first, other] = [1, 77].map(|number| lower::beside(&module, number).unwrap());
         assert_eq!(first.lines, other.lines, "{name}");
         assert_ne!(first.first_line(), other.first_line());
         assert_ne!(first.first_frame(), other.first_frame());
@@ -583,20 +615,66 @@ fn calls_at_the_greatest_depth() {
     assert!(none[0].1.contains('7'));
 }
 
-/// A program without a proof may be one that a run could start. A run that does start it has none either.
+/// The first instance of a module is its first state, and the next one begins as that was before the run. What the first one's memory grew by isn't in it: the next one grows by itself, and has nothing there.
+#[test]
+fn a_program_started_again_grows_by_itself() {
+    let child = wat::parse_str(
+        r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1)
+          (func (export "_start")
+            (drop (memory.grow (i32.const 1)))
+            (if (i32.load (i32.const 70000)) (then (call $exit (i32.const 9))))
+            (i32.store (i32.const 70000) (i32.const 3))
+            (call $exit (i32.load (i32.const 70000)))))"#,
+    )
+    .unwrap();
+    // Starts it twice, one after the other, and ends with what both ended with
+    let module = wat::parse_str(
+        r#"(module
+          (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+          (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (data (i32.const 64) "/pkg/other") (data (i32.const 80) "other")
+          (func $ends (result i32)
+            (if (call $spawn (i32.const 64) (i32.const 10) (i32.const 80) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 16)) (then (call $exit (i32.const 99))))
+            (if (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)) (then (call $exit (i32.const 98))))
+            (i32.load8_u (i32.const 33)))
+          (func (export "_start") (call $exit (i32.add (i32.shl (call $ends) (i32.const 2)) (call $ends)))))"#,
+    )
+    .unwrap();
+    let of = || {
+        let hash = blob_dag_hash(&child);
+        let other = cas_ref(&hash);
+        let (env, limits) = (vec![], Default::default());
+        let start = Executable { package: other.clone(), bin: "other".into(), module: child.clone(), env, limits };
+        let mut of = Invocation { packages: vec![("other".into(), other)], executables: vec![start], ..asked() };
+        // The package is one node, the program itself
+        of.drive.nodes.insert(hash, CasNode { bytes: child.clone(), links: vec![] });
+        of
+    };
+    let theirs = exec::run(of(), &module).unwrap();
+    assert_eq!(theirs.result.outcome, Outcome::Exit(15));
+    let program = program(&module, &of());
+    let run = program.run(&request_of(&module, of()), MOST).unwrap();
+    assert_eq!(lower::output(&run.shown, 0), theirs.stated.names.run);
+    assert!(sound(&program, &run));
+}
+
+/// A module that the lowering refuses may be one that a run could start. The system is told that its lines aren't there, and a run that does start it has no proof.
 #[test]
 fn a_program_without_a_proof_is_not_started() {
-    let child = |body: &str| module("(table 1 funcref) (elem declare func $exit)", body);
-    let start = |child: Vec<u8>| {
-        let (tool, mut of) = case("spawn-json");
-        of.executables.iter_mut().for_each(|e| e.module = child.clone());
-        let program = program(&tool, &of);
-        (program.others.len(), program.run(&request_of(&tool, of), MOST).map(|run| run.steps))
-    };
-    let (known, run) = start(child("(call $exit (i32.const 3))"));
-    assert_eq!(known, 1);
-    run.unwrap();
-    let (known, run) = start(child("(table.set (i32.const 0) (ref.func $exit)) (call $exit (i32.const 3))"));
-    assert_eq!(known, 0);
-    assert!(run.is_err());
+    let child = module("", "(call $exit (i32.const 3))");
+    let (tool, mut of) = case("spawn-json");
+    of.executables.iter_mut().for_each(|e| e.module = child.clone());
+    let mut program = program(&tool, &of);
+    let asked = request_of(&tool, of);
+    assert_eq!(program.others.len(), 1);
+    program.run(&asked, MOST).unwrap();
+    let hash = u64::from_le_bytes(blob_dag_hash(&child)[..8].try_into().unwrap());
+    let at = program.facts.iter().find(|(_, v)| *v == hash).unwrap().0;
+    const LINES: u64 = 1 << 7;
+    let flags = program.facts.iter_mut().find(|(cell, _)| *cell == at + 4).unwrap();
+    assert!(flags.1 & LINES != 0);
+    flags.1 ^= LINES;
+    program.others.clear();
+    assert!(program.run(&asked, MOST).is_err());
 }

@@ -6,7 +6,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { HostFaultError, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync, verifyMLDSA65Sync, clearMLDSA65Memo } from '@chronolog/protocol'
 import { atTheEndOfTheStack } from '../../canonical/src/stack-end.test-support.js'
 import {
-  bad, begin, chase, del, facts, get, inCuts, key, load, pay, people, PUBLIC, random, recorded, run, set, signed, type Store, type World, topicOf, over, read, give,
+  bad, begin, chase, del, facts, get, inCuts, key, load, pay, people, PUBLIC, random, recorded, rows, run, set, signed, type Store, type World, topicOf, over, read, give,
 } from './batch-program.test-support.js'
 import { BatchProgramError, type BatchProgram, type BatchAdopted } from './batch-program.js'
 
@@ -48,28 +48,29 @@ export async function probeOutcomes(wasm: Uint8Array): Promise<Record<string, st
     out[name] = digest(recorded(inCuts(program, store.copy(), world, all, cuts, { ...PUBLIC, fresh })))
   }
   const few = facts(mixture(6, 300, 6))
-  for (const when of ['bound', 'read', 'judge', 'more', 'done'] as const) {
+  for (const when of ['bound', 'run', 'late'] as const) {
     for (const what of ['trap', 'spin', 'deep', 'memory', 'garbage']) {
       program.forget()
       out[`${when} ${what}`] = attempt(() => {
-        const some = bad(when, what, what === 'memory' ? 100 : 0, when === 'more' || when === 'done' ? 'p1' : undefined)
+        const some = bad(when, what, what === 'memory' ? 100 : 0, when === 'late' ? 'p1' : undefined)
         return digest(recorded(run(program, world, [...few.slice(0, 3), ...facts([some], 50), ...few.slice(3)], store)))
       })
     }
   }
   // The deepest that a module may go, and one more
-  for (const depth of [900, 1_000, 1_100]) out[`depth ${depth}`] = run(program, world, facts([bad('judge', 'deep', depth)]), store).outcomes[0]!.code
+  for (const depth of [900, 1_000, 1_100]) out[`depth ${depth}`] = run(program, world, facts([bad('run', 'deep', depth)]), store).outcomes[0]!.code
   // Many topics, what is only added to one, and following another program
   const many = begin(program, people(300), over(16))
   const gifts = facts(mixture(200, 300, 7).map((p, i) => i % 3 === 0 ? give(`p${i}`, 'p7', i) : p))
   out['topics'] = digest(recorded(inCuts(program, many.store.copy(), many.world, gifts, [], over(16))))
   out['topics cut'] = digest(recorded(inCuts(program, many.store.copy(), many.world, gifts, [3, 60], { ...over(16), fresh: true })))
+  const old = begin(program, rows(300))
   for (const [name, byte] of [['adopt', '22'], ['adopt trap', '44'], ['adopt spin', '45'], ['adopt memory', '47']] as const) {
     let so: BatchAdopted | undefined
     do {
-      const next = program.adopt(PUBLIC, { module: byte.repeat(32), config: key('old') }, topicOf(PUBLIC, world, 't0'), store, so)
+      const next = program.adopt(PUBLIC, { module: byte.repeat(32), config: key('old') }, topicOf(PUBLIC, old.world, 't0'), old.store, so)
       if ('refused' in next) { out[name] = next.refused; break }
-      store.keep(next.nodes, [next.state!.top.hash])
+      old.store.keep(next.nodes, [next.state!.top.hash])
       out[name] = bytesToHex(next.state!.root).slice(0, 16)
       so = next
     } while (so.next !== undefined)
@@ -86,7 +87,7 @@ export async function probeStack(wasm: Uint8Array, part: typeof STACK_PARTS[numb
   const { store, world } = begin(program, people(20))
   const { publicKey, message, good } = signatures()
   const calls: Record<typeof part, () => string> = {
-    batch: () => run(program, world, facts([pay('p1', 'p2', 1), bad('judge', 'deep', 900)]), store).outcomes.map(o => o.code).join(),
+    batch: () => run(program, world, facts([pay('p1', 'p2', 1), bad('run', 'deep', 900)]), store).outcomes.map(o => o.code).join(),
     signature: () => { clearMLDSA65Memo(); return String(verifyMLDSA65Sync(publicKey, message, good)) },
     decoding: () => { program.forget(); return String(read(program, world, 'p1', store).length) },
   }
@@ -102,7 +103,7 @@ export async function probeStack(wasm: Uint8Array, part: typeof STACK_PARTS[numb
 export async function probeMemory(wasm: Uint8Array): Promise<() => string> {
   const program: BatchProgram = await load(wasm, { memoryBytes: 512 * 1024 * 1024 }, 'b2'.repeat(32))
   const { store, world }: { store: Store; world: World } = begin(program, people(20))
-  const fill = (n: number): string => attempt(() => run(program, world, facts([pay('p1', 'p2', 1), bad('judge', 'memory', n)]), store).outcomes.map(o => o.code).join())
+  const fill = (n: number): string => attempt(() => run(program, world, facts([pay('p1', 'p2', 1), bad('run', 'memory', n)]), store).outcomes.map(o => o.code).join())
   fill(1)
   return () => fill(400)
 }

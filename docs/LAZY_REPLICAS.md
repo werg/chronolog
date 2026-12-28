@@ -17,7 +17,7 @@ A replica does four kinds of work. Each has its own trigger.
 2. **Materialize a derived value** (a topic's state, a process checkpoint, a query result) only
    when something observes it. It starts from a checkpoint and uses claims and proofs rather than
    recomputing.
-3. **Execute a derivation** (a WASI process step, a machine run, a build) only in these cases:
+3. **Execute a derivation** (a WASI process step, a host descriptor's run, a build) only in these cases:
    - its result is needed and no acceptable claim or proof exists;
    - the local user acts on that state;
    - the verification policy selects it: `always`, a sampled audit, or the user pressing Verify.
@@ -51,7 +51,7 @@ lease.release()                                              // the window close
   for a late claim (`await lease.act()` resolves once they have), and new ones run as they fold.
   A step of another topic that the domain's fold stops at runs too, as for a write here, since
   the fold cannot reach the target past it. Program and state prefetch for it is allowed, within
-  the read-ahead bound (machine images: `LogBuiltinHints`). `lease.observe()` steps back to
+  the read-ahead bound. `lease.observe()` steps back to
   observing.
 - `verify` is a one-off action, not a lease. It re-executes the claimed answers the target rests
   on, reports any overturn as evidence, and folds again if one was wrong.
@@ -77,11 +77,11 @@ and leases only add the ability to say "not any more".
 | Fold signed facts: signatures, authority, settlement, claim index | Always, for every readable domain |
 | Fold a domain with its reducers | The domain has a lease or a duty. Otherwise the domain is marked stale and folded on first observation, from its fold snapshot or checkpoint plus the tail |
 | Fetch a topic's program | On the first fold that runs it, never at binding time |
-| Answer a derivation in a fold | In order: an answer already known, a proof that binds, an eligible claim. Failing those, execute it if it is this device's fact, its topic has an `act` lease, no claim is to be waited for, or the time for it passed: a run announced as long, or whose program this device lacks, is waited for ([DERIVATIONS.md](DERIVATIONS.md)). Otherwise leave it pending |
+| Answer a derivation in a fold | In order: an answer already known, a proof that binds, an eligible claim. Failing those, execute it if it is this device's fact, its topic has an `act` lease, no claim is to be waited for, or the time for it passed: a device that is slow or lacks the program waits a while for an author who is online ([DERIVATIONS.md](DERIVATIONS.md)). Otherwise leave it pending |
 | Re-execute a claimed answer | When the verification policy selects it, or on an explicit `verify`. Runs in the background after the fold and never delays what the user sees |
 | Release a result | Nothing pending, and the release's policy met (below) |
 | Fetch content | When a reader faults on a node, with the node's siblings read ahead up to the bound. A query that lacked nodes more than four times goes through a whole table, so each further request brings twice as many (`READ_AHEAD_LOOKUPS`, at most 512). A whole tree only for readers that read whole trees (a program, a package once a file in it is read), within `CONTENT_TREE_FETCH_LIMITS`. Nodes a reader reads alone (a run's package roots and library indexes) come together in one request, without what they link |
-| Prefetch (builtins, machine images, programs) | Only for targets with an `act` lease or a recent local run |
+| Prefetch (builtins, programs) | Only for targets with an `act` lease or a recent local run |
 
 ### Verification policy
 
@@ -158,11 +158,11 @@ The counter names match the kit's lazy harness:
 | `executedSteps` | Derivations run here |
 | `trustedSteps` | Derivations taken from an eligible claim |
 | `provenSteps` | Derivations taken from a proof |
-| `pendingSteps` | Times a fold left a step pending (no claim yet, nobody needs it: `deferUnclaimedMs`, or its author said that one follows) |
+| `pendingSteps` | Times a fold left a step pending (no claim yet, and its author is online and may spare this device the run) |
 | `verifiedSteps` / `overturnedSteps` | Claimed answers re-executed, and how many of those were wrong |
 | `reducerCalls` / `foldedFacts` | Sandbox invocations and facts folded with reducers |
 | `pastReads` / `pastReusedFacts` / `pastFoldedFacts` | Reads of a past moment (`readViewAt`, `branch({ at })`), the facts they took already folded, and those they folded again (also in `foldedFacts`) |
-| `fuel` | Fuel the guest runs started here used (machines, WASI processes, verification runs), weighed by the default cost schedule |
+| `fuel` | Fuel the guest runs started here used (derivations, WASI processes, verification runs), weighed by the default cost schedule |
 
 A page shows "Signed, not replayed" from `claimed > verified` and names the `claimers`.
 
@@ -174,8 +174,8 @@ prover. Proofs are therefore the strongest form of laziness, and the session tak
 evidence like claims.
 
 - **Carrier.** A fact part `proof` names a derivation and a proof certificate stored as content:
-  `['wasi-process', derivationHash, certificateRef]`. The certificate node links the receipt,
-  journal, output and read set. An attester may put `proof: certificateRef` in its claim's context
+  `['wasi-process', derivationHash, certificateRef]`. The certificate node links the proof and
+  the run that it shows. An attester may put `proof: certificateRef` in its claim's context
   instead, so one part carries both. Proofs need no decider standing: they are checked, not
   believed.
 - **Index.** The claim index also indexes proofs per derivation. Log sessions pass them to each

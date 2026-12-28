@@ -21,7 +21,8 @@ import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-applic
 import { wantedNeighbours } from './log-peer-mesh.js'
 // Loaded now: the mesh imports it lazily at its first dial, in real time, while the simulated clock runs on
 import './log-rtc.js'
-import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
 
 const SIZES = (process.env.CHRONOLOG_LOAD_SIZES ?? '1,6').split(',').map(Number)
@@ -31,7 +32,7 @@ const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: 
 /** Calls that may store facts. */
 const COMMIT_METHODS = new Set(['submitEntries', 'submitTogether', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
 /** Requests that serve nothing the member did itself: pulls of others' facts and votes, plain relay reads. */
-const BACKGROUND_METHODS = new Set(['pullAfter', 'compareCopies', 'entriesNamed', 'info'])
+const BACKGROUND_METHODS = new Set(['pullAfter', 'newsSince', 'compareCopies', 'entriesNamed', 'info'])
 
 /** What one member's connection to the service did. */
 interface Meter {
@@ -140,6 +141,8 @@ async function scenario(members: number) {
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)
+  // Its creator gives a log its interpreter, once: that is no part of what a page costs afterwards
+  await setup.carryInterpreter()
   for (let i = 1; i < members; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.id, role: 'writer' })
   // Warm up the modules a session loads (in real time) before the simulated clock starts
   const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })

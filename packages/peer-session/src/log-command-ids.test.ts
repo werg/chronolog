@@ -65,7 +65,7 @@ it('two people with one name for their requests, and one person with two writes 
 it('a write asked for twice counts twice, its preview has its ids, and the app finds it by them', async context => {
   const { a } = await opened(context)
   const updates = [{ topic: 'counter', input: 1 }, { topic: 'counter', input: 1 }], submission = { operationId: 'plus', updates, content: [] }
-  const preview = (await a.simulate(submission)).states['counter'] as Seen[]
+  const preview = (await a.simulate({ ...submission, states: ['counter'] })).states['counter'] as Seen[]
   const op = await a.submit(submission)
   // This session would give back the write it has, so the second comes from below it, as from another device
   await a.session.authorCommand({ topic: 'counter', command: 'update', input: 1, more: [{ topic: 'counter', command: 'update', input: 1 }], request: { id: 'plus' } })

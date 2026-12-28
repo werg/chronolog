@@ -1,6 +1,6 @@
 # Wasm-native proofs of runs with files and several programs
 
-Status: runs with arguments, environment, files, clocks and descriptors have proofs (`stated::prove_process`), also when they start other programs, fork, wait, and use pipes, sockets, signals and shared memory. Loaded libraries, threads and hidden sets of programs are designed here and have none yet. It belongs to the prototype in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
+Status: runs with arguments, environment, files, clocks and descriptors have proofs (`stated::prove_process`), also when they start other programs, fork, wait, and use pipes, sockets, signals and shared memory. So have runs that load libraries, and runs with threads. Hidden sets of programs are designed here and have no proofs yet. It belongs to the prototype in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
 
 A proof shows the same name as the reference gives ([RUN_STATEMENT.md](RUN_STATEMENT.md)), or there is no proof. The reference is `proofs/system`, and `proofs/system/cases.json` is the measure: 183 of its cases have a name. The 151 of them that the compiled reference follows were proved one by one, checked, and had the reference's name. `examples/cases.rs` does that again: `PROVE=1 cargo run --release --example cases [=name]..`. With `REQUESTS=folder` it takes recorded commands instead.
 
@@ -27,7 +27,7 @@ Before it was built, records of programs' calls were run through the reference's
 | `echo hello` | the shell of the sandbox | 1,294,025 | 13.4 s, three shards |
 | `cp README.md R2.md` | the shell of the sandbox, with files of its packages | 1,856,442 | 18.8 s, four shards |
 
-A shard has 1.2 to 1.4 MB and is checked in about 0.3 s. The system has 305,000 lines. All lines that everybody knows are pinned: a verifier commits to them once, and a run only pays for those that it reads.
+A shard has 1.2 to 1.4 MB and is checked in about 0.3 s. The system has 305,000 lines. The lines of each module are pinned under a root of its own, which a checker has as a constant (the system's) or from elsewhere ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)), and a run only pays for those that it reads.
 
 So there are two profiles. A run of one program that uses only arguments, input, outputs and `proc_exit` keeps the closing module of today (`seal.wasm`), which costs less. Everything else has the system (`system.wasm`). Which of the two it was shows.
 
@@ -61,9 +61,35 @@ Slots, globals and memory lie in regions of 2^30 cells, each at a multiple of th
 - **A program's first state** belongs to a number that the verifier gives it. The first instance of a program is that state itself; that no second one takes it is what the system's own code sees to. Every other one inherits from it as it was before the run: a run begins at time 2^14, and the earlier times are for this, one for each number.
 - **A fork of a fork** reads a cell that is itself inherited, and so on.
 
-The tables of functions and the bytes for `memory.init` are never changed (instructions that change a table are refused), so all processes of a program share them.
+**Tables of functions** are a region like memory, one for each instance, and a child inherits them in the same way. An entry has two words: the type of the function, as a number that is the same in all modules, and where it begins, with the number of its module.
 
-**Libraries that a program loads** come before threads, after fork and exec. A library is one more module with lines and a table, and it has the memory of the process that loads it. Which libraries a run may load has to be part of what a verifier knows, as `grants` is for programs.
+## Libraries that a program loads
+
+A library is one more module of the run, with lines and globals of its own. It has the memory, the table, the stack and the fuel of the process that loads it. Which libraries a run may load is part of what a verifier knows, like the programs that it may start: files with a `dylink.0` section among the modules given to `stated::process`.
+
+**Who does what.** The system answers `dlopen`, `dlsym`, `dlclose`, `dlerror` and `dl_param_counts` by the reference's rules (`seal/system/src/linker.rs` after `proofs/system/core/src/dylink.rs`): the same order of files, charges, handles and messages. It finds a library by the hash of the file, and the verifier's facts say what that module has and wants. What an engine does when it makes an instance, the library's own lines do in one function (`setup`), with values that the linker hands over: cells for its imports, its globals, its entries of the table.
+
+**Calls into the program.** The linker needs the program's `aligned_alloc`, relocations and constructors. So the lines that called the linker wait in a loop: the system either gives an answer, or says what to call first and in which way. Such a call can't be interrupted, as in the reference.
+
+**Calls between modules.** An import of a library is a cell that says where the function begins, set by `setup`. Such a call and one through the table are the same line, and the word that it writes to come back by has the module's number too.
+
+**A library that the runtime refuses** has a proof of that too. What isn't a library at all is refused when the file is read. One that waits by itself (`memory.atomic.wait32`) is refused only after every name is found that it and the others want, so for such a one the facts have its names, and what the runtime says.
+
+**Atomic instructions of a library** become ordinary ones by the core's own pass (`proofs/system/core/src/side_atomics.rs`), with the bytes that the runtime makes.
+
+**A library has two forms**, one for programs with the global for exceptions and one for those without, and both go by one hash. A run has each that a program in it may need: a program that loads libraries counts, whichever kind it is, and no other. The facts of a library say which form it is and those of a program whether it has the global. The system takes the form that fits, before it reads anything else of the library, and where there is none the run ends without a proof. So it doesn't matter that nobody sees which form a hidden or folded proof brought (`CoreCtx::library`; the tests are `a_library_has_the_form_that_its_program_wants` and `a_run_has_both_forms_of_a_library`).
+
+**A module has one number in a run.** So a run in which two processes load the same library works, since their cells differ by the process, and one that loads one file twice under two paths in one process has no proof.
+
+## Threads
+
+**A thread is an owner of its own with the memory of its process.** The two numbers in the frame word allow that as they are: *S* is the thread's and *M* the process's. So its slots, and the globals that belong to an owner, are its own, and memory and tables are shared. It inherits the globals as they are when it is started, by the same row as a fork's, and begins in the first frame at the line for `wasi_thread_start`.
+
+**Who runs.** The system has the reference's own schedule and goes from one thread to another only where the program came back to it: at a call that waits, or where its turn is over. The program's lines need nothing for this but what turns of processes need. When the first thread returns, the program ends, and so it does when the last one ends.
+
+**Atomic instructions** don't come here: the rules know none, and the runtime's `lowerWasmThreads` makes ordinary ones of them before the rules see a module.
+
+**Threads and libraries together.** Threads share a library's globals in the reference, while each has the program's for itself. So a library's globals belong to the memory and to the module's number, and a program's to the owner. Libraries can be loaded before and after threads begin.
 
 ## The drive
 
@@ -77,9 +103,25 @@ The reference refuses files over 16 MiB, and so does this.
 
 **In the open.** `grants` lists the programs that a run may start, by the hash of their bytes. The verifier has these modules, lowers all of them itself into one list of lines, and tells the system for each: its hash, its first line, its pages, and what the reference asks of it (whether its segments fit, whether it has a start, whether it can stop inside of a call, or that the rules reject it). No byte of a module is hashed inside of the proof. A program that the rules reject has no lines. The run's name then says `module_rejected`, or whatever the parent does with that.
 
+**What the system is told of a module** (`Facts` in `seal/system`, `known` in `src/stated.rs`). Cells of 8 bytes. Cell 0 has the number of places in its lower 32 bits. Place *i*, from 0 on, begins at cell (*i* + 1) · 2^20 and is the module with the number *i* + 1, whether or not it has lines. The program that the run begins with has place 0. Nothing in a place says its number, so what stands there is the same wherever the module is.
+
+| Cells | What |
+|---|---|
+| 4 | the module's hash |
+| 1 | flags: 0 the rules admit it, 1 its segments fit, 2 it has a start, 3 it can't stop inside of a call when it comes first, 4 the same as a child, 5 it exports its memory, 6 it has a memory, 7 its lines are there, 8 it exports `wasi_thread_start`, 9 it is a library |
+| 2 | pages of memory, at first and at most |
+| 3 | its first line, its first frame, and the line where a thread begins, each without the module's number |
+| 1 | the table that it shares with libraries, plus one |
+| 1 and more | imports: how many, and for each its module, its name and how many parameters it has |
+| 1 and more | how many bytes follow for the linker, and those |
+
+A text is its length in bytes and then whole cells. A module that the rules reject has zeros in the eight cells after its hash, and a library has only flag 9 there. A place of nothing but zeros is one for a module that nobody has.
+
 **Hidden.** A hidden program today is a file with one commitment, and a translation shows once that it comes from a module. Here the file has all programs of the run, and the translation compiles the whole set. A set is translated once and serves all runs that may start these programs. The commitment says nothing of how many there are.
 
-**How much a proof can hold.** The numbers of lines have room for about 15 million. The CPython of the sandbox (3.13, without the newer exceptions) is 1,025,000 lines, and the system 305,000. A proof puts all lines into a table, whether they ran or not, so for short runs of large programs the table costs more than the run. It could be shared by all runs of a program, by committing to it once. That is a matter of its own. Programs with WebAssembly's exceptions are refused by the rules of the reference itself.
+**How much a proof can hold.** The numbers of lines have room for about 15 million. The CPython of the sandbox (3.13, without the newer exceptions) is 1,025,000 lines, and the system 305,000. A proof puts all lines into a table, whether they ran or not, so for short runs of large programs the table costs more than the run. It could be shared by all runs of a program, by committing to it once. That is a matter of its own.
+
+The runtime lowers a program with WebAssembly's exceptions before it asks for a proof. A library with them is a file of the run, so its proof lowers it itself (`proofs/system/core/src/exceptions.rs`), to the same bytes as the runtime.
 
 ## What hiding leaves open
 
@@ -110,6 +152,9 @@ Each line has a test that makes these rows, in the manner of `tests/cheats.rs`, 
 | order | another process runs first, or a wait ends early | the system's own code decides, in proved steps |
 | fuel | a program is stopped with fuel left; the sum overflows | the system compares; the row has no carry |
 | drive | a file with other bytes, an entry that wasn't read, a read that isn't named | the system hashes what it is given, and makes `reads` |
+| libraries | an entry, or a way back, with the number of another module | it is the value of a cell, which only the lines that wrote it decide |
+| | a library reads or writes a global of the program that isn't shared | its lines are the verifier's, and name cells by their module's number |
+| | a file with other bytes than the library | the system looks modules up by the hash of the file |
 | programs | another program than the one that was asked for, or facts of another | the facts are the verifier's, or in the committed file |
 | | a set of programs with one that isn't a module's | the translation of the whole set |
 
@@ -118,7 +163,10 @@ Each line has a test that makes these rows, in the manner of `tests/cheats.rs`, 
 Everything that the reference refuses, and besides:
 
 - `zk_verify`, until such a proof can be folded in.
-- Vectors, until their chips are there, and instructions that change a table.
+- Libraries that write to a table with an instruction or have passive data, or that want a global which isn't a 32-bit number. A function's type has the same number in every module (`lower/src/tables.rs`): up to 19 parameters and results are spelled out in it, and longer types are counted by rows of the same kind. A library is refused if its table has a type with too many such rows, more than seven. The same goes for programs that write to their own table and then load a library.
+- One library under two paths in one process.
+- A library in place 32 of the run or later that a program loads. Its lines have five bits for the number of their module, and further on two libraries of a process would share their globals. A module's root says nothing of its place, and whoever proves gives the order, so the linker itself refuses it (`Linkable::file`; the test is `libraries_in_far_places_dont_share_their_globals`). `stated::in_order` has all libraries first, so a run can know 30 of them, or 15 if it has programs with exceptions and without. The reference lets a process load 1024.
+- A library that another one's constructor loads, unless it was loaded before, and one that a program loads from a depth of more than about 65,000 calls. What the linker calls begins 505 frames before the last (`LiveInstance::guest`), so that it ends where the runtime has no more room for it, and there somebody else has those frames.
 - A process with 2 GiB of memory or more, a run that uses 2^31 fuel or more, calls of the system from the deepest frame, and a program that has more lines than there are numbers for (about 15 million).
 
 These shared cases have a name by the reference's interpreter, and its compiled form, which this follows, refuses them:
@@ -126,7 +174,7 @@ These shared cases have a name by the reference's interpreter, and its compiled 
 | Cases | Reason |
 | --- | --- |
 | `large-file` | a changed file over 16 MiB or the memory limit |
-| `log-device`, `log-as-files`, `log-in-the-root` | the log as a device or as files |
+| `log-device`, `log-in-the-root` | the log as a device or as files |
 | `memory-missing`, `memory-empty` | a call of a program without memory |
 | `spawn-request-fuel-fraction`, `spawn-request-fuel-unsafe` | a request in JSON with a number that isn't whole or is too large |
 | `posix-cannot-start` | the start of a program that can't start |
@@ -134,7 +182,9 @@ These shared cases have a name by the reference's interpreter, and its compiled 
 | `posix-early-time` | a time of a file before 1970 |
 | `package-both`, `package-form`, `package-inodes` | packages in an unusual form, and listings by their order |
 | `drive-blob-size` | a file whose size isn't what its entry says |
-| `libraries-*` (6), `threads-*` (11) | loaded libraries and threads, which the compiled form doesn't have |
+| `libraries-forked`, `libraries-other-type` | a fork after a library was loaded, and a library that wants a function of another type than there is |
+
+Whoever wants a proof is told why there is none: the system says it at the border before it stops (`Border::Refused`), in the reference's words where that refuses a run too. Nothing hangs on that text.
 
 A proof tells the difference between "refused" and "false" as little as before: there is none in either case.
 
@@ -143,8 +193,9 @@ A proof tells the difference between "refused" and "false" as little as before: 
 1. The machine: numbers of processes in the frame, fuel in the time, the call to the system. Done.
 2. The system with one process: environment, grants, clocks, random numbers, the drive. Done.
 3. Several programs: `chronolog_proc.spawn`, `posix_spawn`, exec, waiting, budgets, pipes. Done.
-4. Fork. Done. Turns of more than 100 million fuel while others wait are still refused.
-5. Loaded libraries, then threads.
-6. Hidden sets of programs.
+4. Fork, and turns that end inside a computation. Done.
+5. Loaded libraries (`tests/libraries.rs`). Done.
+6. Threads (`tests/threads.rs`). Done.
+7. Hidden sets of programs.
 
 Each stage is compared with the reference on the shared cases and on random programs, and brings its tests for cheats (`tests/process.rs`, `tests/ends.rs`), in the open and hiding.

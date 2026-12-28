@@ -56,8 +56,7 @@ These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL
 | Relation | Sets | Seal action |
 | --- | --- | --- |
 | `settings` | `{ topic, order?, readers?, authorTime?, limits?, allows?, rulesMs? }` | `settings.order` (with `rulesMs`), `settings.readers` (with `authorTime`), `settings.limits`, `settings.allows` |
-| `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality' \| 'rules' \| 'hook', name, ref, profile, body? }` | `registry:<name>` |
-| `authority_rules` | `{ rules: cas ref, source?, hooks? }` (§5) | `authority_rules` |
+| `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality', name, ref, profile, body? }` | `registry:<name>` |
 
 `settings` names a topic that begins a domain, and what it leaves out stays as it is. For another name it begins one ([topics as a tree](TOPIC_TREE.md#domains-that-begin-later)), and then has to come to an order or readers. For a name like `game/*` it
 says what each domain that begins right below goes on from, and `{ topic: 'game/7' }` alone, from whoever may introduce that topic, then begins one. `null` for `rulesMs`, `limits.fuel` or `limits.guests` takes back what the topic said itself, so that what is above counts again. It is one statement, but no one
@@ -73,7 +72,7 @@ Where `settings.order` is sealed, no step changes the domain's either.
 The genesis keeps only what must exist before the first authority fact:
 - the creator;
 - the initial `settings`, the order of the authority domain among them;
-- the initial authority rule set (§5, a CAS ref).
+- the program of rights (§5, a CAS ref).
 
 ## 2. Ordering lanes
 
@@ -448,10 +447,9 @@ signs the batches it commits, so a Raft commit is verifiable evidence.
 
 ### Jets
 
-Every fast path goes through the kernel `JetRegistry` (`packages/kernel/src/contracts.ts`,
-`chronolog-jet-manifest/v1`). There is no second mechanism. A jet is registered under
-`(programHash, profileId)` of the standard verifier program it accelerates:
-- `decideVotes` is the `anchor-quorum` verifier's jet, with a `host-js` abi;
+The one fast path is a verifier jet, a native implementation of a verifier program, held in the
+kernel `VerifierJetRegistry` (`packages/kernel/src/contracts.ts`) under the program's hash:
+- `decideVotes` is the `anchor-quorum` verifier's jet;
 - weighted and `bft-qc` signature-batch jets register the same way, if they are needed.
 
 The runtime asks the registry by the binding's program hash. An unregistered or quarantined
@@ -459,10 +457,7 @@ program always runs in the sandbox. Equivalence is shown two ways:
 - a differential property test over random vote chains, held-fact sets, segments and late
   injections (pinned program against jet, decision for decision);
 - in production, the registry's deterministic audit sampling (`auditSampleRate`), which runs the
-  pinned program beside the jet and quarantines a jet on divergence (`jetDiagnostics`).
-
-The authority fold runs the incremental Datalog engine with no jet: a Rust jet was slower on
-every incremental case ([measured](AUTHORITY_MODEL.md#10-performance)).
+  pinned program beside the jet and quarantines a jet on divergence (`finalityJetDiagnostics`).
 
 ### Malachite and Raft
 
@@ -508,23 +503,21 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   program change, which takes a `rebind` and moves the revision. The identical-`bind` and no-op
   `rebind` checks compare the hash under the resolved ref. A bind of a bound topic is refused as
   existing (`AUTHORITY_BIND_EXISTS`), and a stale rebind as stale (`AUTHORITY_REBIND_STALE`), before
-  the interpreter name is checked. This client runs the QuickJS build it embeds
-  (`QUICKJS_INTERPRETER_REF`, the ref of `DEFAULT_RUNTIME_MANIFEST.js`, profile
-  `reducer-sandbox/v1`) and batch programs (`BATCH_INTERPRETER_REF`, profile `batch-program/v1`,
-  [Batch programs](BATCH_PROGRAMS.md)). A binding pinned to any other ref has its writes and reads refused as
-  `vm:module_rejected`, on every replica of this build.
-- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned receipt verifier
-  (`RECEIPT_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
+  the interpreter name is checked. Batch programs have an interpreter of their own, which every client embeds
+  (`BATCH_INTERPRETER_REF`, profile `batch-program/v1`, [Batch programs](BATCH_PROGRAMS.md)). All others are
+  [interpreters of JavaScript reducers](#interpreters-of-javascript-reducers), which a log can carry.
+- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned verifier of process proofs
+  (`WASM_NATIVE_CHECKER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
   Finality verifiers (zk validity, fraud proofs) and process proofs call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
-`finality`, `rules`, `hook`) for the log's whole life. The genesis seeds every log's registry with
-the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`), at the genesis position and in
+`finality`) for the log's whole life. The genesis seeds every log's registry with
+the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`) and its interpreter, at the genesis position and in
 the committed registers like any other entry:
 - `anchor-quorum` (finality);
-- `risc0` (proof, `RECEIPT_VERIFIER_CAS_REF`);
+- `wasm-native` (proof, `WASM_NATIVE_CHECKER_CAS_REF`);
 - `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`);
-- `quickjs` (interpreter, `QUICKJS_INTERPRETER_REF`);
+- `quickjs` (interpreter, the one that the genesis names itself);
 - `batch` (interpreter, `BATCH_INTERPRETER_REF`).
 
 There is no implicit fallback: `registryAt(registers, name, position)` answers only what the
@@ -547,45 +540,54 @@ domain moves to the rotated build only by binding again. Evidence produced under
 therefore keeps verifying with the old ref, which stays named in the record of the cut it decided
 (§7).
 
-The session takes a program's body from one of three places:
+The session takes a verifier's body from one of three places:
 - inline in its registry entry;
 - this device's CAS;
-- the host's content fetch. A peer CAS fetch of program bodies is still to come.
+- every linked peer and the host, asked at once ([program bodies](PAGE_PEERS.md)).
 
 The runtime checks the bytes against the ref before it compiles them. A body that cannot be had,
 or does not hash to its ref, is reported as `FINALITY_PROGRAM_UNAVAILABLE`, and that segment
 decides nothing. No write waits on it.
 
+### Interpreters of JavaScript reducers
+
+An interpreter is one body, and its ref is the hash of it (profile `reducer-sandbox/v1`): the WebAssembly of QuickJS, with one more custom section, `chronolog.interpreter`. The section holds the name of the host bridge that the build is written for, a line break, and the prelude, which every fresh context runs first. `interpreterBody` (`@chronolog/peer-session/quickjs-interpreter`) makes one from such WebAssembly. `QUICKJS_INTERPRETER_REF` is the one a client was built with, so a change of QuickJS or of the prelude is another interpreter.
+
+**The genesis names one, and the log carries it.** `interpreter` in the genesis is what `quickjs` stands for from the start: the build of the device that made the log. A genesis without it is none. The body gets into the log's content behind everything else: the device that made the log puts it there some seconds after it opened, or the next one with that build that may write and finds it missing. Each device asks the host for it once and notes the answer in its store. Creating a log, opening it and writing never wait for that. Until the body is there, a device with the same build notices nothing, and one with another waits as for a missing module.
+
+**Where it comes from.** If a binding is pinned to the client's own build, nothing is loaded. Any other is taken like every program that the registry names: from its entry, this device's CAS, a linked peer or the host, checked against the ref and kept in the CAS. It is compiled once for all sandboxes of a thread, and the four used last are kept compiled.
+- An entry of an interpreter without its body declares the ref as content, so the service takes it only once the log has the body (`CONTENT_UNAVAILABLE`). That goes for the client's own build too, since later clients won't have it. QuickJS is larger than a body in an entry can be (256 KiB).
+- While a device can't get it, its fold waits (`missing-content`), as for a module. Nothing is refused.
+
+**Going over to another.** An entry under a name that a log uses already, `quickjs` too, gives the name another build from its place on. A topic keeps the build that it was bound under until it is bound again, and a replay runs each write under the build of its place. A shared branch gets the builds of its topics into its own log. A branch from a past moment runs what comes after it under the latest bindings, as it does for programs, so under the interpreters of these.
+
+**What is checked.** The body has to have the section, the memory, imports and exports of the bridge with their exact types, and nothing else to import. Beside its memory it may keep one mutable global, the stack pointer, and it changes no table and gives up no data segment. So a call can't leave anything to the next one: each begins with the memory written whole, and an instance whose stack pointer moved or whose memory grew is replaced. While such a build runs in grown memory, which it can tell, no memory image and no remembered query stands for running it. It is metered as other WebAssembly is, and has to start: the prelude must answer as the bridge needs it, within 2^30 instructions. A body that fails is refused as `vm:module_rejected`, on every device alike, and so is a call in which the interpreter ends itself (a trap). Fuel is the ticks of QuickJS's interrupt handler, as with the client's own build. A build that runs 2^34 instructions without polling is stopped as a fault of the device, never as an outcome.
+
+**What stays with the device** is the host's side: the functions that the build calls and is called by, JSON views, what a tick costs, the memory that an instance begins with, how the heap is measured (setting the limit collects garbage first), and the stack sizes. Its name is `DEFAULT_RUNTIME_MANIFEST.js` (`quickjs-bridge@1`), and changes with any of them. A device whose bridge has another name than the one an interpreter is written for can't judge that interpreter: it waits (`UNSUPPORTED_REDUCER_RUNTIME`) and goes on once its client has that bridge. The shims of `chronolog:` modules stay with the device as well. A binding names each by its own id (`builtins`). Clock, time zone, environment and files answer the same everywhere to a build that is loaded.
+
+**Runs beside the reducers.** The host of a host descriptor (`chronolog:derive`, profile `esm-quickjs`) runs under the interpreter that its descriptor names (`host.interpreter`), so a claim on it says the same everywhere. A converter of a release line runs under the one of the binding that it converts for.
+
+**The build that clients come with** is `packages/materializer/wasm/quickjs.wasm`: quickjs-ng 0.19.0 with the interface of quickjs-emscripten 0.32.0, with changes of ours. `packages/materializer/quickjs/` is its recipe: `engine.patch` for quickjs-ng (no random numbers from the system, and five faults with closures and scopes), `interface.patch` for quickjs-emscripten, and `build.sh`, which pins the sources and the compiler by commit and gives the same bytes each time (CI builds them again when any of this changes). `quickjs.manifest.json` beside the build has the hashes, which `pnpm check:quickjs` compares.
+
+To put in another:
+1. Change the pins or patches, and run `packages/materializer/quickjs/build.sh <work folder> <out folder>` (x86-64 Linux). With `plain` as third argument it builds npm's engine, byte for byte, which checks the recipe itself.
+2. `pnpm exec tsx tools/check-quickjs.ts <out folder>/quickjs.wasm 25` prints what a reducer can reach in it and not in the pinned one, where its errors and limits differ, and any of 100,000 random programs that Node runs otherwise.
+3. `node tools/pin-quickjs.ts --from <out folder>` copies it here and writes the hashes and `QUICKJS_INTERPRETER_REF`.
+4. Run the `quickjs-*.test.ts` files and `pnpm test:quickjs-stack --require-all`. If the engine expects something else of the host, `DEFAULT_RUNTIME_MANIFEST.js` gets a new name.
+
+**Limits.**
+- If no device with the build of the genesis comes back before the body is in the log, others can only wait for one.
+- A host that can't compile WebAssembly while it runs (Cloudflare Workers) runs only the build it came with.
+
 Seals only accumulate. `registry:<name>` on `authority` freezes an entry, `settings.allows` on a domain its
 list, and `settings.order` on a domain its binding.
 
-## 5. Programmable authority
+## 5. The program of rights
 
-The authority domain keeps its Datalog engine and analyzer, but the rule set becomes data:
-- `authority_rules` binds a CAS-pinned rule set; a set other than the standard one carries its
-  source inline;
-- every page starts under the one standard rule set (`STANDARD_AUTHORITY_RULES`,
-  docs/AUTHORITY_MODEL.md §2.6); open, signed-in and invitation-only pages differ in their genesis
-  grants, not their rules;
-- a log can bind its own rule set, which must pass the same analyzer the standard set passes
-  (syntax, safety, stratified negation, bounded recursion, the ingress profile, the runtime input
-  arities and the required outputs `subject_cap/4` and `group_closure/3`). A rule set the analyzer
-  refuses, or under which no one would govern the page, is refused as a fact. Seals, dominance and
-  the creator's ownership are the runtime's to keep, whatever the set derives.
-
-Optional pinned hooks, each a WebAssembly body carried inline in the `authority_rules` fact,
-compiled under the pinned float-free profile and metered by instruction count:
-- `authorize(registers, fact) -> allow | deny`: runs after the rules allow, never instead of them;
-- `post(registersBefore, registersAfter, fact) -> ok | refuse`: post-conditions on authority state.
-
-Running out of instructions, trapping or answering anything but 1 refuses the fact
-(`AUTHORITY_HOOK_REFUSED`) on every replica alike.
-
-Hooks can only narrow what the rules allow. The fold of the authority domain itself stays in
-TypeScript Datalog on the incremental engine (§3 explains why it has no jet).
-
-The rule set's own rotation is governed by the rules in force at the rotating fact's position. A
-log can seal `authority_rules` to freeze its constitution.
+One WebAssembly module answers every question about rights in a log and judges every change of them
+([authority model](AUTHORITY_MODEL.md) §5). The genesis names it by the hash of its content (`rights`), and a genesis that names another
+is refused (`RIGHTS_UNKNOWN`). Open, signed-in and invitation-only pages differ in their first grants, not in the program. A log binding a program
+of rights of its own is to come, as an ordinary registry entry `rights`.
 
 ## 6. Privacy per domain
 

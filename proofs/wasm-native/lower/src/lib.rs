@@ -9,14 +9,15 @@ use std::collections::BTreeMap;
 use chronolog_wasm_compiler::{
     CompiledFunc, CompiledModule,
     ir::{
-        ConstExpr, ConvOp, FuncSig, I32BinOp, I32UnOp, I64BinOp, I64UnOp, LoadKind, MemoryDef, Op,
-        StoreKind,
+        ConstExpr, ConvOp, ExportDef, FuncSig, I32BinOp, I32UnOp, I64BinOp, I64UnOp, LoadKind, MemoryDef, Op,
+        StoreKind, ValType,
     },
 };
 
 pub use chronolog_wasm_compiler::stops;
 mod float;
 pub mod open;
+mod linking;
 #[cfg(test)]
 mod passes;
 pub mod program;
@@ -24,6 +25,9 @@ pub mod slices;
 mod slots;
 mod tables;
 mod vector;
+use chronolog_wasi_proof_core::dylink;
+use chronolog_wasm_compiler::frontend::CompiledLibrary;
+pub use linking::{Link, Links, Wanted, What, of_refused};
 use program::*;
 use slices::{Mark, Slices};
 
@@ -85,6 +89,19 @@ pub enum Far {
     /// One of the frame's owner, or of its memory.
     Own(u32),
     OfMemory(u32),
+    /// One of the memory that belongs to the module that this line is in, which is a library.
+    Module(u32),
+}
+/// The constants of a line for it: a cell, and what of the frame's word and the module's number is added.
+fn far(f: Far) -> [u64; 3] {
+    match f {
+        Far::Frame(step, r, _) => [SLOTS + step + r as u64, SLOT_MASK, 0],
+        Far::Global(g) => [GLOBALS + g as u64, 0, 0],
+        Far::Cell(at) => [at, 0, 0],
+        Far::Own(g) => [GLOBALS + g as u64, OWNER_MASK, 0],
+        Far::OfMemory(g) => [GLOBALS + g as u64, MEMORY_MASK, 0],
+        Far::Module(g) => [GLOBALS + g as u64, MEMORY_MASK | MODULE_MASK, 0],
+    }
 }
 
 type Block = usize;
@@ -128,6 +145,8 @@ enum I {
     Blake(V, V, V),
     /// The region that begins at the second cell was the one at the first when it was then: [`Class::Bear`].
     Bear(V, V, V),
+    /// Nobody opens a cell from the first one to the second, in the whole run: [`Class::Rest`]. The third is 1 if they are of pages that were added, and 0 if they were there at first.
+    Rest(V, V, V),
     /// Of what kind, and where the eight words begin that say what another proof shows: [`Class::Claim`].
     Claim(V, V),
     Fuel(u64),
@@ -186,7 +205,7 @@ impl I {
                 f(a);
                 f(b);
             }
-            I::Select(_, a, b, c) | I::Blake(a, b, c) | I::Bear(a, b, c) => [a, b, c].into_iter().for_each(f),
+            I::Select(_, a, b, c) | I::Blake(a, b, c) | I::Bear(a, b, c) | I::Rest(a, b, c) => [a, b, c].into_iter().for_each(f),
             I::Get(..) | I::Call(_) | I::Fuel(_) | I::Settle | I::Time(_) | I::Frame(..) | I::Line(..) => {}
         }
     }
@@ -253,9 +272,8 @@ struct Fun {
 #[derive(Clone, Copy)]
 struct Place {
     memory: u64,
-    table: Space,
-    /// So many entries of other modules come before its table.
-    entries: u64,
+    /// The address of its tables.
+    table: u64,
     /// Its first global, of those that the machine has for it.
     globals: u32,
     who: u64,
@@ -263,10 +281,6 @@ struct Place {
     free: bool,
 }
 impl Place {
-    /// The address of its table.
-    fn table(&self) -> u64 {
-        self.table.base() + 8 * self.entries
-    }
     /// Of our own modules there is one, whatever memory they look into.
     fn of_memory(&self, g: u32) -> Far {
         let g = self.globals + FIRST_GLOBAL + g;
@@ -284,8 +298,7 @@ impl Place {
 }
 const FIRST: Place = Place {
     memory: Space::Memory.base() | 1 << WINDOW,
-    table: Space::Table,
-    entries: 0,
+    table: Space::Memory.base() | 1 << WINDOW | 1 << TABLES,
     globals: 0,
     who: 0,
     free: false,
@@ -297,8 +310,7 @@ const GUEST: Place = Place {
 };
 const OWN: Place = Place {
     memory: Space::OwnMemory.base(),
-    table: Space::OwnTable,
-    entries: 0,
+    table: Space::OwnTable.base(),
     globals: 0,
     who: 0,
     free: true,
@@ -795,12 +807,13 @@ fn constant(c: &ConstExpr, globals: &[u64]) -> Result<u64, String> {
         // Of a reference a program sees only whether there is one
         ConstExpr::RefNull(_) => 0,
         ConstExpr::RefFunc(f) => *f as u64 + 1,
+        ConstExpr::Plus(..) => return Err("a sum that only a library knows".into()),
         ConstExpr::V128(b) => u64::from_le_bytes(b[..8].try_into().unwrap()),
     })
 }
 
-/// The largest number that a type can have in an entry of a table. None has 0, which is an entry without a function.
-const KINDS: u64 = 0xffff;
+/// How many words the values that live at the starts of a function's blocks may take, 256 MiB.
+const MOST_LIVE: usize = 1 << 25;
 
 struct Lower<'m> {
     m: &'m CompiledModule,
@@ -812,7 +825,7 @@ struct Lower<'m> {
     tables: Vec<(u64, u64)>,
     /// How much deeper the frames of a table's functions are, or else where all of its functions take their arguments: in the next frame ([`Out::bridge`]).
     table_steps: Vec<u64>,
-    /// Types with the same shape have the same number.
+    /// What a table says of a function with this type ([`tables::codes`]).
     types: Vec<u64>,
     /// Whether a table has functions of the program only.
     table_deep: Vec<bool>,
@@ -820,8 +833,14 @@ struct Lower<'m> {
     lists: Vec<tables::Lists>,
     /// Where the bytes of each data segment are among the cells of the tables, and the global that says how many it still has.
     data: Vec<Option<(u64, u32)>>,
-    /// The number of its first own global.
-    globals: u32,
+    /// The global that says how many bytes the first of those segments has.
+    lengths: u32,
+    /// Where its globals are, and after them the upper halves of those that are vectors.
+    globals: Vec<Far>,
+    /// The table that it shares with libraries.
+    linked: Option<u32>,
+    /// It is a library itself: what it imports lies in other modules, but for the linker's calls.
+    library: bool,
     slices: Option<Slices<'m>>,
 }
 
@@ -833,7 +852,17 @@ impl Lower<'_> {
         self.place.of_memory(g)
     }
     fn own(&self, g: u32) -> Far {
-        self.place.own(self.globals + g)
+        self.globals[g as usize]
+    }
+    /// Where a table begins, and how many entries it has.
+    fn table(&self, g: &mut Fun, table: u32) -> (u64, V) {
+        let (first, len) = self.tables[table as usize];
+        if self.linked != Some(table) {
+            return (first, K(len));
+        }
+        let len = g.reg();
+        g.i(I::Get(len, self.of_memory(linking::TABLE)));
+        (first, R(len))
     }
     fn callee(&self, f: u32) -> usize {
         let n = self.m.imports.len();
@@ -1052,14 +1081,22 @@ impl Lower<'_> {
                 ret_base,
                 retc,
             } => {
-                let step = self.step(func);
-                let deep = func as usize >= self.m.imports.len();
+                // A function of another module begins like those of a table
+                let theirs = (self.m.imports.get(func as usize)).is_some_and(|i| self.library && linking::of_linker(&i.module, &i.name).is_none());
+                let step = if theirs { FRAME } else { self.step(func) };
+                let deep = theirs || func as usize >= self.m.imports.len();
                 for i in 0..argc {
                     g.i(I::Put(R(arg_base + i), Far::Frame(step, i, deep)));
                 }
                 let of = &self.m.types[self.m.func_type_indices[func as usize] as usize];
                 g.upper_passed(of, arg_base, step, deep);
-                g.i(I::Call(self.callee(func)));
+                if theirs {
+                    let entry = g.reg();
+                    g.i(I::Get(entry, linking::imported(func)));
+                    g.i(I::CallR(R(entry), step, deep));
+                } else {
+                    g.i(I::Call(self.callee(func)));
+                }
                 for i in 0..retc {
                     g.i(I::Get(ret_base + i, Far::Frame(step, i, false)));
                 }
@@ -1074,16 +1111,14 @@ impl Lower<'_> {
                 ret_base,
                 retc,
             } => {
-                let (first, len) = self.tables[table as usize];
+                let (first, len) = self.table(g, table);
                 let trap = g.trap("a call to what isn't there");
-                g.check(Cc::Lt, R(idx), K(len), trap);
+                g.check(Cc::Lt, R(idx), len, trap);
                 let at = g.shift(Sh::Shl, true, R(idx), K(3));
-                let entry = g.load(at, self.place.table() + 8 * first, 8);
-                // line(24) | type(16) | frame(24)
-                let kind = g.shift(Sh::ShrU, true, entry, K(24));
-                let kind = g.alu(Alu::And, true, kind, K(KINDS));
+                let kind = g.load(at, self.place.table + 8 * first, 8);
                 let trap = g.trap("a call to another type");
                 g.check(Cc::Eq, kind, K(self.types[type_idx as usize]), trap);
+                let entry = g.load(at, self.place.table + 8 * (first + WHERE_CELLS), 8);
                 // The arguments go where all frames of a table's functions are: as far as their weight says
                 let step = self.table_steps[table as usize];
                 let deep = self.table_deep[table as usize];
@@ -1230,7 +1265,7 @@ impl Lower<'_> {
                 let out = g.trap("an access outside of the memory");
                 g.bounds(R(dst), R(len), out);
                 // It has no bytes once it is dropped, which one that is there from the start always is
-                let left = g.of_memory(LENGTHS + left);
+                let left = g.of_memory(self.lengths + left);
                 let end = g.alu(Alu::Add, true, R(src), R(len));
                 let out = g.trap("bytes that a segment doesn't have");
                 g.check(Cc::Ge, left, end, out);
@@ -1238,12 +1273,12 @@ impl Lower<'_> {
                 g.mov(to, R(dst));
                 g.mov(from, R(src));
                 g.mov(n, R(len));
-                let data = self.place.table() + 8 * first;
+                let data = self.place.table + 8 * first;
                 g.copy_up(to, self.place.memory, from, data, n);
             }
             Op::DataDrop(seg) => {
                 if let Some((_, left)) = self.data[seg as usize] {
-                    g.i(I::Put(K(0), self.of_memory(LENGTHS + left)));
+                    g.i(I::Put(K(0), self.of_memory(self.lengths + left)));
                 }
             }
             Op::MemoryFill { dst, val, len } => {
@@ -1387,6 +1422,8 @@ impl Lower<'_> {
         steps.sort_unstable();
         steps.dedup();
         match steps[..] {
+            // Functions of other modules are there too
+            _ if self.linked == Some(table) => FRAME,
             [one] => one,
             _ => FRAME,
         }
@@ -1630,7 +1667,7 @@ impl Fun {
         }
     }
 
-    fn live(&mut self) -> Live {
+    fn live(&mut self) -> Result<Live, String> {
         let (n, regs) = (self.blocks.len(), self.regs as usize);
         let results = self.results;
         let mut written = vec![0u32; regs];
@@ -1685,10 +1722,11 @@ impl Fun {
             place[*r as usize] = i as u32;
         }
         let size = among.len().div_ceil(64);
-        // Came out small in 32 bits, live registers would be taken for dead ones
-        let room = size.checked_mul(n).expect("a function too large");
+        // Both come from the module, and whoever checks a proof may have 32 bits for the product
+        let words = size.checked_mul(n).filter(|words| *words <= MOST_LIVE);
+        let words = words.ok_or("a function with too many values and blocks")?;
         let bits = |all: &[Reg], ends: &mut dyn Iterator<Item = usize>| {
-            let mut bits = vec![0u64; room];
+            let mut bits = vec![0u64; words];
             let mut from = 0;
             for (b, to) in ends.enumerate() {
                 for r in &all[from..to] {
@@ -1735,7 +1773,7 @@ impl Fun {
                 }
             }
         }
-        live
+        Ok(live)
     }
 
     /// Removes what nobody reads, and lets a value come into the slot that it would be moved to.
@@ -1954,7 +1992,7 @@ impl Out {
         steps: &[u64],
     ) -> Result<(), String> {
         f.follow();
-        let live = f.live();
+        let live = f.live()?;
         f.trim(&live);
         // Once more, for what came of that. A third time finds nothing
         f.follow();
@@ -2206,13 +2244,6 @@ impl Out {
     }
 
     fn line(&mut self, i: I, spare: Reg, calls: &mut Vec<(usize, usize)>, steps: &[u64]) {
-        let far = |f: Far| match f {
-            Far::Frame(step, r, _) => [SLOTS + step + r as u64, SLOT_MASK, 0],
-            Far::Global(g) => [GLOBALS + g as u64, 0, 0],
-            Far::Cell(at) => [at, 0, 0],
-            Far::Own(g) => [GLOBALS + g as u64, OWNER_MASK, 0],
-            Far::OfMemory(g) => [GLOBALS + g as u64, MEMORY_MASK, 0],
-        };
         match i {
             I::Line(..) => unreachable!("its place is known when all lines are there"),
             I::Fuel(n) => self.fuel += n,
@@ -2384,6 +2415,10 @@ impl Out {
                 );
                 self.put(Class::Bear, a, 0, b, [c as u64, 0, 0]);
             }
+            I::Rest(a, b, c) => {
+                let (a, b, c) = (self.reg(a, spare), self.reg(b, spare + 1), self.reg(c, spare + 2));
+                self.put(Class::Rest, a, 0, b, [c as u64, 0, 0]);
+            }
             I::Claim(a, b) => {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Claim, a, 0, b, [0; 3]);
@@ -2455,6 +2490,8 @@ pub enum Role {
     Guest,
     /// The same, and what its calls do is up to the system.
     Run,
+    /// A library that a program loads. What its calls do is up to the linker, which is a part of the system.
+    Library,
     /// The system that runs programs, answers their calls, and says what is shown. It costs nothing.
     System,
     /// It closes the runs of others: it begins where a program ended, shares nothing with it but what it `take`s, and only it shows something. It costs nothing.
@@ -2492,38 +2529,25 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
 /// The same, and the values of a function share their slots from `room` slots on. Everybody has to take the same number: this one is for tests, where small functions share too.
 #[doc(hidden)]
 pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, String> {
-    build(m, role, room, At::default(), None)
+    build(m, None, role, room, 1, None)
 }
 
-/// Where a program stands among those of a run.
-#[derive(Clone, Copy, Debug)]
-pub struct At {
-    /// The owner and the memory that have what it begins with.
-    pub number: u64,
-    /// So many entries of tables come before its own.
-    pub entries: u64,
-}
-impl Default for At {
-    fn default() -> Self {
-        Self { number: 1, entries: 0 }
-    }
-}
 /// The word of a frame of a program, without its place.
 pub const fn who(number: u64) -> u64 {
     PROGRAM | number << OWNER | number << MEMORY
 }
 
-/// The same for a program that isn't the first one of a run.
-pub fn beside(m: &CompiledModule, at: At) -> Result<Unit, String> {
-    build(m, Role::Run, BRIDGE, at, None)
+/// A program beside the system: the module with this number of a run. The owner and the memory with that number have what it begins with.
+pub fn beside(m: &CompiledModule, number: u64) -> Result<Unit, String> {
+    build(m, None, Role::Run, BRIDGE, number, None)
 }
 
-/// What a file's head says of a program that lies there: all but its lines and its cells.
-pub fn outline(head: &open::Head, at: At) -> Unit {
+/// What a file's head says of the module in this place, for a run that has no more of it than some of its lines and cells: all that its spaces go by.
+pub fn outline(head: &open::Head, number: u64) -> Unit {
     let system = head.system;
     let (place, stack) = match system {
         Some(_) => (SYSTEM, SYSTEM_STACK),
-        None => (Place { who: who(at.number), entries: at.entries, ..GUEST }, GUEST_STACK),
+        None => (Place { who: who(number), ..GUEST }, GUEST_STACK),
     };
     let [of_memory, own] = head.globals.map(|n| n as usize);
     Unit {
@@ -2537,34 +2561,41 @@ pub fn outline(head: &open::Head, at: At) -> Unit {
         memory_pages: head.memory_pages,
         max_pages: head.max_pages,
         table_len: head.table_len,
-        first_entry: place.table() >> 3,
+        links: head.linked.then(Links::default),
         ..Default::default()
     }
 }
 
-fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Option<Slices<'m>>) -> Result<Unit, String> {
+/// The same for a library. Its memory is what it has in its data segments, for the linker. Its lines are the same in every place, also where they have no number for its globals ([`MODULES`]): the linker takes none
+/// from there.
+pub fn library(lib: &CompiledLibrary, number: u64) -> Result<Unit, String> {
+    build(&lib.module, Some(lib), Role::Library, BRIDGE, number, None)
+}
+
+fn build<'m>(m: &'m CompiledModule, lib: Option<&CompiledLibrary>, role: Role, room: u32, number: u64, slices: Option<Slices<'m>>) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
-        Role::Guest | Role::Run => Place {
-            who: who(at.number),
-            entries: at.entries,
-            ..GUEST
-        },
+        Role::Guest | Role::Run | Role::Library => Place { who: who(number), ..GUEST },
         Role::Closing => OWN,
         Role::System => SYSTEM,
     };
-    let guest = matches!(role, Role::Guest | Role::Run);
+    let guest = matches!(role, Role::Guest | Role::Run | Role::Library);
     let ours = matches!(role, Role::Closing | Role::System);
-    let start = m
-        .header
-        .start_func
-        .ok_or("a module without a start function")?;
+    let start = m.header.start_func;
+    if start.is_none() && lib.is_none() {
+        return Err("a module without a start function".into());
+    }
     // The reference refuses every call but `proc_exit` then
     let none = MemoryDef {
         initial_pages: 0,
         max_pages: 0,
     };
-    let memory = match (&m.memory, role) {
+    // Of a library only what it brings
+    let brought = lib.map(|lib| {
+        let pages = lib.side.dylink.mem_size.div_ceil(65536);
+        MemoryDef { initial_pages: pages, max_pages: pages }
+    });
+    let memory = match (brought.as_ref().or(m.memory.as_ref()), role) {
         (Some(memory), _) => memory,
         (None, Role::Run) => &none,
         _ => return Err("a module without a memory".into()),
@@ -2575,25 +2606,16 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
     if ours && memory.initial_pages != memory.max_pages {
         return Err("a closing module whose memory can grow".into());
     }
-    let mut kinds: Vec<_> = vec![];
-    let mut kind = |t| {
-        kinds.iter().position(|k| *k == t).unwrap_or_else(|| {
-            kinds.push(t);
-            kinds.len() - 1
-        }) as u64
-            + 1
-    };
-    let types: Vec<u64> = m.types.iter().map(&mut kind).collect();
-    // An entry of a table has 16 bits for it
-    if types.iter().any(|t| *t > KINDS) {
-        return Err("more shapes of functions than a table can tell apart".into());
+    let types: Vec<u64> = tables::codes(m);
+    if lib.is_some() {
+        tables::only_own(m, &types)?;
     }
     let mut table_len = 0;
     let mut table = |n: u64| {
         table_len += n;
         (table_len - n, n)
     };
-    let tables: Vec<(u64, u64)> = m.tables.iter().map(|t| table(t.initial as u64)).collect();
+    let mut tables: Vec<(u64, u64)> = m.tables.iter().map(|t| table(t.initial as u64)).collect();
     // The bytes that a program copies later lie behind its tables
     let mut data = vec![None; m.data_segments.len()];
     let mut lengths = vec![];
@@ -2613,10 +2635,38 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         }
     }
     let lists = tables::lists(m, |n| table(n).0);
-    // The instances of a module have one table between them
-    if role == Role::Run && !lists.is_empty() {
-        return Err("a program beside the system that writes to a table".into());
+    // A program with one table that it doesn't write to can load libraries. Any other one has no proof if it does
+    let first_length = linking::TABLE + 1;
+    let shares = role == Role::Run && m.header.linker_table.is_some() && m.tables.len() == 1 && lists.is_empty();
+    let shares = shares && first_length as usize + lengths.len() <= linking::SHARED as usize;
+    if lib.is_some() && !(lists.is_empty() && lengths.is_empty()) {
+        return Err("a library that writes to a table or keeps segments".into());
     }
+    let linked = (shares || lib.is_some() && !m.tables.is_empty()).then_some(0);
+    if linked.is_some() {
+        tables[0].0 = LINKED;
+        table_len = 0;
+        // The bytes of its segments come first now
+        let before = m.tables[0].initial as u64;
+        data.iter_mut().flatten().for_each(|(first, _)| *first -= before);
+        table_len += lengths.iter().map(|n: &u64| n.div_ceil(8)).sum::<u64>();
+    }
+    let mut own = vec![];
+    if lib.is_none() {
+        for g in &m.globals {
+            own.push(constant(&g.init, &own)?);
+        }
+    }
+    let uppers = vector::upper_globals(m);
+    let (places, own_first) = match (lib, shares) {
+        (Some(_), _) => (linking::of_library(m, uppers.len())?, vec![]),
+        (_, true) => linking::of_program(m, &own, &uppers),
+        _ => {
+            let all: Vec<u64> = own.iter().chain(&uppers).copied().collect();
+            let first = place.globals + FIRST_GLOBAL + LENGTHS + lengths.len() as u32;
+            ((0..all.len() as u32).map(|g| place.own(first + g)).collect(), all)
+        }
+    };
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
     let ends = if guest { 3 } else { 0 };
     let landing = (role == Role::System) as usize;
@@ -2632,12 +2682,15 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         table_deep: vec![],
         lists,
         data,
-        globals: place.globals + FIRST_GLOBAL + LENGTHS + lengths.len() as u32,
+        lengths: if shares { first_length } else { LENGTHS },
+        globals: places,
+        linked,
+        library: lib.is_some(),
         slices,
     };
     let of_system = |f: &u32| (*f as usize) < m.imports.len();
     l.table_deep = (0..m.tables.len() as u32)
-        .map(|t| !l.functions_of(t).iter().any(of_system))
+        .map(|t| !l.functions_of(t).iter().any(of_system) || lib.is_some())
         .collect();
     l.table_steps = (0..m.tables.len() as u32)
         .map(|t| l.table_step(t))
@@ -2671,7 +2724,7 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
             entry.store(K(Space::Facts.base()), 8 * i as u64, v, 8);
         }
     }
-    entry.i(I::Call(l.callee(start)));
+    entry.i(I::Call(start.map_or(1, |start| l.callee(start))));
     entry.i(I::Call(1 + landing));
     entry.end(End::Never("the end".into()));
     let end = match role {
@@ -2697,7 +2750,19 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         f.end(End::Settle);
         all.push(f);
     }
+    let mut linkers = BTreeMap::new();
     for (n, i) in m.imports.iter().enumerate() {
+        let of_linker = linking::of_linker(&i.module, &i.name);
+        if lib.is_some() || shares && of_linker.is_some() {
+            // Not a function like others, but for its frame
+            let types = &m.types[m.func_type_indices[n] as usize];
+            if of_linker.is_some_and(|(_, params)| types.params.len() != params as usize) {
+                return Err("a function of the linker with another type".into());
+            }
+            linkers.insert(all.len(), of_linker);
+            all.push(Fun::new(0, 0, FRAME, place));
+            continue;
+        }
         all.push(match (role, i.module.as_str()) {
             (Role::Run, _) => {
                 let params = m.types[m.func_type_indices[n] as usize].params.len();
@@ -2718,9 +2783,28 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
     for (n, f) in (0..).zip(&m.funcs) {
         all.push(l.function(n, f)?);
     }
-    if l.slices.is_some() {
+    let first = start.filter(|_| l.slices.is_some());
+    if let Some(start) = first {
         all.push(l.between_slices(start)?);
     }
+    // A thread begins in the frame that the program began in, among the slots of an owner of its own. When its function comes back, it ends as the program would
+    let starts = |e: &&ExportDef| {
+        let of = (e.index as usize >= m.imports.len()).then(|| &m.types[m.func_type_indices[e.index as usize] as usize]);
+        e.function && e.name == THREAD_START && of.is_some_and(|of| of.params == [ValType::I32; 2] && of.results.is_empty())
+    };
+    let thread = m.exports.iter().filter(|_| role == Role::Run).find(starts).map(|e| {
+        let mut f = Fun::new(0, 0, 0, place);
+        for (i, from) in [Border::First, Border::Second].into_iter().enumerate() {
+            let v = f.reg();
+            f.i(I::Get(v, Far::Cell(from.cell())));
+            f.i(I::Put(R(v), Far::Frame(l.step(e.index), i as Reg, true)));
+        }
+        f.i(I::Call(l.callee(e.index)));
+        f.i(I::Call(1));
+        f.end(End::Never("the end".into()));
+        all.push(f);
+        all.len() - 1
+    });
 
     let steps: Vec<u64> = all.iter().map(|f| f.step).collect();
     let mut out = Out {
@@ -2729,8 +2813,16 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         ..Default::default()
     };
     let (mut entries, mut calls) = (vec![], vec![]);
-    for f in &mut all {
-        out.function(f, &mut entries, &mut calls, &steps)?;
+    for (n, f) in all.iter_mut().enumerate() {
+        match linkers.get(&n) {
+            // A function of another module isn't among its lines, and nobody asks for it there
+            Some(None) => entries.push(NOWHERE),
+            Some(Some((which, params))) => {
+                let at = out.linker(*which, *params);
+                entries.push(at)
+            }
+            None => out.function(f, &mut entries, &mut calls, &steps)?,
+        }
     }
     for (line, f) in calls {
         out.lines[line].next = entries[f];
@@ -2746,15 +2838,22 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
     // The system's accesses may reach what lies beyond its own memory, which is the program's
     let seen = if role == Role::System { 1 << 16 } else { pages };
     let mut globals = vec![seen as u64, most.max(seen) as u64];
-    globals.extend(lengths);
-    let of_memory = globals.len();
-    let mut own = vec![];
-    for g in &m.globals {
-        own.push(constant(&g.init, &own)?);
+    if shares {
+        globals.push(m.tables[0].initial as u64);
     }
-    globals.extend(&own);
-    globals.extend(vector::upper_globals(m));
-    let memory_at = place.memory + ((place.who & MEMORY_MASK) >> (MEMORY - WINDOW - 1));
+    globals.extend(lengths);
+    if shares {
+        globals.resize(linking::SHARED as usize, 0);
+    }
+    if lib.is_some() {
+        // Of a memory that only the linker reads: how much there is
+        globals.truncate(2);
+    }
+    let of_memory = globals.len();
+    globals.extend(own_first);
+    // What a module begins with belongs to its number, the memory and the tables
+    let of_number = (place.who & MEMORY_MASK) >> (MEMORY - WINDOW - 1);
+    let (memory_at, table_at) = (place.memory + of_number, place.table + of_number);
     let mut image: BTreeMap<u64, u64> = Default::default();
     let mut put = |at: u64, byte: u8| {
         let cell = image.entry(at >> 3).or_default();
@@ -2766,13 +2865,14 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
     for (d, place_of) in m.data_segments.iter().zip(&l.data) {
         let Some(at) = &d.offset else {
             if let Some((first, _)) = place_of {
-                let at = place.table() + 8 * first;
+                let at = table_at + 8 * first;
                 let bytes = d.bytes.iter().enumerate();
                 bytes.for_each(|(i, byte)| put(at + i as u64, *byte));
             }
             continue;
         };
-        let at = constant(at, &own)?;
+        // The linker knows where a library's go
+        let at = if lib.is_some() { continue } else { constant(at, &own)? };
         let end = at + d.bytes.len() as u64;
         if end > pages as u64 * 65536 {
             return Err("data outside of the memory".into());
@@ -2785,13 +2885,16 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
             .enumerate()
             .for_each(|(i, byte)| put(memory_at + at + i as u64, *byte));
     }
+    for d in lib.iter().flat_map(|lib| &lib.side.data) {
+        let bytes = d.bytes.iter().enumerate();
+        bytes.for_each(|(i, byte)| put(memory_at + d.offset as u64 + i as u64, *byte));
+    }
     let mut bridges = BTreeMap::new();
     // What a table has for a function
-    let mut entry_of = |t: u32, f: u32| {
+    let mut entry_of = |out: &mut Out, far: u64, f: u32| {
         let type_of = m.func_type_indices[f as usize] as usize;
         let kind = l.types[type_of];
         let (entry, step) = (entries[l.callee(f)], l.step(f));
-        let far = l.table_steps[t as usize];
         let entry = if step == far {
             entry
         } else {
@@ -2807,14 +2910,20 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         if far >> 24 != 0 {
             return Err("a function with too large a frame".to_string());
         }
-        Ok(entry as u64 | kind << 24 | far << 40)
+        // Whoever puts it anywhere adds the module's number
+        Ok([kind, entry as u64 | far << ENTRY_MODULE])
     };
     let mut put_cell = |cell: u64, v: u64| {
-        let at = place.table() + 8 * cell;
+        let at = table_at + 8 * cell;
         let bytes = v.to_le_bytes().into_iter().enumerate();
         bytes.for_each(|(k, b)| put(at + k as u64, b));
     };
-    for e in &m.elements {
+    let number = (place.who & OWNER_MASK) >> OWNER << ENTRY_MODULE;
+    let put_entry = |put: &mut dyn FnMut(u64, u64), at: u64, [kind, whither]: [u64; 2]| {
+        put(at, kind);
+        put(at + WHERE_CELLS, if kind == 0 { 0 } else { whither | number });
+    };
+    for e in m.elements.iter().filter(|_| lib.is_none()) {
         let (Some(t), Some(at)) = (e.table_idx, &e.offset) else {
             continue;
         };
@@ -2826,7 +2935,8 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         for (i, f) in e.items.iter().enumerate() {
             let i = at + i as u64;
             // Null takes back what an earlier segment put there
-            put_cell(first + i, f.map_or(Ok(0), |f| entry_of(t, f))?);
+            let entry = f.map_or(Ok([0; 2]), |f| entry_of(&mut out, l.table_steps[t as usize], f))?;
+            put_entry(&mut put_cell, first + i, entry);
             if let Some(lists) = l.lists.get(t as usize) {
                 put_cell(lists.names + i, f.map_or(0, |f| f as u64 + 1));
             }
@@ -2835,16 +2945,45 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
     for (t, lists) in l.lists.iter().enumerate() {
         let Some(first) = lists.entries else { continue };
         for f in l.functions_of(t as u32) {
-            put_cell(first + f as u64 + 1, entry_of(t as u32, f)?);
+            put_entry(&mut put_cell, first + f as u64 + 1, entry_of(&mut out, l.table_steps[t], f)?);
         }
     }
+    let links = if linked.is_some() || lib.is_some() {
+        let exports = linking::exports(m, &l.types, lib.is_none().then_some(&own[..]), |f| Ok(entry_of(&mut out, FRAME, f)?[1]))?;
+        let exceptions = match lib {
+            Some(_) => m.imported_globals.iter().any(|(_, name)| name == dylink::WASM_EXCEPTION_GLOBAL),
+            None => m.exports.iter().any(|e| !e.function && e.name == dylink::WASM_EXCEPTION_GLOBAL),
+        };
+        let mut links = Links { exports, deep: l.table_deep.iter().all(|deep| *deep), exceptions, setup: 0, save_globals: 0, load_globals: 0, globals_bytes: 0, wanted: vec![] };
+        if let Some(lib) = lib {
+            let wanted = linking::wanted(lib, &l.types, &l.globals);
+            let mut setup = linking::setup(lib, place, &l.globals, &uppers, &wanted, |f| entry_of(&mut out, FRAME, f))?;
+            links.setup = out.here();
+            out.function(&mut setup, &mut vec![], &mut vec![], &[])?;
+            let (changing, globals_bytes) = linking::library_changing(&lib.module)?;
+            links.globals_bytes = globals_bytes;
+            if globals_bytes > 0 {
+                let mut save = linking::library_globals_fn(&lib.module, place, &l.globals, &changing, true);
+                links.save_globals = out.here();
+                out.function(&mut save, &mut vec![], &mut vec![], &[])?;
+                let mut load = linking::library_globals_fn(&lib.module, place, &l.globals, &changing, false);
+                links.load_globals = out.here();
+                out.function(&mut load, &mut vec![], &mut vec![], &[])?;
+            }
+            links.wanted = wanted.into_iter().map(|(want, _)| want).collect();
+        }
+        Some(links)
+    } else {
+        None
+    };
     let mut image: Vec<_> = image.into_iter().filter(|(_, v)| *v != 0).collect();
-    if l.slices.is_some() {
+    if let Some(start) = first {
         image.extend(l.table_of_sites(start, &out.marks, data_at)?);
     }
     // Every number of a line has one meaning
     let lines = NOWHERE as usize - out.missing.len();
-    let most_globals = if guest { GUEST_ROOM } else { GUEST_GLOBALS } as usize;
+    // Between a module's own and those of a program lies one that nobody has: spaces that touch would have room for two links in the chain of cells
+    let most_globals = if guest { GUEST_ROOM } else { GUEST_GLOBALS - 1 } as usize;
     if out.here() as usize >= lines || globals.len() + FIRST_GLOBAL as usize > most_globals {
         return Err(format!(
             "a program with too many lines or globals: {} and {}",
@@ -2858,7 +2997,7 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
     // The deepest frame of the rules.
     let stack = match role {
         Role::Open => (0, FRAMES * FRAME),
-        Role::Guest | Role::Run => GUEST_STACK,
+        Role::Guest | Role::Run | Role::Library => GUEST_STACK,
         Role::Closing => (0, OWN_FRAMES * FRAME),
         // The first frame is that of its first line, wherever it stands itself
         Role::System => SYSTEM_STACK,
@@ -2875,10 +3014,8 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         memory_pages: pages,
         max_pages: most,
         table_len,
-        first_entry: place.table() >> 3,
-        entries: (l.tables.iter().copied())
-            .chain(l.lists.iter().filter_map(|l| Some((l.entries?, tables::references_of(m)))))
-            .collect(),
+        links,
+        thread: thread.map(|n| entries[n]),
         image,
         missing: out.missing,
     })
@@ -3020,11 +3157,47 @@ fn system_import(name: &str, place: Place) -> Option<Fun> {
             f.mov(0, K(0));
             f.end(End::Return);
         }
+        // rest(memory, from, to, added, _): nobody opens the pages of 4 KiB from this one to that one, exclusive, of the memory with this number
+        "zk_verify" => {
+            f = Fun::new(5, 5, FRAME, place);
+            let number = f.shift(Sh::Shl, true, R(0), K((WINDOW + 1 - 3) as u64));
+            let memory = f.alu(Alu::Xor, true, number, K(memory_of(0)));
+            let [from, to] = [1, 2].map(|r| {
+                let cells = f.shift(Sh::Shl, true, R(r), K(9));
+                f.alu(Alu::Add, true, cells, memory)
+            });
+            let last = f.alu(Alu::Sub, true, to, K(1));
+            f.i(I::Rest(from, last, R(3)));
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
         // claim(kind, at, _, _): there is another proof, which shows these 64 bytes. Nobody checks that here
         "deflate_raw" => {
             f = Fun::new(4, 4, FRAME, place);
             let words = f.alu(Alu::Add, true, R(1), K(place.memory));
             f.i(I::Claim(R(0), words));
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        // share(index, at, length, _): this entry of the table that the program shares with its libraries has these two words now, and the table is so long
+        "inflate_raw" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let words = f.alu(Alu::Add, true, R(1), K(place.memory));
+            let to = f.shift(Sh::Shl, true, R(0), K(3));
+            for (i, half) in [0, WHERE_CELLS].into_iter().enumerate() {
+                let word = f.load(words, 8 * i as u64, 8);
+                f.store(to, GUEST.table + 8 * (LINKED + half), word, 8);
+            }
+            f.i(I::Put(R(2), GUEST.of_memory(linking::TABLE)));
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        // shared(index, to, _, _, _): the first word of an entry there, which says the type
+        "user_lookup" => {
+            f = Fun::new(5, 5, FRAME, place);
+            let from = f.shift(Sh::Shl, true, R(0), K(3));
+            let word = f.load(from, GUEST.table + 8 * LINKED, 8);
+            f.store(R(1), place.memory, word, 8);
             f.mov(0, K(0));
             f.end(End::Return);
         }

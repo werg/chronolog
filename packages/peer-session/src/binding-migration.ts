@@ -5,7 +5,8 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, putBlobDag, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { LocalMigrationDerivation, MigrationProgramSpec } from './binding-sync.js'
 import type { BindRegister } from './datalog-authority.js'
-import type { ModulePrograms } from './log-programs.js'
+import { interpreterOf, type ModulePrograms } from './log-programs.js'
+import { PROGRAM_MAX_BYTES } from './program-bodies.js'
 
 const limitsOf = (program: MigrationProgramSpec) => ({ maxFuel: program.maxFuel ?? 10_000_000, maxMemoryBytes: program.maxMemoryBytes ?? 64 * 1024 * 1024 })
 
@@ -79,16 +80,16 @@ export async function instantiateLocalMigrationDerivation(
 
 
 /** A form of the state another one is to become, and by which program. */
-interface Conversion { readonly program: MigrationProgramSpec; readonly config: unknown; readonly from: string }
+interface Conversion { readonly program: MigrationProgramSpec; readonly config: unknown; readonly from: string; readonly interpreterRef: string }
 
 /** What was converted last: the final fold and the provisional one come to the same state, and so does one that runs again for a late entry. */
 const converted = new WeakMap<ModulePrograms, Map<string, { readonly state: JsonValue } | string>>()
 const CONVERTED_KEPT = 4
 
 /** A converter answers `{ passed: true, state }`. A string says why the topic can't be converted, the same on every device; what this device lacks or fails at is thrown. */
-async function convert(programs: ModulePrograms, engine: DomainFoldEngine, { program, config, from }: Conversion, before: JsonValue): Promise<{ readonly state: JsonValue } | string> {
+async function convert(programs: ModulePrograms, engine: DomainFoldEngine, { program, config, from, interpreterRef }: Conversion, before: JsonValue): Promise<{ readonly state: JsonValue } | string> {
   const known = converted.get(programs) ?? new Map<string, { readonly state: JsonValue } | string>()
-  const name = bytesToHex(sha256Sync(utf8([canonicalJson({ program, config: config ?? null, from } as unknown as JsonValue), canonicalJson(before, STATE_LIMITS)].join('\n')))), held = known.get(name)
+  const name = bytesToHex(sha256Sync(utf8([canonicalJson({ program, config: config ?? null, from, interpreterRef } as unknown as JsonValue), canonicalJson(before, STATE_LIMITS)].join('\n')))), held = known.get(name)
   if (held !== undefined) return held
   const { cas: source, sandbox } = programs.options
   const [{ DerivationRefusedError, evaluateDerivation }, { wasiProcV3Stdout }] = await Promise.all([import('@chronolog/materializer/derivation'), import('@chronolog/materializer/wasi-proc-v3')])
@@ -96,11 +97,14 @@ async function convert(programs: ModulePrograms, engine: DomainFoldEngine, { pro
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), partition = engine.label === 'public' ? 'public' : 'private'
   const closure = await source.collectSubgraph([program.pkgRef, ...program.testPkgRef === undefined ? [] : [program.testPkgRef]].map(parseCasRef), { allowedPartition: 'public', maxNodes: 32768, maxBytes: 64 * 1024 * 1024 })
   await cas.putManyVerified(closure.map(n => ({ ...n, partition })))
+  // The one of the binding, as for its reducer
+  const { interpreter } = interpreterOf({ interpreterRef })
+  if (interpreter !== undefined && program.profile === 'quickjs-inline') await cas.putManyVerified((await source.collectSubgraph([parseCasRef(interpreter)], { allowedPartition: 'public', maxNodes: 1024, maxBytes: PROGRAM_MAX_BYTES })).map(n => ({ ...n, partition: 'public' as const })))
   const run = async (spec: MigrationProgramSpec, state: JsonValue): Promise<Record<string, JsonValue> | string> => {
     const input = casRef(await cas.put(utf8(canonicalJson(state, STATE_LIMITS)), [], partition))
     const drv = await instantiateLocalMigrationDerivation(cas, { migrationProgram: spec, preMigrationStateRef: input, currentSchemaVersion: from, topicConfig: config as JsonValue, partition })
     let output: JsonValue
-    try { output = await readJson(cas, (await evaluateDerivation({ cas, sandbox, partition, drvRefOrHash: drv.drvRef, skipMemo: true })).outputRef, partition) } catch (error) {
+    try { output = await readJson(cas, (await evaluateDerivation({ cas, sandbox, partition, ...(interpreter === undefined ? {} : { interpreter }), drvRefOrHash: drv.drvRef, skipMemo: true })).outputRef, partition) } catch (error) {
       if (error instanceof DerivationRefusedError) return `the converter failed: ${error.rejected.slice(0, 200)}`
       if (error instanceof SyntaxError || error instanceof CanonicalError) return 'the converter gave no JSON'
       throw error
@@ -131,7 +135,7 @@ async function convert(programs: ModulePrograms, engine: DomainFoldEngine, { pro
 /** The state each topic of `topics` (those `account/*` made that no binding names too) goes on from, or a string that says why one can't. */
 export async function convertStates(
   engine: DomainFoldEngine,
-  { topics, config, program, from }: Conversion & { readonly topics: BindRegister['topics'] },
+  { topics, config, program, from, interpreterRef }: Conversion & { readonly topics: BindRegister['topics'] },
   programs: ModulePrograms,
   exact: Pick<ReadonlySet<string>, 'has'>,
 ): Promise<ReadonlyMap<string, JsonValue> | string> {
@@ -139,7 +143,7 @@ export async function convertStates(
   const held = topics.flatMap(name => (isTemplate(name) ? [...engine.topicsOf(name)].filter(topic => !exact.has(topic) && engine.getBinding(topic) === engine.getBinding(name)) : [name]))
   await engine.hydrateTopics(held)
   for (const topic of held) {
-    const made = await convert(programs, engine, { program, config, from }, engine.getTopicState(topic) as JsonValue)
+    const made = await convert(programs, engine, { program, config, from, interpreterRef }, engine.getTopicState(topic) as JsonValue)
     if (typeof made === 'string') return `${topic}: ${made}`
     states.set(topic, made.state)
   }

@@ -1,23 +1,15 @@
 // Union merges across a fork family (docs/FORKS.md): a command fact that targets the family is valid
 // in every log of it, so following a parent and merging from a copy admit the original signed facts,
 // with their authors and author times, under the destination's own rules.
+import { openRules } from '../../kernel/src/log-rules.fixture.js'
 import { give, written, said } from './entries.fixture.js'
 import { utf8, bytesToHex } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { DomainFoldEngine, type AuthorityOracle, type DomainProgram } from '@chronolog/kernel'
+import { DomainFoldEngine, type LogRules, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import {
-  LogService,
-  LogSession,
-  admitPrincipal,
-  genesisLogId,
-  createLog,
-  createLogIdentity,
-  familyRootOf,
-  type DomainLogGenesis,
-  type LogPrincipalIdentity,
-} from './log-session.js'
+import { LogSession, admitPrincipal, genesisLogId, createLog, createLogIdentity, familyRootOf, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -519,7 +511,7 @@ describe('the fold applies a family command once, as itself or imported', () => 
   const author = createLogIdentity()
   const importer = createLogIdentity()
   const program: DomainProgram = { hash: '2'.repeat(64), reduce: (state, _command, input) => ({ state: [...((state as unknown[] | null) ?? []), input] }) }
-  const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
+  const oracle: LogRules = openRules({}, 10_000)
   /** The fold of the family root, or of its copy. */
   const engine = (logId = ROOT) => {
     const e = new DomainFoldEngine({ domain: 'board', label: 'public', logId, familyRootLogId: ROOT })
@@ -528,7 +520,7 @@ describe('the fold applies a family command once, as itself or imported', () => 
     return e
   }
   const apply = async (e: DomainFoldEngine, facts: readonly AuthoredEntry[]) =>
-    (await e.fold(facts.map(fact => ({ entry: fact.said, authority: oracle, authorityPosition: 0 })))).map(o => [o.status, o.reason])
+    (await e.fold(facts.map(fact => ({ entry: fact.said, rules: oracle })))).map(o => [o.status, o.reason])
   const command = (text: string, logId = ROOT) => written(author, { logId, domain: '/', at: 10, commands: [{ topic: 'board', command: 'post', input: { text } }], family: ROOT })
   /** An import some device signed by hand, past every check a service or session makes. */
   const importOf = (fact: AuthoredEntry, authorTime: number, logId = ROOT) => written(importer, { logId, domain: '/', at: authorTime, takes: fact })

@@ -1,4 +1,3 @@
-export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
 export {
   QuickJsSandbox,
   WasmSandbox,
@@ -17,7 +16,6 @@ export {
   describeWasiProcV3Reads,
   describeWasiProcV3Writes,
   type WasiProcV3Instantiate,
-  type WasiProcV3JetInput,
   type DeriveReadEntry,
   type DeriveReadSet,
   MissingDependencyError,
@@ -42,6 +40,7 @@ export {
   readWasiImage,
   wasiProcV3Needs,
   wasiProcV3Packages,
+  wasiRunCommand,
   WASI_IMAGE_FORMAT,
   putWasmContinuationProgram,
   compileWasmContinuation,
@@ -62,9 +61,6 @@ export {
   openSaltedDerivationInput,
   resolveDerivationInputs,
   derivationInputs,
-  setVmImageBudget,
-  vmImageBudget,
-  DEFAULT_VM_IMAGE_BUDGET_BYTES,
   type QuickJsSandboxOptions,
   type SqliteBuiltinDriver,
   type DerivationEvalResult,
@@ -160,23 +156,17 @@ export {
 } from '@chronolog/materializer'
 
 export {
-  detectHostJetAbi,
-  getDefaultJetRegistry,
-  JET_MANIFEST_FORMAT,
-  JetRegistry,
-  parseJetManifest,
-  setDefaultJetRegistry,
-  type ChronologJet,
-  type JetAbi,
+  getDefaultVerifierJetRegistry,
+  VerifierJetRegistry,
+  setDefaultVerifierJetRegistry,
   type JetDivergenceRecord,
-  type JetManifest,
-  type JetOutcome,
-  type JetRegistryDiagnostics,
-  type JetRegistryOptions,
-  type QuarantinedJetInfo,
+  type VerifierJetRegistryDiagnostics,
+  type VerifierJetRegistryOptions,
 } from '@chronolog/materializer'
 export { contentResourceHashes } from '@chronolog/records'
+// Content for another thread of this device, all that a turn asks for in one message
+export { giveContent, PortBytesStore } from '@chronolog/records'
 // A node's stored and transferred body: its canonical bytes, or a compressed frame of them. Hosts
 // that keep content at rest as frames (a shared image store) write and check them with these.
 export { encodeCasBody, decodeCasBody, isCompressedCasBody, compressedCasBodyPlainLength, CAS_COMPRESSION_MIN_BYTES } from '@chronolog/records'
-export { RECEIPT_VERIFIER_SHA256, RECEIPT_VERIFIER_METERED_SHA256 } from '@chronolog/materializer'
+export { WASM_NATIVE_CHECKER_SHA256, WASM_NATIVE_CHECKER_METERED_SHA256 } from '@chronolog/materializer'

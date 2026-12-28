@@ -9,7 +9,8 @@ import {
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm, buildWasiImportCallWasm } from '../../materializer/src/wasi-process-test-fixture.js'
-import { createLog, createLogIdentity, LogService, LogSession } from '../../peer-session/src/log-session.js'
+import { createLog, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
+import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { claimsAbout } from '../../peer-session/src/entries.fixture.js'
 
 const signer = '1'.repeat(64)
@@ -95,7 +96,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
         const owner = createLogIdentity()
         const genesis = await createLog(host, { creator: owner })
         const warm = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-          modules: { cas, sandbox, derive: { policy: { mode: 'execute' }, attest: false } },
+          modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } },
         })
         await warm.bootFromHost()
         expect((await warm.bindTopic({ topic: 'process', module: module.ref, imports: {},
@@ -103,15 +104,16 @@ describe('Layer 3 — reducer WASI derivations', () => {
         await warm.syncWithHost()
         const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheEntries: 1 })
         const cold = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-          modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'execute' }, attest: false } },
+          modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'execute' } } },
         })
         await cold.bootFromHost()
         await cold.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
         expect(await coldCas.get(wasm.hash, 'public')).toBeNull()
         const authored = await cold.authorCommand({ topic: 'process', command: 'run',
-          input: { stdin: text }, attest: true,
+          input: { stdin: text },
         })
         expect(authored.provisionalOutcome?.status).toBe('accepted')
+        await cold.publishAttestations()
         await cold.syncWithHost()
         expect(claimsAbout(cold, '/', authored.factId)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
         await warm.syncWithHost()
@@ -165,7 +167,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
       const elsewhere = trust([claim]), moved = { ...request, context: { version: contextVersion + 1 } }
       await elsewhere.resolve(moved)
       expect(elsewhere.known(moved)?.output).toEqual(output)
-      await expect(trust([{ ...claim, runtime: 'riscv-linux-v1' }]).resolve(request)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
+      await expect(trust([{ ...claim, runtime: 'esm-quickjs' }]).resolve(request)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
     }), { numRuns: 40 })
   })
 })

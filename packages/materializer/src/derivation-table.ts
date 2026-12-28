@@ -1,12 +1,11 @@
 import { bytesToBase64, getOwn, utf8, perfCount } from '@chronolog/canonical'
 import { claimsIn, sealedClaim, type SealedClaim } from '@chronolog/derivations'
-import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type LogEntry, type PendingStep, type UsageVector } from '@chronolog/kernel'
+import { FoldInterruptedError, loadedTopic, type ComputePriority, type LogEntry, type PendingStep, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, contentResourceHashes, parseCasRef, prefetchMerklePages, putBlobDag, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { DeriveKeyMemo, deriveInputsRef, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
-import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
-import type { MachineWorkingSet } from './machine-bridge.js'
-import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
+import { HOST_MAX_MEMORY_BYTES, HOST_PROFILE, readHostDescriptor, type HostDescriptor } from './host-descriptor.js'
+import { encodeHotPages, parseHotPages, type WorkingSet } from './hot-pages.js'
 import {
   describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
@@ -15,14 +14,14 @@ import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type Deriv
 export { runDerivationJob }
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
-import { prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
+import { prefetchStartFiles, prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { BuildsAhead, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
 import type { WasiRunLane } from './wasi-run-lane.js'
 export {
   BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim,
 } from './program-builds.js'
-export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
-export { readWasiProcV3Descriptor, wasiProcV3Needs, wasiProcV3Packages } from './wasi-proc-v3.js'
+export { prefetchStartFiles, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
+export { readWasiProcV3Descriptor, wasiProcV3Needs, wasiProcV3Packages, wasiRunCommand, type WasiRunCommand } from './wasi-proc-v3.js'
 export type { MissingContent } from './derivation-job.js'
 export { clearWarmContinuationInstances, continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -30,14 +29,7 @@ export type { WasmContinuationCompileOptions } from './wasm-continuation-compile
 import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
 export { wasmCheckpointParts }
 import { continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
-import {
-  adoptWasiProcessBatchProof, adoptWasiProcessProof, isWasiProcessBatchProof, wasiProcessContent, wasiProcessProofPrograms,
-  WASI_PROCESS_BATCH_PROOF_FORMAT, WASI_PROCESS_CHAIN_PROOF_FORMAT, WASI_PROCESS_PROOF_FORMAT,
-  WASI_SP1_COMPILE_PROOF_FORMAT, WASI_SP1_VK_FORMAT, wasiSp1VkWord, type WasiSp1VkWord,
-  type WasiProcessBatchProof, type WasiProcessBatchStatement, type WasiProcessChainProof,
-  type WasiProcessProof, type WasiProcessProofOptions, type WasiProcessProofOrBatch,
-  type WasiSp1CompileProof,
-} from './wasi-process-proof.js'
+import { adoptWasiProcessProof, wasiProcessContent, wasiProcessProofPrograms, WASI_PROCESS_PROOF_FORMAT, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 function isWasiQuantum(inputs: JsonValue): boolean {
@@ -75,7 +67,7 @@ function parseDescriptor(bytes: Uint8Array): { readonly profile?: unknown } | nu
 // retained verbatim in the checkpoint, including its provenance. This local index never
 // replaces the full request keys that identify an execution or a signed claim.
 function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
-  const { timeMs, intentId, quantum, ...rest } = request.inputs as Record<string, JsonValue>
+  const { timeMs, elapsedMs: _elapsed, intentId, quantum, ...rest } = request.inputs as Record<string, JsonValue>
   const q = quantum as Record<string, JsonValue>
   const deliveries = Array.isArray(q.deliveries) ? q.deliveries.map((item: JsonValue) => {
     if (item === null || typeof item !== 'object' || !('kind' in item) || item.kind !== 'stdin' || typeof item.data !== 'string') return item
@@ -83,7 +75,8 @@ function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
     return stdin
   }) : undefined
   const hash = deriveInputsRef({ ...rest, quantum: deliveries === undefined ? q : { ...q, deliveries } })
-  return { key: request.fn + ':' + keys.contextHash + ':' + hash, timeMs, intentId }
+  // The same context first; in another one the answer holds if what it read is the same there
+  return { keys: [request.fn + ':' + keys.contextHash + ':' + hash, request.fn + ':' + hash], timeMs, intentId }
 }
 
 /**
@@ -95,7 +88,7 @@ function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
  *   otherwise it runs here.
  * - `claims-only`: as `trust`, but it never runs anything: with no such output (or a dispute) the
  *   fold waits (`FoldInterruptedError`, `DERIVATION_AWAITING_ATTESTATION` / `DERIVATION_DISPUTED`)
- *   and tries again as claims arrive. For a replica that cannot run the machine.
+ *   and tries again as claims arrive. For a replica that cannot run it.
  *
  * A run's identity is its derivation and its read set (what it observed of the context, with the
  * values it saw): a claim names both (`context.reads`), so claims made against different contexts
@@ -122,7 +115,7 @@ export interface DerivationClaim {
   /** The author's time of the entry that carried the claim, when it names one. */
   readonly atMs?: number
   /**
-   * A machine run's working sets (`cas:sha256-`, `MACHINE_HOT_PAGES_FORMAT`): advice a replica that
+   * A process run's working sets (`cas:sha256-`, `HOT_PAGES_FORMAT`): advice a replica that
    * runs the step, or the next one, prefetches by. No claim key or output commits to it.
    */
   readonly hotPages?: string
@@ -177,7 +170,7 @@ export interface DerivationAnswer {
   readonly readsRoot: string
   /** The exact reads stored under readsRoot, used to validate a later log view. */
   readonly reads: JsonValue
-  /** Only machine descriptors opting into log queries may retain this view. */
+  /** Only host descriptors opting into log queries may retain this view. */
   readonly view?: DeriveView | undefined
   readonly basis: DerivationBasis
   /** For a claimed answer: the signers whose claim it took. */
@@ -185,7 +178,7 @@ export interface DerivationAnswer {
   /** For a proven answer: the receipt of the proof it adopted (`cas:sha256-…`). */
   readonly proofRef?: string
   /**
-   * For an executed machine run: the RAM pages it touched (`cas:sha256-`, `MACHINE_HOT_PAGES_FORMAT`),
+   * For an executed step of a resident process: the memory pages it touched (`cas:sha256-`, `HOT_PAGES_FORMAT`),
    * which its claim names beside the read set (`context.hotPages`). Advice, outside every key.
    */
   readonly hotPagesRef?: string
@@ -208,7 +201,7 @@ export interface DerivationStep {
 export interface DerivationTableOptions {
   readonly cas: ContentAddressedStore
   /**
-   * Where machine hosts and log queries run; with `runJob` (a reducer host's sandbox) WASI runs go
+   * Where descriptor hosts and log queries run; with `runJob` (a reducer host's sandbox) WASI runs go
    * there too, else they run on this thread.
    */
   readonly sandbox: {
@@ -238,13 +231,9 @@ export interface DerivationTableOptions {
    * blobs are in `cas`). A proof that binds to the request and whose read set is valid in its
    * context is taken instead of running it, under every policy: no signer is trusted.
    */
-  readonly proofs?: (drvHash: string) => readonly WasiProcessProofOrBatch[]
-  /** What members said of SP1 builds in this log (`DerivationClaimIndex.vkWords`), beside `processProofs.vkWords`. */
-  readonly vkWords?: () => readonly WasiSp1VkWord[]
-  /** Live on-log `chronolog-wasi-sp1-compile-proof/v1` certificates indexed by `DerivationClaimIndex` (merged with `processProofs.compileProofs`). */
-  readonly compileProofs?: () => readonly WasiSp1CompileProof[]
-  /** Which jet images, words on SP1 builds and compile proofs this replica trusts when it adopts `proofs`. */
-  readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkWords' | 'trustedVkSigners' | 'vkThreshold' | 'compileProofs' | 'trustedVkBindings'>
+  readonly proofs?: (drvHash: string) => readonly WasiProcessProof[]
+  /** Which hidden programs, and which roots of modules, this replica trusts when it adopts `proofs`. */
+  readonly processProofs?: Pick<WasiProcessProofOptions, 'hiddenPrograms' | 'moduleRoots'>
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
   readonly onProofRejected?: (drvHash: string, error: unknown) => void
   /**
@@ -260,7 +249,7 @@ export interface DerivationTableOptions {
   readonly imageNamed?: (hash: string) => Promise<void>
   /**
    * A claimed answer came with its claimers' working set as advice (`hotPages`, a
-   * `chronolog-machine-hot-pages/v1` node): a session may prefetch the pages its machine or process
+   * `chronolog-hot-pages/v1` node): a session may prefetch the pages its process
    * resumes from next while idle (`prefetchAdvised`, docs/LAZY_MEMORY.md#idle-prefetch). Advice
    * only: no output, key or claim depends on it.
    */
@@ -332,8 +321,8 @@ export interface DerivationTableOptions {
   readonly onPending?: (drvHash: string, forMs: number) => void
   /** A guest run starts here: once per attempt, so a run restarted for missing content counts again. */
   readonly onRun?: (profile: DerivationDescriptor['profile']) => void
-  /** What a guest run this table started used, as its meter counted it (a machine or WASI process). */
-  readonly onUsage?: (usage: UsageVector) => void
+  /** What a guest run this table started used, as its meter counted it (a host or WASI process), and how long it took from when it was asked for. */
+  readonly onUsage?: (usage: UsageVector, ms: number) => void
   /**
    * Whether a failed run's sandbox code is the run's own deterministic outcome (it then becomes
    * the output, `{ rejected: code }`). Any other failure is a fault of this device and interrupts
@@ -395,22 +384,7 @@ export interface DerivationAttestation {
   readonly claimers: readonly string[]
 }
 
-export type DerivationDescriptor = MachineDescriptor | WasiProcV3Descriptor
-
-/**
- * Whether `job` must run on this thread for its jet: `registry` would answer it with a live jet
- * (`JetRegistry.resolve`'s rule: the exact profile entry, else the profile-free one, and none if that
- * is quarantined; no hit counted) that the sandbox's workers cannot run (no worker-safe entry, or a
- * worker could not build it). Only `wasi-proc-v3` runs take jets; an audit-mode run never does.
- */
-function jetStaysHere(job: DerivationJob, registry: JetRegistry | undefined, runsOnWorkers: (jet: ChronologJet) => boolean): boolean {
-  if (registry === undefined || job.kind !== 'wasi-proc-v3' || job.auditMode === true) return false
-  const programHash = parseCasRef(job.descriptor.program)
-  const profileId = WASI_PROC_V3_PROFILE as ExecutionProfileId
-  const jets = registry.list().filter(j => j.programHash === programHash)
-  const jet = jets.find(j => j.profileId === profileId) ?? jets.find(j => j.profileId === undefined)
-  return jet !== undefined && !registry.isQuarantined(jet.jetId) && !runsOnWorkers(jet)
-}
+export type DerivationDescriptor = HostDescriptor | WasiProcV3Descriptor
 
 /** How many contexts' answers of one derivation a table keeps for `#sameRun`. */
 const SAME_RUN_KEPT = 4
@@ -420,11 +394,11 @@ const MAX_STORE_ATTEMPTS = 4
 const MAX_PROOFS_AHEAD = 256
 
 function doesQueryLog(d: DerivationDescriptor): boolean {
-  return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
+  return (d.profile === HOST_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
 }
 
 function descriptorLimits(d: DerivationDescriptor) {
-  return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
+  return { profile: d.profile, maxMemoryBytes: d.profile === HOST_PROFILE ? HOST_MAX_MEMORY_BYTES : d.maxMemoryBytes, maxFuel: d.maxFuel }
 }
 
 function claimKey(keys: DeriveKeys, readsRoot: string, outputRoot: string): string {
@@ -434,10 +408,10 @@ function claimKey(keys: DeriveKeys, readsRoot: string, outputRoot: string): stri
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
 /** Drive tree levels a run's prefetch fetches to find the files an earlier answer read (`prefetchRun`). */
 const RUN_PREFETCH_DRIVE_LEVELS = 8
-const HOST_SPECIFIER = 'chronolog/machine-host'
-/** Roots and working-set nodes a table remembers for prefetching machine resumes (each map, oldest dropped first). */
+const HOST_SPECIFIER = 'chronolog/derive-host'
+/** Roots and working-set nodes a table remembers for prefetching resumes (each map, oldest dropped first). */
 const HOT_PAGES_ROOTS = 256
-/** Working-set nodes read before one machine run, and the largest one read. */
+/** Working-set nodes read before one run, and the largest one read. */
 const HOT_PAGES_NODES_PER_RUN = 4
 const HOT_PAGES_NODE_BYTES = 64 * 1024
 
@@ -519,7 +493,7 @@ export class DerivationTable implements DeriveHost {
   readonly #programFetched = new Set<string>()
   readonly #firstAsked = new Map<string, number>()
   /**
-   * Machine resumes (docs/LAZY_MEMORY.md, D): RAM roots with the pages a run touched there, the
+   * Resumes (docs/LAZY_MEMORY.md, D): memory roots with the pages a run touched there, the
    * working-set node a claimed answer's claim named for each root its output names, the nodes read,
    * and the roots this replica holds the touched pages of (it ran from or to them, or prefetched them).
    */
@@ -667,7 +641,7 @@ export class DerivationTable implements DeriveHost {
         throw new NoDescriptorError(fn)
       }
       if (raw.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
-      else d = await readMachineDescriptor(this.#options.cas, fn, readPart)
+      else d = await readHostDescriptor(this.#options.cas, fn, readPart)
       this.#descriptors.set(fn, d)
     }
     return d
@@ -698,29 +672,38 @@ export class DerivationTable implements DeriveHost {
 
   // A bounded index into this table's own answers, never another replica's claims.
   readonly #quanta = new Map<string, { answer: DerivationAnswer; observed: NonNullable<DerivationJobResult['observed']> }>()
-  /** Deduplicate concurrent in-flight resolutions of the exact same `(execKey, view)` pair. */
-  readonly #inFlight = new Map<string, Promise<void>>()
+  /** What goes on here, by `execKey`: whoever asks for the same joins it. `stops`: it may be stopped, by whoever began it. */
+  readonly #inFlight = new Map<string, { readonly done: Promise<void>; readonly stops: AbortSignal | undefined }>()
 
   async #resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
-    const keys = this.#keys(request, d)
-    if (!doesQueryLog(d) && this.#options.abortFor?.(factId) === undefined && await this.#defers(d, keys.execKey, factId) === 0) {
-      const existing = this.#inFlight.get(keys.execKey)
-      if (existing !== undefined) {
-        try { await existing } catch (err) {
-          // It stopped for the facts before its own (`beforeWork`), which says nothing of this one's
-          if (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished') throw err
-          await this.#resolve(request, view, factId, run)
-        }
-        return
-      }
-      const p = this.#resolveUncached(d, keys, request, view, factId, run)
-      this.#inFlight.set(keys.execKey, p)
-      try { await p } finally { if (this.#inFlight.get(keys.execKey) === p) this.#inFlight.delete(keys.execKey) }
+    const keys = this.#keys(request, d), resolve = (): Promise<void> => this.#resolveUncached(d, keys, request, view, factId, run)
+    // One that asks the log is resolved for its own view, and joins only a run (`#resolveUncached`): another view's check says nothing of it
+    if (doesQueryLog(d) || await this.#defers(d, keys.execKey, factId) !== 0) return resolve()
+    await this.#together(keys.execKey, factId, resolve, () => this.#resolve(request, view, factId, run))
+  }
+
+  /** Join what goes on for `execKey` and then look `again`, or do `begin`, which others may join. */
+  async #together(execKey: string, factId: string | undefined, begin: () => Promise<void>, again: () => Promise<void>): Promise<void> {
+    const stops = this.#options.abortFor?.(factId), existing = this.#inFlight.get(execKey)
+    if (existing === undefined) {
+      const one = { done: begin(), stops }
+      this.#inFlight.set(execKey, one)
+      try { await one.done } finally { if (this.#inFlight.get(execKey) === one) this.#inFlight.delete(execKey) }
       return
     }
-    await this.#resolveUncached(d, keys, request, view, factId, run)
+    stops?.throwIfAborted()
+    // Stopping one that joined ends its own waiting, and not what it waits for
+    let stop: (() => void) | undefined
+    try {
+      await (stops === undefined ? existing.done : Promise.race([existing.done, new Promise<never>((_, reject) => { stops.addEventListener('abort', stop = () => reject(stops.reason as Error)) })]))
+    } catch (err) {
+      stops?.throwIfAborted()
+      // It stopped for the facts before its own (`beforeWork`), or whoever began it stopped it: neither says anything of this one
+      if (existing.stops?.aborted !== true && (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished')) throw err
+    } finally { if (stop !== undefined) stops!.removeEventListener('abort', stop) }
+    return again()
   }
 
   async #resolveUncached(d: DerivationDescriptor, keys: DeriveKeys, request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
@@ -790,6 +773,7 @@ export class DerivationTable implements DeriveHost {
       // Its author claimed it at its turn: turned down here, it is for a state still to come
       if (taken === null && this.#eligibleClaimOutputs(keys.drvHash, d.profile, policy).size > 0) run?.beforeWork?.(true)
       if (policy.mode === 'claims-only') {
+        this.#options.onPending?.(keys.drvHash, Infinity)
         throw new FoldInterruptedError({
           reason: 'host-fault',
           detail: `${taken === 'disputed' ? 'DERIVATION_DISPUTED' : 'DERIVATION_AWAITING_ATTESTATION'}:${keys.drvHash}`,
@@ -807,26 +791,32 @@ export class DerivationTable implements DeriveHost {
     }
     this.#pending.delete(keys.execKey)
     const signal = this.#options.abortFor?.(factId)
-    const candidate = d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs) &&
-      (this.#options.sandbox as { auditMode?: boolean }).auditMode !== true ? quantumCandidate(request, keys) : null
+    const candidate = d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs)
+      ? quantumCandidate(request, keys) : null
     if (candidate !== null) {
-      const match = this.#quanta.get(candidate.key)
-      if (match !== undefined && this.#answers.get(match.answer.keys.execKey) === match.answer) {
+      for (const key of candidate.keys) {
+        const match = this.#quanta.get(key)
+        if (match === undefined || this.#answers.get(match.answer.keys.execKey) !== match.answer) continue
         const { answer, observed } = match
         const original = answer.request.inputs as Record<string, JsonValue>
         if ((observed.time === false || original.timeMs === candidate.timeMs) &&
-            (observed.intent === false || original.intentId === candidate.intentId)) {
+            (observed.intent === false || original.intentId === candidate.intentId) &&
+            (answer.keys.contextHash === keys.contextHash || await this.#valid(d, request, answer.reads, view, run))) {
           signal?.throwIfAborted()
           this.#learn({ ...answer, request, keys, ...(doesQueryLog(d) ? { view } : {}) })
           return
         }
       }
     }
-      signal?.throwIfAborted()
-    const answer = await this.#executed(d, request, keys, view, signal, run)
-    this.#learn(answer)
-    const observed = this.#observed.get(answer)
-    if (candidate !== null && observed !== undefined) remember(this.#quanta, candidate.key, { answer, observed })
+    signal?.throwIfAborted()
+    const execute = async (): Promise<void> => {
+      const answer = await this.#executed(d, request, keys, view, signal, run)
+      this.#learn(answer)
+      const observed = this.#observed.get(answer)
+      if (candidate !== null && observed !== undefined) for (const key of candidate.keys) remember(this.#quanta, key, { answer, observed })
+    }
+    if (!doesQueryLog(d)) return execute()
+    await this.#together(keys.execKey, factId, execute, () => this.#resolveUncached(d, keys, request, view, factId, run))
   }
 
   /** Whether this replica folded a step it left unexecuted and nobody has claimed (`defer`). */
@@ -901,9 +891,9 @@ export class DerivationTable implements DeriveHost {
     return facts
   }
 
-  readonly #verifiedBatches = new Map<string, WasiProcessBatchStatement>()
+  readonly #verifiedBatches = new Set<string>()
 
-  /** The first proof (single or recursive batch) of this run that binds to the request and reads validly in its context. */
+  /** The first proof of this run that binds to the request and reads validly in its context. */
   async #fromProofs(d: WasiProcV3Descriptor, request: DeriveRequest, keys: DeriveKeys, view?: DeriveView, run?: DeriveScheduling): Promise<DerivationAnswer | null> {
     if (isWasiQuantum(request.inputs)) return null
     const partition = this.partition
@@ -912,15 +902,8 @@ export class DerivationTable implements DeriveHost {
     if (proofs.length === 0) return null
     await this.#fetchImage(d)
 
-    const policy = this.#options.policy
-    const pp = this.#options.processProofs
-    const dynamicCompileProofs = this.#options.compileProofs?.() ?? []
-    const mergedCompileProofs = pp?.compileProofs !== undefined
-      ? (dynamicCompileProofs.length > 0 ? [...pp.compileProofs, ...dynamicCompileProofs] : pp.compileProofs)
-      : (dynamicCompileProofs.length > 0 ? dynamicCompileProofs : undefined)
-
-    // Prefetch all public blob DAGs and executable packages referenced by candidate proof(s)
-    // and compile proof(s) before adoption so cold replicas adopt proofs on the first try without CAS_MISSING_NODE.
+    // Prefetch all public blob DAGs and executable packages referenced by candidate proofs
+    // before adoption so cold replicas adopt proofs on the first try without CAS_MISSING_NODE.
     const cas = this.#options.cas
     const blobRoots = new Set<string>()
     const execRoots = new Set<string>()
@@ -934,20 +917,9 @@ export class DerivationTable implements DeriveHost {
       addRef((request.inputs as Record<string, JsonValue>).stdinRef)
     }
     for (const proof of proofs) {
-      if (isWasiProcessBatchProof(proof)) {
-        addRef(proof.receiptRef)
-        addRef(proof.batchJournalRef)
-        for (const e of proof.entries) addRef(e.runRef)
-      } else {
-        addRef(proof.proof.receiptRef)
-        addRef(proof.runRef)
-      }
-    }
-    if (mergedCompileProofs !== undefined) {
-      for (const cp of mergedCompileProofs) {
-        addRef(cp.receiptRef)
-        addRef(cp.journalRef)
-      }
+      addRef(proof.proof.receiptRef)
+      addRef(proof.proof.batchRef)
+      addRef(proof.runRef)
     }
     for (const h of execRoots) blobRoots.add(h)
     if (blobRoots.size > 0 && this.#options.prefetchRun !== undefined) {
@@ -959,7 +931,7 @@ export class DerivationTable implements DeriveHost {
     }
     // The programs that a run started stand in the run itself, which is here only now
     const started = new Set<string>()
-    const runs = new Set(proofs.flatMap(proof => isWasiProcessBatchProof(proof) ? proof.entries.map(e => e.runRef) : [proof.runRef]))
+    const runs = new Set(proofs.map(proof => proof.runRef))
     for (const ref of [...runs].slice(0, MAX_PROOFS_AHEAD)) {
       if (started.size >= MAX_PROOFS_AHEAD) break
       for (const program of await wasiProcessProofPrograms(cas, ref).catch(() => [])) addRef(program, started)
@@ -976,21 +948,10 @@ export class DerivationTable implements DeriveHost {
       if (node !== null && node.links.length > 0) await cas.get(node.links[0]!, readPart)
     }
 
-    const vkWords = [...pp?.vkWords ?? [], ...this.#options.vkWords?.() ?? []]
-    const adoptOptions: WasiProcessProofOptions = {
-      ...pp,
-      ...(vkWords.length > 0 ? { vkWords } : {}),
-      ...(mergedCompileProofs !== undefined ? { compileProofs: mergedCompileProofs } : {}),
-      ...(vkWords.length > 0 && pp?.trustedVkSigners === undefined && policy.mode !== 'execute'
-        ? { trustedVkSigners: policy.trustedSigners, vkThreshold: pp?.vkThreshold ?? policy.threshold }
-        : {}),
-    }
     for (const proof of proofs) {
       let adopted: Awaited<ReturnType<typeof adoptWasiProcessProof>>
       try {
-        adopted = isWasiProcessBatchProof(proof)
-          ? await adoptWasiProcessBatchProof(cas, readPart, d, request.inputs, proof, { ...adoptOptions, verifiedBatches: this.#verifiedBatches })
-          : await adoptWasiProcessProof(cas, readPart, d, request.inputs, proof, adoptOptions)
+        adopted = await adoptWasiProcessProof(cas, readPart, d, request.inputs, proof, { ...this.#options.processProofs, verifiedBatches: this.#verifiedBatches })
       } catch (error) {
         this.#options.onProofRejected?.(keys.drvHash, error)
         continue
@@ -1030,12 +991,11 @@ export class DerivationTable implements DeriveHost {
       }
       const store = (v: JsonValue, reads = false) => cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
       const reads = storedWasiProcV3Reads(adopted.reads as unknown as JsonValue, request.context)
-      const proofRef = isWasiProcessBatchProof(proof) ? proof.receiptRef : proof.proof.receiptRef
       return {
         profile: d.profile, request, keys, output: adopted.output,
         outputRoot: `cas:sha256-${await store(adopted.output)}`,
         readsRoot: `cas:sha256-${await store(reads, true)}`,
-        basis: 'proven', claimers: [], reads, proofRef,
+        basis: 'proven', claimers: [], reads, proofRef: proof.proof.receiptRef,
         ...(doesQueryLog(d) ? { view } : {}),
       }
     }
@@ -1058,12 +1018,12 @@ export class DerivationTable implements DeriveHost {
       signal?.throwIfAborted()
       return ran
     })
-    // What the run's machines touched: this replica holds those pages, and its claim names the node for others
+    // What the run's processes touched: this replica holds those pages, and its claim names the node for others
     let hotPagesRef: string | undefined
     if (run.workingSets !== undefined && run.workingSets.length > 0) {
       for (const set of run.workingSets) for (const root of [set.from, ...set.to]) if (root !== null) remember(this.#pagesHeld, root, true)
-      const bytes = encodeMachineHotPages(run.workingSets)
-      if (bytes !== null) hotPagesRef = casRef(await this.#options.cas.put(bytes, [], partition))
+      const bytes = encodeHotPages(run.workingSets)
+      if (bytes !== null) hotPagesRef = casRef(await this.#options.cas.put(bytes, [], partition, { soon: true }))
     }
     const answer: DerivationAnswer = { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [],
       reads: run.reads, ...(doesQueryLog(d) ? { view } : {}), ...(hotPagesRef !== undefined ? { hotPagesRef } : {}), ...(run.usage !== undefined ? { usage: run.usage } : {}) }
@@ -1075,22 +1035,23 @@ export class DerivationTable implements DeriveHost {
   /**
    * What `execute` answers, its output and reads stored. A worker leaves out of its answer the nodes
    * it holds to be in this store, and a remembered run names nodes it stored before. Another tab may
-   * have deleted them, and nobody else has them. Storing the output goes by the store's catalogue, so
-   * by then this store has seen every deletion and has another identity: the run is asked for again,
-   * under that one, and brings all of its content.
+   * have deleted them, and nobody else has them. The store's catalogue names every deletion: after one
+   * this store has another identity, so the run is asked for again, under that one, and brings all of
+   * its content. Whoever is shown the answer doesn't wait until it is stored; whatever keeps it does
+   * (`ContentAddressedStore.stored`).
    */
   async #stored<R extends { readonly output: JsonValue; readonly reads: JsonValue }>(partition: CasPartition, execute: () => Promise<R>) {
     const cas = this.#options.cas
     for (let attempt = 1; attempt <= MAX_STORE_ATTEMPTS; attempt++) {
       const store = cas.readCacheIdentity
       const run = await execute()
-      // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
+      // Each node links the content it names (checkpoints, drive pages): a claim declares the
       // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
       const outputBytes = utf8(canonicalJson(run.output))
       const readsBytes = utf8(canonicalJson(run.reads, READ_SET_LIMITS))
-      const outputRoot = casRef(await cas.put(outputBytes, contentResourceHashes([run.output]), partition))
-      const readsRoot = casRef(await cas.put(readsBytes, contentResourceHashes([run.reads]), partition))
-      if (cas.readCacheIdentity === store) return { run, outputRoot, readsRoot }
+      const outputRoot = casRef(await cas.put(outputBytes, contentResourceHashes([run.output]), partition, { soon: true }))
+      const readsRoot = casRef(await cas.put(readsBytes, contentResourceHashes([run.reads]), partition, { soon: true }))
+      if (await cas.observeSweeps() === store) return { run, outputRoot, readsRoot }
       perfCount('derivation.content-deleted')
     }
     // This device's fault, not the run's outcome: the fold waits and tries again
@@ -1124,9 +1085,8 @@ export class DerivationTable implements DeriveHost {
     const partition = this.partition
     const readPart = this.#readPartition
     const unheld = async (hashes: Iterable<string>): Promise<string[]> => {
-      const out: string[] = []
-      for (const h of new Set(hashes)) if ((await cas.get(h, readPart)) === null) out.push(h)
-      return out
+      const named = [...new Set(hashes)], held = await cas.getMany(named, readPart, { view: true })
+      return named.filter((_, i) => held[i] === null)
     }
     const program = async (): Promise<void> => {
       const progHash = parseCasRef(d.program)
@@ -1173,8 +1133,10 @@ export class DerivationTable implements DeriveHost {
       const record = (v: JsonValue | undefined): Readonly<Record<string, JsonValue>> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Readonly<Record<string, JsonValue>> : {}
       const given = record(record(request.inputs).packages)
       const refs = [...Object.values(await wasiProcV3Packages(cas, d, readPart)), ...Object.values(given)]
-      const want = await unheld(refs.filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref)).map(parseCasRef))
+      const mounted = refs.filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref)), want = await unheld(mounted.map(parseCasRef))
       if (want.length > 0) await fetch(want, { links: false })
+      // A process that goes on has read what a start reads
+      if (typeof record(record(request.inputs).quantum).checkpointRoot !== 'string') await prefetchStartFiles(cas, d.program, mounted, fetch, readPart)
     }
     // Private drive/file/checkpoint hashes live in sealed private CAS only — never ask the public host for them.
     if (partition !== 'public') {
@@ -1207,8 +1169,10 @@ export class DerivationTable implements DeriveHost {
       const inputRec = request.inputs !== null && typeof request.inputs === 'object' && !Array.isArray(request.inputs)
         ? request.inputs as Readonly<Record<string, JsonValue>> : {}
       const dirs: string[] = ['/']
-      if (typeof inputRec.cwd === 'string') {
-        const mapped = inputRec.cwd === '/mnt' ? '/' : inputRec.cwd.startsWith('/mnt/') ? inputRec.cwd.slice('/mnt'.length) : inputRec.cwd
+      // A shell goes there before anything else
+      const pwd = (inputRec.env as Readonly<Record<string, JsonValue>> | null | undefined)?.PWD
+      if (typeof pwd === 'string') {
+        const mapped = pwd === '/mnt' ? '/' : pwd.startsWith('/mnt/') ? pwd.slice('/mnt'.length) : pwd
         if (mapped.startsWith('/')) dirs.push(mapped)
       }
       await prefetchVfsDrive(cas, treeRoot, dirs, fetch, partition)
@@ -1437,7 +1401,7 @@ export class DerivationTable implements DeriveHost {
       }
     }
     // Fetch any missing reads/output JSON nodes for eligible claims in one batch (without pulling
-    // linked machine page trees) so a cold `trust` replica takes valid claims instead of re-running.
+    // linked page trees) so a cold `trust` replica takes valid claims instead of re-running.
     const partition = this.partition
     const readPart = this.#readPartition
     const sortedReads = [...byRun.keys()].sort()
@@ -1483,8 +1447,8 @@ export class DerivationTable implements DeriveHost {
     if (qualifying.length === 0) return null
     const output = await this.#readJson(qualifying[0]!.outputRoot, strict)
     if (output === undefined) return null
-    if (d.profile === MACHINE_PROFILE || (d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs))) {
-      // The machines or the process this output names resume from roots its claimers' runs touched: remember where that advice is
+    if (d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs)) {
+      // The process this output names resumes from roots its claimers' runs touched: remember where that advice is
       const taken = qualifying[0]!
       const hint = this.#options.claims?.(keys.drvHash).find(c => c.hotPages !== undefined && c.outputRoot === taken.outputRoot && c.readsRoot === taken.readsRoot)?.hotPages
       if (hint !== undefined) {
@@ -1572,20 +1536,18 @@ export class DerivationTable implements DeriveHost {
    * Anything else it reaches for ends it `content:undeclared`, which `#execute` treats as a fault of
    * the run, never as its outcome: a replica that trusted a claim would otherwise fold differently.
    */
-  #invoke(d: MachineDescriptor, method: 'derive' | 'query', state: JsonValue, payload: JsonValue, view: DeriveView | undefined, run?: DeriveScheduling,
-    onWorkingSets?: (sets: readonly MachineWorkingSet[]) => void) {
+  #invoke(d: HostDescriptor, method: 'derive' | 'query', state: JsonValue, payload: JsonValue, view: DeriveView | undefined, run?: DeriveScheduling) {
     const partition = this.#options.partition ?? 'public'
     // A host that queries the log reads it as the asking reducer does: its topics, through their programs
     const log = d.queriesLog === true ? view : undefined
     if (d.queriesLog === true && log === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
     return this.#options.sandbox.invoke({
-      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports, ...(log === undefined ? [] : [log.imports as JsonValue])]) },
+      contentReads: { declared: contentResourceHashes([state, payload, d.host.module, d.host.imports, ...(log === undefined ? [] : [log.imports as JsonValue])]) },
       imports: { ...log?.imports, ...d.host.imports, [HOST_SPECIFIER]: d.host.module },
       ...(log?.topicBindings === undefined ? {} : { topicBindings: log.topicBindings }),
       builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
-      // The host imports `chronolog:machine` whatever it is asked; only `derive` opens a machine
-      machine: { emulators: [CAS_REF.exec(d.emulator)![1]!], maxRamBytes: d.maxRamBytes },
       moduleSpecifier: HOST_SPECIFIER,
+      interpreter: d.host.interpreter,
       exportName: 'default',
       method,
       logId: this.#options.logId ?? null,
@@ -1595,17 +1557,16 @@ export class DerivationTable implements DeriveHost {
       cas: this.#options.cas,
       casPartition: partition,
       readOnly: method === 'query',
-      maxMemoryBytes: 256 * 1024 * 1024,
+      maxMemoryBytes: HOST_MAX_MEMORY_BYTES,
       maxFuel: d.maxFuel,
       reportUsage: true,
-      // A machine run is long work, unless the call that asked waits on it
+      // A host's run is long work, unless the call that asked waits on it
       ...scheduled(run, method === 'derive' ? 'long' : undefined),
-      ...(onWorkingSets !== undefined ? { onMachineWorkingSets: onWorkingSets } : {}),
     })
   }
 
   /**
-   * Before a machine run, or a quantum of a resident Wasm process, here: fetch the memory pages it is
+   * Before a quantum of a resident Wasm process, here: fetch the memory pages it is
    * likely to touch, one request per tree level (docs/LAZY_MEMORY.md, D), so it does not stop for
    * each page it lacks. The advice is what a run touched at a root this request resumes from: a
    * claim of this very run, or the claim of the answer whose output named the root. Best effort and
@@ -1630,8 +1591,7 @@ export class DerivationTable implements DeriveHost {
       const h = CAS_REF.exec(r)?.[1]
       return h !== undefined && !this.#hintsRead.has(h) ? [h] : []
     }).slice(0, HOT_PAGES_NODES_PER_RUN)
-    const absent: string[] = []
-    for (const h of unread) if (await this.#options.cas.get(h, partition) === null) absent.push(h)
+    const here = await this.#options.cas.getMany(unread, partition, { view: true }), absent = unread.filter((_, i) => here[i] === null)
     if (absent.length > 0) await fetch(absent).catch(() => {})
     for (const h of unread) {
       remember(this.#hintsRead, h, true)
@@ -1650,8 +1610,8 @@ export class DerivationTable implements DeriveHost {
   }
 
   /** The working sets of a hot-pages node, by each root they leave or reach; the sets. */
-  #rememberHotPages(bytes: Uint8Array): ReturnType<typeof parseMachineHotPages> {
-    const sets = parseMachineHotPages(bytes)
+  #rememberHotPages(bytes: Uint8Array): ReturnType<typeof parseHotPages> {
+    const sets = parseHotPages(bytes)
     for (const set of sets ?? []) {
       for (const root of [set.from, ...set.to]) if (root !== null && !this.#hotPages.has(root)) remember(this.#hotPages, root, set.pages)
     }
@@ -1660,7 +1620,7 @@ export class DerivationTable implements DeriveHost {
 
   /**
    * Prefetch, through `fetch`, the pages a claimed answer's advice (`hotPages`, as `onResumeAdvice`
-   * named it) records under each root its machine or process resumes from next, one request per
+   * named it) records under each root its process resumes from next, one request per
    * tree level (idle prefetch, docs/LAZY_MEMORY.md#idle-prefetch). A root is held, and never
    * fetched again, only once all its pages came: a prefetch stopped part way runs again. Throws
    * what `fetch` throws.
@@ -1751,6 +1711,7 @@ export class DerivationTable implements DeriveHost {
         ...(view.topicBindings !== undefined ? { topicBindings: view.topicBindings } : {}),
         builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
         moduleSpecifier: binding.module,
+        ...(binding.interpreter === undefined ? {} : { interpreter: binding.interpreter }),
         ...(binding.closedImports === true ? { closedImports: true } : {}),
         exportName: binding.export ?? 'default',
         method: 'query',
@@ -1822,19 +1783,16 @@ export class DerivationTable implements DeriveHost {
   /**
    * A WASI run, where the sandbox's host runs reducer calls (`ReducerSandbox.runJob`: a reducer
    * worker, so a long run never stalls this thread), else here. `runDerivationJob` runs it either way.
-   * A worker runs it with the session's live worker-safe jets (docs/KERNEL_WORKER.md "Jets on
-   * workers"). A run whose jet a worker cannot run stays here: a worker running the canonical engine
-   * would make it many times slower.
    */
   async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
-    const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry; readonly jetRunsOnWorkers?: (jet: ChronologJet) => boolean }
+    const sandbox = this.#options.sandbox
     // Builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
       ...(this.#options.builds === undefined ? {} : { programBuilds: this.#ahead.forRun(this.#runBuilds(this.#options.builds)) }),
       ...(this.#options.fetchMissing === undefined ? {} : { fetchMissing: this.#options.fetchMissing }) }
-    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)
+    if (sandbox.runJob !== undefined) return sandbox.runJob(job, env)
     return runDerivationJob(job, {
-      ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),
+      ...env,
       // A lazy resume brings the pages it misses without ending the run (public checkpoints only)
       ...(this.partition === 'public' && this.#options.fetchClaimNodes !== undefined ? { fetchNodes: this.#options.fetchClaimNodes } : {}),
     })
@@ -1843,13 +1801,13 @@ export class DerivationTable implements DeriveHost {
   /**
    * Run it: the descriptor's host `derive`, which answers `{ output, reads }`. A run that fails in
    * the guest is an output too (it fails for everyone who reads the same). A one-shot WASI run
-   * names what it had read by then; a machine host that fails names nothing, so its read set is the
+   * names what it had read by then; a host that fails names nothing, so its read set is the
    * whole context.
    */
-  async #execute(d: DerivationDescriptor, request: DeriveRequest, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[]; libraries?: readonly string[]; usage?: UsageVector }> {
+  async #execute(d: DerivationDescriptor, request: DeriveRequest, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly WorkingSet[]; libraries?: readonly string[]; usage?: UsageVector }> {
     this.#options.onRun?.(d.profile)
+    const began = performance.now()
     if (d.profile === WASI_PROC_V3_PROFILE) {
-      const sb = this.#options.sandbox as { readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel, run) : undefined
       const resume = await this.#quantumMemories(request.inputs)
@@ -1860,14 +1818,12 @@ export class DerivationTable implements DeriveHost {
       const res = lane !== undefined ? await lane.run({
         cas: this.#options.cas, descriptor: d, inputs: request.inputs, context: request.context,
         partition: this.#options.partition ?? 'public', drvHash: keys.drvHash, ...(this.#memoScope !== undefined ? { memoScope: this.#memoScope } : {}), ...(queryTopic !== undefined ? { queryTopic } : {}),
-        ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
       }, signal!) : await this.#runJob({
         kind: 'wasi-proc-v3',
         descriptor: d,
         inputs: request.inputs,
         context: request.context,
         partition: this.#options.partition ?? 'public',
-        ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         drvHash: keys.drvHash,
         ...(this.#memoScope !== undefined ? { memoScope: this.#memoScope } : {}),
       }, queryTopic, run)
@@ -1876,7 +1832,7 @@ export class DerivationTable implements DeriveHost {
         : res.reads!
       const usage = (res.output as { usage?: UsageVector } | null)?.usage
       const used = usage !== undefined && typeof usage === 'object' ? { usage } : {}
-      if (used.usage !== undefined) this.#options.onUsage?.(used.usage)
+      if (used.usage !== undefined) this.#options.onUsage?.(used.usage, performance.now() - began)
       // A resident process's step whose output is past the limits is refused, as a one-shot run is
       if (!fitsWasiProcV3Output(res.output)) return { ...used, output: { rejected: 'wasi:output_too_large' }, reads: storedWasiProcV3Reads(reads as JsonValue, request.context) }
       // A resident process that resumed with no advice: the rest of its image may come while idle
@@ -1889,16 +1845,14 @@ export class DerivationTable implements DeriveHost {
       return { ...used, output: res.output, reads: storedWasiProcV3Reads(reads as JsonValue, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}),
         ...('libraries' in res && res.libraries !== undefined ? { libraries: res.libraries } : {}) }
     }
-    await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))
-    let workingSets: readonly MachineWorkingSet[] = []
-    const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view, run, sets => { workingSets = sets })
-    if (res.usage !== undefined) this.#options.onUsage?.(res.usage)
+    const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context }, view, run)
+    if (res.usage !== undefined) this.#options.onUsage?.(res.usage, performance.now() - began)
     if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {
       // Not the run's outcome but this device's: the fold waits and tries again
       throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVATION_RUN_FAILED:${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}` })
     }
     const v = res.ok ? res.value as { output?: JsonValue; reads?: JsonValue } | null : null
-    if (v !== null && typeof v === 'object' && 'output' in v && v.output !== undefined && v.reads !== undefined) return { output: v.output, reads: v.reads, workingSets, ...(res.usage === undefined ? {} : { usage: res.usage }) }
+    if (v !== null && typeof v === 'object' && 'output' in v && v.output !== undefined && v.reads !== undefined) return { output: v.output, reads: v.reads, ...(res.usage === undefined ? {} : { usage: res.usage }) }
     return { output: { rejected: res.ok ? 'derive:invalid_output' : res.code }, reads: { context: request.context } }
   }
 }
@@ -1912,10 +1866,7 @@ function scheduled(run: DeriveScheduling | undefined, fallback?: ComputePriority
 /** The execution claims seen in a log, by derivation: feed it every fact before the fold reaches it. */
 export class DerivationClaimIndex {
   readonly #byDrv = new Map<string, DerivationClaim[]>()
-  readonly #proofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessProofOrBatch }[]>()
-  readonly #vkWords: { readonly label: string; readonly entryId: string; readonly word: WasiSp1VkWord }[] = []
-  readonly #compileProofs: { readonly label: string; readonly proof: WasiSp1CompileProof }[] = []
-  readonly #chainProofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessChainProof }[]>()
+  readonly #proofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessProof }[]>()
   readonly #seen = new Set<string>()
 
   /** `label`: who may read the entry's domain. */
@@ -1928,83 +1879,21 @@ export class DerivationClaimIndex {
         readonly hotPages?: unknown
         readonly sealed?: unknown
         readonly proof?: unknown
-        readonly batchProof?: unknown
-        readonly drvHashes?: unknown
-        readonly processProof?: unknown
-        readonly compileProof?: unknown
-        readonly chainProof?: unknown
       } | null
 
-      // A word on an SP1 build
-      if (c.kind === 'build' && c.runtime === WASI_SP1_VK_FORMAT) {
-        const key = `vk:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`, word = wasiSp1VkWord(c)
-        if (word !== null && !this.#seen.has(key)) {
-          this.#seen.add(key)
-          this.#vkWords.push({ label, entryId: c.entryId, word })
-        }
-        continue
-      }
-
-      // On-log proof-carrying Mode B compile proof (`chronolog-wasi-sp1-compile-proof/v1`) note.
-      if (c.kind === 'build' && c.runtime === WASI_SP1_COMPILE_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
-        ctx.compileProof !== null && typeof ctx.compileProof === 'object') {
-        const key = `compile:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
-        if (!this.#seen.has(key)) {
-          this.#seen.add(key)
-          this.#compileProofs.push({ label, proof: ctx.compileProof as WasiSp1CompileProof })
-        }
-        continue
-      }
-
-      // On-log single process proof (`chronolog-wasi-process-proof/v2`) note.
       if (c.kind === 'execution' && c.runtime === WASI_PROCESS_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
         ctx.proof !== null && typeof ctx.proof === 'object') {
         const key = `proof:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
         if (!this.#seen.has(key)) {
           this.#seen.add(key)
-          this.#pushProof(drvHash, label, ctx.proof as WasiProcessProof)
-        }
-        continue
-      }
-
-      // On-log recursive N-to-1 batch process proof (`chronolog-wasi-process-batch-proof/v1`) note.
-      if (c.kind === 'execution' && c.runtime === WASI_PROCESS_BATCH_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
-        ctx.batchProof !== null && typeof ctx.batchProof === 'object') {
-        const hashes = Array.isArray(ctx.drvHashes)
-          ? ctx.drvHashes.filter((h): h is string => typeof h === 'string').map(h => CAS_REF.exec(h)?.[1] ?? h)
-          : [drvHash]
-        const targets = hashes.length > 0 ? hashes : [drvHash]
-        for (const target of targets) {
-          const key = `batch:${label}:${c.entryId}:${target}:${c.outputRoot}`
-          if (!this.#seen.has(key)) {
-            this.#seen.add(key)
-            this.#pushProof(target, label, ctx.batchProof as WasiProcessBatchProof)
-          }
-        }
-        continue
-      }
-
-      // On-log recursive multi-quantum chain proof (`chronolog-wasi-process-chain-proof/v1`) note.
-      if (c.kind === 'execution' && c.runtime === WASI_PROCESS_CHAIN_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
-        ctx.chainProof !== null && typeof ctx.chainProof === 'object') {
-        const key = `chain:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
-        if (!this.#seen.has(key)) {
-          this.#seen.add(key)
-          let list = this.#chainProofsByDrv.get(drvHash)
-          if (list === undefined) this.#chainProofsByDrv.set(drvHash, list = [])
-          list.push({ label, proof: ctx.chainProof as WasiProcessChainProof })
+          let list = this.#proofsByDrv.get(drvHash)
+          if (list === undefined) this.#proofsByDrv.set(drvHash, list = [])
+          list.push({ label, proof: ctx.proof as WasiProcessProof })
         }
         continue
       }
 
       if (c.kind !== 'execution') continue
-      if (ctx !== null && typeof ctx === 'object' && ctx.processProof !== null && typeof ctx.processProof === 'object') {
-        const pKey = `inline-proof:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
-        if (!this.#seen.has(pKey)) {
-          this.#seen.add(pKey)
-          this.#pushProof(drvHash, label, ctx.processProof as WasiProcessProofOrBatch)
-        }
-      }
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
       const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
       const sealed = label !== 'public' && ctx !== null && typeof ctx === 'object' ? sealedClaim(ctx.sealed) : undefined
@@ -2019,40 +1908,15 @@ export class DerivationClaimIndex {
     }
   }
 
-  #pushProof(drvHash: string, label: string, proof: WasiProcessProofOrBatch): void {
-    let list = this.#proofsByDrv.get(drvHash)
-    if (list === undefined) this.#proofsByDrv.set(drvHash, list = [])
-    list.push({ label, proof })
-  }
-
   claims(drvHash: string, label?: string): readonly DerivationClaim[] {
     const list = this.#byDrv.get(drvHash)
     if (list === undefined) return []
     return label === undefined ? list : list.filter(c => c.label === label)
   }
 
-  /** Process proofs (single or recursive batch) indexed for `drvHash` within `label` (or public). */
-  proofs(drvHash: string, label?: string): readonly WasiProcessProofOrBatch[] {
+  /** Process proofs indexed for `drvHash` within `label` (or public). */
+  proofs(drvHash: string, label?: string): readonly WasiProcessProof[] {
     const list = this.#proofsByDrv.get(drvHash)
-    if (list === undefined) return []
-    return (label === undefined ? list : list.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
-  }
-
-  /** What was said of SP1 builds in entries that `label` may read. `filter`: whose word counts. */
-  vkWords(label?: string, filter?: (meta: { readonly signerHex: string; readonly factId: string }) => boolean): readonly WasiSp1VkWord[] {
-    return this.#vkWords
-      .filter(v => (label === undefined || v.label === label || v.label === 'public') && filter?.({ signerHex: v.word.signerHex, factId: v.entryId }) !== false)
-      .map(v => v.word)
-  }
-
-  /** Proof-carrying Mode B compile proofs indexed within `label` (or public). */
-  compileProofs(label?: string): readonly WasiSp1CompileProof[] {
-    return (label === undefined ? this.#compileProofs : this.#compileProofs.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
-  }
-
-  /** Recursive multi-quantum chain proofs indexed for `drvHash` within `label` (or public). */
-  chainProofs(drvHash: string, label?: string): readonly WasiProcessChainProof[] {
-    const list = this.#chainProofsByDrv.get(drvHash)
     if (list === undefined) return []
     return (label === undefined ? list : list.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
   }

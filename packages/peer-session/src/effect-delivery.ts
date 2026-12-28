@@ -5,7 +5,7 @@ import {
   effectPayloadDigest, effectReleaseKey, effectReleaseId, normalizeEffectOwner, normalizeEffectReleaseRecord,
   type EffectOwner, type EffectReleaseRecord,
 } from '../../protocol/src/effect-values.js'
-import { createSessionEffects, isVerifiedEffectRelease, type LogSessionEffects, type VerifiedEffectRelease } from './effect-release.js'
+import { createSessionEffects, isVerifiedEffectRelease, type VerifiedEffectRelease } from './effect-release.js'
 import type { LogApplicationSession } from './log-application.js'
 import { awaitOwnedTask } from './lifetime.js'
 
@@ -345,9 +345,8 @@ export interface LogEffectDeliveryPass {
  * crash at any point resumes without skipping one, and the supervisor's record and the sink's
  * idempotency key keep a resumed or repeated pass from dispatching an effect twice.
  */
-export async function deliverLogEffects(options: {
-  readonly effects: LogSessionEffects
-  readonly store: BytesStore
+export async function deliverLogEffects(session: LogApplicationSession, store: BytesStore, options: {
+  readonly topic?: string
   readonly sink: EffectSink
   readonly signal?: AbortSignal
   readonly maxEffects?: number
@@ -356,7 +355,7 @@ export async function deliverLogEffects(options: {
 }): Promise<LogEffectDeliveryPass> {
   const max = options.maxEffects ?? 256
   if (!Number.isSafeInteger(max) || max < 1 || max > 4096) throw new EffectReleaseError('EFFECT_RECONCILE_LIMIT')
-  const { effects, store, sink, signal } = options
+  const { topic, sink, signal } = options, effects = createSessionEffects(session, topic === undefined ? {} : { topic })
   const supervisor = createEffectDeliverySupervisor({ store, owner: effects.owner, sink,
     ...(options.now !== undefined ? { now: options.now } : {}),
     ...(options.dispatchTimeoutMs !== undefined ? { dispatchTimeoutMs: options.dispatchTimeoutMs } : {}) })

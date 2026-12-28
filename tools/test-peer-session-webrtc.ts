@@ -6,9 +6,8 @@ import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { createRequire } from 'node:module'
 import { ownedTempDir } from './lib/owned-temp.ts'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import {
@@ -41,9 +40,7 @@ const forbidden = Object.values(bundle.metafile.outputs).flatMap(value => Object
   .filter(([name, contribution]) => contribution.bytesInOutput > 0 && /(?:werift|transport-webrtc\/src\/native|materializer-doltlite|agent-service|transport-tendriller|runtime-workerd)/u.test(name))
   .map(([name]) => name))
 assert.deepEqual(forbidden, [], 'The Worker data plane must not import native SQL or hosted application paths')
-const materializer = createRequire(join(workspace, 'packages/materializer/package.json'))
-const quickjs = dirname(materializer.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'))
-await copyFile(join(quickjs, 'dist/emscripten-module.wasm'), join(output, 'quickjs.wasm'))
+await copyFile(join(workspace, 'packages/materializer/wasm/quickjs.wasm'), join(output, 'quickjs.wasm'))
 await copyFile(join(workspace, 'packages/sqlite-cas/wasm/sqlite-cas.wasm'), join(output, 'sqlite-cas.wasm'))
 const files = await Promise.all(['authored-rtc-page.js', 'authored-rtc-worker.js', 'quickjs.wasm', 'sqlite-cas.wasm'].map(async file => {
   const bytes = await readFile(join(output, file)); return { file, bytes: bytes.length, sha256: digest(bytes) }

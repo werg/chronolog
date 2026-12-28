@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent } from './content-fetch.js'
 import { verifierProgramsSettled } from './finality-runtime.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 // As in a browser: no native SHA-256, so a batch of nodes is hashed by WebCrypto
 vi.mock('../../canonical/src/sync-hash.js', async importOriginal => ({

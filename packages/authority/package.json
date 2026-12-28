@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/authority",
-  "version": "0.9.0",
+  "version": "0.12.0",
   "private": true,
   "type": "module",
   "sideEffects": false,
@@ -9,14 +9,13 @@
     "./codec": "./src/codec.ts",
     "./definition": "./src/definition.ts",
     "./model": "./src/model.ts",
-    "./rules": "./src/rules.ts",
-    "./evaluator": "./src/evaluator.ts",
+    "./rights": "./src/rights.ts",
+    "./rights.wasm": "./wasm/rights.wasm",
     "./seats": "./src/seats.ts",
     "./signers": "./src/signers.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
-    "@chronolog/datalog": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*"
   }

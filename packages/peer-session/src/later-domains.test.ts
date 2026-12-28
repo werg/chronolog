@@ -8,7 +8,8 @@ import { give } from './entries.fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
-import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import type { TopicOptions } from './log-session-types.js'
 
 /** Domains that begin after the log did (docs/ONE_TREE.md, "Domains that begin later"), at devices that hear of it at different times. */
@@ -27,7 +28,7 @@ async function log() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false }), notary = notaryPolicy(host.info().voterId, { quietMs: 100, intervalMs: 0 })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notary, settings: { '/': { readers: 'public' } } })
   const device = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore(), online = true) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host, store, now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 }, deferInitialSync: true })
+    const app = await LogApplicationSession.open({ genesis, identity, host, store, now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
     open.push(app)
     app.setOnline(online)
     if (online) await app.sync()

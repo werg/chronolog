@@ -9,7 +9,7 @@
 //!   main instance's linear memory, `__indirect_function_table`, and `__chronolog_{fuel,depth,grow_refused}`
 //!   globals, with exact VFS read recording and fuel parity.
 
-use crate::meter::{dl_function_arity, encode_u32, Reader, Rejected};
+use crate::meter::{dl_function_arity, encode_u32, LinkingMode, Reader, Rejected};
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -21,8 +21,7 @@ pub const RTLD_NOLOAD: u32 = 4;
 pub const RTLD_LOCAL: u32 = 8;
 pub const RTLD_GLOBAL: u32 = 256;
 pub const RTLD_NODELETE: u32 = 4096;
-#[cfg(feature = "reference")]
-const RTLD_KNOWN: u32 = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL | RTLD_GLOBAL | RTLD_NODELETE;
+pub const RTLD_KNOWN: u32 = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL | RTLD_GLOBAL | RTLD_NODELETE;
 
 pub const MAIN_HANDLE: u32 = 1;
 pub const HOST_PROVIDER: i32 = -2;
@@ -32,10 +31,8 @@ pub const MAX_ALIGN_LOG2: u32 = 16;
 pub const MAX_DYNAMIC_TABLE_SLOTS: u32 = 1 << 20;
 pub const MAX_LOADED_MODULES: usize = 1024;
 pub const MAX_MODULE_SIZE: u64 = 1_073_741_824;
-#[cfg(feature = "reference")]
-const ERROR_BUFFER_BYTES: u32 = 256;
-#[cfg(feature = "reference")]
-const NO_COUNT: u8 = 255;
+pub const ERROR_BUFFER_BYTES: u32 = 256;
+pub const NO_COUNT: u8 = 255;
 
 pub const APPLY_GLOBAL_RELOCS: &str = "__wasm_apply_global_relocs";
 pub const WASM_EXCEPTION_GLOBAL: &str = "__chronolog_exn";
@@ -129,14 +126,15 @@ pub fn normal_path(path: &str) -> Option<String> {
     Some(out)
 }
 
-struct Section<'a> {
-    id: u8,
-    body: &'a [u8],
+pub struct Section<'a> {
+    pub id: u8,
+    pub body: &'a [u8],
     start: usize,
     end: usize,
 }
 
-fn read_sections(bytes: &[u8]) -> Result<Vec<Section<'_>>, String> {
+/// The sections of a module, in their order.
+pub fn read_sections(bytes: &[u8]) -> Result<Vec<Section<'_>>, String> {
     if bytes.len() < 8 || &bytes[0..8] != b"\0asm\x01\0\0\0" {
         return Err("not a WebAssembly module".into());
     }
@@ -647,372 +645,34 @@ pub fn side_segments_fit(prepared: &[u8], table_len: u64, global_vals: &[Option<
     true
 }
 
-/// Lower a plain (exception-free) `dylink.0` side module identically to
-/// `lowerWasmExceptions(prepared, 'side')` in `packages/materializer/src/wasm-exception-lowering.ts`:
-/// imports `(import "env" "__chronolog_exn" (global (mut i64)))` after the last global import,
-/// shifts defined globals up by 1, appends 1 `i64` scratch local per function, and inserts
-/// `global.get $__chronolog_exn; i64.const 0; i64.ne; br_if $escape` after calls that may throw
-/// (`env.*` imports, `call_indirect`, and transitive callers).
-pub fn lower_side_exceptions(prepared: &[u8]) -> Result<Vec<u8>, String> {
-    let all = read_sections(prepared)?;
-    let mut types: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut func_types: Vec<u32> = Vec::new();
-    let mut imported_funcs: u32 = 0;
-    let mut imported_globals: u32 = 0;
-    let mut last_global_import: i32 = -1;
-    let mut env_functions: BTreeSet<u32> = BTreeSet::new();
-    let mut bodies: Vec<&[u8]> = Vec::new();
+/// Why a library is not loaded.
+#[derive(Debug)]
+pub enum Unloadable {
+    /// The runtime refuses it for this: `dlopen` answers 0, and `dlerror` says `<path>: refused (<this>)`.
+    Refused(String),
+    /// The runtime may load it, or refuse it in other words: the run has no proof.
+    Unlike(String),
+}
 
-    for s in &all {
-        let mut r = Reader::new(s.body);
-        match s.id {
-            1 => {
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                for _ in 0..n {
-                    if r.byte().map_err(|_| String::from("malformed module"))? != 0x60 {
-                        return Err("exception_type_form".into());
-                    }
-                    let params = r.vector().map_err(|_| String::from("malformed module"))?.to_vec();
-                    let results = r.vector().map_err(|_| String::from("malformed module"))?.to_vec();
-                    types.push((params, results));
-                }
-            }
-            2 => {
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                for i in 0..n {
-                    let module = r.name().map_err(|_| String::from("malformed module"))?;
-                    let name = r.name().map_err(|_| String::from("malformed module"))?;
-                    let kind = r.byte().map_err(|_| String::from("malformed module"))?;
-                    match kind {
-                        0 => {
-                            if module == "env" {
-                                env_functions.insert(imported_funcs);
-                            }
-                            func_types.push(r.u32().map_err(|_| String::from("malformed module"))?);
-                            imported_funcs += 1;
-                        }
-                        1 => {
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            let flags = r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                            if flags & 1 != 0 {
-                                r.u32().map_err(|_| String::from("malformed module"))?;
-                            }
-                        }
-                        2 => {
-                            let flags = r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                            if flags & 1 != 0 {
-                                r.u32().map_err(|_| String::from("malformed module"))?;
-                            }
-                        }
-                        3 => {
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            if module == "env" && name == WASM_EXCEPTION_GLOBAL {
-                                return Err("exception_global_import".into());
-                            }
-                            imported_globals += 1;
-                            last_global_import = i as i32;
-                        }
-                        _ => return Err("exception_tag_import".into()),
-                    }
-                }
-            }
-            3 => {
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                for _ in 0..n {
-                    func_types.push(r.u32().map_err(|_| String::from("malformed module"))?);
-                }
-            }
-            10 => {
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                for _ in 0..n {
-                    let size = r.u32().map_err(|_| String::from("malformed module"))? as usize;
-                    let start = r.pos;
-                    r.skip(size).map_err(|_| String::from("malformed module"))?;
-                    bodies.push(&s.body[start..r.pos]);
-                }
-            }
-            13 => return Err("exception_tag_defined".into()),
-            _ => {}
-        }
-    }
-
-    // Scan bodies to build `may_throw` fixpoint (`env` function imports, `call_indirect`, and callers).
-    let total_funcs = func_types.len();
-    let mut callers: Vec<Vec<u32>> = alloc::vec![Vec::new(); total_funcs];
-    let mut may_throw: BTreeSet<u32> = BTreeSet::new();
-    let mut pending: Vec<u32> = Vec::new();
-    for (i, body) in bodies.iter().enumerate() {
-        let f = imported_funcs + i as u32;
-        let mut r = Reader::new(body);
-        let groups = r.u32().map_err(|_| String::from("malformed module"))?;
-        for _ in 0..groups {
-            r.u32().map_err(|_| String::from("malformed module"))?;
-            r.byte().map_err(|_| String::from("malformed module"))?;
-        }
-        let mut throws = false;
-        while !r.done() {
-            let op = r.byte().map_err(|_| String::from("malformed module"))?;
-            match op {
-                0x10 => {
-                    let callee = r.u32().map_err(|_| String::from("malformed module"))?;
-                    if (callee as usize) < callers.len() && callers[callee as usize].last() != Some(&f) {
-                        callers[callee as usize].push(f);
-                    }
-                    if env_functions.contains(&callee) {
-                        throws = true;
-                    }
-                }
-                0x11 => {
-                    r.u32().map_err(|_| String::from("malformed module"))?;
-                    r.u32().map_err(|_| String::from("malformed module"))?;
-                    throws = true;
-                }
-                _ => {
-                    crate::meter::skip_immediates(&mut r, op).map_err(|Rejected(why)| why)?;
-                }
-            }
-        }
-        if throws {
-            may_throw.insert(f);
-            pending.push(f);
-        }
-    }
-    while let Some(f) = pending.pop() {
-        for &caller in &callers[f as usize] {
-            if may_throw.insert(caller) {
-                pending.push(caller);
-            }
-        }
-    }
-
-    let exn_global = imported_globals;
-    let mut exn_import = Vec::new();
-    exn_import.push(3);
-    exn_import.extend_from_slice(b"env");
-    encode_u32(&mut exn_import, WASM_EXCEPTION_GLOBAL.len() as u32);
-    exn_import.extend_from_slice(WASM_EXCEPTION_GLOBAL.as_bytes());
-    exn_import.extend_from_slice(&[3, 0x7e, 0x01]);
-
-    let mut exn_global_leb = Vec::new();
-    encode_u32(&mut exn_global_leb, exn_global);
-
-    let emit_zeros = |out: &mut Vec<u8>, results: &[u8]| {
-        for &t in results {
-            match t {
-                0x7f => out.extend_from_slice(&[0x41, 0x00]),
-                0x7e => out.extend_from_slice(&[0x42, 0x00]),
-                0x7d => out.extend_from_slice(&[0x43, 0, 0, 0, 0]),
-                0x7c => out.extend_from_slice(&[0x44, 0, 0, 0, 0, 0, 0, 0, 0]),
-                0x7b => {
-                    out.extend_from_slice(&[0xfd, 0x0c]);
-                    out.extend_from_slice(&[0u8; 16]);
-                }
-                _ => out.extend_from_slice(&[0xd0, t]),
-            }
-        }
-    };
-
-    let mut out = Vec::with_capacity(prepared.len() + 256);
-    out.extend_from_slice(&prepared[0..8]);
-    let mut emitted_imports = false;
-
-    for s in &all {
-        if !emitted_imports && s.id > 2 {
-            let mut body = alloc::vec![1u8];
-            body.extend_from_slice(&exn_import);
-            out.push(2);
-            encode_u32(&mut out, body.len() as u32);
-            out.extend_from_slice(&body);
-            emitted_imports = true;
-        }
-        match s.id {
-            2 => {
-                let mut r = Reader::new(s.body);
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                let mut body = Vec::with_capacity(s.body.len() + exn_import.len() + 4);
-                encode_u32(&mut body, n + 1);
-                for i in 0..n {
-                    let start = r.pos;
-                    r.name().map_err(|_| String::from("malformed module"))?;
-                    r.name().map_err(|_| String::from("malformed module"))?;
-                    let kind = r.byte().map_err(|_| String::from("malformed module"))?;
-                    match kind {
-                        0 => {
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                        }
-                        1 => {
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            let flags = r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                            if flags & 1 != 0 {
-                                r.u32().map_err(|_| String::from("malformed module"))?;
-                            }
-                        }
-                        2 => {
-                            let flags = r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                            if flags & 1 != 0 {
-                                r.u32().map_err(|_| String::from("malformed module"))?;
-                            }
-                        }
-                        3 => {
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                        }
-                        _ => return Err("exception_tag_import".into()),
-                    }
-                    body.extend_from_slice(&s.body[start..r.pos]);
-                    if kind == 3 && i as i32 == last_global_import {
-                        body.extend_from_slice(&exn_import);
-                    }
-                }
-                if imported_globals == 0 {
-                    body.extend_from_slice(&exn_import);
-                }
-                out.push(2);
-                encode_u32(&mut out, body.len() as u32);
-                out.extend_from_slice(&body);
-                emitted_imports = true;
-            }
-            7 => {
-                let mut r = Reader::new(s.body);
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                let mut body = Vec::with_capacity(s.body.len() + 8);
-                encode_u32(&mut body, n);
-                for _ in 0..n {
-                    let name_start = r.pos;
-                    r.name().map_err(|_| String::from("malformed module"))?;
-                    let name_end = r.pos;
-                    let kind = r.byte().map_err(|_| String::from("malformed module"))?;
-                    let index = r.u32().map_err(|_| String::from("malformed module"))?;
-                    let target = if kind == 3 && index >= imported_globals { index + 1 } else { index };
-                    body.extend_from_slice(&s.body[name_start..name_end]);
-                    body.push(kind);
-                    encode_u32(&mut body, target);
-                }
-                out.push(7);
-                encode_u32(&mut out, body.len() as u32);
-                out.extend_from_slice(&body);
-            }
-            10 => {
-                let mut content = Vec::with_capacity(s.body.len() * 2);
-                encode_u32(&mut content, bodies.len() as u32);
-                for (i, body) in bodies.iter().enumerate() {
-                    let ty = &types[func_types[imported_funcs as usize + i] as usize];
-                    let escapes = ty.1.len() <= 1;
-                    let mut r = Reader::new(body);
-                    let groups = r.u32().map_err(|_| String::from("malformed module"))?;
-                    let mut locals = Vec::new();
-                    encode_u32(&mut locals, groups + 1);
-                    for _ in 0..groups {
-                        let cnt = r.u32().map_err(|_| String::from("malformed module"))?;
-                        let val_ty = r.byte().map_err(|_| String::from("malformed module"))?;
-                        encode_u32(&mut locals, cnt);
-                        locals.push(val_ty);
-                    }
-                    locals.extend_from_slice(&[1, 0x7e]); // 1 i64 scratch local (matching lowerBody)
-
-                    let mut code_out = Vec::with_capacity(body.len() + 32);
-                    let mut depth: u32 = 1;
-                    let mut escaped = false;
-                    while !r.done() {
-                        let start = r.pos;
-                        let op = r.byte().map_err(|_| String::from("malformed module"))?;
-                        match op {
-                            0x02..=0x04 => {
-                                crate::meter::skip_immediates(&mut r, op).map_err(|Rejected(why)| why)?;
-                                code_out.extend_from_slice(&body[start..r.pos]);
-                                depth += 1;
-                            }
-                            0x0b => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    if escaped {
-                                        code_out.extend_from_slice(&[0x0b, 0x0f, 0x0b]);
-                                        emit_zeros(&mut code_out, &ty.1);
-                                    }
-                                    code_out.push(0x0b);
-                                } else {
-                                    code_out.push(0x0b);
-                                }
-                            }
-                            0x10 => {
-                                let callee = r.u32().map_err(|_| String::from("malformed module"))?;
-                                code_out.extend_from_slice(&body[start..r.pos]);
-                                if may_throw.contains(&callee) || env_functions.contains(&callee) {
-                                    code_out.push(0x23);
-                                    code_out.extend_from_slice(&exn_global_leb);
-                                    code_out.extend_from_slice(&[0x42, 0x00, 0x52]);
-                                    if escapes {
-                                        escaped = true;
-                                        code_out.push(0x0d);
-                                        encode_u32(&mut code_out, depth);
-                                    } else {
-                                        code_out.extend_from_slice(&[0x04, 0x40]);
-                                        emit_zeros(&mut code_out, &ty.1);
-                                        code_out.extend_from_slice(&[0x0f, 0x0b]);
-                                    }
-                                }
-                            }
-                            0x11 => {
-                                crate::meter::skip_immediates(&mut r, op).map_err(|Rejected(why)| why)?;
-                                code_out.extend_from_slice(&body[start..r.pos]);
-                                code_out.push(0x23);
-                                code_out.extend_from_slice(&exn_global_leb);
-                                code_out.extend_from_slice(&[0x42, 0x00, 0x52]);
-                                if escapes {
-                                    escaped = true;
-                                    code_out.push(0x0d);
-                                    encode_u32(&mut code_out, depth);
-                                } else {
-                                    code_out.extend_from_slice(&[0x04, 0x40]);
-                                    emit_zeros(&mut code_out, &ty.1);
-                                    code_out.extend_from_slice(&[0x0f, 0x0b]);
-                                }
-                            }
-                            0x23 | 0x24 => {
-                                let idx = r.u32().map_err(|_| String::from("malformed module"))?;
-                                code_out.push(op);
-                                encode_u32(&mut code_out, if idx >= imported_globals { idx + 1 } else { idx });
-                            }
-                            _ => {
-                                crate::meter::skip_immediates(&mut r, op).map_err(|Rejected(why)| why)?;
-                                code_out.extend_from_slice(&body[start..r.pos]);
-                            }
-                        }
-                    }
-                    let mut fn_bytes = Vec::with_capacity(locals.len() + code_out.len() + 4);
-                    fn_bytes.extend_from_slice(&locals);
-                    if escaped {
-                        let res_bt = ty.1.first().copied().unwrap_or(0x40);
-                        fn_bytes.extend_from_slice(&[0x02, 0x40, 0x02, res_bt]);
-                    }
-                    fn_bytes.extend_from_slice(&code_out);
-                    encode_u32(&mut content, fn_bytes.len() as u32);
-                    content.extend_from_slice(&fn_bytes);
-                }
-                out.push(10);
-                encode_u32(&mut out, content.len() as u32);
-                out.extend_from_slice(&content);
-            }
-            _ => {
-                out.extend_from_slice(&prepared[s.start..s.end]);
-            }
-        }
-    }
-    Ok(out)
+/// What the runtime meters of a library (`sideBuild` in `wasi-proc-v3.ts`): `prepared` without its atomic instructions, and without its
+/// exceptions. `exceptions`: whether the program has the global by which functions say that they threw. One without has no proof with a library that throws or catches.
+pub fn lower_side(prepared: &[u8], exceptions: bool) -> Result<Vec<u8>, Unloadable> {
+    let lower = || crate::exceptions::lower_exceptions(prepared, LinkingMode::Side).map_err(|Rejected(why)| Unloadable::Unlike(why));
+    let plain = if exceptions { lower()?.into_owned() } else { prepared.to_vec() };
+    crate::side_atomics::lower_side_atomics(plain).map_err(|why| match (why, lower()) {
+        // The runtime lowers exceptions first for every program, and may have refused it there
+        (Unloadable::Refused(why), Err(_)) => Unloadable::Unlike(why),
+        (why, _) => why,
+    })
 }
 
 /// Validate a side module through the full `dylink.0` + metering + engine limits pipeline.
 pub fn admit_side_module(bytes: &[u8], max_memory_bytes: u64) -> Result<(SideModule, Vec<u8>), String> {
     let side = parse_side_module(bytes)?;
     let metered = crate::meter::instrument_with(
-        &side.prepared,
+        &lower_side(&side.prepared, false).map_err(|why| format!("{why:?}"))?,
         max_memory_bytes,
-        crate::meter::LinkingMode::Side,
+        LinkingMode::Side,
         crate::meter::validate,
     )
     .map_err(|Rejected(why)| format!("refused ({why})"))?;
@@ -1031,7 +691,7 @@ pub fn is_dl_import(name: &str) -> bool {
 pub(crate) mod runtime {
     use super::*;
     use crate::host::{Instance as HostInstance, Process, Shared, Stop};
-    use crate::meter::{WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT};
+    use crate::meter::{HOST_CALLED_DEPTH, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH};
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
@@ -1043,10 +703,14 @@ pub(crate) mod runtime {
 
     pub struct LinkedRecord {
         pub path: String,
+        pub hash: [u8; 32],
         pub global: bool,
         pub refs: u32,
         pub memory_base: u32,
+        pub table_base: u32,
         pub needed: Vec<usize>,
+        pub bindings: Vec<(String, i64)>,
+        pub own_globals: Vec<Global>,
         pub instance: Instance,
     }
 
@@ -1070,6 +734,8 @@ pub(crate) mod runtime {
         pub error_buffer: u32,
         pub error: Option<String>,
         used: bool,
+        /// How many calls of its own the host is in: for a library's constructor, say.
+        inside: u32,
     }
 
     /// Accessor bridging `wasmi::Store<T>` to `Shared`, `Process`, `DynamicLinkRuntime`, and `Engine`.
@@ -1105,6 +771,10 @@ pub(crate) mod runtime {
         }
         fn set_fuel(&mut self, value: i64) {
             let _ = self.fuel.set(&mut *self.ctx, Val::I64(value));
+        }
+        // Only the linker's calls get one, and those never wait
+        fn stays(&mut self) -> bool {
+            true
         }
     }
 
@@ -1148,12 +818,18 @@ pub(crate) mod runtime {
                 error_buffer: 0,
                 error: None,
                 used: false,
+                inside: 0,
             }
         }
 
         /// Whether the program has asked the linker for anything.
         pub fn used(&self) -> bool {
             self.used
+        }
+
+        /// Whether the host has called what runs. Nobody else runs before that is through, so it starts no threads.
+        pub fn is_calling(&self) -> bool {
+            self.inside > 0
         }
 
         fn fail(&mut self, msg: String) -> u32 {
@@ -1188,7 +864,9 @@ pub(crate) mod runtime {
                 if path.starts_with('/') {
                     candidates.push(path.to_string());
                 } else {
-                    candidates.push(format!("{}/{path}", proc.cwd()));
+                    // Nothing is found from a directory that was removed
+                    let Some(cwd) = proc.cwd(sh) else { return Ok(None) };
+                    candidates.push(format!("{}/{path}", if cwd == "/" { "" } else { cwd }));
                 }
             } else {
                 if let Some(dir) = from_dir {
@@ -1211,7 +889,7 @@ pub(crate) mod runtime {
                 }
                 let mut inst = MemFuel { ctx, memory: self.memory, fuel: self.fuel_global };
                 match sh.read_dl_file(&mut inst, &normal, MAX_MODULE_SIZE)? {
-                    Ok(Some(bytes)) => return Ok(Some((normal, Some(bytes)))),
+                    Ok(Some(file)) => return Ok(Some((normal, Some(file.whole()?)))),
                     Ok(None) => {}
                     Err(msg) => return Err(CallError::Link(msg)),
                 }
@@ -1306,33 +984,39 @@ pub(crate) mod runtime {
             Ok(index)
         }
 
-        fn call_guest_0<T: DlStoreData>(
-            self,
+        /// Has the program run this function, which nobody can interrupt. Its calls nest as deep as the runtime has room for there: it has no proof of a run in which they go deeper, and ends it.
+        fn call_guest<T: DlStoreData>(
+            mut self,
             sh: Shared,
             proc: Process,
             caller: &mut Caller<'_, T>,
             func: Func,
+            args: &[Val],
+            results: &mut [Val],
         ) -> Result<(Self, Shared, Process), Error> {
+            let (depth, exn) = (self.depth_global, self.exn_global);
+            let before = depth.get(&*caller);
+            depth.set(&mut *caller, Val::I32((WASM_MAX_CALL_DEPTH - HOST_CALLED_DEPTH) as i32))?;
+            self.inside += 1;
             caller.data_mut().dl_put_state(sh, proc, self);
             let end = T::dl_alone(caller, None);
-            let res = func.call(&mut *caller, &[], &mut []);
+            let res = func.call(&mut *caller, args, results);
             T::dl_alone(caller, Some(end));
-            let (sh2, proc2, dl2) = caller.data_mut().dl_take_state();
-            match res {
-                Ok(()) => {
-                    if let Some(exn) = dl2.exn_global {
-                        if matches!(exn.get(&*caller), Val::I64(v) if v != 0) {
-                            caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                            return Err(T::dl_make_host_error(Stop::Trapped));
-                        }
-                    }
-                    Ok((dl2, sh2, proc2))
+            let (sh, proc, mut dl) = caller.data_mut().dl_take_state();
+            dl.inside -= 1;
+            let error = match res {
+                Ok(()) if !exn.is_some_and(|exn| matches!(exn.get(&*caller), Val::I64(v) if v != 0)) => {
+                    depth.set(&mut *caller, before)?;
+                    return Ok((dl, sh, proc));
                 }
-                Err(e) => {
-                    caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                    Err(T::dl_left(e))
+                Ok(()) => T::dl_make_host_error(Stop::Trapped),
+                Err(_) if matches!(depth.get(&*caller), Val::I32(d) if i64::from(d) > WASM_MAX_CALL_DEPTH) => {
+                    T::dl_make_host_error(Stop::Unsupported("dlopen of a program that cannot stop".into()))
                 }
-            }
+                Err(e) => T::dl_left(e),
+            };
+            caller.data_mut().dl_put_state(sh, proc, dl);
+            Err(error)
         }
 
         fn call_aligned_alloc<T: DlStoreData>(
@@ -1347,31 +1031,13 @@ pub(crate) mod runtime {
                 Some(Extern::Func(f)) => f,
                 _ => return Ok((self, sh, proc, Err("the main does not export aligned_alloc".into()))),
             };
-            caller.data_mut().dl_put_state(sh, proc, self);
             let mut results = [Val::I32(0)];
-            let end = T::dl_alone(caller, None);
-            let res = aligned.call(&mut *caller, &[Val::I32(align as i32), Val::I32(size as i32)], &mut results);
-            T::dl_alone(caller, Some(end));
-            let (sh2, proc2, dl2) = caller.data_mut().dl_take_state();
-            match res {
-                Ok(()) => {
-                    if let Some(exn) = dl2.exn_global {
-                        if matches!(exn.get(&*caller), Val::I64(v) if v != 0) {
-                            caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                            return Err(T::dl_make_host_error(Stop::Trapped));
-                        }
-                    }
-                    let ptr = match results[0] {
-                        Val::I32(v) => v as u32,
-                        _ => 0,
-                    };
-                    Ok((dl2, sh2, proc2, Ok(ptr)))
-                }
-                Err(e) => {
-                    caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                    Err(T::dl_left(e))
-                }
-            }
+            let (dl, sh, proc) = self.call_guest(sh, proc, caller, aligned, &[Val::I32(align as i32), Val::I32(size as i32)], &mut results)?;
+            let ptr = match results[0] {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            Ok((dl, sh, proc, Ok(ptr)))
         }
     }
 
@@ -1618,9 +1284,171 @@ pub(crate) mod runtime {
 
     struct Planned {
         path: String,
+        hash: [u8; 32],
         side: SideModule,
         needed: Vec<usize>,
         module: Option<Module>,
+        own_global_names: Vec<String>,
+    }
+
+    /// Exports every defined mutable user global of a metered side module (excluding `__chronolog_turn_end`)
+    /// so `snapshot_link_state` can capture exact byte-for-byte library globals matching `wasm-continuation-prototype.ts`.
+    fn export_side_own_globals(metered: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
+        use crate::admission::{constant, sections};
+        use crate::meter::{encode_u32, WASM_TURN_END_GLOBAL_EXPORT};
+        let mut imp_globals: u32 = 0;
+        let mut turn_end_idx: Option<u32> = None;
+        let read_str = |r: &mut crate::meter::Reader<'_>| -> Result<String, String> {
+            let len = r.u32().map_err(|e| e.0)? as usize;
+            let end = r.pos.checked_add(len).filter(|&e| e <= r.bytes.len()).ok_or("unexpected_end")?;
+            let s = &r.bytes[r.pos..end];
+            r.pos = end;
+            core::str::from_utf8(s).map(|s| s.to_string()).map_err(|_| "invalid utf8".to_string())
+        };
+        for (id, mut r) in sections(metered).map_err(|e| e.0)? {
+            if id == 2 {
+                let n = r.u32().map_err(|e| e.0)?;
+                for _ in 0..n {
+                    let _m = read_str(&mut r)?;
+                    let _f = read_str(&mut r)?;
+                    let kind = r.byte().map_err(|e| e.0)?;
+                    match kind {
+                        0 => { let _ = r.u32().map_err(|e| e.0)?; }
+                        1 => {
+                            let _ = r.byte().map_err(|e| e.0)?;
+                            let f = r.byte().map_err(|e| e.0)?;
+                            let _ = r.u32().map_err(|e| e.0)?;
+                            if f & 1 != 0 { let _ = r.u32().map_err(|e| e.0)?; }
+                        }
+                        2 => {
+                            let f = r.byte().map_err(|e| e.0)?;
+                            let _ = r.u32().map_err(|e| e.0)?;
+                            if f & 1 != 0 { let _ = r.u32().map_err(|e| e.0)?; }
+                        }
+                        3 => {
+                            let _ = r.byte().map_err(|e| e.0)?;
+                            let _ = r.byte().map_err(|e| e.0)?;
+                            imp_globals += 1;
+                        }
+                        4 => {
+                            let _ = r.byte().map_err(|e| e.0)?;
+                            let _ = r.u32().map_err(|e| e.0)?;
+                        }
+                        _ => return Err(format!("unknown import kind {kind}")),
+                    }
+                }
+            } else if id == 7 {
+                let n = r.u32().map_err(|e| e.0)?;
+                for _ in 0..n {
+                    let name = read_str(&mut r)?;
+                    let kind = r.byte().map_err(|e| e.0)?;
+                    let idx = r.u32().map_err(|e| e.0)?;
+                    if kind == 3 && name == WASM_TURN_END_GLOBAL_EXPORT {
+                        turn_end_idx = Some(idx);
+                    }
+                }
+            }
+        }
+        let mut names = Vec::new();
+        let mut entries = Vec::new();
+        let mut out = metered[..8].to_vec();
+        let mut wrote_exports = false;
+        for (id, mut r) in sections(metered).map_err(|e| e.0)? {
+            let mut body = r.bytes.to_vec();
+            if id == 6 {
+                let n = r.u32().map_err(|e| e.0)?;
+                for i in 0..n {
+                    let _ty = r.byte().map_err(|e| e.0)?;
+                    let mut_flag = r.byte().map_err(|e| e.0)?;
+                    constant(&mut r, &[]).map_err(|e| e.0)?;
+                    let g_idx = imp_globals + i;
+                    if mut_flag == 1 && turn_end_idx != Some(g_idx) {
+                        let name = format!("__chronolog_side_global_{i}");
+                        encode_u32(&mut entries, name.len() as u32);
+                        entries.extend_from_slice(name.as_bytes());
+                        entries.push(3);
+                        encode_u32(&mut entries, g_idx);
+                        names.push(name);
+                    }
+                }
+            } else if id == 7 && !names.is_empty() {
+                wrote_exports = true;
+                let n = r.u32().map_err(|e| e.0)?;
+                body.clear();
+                encode_u32(&mut body, n + names.len() as u32);
+                body.extend_from_slice(&r.bytes[r.pos..]);
+                body.append(&mut entries);
+            }
+            if id > 7 && !wrote_exports && !names.is_empty() {
+                wrote_exports = true;
+                let mut sec7 = Vec::new();
+                encode_u32(&mut sec7, names.len() as u32);
+                sec7.append(&mut entries);
+                out.push(7);
+                encode_u32(&mut out, sec7.len() as u32);
+                out.append(&mut sec7);
+            }
+            out.push(id);
+            encode_u32(&mut out, body.len() as u32);
+            out.append(&mut body);
+        }
+        if !wrote_exports && !names.is_empty() {
+            let mut sec7 = Vec::new();
+            encode_u32(&mut sec7, names.len() as u32);
+            sec7.append(&mut entries);
+            out.push(7);
+            encode_u32(&mut out, sec7.len() as u32);
+            out.append(&mut sec7);
+        }
+        Ok((out, names))
+    }
+
+    impl DynamicLinkRuntime {
+        /// Snapshots canonical `LinkState` (matching `job-state-format.ts` / `state_format.rs`) when libraries have been used.
+        pub fn snapshot_link_state<T>(&self, ctx: impl wasmi::AsContext<Data = T>) -> Option<crate::state_format::LinkState> {
+            use crate::state_format::{LinkState, LinkedModuleState};
+            if !self.used && self.modules.is_empty() && self.error.is_none() && self.error_buffer == 0 {
+                return None;
+            }
+            let modules = self.modules.iter().map(|m| {
+                let mut globals = Vec::new();
+                for g in &m.own_globals {
+                    match g.get(&ctx) {
+                        Val::I32(v) => globals.extend_from_slice(&v.to_le_bytes()),
+                        Val::I64(v) => globals.extend_from_slice(&v.to_le_bytes()),
+                        Val::F32(v) => globals.extend_from_slice(&v.to_bits().to_le_bytes()),
+                        Val::F64(v) => globals.extend_from_slice(&v.to_bits().to_le_bytes()),
+                        Val::V128(v) => globals.extend_from_slice(&v.as_u128().to_le_bytes()),
+                        _ => {}
+                    }
+                }
+                LinkedModuleState {
+                    path: m.path.clone(),
+                    hash: m.hash,
+                    global: m.global,
+                    refs: m.refs,
+                    memory_base: m.memory_base,
+                    table_base: m.table_base,
+                    needed: m.needed.iter().map(|&n| n as u32).collect(),
+                    bindings: m.bindings.clone(),
+                    globals,
+                }
+            }).collect();
+            let mut slots: Vec<(u32, i32, String)> = self
+                .slot_of
+                .iter()
+                .filter(|(_, &idx)| idx >= self.main_table_end)
+                .map(|((prov, name), &idx)| (idx, *prov, name.clone()))
+                .collect();
+            slots.sort_by_key(|(idx, _, _)| *idx);
+            Some(LinkState {
+                table_size: self.table_size,
+                error_buffer: self.error_buffer,
+                last_error: self.error.clone(),
+                modules,
+                slots,
+            })
+        }
     }
 
     fn static_dl_name(name: &str) -> &'static str {
@@ -1733,6 +1561,7 @@ pub(crate) mod runtime {
             }
             visiting.insert(file_path.clone());
             let bytes = file_bytes.ok_or_else(|| CallError::Link(format!("{file_path}: cannot open shared object file")))?;
+            let hash = crate::statement::sha256(&[&bytes]);
             let side = parse_side_module(&bytes).map_err(|msg| CallError::Link(format!("{file_path}: {msg}")))?;
             let dir: String = match file_path.rfind('/') {
                 Some(0) | None => String::from("/"),
@@ -1749,7 +1578,7 @@ pub(crate) mod runtime {
                 let dep_idx = visit(caller, sh, proc, dl, plan, visiting, dep_path, dep_bytes)?;
                 needed.push(dep_idx);
             }
-            plan.push(Planned { path: file_path.clone(), side, needed, module: None });
+            plan.push(Planned { path: file_path.clone(), hash, side, needed, module: None, own_global_names: Vec::new() });
             visiting.remove(&file_path);
             Ok(dl.modules.len() + plan.len() - 1)
         }
@@ -1869,25 +1698,21 @@ pub(crate) mod runtime {
         let engine = caller.data().dl_engine();
         let use_exn_lowering = dl.exn_global.is_some();
         for p in &mut plan {
-            let lowered_buf;
-            let to_meter: &[u8] = if use_exn_lowering {
-                match lower_side_exceptions(&p.side.prepared) {
-                    Ok(b) => {
-                        lowered_buf = b;
-                        &lowered_buf
-                    }
-                    Err(why) => {
-                        caller.data_mut().dl_put_state(sh, proc, dl);
-                        return Err(unlike::<T>(&p.path, &why));
-                    }
+            let to_meter: &[u8] = &match lower_side(&p.side.prepared, use_exn_lowering) {
+                Ok(lowered) => lowered,
+                Err(Unloadable::Refused(why)) => {
+                    let v = dl.fail(format!("{}: refused ({why})", p.path));
+                    return Ok((v, sh, proc, dl));
                 }
-            } else {
-                &p.side.prepared
+                Err(Unloadable::Unlike(why)) => {
+                    caller.data_mut().dl_put_state(sh, proc, dl);
+                    return Err(unlike::<T>(&p.path, &why));
+                }
             };
             let metered = match crate::meter::instrument_with(
                 to_meter,
                 dl.max_memory_bytes,
-                crate::meter::LinkingMode::Side,
+                LinkingMode::Side,
                 crate::meter::validate,
             ) {
                 Ok(m) => m,
@@ -1901,7 +1726,7 @@ pub(crate) mod runtime {
                 return Err(unlike::<T>(&p.path, &format!("{stop:?}")));
             }
             let asks = crate::stops::asks(to_meter, crate::meter::LinkingMode::Side)
-                .and_then(|asks| crate::meter::instrument_asking(to_meter, dl.max_memory_bytes, crate::meter::LinkingMode::Side, &asks).map_err(|Rejected(why)| why));
+                .and_then(|asks| crate::meter::instrument_asking(to_meter, dl.max_memory_bytes, LinkingMode::Side, &asks).map_err(|Rejected(why)| why));
             let metered = match asks {
                 Ok(m) => m,
                 Err(why) => {
@@ -1909,7 +1734,9 @@ pub(crate) mod runtime {
                     return Err(unlike::<T>(&p.path, &why));
                 }
             };
-            let compiled = match Module::new(&engine, &metered.bytes) {
+            let (exposed_bytes, own_global_names) = export_side_own_globals(&metered.bytes)
+                .map_err(|e| T::dl_make_host_error(Stop::Fault(e)))?;
+            let compiled = match Module::new(&engine, &exposed_bytes) {
                 Ok(m) => m,
                 Err(e) => {
                     caller.data_mut().dl_put_state(sh, proc, dl);
@@ -1917,6 +1744,7 @@ pub(crate) mod runtime {
                 }
             };
             p.module = Some(compiled);
+            p.own_global_names = own_global_names;
         }
 
         // Ensure main exports aligned_alloc (matching wasm-dynamic-linking.ts).
@@ -2091,12 +1919,33 @@ pub(crate) mod runtime {
                 }
             };
             T::dl_loaded(caller, &instance);
+            let mut bindings: Vec<(String, i64)> = Vec::with_capacity(p.side.imports.len());
+            for (j, imp) in p.side.imports.iter().enumerate() {
+                let key = format!("{}.{}", imp.module.as_str(), imp.name);
+                let prov = resolved[k][j];
+                if imp.module == SideImportModule::Env && prov != HOST_PROVIDER {
+                    bindings.push((key, prov as i64));
+                } else if imp.module != SideImportModule::Env {
+                    // Placeholder; filled when GOT values are written below
+                    bindings.push((key, 0));
+                }
+            }
+            let own_globals: Vec<Global> = p.own_global_names.iter().filter_map(|name| {
+                match instance.get_export(&*caller, name) {
+                    Some(Extern::Global(g)) => Some(g),
+                    _ => None,
+                }
+            }).collect();
             dl.modules.push(LinkedRecord {
                 path: p.path.clone(),
+                hash: p.hash,
                 global,
                 refs: if index == root_index { 1 } else { 0 },
                 memory_base,
+                table_base,
                 needed: p.needed.clone(),
+                bindings,
+                own_globals,
                 instance,
             });
         }
@@ -2112,6 +1961,10 @@ pub(crate) mod runtime {
             match val {
                 Ok(v) => {
                     let _ = g.set(&mut *caller, Val::I32(v as i32));
+                    let key = format!("{}.{}", imp.module.as_str(), imp.name);
+                    if let Some(entry) = dl.modules[index].bindings.iter_mut().find(|(k, _)| *k == key) {
+                        entry.1 = v as i64;
+                    }
                 }
                 Err(CallError::Link(msg)) => {
                     let v = dl.fail(msg);
@@ -2131,7 +1984,7 @@ pub(crate) mod runtime {
                     _ => None,
                 };
                 if let Some(f) = func {
-                    let (new_dl, new_sh, new_proc) = dl.call_guest_0(sh, proc, caller, f)?;
+                    let (new_dl, new_sh, new_proc) = dl.call_guest(sh, proc, caller, f, &[], &mut [])?;
                     dl = new_dl;
                     sh = new_sh;
                     proc = new_proc;

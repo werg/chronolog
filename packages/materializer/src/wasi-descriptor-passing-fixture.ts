@@ -22,7 +22,7 @@ function program(body: (check: (what: string, is: Arg) => string) => string): Ui
     Object.entries(functions).map(([name, n]) => `(import "${module}" "${name}" (func $${name} (param${' i32'.repeat(n)}) (result i32)))`).join('\n')
   const module = binaryen.parseText(`(module
     ${imports('wasi_snapshot_preview1', { fd_read: 4, fd_write: 4, fd_close: 1, fd_fdstat_set_flags: 2 })}
-    ${imports('wasi_ext', { pipe: 1, fork: 2, waitpid: 3, sock_open: 3, sock_pair: 2, sock_bind: 3, sock_listen: 2, sock_connect: 3, sock_send: 7, sock_recv: 7, sock_send_fds: 9, sock_recv_fds: 9 })}
+    ${imports('wasi_ext', { pipe: 2, fork: 2, waitpid: 3, sock_open: 3, sock_pair: 2, sock_bind: 3, sock_listen: 2, sock_connect: 3, sock_send: 7, sock_recv: 7, sock_send_fds: 9, sock_recv_fds: 9 })}
     (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_seek" (func $fd_seek (param i32 i64 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
@@ -64,7 +64,7 @@ const [R, W, A, B] = [at(100), at(104), at(108), at(112)]
 /** What each shows, and its file among the proofs' fixtures (`posix-v1`); `quantum`: how much fuel a step gets, so that a job is saved often in it. All exit with 0. */
 export const DESCRIPTOR_PASSING: readonly { readonly file: string; readonly name: string; readonly quantum: number; readonly program: () => Uint8Array }[] = [
   { file: 'passing-bytes', name: 'gives a descriptor with the bytes that it was sent with, however they are read', quantum: 100, program: () => program(check => [
-    check(call('pipe', 100), 0), check(call('sock_pair', STREAM, 108), 0),
+    check(call('pipe', 100, 0), 0), check(call('sock_pair', STREAM, 108), 0),
     check(send(A, 0, 2), 0), check(send(A, 2, 2, [R]), 0), check(send(A, 4, 2), 0), check(send(A, 6, 1, [W, R]), 0),
     // What came before it is read without it
     check(receive(B, 2), 0), check(bytes, 2), check(byte(1), letter(1)), check(descriptors, 0),
@@ -82,7 +82,7 @@ export const DESCRIPTOR_PASSING: readonly { readonly file: string; readonly name
     check(send(A, 0, 0, [R]), 0), check(send(A, 0, 1), 0), check(receive(B, 8), 0), check(bytes, 1), check(descriptors, 0),
   ].join('\n')) },
   { file: 'passing-datagrams', name: 'gives a datagram its own descriptors, also an empty one', quantum: 100, program: () => program(check => [
-    check(call('pipe', 100), 0), check(call('sock_pair', DGRAM, 108), 0),
+    check(call('pipe', 100, 0), 0), check(call('sock_pair', DGRAM, 108), 0),
     check(send(A, 0, 1), 0), check(send(A, 1, 4, [R]), 0), check(send(A, 0, 0, [W]), 0), check(send(A, 5, 1, [R]), 0), check(send(A, 6, 1), 0),
     check(receive(B, 8), 0), check(bytes, 1), check(descriptors, 0),
     // Of the datagram that does not fit, the rest is lost but not the descriptor
@@ -94,7 +94,7 @@ export const DESCRIPTOR_PASSING: readonly { readonly file: string; readonly name
     check(write(at(124), 3), 0), check(read(at(120)), 0), check(bytes, 3),
   ].join('\n')) },
   { file: 'passing-open', name: 'keeps what is on its way open, and closes what nobody gets', quantum: 100, program: () => program(check => [
-    check(call('pipe', 100), 0), check(call('sock_pair', STREAM, 108), 0), check(call('fd_fdstat_set_flags', R, 4), 0),
+    check(call('pipe', 100, 0), 0), check(call('sock_pair', STREAM, 108), 0), check(call('fd_fdstat_set_flags', R, 4), 0),
     // The same end twice on its way, and nowhere else
     check(send(A, 0, 1, [W]), 0), check(send(A, 1, 1, [W]), 0), check(call('fd_close', W), 0),
     check(read(R), AGAIN),
@@ -104,16 +104,16 @@ export const DESCRIPTOR_PASSING: readonly { readonly file: string; readonly name
     check(call('sock_recv', B, DATA, 1, 0, 0, 0, GOT), 0), check(read(R), 0), check(bytes, 0),
     check(call('fd_close', R), 0),
     // Without room for it, it is lost as well, and the highest bit says so
-    check(call('pipe', 100), 0), check(call('fd_fdstat_set_flags', R, 4), 0), check(send(A, 0, 1, [W, W]), 0), check(call('fd_close', W), 0),
+    check(call('pipe', 100, 0), 0), check(call('fd_fdstat_set_flags', R, 4), 0), check(send(A, 0, 1, [W, W]), 0), check(call('fd_close', W), 0),
     check(receive(B, 1, 0, 1), 0), check(descriptors, LOST + 1), check(read(R), AGAIN), check(call('fd_close', at(CAME)), 0), check(read(R), 0), check(bytes, 0),
     check(call('fd_close', R), 0),
     // A socket goes with what is on its way to it: here one that is itself on its way to another
-    check(call('pipe', 100), 0), check(call('fd_fdstat_set_flags', R, 4), 0), check(call('sock_pair', STREAM, 132), 0),
+    check(call('pipe', 100, 0), 0), check(call('fd_fdstat_set_flags', R, 4), 0), check(call('sock_pair', STREAM, 132), 0),
     check(send(at(132), 0, 1, [W]), 0), check(send(A, 0, 1, [at(136)]), 0),
     check(call('fd_close', W), 0), check(call('fd_close', at(132)), 0), check(call('fd_close', at(136)), 0),
     check(read(R), AGAIN), check(call('fd_close', B), 0), check(read(R), 0), check(bytes, 0), check(call('fd_close', R), 0), check(call('fd_close', A), 0),
     // So does a connection that nobody accepted
-    check(call('pipe', 100), 0), check(call('fd_fdstat_set_flags', R, 4), 0),
+    check(call('pipe', 100, 0), 0), check(call('fd_fdstat_set_flags', R, 4), 0),
     check(call('sock_open', 1, STREAM, 132), 0), check(call('sock_bind', at(132), NAME, 1), 0), check(call('sock_listen', at(132), 4), 0),
     check(call('sock_open', 1, STREAM, 136), 0), check(call('sock_connect', at(136), NAME, 1), 0),
     check(send(at(136), 0, 1, [W]), 0), check(call('fd_close', W), 0), check(read(R), AGAIN),
@@ -132,7 +132,7 @@ export const DESCRIPTOR_PASSING: readonly { readonly file: string; readonly name
     check(receive(B, 1), 0), check(descriptors, 1), check(read(at(CAME)), 0), check(bytes, 4), check(byte(0), letter(1)),
   ].join('\n')) },
   { file: 'passing-forked', name: 'gives a descriptor to another process with the first part of a message that has to wait for room', quantum: 100, program: () => program(check => [
-    check(call('pipe', 100), 0), check(call('sock_pair', STREAM, 108), 0), check(call('fork', 0, 144), 0),
+    check(call('pipe', 100, 0), 0), check(call('sock_pair', STREAM, 108), 0), check(call('fork', 0, 144), 0),
     `(if (i32.eqz ${at(144)}) (then`,
     check(call('fd_close', W), 0), check(call('fd_close', A), 0),
     check(receive(B, 1), 0), check(bytes, 1), check(descriptors, 1), check(call('fd_write', at(CAME), 0, 0, GOT), 0),
@@ -144,7 +144,7 @@ export const DESCRIPTOR_PASSING: readonly { readonly file: string; readonly name
     check(call('waitpid', at(144), 152, 0), 0), check(at(152), 0),
   ].join('\n')) },
   { file: 'passing-refused', name: 'refuses what is no descriptor, what goes over no Unix socket, and more than may be on their way', quantum: 3_000, program: () => program(check => [
-    check(call('pipe', 100), 0), check(call('sock_pair', STREAM, 108), 0),
+    check(call('pipe', 100, 0), 0), check(call('sock_pair', STREAM, 108), 0),
     check(send(A, 0, 1, [R, 999]), BADF), check(send(R, 0, 1, [R]), 57),
     check(call('sock_send_fds', A, TEXT, 1, 0, 0, 0, FDS, 254, GOT), INVAL), check(call('sock_send_fds', A, TEXT, 1, 0, 0, 0, FDS, -1, GOT), INVAL),
     check(call('sock_send_fds', A, TEXT, 1, 0, 0, 0, MEMORY - 4, 2, GOT), 21), check(receive(B, 1, 4), INVAL),

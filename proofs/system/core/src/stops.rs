@@ -23,7 +23,7 @@ enum Wait {
     Zero,
     Always,
 }
-const WAITS: [(&str, &str, Wait); 16] = [
+const WAITS: [(&str, &str, Wait); 17] = [
     ("wasi_snapshot_preview1", "fd_read", Wait::Waits),
     ("wasi_snapshot_preview1", "fd_write", Wait::Waits),
     ("wasi_snapshot_preview1", "poll_oneoff", Wait::Waits),
@@ -35,6 +35,7 @@ const WAITS: [(&str, &str, Wait); 16] = [
     ("wasi_ext", "sock_send_fds", Wait::Waits),
     ("wasi_ext", "sock_recv_fds", Wait::Waits),
     ("wasi_ext", "fifo_opened", Wait::Waits),
+    ("wasi_ext", "epoll_wait", Wait::Waits),
     ("chronolog_proc", "await_input", Wait::Zero),
     ("wasi_ext", "fork", Wait::Stops),
     ("wasi_ext", "posix_spawn", Wait::Stops),
@@ -215,7 +216,16 @@ pub struct Asks {
 
 /// For each function of the module that isn't imported, where it asks (`slices` in `wasm-pausing.ts`).
 pub fn asks(module: &[u8], linking: LinkingMode) -> Fail<Vec<Asks>> {
-    let source = read(module, Of::OneShot(linking))?;
+    asks_of(module, Of::OneShot(linking))
+}
+
+/// Same as [`asks`], using `Of::Job` (matching `stops()` and `wasm-pausing.ts` for sliced job execution).
+pub fn asks_job(module: &[u8]) -> Fail<Vec<Asks>> {
+    asks_of(module, Of::Job)
+}
+
+fn asks_of(module: &[u8], of: Of) -> Fail<Vec<Asks>> {
+    let source = read(module, of)?;
     let summaries = source.bodies.iter().map(summary);
     let summaries = summaries.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     let heights = heights(&source, &summaries);

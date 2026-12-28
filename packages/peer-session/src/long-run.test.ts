@@ -38,9 +38,9 @@ async function page(context: TestContext, limit: { readonly clockBehindMs?: numb
   const clock = { t: T0 }, now = () => clock.t, ada = createLogIdentity(), ben = createLogIdentity()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: ada, creatorAccountId: 'ada', createdAtMs: T0, finality: notaryPolicy(host.info().voterId, { quietMs: WINDOW, intervalMs: 0 }) })
-  const open = async (identity: LogPrincipalIdentity, attest = false) => {
+  const open = async (identity: LogPrincipalIdentity, runs = false) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 },
-      derive: { policy: attest ? { mode: 'execute' } : { mode: 'claims-only', trustedSigners: '*', threshold: 1 }, attest: attest ? 'all' : false } })
+      derive: { policy: runs ? { mode: 'execute' } : { mode: 'claims-only', trustedSigners: '*', threshold: 1 } } })
     context.onTestFinished(() => app.close())
     await app.caughtUp()
     return app
@@ -63,10 +63,10 @@ async function page(context: TestContext, limit: { readonly clockBehindMs?: numb
     return original(...args)
   })
   context.onTestFinished(() => { spy.mockRestore() })
-  /** The service's votes over a few windows, taken by all of `apps`. */
+  /** The service's votes over a few windows, taken by all of `apps`, with the claims that each owes by then. */
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (let k = 0; k < 4; k++) {
-      for (const app of apps) await app.caughtUp()
+      for (const app of apps) { await app.session.publishAttestations(); await app.caughtUp() }
       await host.vote(genesis.logId)
       clock.t += WINDOW + 50
     }
@@ -164,7 +164,7 @@ it('a simulation that is submitted is dated when it goes out, however long the p
   // Somebody writes elsewhere: that is nothing it read
   await B.write('notes', 'add', 'meanwhile')
   await settle(A, B)
-  const op = await A.submit({ ...asked('two'), from: two })
+  const op = await A.submit({ ...asked('two'), operationId: two.operationId })
   await settle(A, B)
   expect(op.operationId).toBe(two.operationId)
   expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
@@ -173,7 +173,7 @@ it('a simulation that is submitted is dated when it goes out, however long the p
   expect(row!.clock).toBe(two.authorTimeMs)
   expect(row!.date - row!.clock).toBeGreaterThanOrEqual(60 * WINDOW)
   // The first one read what the second has changed: it runs once more, by the clock of now
-  expect(await (await A.submit({ ...asked('one'), from: one })).materialized()).toMatchObject({ outcome: 'accepted' })
+  expect(await (await A.submit({ ...asked('one'), operationId: one.operationId })).materialized()).toMatchObject({ outcome: 'accepted' })
   await settle(A, B)
   expect(run.count).toBe(3)
   expect((await rows(A))[1]).toMatchObject({ what: 'one', out: 'echo\0' + '1\0one\0' })
@@ -203,7 +203,7 @@ it('a topic that goes by the date is given no other clock, also by a program tha
   const { A, clock, run, settle, rows } = await page(context)
   await settle(A)
   run.during = async () => { clock.t += 3 * WINDOW }
-  const asked = { updates: [{ topic: 'proc', command: 'run', input: 'tell' }] }, op = await A.submit({ ...asked, from: await A.simulate(asked) })
+  const asked = { updates: [{ topic: 'proc', command: 'run', input: 'tell' }] }, op = await A.submit({ ...asked, operationId: (await A.simulate(asked)).operationId })
   await settle(A)
   expect(await op.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
   const [[made], [bid]] = [await rows(A), await rows(A, 'bids')]
@@ -219,7 +219,7 @@ it.each([
   await settle(A)
   const until = clock.t + 30 * WINDOW, both = async (input: unknown) => {
     const asked = { updates: [{ topic: 'proc', command: 'run', input }, { topic: 'limit', command: 'use', input: 'it' }] }
-    return A.submit({ ...asked, from: await A.simulate(asked) })
+    return A.submit({ ...asked, operationId: (await A.simulate(asked)).operationId })
   }
   await A.write('limit', 'until', until)
   await settle(A)

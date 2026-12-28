@@ -10,7 +10,8 @@ import { admitAs } from './datalog-authority.js'
 import { give, handIn, said, sealed, written } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import type { ShowRow } from './show-rows.js'
 
@@ -364,10 +365,10 @@ it('a batch program receives checked shown rows, takes a row once, and leaves th
         calls++
         seen.push(cmd.shown)
         const reject = cmd.input[0] === 0
-        done({ code: reject ? 'too_low' : 'accepted', stage: 'program', fuel: 1, answer: new Uint8Array(), states: [], adds: [], waiting: [] })
+        done({ code: reject ? 'too_low' : 'accepted', stage: 'program', fuel: 1, answer: new Uint8Array(), states: [], adds: [] })
       }
     },
-    merge: (_topic, state) => ({ state, waiting: [] }),
+    merge: (_topic, state) => state,
   }
   const owner = createLogIdentity(), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const genesis = await createLog(host, {

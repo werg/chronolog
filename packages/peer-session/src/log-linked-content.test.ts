@@ -3,7 +3,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { contentInStore } from './content-host.js'
 import { LogApplicationSession } from './log-application.js'
 import type { PutContentRequest } from './log-session-types.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const utf8 = (text: string) => new TextEncoder().encode(text)
 

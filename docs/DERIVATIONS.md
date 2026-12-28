@@ -45,7 +45,7 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-process-descriptor/v4`) is the primary Chronolog-native Wasm process and process-tree runtime:
 - Mounts `chronolog/vfs` demand-paged at `/mnt` with fine-grained path/directory read-set digests (`validateWasiProcV3Reads`), immutable CAS `/pkg/<name>` tool packages (`chronolog-pkg/v1`, `runtime: 'wasi-proc-v3'`, including lazy CAS `tool.libRoot` trees), and ephemeral `/tmp`.
 - Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports resumable continuations with 4 KiB Merkle pages inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
-- Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and execution claims that follow their write in an entry of their own.
+- Supports global context-free cross-log memoization when `reads.pure === true`, and execution claims that follow their write in an entry of their own.
 
 A reducer that needs to know what a run read asks for it:
 `derive({ fn, inputs, context, reads: true })` answers `{ output, reads }` instead of the output
@@ -56,7 +56,7 @@ there. The entry never carries an inode, version or modification time, so writin
 again later gives the same entry. The replica builds it from the answer's stored read set and the
 request's drive, so an executing replica and one that took a claim report the same read set. The
 flag is not part of the derivation's key, and the answer is charged by its bytes like any other.
-A descriptor whose read set names no drive paths (a machine, a pinned process) reports `null`, and so
+A descriptor whose read set names no drive paths (a host descriptor, a pinned process) reports `null`, and so
 does a run that read more than a read set holds, whose read set names the drive as a whole.
 A refused run (`{ rejected }`) reports no entries and `pure: false`, unless its output was too large.
 The content the entries name is readable by the reducer, as the drive it came from is.
@@ -83,7 +83,7 @@ retain their meaning. The `decide` capability controls which claims count;
 explicit guest accounts need a verified sign-in, and bans take precedence. A cached claim needs a
 still-eligible quorum when a later invocation uses it, without a policy-only rewind of settled results.
 
-`const trial = await app.simulate(asked)` and then `app.submit({ ...asked, from: trial })` runs nothing a second
+`const trial = await app.simulate(asked)` and then `app.submit({ ...asked, operationId: trial.operationId })` runs nothing a second
 time, as long as what it read hasn't changed. Any number of simulations may wait at once. One doesn't publish a fact
 or reserve the ID. The write takes over its id and its clock ([a run that takes long](WASI_PROCESSES.md#a-run-that-takes-long)). The command's id (`tx.opId`) is the same in both; `tx.factId` is not a stable derivation input. A different
 invocation or changed reads still require normal execution/validation.
@@ -247,17 +247,22 @@ Mirrors serve content by its hash and no claims: a claim counts by who may write
 - **Checkpoints:** an owner or admin device signs a checkpoint of a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
 - **Claims in entries:** `@chronolog/derivations` carries claims and challenges as notes in a page log's entries (`claimNote`, `challengeNote`). They stand in an entry of their own and name the write whose run they are about.
   - **A write goes out before its programs run**: to its peers and to the service, as soon as it is signed and stored. The others can run it meanwhile, and nobody else's write makes it run again.
-    What it came to follows, a run of many commands in one entry.
-  - **Who waits for a claim.** A write that will be claimed says so (`runs`), with the computing that its author expects: what the same program last took there. A device that trusts the author
-    leaves the step unexecuted for a while where that saves it something: all wait where a second of computing or more is expected (150 million instructions), for as long as a slow device would take
-    and at most two minutes, and one that would have to fetch the program first waits about four seconds. When nothing came by then it runs the step itself, as it does at once for everything else,
-    and for a topic that its user acts on. A long run that was announced is claimed whatever its content weighs.
-    Where the last result there was not worth sending, the next write announces nothing (unless it takes long), and nobody waits for it.
-  - **What is claimed.** `modules.derive.attest` says of which runs a device claims the results: of its own writes (`'own'`), or of all it runs (`'all'`); `submit({ attest })` decides for one write.
-    It does so wherever bringing the result costs the others less than running it: what is new in it may
-    hold 64 KB, and 64 bytes more for each unit of fuel the runs computed for (10,000 instructions of WebAssembly). What they read and wrote doesn't count as work. Sending it brings along what runs before it left and nobody claimed, so what those were worth counts too. One rule for public and private domains; `claimAnySize: true` claims all of it, for a log with devices that run nothing
-    themselves (claims-only). Where nothing is claimed the others run it.
-    The build of a program is claimed up to 32 MiB. Making a larger one again takes seconds, less than most devices need to send it.
+    Whoever is there and can compute runs it at once, waits for nobody, and needs no claim.
+  - **Who waits for a claim.** A device that trusts the author, sees them online (presence) and is spared something: it would have to fetch the program first, or it measured itself as slow
+    and expects a second or more, by what the program last took. It leaves the step unexecuted for about as long as the run would take it, at least two seconds and at most two minutes, and says so
+    to all who are there by a live signal (`chronolog:claims`, never in the log). When nothing came by then it runs the step itself, as it does at once for everything else, and for a topic that its user acts on.
+  - **Who claims, and when.** Every device by the same rule, for its own writes and for those of others that it ran. No option changes it, and an operation costs one signed entry while those who are there compute it.
+    - *Somebody waits* (`chronolog:claims`): at once, and then at most every 1.5 seconds what came together. The author goes first. Three seconds later, if the claims that were asked for aren't there, comes the next of those who are online, by their ids. Who has said that it runs nothing, or may not `decide`, is passed over.
+    - *Somebody else is online and nobody waits*: nobody claims. They run it themselves.
+    - *The last one there* claims what nobody claimed yet, for all who come later: in one entry, once nothing ran for 15 seconds and it has been alone that long, at the latest five minutes after the first, and when it closes. At most the newest 256 runs, and none that lay in the log before the device opened it (more than five minutes).
+    - Without presence a device can't know whether another claims the same, so it claims its own writes only, after the quiet, and nothing when it closes: a script that writes something and ends makes one entry. A guest claims only its own in any case. A device that shall compute for others needs presence.
+    All of this is advice: whoever says something wrong costs the others an entry or a wait that has an end, and what a claim counts for doesn't depend on it.
+  - **What a run reads, whoever folds the topic can get.** The service takes no entry before it holds the content that the entry declares, a run reads private content of its own domain's readers only, and whoever joins later is sent the keys of
+    every epoch. So no run needs a claim for what it read. What a run *made* goes out with no entry: a write that names it, from a device that hasn't heard of the run yet, stays in the outbox until that device has caught up and made it too. If it is nowhere even then, the write is refused.
+  - **What is claimed.** What costs the others less to be brought than to run: what is new in it may
+    hold 64 KB, and 64 bytes more for each unit of fuel the runs computed for (10,000 instructions of WebAssembly). What they read and wrote doesn't count as work. Sending it brings along what runs before it left and nobody claimed, so what those were worth counts too. One rule for public and private domains.
+    Whoever takes claims only (`policy: { mode: 'claims-only' }`) says so when it asks, and then gets it at any size. Where nothing is claimed the others run it.
+    The build of a program goes along with the claims of a public domain's runs, up to 4 MiB, and never costs an entry. Making a larger one again takes seconds, less than most devices need to send it.
   - **When its content is sent.** The claim only names things. If all of it is small (64 KB) it goes with the claim in one request. Otherwise it goes after the claim has landed, and nobody waits:
     whoever finds a claim without its content looks for it once and then runs the step. So it's no harm if the author leaves before it was sent.
   - **In a private domain** a run comes to the same as in a public one: it names the files and lists it writes by their own hashes, and nothing in its record depends on the group's key.

@@ -6,7 +6,6 @@ import {
   createLogIdentity,
   generateEpochKey,
   groupEpoch,
-  LogService,
   LogSession,
   sealGroupLockbox,
   type CreateDomainLogOptions,
@@ -15,6 +14,7 @@ import {
   type LogPrincipalIdentity,
   type LogServiceApi,
 } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** Two ends of an in-memory lane, for a `PeerFactLink` on each: what a data channel between two peers carries, in one process. */
 export { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
@@ -25,13 +25,13 @@ export { approvedBy, testApprovalWindow, testPasskey, type TestApprovalWindow } 
 /** Make a standard program of any release (0 is older than all that shipped), to test what a device does with a bound one. */
 export { releaseStandardProgram } from '@chronolog/materializer/std-modules'
 
-/** Deterministically sync, deliver pending sibling outbox rows, and optionally GC-ack them in tests. */
-export async function drainOutbox(
-  app: { drainOutbox(options?: { readonly ack?: boolean; readonly timeoutMs?: number }): Promise<{ readonly delivered: number; readonly acked: number }> },
-  options?: { readonly ack?: boolean; readonly timeoutMs?: number },
-): Promise<{ readonly delivered: number; readonly acked: number }> {
-  return app.drainOutbox(options)
-}
+/**
+ * The runner of batch programs without a log (docs/BATCH_PROGRAMS.md), for whoever writes one: a program run on states in memory, its steps with their evidence, and what it says of a step.
+ * What another program hears of it, it says itself (`verdict`).
+ */
+export { loadBatchProgram, type BatchBytes, type BatchFact, type BatchHost, type BatchNode, type BatchOutcome, type BatchProgram, type BatchResult, type BatchRun, type BatchState as BatchTopicState, type BatchStep, type BatchTopic, type BatchTrace, type BatchVerdict } from '@chronolog/materializer/batch-program'
+/** The tree of a state, for whoever shows a program's suites what a log would show of all its topics. */
+export { Tree } from '@chronolog/state-tree'
 
 /** The name of a group's epoch by its number, from 1, as a session or a service knows the log now. Where there is none, it is a name that no epoch has. */
 export function epochNo(of: Pick<LogSession, 'authority'> | Pick<AuthorityRegisters, 'groups'>, group: string, number: number): string {

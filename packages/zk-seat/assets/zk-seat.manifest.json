@@ -17,6 +17,7 @@
     "rust/core/tree/src/lib.rs",
     "rust/core/tree/src/nodes.rs",
     "rust/core/tree/src/nodes/differ.rs",
+    "rust/core/tree/src/nodes/list.rs",
     "rust/core/tree/src/nodes/tests.rs",
     "rust/core/tree/src/nodes/whole.rs",
     "rust/core/tree/src/seat.rs",
@@ -35,6 +36,6 @@
     "rust/zk-seat/src/seat.rs",
     "rust/zk-seat/src/thin.rs"
   ],
-  "sourceSha256": "473708d2abd50bbcf23b1a65835c092d2d9fce46906526bc469458b8d08737eb",
-  "wasmSha256": "532913680c226968714d637e1ef538dc65b03929c327b2f46f252ab4dc92a9c7"
+  "sourceSha256": "f5225ea9ff30fcfe9408446705d55e755b9c837d6194a4e2c68b2fcf63b042fb",
+  "wasmSha256": "e5bae1d533efebc288527fbf744a6393203ea211ccf7947de7d160eb011c1966"
 }

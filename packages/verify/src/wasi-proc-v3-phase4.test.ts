@@ -1,7 +1,6 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { ZERO_USAGE } from '@chronolog/kernel'
 import {
   clearPureWasiProcV3Memo,
   executeWasiProcV3,
@@ -10,18 +9,16 @@ import {
   seedStandardModules,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
-  type WasiProcV3JetInput,
 } from '@chronolog/materializer'
 import {
   admitPrincipal,
   createLog,
   createLogIdentity,
-  JetRegistry,
   LogApplicationSession,
   LogService,
   notaryPolicy,
 } from '@chronolog/peer-session'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 import { runWasmContinuationQuantum } from '../../materializer/src/wasm-continuation-prototype.js'
 
@@ -65,7 +62,7 @@ export default {
     const fn = ctx.config.derive.descriptors[0];
     const out = derive({
       fn,
-      inputs: { args: ['pure'], cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) },
+      inputs: { args: ['pure'], timeMs: 0, intentId: '0'.repeat(64) },
       context: {},
     });
     if (out.rejected) return { ok: false, code: out.rejected };
@@ -74,33 +71,6 @@ export default {
   query(state) { return state; },
 };
 `
-
-it('falls back from unsupported engines and never shares unaudited candidate bytes with the oracle', async () => {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const hash = await cas.put(buildPureWasm(), [], 'public')
-  const registry = new JetRegistry({ auditSampleRate: 1 })
-  let hits = 0
-  registry.register<WasiProcV3JetInput, undefined, unknown>({
-    jetId: 'unsupported', version: '1', programHash: hash, profileId: WASI_PROC_V3_PROFILE,
-    async invoke({ runWithEngine }) {
-      const value = await runWithEngine(bytes => {
-        hits++
-        bytes.fill(0)
-        throw Object.assign(new Error('unsupported feature'), { code: 'WASI_JET_UNSUPPORTED' })
-      })
-      return { value, usage: ZERO_USAGE, maxCallDepth: 0 }
-    },
-  })
-  const run = (auditMode: boolean) => executeWasiProcV3({
-    cas, partition: 'public', jetRegistry: registry, auditMode, context: {}, inputs: {},
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-      program: casRef(hash), maxFuel: 100_000, maxMemoryBytes: 256 * 1024 },
-  })
-  const result = await run(false)
-  expect(result.output).toMatchObject({ stdout: 'pure-memo-ok' })
-  expect(await run(true)).toEqual(result)
-  expect(hits).toBe(1)
-})
 
 it('gives package headers stable distinct inodes matching readdir only when the request opts in', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -204,7 +174,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         host,
         store: new MemoryBytesStore(),
         syncIntervalMs: 0,
-        derive: { policy: { mode: 'execute' }, attest: false },
+        derive: { policy: { mode: 'execute' } },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
@@ -250,22 +220,22 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
-    const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }, attest: boolean) => {
+    const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }) => {
       const app = await LogApplicationSession.open({
         genesis,
         identity,
         host,
         store: new MemoryBytesStore(),
         syncIntervalMs: 0,
-        derive: { policy, attest: attest ? 'all' : false },
+        derive: { policy },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
       return app
     }
 
-    const writer = await open(alice, { mode: 'execute' }, true)
-    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
+    const writer = await open(alice, { mode: 'execute' })
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 })
 
     const std = await seedStandardModules(writer.cas)
     const progRef = await putWasmContinuationProgram(writer.cas, compiled, 'public')
@@ -287,7 +257,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 1. Spawn p1 with bounded quantumFuel = 20 (must suspend mid-loop!)
     const spawn1 = await writer.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -303,6 +272,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         },
       }],
     })
+    await writer.session.publishAttestations()
     await writer.sync()
     expect((await spawn1.finalized()).outcome).toBe('accepted')
 
@@ -319,6 +289,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const fk = await writer.submit({
       updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'p1', childPid: 'p2' } } }],
     })
+    await writer.session.publishAttestations()
     await writer.sync()
     expect((await fk.finalized()).outcome).toBe('accepted')
     const p2Start = await writer.query<{ readonly status: string; readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'p2' } })
@@ -332,11 +303,10 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         if (cur.status === 'exited') return cur.resultValue
         const fence = cur.pendingContinuation !== null ? {
           incarnation: cur.pendingContinuation.incarnation,
-          expectedCheckpointRoot: cur.pendingContinuation.checkpointRoot,
+          checkpoint: parseCasRef(cur.pendingContinuation.checkpointRoot),
           consumedStepId: cur.pendingContinuation.stepId,
         } : undefined
         const step = await writer.submit({
-          attest: true,
           updates: [{
             topic: 'procs',
             input: {
@@ -349,6 +319,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
             },
           }],
         })
+        await writer.session.publishAttestations()
         await writer.sync()
         expect((await step.finalized()).outcome).toBe('accepted')
       }
@@ -443,25 +414,22 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
-    const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }, attest: boolean) => {
+    const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }) => {
       const app = await LogApplicationSession.open({
         genesis,
         identity,
         host,
         store: new MemoryBytesStore(),
         syncIntervalMs: 0,
-        derive: { policy, attest: attest ? 'all' : false },
+        derive: { policy },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
       return app
     }
 
-    const aliceApp = await open(alice, { mode: 'execute' }, true)
-    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
-
-    // Verify jetDiagnostics() API on LogApplicationSession
-    expect(aliceApp.jetDiagnostics()).toEqual({ auditMode: false, registry: null })
+    const aliceApp = await open(alice, { mode: 'execute' })
+    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 })
 
     const std = await seedStandardModules(aliceApp.cas)
     const progRef = await putWasmContinuationProgram(aliceApp.cas, compiled, 'public')
@@ -479,7 +447,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 1. Spawn resident WASI process in ONE fact with halt & per-process permissions
     const sp = await aliceApp.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -495,6 +462,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         },
       }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await sp.finalized()).outcome).toBe('accepted')
     const p1 = await aliceApp.query<{ readonly status: string; readonly waitReason: string; readonly stdout: string; readonly checkpointRoot: string; readonly ramRoot: string; readonly nextDeadlineMs: number | null }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })
@@ -515,12 +483,12 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 3. Alice delivers stdin + steps immediately in ONE fact -> WASI continuation wakes, echoes stdin, suspends for signal!
     const d1 = await aliceApp.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: { command: 'deliver', arguments: { pid: 'worker-1', kind: 'stdin', data: 'from-inbox\n', step: true } },
       }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await d1.finalized()).outcome).toBe('accepted')
     const p2 = await aliceApp.query<{ readonly status: string; readonly stdout: string; readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })
@@ -531,6 +499,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const fk = await aliceApp.submit({
       updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'worker-1', childPid: 'worker-1-clone' } } }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await fk.finalized()).outcome).toBe('accepted')
     const clone = await aliceApp.query<{ readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'worker-1-clone' } })
@@ -539,12 +508,12 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 5. Alice sends catchable SIGUSR1 to worker-1 with step: true -> guest catches it via poll_event() and exits 0!
     const sig = await aliceApp.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: { command: 'signal', arguments: { pid: 'worker-1', signal: 'SIGUSR1', step: true } },
       }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await sig.finalized()).outcome).toBe('accepted')
     const pDone = await aliceApp.query<{ readonly status: string; readonly exitCode: number; readonly stdout: string }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })
@@ -624,7 +593,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     })
     const app = await LogApplicationSession.open({
       genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     await app.sync()
     const std = await seedStandardModules(app.cas)
@@ -651,7 +620,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const readFile = () => app.query('vfs', { query: 'readRange', arguments: { path: '/stream.log', encoding: 'utf8' } })
 
     const s1 = await app.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -675,7 +643,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // Resume on next fact: must continue writing to the EXACT open fd=4 at offset 6!
     const s2 = await app.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: { command: 'deliver', arguments: { pid: 'fd-worker', kind: 'message', data: 'go', step: true } },
@@ -752,7 +719,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => app.close())
     await app.sync()
@@ -772,7 +739,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 1. Spawn interactive TTY process -> should auto-suspend on fd_read(0) with waitReason: 'stdin'
     const sp = await app.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -800,7 +766,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 2. O(1) CoW fork preserves tty + frame before resizing/delivering to original
     const fk = await app.submit({
-      attest: true,
       updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'tui-1', childPid: 'tui-fork' } } }],
     })
     await app.sync()
@@ -811,7 +776,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 3. Resize tui-1 to 120x40 and deliver stdin -> resumes, echoes delta, sees new tty_size(), presents frame #2
     const rs = await app.submit({
-      attest: true,
       updates: [
         { topic: 'procs', input: { command: 'resize', arguments: { pid: 'tui-1', cols: 120, rows: 40, step: false } } },
         { topic: 'procs', input: { command: 'deliver', arguments: { pid: 'tui-1', kind: 'stdin', data: 'hi!', step: true } } },

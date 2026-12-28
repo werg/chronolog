@@ -3,7 +3,6 @@
   "toolchain": "1.94.1",
   "target": "wasm32-unknown-unknown",
   "sources": [
-    "rust/core/Cargo.lock",
     "rust/core/Cargo.toml",
     "rust/core/finality-verifiers/Cargo.toml",
     "rust/core/finality-verifiers/src/lib.rs",
@@ -21,7 +20,7 @@
     "rust/core/tree/src/store.rs",
     "rust/core/tree/src/witness.rs"
   ],
-  "sourceSha256": "62f969bc88e81e2c9f321d8b622836c321662bd6d69f8688ba8d38e287fc54c5",
+  "sourceSha256": "390744f6db04166e45b4b80afa648b2a6342af67221928c3fe2c411099b7ffaa",
   "programs": {
     "chronolog/finality/anchor-quorum": {
       "file": "packages/peer-session/wasm/finality-anchor-quorum.wasm",

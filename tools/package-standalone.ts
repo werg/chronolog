@@ -3,6 +3,7 @@ import './lib/contain-tmp.ts'
 import { buildStandalonePackage, REPO_ROOT, type BuildStandaloneResult, type StandalonePackageSpec } from './lib/package-builder.ts'
 import { cargoNotices } from './lib/cargo-notices.ts'
 import { STANDALONE_PACKAGES } from './lib/packages.ts'
+import { UI_PACKAGE } from './lib/ui-package.ts'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -239,34 +240,42 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       'std-modules': 'packages/materializer/src/std-modules.ts',
       'reducer-types': 'packages/materializer/src/reducer-types.ts',
       'reducer-host': 'packages/materializer/src/reducer-host.ts',
+      'quickjs-interpreter': 'packages/materializer/src/quickjs-interpreter.ts',
       'protocol-engine': 'packages/materializer/src/protocol-engine.ts',
       'protocol-wasi': 'packages/materializer/src/protocol-wasi.ts',
       'protocol-artifacts': 'packages/materializer/src/protocol-artifacts.generated.ts',
       fuel: 'packages/materializer/src/fuel.ts',
       'sqlite-driver': 'packages/materializer/src/sqlite-driver.ts',
+      // For Node: the Wasm-native prover as a program of this machine
+      'native-prover': 'packages/materializer/src/native-process-prover.ts',
     },
-    portableEntries: ['index', 'std-modules', 'reducer-types', 'reducer-host', 'protocol-engine', 'protocol-wasi', 'protocol-artifacts', 'fuel', 'sqlite-driver'],
-    externals: ['quickjs-emscripten-core', '@jitl/quickjs-ng-wasmfile-release-sync'],
+    portableEntries: ['index', 'std-modules', 'reducer-types', 'reducer-host', 'quickjs-interpreter', 'protocol-engine', 'protocol-wasi', 'protocol-artifacts', 'fuel', 'sqlite-driver'],
+    externals: ['quickjs-emscripten-core'],
     // The stoppable-build compiler loads binaryen when a run first compiles; nothing else reaches it.
     dynamicExternals: ['binaryen'],
     allowedTypeImports: ['quickjs-emscripten-core', 'binaryen'],
     dependencies: {
       'quickjs-emscripten-core': '0.32.0',
-      '@jitl/quickjs-ng-wasmfile-release-sync': '0.32.0',
       binaryen: '123.0.0',
     },
     assets: [
       { src: 'packages/materializer/reducer-env.d.ts', dest: 'reducer-env.d.ts' },
       // The Raft/Malachite step reactor: read and compiled only by createWasiProtocolEngine.
       { src: 'packages/materializer/wasm/engine.wasm', dest: 'wasm/engine.wasm' },
+      { src: 'packages/materializer/wasm/quickjs.wasm', dest: 'wasm/quickjs.wasm' },
+      { src: 'packages/materializer/assets/wasm-passes.wasm', dest: 'assets/wasm-passes.wasm' },
+      { src: 'packages/materializer/assets/wasm-native-checker-metered.wasm', dest: 'assets/wasm-native-checker-metered.wasm' },
     ],
     extraExports: {
       './reducer-env': { types: './reducer-env.d.ts' },
       './engine.wasm': './wasm/engine.wasm',
+      './quickjs.wasm': './wasm/quickjs.wasm',
+      './wasm-passes.wasm': './assets/wasm-passes.wasm',
+      './wasm-native-checker-metered.wasm': './assets/wasm-native-checker-metered.wasm',
     },
     extraInputs: ['protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml', 'tools/lib/cargo-notices.ts'],
     async extraNotices(root) {
-      return '\n' + await cargoNotices(root, 'protocols/Cargo.toml', 'wasm32-wasip1')
+      return '\n' + await readFile(join(root, 'packages/materializer/quickjs/LICENSE'), 'utf8') + '\n' + await cargoNotices(root, 'protocols/Cargo.toml', 'wasm32-wasip1')
     },
     keywords: ['chronolog', 'quickjs', 'wasm', 'deterministic', 'sandbox', 'reducers'],
     async smokeTest(dir) {
@@ -279,6 +288,8 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
         import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
         import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
         import { FuelExhaustedError, FuelMeter, HOST_BYTES_PER_FUEL } from '@chronolog/materializer/fuel'
+        import { proveWasmNativeWith } from '@chronolog/materializer/native-prover'
+        assert.equal(typeof proveWasmNativeWith, 'function')
         assert.equal(typeof QuickJsSandbox, 'function')
         const meter = new FuelMeter(2)
         meter.charge(2)
@@ -309,17 +320,22 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
     readmePath: 'packages/derivations/README.md',
     entries: {
       index: 'packages/derivations/src/index.ts',
+      'clean-fork': 'packages/derivations/src/clean-fork.ts',
     },
-    portableEntries: ['index'],
+    portableEntries: ['index', 'clean-fork'],
     keywords: ['chronolog', 'derivations', 'attestations', 'clean-fork', 'sqlite'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
-        import * as drv from '@chronolog/derivations'
-        assert.equal(typeof drv.reconstructCleanForkDb, 'function')
+        import { evaluateClaims } from '@chronolog/derivations'
+        import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
+        assert.equal(typeof evaluateClaims, 'function')
+        assert.equal(typeof reconstructCleanForkDb, 'function')
       `)
     },
   },
+
+  ui: UI_PACKAGE,
 }
 
 const isMain = process.argv[1] !== undefined && join(process.argv[1]) === join(import.meta.filename)

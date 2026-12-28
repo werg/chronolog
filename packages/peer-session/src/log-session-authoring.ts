@@ -1,5 +1,4 @@
-import { opensWrites, type GuestEntry } from './datalog-authority.js'
-import { runsNote } from './announced-runs.js'
+import { opensWrites } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
@@ -8,13 +7,14 @@ import { hexToBytes, bytesToHex, principalIdHexSync, type PrincipalId } from '@c
 import {
   decodeAnyEntry, decodeEntry, decodeKernelCbor, draftOf, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
   MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, sealingDigest, showPart,
-  type AuthorityOracle, type CommandOutcomeRecord, type DomainFoldEngine, type Entry, type EntryCommand, type EntryDraft, type EntryExpectation, type EntryPart, type EntryRequest,
+  type CommandOutcomeRecord, type DomainFoldEngine, type Entry, type EntryCommand, type EntryDraft, type EntryExpectation, type EntryPart, type EntryRequest,
   type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldInterruption, type FoldRow, type KeyOf, type LogEntry, type PendingStep, type SentEntry,
 } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
 import { privateBelow } from './log-content-probe.js'
 import { declaredContent, sealedEntryContent } from './log-programs.js'
+import { assertNamedStored } from './log-result-nodes.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.js'
 import type { ApprovedSigner, Approver } from './log-approver.js'
@@ -79,7 +79,6 @@ export interface LogSessionAuthoringAccess {
    * explicitly dated at a time asked for: that one stays refused).
    */
   ownWrite(domain: string, factId: string, origin: number | null): void
-  canIAttest(entry: GuestEntry): boolean
   /** Whether what the programs of `entry` come to is known already, so nothing has to run for it. */
   ranAlready(domain: string, entry: LogEntry): Promise<boolean>
   readonly entries: EntryLogs
@@ -88,17 +87,9 @@ export interface LogSessionAuthoringAccess {
   /** The steps each stopped fold waits for. */
   readonly pendingSteps: ReadonlyMap<string, readonly PendingStep[]>
   readonly interruptedFolds: ReadonlyMap<string, FoldInterruption>
-  /** Own writes whose runs this device claims, once they are folded. */
-  readonly toClaim: Map<string, number>
-  /**
-   * What the programs of these topics are expected to compute for a write (`fuel`), by what they last did; 0 where nobody knows. `claimed`: whether a claim of it is to be
-   * expected too, which it is not where the last one was not worth sending. Null where they run nothing that anybody claims.
-   */
-  expectedRuns(domain: string, topics: readonly string[]): { readonly fuel: number; readonly claimed: boolean } | null
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
-  makeAuthorityOracle(): AuthorityOracle
   setInterruption(domain: string, err: FoldInterruptedError | null): void
   readonly liveFold: Map<string, Omit<FoldedCut, 'engine'>>
   readonly store: LogSessionStore | null
@@ -127,6 +118,7 @@ export interface LogSessionAuthoringAccess {
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
   readonly claimed: LogSessionDerivationsAccess['claimed']
+  readonly claimFacts: LogSessionDerivationsAccess['claimFacts']
 }
 
 /**
@@ -146,6 +138,8 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   readonly datedByClock?: boolean
   /** What the clock said when a simulation ran just these commands: what it found needn't run again where it still holds. */
   readonly ranAtMs?: number
+  /** Its programs run already, as of `ranAtMs` (`LogSession.readOrWrite`): its fold joins them. */
+  readonly running?: boolean
   /** The most fuel the command may use. */
   readonly fuel?: number
   /** The family's root log (`familyRootOf`), if its other logs may take the write over. A guest's never may. */
@@ -178,8 +172,6 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    * signed reference to at most `PREVIEW_MAX_BYTES` of public content (`log-previews.ts`).
    */
   readonly previews?: readonly PreviewAttachment[]
-  /** Claim what this device runs for the write (`chronolog:derive`), in an entry that follows it. */
-  readonly attest?: boolean
   /** Abort this write, as long as nobody has it: before it is stored. Its programs run after that. */
   readonly signal?: AbortSignal
   /** Called once the write is stored and on its way to the links, before its programs ran. */
@@ -220,7 +212,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     const { draft, signer } = await (await import(/*! @chronolog-lazy */ './session-approvals.js')).askApprover(session, approver, params.domain, { ...said, ...(signers.length > 0 ? { signers } : {}) })
     params.signal?.throwIfAborted()
     return commitAuthored(session, params.domain, { ...draft, at: session.authorNow(params.domain) }, {
-      signer, attest: false,
+      signer,
       ...(params.signal !== undefined ? { signal: params.signal } : {}),
       ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
     ...(params.onSent !== undefined ? { onSent: params.onSent } : {}),
@@ -232,7 +224,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.approved === true ? { approved: true } : {}),
   }, {
     ...(params.authorTimeMs !== undefined && params.datedByClock !== true ? { backdated: true } : {}),
-    attest: params.attest ?? false,
+    ...(params.running === true ? { running: true } : {}),
     ...(params.authoredEpoch !== undefined ? { epoch: params.authoredEpoch } : {}),
     ...(params.signal !== undefined ? { signal: params.signal } : {}),
     ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
@@ -370,11 +362,12 @@ const SHOWN_AFTER_MS = 50
  * before its programs ran: that may take long, and others can run them meanwhile.
  */
 export async function commitAuthored(session: LogSessionAuthoringAccess, domain: string, draft: OwnDraft, options: {
-  readonly attest: boolean
   /** Seal it for this epoch, not for the newest one this device has a key of. */
   readonly epoch?: string
   /** Abort before the entry is stored (`authorCommand`'s `signal`). */
   readonly signal?: AbortSignal
+  /** `authorCommand`'s. */
+  readonly running?: boolean
   /**
    * Called with the write's final id (after any claims went into it), in the domain's lock, before
    * it is folded or any change names it: whatever shows the write can find it by then.
@@ -389,7 +382,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
 }): Promise<AuthoredWrite> {
   options.signal?.throwIfAborted()
   const writing = session.writing(domain, draft.at)
-  if (options.backdated === true) writing.keep()
+  // One whose programs run already keeps its date, which they saw (`LogSession.readOrWrite`)
+  if (options.backdated === true || options.running === true) writing.keep()
   const group: PendingOutboxItem[] = []
   let folded: () => Promise<AuthoredWrite>
   try {
@@ -399,14 +393,16 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     try {
       staged = await stageAuthored(session, domain, draft, { ...options, writing }, group)
       const origin = options.backdated ? null : staged.entry.head.at
-      const writer = session.outboxWriter
+      const writer = session.outboxWriter, cas = session.claimed.cas()
+      // Its programs run and its result shows meanwhile. But nobody hears of content that this device may not have a moment later
+      if (cas !== undefined) await assertNamedStored(cas, staged.entry)
       if (writer !== undefined) group.splice(0, group.length, ...group.map(item => ({ ...item, writer })))
       // Decided before it is stored: a mark missing there can never be given it later
       seqs = session.store?.putAuthored(group.map(item => session.writesUnsent(domain, item.entry) ? { ...item, row: { ...item.row, unsent: true } } : item), origin)
       await session.store?.flush()
     } catch (error) {
       if (group.length > 0) {
-        for (const item of group) { session.entries.drop(domain, item.factId); session.storing.delete(item.factId) }
+        for (const item of group) { session.entries.drop(domain, item.factId); session.storing.delete(item.factId); session.claimFacts.delete(item.factId) }
         await session.rebuildDomainEngine(domain)
       }
       throw error
@@ -476,17 +472,10 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   // late for good. The two are apart only as far as its topics allow
   const behindMs = session.engines.get(domain)?.clockBehindMs(topics) ?? 0
   let at = draft.at, clock = ran != null && at - ran <= behindMs ? ran : at
-  // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
-  let said = draftOf(entry)
+  // It says what it said when it was asked for: the caller may change its objects meanwhile
+  const said = draftOf(entry)
   const make = () => {
     ;({ open, entry } = openOwn(session, domain, { ...said, at, clock: clock < at && at - clock <= behindMs ? clock : null }, undefined, author))
-  }
-  // What it computes counts in this log alone, also where other logs may take the write over
-  const runs = options.attest && topics.length > 0 && session.canIAttest({ ...entry, family: null }) ? session.expectedRuns(domain, topics) : null
-  // Others wait for what it says is to come
-  if (runs?.claimed === true) {
-    said = { ...said, notes: [...said.notes ?? [], runsNote(runs.fuel)] }
-    make()
   }
   /** It goes out now, unless something has to run once more. */
   const date = (): boolean => {
@@ -500,7 +489,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   let stands = clock < at
   if (stands) {
     make()
-    if (!await session.ranAlready(domain, entry)) {
+    if (options.running !== true && !await session.ranAlready(domain, entry)) {
       stands = false
       writing.free()
       at = clock = session.authorNow(domain)
@@ -526,7 +515,6 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     session.storing.add(factId)
     session.entries.hold(domain, row, entry)
     if (entry.signers.length > 0) session.keepKeys(entry.signers)
-    if (runs !== null) session.toClaim.set(factId, runs.fuel)
     // At its authored place, as every replica folds it: joined to the fold going on, or onto it
     return session.appendLive(domain, entry)
   })

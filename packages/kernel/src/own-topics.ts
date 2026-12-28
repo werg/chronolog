@@ -1,4 +1,5 @@
-import type { AuthorityOracle, DomainProgram } from './domain-fold.js'
+import type { DomainProgram } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 
 /**
  * The command that gives a topic a reducer of its own, replaces that, seals it or hands the topic on (docs/TOPIC_TREE.md). The fold
@@ -30,12 +31,13 @@ export interface ReducerAsked {
   readonly input: unknown
   readonly author: string
   readonly account: string | null
-  readonly position: number
-  readonly authority: AuthorityOracle
+  readonly rules: LogRules
   /** Whether the topic is there, and what stands beside it. */
   readonly there: boolean
   readonly has: (topic: string) => boolean
   readonly was: OwnTopic | undefined
+  /** Whether a topic, or a family of them, stands below the name. */
+  readonly over: boolean
   /** The nearest topic above it that somebody introduced. */
   readonly above: OwnTopic | undefined
 }

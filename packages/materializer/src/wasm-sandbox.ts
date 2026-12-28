@@ -11,16 +11,10 @@ export {
 } from './wasm-instrumentation.js'
 export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
 
-import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm, setOwn } from '@chronolog/canonical'
-import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
+import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
-  isJetOutcome,
-  USAGE_COUNTER_KINDS,
   WASM_INSTRUCTIONS_PER_FUEL,
-  type ChronologJet,
-  type JetOutcome,
-  type HostCapabilityProfile,
-  type JetRegistry,
   type UsageVector,
 } from '@chronolog/kernel'
 import {
@@ -117,63 +111,6 @@ export type WasmReducerInvocationResult =
   | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector }
   | { readonly ok: false; readonly code: string; readonly detail?: string; readonly usage?: UsageVector }
 
-/** Projection used to compare jet and canonical results: bytes become `{ $bytes: hex }`. */
-function jetComparable(value: unknown): JsonValue {
-  if (value instanceof Uint8Array) return { $bytes: bytesToHex(value) }
-  if (Array.isArray(value)) return value.map(jetComparable)
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, JsonValue> = {}
-    for (const [k, v] of Object.entries(value)) if (v !== undefined) setOwn(out, k, jetComparable(v))
-    return out
-  }
-  return value as JsonValue
-}
-
-const JET_COMPARE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxNodes: 4_000_000, maxDepth: 256 }
-
-/** Canonical comparison key of a jet/canonical outcome: value, usage and whether depth is exhausted. */
-function jetOutcomeKey(outcome: JetOutcome): string {
-  return canonicalJson({
-    value: jetComparable(outcome.value),
-    usage: jetComparable(outcome.usage),
-    stackExhausted: outcome.maxCallDepth > WASM_MAX_CALL_DEPTH,
-  }, JET_COMPARE_LIMITS)
-}
-
-/**
- * Differential verification oracle for a `ChronologJet`: runs both the accelerated jet and the
- * canonical reference executor over the exact same test inputs, comparing the canonical JSON of
- * each `JetOutcome` (value, usage vector, and whether the depth budget is exhausted). Any mismatch
- * or malformed outcome quarantines the jet in `registry` (when provided) and returns `ok: false`.
- */
-export async function verifyJetEquivalence<TInput, TContext, TOutput>(params: {
-  readonly jet: ChronologJet<TInput, TContext, TOutput>
-  readonly canonical: (input: TInput, ctx: TContext) => JetOutcome<TOutput> | Promise<JetOutcome<TOutput>>
-  readonly inputs: readonly { readonly input: TInput; readonly ctx: TContext }[]
-  readonly registry?: JetRegistry
-}): Promise<{
-  readonly ok: boolean
-  readonly checked: number
-  readonly mismatchIndex?: number
-  readonly reason?: string
-}> {
-  for (let i = 0; i < params.inputs.length; i++) {
-    const { input, ctx } = params.inputs[i]!
-    const [jetOut, canonicalOut] = await Promise.all([
-      Promise.resolve(params.jet.invoke(input, ctx)),
-      Promise.resolve(params.canonical(input, ctx)),
-    ])
-    let reason: string | null = null
-    if (!isJetOutcome(jetOut)) reason = `JET_OUTCOME_MALFORMED:index=${i}`
-    else if (jetOutcomeKey(jetOut) !== jetOutcomeKey(canonicalOut)) reason = `JET_EQUIVALENCE_MISMATCH:index=${i}`
-    if (reason !== null) {
-      params.registry?.quarantine(params.jet.jetId, reason)
-      return { ok: false, checked: i + 1, mismatchIndex: i, reason }
-    }
-  }
-  return { ok: true, checked: params.inputs.length }
-}
-
 /**
  * Settle `opsSpent` metered WASM instructions of one export call into `fuel`, exactly as the
  * canonical instrumented path does: past the call's budget the meter latches exhausted.
@@ -188,21 +125,6 @@ function settleWasmOps(fuel: FuelMeter, budget: bigint, left: bigint): void {
 }
 
 /**
- * Charge a `wasm-pure` jet's reported usage exactly as the canonical instrumented call would have:
- * its `wasmOps` against the call's instruction budget, every other counter at face value, then the
- * depth budget. Throws `FuelExhaustedError` / `WasmStackExhaustedError` where the canonical call would.
- */
-export function chargeWasmJetOutcome(fuel: FuelMeter, outcome: JetOutcome): void {
-  if (fuel.exhausted) throw new FuelExhaustedError()
-  const budget = BigInt(fuel.remaining) * BigInt(WASM_INSTRUCTIONS_PER_FUEL)
-  settleWasmOps(fuel, budget, budget - BigInt(outcome.usage.wasmOps))
-  for (const kind of USAGE_COUNTER_KINDS) {
-    if (kind !== 'wasmOps' && outcome.usage[kind] > 0) fuel.chargeResource(kind, outcome.usage[kind])
-  }
-  if (outcome.maxCallDepth > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
-}
-
-/**
  * Pure deterministic WebAssembly execution engine for Chronolog reducers and libraries.
  * - Validates, meters and NaN-canonicalizes each cas:sha256-<hash> binary ONCE and caches the
  *   compiled WebAssembly.Module in memory.
@@ -211,28 +133,16 @@ export function chargeWasmJetOutcome(fuel: FuelMeter, outcome: JetOutcome): void
  */
 export interface WasmSandboxOptions extends WasmPolicy {
   readonly maxCachedModules?: number
-  /** Optional conforming JetRegistry for accelerated execution (bypassed when `auditMode: true`). */
-  readonly jetRegistry?: JetRegistry
-  /** When true, always execute canonical WASM and never dispatch through `jetRegistry`. */
-  readonly auditMode?: boolean
-  /** Optional host capability profile for diagnostics and jet selection. */
-  readonly hostCapabilities?: HostCapabilityProfile
 }
 
 export class WasmSandbox {
   readonly #moduleCache = new Map<string, CompiledWasmEntry>()
   readonly #maxCachedModules: number
-  readonly #jetRegistry: JetRegistry | undefined
-  readonly #auditMode: boolean
   readonly #forbidFloats: boolean
-  readonly hostCapabilities: HostCapabilityProfile | undefined
 
   constructor(options: WasmSandboxOptions = {}) {
     this.#maxCachedModules = options.maxCachedModules ?? 128
-    this.#jetRegistry = options.jetRegistry
     this.#forbidFloats = options.forbidFloats === true
-    this.#auditMode = options.auditMode === true
-    this.hostCapabilities = options.hostCapabilities
   }
 
   get cachedModuleCount(): number {
@@ -416,18 +326,6 @@ export class WasmSandbox {
     args: readonly number[],
     host: WasmCallHostContext,
   ): number {
-    if (!this.#auditMode && !this.#forbidFloats && !host.forbidFloats && this.#jetRegistry !== undefined) {
-      const jet = this.#jetRegistry.resolve(wasmHash, { profileId: 'wasm-pure' })
-      if (jet !== null) {
-        const outcome = jet.invoke({ exportName, args }, host)
-        if (isJetOutcome(outcome) && typeof outcome.value === 'number' && Number.isFinite(outcome.value)) {
-          chargeWasmJetOutcome(host.fuel, outcome)
-          return Object.is(outcome.value, -0) ? 0 : outcome.value
-        }
-        // A malformed (or asynchronous) outcome is never trusted: quarantine and run canonically.
-        this.#jetRegistry.quarantine(jet.jetId, 'JET_OUTCOME_MALFORMED')
-      }
-    }
     const { instance, metered } = this.#instantiate(wasmHash, host)
     const fn = instance.exports[exportName]
     if (typeof fn !== 'function') throw new Error(`WASM_EXPORT_NOT_FOUND:${exportName}`)

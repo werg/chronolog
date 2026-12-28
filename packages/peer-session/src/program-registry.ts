@@ -7,19 +7,19 @@
  *
  * - `finality`: finality verifier programs (a `VerifierBinding` names one);
  * - `proof`: pinned proof verifiers (the sequence verifier, the Lean kernel checker);
- * - `interpreter`, `rules`, `hook`: program runtimes, authority rule sets and their hooks.
+ * - `interpreter`: program runtimes.
  *
  * A domain lists the names it uses (`DomainRecord.uses`, what its topics allow; default every
  * standard name): a replica loads only those programs, and a binding may name only a listed one.
  */
 import { utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
-import { RECEIPT_VERIFIER_CAS_REF } from '../../materializer/src/receipt-verifier-artifact.js'
+import { QUICKJS_INTERPRETER_REF } from '../../materializer/src/quickjs-interpreter-artifact.js'
+import { WASM_NATIVE_CHECKER_CAS_REF } from '../../materializer/src/wasm-native-checker-artifact.js'
 import { ANCHOR_QUORUM_PROGRAM_REF, SEQUENCE_PROGRAM_REF } from './finality-programs.generated.js'
 import { programRef } from './program-bodies.js'
 import { SEQUENCE_KINDS, type SequenceKind } from './settled-sequence.js'
 
-export type RegistryKind = 'interpreter' | 'proof' | 'finality' | 'rules' | 'hook'
+export type RegistryKind = 'interpreter' | 'proof' | 'finality'
 
 /** One registry entry from `from` on. */
 export interface RegistrySegment {
@@ -47,29 +47,25 @@ export const REDUCER_SANDBOX_PROFILE = 'reducer-sandbox/v1'
 /** The interpreter a binding runs under when it names none. */
 export const DEFAULT_INTERPRETER = 'quickjs'
 
-/**
- * The CAS ref of the reducer runtime this client embeds: its exact build name
- * (`DEFAULT_RUNTIME_MANIFEST.js`, which versions the host bridge and kernel semantics too). A binding
- * whose interpreter resolves to another ref does not run here (`vm:module_rejected`).
- */
-export const QUICKJS_INTERPRETER_REF = programRef(utf8(DEFAULT_RUNTIME_MANIFEST.js))
+/** The interpreter this client was built with, by the hash of its body. Another one is fetched like any program a registry names. */
+export { QUICKJS_INTERPRETER_REF }
 
-/** The interpreter of batch programs (docs/BATCH_PROGRAMS.md), which every client embeds: its name in a binding, and its exact build. */
+/** The interpreter of batch programs (docs/BATCH_PROGRAMS.md): its name in a binding. */
 export const BATCH_INTERPRETER = 'batch'
+/** It stands for the WebAssembly engine of whatever device runs them, which no log can carry: so the hash of a name, not of a body, is right here. */
 export const BATCH_INTERPRETER_REF = programRef(utf8('chronolog/batch-program/v1'))
 
 /** The CAS ref of the Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`, docs/CROSS_DOMAIN.md §4). */
 export const ZK_SHOWN_VERIFIER_NAME = 'zk-shown'
-export const ZK_SHOWN_VERIFIER_REF = 'cas:sha256-532913680c226968714d637e1ef538dc65b03929c327b2f46f252ab4dc92a9c7'
+export const ZK_SHOWN_VERIFIER_REF = 'cas:sha256-e5bae1d533efebc288527fbf744a6393203ea211ccf7947de7d160eb011c1966'
 export const ZK_SHOWN_PROFILE = 'zk-shown/v1'
 
-/** The entries the genesis seeds into every log's registry (until a `registry_entry` fact rotates one). */
+/** The entries every log's registry starts with, besides the interpreter that its genesis names (until a `registry_entry` fact rotates one). */
 export const STANDARD_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'>> = new Map([
   ['anchor-quorum', { registry: 'finality', ref: ANCHOR_QUORUM_PROGRAM_REF, profile: ANCHOR_QUORUM_PROFILE }],
-  ['risc0', { registry: 'proof', ref: RECEIPT_VERIFIER_CAS_REF, profile: 'risc0/v1' }],
+  ['wasm-native', { registry: 'proof', ref: WASM_NATIVE_CHECKER_CAS_REF, profile: 'wasm-native/v1' }],
   ['lean-kernel', { registry: 'proof', ref: LEAN_KERNEL_VERIFIER_REF, profile: 'lean4-kernel/v1' }],
   [ZK_SHOWN_VERIFIER_NAME, { registry: 'proof', ref: ZK_SHOWN_VERIFIER_REF, profile: ZK_SHOWN_PROFILE }],
-  [DEFAULT_INTERPRETER, { registry: 'interpreter', ref: QUICKJS_INTERPRETER_REF, profile: REDUCER_SANDBOX_PROFILE }],
   [BATCH_INTERPRETER, { registry: 'interpreter', ref: BATCH_INTERPRETER_REF, profile: 'batch-program/v1' }],
 ] as const)
 
@@ -85,8 +81,8 @@ export const SEQUENCE_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'
   SEQUENCE_KINDS.map(kind => [kind, { registry: 'finality' as const, ref: SEQUENCE_PROGRAM_REF, profile: sequenceProfile(kind) }]),
 )
 
-/** The names a domain uses when it lists none: every standard entry, ascending. */
-export const STANDARD_USES: readonly string[] = Object.freeze([...STANDARD_REGISTRY.keys()].sort())
+/** The names a domain uses when it lists none: every entry a log starts with, ascending. */
+export const STANDARD_USES: readonly string[] = Object.freeze([...STANDARD_REGISTRY.keys(), DEFAULT_INTERPRETER].sort())
 
 /** The entry `name` has at `position`: the log's segment starting at or before it, else undefined. */
 export function registryEntryAt(registry: ReadonlyMap<string, readonly RegistrySegment[]>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {

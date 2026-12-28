@@ -5,11 +5,11 @@ import { createLog, createLogIdentity, LogApplicationSession, LogService, notary
 import { canonicalJson, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import { bytesToBase64, decodeUtf8, perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
-import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, putTreeDag, readBlobDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, openContentList, parseCasRef, putTreeDag, readBlobDag, readBlobDagSync } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
-import { digestStr, driveTreeCommands, type DriveTree } from './wasi-proc-v3-vfs.js'
+import { digestStr, driveTreeCommands, driveTreeFile, type DriveCommand, type DriveTree } from './wasi-proc-v3-vfs.js'
 import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
 import { clearSideBuilds, clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
@@ -26,6 +26,14 @@ const open = (path: number, length: number, flags = 0) =>
 const fd = '(i32.load (i32.const 0))'
 /** The command that puts `files` below `/note/site`. */
 const writeTree = (files: DriveTree['files']) => driveTreeCommands([{ path: '/note/site', files }], [])[0]!
+/** `commands` without the inodes that the step chose, in the list of a `writeTree` too: what the drive counts for itself where nobody has looked. */
+const withoutInodes = (cas: ContentAddressedStore, commands: unknown) => (commands as DriveCommand[]).flatMap(({ command, arguments: { ino: _, ...args } }) => {
+  if (command !== 'writeTree') return [{ command, arguments: args }]
+  const held = (hash: string) => cas.getSyncView(hash, 'public')!
+  const list = openContentList(parseCasRef(args.tree as string), hashes => hashes.map(held))
+  const { files } = JSON.parse(decodeUtf8(readBlobDagSync(cas, parseCasRef(list.text as string), 'public', hash => { throw new Error(`missing:${hash}`) }))) as { files: DriveTree['files'] }
+  return driveTreeCommands([{ path: args.path as string, files: files.map(([path, ref, size, mode, mtimeNs]) => driveTreeFile(path, ref, size, mode ?? undefined, mtimeNs ?? undefined)) }], [])
+})
 const check = (call: string, errno = 0) => `(if (i32.ne ${call} (i32.const ${errno})) (then (unreachable)))`
 const wait = '(loop $wait (br_if $wait (i32.eqz (call $wait (i32.const 0)))))'
 const read = `${check(open(64, 11))}
@@ -336,7 +344,7 @@ it('commits a suspended save and reopens the externally edited file', async cont
     creator: identity, creatorAccountId: 'editor',
   })
   const app = await LogApplicationSession.open({
-    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
+    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -487,25 +495,25 @@ it('mounts input packages read-only at /pkg in a resident process, outside its d
 })
 
 // CLOCK_REALTIME (0) is the operation's time, the CPU clock (2) the work done, 1,500 units of fuel a
-// microsecond, and CLOCK_MONOTONIC (1) the later of this and every earlier operation time the clock was
-// read at, plus the CPU clock.
+// microsecond, and CLOCK_MONOTONIC (1) the time since the job started, plus the CPU clock.
 const clockSpin = `
   (local.set $r (call $now (i32.const 0)))
   (local.set $c (call $now (i32.const 2)))
   (local.set $m (call $now (i32.const 1)))
-  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (local.get $r)))
-  (call $is (i64.lt_u (i64.sub (i64.sub (local.get $m) (local.get $c)) (local.get $r)) (i64.const 1000)))
+  (call $is (i64.ge_u (local.get $m) (local.get $c)))
+  (call $is (i64.lt_u (i64.sub (local.get $m) (local.get $c)) (i64.const 1000)))
   ;; Wait 5 us by spinning on the monotonic clock: it advances with the work done.
   (local.set $end (i64.add (local.get $m) (i64.const 5000)))
   (loop $spin (br_if $spin (i64.lt_u (call $now (i32.const 1)) (local.get $end))))
   (call $print (i32.const 600) (i32.const 5))
   (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
-  ;; Resumed, at any operation time: the clock never runs back.
+  ;; Resumed: the clock went on by as much as the operation's time.
   (local.set $c (call $now (i32.const 2)))
   (local.set $m (call $now (i32.const 1)))
   (call $is (i64.ge_u (local.get $m) (local.get $end)))
+  (local.set $r (i64.sub (call $now (i32.const 0)) (local.get $r)))
   (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (local.get $r)))
-  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (call $now (i32.const 0))))
+  (call $is (i64.lt_u (i64.sub (local.get $m) (local.get $c)) (i64.add (local.get $r) (i64.const 1000))))
   (call $print (i32.const 606) (i32.const 3))`
 
 it('advances the monotonic clock with fuel across steps and forks, identically on replay', async () => {
@@ -513,7 +521,7 @@ it('advances the monotonic clock with fuel across steps and forks, identically o
   const descriptor = await guest(cas, clockSpin, '(data (i32.const 600) "spun\\n") (data (i32.const 606) "ok\\n")')
   const step = async (timeMs: number, quantum: Record<string, unknown>) => (await executeWasiProcV3({
     cas, descriptor, partition: 'public', context: {},
-    inputs: { timeMs, intentId: 'a'.repeat(64), quantum: { entry: '_start', quantumFuel: 50_000, ...quantum } },
+    inputs: { timeMs, elapsedMs: timeMs - T, intentId: 'a'.repeat(64), quantum: { entry: '_start', quantumFuel: 50_000, ...quantum } },
   })).output as { status: string; stdout?: string; checkpointRoot: string; cumulativeFuelUsed: string; rejected?: string }
   const T = 1_700_000_000_000
   const first = await step(T, {})
@@ -523,8 +531,8 @@ it('advances the monotonic clock with fuel across steps and forks, identically o
   expect(Number(first.cumulativeFuelUsed)).toBeLessThan(10_000)
   expect(await step(T, {})).toEqual(first)
   const resume = (timeMs: number) => step(timeMs, { checkpointRoot: first.checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
-  // Forks of one checkpoint resumed by an earlier and a later operation both continue its clock.
-  for (const at of [T - 60_000, T + 60_000]) expect(await resume(at)).toMatchObject({ status: 'exited', stdout: 'spun\nok\n' })
+  // Forks of one checkpoint resumed at once and later both continue its clock.
+  for (const at of [T, T + 60_000]) expect(await resume(at)).toMatchObject({ status: 'exited', stdout: 'spun\nok\n' })
   // Retained and restored: a spin interrupted every 1,000 units of fuel reaches the same end.
   let cut = await step(T, { quantumFuel: 1_000 })
   for (let i = 0; cut.status === 'suspended' && cut.stdout === '' && i < 64; i++) {
@@ -902,10 +910,12 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
   const request = `${JSON.stringify({ call: 'link', request: { from: '/pkg/wheels/pkg', to: '/mnt/note/site' } })}\n`
   const step = async (extra: Parameters<typeof linkGuest>[3], paths?: number) => {
     const d = await deviceDescriptors(cas, linkGuest(request, null, false, extra))
-    return (await executeWasiProcV3({
+    const { output } = await executeWasiProcV3({
       cas, descriptor: { ...d.resident, packages: { wheels: tree.ref } }, context: { drive: drive('A') }, partition: 'public',
       inputs: { quantum: { entry: '_start', quantumFuel: 50_000, vfsAllow: ['/mnt/note'], ...(paths === undefined ? {} : { paths }) } },
-    })).output as { status?: string; stdout?: string; commands?: unknown[] }
+    })
+    const { commands, ...rest } = output as { status?: string; stdout?: string; commands?: unknown[] }
+    return { ...rest, ...(commands === undefined ? {} : { commands: withoutInodes(cas, commands) }) }
   }
   const data = `(data (i32.const 300) "mnt/note/site/a.py") (data (i32.const 330) "mnt/note/site/RECORD")
     (data (i32.const 360) "mnt/note/site/sub") (data (i32.const 380) "mnt/note/a") (data (i32.const 400) "mnt/note")
@@ -919,6 +929,8 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
   const moveSub = '(call $rename (i32.const 3) (i32.const 360) (i32.const 17) (i32.const 3) (i32.const 420) (i32.const 18))'
   expect(await step({ data, after: `(call $ok ${rename}) (call $is ${rmdir(360, 17)} (i32.const 55)) (call $is ${stat(300, 18)} (i32.const 44)) (call $ok ${moveSub})` }))
     .toMatchObject({ status: 'suspended', commands: [
+      // Made by the link, with inodes that the program may still ask for
+      ...['/note/site', '/note/site/sub'].map(path => ({ command: 'mkdir', arguments: { path } })),
       command,
       { command: 'writeFile', arguments: { path: '/note/site/RECORD', base64: bytesToBase64(utf8('print(1)')), mode: 0o644 } },
       { command: 'move', arguments: { from: '/note/site/sub', to: '/note/site/sub2' } },
@@ -930,6 +942,8 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
     .toMatchObject({ status: 'suspended', commands: [
       { command: 'delete', arguments: { path: '/note/a' } },
       { command: 'delete', arguments: { path: '/note' } },
+      // The program has seen its inode
+      { command: 'mkdir', arguments: { path: '/note' } },
       { command: 'writeTree', arguments: { path: '/note/site', tree: expect.any(String) } },
     ] })
 })
@@ -941,7 +955,7 @@ it('applies a link with the step that made it, and the next step reads the files
     creator: identity, creatorAccountId: 'installer',
   })
   const app = await LogApplicationSession.open({
-    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
+    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -982,7 +996,7 @@ it('gives a process that sets no budget more than 20 steps, and one with a budge
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'worker' })
-  const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+  const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
   context.onTestFinished(() => app.close())
   await app.sync()
   const loop = wat(`(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1)
@@ -1159,7 +1173,7 @@ it('goes on in a next step once it changed as many drive paths as one fold call 
         inputs: { quantum: { entry: '_start', quantumFuel: 100_000_000, vfsAllow: ['/mnt/note'], ...(paths === undefined ? {} : { paths }), ...(from === undefined ? {} : { checkpointRoot: from }) } } })
       const step = output as { waitReason: string; checkpointRoot: string; commands: unknown }
       from = step.checkpointRoot
-      steps.push([step.waitReason, step.commands])
+      steps.push([step.waitReason, withoutInodes(cas, step.commands)])
     } while (steps.at(-1)![0] === 'quantum')
     return steps
   }
@@ -1178,4 +1192,68 @@ it('goes on in a next step once it changed as many drive paths as one fold call 
     ['quantum', [...files(792, 1050), ...awayAndBack, ...files(1050, 1400), ...awayAndBack, ...files(1400, 1584)]],
     ['input', [...files(1584, 1750), ...awayAndBack, ...files(1750, 1900)]],
   ])
+})
+
+it('charges identical host-call fuel in quantum and one-shot modes for all 14 zero-byte WASI calls', async () => {
+  const raw = wat(`(module
+    (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "environ_sizes_get" (func $env_sizes (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "environ_get" (func $env_get (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "clock_res_get" (func $clock_res (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "clock_time_get" (func $clock_time (param i32 i64 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_prestat_get" (func $prestat (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $prestat_name (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $fdstat_flags (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_seek" (func $seek (param i32 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_tell" (func $tell (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 64) "/tmp/f")
+    (func (export "_start")
+      (drop (call $args_sizes (i32.const 0) (i32.const 4)))
+      (drop (call $args_get (i32.const 128) (i32.const 256)))
+      (drop (call $env_sizes (i32.const 0) (i32.const 4)))
+      (drop (call $env_get (i32.const 128) (i32.const 512)))
+      (drop (call $clock_res (i32.const 0) (i32.const 16)))
+      (drop (call $clock_time (i32.const 1) (i64.const 0) (i32.const 16)))
+      (drop (call $prestat (i32.const 3) (i32.const 16)))
+      (drop (call $prestat_name (i32.const 3) (i32.const 32) (i32.const 1)))
+      (drop (call $fdstat (i32.const 3) (i32.const 16)))
+      (drop (call $fdstat_flags (i32.const 1) (i32.const 0)))
+      (drop (call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 6) (i32.const 9) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $seek (i32.load (i32.const 0)) (i64.const 0) (i32.const 0) (i32.const 16)))
+      (drop (call $tell (i32.load (i32.const 0)) (i32.const 16)))
+      (drop (call $close (i32.load (i32.const 0))))
+      (drop (call $yield))
+    )
+  )`)
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const moduleHash = await cas.put(raw, [], 'public')
+  const oneShotDesc = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+    profile: WASI_PROC_V3_PROFILE,
+    program: casRef(moduleHash),
+    maxMemoryBytes: 256 * 1024,
+    maxFuel: 100_000,
+  }
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(raw, {
+    allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
+  }), 'public')
+  const quantumDesc = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+    profile: WASI_PROC_V3_PROFILE,
+    program,
+    maxMemoryBytes: 256 * 1024,
+    maxFuel: 100_000,
+  }
+  const env = { HOME: '/tmp' }
+  const oneShot = await executeWasiProcV3({ cas, descriptor: oneShotDesc, partition: 'public', context: {}, inputs: { args: ['p'], env } })
+  const quantum = await executeWasiProcV3({ cas, descriptor: quantumDesc, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', args: ['p'], env, quantumFuel: 50_000 } } })
+  expect(oneShot.output).toMatchObject({ exitCode: 0 })
+  expect(quantum.output).toMatchObject({ status: 'exited', exitCode: 0 })
+  expect((quantum.output as { fuelUsed: number }).fuelUsed).toBe((oneShot.output as { fuelUsed: number }).fuelUsed)
 })

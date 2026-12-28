@@ -7,19 +7,19 @@ import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 
 const MEMORY = 1 << 20
-/** What `proofs/wasi/fixtures/posix-v1/fifos.wat` prints, a line for each part: the errnos and numbers that Linux gives. */
+/** What `proofs/system/fixtures/posix-v1/fifos.wat` prints, a line for each part: the errnos and numbers that Linux gives, with a umask of 022. */
 const FIFOS = [
   '00 20 44 28 00 00 00 06 36 00 00 00 00 06 00 ',
   '60 00 00 00 00 00 00 00 00 06 00 00 00 01 00 00 03 00 00 00 06 00 00 00 00 01 01 00 00 00 02 64 ',
   '00 00 00 05 00 00 07 00 00 00 05 00 00 07 ',
   '00 04 00 00 00 00 04 00 ',
   '00 06 00 10 00 60 00 00 00 00 05 ',
-  '00 00 00 00 60 00 00 01 00 00 00 00 00 04 00 00 00 06 54 ',
+  '00 00 00 00 60 00 00 01 00 00 00 00 00 04 00 00 00 06 36 ',
   '',
 ]
 
 it('opens FIFOs as Linux does, also in a job that is saved while they are open', async () => {
-  const wasm = new Uint8Array(await readFile(new URL('../../../proofs/wasi/fixtures/posix-v1/fifos.wasm', import.meta.url)))
+  const wasm = new Uint8Array(await readFile(new URL('../../../proofs/system/fixtures/posix-v1/fifos.wasm', import.meta.url)))
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), common = { profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: 50_000_000 }
   const { output } = await executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: {},
     descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, ...common, processes: WASI_PROC_V3_PROCESSES_V1, program: casRef(await cas.put(wasm, [], 'public')) } })

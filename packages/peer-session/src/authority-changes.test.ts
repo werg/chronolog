@@ -7,8 +7,9 @@ import type { AuthorityCheck } from './authority-sources.js'
 import { readSources, settleSources } from './source-rules.js'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type ChangeKind } from './authority-changes.js'
+import { lawId, signLawRefutation, type Law } from './laws.js'
 import {
-  acceptMessage, admitAs, admitKeyringAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
+  acceptMessage, admitAs, admitKeyringAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
   AUTHORITY_DOMAIN, type AuthorityAssertion,
 } from './datalog-authority.js'
 import { anchorBinding } from './domain-records.js'
@@ -22,7 +23,6 @@ import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from '.
 import type { ShownWithKeys } from './log-session-types.js'
 import { programRef } from './program-bodies.js'
 import { REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
-import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 
 const T0 = 1_000_000
 const LEDGER = '/'
@@ -34,10 +34,13 @@ const PROGRAM = programRef(utf8('export default {}'))
 const OTHER = programRef(utf8('export default { other: true }'))
 const program = (module: string) => ({ module, exportName: 'default', imports: {}, builtins: {}, initialState: null })
 const hex = 'c'.repeat(64)
+const sampleLaw: Law = { checker: hex, asks: ['a', 'b'], shell: null, of: 'whole' }
+const sampleLawId = lawId(sampleLaw)
 
 /** Takes any root and any seat: what is asked here is what comes of them. */
 const believes: AuthorityCheck = {
   source: v => ({ name: 'home', record: { rule: v, steps: [], roots: [] } }), seated: () => true, rules: { readSources, settleSources }, decides: Decides,
+  lawProof: () => ({ ok: true, output: null }),
   take: ({ of, root, rows }, record) => ({ record, takes: [], ended: false, given: { of, root, by: { throughMs: T0, authorityMs: T0, step: { number: 0, hash: hex }, weight: 1 },
     rows: rows.map(({ path }) => (path[0] === 'seats' ? { path, found: 'record' as const, value: new Uint8Array(64), taken: null } : { path, found: 'value' as const, value: 0xffff_ffff, taken: null })) } }),
 }
@@ -66,7 +69,7 @@ class Log {
   act(by: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], after = 1, shown?: ShownWithKeys): this {
     this.time += after
     const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions, ...(shown === undefined ? {} : { shown }) })
-    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time, undefined, believes)
+    const result = applyAuthorityEntry(this.rules, this.regs, fact.said, this.time, believes)
     if (!result.ok) throw new Error(`${assertions.map(a => a.relation).join()}: ${result.code}: ${result.reason}`)
     this.regs = result.registers
     return this
@@ -142,7 +145,6 @@ const CASES: { readonly [K in ChangeKind]: { readonly waits?: Case; readonly atO
   },
   issuers: { waits: by(owner, { relation: 'issuers', issuers: [] }) },
   history_retention: { waits: by(owner, { relation: 'history_retention', retention: { keep: 'auto', minAgeMs: 86_400_000 } }) },
-  authority_rules: { waits: by(owner, { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }) },
   seal: { waits: by(owner, { relation: 'seal', action: 'bind', resource: 'ledger' }), atOnce: by(owner, { relation: 'seal', action: 'release', resource: 'main' }) },
   quorum: { waits: by(owner, { relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:govern' } }) },
   guardians: { waits: withGuardianBy() },
@@ -260,6 +262,24 @@ const CASES: { readonly [K in ChangeKind]: { readonly waits?: Case; readonly atO
   member_wrap_key: { atOnce: by(owner, { relation: 'member_wrap_key', principalHex: writer.id, wrapKeyHex: bytesToHex(writer.wrapPublicKey) }) },
   group_epoch: { atOnce: by(owner, { relation: 'group_epoch', group: KEYS, epoch: hex, pseudonyms: [] }) },
   group_pseudonyms: { atOnce: after(log => log.act(owner, [{ relation: 'group_epoch', group: KEYS, epoch: hex, pseudonyms: [] }]), by(owner, { relation: 'group_pseudonyms', group: KEYS, epoch: hex, pseudonyms: [hex] })) },
+  law_policy: { waits: by(owner, { relation: 'law_policy', policy: { liars: 0, checkers: [owner.publicKeyHex] } }) },
+  law_commit: {
+    atOnce: after(log => log.act(owner, [{ relation: 'law_policy', policy: { liars: 0, checkers: [owner.publicKeyHex] } }]),
+      by(owner, { relation: 'law_commit', program: hex, law: hex, commitment: hex })),
+  },
+  law_show: { atOnce: by(owner, { relation: 'law_show', program: hex, law: sampleLawId, lawSpec: sampleLaw, by: 'proof', from: hex }) },
+  law_convict: {
+    atOnce: after(
+      log => log.act(owner, [
+        { relation: 'law_policy', policy: { liars: 0, checkers: [owner.publicKeyHex] } },
+        { relation: 'law_show', program: hex, law: sampleLawId, lawSpec: sampleLaw, by: 'proof', from: hex },
+      ]),
+      log => {
+        const refuted = signLawRefutation(log.genesis.logId, [owner], { law: sampleLawId, program: hex, proof: hex, reason: 'false' })
+        return by(owner, { relation: 'law_convict', program: hex, law: sampleLawId, proof: hex, reason: 'false', refuters: refuted.refuters, signatures: refuted.signatures })(log)
+      },
+    ),
+  },
 }
 function keyringOf(who: LogPrincipalIdentity) { return (log: Log) => log.act(who, [{ relation: 'admit', principalHex: phone.id, keyringScope: 'recovery' }]) }
 function withGuardianBy(): Act { return async log => { await withGuardian(log); return owner } }

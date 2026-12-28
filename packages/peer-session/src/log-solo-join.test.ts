@@ -2,7 +2,8 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { ANYONE, SIGNED_IN, accountSubject } from '@chronolog/authority'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { sealGroupLockbox } from './log-session-identity.js'
 import { notaryPolicy } from './log-anchors.js'
 
@@ -295,8 +296,8 @@ describe('a device joins and writes with no other device online', () => {
     await device.join(how())
     // It reads and writes. For the rest the owner's first device has to say that it is theirs
     expect([device.isWriter(), device.isAdministrator()]).toEqual([true, false])
-    // One answer has all there is to read, and the page's program follows it. What an owner's device does for others comes after that
-    expect(calls.filter(name => name !== 'watchSignals')).toEqual(['selfAdmit', 'boot', 'getContent'])
+    // One `selfAdmit` answer piggybacks the boot response (including cold reducer programs), so join + boot + programs complete in 1 RTT. What an owner's device does for others comes after that
+    expect(calls.filter(name => name !== 'watchSignals')).toEqual(['selfAdmit'])
     // The stream opens all the same, and at once
     await expect.poll(() => device.status.signalStream, { timeout: 5_000 }).toBe(true)
   }, 60_000)
@@ -342,7 +343,7 @@ describe('a device joins and writes with no other device online', () => {
     }
   }, 60_000)
 
-  it('a page with a checkpoint, its read held: the join resolves, the first write is accepted and reaches the host, and the data comes from the checkpoint once read', async context => {
+  it('a page with a checkpoint, its read held: the join resolves, the first write reaches the host, and what it came to and the data come once the checkpoint is read', async context => {
     // A host that anchors on demand, its clock moved past the settlement window, so the owner's
     // writes are final and its checkpoint covers them
     const clock = { offsetMs: 0 }
@@ -381,17 +382,21 @@ describe('a device joins and writes with no other device online', () => {
     expect(device.isWriter()).toBe(true)
     expect(device.session.heldForCheckpoint('/')).toBe(true)
     const op = await device.write('notes', 'add', { text: 'alone' })
-    expect((await op.materialized()).outcome).toBe('accepted')
+    let outcome: string | undefined
+    const came = op.materialized().then(found => { outcome = found.outcome })
+    await expect.poll(async () => (await host.pullAfter(genesis.logId, '/', '', { limit: 1000 })).entries.some(entry => entry.id === op.id), { timeout: 10_000 }).toBe(true)
     const counted = [...calls]
     await device.sync()
-    expect((await host.pullAfter(genesis.logId, '/', '', { limit: 1000 })).entries.some(entry => entry.id === op.id)).toBe(true)
-    expect(device.session.heldForCheckpoint('/')).toBe(true)
+    // What the 45 before it say isn't here yet, so nor is what it came to
+    expect([device.session.heldForCheckpoint('/'), outcome]).toEqual([true, undefined])
     // Once read: the checkpoint's 45 notes and the device's own
     release()
     await device.caughtUp()
     expect(device.session.heldForCheckpoint('/')).toBe(false)
     expect(device.session.checkpointBaseOf('/')).toBeDefined()
     expect(device.topic('notes') as unknown[]).toHaveLength(46)
+    await came
+    expect(outcome).toBe('accepted')
     expect(counted.length, counted.join(' ')).toBeLessThanOrEqual(SOLO_JOIN_HOST_REQUESTS)
   }, 120_000)
 })

@@ -1,7 +1,8 @@
 import { KEY_SCHEME } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { LogService, createLog, createLogIdentity } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import {
   LOG_SIGNAL_MAX_TTL_MS, createSignalChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame,
   type SignalChain,
@@ -37,7 +38,7 @@ function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes
         relayed[name].push(bytes)
         for (const copy of filter(bytes, other)) void engines[other].receiveRelayed({ f: copy })
       },
-      wakeRelay: () => undefined,
+      wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
     }
     engines[name] = new LogSignals(host, { presenceTtlMs })
   }
@@ -142,7 +143,7 @@ describe('presence hash chains', () => {
       logId: LOG_ID, id: c.id, signingSeed: c.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
       mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: keyId => keys.get(keyId) ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
-      relay: async () => undefined, wakeRelay: () => undefined,
+      relay: async () => undefined, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
     }, { presenceTtlMs: 1_500 })
     expect(await third.receiveRelayed({ f: p.relayed.a.filter(isPresenceTick).at(-1)! })).toBe(false)
     expect(third.diagnostics().dropped.unknownChain).toBe(1)
