@@ -68,9 +68,9 @@ class Here {
   #alone(before: World, after: World, fact: BatchFact, at: string, program: string): void {
     const { traces, bounds } = settle(above, before, [fact], this.store, { ...this.setting, trace: 'evidence', traceAt: at, neighbours: true, each: true }), { witness, keys, editKeys, topics, given } = traces![0]!
     const { input, begins } = bounds[0]!.asks!.find(ask => ask.topic === at)!, whole = (name: string): string => name === '' ? at : `${at}/${name}`
-    const held = above.held(topicOf(this.setting, before, at), fact.atMs, this.store), { shown: _shown, ...plain } = fact
+    const held = above.held(topicOf(this.setting, before, at), fact.atMs, this.store)
     const step = {
-      topics: topics!.map(name => { const root = before.get(whole(name))?.root; return { name, ...(root === undefined ? {} : { root }) } }), fact: { ...plain, payload: input, seal: NONE }, evidence: witness!, given: given!,
+      topics: topics!.map(name => { const root = before.get(whole(name))?.root; return { name, ...(root === undefined ? {} : { root }) } }), fact: { ...fact, payload: input, seal: NONE }, evidence: witness!, given: given!,
       ...(keys === undefined ? {} : { editKeys: keys, committed: editKeys! }),
     }
     const context = { place: this.setting.place, config: held?.config ?? PUBLIC.config }, judge = programs.get(program)!, verdict = judge.judge(context, step, this.store)
@@ -122,6 +122,13 @@ for (const [what, setting] of [['a public', PUBLIC], ['a private', privately(PUB
     expect(told(here.do(deal(get(key('hello'))))).below).toMatchObject([{ answer: { below: [{ answer: 'you' }] } }])
     expect(here.held('book/deal/7')).toEqual({ program: PLAIN, config: PUBLIC.config, notice: 0, ended: false })
     expect(here.held('top')).toBeNull()
+  })
+
+  it('each see what the entry is shown of other logs', () => {
+    const shown = [{ of: 'bank', root: new Uint8Array(32).fill(7), by: null, rows: [{ path: ['tree', 'x'], found: 'value' as const, value: { amount: 42 }, taken: null }] }]
+    const here = new Here(setting), answer = told(here.do(deal(HELLO, { begins: {} }), NOW, fact => ({ ...fact, shown })))
+    expect(answer.shown).toMatchObject([{ of: 'bank', rows: [{ path: ['tree', 'x'], value: { amount: 42 } }] }])
+    expect(answer.below).toMatchObject([{ answer: { shown: answer.shown } }])
   })
 
   it('count together or not at all, but for what was admitted before the first no', () => {

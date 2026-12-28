@@ -153,6 +153,9 @@ export interface FactParts {
   readonly ran?: { readonly answer: Uint8Array; readonly up?: Uint8Array }
   readonly below?: readonly SaidBelow[]
 }
+/** A fact as a program below is told it, where the one above was told `as`: what others showed is in it as it stands there. */
+export const factBelow = (fact: BatchFact, as: CborValue | undefined): CborValue | undefined =>
+  as instanceof Map && as.has('shown') ? record({ id: fact.id, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact), shown: (as as ReadonlyMap<string, CborValue>).get('shown') }) : undefined
 /** `as`: the fact as another program's message had it. */
 export const partMessage = (kind: BatchFunction, module: string, context: Pick<BatchContext, 'config' | 'place'>, fact: BatchFact, { given, note, ran, below }: FactParts, as?: CborValue): Uint8Array => message(kind, {
   ...placed(module, context), fact: as ?? factOf(fact), given: given && record({ ...given }), note, ran: ran && record({ ...ran }),

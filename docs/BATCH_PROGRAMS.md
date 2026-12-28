@@ -119,6 +119,7 @@ again, for a node that is missing or for a fact that is run ahead.
 | `run` | the fact; what the one above gave it | its outcome, and `up`: what it has to say to the one above |
 | `settle` | the fact, its `note`, and of each below: the topic, the program, the answer and its `up` | its outcome, and its own `up` |
 
+- **What the fact shows of other logs ([SHOWN.md](SHOWN.md)) every program below hears too,** as it does the time, the id and the author. Its `payload` is the `input` of the ask, and its `seal` is empty.
 - **Whom a fact asks, and all that comes of it, follows from its bytes.** `bound` names them: `asks: [{ topic, program, fuel, input, uses?, signers?, begins? }]`, in the order of the topics, each once. `input` is the part of the payload
   that is for that one. `uses` and `signers` are for all that happens below, in the same form as in `bound`, by the names that the one below has for its topics; without `uses` it writes its own topic. *So nobody needs the module of the one below,
   or the state, to know what a fact may touch and cost.* Whoever writes the entry asks that program for its `bound` and puts the answer in.

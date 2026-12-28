@@ -27,7 +27,7 @@ import { stateParts, WitnessError, type NotShown, type PartsTree, type StatePart
 import { allows, apart, heldAt, nameAt, placeIn, rowBytes, withAsks } from './batch-below.js'
 import { batchCounters } from './batch-counters.js'
 import { BatchMachine, BatchMachines } from './batch-machine.js'
-import { ABOUT, adoptMessage, changesMessage, factMessages, MESSAGE_LIMITS, partMessage, queryMessage, readJudge, startMessage, verdictMessage, type Admitted, type BatchAnswer, type BatchChange, type FactMessages, type FactParts, type SaidBelow, type SaidOutcome } from './batch-messages.js'
+import { ABOUT, adoptMessage, changesMessage, factBelow, factMessages, MESSAGE_LIMITS, partMessage, queryMessage, readJudge, startMessage, verdictMessage, type Admitted, type BatchAnswer, type BatchChange, type FactMessages, type FactParts, type SaidBelow, type SaidOutcome } from './batch-messages.js'
 import { Lacks, readPath, ROOT_PATH, tableOf, TopicMemory, TopicNow, type TreeSource, type WordPath } from './batch-state.js'
 import { Stopped } from './batch-stopped.js'
 import {
@@ -617,7 +617,7 @@ class Program implements BatchProgram {
     const call = (part: Part, kind: BatchFunction, more: FactParts = {}): BatchAnswer => {
       const { program, under } = part, words = new Deciding(program.#tables, part.uses, part.behind, host, judges(part.behind), elsewhere), given = under?.given ?? alone?.given
       const { answer, instructions } = working(part.left, most => program.#ask(
-        part === root && kind === 'run' && given === undefined ? this.#messagesFor(context).run(fact, elsewhere?.as) : partMessage(kind, program.module, part.context, part.fact, { ...(given === undefined ? {} : { given }), ...more }, part === root ? elsewhere?.as : undefined),
+        part === root && kind === 'run' && given === undefined ? this.#messagesFor(context).run(fact, elsewhere?.as) : partMessage(kind, program.module, part.context, part.fact, { ...(given === undefined ? {} : { given }), ...more }, part === root ? elsewhere?.as : factBelow(part.fact, elsewhere?.as)),
         most, words,
       ))
       part.left -= instructions
@@ -643,7 +643,7 @@ class Program implements BatchProgram {
         if (layer >= MAX_BATCH_LAYERS) throw new Stopped('message', 'too many programs one below another')
         const program = this.#declared(ask.program, behind, host, elsewhere), { config, notice } = begins ?? held!
         if (program === null) { refuse(ofRunner('program:none'), at); return }
-        const theirs: BatchFact = { id: fact.id, atMs: fact.atMs, payload: ask.input, seal: NOTHING, ...(fact.author === undefined ? {} : { author: fact.author }) }
+        const theirs: BatchFact = { id: fact.id, atMs: fact.atMs, payload: ask.input, seal: NOTHING, ...(fact.author === undefined ? {} : { author: fact.author }), ...(fact.shown === undefined ? {} : { shown: fact.shown }) }
         const below = { config, place: context.place }, { bound: says, instructions: calling } = working(ask.fuel * WASM_INSTRUCTIONS_PER_FUEL, most => program.#needs(below, theirs, at, most)), asks = says.asks ?? []
         if (!allows(ask, says)) throw new Stopped('message', 'it would touch more than the ask says')
         // It runs on what it says itself. So what comes of it doesn't depend on how much the ask gives it, if that is enough
