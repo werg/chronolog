@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.13.2] - 2026-12-28
+
+### Outer shell
+
 - A command that only starts in a directory of a drive is reused between logs again, where their drives' roots are the same. Since 0.12.0 it read the root, and no result that read anything was kept.
 
 ### On-log modules
