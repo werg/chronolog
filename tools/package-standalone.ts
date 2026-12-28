@@ -246,6 +246,8 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       'protocol-artifacts': 'packages/materializer/src/protocol-artifacts.generated.ts',
       fuel: 'packages/materializer/src/fuel.ts',
       'sqlite-driver': 'packages/materializer/src/sqlite-driver.ts',
+      // For Node: the Wasm-native prover as a program of this machine
+      'native-prover': 'packages/materializer/src/native-process-prover.ts',
     },
     portableEntries: ['index', 'std-modules', 'reducer-types', 'reducer-host', 'quickjs-interpreter', 'protocol-engine', 'protocol-wasi', 'protocol-artifacts', 'fuel', 'sqlite-driver'],
     externals: ['quickjs-emscripten-core'],
@@ -286,6 +288,8 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
         import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
         import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
         import { FuelExhaustedError, FuelMeter, HOST_BYTES_PER_FUEL } from '@chronolog/materializer/fuel'
+        import { proveWasmNativeWith } from '@chronolog/materializer/native-prover'
+        assert.equal(typeof proveWasmNativeWith, 'function')
         assert.equal(typeof QuickJsSandbox, 'function')
         const meter = new FuelMeter(2)
         meter.charge(2)

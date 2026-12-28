@@ -210,7 +210,9 @@ It loads with the first proof, and no other page or run loads it. A runtime that
 **Inside of a process.** To interpret the verifier there would cost more than the default budget of 500 M fuel. So the runtime has `chronolog_proc.zk_verify` and `zk_verify_module`:
 - they run the pinned verifier natively on a budget of its own (`ZK_VERIFY_BUDGET`, 4 M units, of which a proof takes about 440,000), so the verdict is a function of the bytes;
 - a call costs `ZK_VERIFY_FUEL`, 20 M, and the host's charge for each byte;
-- the answer is 1 (valid), 0 (invalid), -2 (bad arguments) or -3 (over the fixed budget).
+- the answer is 1 (valid), 0 (invalid), -2 (bad arguments) or -3 (over the fixed budget);
+- `zk_verify_module` takes a run's one program, or, where the proof is of more, all that the check takes (`packages/materializer/src/zk-verify-of.ts`): the other modules of a run with files or programs, whose roots the verifier
+  makes, at 20 M more for each, and the list of a proof for many runs. There is no list of roots here, so a run with a module that the verifier has no room for is not checked inside.
 
 `proofs/system/zk` is the `zk` command that Chronolog OS installs as `/pkg/zk`. With it a reducer can check a proof file in its drive, as a shell does, and every replica folds the same verdict.
 

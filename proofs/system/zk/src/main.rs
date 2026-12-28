@@ -91,6 +91,19 @@ fn holds(_: &[u8], _: &Hash, by: By) -> bool {
     }
 }
 
+/// What the check takes beside the one module of a run: the list of a batch, all modules, or what a hidden program is known by (`packages/materializer/src/zk-verify-of.ts`).
+fn form_of(list: &[u8], modules: &[(bool, Vec<u8>)], known_by: Option<&Hash>) -> Vec<u8> {
+    let number = |n: usize| (n as u32).to_le_bytes();
+    let mut out = [b"chronolog-zk-of/v1\0".as_slice(), &number(list.len()), list, &number(modules.len())].concat();
+    for (exceptions, module) in modules {
+        out.push(u8::from(*exceptions));
+        out.extend(number(module.len()));
+        out.extend(module);
+    }
+    out.extend(known_by.into_iter().flatten());
+    out
+}
+
 /// The bytes that `reference` names, if the bundle has them and they are these.
 fn blob(bundle: &Value, reference: &str) -> Result<Vec<u8>, String> {
     let bytes = bundle["blobs"][reference].as_str().and_then(base64).ok_or_else(|| format!("the bundle lacks {reference}"))?;
@@ -125,17 +138,42 @@ fn verify(bundle: &Value, args: &[String]) -> Result<(), String> {
     let bytes = blob(bundle, certificate["runRef"].as_str().ok_or("the certificate names no run")?)?;
     let run = shown_run(&bytes, flag("--place"))?;
     let receipt = blob(bundle, proof["receiptRef"].as_str().ok_or("the certificate names no proof")?)?;
+    let list = match proof["batchRef"].as_str() {
+        Some(reference) => blob(bundle, reference)?,
+        None => Vec::new(),
+    };
     let module;
     let by = match proof["engine"].as_str() {
         Some("program") => {
             // By what the run says, and not by what is said of it
-            module = blob(bundle, &run.field(Field::Program).and_then(program_ref).ok_or("the run does not say by which program it is")?)?;
+            let program = blob(bundle, &run.field(Field::Program).and_then(program_ref).ok_or("the run does not say by which program it is")?)?;
+            let others = match &proof["modules"] {
+                Value::Null => &[][..],
+                Value::Array(all) => &all[..],
+                _ => return Err("the certificate's modules are no list".into()),
+            };
+            module = if others.is_empty() && list.is_empty() {
+                program
+            } else {
+                let mut all = vec![(false, program)];
+                for one in others {
+                    let reference = one["module"].as_str().ok_or("the certificate's modules are no list")?;
+                    all.push((one["exceptions"] == true, blob(bundle, reference)?));
+                }
+                form_of(&list, &all, None)
+            };
             By::Module(&module)
         }
         Some("hidden-program") => {
             let image = proof["image"].as_str().unwrap_or("?");
             let trusted = flag("--trust").filter(|trusted| *trusted == image);
-            By::Hidden(trusted.and_then(hash_of).ok_or_else(|| format!("the program is hidden: pass --trust {image} once you know that this is of the program that the run names"))?)
+            let known_by = trusted.and_then(hash_of).ok_or_else(|| format!("the program is hidden: pass --trust {image} once you know that this is of the program that the run names"))?;
+            if list.is_empty() {
+                By::Hidden(known_by)
+            } else {
+                module = form_of(&list, &[], Some(&known_by));
+                By::Module(&module)
+            }
         }
         _ => return Err("the proof is by something that zk doesn't know".into()),
     };

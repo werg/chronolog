@@ -57,7 +57,9 @@ What one device takes, every device takes: they all run the same checker with th
 - **`app.privateStep` makes the proof of its own run** ([PRIVATE_STATE.md](PRIVATE_STATE.md#the-owners-side)). The prover is WebAssembly without imports too (`proofs/wasm-native/prover`, `node tools/build-wasm-native-prover.ts`), and is loaded with the first proof. Nobody has to trust it.
   Each proof has a worker of its own (`WasiRunLane.prove`), one after another, whose memory goes with it. On one thread, in Node and in Chromium: 7 to 8 s and 0.5 GB for a step of `private-balance`, 47 to 61 s and 2.9 GB for one of
   `private-notes` (`node tools/test-wasm-native-prover.ts`, on a busy ARM server). A phone has no 2.9 GB for a page. A longer run doesn't fit into the 4 GB of a WebAssembly module: `proven` is refused as `PRIVATE_STEP_TOO_LARGE` once the run was made, before anything is proved, and the log keeps the step without a proof.
-- **`zk verify`** (`proofs/system/zk`) checks such a proof for a program in the OS, and no other kind. It asks with `chronolog_proc.zk_verify_module(proof, run, module)`, or with `zk_verify` and the commitment for a hidden program (`--trust`). A run that makes such a call has no proof itself yet.
+- **`zk verify`** (`proofs/system/zk`) checks such a proof for a program in the OS, and no other kind. It asks with `chronolog_proc.zk_verify_module(proof, run, module)`, or with `zk_verify` and the commitment for a hidden program (`--trust`). Where the certificate names other `modules` or a `batchRef`, they go along ([Inside of a process](WASI_PROCESS_PROOFS.md#the-verifier)). A run that makes such a call has no proof itself yet.
+
+- **Whether there will be a proof** is asked without making one: `checkWasmNative(asked)` runs what is asked and answers with the run's name, or throws what `proveWasmNative` would.
 
 ## Of any run, on a machine
 

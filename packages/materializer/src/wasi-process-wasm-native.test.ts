@@ -14,7 +14,7 @@ import {
 } from './wasi-process-proof.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { runWasiProcessForProof } from './wasi-process-run.js'
-import { proveWasmNative, wasmNativeAsk } from './wasm-native-prover.js'
+import { checkWasmNative, proveWasmNative, wasmNativeAsk } from './wasm-native-prover.js'
 import { ZK_VERIFY_BUDGET, processProofVerifier, type RunBeside } from './process-proof-verifier.js'
 import { followJobSlices, type SlicedJob, slicesHold, type ToldSlice } from './job-slices.js'
 import { type ModuleRoots, parseModuleRoots, type RunModule } from './module-roots.js'
@@ -270,6 +270,45 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     const name = 'private-notes', run = await runScenario(scenario(name)), ask = wasmNativeAsk(run, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name).module}`)))
     await expect(proveWasmNative(ask, 2 ** 22)).rejects.toThrow('WASM_NATIVE_TOO_LARGE')
   }, 120_000)
+
+  it("need no proving to tell whether a session's prover has one, and why not", async () => {
+    const run = await runScenario(scenario('private-balance')), program = (of: string) => new Uint8Array(readFileSync(`${FIXTURES}/${scenario(of).module}`))
+    expect(bytesToHex((await checkWasmNative(wasmNativeAsk(run, program('private-balance')))).run)).toBe(bytesToHex(run.stated.run))
+    // A run that reads a file needs the system, which that prover doesn't have
+    const reads = await runScenario(asked('drive-cat'))
+    await expect(checkWasmNative(wasmNativeAsk(reads, program('drive-cat')))).rejects.toThrow('WASM_NATIVE_NO_PROOF: no proof')
+    const large = await runScenario(scenario('private-notes'))
+    await expect(checkWasmNative(wasmNativeAsk(large, program('private-notes')), 2 ** 22)).rejects.toThrow('WASM_NATIVE_TOO_LARGE')
+  }, 120_000)
+
+  it('are checked by `zk` also where the proof is of more than the program: a run beside the system, one that starts another, and one in a list', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
+    const zk = await put(new Uint8Array(readFileSync(new URL('../assets/wasi-process-zk.wasm', import.meta.url))))
+    const ask = async (certificate: WasiProcessProof): Promise<{ exitCode?: number; stderr?: string }> => (await executeWasiProcV3({
+      cas, partition: 'public', context: {}, inputs: { args: ['zk', 'verify', '-'], timeMs: 0, intentId: 'zk', stdin: JSON.stringify(await wasiProcessProofBundle(cas, certificate)) },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: zk, maxFuel: 500_000_000, maxMemoryBytes: 64 * 1024 * 1024 },
+    })).output as object
+    const yes = { exitCode: 0, stderr: '' }, no = { exitCode: 1, stderr: 'zk: the proof does not hold\n' }
+    const naming = (proof: WasiProcessProof, o: object) => ({ ...proof, proof: { ...proof.proof, ...o } }) as WasiProcessProof
+
+    // Beside the system, the program alone: the checker takes such a proof by its root
+    const balance = await runScenario(asked('private-balance'))
+    expect(await ask((await certified('private-balance-system', balance, { cas })).proof), 'beside the system').toMatchObject(yes)
+
+    // With another program
+    const spawn = await runScenario(asked('spawn-program')), started = { module: await put(new Uint8Array(readFileSync(`${FIXTURES}/../../system/fixtures/tool.wasm`))) }
+    const two = (await certified('spawn-program-folded', spawn, { cas })).proof
+    expect(await ask(naming(two, { modules: [started] })), 'two modules').toMatchObject(yes)
+    expect(await ask(two), 'one module left out').toMatchObject(no)
+
+    // One proof for a list of runs
+    const [proof, batch] = ['proof.bin', 'list.bin'].map(file => new Uint8Array(readFileSync(at('private-balance-folded-batch', file)))) as [Uint8Array, Uint8Array]
+    const listed = await putWasiProcessProof(cas, { proof, run: balance, batch })
+    expect(await ask(listed), 'a list').toMatchObject(yes)
+    const fields = { ...balance.fields, stdout: utf8('a lie') }
+    expect(await ask(await putWasiProcessProof(cas, { proof, run: { ...balance, fields, stated: stateRun(none, fields) }, batch })), 'a run that the list lacks').toMatchObject(no)
+  }, 240_000)
 
   it('are checked by `zk` for a program inside, which gets no other answer than a device', async () => {
     const run = await runScenario(scenario('private-balance')), place = bytesToHex(run.fields.place), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
