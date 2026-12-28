@@ -33,6 +33,7 @@
     "./state-node": "./src/state-node.ts",
     "./named-content": "./src/named-content.ts",
     "./fuel": "./src/fuel.ts",
+    "./native-prover": "./src/native-process-prover.ts",
     "./sqlite-driver": "./src/sqlite-driver.ts",
     "./engine.wasm": "./wasm/engine.wasm",
     "./quickjs.wasm": "./wasm/quickjs.wasm",
