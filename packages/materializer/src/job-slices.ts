@@ -6,10 +6,10 @@ import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexT
 import type { JsonValue } from '@chronolog/protocol'
 import { type CasPartition, casRef, computeCasHash, type ContentAddressedStore, parseCasRef, readBlobDag, tryDecodeMerklePageManifest } from '@chronolog/records'
 import { type ModuleRoots, moduleRoots } from './module-roots.js'
+import { processProofVerifier } from './process-proof-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { WASM_MERKLE_CHECKPOINT_FORMAT } from './wasm-checkpoint-parts.js'
 import { KEPT_STDIO_BYTES, putCheckpoint, type StoredMerkleCheckpoint } from './wasi-proc-v3-quantum.js'
-import { verifyWasiProcessReceipt } from './wasi-process-proof.js'
 import { FuelMeter } from './wasm-sandbox.js'
 import { stableJson, type WasiProcessInvocation, wasiProcessQuestion } from './wasi-process-statement.js'
 
@@ -133,11 +133,12 @@ export function slicesHold(cas: ContentAddressedStore, job: SlicedJob, proofs: r
   const { fuel = new FuelMeter(8_000_000 * Math.max(1, proofs.length)) } = options
   let roots: Promise<Uint8Array> | undefined
   return async (run, index) => {
-    const receipt = proofs[index]
+    const proof = proofs[index]
     // `With::Slice` in proofs/wasm-native/checker/src/wire.rs. Its name has rules of its own, too, so that nobody takes the last slice of a job for a whole run
-    if (receipt?.[15] !== 6) return no('PROOF')
+    if (proof?.[15] !== 6) return no('PROOF')
     roots ??= moduleRoots(cas, [{ module: job.module }], 3, { ...options, fuel })
-    await verifyWasiProcessReceipt({ receipt, journal: run, roots: await roots }, { profile: 'wasm-native/v1', fuel })
+    const by = await roots
+    ;(await processProofVerifier()).verify({ proof, run, roots: by }, fuel)
   }
 }
 

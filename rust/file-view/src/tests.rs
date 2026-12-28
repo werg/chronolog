@@ -27,6 +27,14 @@ fn a_whole_view_leaves_every_path_as_it_is() {
 }
 
 #[test]
+fn mounts_are_listed_in_their_order_with_what_came_along() {
+    let view = sandbox().next(&[keep(0, "/"), keep(2, "/w"), bind("/all", "/w", false)]).unwrap();
+    let listed: Vec<_> = view.mounts().map(|(name, place, read_only)| format!("{name} {place} {}", if read_only { "r" } else { "w" })).collect();
+    assert_eq!(listed, ["/ tmpfs1 w", "/w /mnt/w w", "/all /mnt/w w", "/all/keep /mnt/w/keep r"]);
+    assert_eq!(View::whole().mounts().collect::<Vec<_>>(), [("/".to_string(), "/", false)]);
+}
+
+#[test]
 fn a_name_leads_to_the_place_of_the_nearest_mount() {
     let view = sandbox();
     assert_eq!(view.at("/"), place("tmpfs1"));

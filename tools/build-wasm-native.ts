@@ -26,8 +26,8 @@ await run('every example is checked in the memory that a device gives', process.
 await run('nothing near these proofs is taken', cargo, ['test', '--locked', '--release', '--test', 'refusals'], `${root}proofs/wasm-native/checker`)
 await run('certificates, logs and pins', 'npx', [
   'vitest', 'run', 'packages/materializer/src/wasi-process-wasm-native.test.ts', 'packages/peer-session/src/log-wasm-native-proofs.test.ts', 'packages/peer-session/src/proofs.test.ts',
-  'packages/peer-session/src/private-steps.test.ts',  'packages/verify/src/receipt-verifier-pins.test.ts',
+  'packages/peer-session/src/private-steps.test.ts', 'packages/verify/src/wasm-native-checker-pins.test.ts',
 ])
-await run('the checker in Node, Chromium and workerd', process.execPath, ['tools/test-receipt-verifier.ts'])
+await run('the checker in Node, Chromium and workerd', process.execPath, ['tools/test-process-proofs.ts'])
 await run('the prover in Chromium', process.execPath, ['tools/test-wasm-native-prover.ts'])
 console.log('all built, and all tests passed')

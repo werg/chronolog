@@ -140,9 +140,9 @@ const later = [
     inputs: /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u,
   },
   {
-    // The checkers of process proofs and the prover, 400 kB to 1.3 MB each: they load with the first call that needs them
+    // The verifier of process proofs and the prover, 1 MB and more: each loads with the first call that needs them
     entries: ['index', 'browser', 'worker', 'log-service', 'effects', 'proofs', 'reducer-worker', 'rules'],
-    inputs: /^packages\/materializer\/src\/(?:(?:sp1-)?receipt-verifier|wasm-native-(?:checker|prover))-wasm\.ts$/u,
+    inputs: /^packages\/materializer\/src\/wasm-native-(?:checker|prover)-wasm\.ts$/u,
   },
   {
     // Who only reads a log's rules gets no session, and of the interpreter only its name

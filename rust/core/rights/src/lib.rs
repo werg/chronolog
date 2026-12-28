@@ -1,0 +1,15 @@
+//! Who may do what in a log, as a module that is the log's own content (docs/AUTHORITY_MODEL.md).
+#![cfg_attr(target_arch = "wasm32", no_std)]
+extern crate alloc;
+
+pub mod gained;
+pub mod index;
+pub mod may;
+pub mod rows;
+pub mod state;
+#[cfg(target_arch = "wasm32")]
+mod wasm;
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests;

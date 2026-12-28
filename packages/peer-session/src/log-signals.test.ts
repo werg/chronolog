@@ -7,7 +7,8 @@ import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fi
 import { notaryPolicy } from './log-anchors.js'
 import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
-import { authorityEvaluationCounters, signHostRequest } from './datalog-authority.js'
+import { signHostRequest } from './datalog-authority.js'
+import { rightsWork } from '@chronolog/authority/rights'
 import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, signalClockOffset, verifyLogSignalFrame } from './log-signal-frame.js'
 import { linkDigestOf } from './log-signals.js'
 
@@ -518,7 +519,7 @@ describe('signals on the mesh and the relay', () => {
   }, 120_000)
 })
 
-it('pushes one signal with one authority evaluation, isolating listener failures', async () => {
+it('pushes one signal asking once for each listener, isolating listener failures', async () => {
   let suspend = false
   const host = new LogService({
     identity: createLogIdentity(), store: new MemoryBytesStore(),
@@ -534,11 +535,12 @@ it('pushes one signal with one authority evaluation, isolating listener failures
     payload: { mark: 'mark', entries: ['public'], sealed: [['private', ['hidden']]], lockboxes: ['box'] } }
   const filtered = { ...signal, payload: { mark: 'mark', entries: ['public'] } }
   const listeners = [guest.id, owner.id, guest.id]
-  const before = authorityEvaluationCounters.evaluations
+  const before = rightsWork.calls
   const views = await host.signalForMany(logId, listeners, signal)
   expect(views).toEqual([filtered, signal, filtered])
   expect(await host.signalForMany(logId, [], signal)).toEqual([])
-  expect(authorityEvaluationCounters.evaluations - before).toBeLessThanOrEqual(1)
+  // Each of the two once, however often they listen
+  expect(rightsWork.calls - before).toBeLessThanOrEqual(2)
   suspend = true
   expect(await host.signalForMany(logId, listeners, signal)).toEqual([filtered, null, filtered])
   suspend = false

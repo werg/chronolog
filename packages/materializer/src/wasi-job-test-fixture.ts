@@ -30,6 +30,19 @@ const CALLS = `
   (import "wasi_ext" "watch_open" (func $watch_open (param i32 i32) (result i32)))
   (import "wasi_ext" "watch_add" (func $watch_add (param i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "watch_remove" (func $watch_remove (param i32 i32) (result i32)))
+  (import "wasi_ext" "event_open" (func $event_open (param i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sig_open" (func $sig_open (param i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "epoll_open" (func $epoll_open (param i32 i32) (result i32)))
+  (import "wasi_ext" "epoll_ctl" (func $epoll_ctl (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "epoll_wait" (func $epoll_wait (param i32 i32 i32 i64 i32) (result i32)))
+  (import "wasi_ext" "sock_open" (func $sock_open (param i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_pair" (func $sock_pair (param i32 i32) (result i32)))
+  (import "wasi_ext" "sock_bind" (func $sock_bind (param i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_listen" (func $sock_listen (param i32 i32) (result i32)))
+  (import "wasi_ext" "sock_connect" (func $sock_connect (param i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_accept" (func $sock_accept (param i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_send_fds" (func $sock_send_fds (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_recv_fds" (func $sock_recv_fds (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "path_chmod" (func $path_chmod (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_create_directory" (func $path_mkdir (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_remove_directory" (func $path_rmdir (param i32 i32 i32) (result i32)))
@@ -106,6 +119,26 @@ const FUNCTIONS = `
   (func $stat (param $at i32) (param $n i32) (local $rc i32)
     (call $num (local.tee $rc (call $path_stat (i32.const 3) (i32.const 1) (local.get $at) (local.get $n) (i32.const 48))))
     (if (i32.eqz (local.get $rc)) (then (call $num (i32.load8_u (i32.const 64))) (call $num (i32.load (i32.const 80))))))
+  (func $counter (param $initial i32) (param $flags i32) (result i32) (if (call $event_open (local.get $initial) (local.get $flags) (i32.const 16)) (then (unreachable))) (i32.load (i32.const 16)))
+  (func $signalfd (param $low i32) (param $flags i32) (result i32) (if (call $sig_open (i32.const -1) (local.get $low) (i32.const 0) (local.get $flags) (i32.const 16)) (then (unreachable))) (i32.load (i32.const 16)))
+  (func $epoll (result i32) (if (call $epoll_open (i32.const 0) (i32.const 16)) (then (unreachable))) (i32.load (i32.const 16)))
+  ;; The events of fd go with its own number
+  (func $ctl (param $ep i32) (param $op i32) (param $fd i32) (param $events i32) (result i32) (call $epoll_ctl (local.get $ep) (local.get $op) (local.get $fd) (local.get $events) (local.get $fd) (i32.const 0)))
+  (func $add (param $ep i32) (param $fd i32) (param $events i32) (if (call $ctl (local.get $ep) (i32.const 1) (local.get $fd) (local.get $events)) (then (unreachable))))
+  ;; Up to 8 events within so many milliseconds, below 0 without an end: data and events of each, or the errno
+  (func $due (param $ep i32) (param $ms i32) (local $rc i32) (local $at i32) (local $end i32)
+    (if (local.tee $rc (call $epoll_wait (local.get $ep) (i32.const 4096) (i32.const 8) (i64.mul (i64.extend_i32_s (local.get $ms)) (i64.const 1000000)) (i32.const 16)))
+      (then (call $tell (i32.sub (i32.const 0) (local.get $rc))) (return)))
+    (local.set $at (i32.const 4096)) (local.set $end (i32.add (i32.const 4096) (i32.shl (i32.load (i32.const 16)) (i32.const 4))))
+    (loop $l (if (i32.lt_u (local.get $at) (local.get $end)) (then
+      (call $num (i32.load offset=8 (local.get $at))) (call $say ':') (call $num (i32.load (local.get $at)))
+      (local.set $at (i32.add (local.get $at) (i32.const 16))) (br $l))))
+    (call $say '; '))
+  ;; Adds to a counter: the errno
+  (func $up (param $fd i32) (param $n i32) (result i32) (i64.store (i32.const 24) (i64.extend_i32_u (local.get $n))) (call $put (local.get $fd) (i32.const 24) (i32.const 8)))
+  ;; Prints what a read takes from a counter
+  (func $down (param $fd i32) (local $n i32)
+    (if (i32.eq (local.tee $n (call $get (local.get $fd))) (i32.const 8)) (then (call $num (i32.load (i32.const 1024)))) (else (call $tell (local.get $n)))))
   ;; The names in a directory
   (func $list (param $at i32) (param $n i32) (local $fd i32) (local $end i32)
     (if (i32.lt_s (local.tee $fd (call $open (local.get $at) (local.get $n) (i32.const 0))) (i32.const 0)) (then (call $tell (local.get $fd)) (return)))
@@ -167,15 +200,15 @@ export async function oneShot(bytes: Uint8Array, child?: Uint8Array, packages?: 
 }
 
 /** Makes a step of a job. `cold`: on a device that has only the checkpoint. `run`: by which operation, with what drive, and who hears what it read. */
-export type Step = ((quantum: Record<string, JsonValue>, cold?: boolean, run?: { readonly context?: JsonValue; readonly intentId?: string; readonly reads?: (reads: JsonValue) => void }) => Promise<WasiProcV3QuantumOutput>) & { readonly cas: ContentAddressedStore }
+export type Step = ((quantum: Record<string, JsonValue>, cold?: boolean, run?: { readonly context?: JsonValue; readonly intentId?: string; readonly elapsedMs?: number; readonly reads?: (reads: JsonValue) => void }) => Promise<WasiProcV3QuantumOutput>) & { readonly cas: ContentAddressedStore }
 export async function job(bytes: Uint8Array, mounts?: Packages): Promise<Step> {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), packages = await mounts?.(cas)
   const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, { allowWasi: true, residency: true, maxMemoryBytes: LIMITS.maxMemoryBytes, stackMemoryBytes: 64 * 1024 }), 'public')
-  return Object.assign(async (quantum: Record<string, JsonValue>, cold = false, { context = {}, intentId, reads: hears }: Parameters<Step>[2] & object = {}) => {
+  return Object.assign(async (quantum: Record<string, JsonValue>, cold = false, { context = {}, intentId, elapsedMs = 0, reads: hears }: Parameters<Step>[2] & object = {}) => {
     if (cold) clearWarmContinuationInstances()
     const { output, reads } = await executeWasiProcV3({
       cas, partition: 'public', context, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, ...(packages && { packages }), ...LIMITS },
-      inputs: { timeMs: 1_000, elapsedMs: 0, ...(intentId === undefined ? {} : { intentId }), quantum: { entry: '_start', argv: ['t'], ...quantum } },
+      inputs: { timeMs: 1_000 + elapsedMs, elapsedMs, ...(intentId === undefined ? {} : { intentId }), quantum: { entry: '_start', argv: ['t'], ...quantum } },
     })
     hears?.(reads as unknown as JsonValue)
     return output as never

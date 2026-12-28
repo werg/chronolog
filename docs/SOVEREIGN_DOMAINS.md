@@ -56,8 +56,7 @@ These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL
 | Relation | Sets | Seal action |
 | --- | --- | --- |
 | `settings` | `{ topic, order?, readers?, authorTime?, limits?, allows?, rulesMs? }` | `settings.order` (with `rulesMs`), `settings.readers` (with `authorTime`), `settings.limits`, `settings.allows` |
-| `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality' \| 'rules' \| 'hook', name, ref, profile, body? }` | `registry:<name>` |
-| `authority_rules` | `{ rules: cas ref, source?, hooks? }` (§5) | `authority_rules` |
+| `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality', name, ref, profile, body? }` | `registry:<name>` |
 
 `settings` names a topic that begins a domain, and what it leaves out stays as it is. For another name it begins one ([topics as a tree](TOPIC_TREE.md#domains-that-begin-later)), and then has to come to an order or readers. For a name like `game/*` it
 says what each domain that begins right below goes on from, and `{ topic: 'game/7' }` alone, from whoever may introduce that topic, then begins one. `null` for `rulesMs`, `limits.fuel` or `limits.guests` takes back what the topic said itself, so that what is above counts again. It is one statement, but no one
@@ -73,7 +72,7 @@ Where `settings.order` is sealed, no step changes the domain's either.
 The genesis keeps only what must exist before the first authority fact:
 - the creator;
 - the initial `settings`, the order of the authority domain among them;
-- the initial authority rule set (§5, a CAS ref).
+- the program of rights (§5, a CAS ref).
 
 ## 2. Ordering lanes
 
@@ -460,9 +459,6 @@ program always runs in the sandbox. Equivalence is shown two ways:
 - in production, the registry's deterministic audit sampling (`auditSampleRate`), which runs the
   pinned program beside the jet and quarantines a jet on divergence (`finalityJetDiagnostics`).
 
-The authority fold runs the incremental Datalog engine with no jet: a Rust jet was slower on
-every incremental case ([measured](AUTHORITY_MODEL.md#10-performance)).
-
 ### Malachite and Raft
 
 Raft runs exactly like the Malachite driver below, for domains bound to `crash-quorum`, each node signing its commits.
@@ -510,16 +506,16 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   the interpreter name is checked. Batch programs have an interpreter of their own, which every client embeds
   (`BATCH_INTERPRETER_REF`, profile `batch-program/v1`, [Batch programs](BATCH_PROGRAMS.md)). All others are
   [interpreters of JavaScript reducers](#interpreters-of-javascript-reducers), which a log can carry.
-- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned receipt verifier
-  (`RECEIPT_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
+- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned verifier of process proofs
+  (`WASM_NATIVE_CHECKER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
   Finality verifiers (zk validity, fraud proofs) and process proofs call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
-`finality`, `rules`, `hook`) for the log's whole life. The genesis seeds every log's registry with
+`finality`) for the log's whole life. The genesis seeds every log's registry with
 the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`) and its interpreter, at the genesis position and in
 the committed registers like any other entry:
 - `anchor-quorum` (finality);
-- `risc0` (proof, `RECEIPT_VERIFIER_CAS_REF`);
+- `wasm-native` (proof, `WASM_NATIVE_CHECKER_CAS_REF`);
 - `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`);
 - `quickjs` (interpreter, the one that the genesis names itself);
 - `batch` (interpreter, `BATCH_INTERPRETER_REF`).
@@ -586,33 +582,12 @@ To put in another:
 Seals only accumulate. `registry:<name>` on `authority` freezes an entry, `settings.allows` on a domain its
 list, and `settings.order` on a domain its binding.
 
-## 5. Programmable authority
+## 5. The program of rights
 
-The authority domain keeps its Datalog engine and analyzer, but the rule set becomes data:
-- `authority_rules` binds a CAS-pinned rule set; a set other than the standard one carries its
-  source inline;
-- every page starts under the one standard rule set (`STANDARD_AUTHORITY_RULES`,
-  docs/AUTHORITY_MODEL.md §2.6); open, signed-in and invitation-only pages differ in their genesis
-  grants, not their rules;
-- a log can bind its own rule set, which must pass the same analyzer the standard set passes
-  (syntax, safety, stratified negation, bounded recursion, the ingress profile, the runtime input
-  arities and the required outputs `subject_cap/4` and `group_closure/3`). A rule set the analyzer
-  refuses, or under which no one would govern the page, is refused as a fact. Seals, dominance and
-  the creator's ownership are the runtime's to keep, whatever the set derives.
-
-Optional pinned hooks, each a WebAssembly body carried inline in the `authority_rules` fact,
-compiled under the pinned float-free profile and metered by instruction count:
-- `authorize(registers, fact) -> allow | deny`: runs after the rules allow, never instead of them;
-- `post(registersBefore, registersAfter, fact) -> ok | refuse`: post-conditions on authority state.
-
-Running out of instructions, trapping or answering anything but 1 refuses the fact
-(`AUTHORITY_HOOK_REFUSED`) on every replica alike.
-
-Hooks can only narrow what the rules allow. The fold of the authority domain itself stays in
-TypeScript Datalog on the incremental engine (§3 explains why it has no jet).
-
-The rule set's own rotation is governed by the rules in force at the rotating fact's position. A
-log can seal `authority_rules` to freeze its constitution.
+One WebAssembly module answers every question about rights in a log and judges every change of them
+([authority model](AUTHORITY_MODEL.md) §5). The genesis names it by the hash of its content (`rights`), and a genesis that names another
+is refused (`RIGHTS_UNKNOWN`). Open, signed-in and invitation-only pages differ in their first grants, not in the program. A log binding a program
+of rights of its own is to come, as an ordinary registry entry `rights`.
 
 ## 6. Privacy per domain
 

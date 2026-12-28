@@ -1,12 +1,12 @@
 /**
  * Shared conformance suite for `chronolog-wasm-rules/v3` (docs/WASM_RULES.md).
  *
- * Executes every case in `proofs/wasi/fixtures/rules-corpus.json` through:
+ * Executes every case in `proofs/system/fixtures/rules-corpus.json` through:
  *   1. TS `instrumentWasmModule`, and `tightenWasmModule`, its form for one-shot runs
  *   2. TS `compilePausing` (fast, exactTrap, checked pages, and sliced stop/resume)
  *   3. `executeWasiProcV3`
  *
- * The Rust `proofs/wasi/host` test `rules_corpus_matches_all_ts_engines` runs the exact same JSON
+ * The Rust `proofs/system/core` test `rules_corpus_matches_all_ts_engines` runs the exact same JSON
  * file through `chronolog-wasi-proof-core::reference::run` (`meter.rs` + `wasmi` with SIMD).
  */
 import { readFileSync } from 'node:fs'
@@ -35,7 +35,7 @@ interface CorpusCase {
 }
 
 const corpus = JSON.parse(
-  readFileSync(new URL('../../../proofs/wasi/fixtures/rules-corpus.json', import.meta.url), 'utf8'),
+  readFileSync(new URL('../../../proofs/system/fixtures/rules-corpus.json', import.meta.url), 'utf8'),
 ) as { readonly rules: string; readonly cases: readonly CorpusCase[] }
 
 function makeWasiImports(getMem: () => WebAssembly.Memory, getFuel: () => WebAssembly.Global, hostWrap: <T>(fn: () => T) => T = fn => fn()) {

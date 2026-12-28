@@ -5,10 +5,10 @@ import { bytesToHex, compileWasm, sha256Sync } from '@chronolog/canonical'
 import { casRef, computeCasHash } from '@chronolog/records'
 import { instrumentWasmModule } from '../packages/materializer/src/wasm-sandbox.js'
 import { packedSource } from './lib/packed-wasm.ts'
-import { embeddedWasmNativeCheckerBefore, wasmNativeCheckerSources } from './lib/receipt-verifier-inputs.js'
+import { embeddedWasmNativeCheckerBefore, wasmNativeCheckerSources } from './lib/wasm-native-checker-inputs.js'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const raw = await readFile(`${root}proofs/wasi/artifacts/wasm-native-checker.wasm`)
+const raw = await readFile(`${root}proofs/wasm-native/checker/target/pinned/wasm32-unknown-unknown/release/chronolog_wasm_native_checker.wasm`)
 if (WebAssembly.Module.imports(await compileWasm(raw, 'pin-wasm-native-checker')).length > 0) throw new Error('The Wasm-native checker imports something')
 const metered = instrumentWasmModule(raw).bytes
 await writeFile(`${root}packages/materializer/assets/wasm-native-checker.wasm`, raw)
@@ -23,7 +23,7 @@ export const WASM_NATIVE_CHECKER_SHA256 = '${bytesToHex(sha256Sync(raw))}'
 export const WASM_NATIVE_CHECKER_METERED_SHA256 = '${bytesToHex(sha256Sync(metered))}'
 /** assets/wasi-process-zk.wasm: the command that the OS installs as /pkg/zk. */
 export const WASI_PROCESS_ZK_COMMAND_SHA256 = '${bytesToHex(sha256Sync(await readFile(`${root}packages/materializer/assets/wasi-process-zk.wasm`)))}'
-/** What the checker was built from (tools/lib/receipt-verifier-inputs.ts). */
+/** What the checker was built from (tools/lib/wasm-native-checker-inputs.ts). */
 export const WASM_NATIVE_CHECKER_SOURCES_SHA256 = '${wasmNativeCheckerSources(root)}'
 `,
 )

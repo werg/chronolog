@@ -403,3 +403,4 @@ export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvi
 export { evaluateLogAuthority } from './log-entries.js'
 export { DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { installStateTree } from '@chronolog/state-tree'
+export { installRights } from '@chronolog/authority/rights'

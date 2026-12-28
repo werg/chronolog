@@ -1,6 +1,6 @@
 # `@chronolog/datalog`
 
-Rules that say which rows follow from others, and an engine that keeps them up when rows change. The rights of a Chronolog log are written in it. [The rule language](../../docs/DATALOG_SPEC.md) says what a program can be and which are refused.
+Rules that say which rows follow from others, and an engine that keeps them up when rows change. It is for tables derived by rules. [The rule language](../../docs/DATALOG_SPEC.md) says what a program can be and which are refused.
 
 ```ts
 import { IncrementalDatalogViews, vString } from '@chronolog/datalog'

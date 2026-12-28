@@ -216,12 +216,6 @@ FIPS validation or a guarantee about external infrastructure.
 
 ## Process proofs
 
-One verifier checks the receipts of what a [WASI process](WASI_PROCESS_PROOFS.md) computed. See the
-[receipt profile](../proofs/wasi/README.md#tools-and-receipt-profile).
-
-Only resolved transparent succinct STARKs are accepted. Fake/dev, composite,
-Groth16, unresolved assumptions, publisher-selected image IDs and unsupported
-hash suites are rejected. The pinned RISC Zero 3.1.0 execution and recursion
-soundness targets are 96 and 99 bits under its stated conjectures; these are
-independent of ML-DSA-65's category and are not measured quantum attack costs.
-Fresh receipts and platform checks are required for every changed image.
+One verifier checks the proofs of what a [WASI process](WASI_PROCESS_PROOFS.md) computed. They rest on hashes (SHA-256 and BLAKE3) and binary fields, and need no trusted setup, so a
+quantum computer doesn't break them. The error in bits, and under which assumptions, is in [WASM_NATIVE_SECURITY.md](WASM_NATIVE_SECURITY.md); this is independent of ML-DSA-65's
+category and no measured cost of a quantum attack. **The construction is ours and has had no outside review yet.**

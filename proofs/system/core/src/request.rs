@@ -36,7 +36,6 @@ pub fn read(text: &str, base: &Path) -> Read<(Invocation, Vec<u8>)> {
         program_limits: limits(&v, "programLimits")?,
         salt: digest(&string(&v, "saltHex")?)?,
         place: unhex(&string(&v, "placeHex")?)?,
-        by: digest(&string(&v, "byHex")?)?,
         package_inodes: flag(&v, "packageInodes")?,
         queries_log: flag(&v, "queriesLog")?,
         processes: maybe(&v, "processes", string)?,
@@ -44,6 +43,10 @@ pub fn read(text: &str, base: &Path) -> Read<(Invocation, Vec<u8>)> {
         writes: maybe(&v, "writes", strings)?.unwrap_or_default(),
         ..Default::default()
     };
+    // A hidden run says an image even though it takes no proofs. What it says is nowhere in its name
+    if inv.salt != [0; 32] {
+        inv.by = [1; 32];
+    }
     for e in list(&v, "executables")? {
         inv.executables.push(Executable {
             package: string(e, "package")?,

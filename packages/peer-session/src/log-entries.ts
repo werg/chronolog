@@ -2,9 +2,8 @@ import { throwHostFault } from '@chronolog/canonical'
 import { readEntry, type LogEntry } from '@chronolog/kernel'
 import { entryHolds, entryRow, type OuterEntry } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
-import { AuthorityFoldSession, AuthorityRegisters, applyAuthorityEntry } from './datalog-authority.js'
+import { AuthorityRegisters, applyAuthorityEntry } from './datalog-authority.js'
 import type { AuthorityCheck } from './authority-sources.js'
-import type { ReferenceResult } from '@chronolog/datalog'
 import { authorityGenesisOf, familyAdmission } from './log-session-genesis.js'
 import type { DomainLogGenesis, DomainRecord, StoredLogEntry, PullAfterResponse } from './log-session-types.js'
 
@@ -43,7 +42,6 @@ export const inAuthoredOrder = (entries: Iterable<LogEntry>): LogEntry[] => [...
  * before it at its time; rejected ones change nothing. Snapshots are keyed by time
  * (the state after every entry at that millisecond). Their signatures were checked when they were taken.
  */
-/** Internal helper returning the live `AuthorityFoldSession` so `LogAuthorityView.#extend` reuses it. */
 export function foldLogAuthority(
   genesis: DomainLogGenesis,
   rows: readonly PlacedChange[],
@@ -52,9 +50,6 @@ export function foldLogAuthority(
 ) {
   const rules = authorityGenesisOf(genesis)
   let registers = base ? base.registers.clone() : AuthorityRegisters.initial(rules)
-  // Per-fold incremental engine: O(delta) base updates and O(1) live indexed lookups, snapshot once at the end.
-  const fold = new AuthorityFoldSession(rules, registers)
-  const placeholder = undefined as unknown as ReferenceResult
   let latestTimeMs = base ? base.throughMs : 0
   const snapshots = new Map<number, AuthorityRegisters>()
   if (base) snapshots.set(base.throughMs, registers)
@@ -64,17 +59,14 @@ export function foldLogAuthority(
     if (seen.has(entry.id)) continue
     seen.add(entry.id)
     latestTimeMs = Math.max(latestTimeMs, t)
-    const result = applyAuthorityEntry(rules, registers, placeholder, entry, t, fold, check)
+    const result = applyAuthorityEntry(rules, registers, entry, t, check)
     if (result.ok) registers = result.registers
     snapshots.set(t, registers)
   }
-  return { registers, evaluation: fold.snapshot(), latestTimeMs, snapshots, fold }
+  return { registers, latestTimeMs, snapshots }
 }
-
-export function evaluateLogAuthority(genesis: DomainLogGenesis, entries: readonly LogEntry[], check?: AuthorityCheck) {
-  const { registers, evaluation, latestTimeMs, snapshots } = foldLogAuthority(genesis, placedAfter(Number.NEGATIVE_INFINITY, inAuthoredOrder(entries)), undefined, check)
-  return { registers, evaluation, latestTimeMs, snapshots }
-}
+export const evaluateLogAuthority = (genesis: DomainLogGenesis, entries: readonly LogEntry[], check?: AuthorityCheck): ReturnType<typeof foldLogAuthority> =>
+  foldLogAuthority(genesis, placedAfter(Number.NEGATIVE_INFINITY, inAuthoredOrder(entries)), undefined, check)
 
 /** An entry with whose keys it is signed, once it was found to belong where it is and its signatures hold. */
 export interface CheckedEntry { readonly row: StoredLogEntry; readonly outer: OuterEntry; /** What it says, where it is in clear. */ readonly entry: LogEntry | null }

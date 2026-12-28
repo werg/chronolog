@@ -1,4 +1,4 @@
-//! `fold <case>` (proofs/wasi/fixtures/cases.json): a run of a hidden program, its proof out in the open, and a proof of that proof. `INNER` and `OUTER` are the rates (as powers of a half), `WORDS` how much a shard
+//! `fold <case>` (proofs/system/cases.json): a run of a hidden program, its proof out in the open, and a proof of that proof. `INNER` and `OUTER` are the rates (as powers of a half), `WORDS` how much a shard
 //! commits to at most (as a power of two), `HIDING=1` has the outer proof hide, `DRY=1` only says what the check comes to.
 //! `PARTS` is how many shards a fold checks at most (a power of two): with more, there is a fold for each such part, and one of these folds. `MID` is the rate of those.
 

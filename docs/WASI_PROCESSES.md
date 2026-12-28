@@ -439,7 +439,9 @@ A file that begins with `#!` starts the program that its first line names, by Li
   program. (To run a file without `#!` as its own script is a shell's affair.) A carriage return belongs to the name, so a script with Windows line ends is mostly `NOENT`.
 - A script and its interpreter need the execute right (`ACCES`): the owner's, or anybody's for a run that began with `UID=0`. A missing interpreter is `NOENT`, a directory `ACCES`. A relative name counts
   from the process's directory. The interpreter may be a script too: five in a row start, the sixth is `LOOP`.
-- A package's command may be a script. Its interpreter finds it as `/bin/<command>`, unless it was called by another path of that directory.
+- **An ELF file** starts the command `/bin/ld.so`, as `/bin/ld.so --argv0 <first argument> <path> <the caller's other arguments>`, which is how glibc's is called. It is an ordinary program of a package by that name, and
+  what it does with the file is its own affair: the kernel runs no machine code. All else is as for a script. Without the command it is `NOEXEC`, as for a file of another machine.
+- A package's command may be a script or an ELF file. Its interpreter finds it as `/bin/<command>`, unless it was called by another path of that directory.
 - The start reads the beginning of the file and pays for a call and these bytes. It counts as a read of the file.
 - **A run whose own command is a script is a run of the interpreter.** That is settled before the run has its name, so its statement names the interpreter's module and its arguments, with the script's
   path among them. The interpreter has to be a command of the run's packages. `wasiRunCommand` (`@chronolog/materializer`) says what a descriptor and its inputs come to; whoever starts a long-running job by a
@@ -567,6 +569,18 @@ and files with modes and times.
   `IN_DELETE` or `IN_CREATE`. Several changes between two looks are told as one.
   Otherwise than on Linux, `IN_DELETE_SELF` and `IN_IGNORED` come when the name goes, also while the file is open, and nothing is told of a file without a name (as with `IN_EXCL_UNLINK`).
   A run that watches cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
+- <a id="waiting-for-many"></a>**Waiting for many descriptors.** Linux's eventfd, signalfd and epoll. Each `*_open` takes `0x80000` to close the new descriptor at `exec`; other unknown flags are `INVAL`.
+  The descriptors work with `poll`, `dup2`, `fork`, spawn actions and `SCM_RIGHTS`.
+  `event_open(initial, flags, out fd)` makes a count of 64 bits. A write of 8 bytes adds to it and a read of 8 takes all of it, or one with flag 1; a read waits while it is 0, and a write while
+  it would pass 2^64 - 2. Flag 4 is `NONBLOCK`.
+  `sig_open(fd, low, high, flags, out fd)` makes a descriptor that reads the signals of a set, in records of 128 bytes (`struct signalfd_siginfo`), out of those that wait for the process that reads:
+  they have to be caught or blocked, else they do what they do. `fd` is -1, or one of these descriptors, which then gets this set. Only jobs with signals have it (else `NOSYS`).
+  `epoll_open(flags, out fd)`, `epoll_ctl(epfd, op, fd, events, low, high)` and `epoll_wait(epfd, out, most, i64 nanoseconds, out count)` have Linux's numbers: 1 adds, 2 deletes, 3 changes; `events` are
+  `EPOLL*` bits with `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE`; `low` and `high` are the user's 8 bytes. A `struct epoll_event` has 16 bytes, the bits at 0 and the user's at 8. Below 0
+  nanoseconds it waits without an end. What is due comes before a signal (`INTR`) and before the end of the time. One watches pipes, sockets, terminals, watched files, counts, signals, other epolls (5 deep; a circle is
+  `LOOP`) and the run's standard streams, and has 65,536 entries (`NOSPC`); a file or directory is `PERM`. An entry goes when the last descriptor of what it watches does.
+  Those ready take turns: one that was given goes behind the others. The order is the same on every replica, and in a checkpoint.
+  A run that opens one of them cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
 - **Deep calls.** A program's calls nest up to 65,536 units of depth ([the rules](WASM_RULES.md#3-weighted-call-depth)), about as many as in
@@ -1051,7 +1065,7 @@ directories' cleanup work:
     the `move`, and its lookups and listings translate through its moves. Its directories in
     `/tmp` move with everything below them, and the refusals are the resident host's. The
     `posix/v1` proof host (`proofs/system/core/src/vfs.rs`) mirrors it; both answer the shared
-    vector in `proofs/wasi/fixtures/vfs-moves.json` alike, and they change together.
+    vector in `proofs/system/fixtures/vfs-moves.json` alike, and they change together.
   - A proc-tree process may stage a `move` only with both ends within its `vfsAllow`.
 - A rename never crosses between `/tmp` and the drive. It answers `XDEV`, and `shutil.move` copies
   the file instead.

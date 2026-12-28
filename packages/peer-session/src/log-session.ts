@@ -90,6 +90,7 @@ import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, reportFault, sha256Sync, principalOf, type PrincipalId, hexToBytes, ROOT_TOPIC, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
+import { preloadRights } from '@chronolog/authority/rights'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
@@ -99,7 +100,7 @@ import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type Byte
 import { casRef, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
 import { keysChanged } from './layered-map.js'
-import { isProposable, holdsOrder, needsMore, setsMore, setsOrder, type FoldsOnto, AuthorityRegisters, domainFactKey, domainUsesAt, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
+import { isProposable, holdsOrder, needsMore, setsMore, setsOrder, type FoldsOnto, AuthorityRegisters, domainFactKey, domainUsesAt, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { LogSessionTrialsAccess, SessionTrials } from './log-session-trials.js'
 import { SparedEntries } from './spared-entries.js'
 import type { FollowedLine } from './release-lines.js'
@@ -213,7 +214,6 @@ import {
   type LogSessionDerivationsAccess, type OwnDraft,
   ingestClaims,
   claimAllowed,
-  canIAttest,
   claimedBy,
   ensureDerivations,
   ranAlready,
@@ -1397,11 +1397,6 @@ export class LogSession {
     return claimAllowed(this.#derivationAccess, claim)
   }
 
-  /** Whether this session's signer holds `decide` on the page, so it may publish execution claims. */
-  #canIAttest(entry: Parameters<typeof canIAttest>[1]): boolean {
-    return canIAttest(this.#derivationAccess, entry)
-  }
-
   /** Load `chronolog:derive` (once), and index the claims seen so far. */
   #ensureDerivations(): Promise<void> {
     return ensureDerivations(this.#derivationAccess)
@@ -1413,13 +1408,6 @@ export class LogSession {
   /** Writes this device prepares that an abort may stop, by entry id (`simulate`). */
   readonly #abortable = new Map<string, AbortSignal>()
   readonly #overturnedDomains = new Set<string>()
-  /** Background opt-in SP1 prover queue (`modules.derive.sp1Prover`): deduplicated by drvHash, concurrency 1. */
-  readonly #sp1ProverSeen = new Set<string>()
-  readonly #sp1ProverQueue: { readonly domain: string; readonly answer: DerivationAnswer }[] = []
-  readonly #sp1AttestedVks = new Set<string>()
-  #sp1ProverDraining: Promise<void> | null = null
-  #sp1ProverAbort: AbortController | null = null
-  #sp1ProverClosed = false
   /** Per domain, how many bytes the runs were worth that this device left unclaimed since its last claim. */
   readonly #worthLeft = new Map<string, number>()
   /** Each domain's derivation tables (one per granted binding). */
@@ -1913,8 +1901,6 @@ export class LogSession {
           policy: derive?.policy ?? { mode: 'execute' },
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
           proofs: drvHash => claims.proofs(drvHash, label),
-          vkWords: () => claims.vkWords(label, c => this.#claimAllowed(c)),
-          compileProofs: () => claims.compileProofs(label),
           claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
           // Another device's step stays unexecuted for a while where its author may spare this device the run
           ...(derive?.policy.mode !== 'trust' ? {} : { defer: {
@@ -1974,7 +1960,6 @@ export class LogSession {
             steps.set(a.keys.execKey, table)
             if (a.basis !== 'executed') return
             this.#owed.ran(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a, factId, by: entry.by, forLater: entry.head.at! >= this.#claimsFromMs })
-            if (derive?.sp1Prover !== undefined && !isPrivate && a.profile === 'wasi-proc-v3') this.#enqueueSp1Proof(binding.domain, a)
           },
           onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topics[0]!, drvHash: d.drvHash, outputs: d.outputs }),
           onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topics[0]!, drvHash, signerHex, readsRoot }),
@@ -2042,7 +2027,7 @@ export class LogSession {
   /** A session that first restores what its store holds (entries, outbox, authority, keys). */
   static async open(options: LogSessionOptions): Promise<LogSession> {
     // Both compile asynchronously here, never on the first check
-    await Promise.all([preloadMLDSA65(), preloadStateTree(), ...options.orderingKey === undefined ? [] : [ordering()]])
+    await Promise.all([preloadMLDSA65(), preloadStateTree(), preloadRights(), ...options.orderingKey === undefined ? [] : [ordering()]])
     const session = new LogSession(options)
     if (session.orderingKey !== null) await session.#ordering()
     if (session.#ordersCode !== null) await session.#readyOrders()
@@ -2546,9 +2531,6 @@ export class LogSession {
     if (this.#closing !== null) return this.#closing
     this.#writers?.stopWatching()
     this.#idle?.close()
-    this.#sp1ProverClosed = true
-    this.#sp1ProverQueue.length = 0
-    this.#sp1ProverAbort?.abort()
     this.#declaredContent.close()
     this.#retries.close()
     this.#due.end()
@@ -2560,7 +2542,6 @@ export class LogSession {
     this.#members.close()
     for (const { end } of [...this.#arriving.values()]) end()
     this.#closing = (async () => {
-      if (this.#sp1ProverDraining !== null) await this.#sp1ProverDraining.catch(() => undefined)
       // A write or peer ingest started before close is running from its call on (`#startRunning`),
       // though it takes its domain's lock only later: a write once it is signed, with the turn's
       // other writes (`signAuthored`), an ingest once its entries are checked. Wait for every one,
@@ -5635,7 +5616,7 @@ export class LogSession {
     if (t - 1 < view.startsAtMs) return null
     const before = view.atTime(t - 1)
     await this.#readyFor([said], before.registers)
-    const applied = applyAuthorityEntry(authorityGenesisOf(genesis), before.registers, before.evaluation, said, t, undefined, this.#shownCheck ?? undefined)
+    const applied = applyAuthorityEntry(authorityGenesisOf(genesis), before.registers, said, t, this.#shownCheck ?? undefined)
     return applied.ok ? null : { ok: false, code: applied.code, reason: applied.reason }
   }
 
@@ -7135,126 +7116,6 @@ export class LogSession {
     return () => { this.#claimedListeners.delete(listener) }
   }
 
-  /** Enqueue a public-domain `wasi-proc-v3` derivation for opt-in background SP1 proving (deduplicated by drvHash, concurrency 1). */
-  #enqueueSp1Proof(domain: string, answer: DerivationAnswer): void {
-    if (this.#sp1ProverClosed || this.#closing !== null || this.#deriveOptions?.sp1Prover === undefined) return
-    const inputs = answer.request.inputs
-    if (inputs !== null && typeof inputs === 'object' && !Array.isArray(inputs) && 'quantum' in inputs &&
-      inputs.quantum !== null && typeof inputs.quantum === 'object' && !Array.isArray(inputs.quantum)) {
-      return
-    }
-    const drvHash = answer.keys.drvHash
-    if (this.#sp1ProverSeen.has(drvHash)) return
-    this.#sp1ProverSeen.add(drvHash)
-    this.#sp1ProverQueue.push({ domain, answer })
-    if (this.#sp1ProverDraining === null) {
-      this.#sp1ProverDraining = this.#drainSp1ProverQueue().finally(() => {
-        this.#sp1ProverDraining = null
-        if (this.#sp1ProverQueue.length > 0 && !this.#sp1ProverClosed && this.#closing === null) {
-          this.#sp1ProverDraining = this.#drainSp1ProverQueue().finally(() => { this.#sp1ProverDraining = null })
-        }
-      })
-    }
-  }
-
-  async #drainSp1ProverQueue(): Promise<void> {
-    const cfg = this.#deriveOptions?.sp1Prover
-    const cas = this.#modulePrograms?.options.cas
-    if (cfg === undefined || cas === undefined) {
-      this.#sp1ProverQueue.length = 0
-      return
-    }
-    const mat = await import('@chronolog/materializer')
-    const baseFetch = globalThis.fetch
-    const abortCtrl = this.#sp1ProverAbort ??= new AbortController()
-    const fetchWithAbort: typeof fetch = (input, init) => {
-      if (abortCtrl.signal.aborted) {
-        return Promise.reject(abortCtrl.signal.reason instanceof Error ? abortCtrl.signal.reason : new Error('SP1_PROVER_ABORTED'))
-      }
-      if (init?.signal !== undefined && init.signal !== null) {
-        if (typeof AbortSignal.any === 'function') {
-          return baseFetch(input, { ...init, signal: AbortSignal.any([init.signal, abortCtrl.signal]) })
-        }
-        const combined = new AbortController()
-        const onAbort = () => combined.abort()
-        init.signal.addEventListener('abort', onAbort, { once: true })
-        abortCtrl.signal.addEventListener('abort', onAbort, { once: true })
-        return baseFetch(input, { ...init, signal: combined.signal }).finally(() => {
-          init.signal?.removeEventListener('abort', onAbort)
-          abortCtrl.signal.removeEventListener('abort', onAbort)
-        })
-      }
-      return baseFetch(input, { ...init, signal: abortCtrl.signal })
-    }
-    const client = mat.createSp1ProverClient(cfg.url, {
-      ...(cfg.bearerToken !== undefined ? { bearerToken: cfg.bearerToken } : {}),
-      fetch: fetchWithAbort,
-    })
-    while (this.#sp1ProverQueue.length > 0 && !this.#sp1ProverClosed && this.#closing === null) {
-      const job = this.#sp1ProverQueue.shift()!
-      const { domain, answer } = job
-      const drvHash = answer.keys.drvHash
-      try {
-        const spec = this.#domainSpecs.get(domain)
-        if (spec === undefined || domainLabel(spec) !== 'public') continue
-        const descriptor = await mat.readWasiProcV3Descriptor(cas, answer.request.fn, 'public')
-        if (this.#sp1ProverClosed || this.#closing !== null) break
-        const run = await mat.runWasiProcessForProof({
-          cas,
-          descriptor,
-          inputs: answer.request.inputs,
-          context: answer.request.context,
-          partition: 'public',
-          ...(cfg.allowSp1HostImports === true ? { allowSp1HostImports: true } : {}),
-        })
-        if (this.#sp1ProverClosed || this.#closing !== null) break
-        const proved = await client.proveRun(cas, run)
-        if (this.#sp1ProverClosed || this.#closing !== null) break
-        const cert = proved.certificate
-        const notes: EntryStatement[] = [mat.wasiProcessProofClaimNote(drvHash, cert)]
-        const at = this.nextAuthorTime(domain)
-        const guestNotes = this.#guestCredentialNotes(spec)
-        const canAttest = this.#canIAttest({
-          by: this.identity.id,
-          head: { log: hexToBytes(this.logId), domain, by: hexToBytes(this.identity.id), at },
-          notes: [...notes, ...guestNotes],
-          family: null,
-        })
-        let vkKey: string | null = null
-        if (canAttest) {
-          vkKey = `${proved.sp1.vkHash}:${mat.wasiSp1BuildDrvRef(proved.sp1)}:${proved.sp1.stampedElfSha256 ?? ''}`
-          const vkWords = this.#derivationClaims?.vkWords('public', c => this.#claimAllowed(c)) ?? []
-          const alreadyAttested = this.#sp1AttestedVks.has(vkKey) ||
-            mat.isTrustedSp1Build(proved.sp1, { vkWords, trustedVkSigners: new Set([this.identity.id]) })
-          if (!alreadyAttested) {
-            notes.push(mat.wasiSp1VkNote(proved.sp1))
-          } else {
-            vkKey = null
-          }
-        }
-        if (this.#sp1ProverClosed || this.#closing !== null) break
-        const proofRoots = [cert.proof.receiptRef, cert.runRef, ...run.made].map(parseCasRef)
-        if (this.host !== null && this.#online) {
-          await this.publishContent(proofRoots)
-        }
-        if (this.#sp1ProverClosed || this.#closing !== null) break
-        const { commitAuthored } = await authoring()
-        await commitAuthored(this.#authoringAccess, domain, { at, notes: [...notes, ...guestNotes] }, {})
-        if (vkKey !== null) this.#sp1AttestedVks.add(vkKey)
-        if (this.host !== null && this.#online && !this.#sp1ProverClosed && this.#closing === null) {
-          await this.publishPending()
-        }
-        if (!this.#sp1ProverClosed && this.#closing === null) {
-          cfg.onProved?.({ domain, drvHash, vkHash: proved.vkHex })
-        }
-      } catch (error) {
-        if (!this.#sp1ProverClosed && this.#closing === null) {
-          cfg.onError?.(error)
-        }
-      }
-    }
-  }
-
   /**
    * Claim all that this device ran and nobody claimed: one entry of claims per domain. Returns how many claims it queued. That happens by itself where somebody
    * needs it (`#claimsDue`), so no app calls this: it is for `close` (`leaving`: only what the others would lack), and for tests that want the claims now.
@@ -8320,13 +8181,12 @@ export class LogSession {
     return this.#readyFor([{ shown: shown?.rows ?? [], says }])
   }
 
-  /** Before these are folded, onto such registers: the code that judges them is here, and their hooks are compiled, which a fold can't wait for. */
+  /** Before these are folded, onto such registers: the code that judges them is here, which a fold can't wait for. */
   /** Lazily loaded Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`), null until an entry carries a `proof: ['zk', ...]` part. */
   #zkRuntime: ZkSeatRuntime | null = null
 
   async #readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[], registers?: FoldsOnto): Promise<void> {
     if (this.#laneRuntime === null && (this.#ordersCode !== null || entries.some(setsOrder) || (registers !== undefined && holdsOrder(registers)))) await this.#readyOrders()
-    await prepareAuthorityHooks({ entries, ...(registers === undefined ? {} : { registers }) })
     const decides = this.#shownCheck?.decides === undefined && ((registers !== undefined && needsMore(registers)) || entries.some(setsMore))
     if (this.#shownCheck === null && (decides || entries.some(needsSources))) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
     if (decides) this.#shownCheck = { ...this.#shownCheck!, decides: await import('./authority-decides.js') }
@@ -13788,7 +13648,7 @@ export class LogSession {
     const view = this.#authorityView
     if (view === null || atMs < view.startsAtMs) return false
     const label = domainLabel(this.#specOf(domain))!
-    return (!this.#sealsAt(label, epoch, atMs) || epochReaderExpired(() => view.atTime(atMs).state, view.registersAt(atMs), label, epoch, atMs)) && this.#votes.held(domain)?.lists(copy) !== true && !this.#isOrdered(domain, this.#entries.entry(domain, copy)?.id ?? copy)
+    return (!this.#sealsAt(label, epoch, atMs) || epochReaderExpired(authorityGenesisOf(this.#genesis), view.registersAt(atMs), label, epoch, atMs)) && this.#votes.held(domain)?.lists(copy) !== true && !this.#isOrdered(domain, this.#entries.entry(domain, copy)?.id ?? copy)
   }
 
   /** Whether `domain` is final through `atMs` here. */

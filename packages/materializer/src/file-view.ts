@@ -19,6 +19,7 @@ interface Exports {
   mounted(view: number, size: number): number
   rows(view: number): number
   listed(view: number, size: number): void
+  mounts(view: number): void
   own(view: number): number
   next(view: number, size: number): number
 }
@@ -83,6 +84,11 @@ export class FileViews {
     const said = this.#said().split('\0')
     return Array.from({ length: said.length >> 1 }, (_, i) => [said[2 * i]!, said[2 * i + 1]!])
   }
+  mounts(view: number): (Place & { readonly at: string })[] {
+    this.#calls.mounts(view)
+    const said = this.#said().split('\0')
+    return Array.from({ length: Math.floor(said.length / 3) }, (_, i) => ({ at: said[3 * i]!, path: said[3 * i + 1]!, readOnly: said[3 * i + 2] === 'r' }))
+  }
   own(view: number): FileView { return new FileView(this, this.#calls.own(view)) }
   next(view: number, mounts: readonly Mount[]): FileView | number {
     const made = this.#calls.next(view, this.#put(mounts.map(mount => {
@@ -120,6 +126,8 @@ export class FileView {
   covers(name: string): boolean { return this.views.mounted(this.id, name) >= 2 }
   /** What is mounted in the directory `name`. */
   listed(name: string): (readonly [name: string, place: string])[] { return this.views.listed(this.id, name) }
+  /** Everything that is mounted, in its order: what `/proc/<pid>/mountinfo` is made of. */
+  mounts(): readonly (Place & { readonly at: string })[] { return this.views.mounts(this.id) }
   /** The same for a process that is to have a table of its own: it cannot take apart what it was given. */
   own(): FileView { return this.views.own(this.id) }
   /** The table with these mounts, all at once, or the errno. Nothing in it is not in this one. */

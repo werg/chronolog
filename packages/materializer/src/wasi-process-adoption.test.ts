@@ -1,24 +1,23 @@
 /**
- * What a device asks of a proof before it takes the proof's answer, beside that its receipt holds: a text stands in for the receipt (`sealed-stand-in.ts`), and all else is as it is.
+ * What a device asks of a proof before it takes the proof's answer, beside that it holds: a text stands in for the proof (`sealed-stand-in.ts`), and all else is as it is.
  * The run reads a drive file, pipes it through a program of a package and writes a drive file.
  */
 import { readFileSync } from 'node:fs'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import { contentResourceHashes, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
-import { standInReceipt } from '../../peer-session/src/sealed-stand-in.js'
+import { standInProof } from '../../peer-session/src/sealed-stand-in.js'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
 import { resolveExecutableIdentity } from './wasi-proc-v3.js'
 import { adoptWasiProcessProof, putWasiProcessProof, runWasiProcessForProof, type WasiProcessProof } from './wasi-process-proof.js'
-import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { type Case, CASES, type Scenario, scenarioStore, type ScenarioStore } from './wasi-process-proof-fixture.js'
 
-vi.mock('./wasi-process-verifier.js', async real => (await import('../../peer-session/src/sealed-stand-in.js')).standInVerifier(await real()))
+vi.mock('./process-proof-verifier.js', async real => (await import('../../peer-session/src/sealed-stand-in.js')).standInVerifier(await real()))
 
 const scenario = (name: string): Scenario => (JSON.parse(readFileSync(CASES, 'utf8')) as Case[]).find(c => c.name === name)!.scenario
 async function certified(st: ScenarioStore): Promise<WasiProcessProof> {
   const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
-  return putWasiProcessProof(st.cas, { profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: standInReceipt(run.journal), run })
+  return putWasiProcessProof(st.cas, { proof: standInProof(run.stated.run), run })
 }
 function table(st: ScenarioStore, proofs: readonly WasiProcessProof[], options: Partial<DerivationTableOptions> = {}) {
   const rejected: string[] = []
@@ -31,13 +30,13 @@ function table(st: ScenarioStore, proofs: readonly WasiProcessProof[], options: 
 }
 
 describe('a proof that holds', () => {
-  it('is not adopted, though its receipt holds, by a device that cannot load the program', async () => {
+  it('is not adopted by a device that cannot load the program', async () => {
     const st = await scenarioStore(scenario('pipeline')), proof = await certified(st)
     const adopt = () => adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof)
     await expect(adopt()).resolves.toMatchObject({ output: { exitCode: 0 } })
     const program = resolveExecutableIdentity(st.cas, st.descriptor.program, 'public', undefined).wasmHash, get = st.cas.get.bind(st.cas)
     const without = vi.spyOn(st.cas, 'get').mockImplementation((hash, ...rest) => hash === program ? Promise.resolve(null) : get(hash, ...rest))
-    await expect(adopt()).rejects.toThrow('WASI_PROCESS_PROGRAM_MISSING')
+    await expect(adopt()).rejects.toThrow('MISSING_DEPENDENCY')
     without.mockRestore()
   })
   it('is adopted as a derivation answer while its reads hold, and run again when they do not', async () => {
@@ -52,7 +51,7 @@ describe('a proof that holds', () => {
     expect(proven.rejected).toEqual([])
     const answer = proven.t.known(request)!
     expect(answer.basis).toBe('proven')
-    // Its badge names the receipt, and checking it again on demand adopts it again
+    // Its badge names the proof, and checking it again on demand adopts it again
     expect(proven.t.step(answer.keys.execKey)).toEqual({ drvHash: answer.keys.drvHash, basis: 'proven', claimers: [], proofRef: proof.proof.receiptRef })
     expect(await proven.t.recheckProofs()).toEqual({ checked: 1, failed: 0 })
     expect(proven.t.known(request)).toBe(answer)

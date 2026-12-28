@@ -7,19 +7,19 @@
  *
  * - `finality`: finality verifier programs (a `VerifierBinding` names one);
  * - `proof`: pinned proof verifiers (the sequence verifier, the Lean kernel checker);
- * - `interpreter`, `rules`, `hook`: program runtimes, authority rule sets and their hooks.
+ * - `interpreter`: program runtimes.
  *
  * A domain lists the names it uses (`DomainRecord.uses`, what its topics allow; default every
  * standard name): a replica loads only those programs, and a binding may name only a listed one.
  */
 import { utf8 } from '@chronolog/canonical'
 import { QUICKJS_INTERPRETER_REF } from '../../materializer/src/quickjs-interpreter-artifact.js'
-import { RECEIPT_VERIFIER_CAS_REF } from '../../materializer/src/receipt-verifier-artifact.js'
+import { WASM_NATIVE_CHECKER_CAS_REF } from '../../materializer/src/wasm-native-checker-artifact.js'
 import { ANCHOR_QUORUM_PROGRAM_REF, SEQUENCE_PROGRAM_REF } from './finality-programs.generated.js'
 import { programRef } from './program-bodies.js'
 import { SEQUENCE_KINDS, type SequenceKind } from './settled-sequence.js'
 
-export type RegistryKind = 'interpreter' | 'proof' | 'finality' | 'rules' | 'hook'
+export type RegistryKind = 'interpreter' | 'proof' | 'finality'
 
 /** One registry entry from `from` on. */
 export interface RegistrySegment {
@@ -63,7 +63,7 @@ export const ZK_SHOWN_PROFILE = 'zk-shown/v1'
 /** The entries every log's registry starts with, besides the interpreter that its genesis names (until a `registry_entry` fact rotates one). */
 export const STANDARD_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'>> = new Map([
   ['anchor-quorum', { registry: 'finality', ref: ANCHOR_QUORUM_PROGRAM_REF, profile: ANCHOR_QUORUM_PROFILE }],
-  ['risc0', { registry: 'proof', ref: RECEIPT_VERIFIER_CAS_REF, profile: 'risc0/v1' }],
+  ['wasm-native', { registry: 'proof', ref: WASM_NATIVE_CHECKER_CAS_REF, profile: 'wasm-native/v1' }],
   ['lean-kernel', { registry: 'proof', ref: LEAN_KERNEL_VERIFIER_REF, profile: 'lean4-kernel/v1' }],
   [ZK_SHOWN_VERIFIER_NAME, { registry: 'proof', ref: ZK_SHOWN_VERIFIER_REF, profile: ZK_SHOWN_PROFILE }],
   [BATCH_INTERPRETER, { registry: 'interpreter', ref: BATCH_INTERPRETER_REF, profile: 'batch-program/v1' }],

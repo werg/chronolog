@@ -2,7 +2,8 @@
  * What a device may do while only a sign-in says whose it is (docs/AUTHORITY_MODEL.md §2.15): it reads and writes as its person,
  * and the rest waits until a key of that person, or somebody who may let people in, has said yes to it.
  */
-import { capsOf, CONFIRMED_CAPABILITIES, PAGE } from '@chronolog/authority'
+import { CONFIRMED_CAPABILITIES, PAGE } from '@chronolog/authority'
+import { capsOf } from './authority-rights.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import { expectReplay, grant, HOUR, member, MIN, page, pid, revoke, type Page } from './authority-page.fixture.js'
@@ -288,7 +289,8 @@ describe('an owner whose last device is gone, with neither passkey nor code', ()
     const link1 = link(p, thief, 'admin')
     expect(code(p.join(fake, 'fake', [link1.redeem(fake)], undefined, undefined, link1.inviteId))).toBe('ok')
     p.ok(thief, [{ relation: 'approval_scope', scope: 'every' }])
-    expect(code(p.submit(thief, [{ relation: 'seal', action: 'govern', resource: 'page' }]))).toBe('ok')
+    // (nobody governs what is sealed, and so it would take that from the older ones)
+    expect(code(p.submit(thief, [{ relation: 'seal', action: 'govern', resource: 'page' }]))).toBe('AUTHORITY_OLDER_KEY')
     const before = caps(p, ben)
     expect(code(back(p, ben))).toBe('ok')
     for (const who of [next, friend, thief, fake]) expect([who.id, caps(p, who)]).toEqual([who.id, []])

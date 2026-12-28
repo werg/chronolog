@@ -4,7 +4,7 @@ import { decodeAnyEntry, decodeEntry, readEntry } from '@chronolog/kernel'
 import { NegentropyReconciler, type NegentropyItem } from '@chronolog/kernel/negentropy'
 import { shownCheck } from './shown-check.js'
 import { contentOf } from './log-programs.js'
-import { type AuthorityRegisters, domainFactKey, AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
+import { type AuthorityRegisters, domainFactKey, AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { evaluateLogAuthority } from './log-entries.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
@@ -283,7 +283,6 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
   const held = (domain: string) => loaded.entries.filter(e => e.domain === domain)
   // What all that is held here says: a session beside this one may have noted a withdrawal that this one hasn't read
   const authority = held(AUTHORITY_DOMAIN).flatMap(e => e.entry === undefined ? [] : [readEntry(decodeEntry(e.entry))])
-  await prepareAuthorityHooks({ entries: authority })
   const { registers } = evaluateLogAuthority(genesis, authority, { ...shownCheck(session.keyOf), decides: await import('./authority-decides.js') }), gone = new Set([...registers.withdrawn.keys(), ...registers.hidden.keys()])
   await session.syncClock()
   const sign: CopyRequest = step => session.request('give_copy', logId, step)

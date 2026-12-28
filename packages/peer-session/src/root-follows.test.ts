@@ -1,4 +1,4 @@
-/** One signed root of a log follows from another, by the program that is proved and on roots that a log really has (docs/PRIVATE_STATE.md). A text stands in for each receipt. */
+/** One signed root of a log follows from another, by the program that is proved and on roots that a log really has (docs/PRIVATE_STATE.md). A text stands in for each proof. */
 import { readFileSync } from 'node:fs'
 import { bytesToBase64, bytesToHex, hexToBytes, principalOf, utf8 } from '@chronolog/canonical'
 import type { ShownRows } from '@chronolog/kernel'
@@ -17,10 +17,10 @@ import { amount, h, openedOf } from './private-state-fixture.js'
 import { ROOT_FOLLOWS_ARGS, type RootFollowsAsk, readRootFollows, rootFollowsInput, rootFollowsRows } from './root-follows.js'
 import { readableRun, type RunToRead } from './run-axioms.js'
 import { KEPT_CODE_REF, PRIVATE_BALANCE_REF, PRIVATE_HISTORY_REF, PRIVATE_NOTES_REF, ROOT_FOLLOWS_REF } from './sealed-programs.generated.js'
-import { standInReceipt } from './sealed-stand-in.js'
+import { standInProof } from './sealed-stand-in.js'
 import { asSlice, SLICE_OUTCOMES } from './slice-stand-in.js'
 
-vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
+vi.mock('../../materializer/src/process-proof-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
 const open: LogApplicationSession[] = []
 afterEach(async () => { for (const app of open.splice(0)) await app.close() })
@@ -58,16 +58,16 @@ async function setUp(topic: string, bind = topic, config: Readonly<Record<string
       inputs: { args: [...args], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(stdin) }, context: {}, partition: 'public', salt, place,
     })
     const out = slice === undefined ? whole : asSlice(whole, salt, slice)
-    const { exitCode, stderr } = whole.output as { exitCode: number; stderr: string }, read = readableRun(out, PRIVATE_HISTORY_READS, standInReceipt(out.journal))
-    return { why: exitCode === 0 ? null : stderr.trim(), read, opened: openedOf(read.shown) }
+    const { exitCode, stderr } = whole.output as { exitCode: number; stderr: string }, read = readableRun(out, PRIVATE_HISTORY_READS, standInProof(out.stated.run))
+    return { why: exitCode === 0 ? null : stderr.trim(), name: out.stated.run, read, opened: openedOf(read.shown) }
   }
   /** The one proof of the steps from `from` to `to`. */
   const history = async (from: number, to: number, o: Partial<FoldedRules> = {}, slice?: Uint8Array) => {
     const { log, topic: at } = { log: genesis.logId, topic, ...o }, steps: RunToRead[] = []
     for (let i = from; i < to; i++) {
       const { args, place } = privateStateRun({ log, topic: at, author: principalOf(ANN.publicKeyHex) })
-      const { read } = await run('private-balance', advanceInput({ key: h(i + 1), state: amount(left[i]!), nextKey: h(i + 2), asks: amount(left[i]! - left[i + 1]!) }), args, place)
-      steps.push(o.image === undefined ? read : { ...read, receipt: standInReceipt(read.journal, hexToBytes(o.image)) })
+      const { name, read } = await run('private-balance', advanceInput({ key: h(i + 1), state: amount(left[i]!), nextKey: h(i + 2), asks: amount(left[i]! - left[i + 1]!) }), args, place)
+      steps.push(o.image === undefined ? read : { ...read, proof: standInProof(name, hexToBytes(o.image)) })
     }
     const made = await run('private-history', privateHistoryInput({ steps }), privateHistoryArgs({ log, topic: at, from: head(from), program: PRIVATE_BALANCE_REF, ...o }), new Uint8Array(32).fill(8), slice)
     expect(made.why).toBe(null)
@@ -107,7 +107,7 @@ describe('a root that follows from another', () => {
     expect(await no({ to: { ...to, root: to.root.map(b => b ^ 1) } })).toBe('root-follows:root')
     expect(await no({ topic: 'other' })).toBe('root-follows:topic')
     expect(await no({ program: other })).toBe('root-follows:program')
-    await expect(t.ask({ ...asked, history: { ...history, receipt: utf8('none') } })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
+    await expect(t.ask({ ...asked, history: { ...history, proof: utf8('wasm-native/ none') } })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
   }, 120_000)
 
   it('was made by the rules that the log has bound, not by others that were kept', async () => {

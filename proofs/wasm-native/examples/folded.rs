@@ -1,4 +1,4 @@
-//! `folded <case> …`: folded proofs of the runs of these cases (proofs/wasi/fixtures/cases.json) with hidden programs, with times and memory, and with `TRANSLATE=1` of their translations. `folded` alone
+//! `folded <case> …`: folded proofs of the runs of these cases (proofs/system/cases.json) with hidden programs, with times and memory, and with `TRANSLATE=1` of their translations. `folded` alone
 //! makes the list of circuits that checkers have (`folded.pins`). `SAVE` is a folder for what `check_folded` reads. With `SYSTEM=1` they are cases of runs with the system (proofs/system/cases.json), and with
 //! `REQUESTS=folder` the requests in there.
 

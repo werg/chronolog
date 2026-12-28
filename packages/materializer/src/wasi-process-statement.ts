@@ -1,4 +1,4 @@
-import { concatBytes, decodeUtf8, hexToBytes, PROCESS_RULES, readOutcome, runArgs, runEnvironment, runFuel, runLimits, runOutcome, setOwn, utf8, type RunField } from '@chronolog/canonical'
+import { concatBytes, decodeUtf8, hexToBytes, PROCESS_RULES, readOutcome, runArgs, runEnvironment, runFuel, runLimits, runOutcome, setOwn, sha256Sync, utf8, type RunField } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, parseCasRef, type ChronologProgramLimits } from '@chronolog/records'
 import type { WasiProcV3Descriptor, WasiProcV3Reads } from './wasi-proc-v3.js'
@@ -123,8 +123,9 @@ export function wasiProcessEnvList(inv: Pick<WasiProcessInvocation, 'env'>): str
     .map(([k, v]) => `${k}=${v}`)
 }
 
-/** A proof that a run took: by which image, and the SHA-256 of its journal. */
-export interface GivenProof { readonly image: Uint8Array; readonly journalSha256: Uint8Array }
+
+/** A proof that a run took: what the program is known by, and the name of its run. */
+export interface GivenProof { readonly image: Uint8Array; readonly run: Uint8Array }
 
 /** `grants`: stable JSON of what is not as it is without, empty if nothing is. */
 function grants(inv: WasiProcessInvocation): Uint8Array {
@@ -203,7 +204,7 @@ export function wasiProcessFields(run: {
     })),
     state: new Uint8Array(),
     fuel: runFuel(run.fuelUsed, typeof usage === 'number' ? usage : 0),
-    given: concatBytes(...(run.given ?? []).flatMap(g => [g.image, g.journalSha256])),
+    given: concatBytes(...(run.given ?? []).flatMap(g => [g.image, sha256Sync(g.run)])),
   }
 }
 

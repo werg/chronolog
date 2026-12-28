@@ -289,7 +289,7 @@ a few named fixtures and prototypes excepted):
   again as `wasm.compile.sync-large`: every path with an async boundary compiles there first, so
   that counter stays at zero in normal operation.
 - `instantiateWasm` instantiates a compiled module: cheap, and a fresh instance per call stays
-  the contract for authority hooks, finality verifiers, receipt verifiers and `chronolog:wasm`
+  the contract for finality verifiers, receipt verifiers and `chronolog:wasm`
   calls (their mutable globals are not all reachable from JavaScript, so a reused instance could
   not be reset reliably). ML-DSA's one instance is reused by design (its key caches).
 
@@ -304,11 +304,7 @@ process, so later runs of those programs restart for none (`wasi-proc-v3.compile
 the restarts). An aborted attempt leaves nothing behind
 but content-addressed nodes its `cas_put` calls wrote (as after a missing node): its staged writes,
 reads, output and observer reports are dropped with it. ML-DSA's module compiles at session open
-and worker start (`preloadMLDSA65`). Authority hook bodies (inline in `authority_rules` facts, up to
-256 KiB) compile asynchronously before the authority fold takes the facts that bind them
-(`prepareAuthorityHooks`: a session's ingest and local authoring, the service's submit and stored
-facts, recovery); only a body that stands for its ref is compiled, since the
-cache is keyed by ref. A reducer call that reaches a large module it has not compiled (a `chronolog:wasm` module or a pure-WASM reducer) throws
+and worker start (`preloadMLDSA65`, `preloadRights`). A reducer call that reaches a large module it has not compiled (a `chronolog:wasm` module or a pure-WASM reducer) throws
 `PendingWasmCompileError`. The program cannot catch it (it latches like a missing node). The
 sandbox compiles the module asynchronously and runs the call again from the start (`vm.compile-restart`,
 `MAX_COMPILES_PER_INVOCATION`, 16 per call; past it the module compiles synchronously, counted as

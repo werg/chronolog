@@ -7,7 +7,7 @@ import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 
 const MEMORY = 1 << 20
-/** What `proofs/wasi/fixtures/posix-v1/fifos.wat` prints, a line for each part: the errnos and numbers that Linux gives, with a umask of 022. */
+/** What `proofs/system/fixtures/posix-v1/fifos.wat` prints, a line for each part: the errnos and numbers that Linux gives, with a umask of 022. */
 const FIFOS = [
   '00 20 44 28 00 00 00 06 36 00 00 00 00 06 00 ',
   '60 00 00 00 00 00 00 00 00 06 00 00 00 01 00 00 03 00 00 00 06 00 00 00 00 01 01 00 00 00 02 64 ',
