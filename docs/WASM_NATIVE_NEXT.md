@@ -207,7 +207,7 @@ table has the module's number, too, and needs room for as many bits.
 | Exceptions | `wasm-exception-lowering.ts` | `exceptions.rs`: **same bytes** for 181 libraries and 636 modules |
 | Atomic instructions, threads | `wasm-threads-lowering.ts` | `side_atomics.rs` |
 | Fuel | `wasm-instrumentation.ts` | `meter.rs` |
-| Pausing | `wasm-pausing.ts`, `wasm-body-walk.ts` | `stops.rs`: where a program can stop, and what its frames hold |
+| Pausing | `wasm-pausing.ts` | `stops.rs`: where a program can stop, and what its frames hold |
 | Whose turn it is | `process-schedule.ts` | `schedule.rs` |
 
 One part at a time, from the top to the bottom. For each:

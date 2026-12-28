@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { walkBody, F64, I32, V128, NAN_F32X4, NAN_F64 } from './wasm-body-walk.js'
 import { compileWasmContinuationSync } from './wasm-continuation-compiler.js'
 import { runWasmContinuationQuantum } from './wasm-continuation-prototype.js'
 import { encodeU32, instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT, WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { compilePausing, PAUSE_MEMORY } from './wasm-pausing.js'
 import { PausingRunner } from './wasm-pausing-run.fixture.js'
-import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, SIMD_OPS, WASM_RULES_VERSION } from './wasm-rules.js'
+import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, SIMD_OPS, VAL_F64 as F64, VAL_I32 as I32, VAL_V128 as V128, WASM_RULES_VERSION } from './wasm-rules.js'
 
 const HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
 const vec = (items: readonly (readonly number[])[]): number[] => [...encodeU32(items.length), ...items.flat()]
@@ -253,32 +252,7 @@ describe('chronolog-wasm-rules/v3: fixed-width 128-bit SIMD and inter-local NaN 
     expect(CANONICAL_F64X2_NAN.length).toBe(16)
   })
 
-  it('elides NaN canonicalization inside scalar f64 and vector f32x4 accumulator loops and cleans at bit-observing reads & frame saves', () => {
-    // f64 accumulator loop: sum = 0.0; for i=0..7: sum = sum + mem_f64[i]; mem[256] = sum
-    const f64Body = new Uint8Array([
-      2, 1, I32, 1, F64,
-      0x41, 0x00, 0x21, 0x00, // i = 0
-      0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x21, 0x01, // sum = 0.0
-      0x03, 0x40,
-        0x20, 0x01,
-        0x20, 0x00, 0x41, 0x03, 0x74, 0x2b, 0x00, 0x00, // f64.load(i*8)
-        0xa0, // f64.add
-        0x21, 0x01,
-        0x20, 0x00, 0x41, 0x01, 0x6a, 0x22, 0x00, 0x41, 0x08, 0x49, 0x0d, 0x00,
-      0x0b,
-      ...i32c(256), 0x20, 0x01, 0x39, 0x00, 0x00, // f64.store(256, sum)
-      0x0b,
-    ])
-    const walk64 = walkBody({ types: [{ params: [], results: [] }], functions: [0], globals: [] }, { params: [], results: [] }, f64Body, () => false, { entry: true, loops: true }, null)
-    // f64.add inside the loop has canonical === 0!
-    const addIdx = walk64.ops.indexOf(0xa0)
-    expect(addIdx).toBeGreaterThan(0)
-    expect(walk64.canonical[addIdx]).toBe(0)
-    expect(walk64.sites.find(s => walk64.ops[s.at] === 0x03)!.unclean).toEqual([[1, NAN_F64]])
-    // Only the final local.get 1 before f64.store has cleanLocalGet === NAN_F64!
-    const cleaned64 = Array.from(walk64.cleanLocalGet).filter(v => v !== 0)
-    expect(cleaned64).toEqual([NAN_F64])
-
+  it('keeps NaNs canonical in a vector accumulator loop that stops at every turn', () => {
     // f32x4 accumulator loop: vsum = 0; for i=0..3: vsum = f32x4.add(vsum, v128.load(i*16)); v128.store(256, vsum)
     const f32x4Body = new Uint8Array([
       2, 1, I32, 1, V128,
@@ -294,11 +268,6 @@ describe('chronolog-wasm-rules/v3: fixed-width 128-bit SIMD and inter-local NaN 
       ...i32c(256), 0x20, 0x01, ...opFd(0x0b), 0x00, 0x00,
       0x0b,
     ])
-    const walkVec = walkBody({ types: [{ params: [], results: [] }], functions: [0], globals: [] }, { params: [], results: [] }, f32x4Body, () => false, { entry: true, loops: true }, null)
-    expect(Array.from(walkVec.canonical).every(v => v === 0)).toBe(true)
-    expect(walkVec.sites.find(s => walkVec.ops[s.at] === 0x03)!.unclean).toEqual([[1, NAN_F32X4]])
-    expect(Array.from(walkVec.cleanLocalGet).filter(v => v !== 0)).toEqual([NAN_F32X4])
-
     // Run the f32x4 loop with custom NaN inputs, stopping at every loop iteration to verify saveFrame canonicalization!
     const vecMod = buildModule([{ export: 'run', params: [], results: [], locals: [[1, I32], [1, V128]], body: [...f32x4Body.subarray(5, f32x4Body.length - 1)] }])
     const initVec = (mem: Uint8Array) => {

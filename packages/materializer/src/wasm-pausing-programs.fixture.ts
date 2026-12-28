@@ -1,5 +1,5 @@
 /** Random modules, written byte by byte, for the tests of the pausing pass: operands that lie under calls and loops, blocks with parameters, traps, dead code. */
-import { F32, F64, I32, I64, type FunctionType, type NumericType } from './wasm-body-walk.js'
+import { VAL_F32 as F32, VAL_F64 as F64, VAL_I32 as I32, VAL_I64 as I64, type FunctionType, type NumericType } from './wasm-rules.js'
 import { encodeS64, encodeU32 } from './wasm-instrumentation.js'
 
 const TYPES = [I32, I64, F32, F64] as const

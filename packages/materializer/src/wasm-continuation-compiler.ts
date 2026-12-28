@@ -6,7 +6,7 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
-import { F32, F64, I32, I64, V128, type NumericType } from './wasm-body-walk.js'
+import { VAL_F32 as F32, VAL_F64 as F64, VAL_I32 as I32, VAL_I64 as I64, VAL_V128 as V128, type NumericType } from './wasm-rules.js'
 import { isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
 import { compilePausing, compilePausingElsewhere, type EmitElsewhere, type PausingOptions, type PausingProgram, pauseGlobal, pauseGlobalBits } from './wasm-pausing.js'
 import {

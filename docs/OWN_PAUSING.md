@@ -1,7 +1,7 @@
 # Pausing, metering and page checks in one pass
 
 Status: programs that can be stopped, the libraries they load and programs that fork are compiled with this pass
-(`packages/materializer/src/wasm-pausing.ts`, the walk in `wasm-body-walk.ts`,
+(`proofs/system/core/src/pausing.rs`, built as `wasm-passes.wasm` and called by `packages/materializer/src/wasm-pausing.ts`,
 [WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md)). Only `compileDeepCalls`, a build tool, still uses Binaryen's Asyncify.
 
 ## Why

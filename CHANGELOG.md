@@ -8,7 +8,19 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
-- **Proofs of a recorded job's steps can be made** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)): `chronolog-wasm-native-prover slices` and `proveJobSlicesWith` prove each step and fold the chain into one proof, and a second device goes on from a proved state. A job that reads `/pkg` has no such proof yet.
+- A full cache no longer spends its time finding what to evict. The content cache, the verified-node cache, Merkle page, Prolly node, signature and IndexedDB caches took the oldest key with a new `keys().next()`, which walks past every key deleted since the Map was last rebuilt: at 65,536 entries 100,000 evictions took 1.2 s, now 19 ms. `takeOldest` (`@chronolog/canonical`) keeps one iterator for each Map.
+- A proof of a large program that the device has no root for is refused as `WASI_PROCESS_MODULE_NOT_LISTED`, not as a broken proof.
+- A list of module roots (`checker/examples/roots`) lists a program that throws or catches, has threads or loads libraries by the module a proof names, which is its lowered one. Its line named the file's own bytes, or there was none.
+
+### On-log modules
+
+## [0.14.0] - 2026-12-28
+
+### Outer shell
+
+- **Converting a large program into its pausable form is no longer quadratic in its functions.** Each function built a table of all of them: of Bun's 210,000 functions, 27 s natively and about 39 s in the runtime's
+  main thread, now 4.4 s natively, with the same bytes.
+- **Proofs of a recorded job's steps can be made** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)): `chronolog-wasm-native-prover slices` and `proveJobSlicesWith` prove each step and fold the chain into one proof, and a second device goes on from a proved state. A job that reads files of its packages is proved with what `jobContent()` recorded while it ran.
 - **Breaking: a chain of slices names its job**, and is checked from its first and last states. Slice proofs and chains from before are not taken.
 - A job that made files on the drive has a state that can be proved (`inodes`).
 - A job's first step numbers descriptors as the runtime does, also without POSIX processes.

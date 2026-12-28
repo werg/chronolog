@@ -1,6 +1,6 @@
 /** Runs a program of `compilePausing` from its start or from a stop, each time in a fresh instance. */
 import { HostFaultError } from './sandbox-errors.js'
-import { F32, F64, V128 } from './wasm-body-walk.js'
+import { VAL_F32 as F32, VAL_F64 as F64, VAL_V128 as V128 } from './wasm-rules.js'
 import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
   PAUSE_ABSENT, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_SLICE,

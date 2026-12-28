@@ -444,7 +444,7 @@ function depthExitSequence(depthGlobal: number, weight: number): number[] {
 }
 
 /**
- * What `walkBody` (wasm-body-walk.ts) finds out of a body: by instruction, the kind of number (`NanKind`)
+ * What an analysis finds out of a body: by instruction, the kind of number (`NanKind`)
  * whose NaNs have to be made canonical after it, since the bits may be read. The operations are in `ops`.
  */
 export interface BodyAnalysis { readonly ops: Uint8Array; readonly count: number; readonly canonical: Uint8Array; readonly cleanLocalGet: Uint8Array }

@@ -36,7 +36,12 @@ async function once(cas: ContentAddressedStore, at: string, ref: string, fuel: F
   let mine = made.get(at)
   if (mine !== undefined) fuel.charge(mine.fuel)
   else {
-    const before = fuel.remaining, bytes = make(await processProofVerifier(), await readProofBlob(cas, ref, WASM_NATIVE_MAX_MODULE_BYTES, fuel))
+    const before = fuel.remaining, module = await readProofBlob(cas, ref, WASM_NATIVE_MAX_MODULE_BYTES, fuel).catch((error: unknown) => {
+      // Too large to be made here: whoever checks has to be given its root
+      if (error instanceof Error && error.message === 'PROOF_BYTES_INVALID') throw new Error(`WASI_PROCESS_MODULE_NOT_LISTED:${ref}`, { cause: error })
+      throw error
+    })
+    const bytes = make(await processProofVerifier(), module)
     mine = { bytes, fuel: before - fuel.remaining }
     if (made.size >= MOST_MADE) made.delete(made.keys().next().value!)
     made.set(at, mine)

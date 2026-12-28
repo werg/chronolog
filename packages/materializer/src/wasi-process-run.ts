@@ -185,17 +185,44 @@ function noting(cas: ContentAddressedStore, seen: Map<string, CasNode>, made?: S
       let call = calls.get(key)
       if (call === undefined) {
         const own = (...args: unknown[]): unknown => Reflect.apply(value, target, args)
+        const note = (hash: string, node: CasNode | null) => { if (node !== null) seen.set(hash, node) }
         call = key === 'putSync' ? (...args: unknown[]) => { const hash = own(...args) as string; made?.add(hash); return hash }
-          : key !== 'getSync' && key !== 'getSyncView' ? own : (hash: string, ...rest: unknown[]) => {
-          const node = own(hash, ...rest) as CasNode | null
-          if (node !== null) seen.set(hash, node)
-          return node
-        }
+          : key === 'getSync' || key === 'getSyncView' ? (hash: string, ...rest: unknown[]) => { const node = own(hash, ...rest) as CasNode | null; note(hash, node); return node }
+            : key === 'get' ? async (hash: string, ...rest: unknown[]) => { const node = await (own(hash, ...rest) as Promise<CasNode | null>); note(hash, node); return node }
+              : key === 'getMany' ? async (hashes: readonly string[], ...rest: unknown[]) => { const nodes = await (own(hashes, ...rest) as Promise<(CasNode | null)[]>); nodes.forEach((node, i) => note(hashes[i]!, node)); return nodes }
+                : own
         calls.set(key, call)
       }
       return call
     },
   })
+}
+
+/** `into` gets the nodes among `seen` that are reached from `from` by way of others of them. */
+function reached(from: string[], seen: ReadonlyMap<string, CasNode>, into: (hash: string, node: CasNode) => void): void {
+  const had = new Set<string>()
+  while (from.length > 0) {
+    const hash = from.pop()!, node = had.has(hash) ? undefined : seen.get(hash)
+    if (node === undefined) continue
+    had.add(hash)
+    into(hash, node)
+    from.push(...node.links)
+  }
+}
+
+/**
+ * What a job reads of its packages while it runs: a proof of its steps needs these bytes (`proveJobSlicesWith`). Run every step of the job with `cas`, which is the store that is given with its reads noted.
+ */
+export function jobContent(cas: ContentAddressedStore): { readonly cas: ContentAddressedStore; readonly nodes: (packages: Readonly<Record<string, string>>) => WasiProcessProofInput['drive']['nodes'] } {
+  const seen = new Map<string, CasNode>()
+  return {
+    cas: noting(cas, seen),
+    nodes: packages => {
+      const all = new Map<string, CasNode>()
+      reached(Object.values(packages).map(ref => parseCasRef(ref)), seen, (hash, node) => all.set(hash, node))
+      return [...all].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, node]) => ({ bytesBase64: bytesToBase64(node.bytes), links: node.links }))
+    },
+  }
 }
 
 export async function runWasiProcessForProof(
@@ -365,14 +392,7 @@ export async function runWasiProcessForProof(
     for (const dir of Object.keys(observed.dirs).sort(jsCompare)) dirs[dir] = getCommittedVfsChildren(cas, treeRoot, dir, partition, onMissing)
   }
   const nodes = new Map([...got].map(([hash, node]) => [hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links }] as const))
-  const seen = new Set<string>()
-  for (const from = contents.map(ref => parseCasRef(ref)); from.length > 0;) {
-    const hash = from.pop()!, node = seen.has(hash) ? undefined : opened.get(hash)
-    if (node === undefined) continue
-    seen.add(hash)
-    nodes.set(hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links })
-    from.push(...node.links)
-  }
+  reached(contents.map(ref => parseCasRef(ref)), opened, (hash, node) => nodes.set(hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links }))
   const lookup = wasiProcUsers(context)
   const users = Object.keys(observed.users ?? {}).sort(jsCompare).map(key => ({ key, value: lookup(key) ?? null }))
   const questions = new Set(observed.log.map(l => topicQueryKey(l.topic, l.query))), observedAnswers = [...answers].filter(([key]) => questions.has(key))

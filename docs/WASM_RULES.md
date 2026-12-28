@@ -44,7 +44,7 @@ An engine keeps deep calls off its own stack, or refuses the run as a fault of t
   - `f32x4`: `demote_f64x2_zero` (`0x5e`), `ceil/floor/trunc/nearest` (`0x67..=0x6a`), `sqrt/add/sub/mul/div/min/max` (`0xe3..=0xe9`) replace each NaN lane with `0x7fc00000`.
   - `f64x2`: `promote_low_f32x4` (`0x5f`), `ceil/floor/trunc/nearest` (`0x74, 0x75, 0x7a, 0x94`), `sqrt/add/sub/mul/div/min/max` (`0xef..=0xf5`) replace each NaN lane with `0x7ff8000000000000`.
 - **Bit-preserving ops:** loads, stores, constants, shuffles, swizzle, splats, extract/replace lane, bitwise ops, `abs`, `neg`, `copysign`, `pmin`, `pmax` preserve input NaN payloads bit-for-bit.
-- An engine may elide canonicalization when static dataflow proves no bit-observing consumer can distinguish the NaN payload (including through a value of a local that only arithmetic can have written: `walkBody` tells apart the values that one local holds in turn), provided observable output, memory, globals, and frames are bit-identical to canonicalizing after every NaN-producing op.
+- An engine may elide canonicalization when static dataflow proves no bit-observing consumer can distinguish the NaN payload (including through a value of a local that only arithmetic can have written, telling apart the values that one local holds in turn), provided observable output, memory, globals, and frames are bit-identical to canonicalizing after every NaN-producing op.
 
 ## 5. `memory.grow`
 

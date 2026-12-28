@@ -11,6 +11,7 @@ import {
   hashDomainSync,
   hexToBytes,
   sha256Sync,
+  takeOldest,
   utf8,
 } from '@chronolog/canonical'
 import type { CborMapKey, CborValue } from '@chronolog/canonical'
@@ -168,8 +169,7 @@ function cacheDecodedNode(storeKey: object, casHash: string, decoded: DecodedPro
     cache = new Map()
     decodedNodeCaches.set(storeKey, cache)
   } else if (cache.size >= DECODED_NODE_CACHE_LIMIT) {
-    const oldest = cache.keys().next().value
-    if (oldest !== undefined) cache.delete(oldest)
+    takeOldest(cache)
   }
   cache.set(casHash, decoded)
 }

@@ -43,7 +43,7 @@ export interface NativeProverOptions {
 }
 
 /** Runs `prover` on `request` in a folder of its own in `workDir`, which only this user can read. `then` gets what it said, and the folder that it wrote to. */
-async function asked<S, T>(prover: string, command: 'check' | 'prove' | 'slices', input: unknown, { workDir, signal }: NativeProverOptions, then: (said: S, out: string) => Promise<T>): Promise<T> {
+async function asked<S, T>(prover: string, command: 'check' | 'prove' | 'check-slices' | 'slices', input: unknown, { workDir, signal }: NativeProverOptions, then: (said: S, out: string) => Promise<T>): Promise<T> {
   await mkdir(workDir, { recursive: true })
   const dir = await mkdtemp(join(workDir, 'proving-'))
   try {
@@ -51,7 +51,7 @@ async function asked<S, T>(prover: string, command: 'check' | 'prove' | 'slices'
     await writeFile(request, JSON.stringify(input), { mode: 0o600 })
     let stdout: string
     try {
-      ({ stdout } = await run(prover, command === 'check' ? [command, request] : [command, request, out], { maxBuffer: 16 * 1024 * 1024, ...(signal === undefined ? {} : { signal }) }))
+      ({ stdout } = await run(prover, command.startsWith('check') ? [command, request] : [command, request, out], { maxBuffer: 16 * 1024 * 1024, ...(signal === undefined ? {} : { signal }) }))
     } catch (cause) {
       const why = /^WASM_NATIVE_(?:NO_PROOF|TOO_LARGE): .*$/mu.exec((cause as { stderr?: string }).stderr ?? '')?.[0]
       // Anything else is the prover or the machine, and says nothing of the run
@@ -96,6 +96,11 @@ export interface RecordedStep {
   readonly arrived?: Uint8Array
 }
 
+export interface NativeSlicesOptions extends NativeProverOptions {
+  /** What the job read, by `jobContent`: a job that opened files of its packages has no proof without it. */
+  readonly content?: { readonly nodes: (packages: Readonly<Record<string, string>>) => WasiProcessProofInput['drive']['nodes'] }
+}
+
 export interface NativeProvedSlices {
   /** What `followJobSlices` and `followJobSliceChain` are told of each step. */
   readonly slices: readonly ToldSlice[]
@@ -104,6 +109,8 @@ export interface NativeProvedSlices {
   /** One proof for all of them, and the size of the circuits that made them. */
   readonly chain: Uint8Array
   readonly size: number
+  /** The libraries that the job loaded, as `SlicedJob.modules` names them after the program. */
+  readonly modules: readonly RunModule[]
 }
 
 /** A step as the prover writes it (`slices.json`). */
@@ -142,21 +149,35 @@ function toldSlice(said: SaidSlice, begins: boolean): ToldSlice {
   }
 }
 
-/**
- * Proves the steps of a recorded job, from its beginning, and folds them into one chain. The job's program is read from `cas`, which gets the modules that a check reads. A job is one process without a drive.
- * Minutes to hours, by the number of steps, and some GB of memory.
- */
-export async function proveJobSlicesWith(prover: string, job: SlicedJob, steps: readonly RecordedStep[], cas: ContentAddressedStore, options: NativeProverOptions): Promise<NativeProvedSlices> {
+/** What the prover is asked about the steps of a recorded job. */
+async function ofJob(job: SlicedJob, steps: readonly RecordedStep[], cas: ContentAddressedStore, options: NativeSlicesOptions) {
   const module = await readBlobDag(cas, parseCasRef(job.module), 'public')
   if (module === null) throw new Error('JOB_SLICE_MAIN_MISSING')
   const { of } = job
   const request: WasiProcessProofInput & { readonly quanta: readonly number[]; readonly arrived: readonly (string | null)[] } = {
     format: WASI_PROCESS_INPUT_FORMAT, module: `base64:${bytesToBase64(module)}`, args: of.args, env: of.env, stdinBase64: bytesToBase64(of.stdin), timeMs: of.timeMs, intentId: of.intentId,
     maxFuel: of.maxFuel, maxMemoryBytes: of.maxMemoryBytes, saltHex: bytesToHex(of.salt), placeHex: bytesToHex(job.place ?? new Uint8Array()), packageInodes: of.packageInodes, queriesLog: of.queriesLog,
-    packages: of.packages, executables: [], writes: of.writes, drive: { mounted: false, entries: {}, dirs: {}, nodes: [] }, answers: [], users: [],
+    packages: of.packages, executables: [], writes: of.writes, drive: { mounted: false, entries: {}, dirs: {}, nodes: options.content?.nodes(of.packages) ?? [] }, answers: [], users: [],
     quanta: steps.map(s => s.quantumFuel), arrived: steps.map(s => (s.arrived === undefined ? null : bytesToBase64(s.arrived))),
   }
-  return asked<{ size: number; slices: number }, NativeProvedSlices>(prover, 'slices', request, options, async (said, out) => {
+  return request
+}
+
+/**
+ * Whether the steps of a recorded job have proofs, without making one: all are run. Says the size of the circuits that would make them, and the libraries that the job loaded. Throws
+ * `WASM_NATIVE_NO_PROOF` or `WASM_NATIVE_TOO_LARGE` with the reason.
+ */
+export async function checkJobSlicesWith(prover: string, job: SlicedJob, steps: readonly RecordedStep[], cas: ContentAddressedStore, options: NativeSlicesOptions): Promise<{ readonly size: number; readonly modules: readonly RunModule[] }> {
+  return asked<{ size: number; modules: RunModule[] }, { size: number; modules: RunModule[] }>(prover, 'check-slices', await ofJob(job, steps, cas, options), options, async ({ size, modules }) => ({ size, modules }))
+}
+
+/**
+ * Proves the steps of a recorded job, from its beginning, and folds them into one chain. The job's program is read from `cas`, which gets the modules that a check reads. A job is one process without a drive.
+ * Minutes to hours, by the number of steps, and some GB of memory.
+ */
+export async function proveJobSlicesWith(prover: string, job: SlicedJob, steps: readonly RecordedStep[], cas: ContentAddressedStore, options: NativeSlicesOptions): Promise<NativeProvedSlices> {
+  const request = await ofJob(job, steps, cas, options)
+  return asked<{ size: number; slices: number; modules: RunModule[] }, NativeProvedSlices>(prover, 'slices', request, options, async (said, out) => {
     await keepModules(cas, out)
     const told = JSON.parse(await readFile(join(out, 'slices.json'), 'utf8')) as { readonly slices: readonly SaidSlice[] }
     return {
@@ -164,6 +185,7 @@ export async function proveJobSlicesWith(prover: string, job: SlicedJob, steps: 
       proofs: await Promise.all(told.slices.map((_, i) => bytesOf(join(out, `proof-${i}.bin`)))),
       chain: await bytesOf(join(out, 'chain.bin')),
       size: said.size,
+      modules: said.modules,
     }
   })
 }

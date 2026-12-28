@@ -1,3 +1,4 @@
+import { takeOldest } from '@chronolog/canonical'
 import type { BytesStore, BytesStoreCondition, BytesStoreEntry, BytesStoreMutation, BytesStoreWriteOptions } from './bytes-store.js'
 import {
   assertRecordKey,
@@ -114,9 +115,8 @@ export class IndexedDbBytesStore implements BytesStore {
     const size = value.length + key.length * 2 + 64
     if (size > this.#readCacheBytes) return
     while (this.#cacheSize + size > this.#readCacheBytes) {
-      const oldest = this.#cache.keys().next().value!
-      this.#cacheSize -= this.#cache.get(oldest)!.length + oldest.length * 2 + 64
-      this.#cache.delete(oldest)
+      const [oldest, dropped] = takeOldest(this.#cache)!
+      this.#cacheSize -= dropped.length + oldest.length * 2 + 64
     }
     this.#cache.set(key, value)
     this.#cacheSize += size

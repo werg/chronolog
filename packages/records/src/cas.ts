@@ -11,6 +11,7 @@ import {
   hexToBytes,
   perfCount,
   reportFault,
+  takeOldest,
   type CborValue,
 } from '@chronolog/canonical'
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
@@ -149,9 +150,7 @@ function rememberVerifiedBytes(hash: string, encoded: Uint8Array): void {
   verifiedNodes.set(hash, encoded)
   verifiedBytes += encoded.byteLength + 256
   while (verifiedNodes.size > MAX_VERIFIED_NODES || verifiedBytes > MAX_VERIFIED_BYTES) {
-    const oldest = verifiedNodes.keys().next().value!
-    verifiedBytes -= verifiedNodes.get(oldest)!.byteLength + 256
-    verifiedNodes.delete(oldest)
+    verifiedBytes -= takeOldest(verifiedNodes)![1].byteLength + 256
   }
 }
 
@@ -883,9 +882,9 @@ export class ContentAddressedStore {
 
   #evictCache(): void {
     while (this.#cache.size > this.#maxCacheEntries || (this.#cacheBytes > this.#maxCacheBytes && this.#cache.size > 1)) {
-      const oldest = this.#cache.keys().next().value
+      const oldest = takeOldest(this.#cache)
       if (oldest === undefined) break
-      this.#dropCached(oldest)
+      this.#cacheBytes -= oldest[1].size
     }
   }
 
