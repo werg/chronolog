@@ -755,7 +755,10 @@ fn a_slice_with_files_tmp_and_library_globals_is_proved() {
             ..Default::default()
         };
         of.drive.mounted = true;
+        of.writes = vec!["/out.txt".into()];
         let hash = cas_node_hash(&lib, &[]);
+        of.drive.entries.insert("/".into(), Some(VfsEntry { kind: "dir".into(), ..Default::default() }));
+        of.drive.entries.insert("/out.txt".into(), None);
         of.drive.entries.insert(
             "/lib.so".into(),
             Some(VfsEntry { kind: "file".into(), size: Some(lib.len() as i64), blob: Some(cas_ref(&hash)), ..Default::default() }),
@@ -944,30 +947,44 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
             .expect("positive control: honest forge_join_and_finish proof MUST verify");
     }
 
+    let assert_forged_refused = |label: &str,
+                                 res: Result<(bool, Vec<u8>), Error>,
+                                 runs: &[u8; 32],
+                                 from: &[u8; 32],
+                                 to: &[u8; 32],
+                                 count: u32,
+                                 list: &[u8; 32]| {
+        match res {
+            // In-circuit `Kin::take` / `System::record_by` rejected the forged witness directly (no Rust pre-checks exist in `forge_*`).
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("Verification") || msg.contains("InvalidAssert") || msg.contains("not proved") || msg.contains("bus"),
+                    "{label}: expected Binius circuit verification failure, got: {msg}",
+                );
+            }
+            Ok((circuit_rejected, forged)) => {
+                assert!(circuit_rejected, "{label}: circuit constraints itself MUST reject");
+                assert!(
+                    slice_chain::verify(runs, from, to, count, list, &forged).is_err(),
+                    "{label}: real Binius verifier MUST reject forged proof",
+                );
+            }
+        }
+    };
+
     // 5a-circuit: omitted middle step (join p0 and p2, trying BOTH mid = p0.to and mid = p2.from)
     for (label, mid) in [("omitted step mid=p0.to", p0.to), ("omitted step mid=p2.from", p2.from)] {
-        let (circuit_rejected, forged) = chain
-            .forge_join_and_finish(&p0, &p2, &p0.from, &mid, &p2.to, &p0.runs, &p2.runs, 1, 1, &list_a, rand::rng())
-            .unwrap();
-        assert!(circuit_rejected, "{label}: circuit constraints itself MUST reject");
+        let res = chain.forge_join_and_finish(&p0, &p2, &p0.from, &mid, &p2.to, &p0.runs, &p2.runs, 1, 1, &list_a, rand::rng());
         let forged_runs = slice_chain::combine_runs(&p0.runs, &p2.runs);
-        assert!(
-            slice_chain::verify(&forged_runs, &p0.from, &p2.to, 2, &list_a, &forged).is_err(),
-            "{label}: real Binius verifier MUST reject forged proof",
-        );
+        assert_forged_refused(label, res, &forged_runs, &p0.from, &p2.to, 2, &list_a);
     }
 
     // 5a-circuit: forged step count in join circuit (claim count=0+1=1 instead of 1+1=2 on honest p0+p1)
     {
-        let (circuit_rejected, forged) = chain
-            .forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &p0.runs, &p1.runs, 0, 1, &list_a, rand::rng())
-            .unwrap();
-        assert!(circuit_rejected, "forged count: circuit constraints MUST reject");
+        let res = chain.forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &p0.runs, &p1.runs, 0, 1, &list_a, rand::rng());
         let runs01 = slice_chain::combine_runs(&p0.runs, &p1.runs);
-        assert!(
-            slice_chain::verify(&runs01, &p0.from, &p1.to, 1, &list_a, &forged).is_err(),
-            "forged count: real Binius verifier MUST reject forged proof",
-        );
+        assert_forged_refused("forged count", res, &runs01, &p0.from, &p1.to, 1, &list_a);
     }
 
     // Attack 5b (step from ANOTHER job with different stdin/args): `runs_root` binds every step's run_name!
@@ -983,38 +1000,22 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
 
     // 5b-circuit: BYPASS Rust pre-checks and feed job B's step 0 + job A's step 1 directly into the join circuit!
     {
-        let (circuit_rejected, forged) = chain
-            .forge_join_and_finish(&pb0, &p1, &pb0.from, &pb0.to, &p1.to, &pb0.runs, &p1.runs, 1, 1, &list_a, rand::rng())
-            .unwrap();
-        assert!(circuit_rejected, "spliced job B->A: circuit constraints MUST reject");
+        let res = chain.forge_join_and_finish(&pb0, &p1, &pb0.from, &pb0.to, &p1.to, &pb0.runs, &p1.runs, 1, 1, &list_a, rand::rng());
         let runs_b0_a1 = slice_chain::combine_runs(&pb0.runs, &p1.runs);
-        assert!(
-            slice_chain::verify(&runs_b0_a1, &pb0.from, &p1.to, 2, &list_a, &forged).is_err(),
-            "spliced job B->A: real Binius verifier MUST reject forged proof",
-        );
+        assert_forged_refused("spliced job B->A", res, &runs_b0_a1, &pb0.from, &p1.to, 2, &list_a);
     }
     // 5b-circuit: honest p0+p1, but cheating prover tries to substitute job B's run_name into runs_root!
     {
-        let (circuit_rejected, forged) = chain
-            .forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &pb0.runs, &p1.runs, 1, 1, &list_a, rand::rng())
-            .unwrap();
-        assert!(circuit_rejected, "forged runs_root in join: circuit constraints MUST reject");
+        let res = chain.forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &pb0.runs, &p1.runs, 1, 1, &list_a, rand::rng());
         let forged_runs = slice_chain::combine_runs(&pb0.runs, &p1.runs);
-        assert!(
-            slice_chain::verify(&forged_runs, &p0.from, &p1.to, 2, &list_a, &forged).is_err(),
-            "forged runs_root in join: real Binius verifier MUST reject forged proof",
-        );
+        assert_forged_refused("forged runs_root in join", res, &forged_runs, &p0.from, &p1.to, 2, &list_a);
     }
     // 5b-circuit: cheating prover bypasses `folded::verify` in leaf `take` with forged `list` root!
     {
         let mut bad_list = list_a;
         bad_list[0] ^= 1;
-        let (circuit_rejected, forged) = chain.forge_take_and_finish(&step_refs[0], &bad_list, rand::rng()).unwrap();
-        assert!(circuit_rejected, "forged module list in leaf: circuit constraints MUST reject");
-        assert!(
-            slice_chain::verify(&step_refs[0].run_name, &step_refs[0].from, &step_refs[0].to, 1, &bad_list, &forged).is_err(),
-            "forged module list in leaf: real Binius verifier MUST reject forged proof",
-        );
+        let res = chain.forge_take_and_finish(&step_refs[0], &bad_list, rand::rng());
+        assert_forged_refused("forged module list in leaf", res, &step_refs[0].run_name, &step_refs[0].from, &step_refs[0].to, 1, &bad_list);
     }
 
     // Attack 6 (ended slice presented as a whole run OR spliced before a fresh job):
@@ -1024,15 +1025,9 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
     assert!(chain.join(&p_last, &p0, rand::rng()).is_err(), "splicing ended slice onto fresh NOTHING slice refused");
     // 6-circuit: bypass Rust pre-checks and try to splice ended slice onto fresh NOTHING slice in-circuit!
     {
-        let (circuit_rejected, forged) = chain
-            .forge_join_and_finish(&p_last, &p0, &p_last.from, &slices::NOTHING, &p0.to, &p_last.runs, &p0.runs, 1, 1, &list_a, rand::rng())
-            .unwrap();
-        assert!(circuit_rejected, "splicing ended slice onto NOTHING: circuit constraints MUST reject");
+        let res = chain.forge_join_and_finish(&p_last, &p0, &p_last.from, &slices::NOTHING, &p0.to, &p_last.runs, &p0.runs, 1, 1, &list_a, rand::rng());
         let runs_end_0 = slice_chain::combine_runs(&p_last.runs, &p0.runs);
-        assert!(
-            slice_chain::verify(&runs_end_0, &p_last.from, &p0.to, 2, &list_a, &forged).is_err(),
-            "splicing ended slice onto NOTHING: real Binius verifier MUST reject forged proof",
-        );
+        assert_forged_refused("splicing ended slice onto NOTHING", res, &runs_end_0, &p_last.from, &p0.to, 2, &list_a);
     }
     assert!(folded::verify(What::Process, &[last_step.0, list_a].concat(), &last_step.5).is_err(), "What::Slice proof refused as What::Process whole run");
 
