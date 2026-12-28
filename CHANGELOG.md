@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.12.0] - 2026-12-28
+
+### Outer shell
+
 - **Breaking: one module says who may do what** ([AUTHORITY_MODEL.md](docs/AUTHORITY_MODEL.md#5-one-module)). `rust/core/rights`, built to `@chronolog/peer-session/rights.wasm`, judges every change of a log's rights and answers every question about them. The Datalog rules
   are gone, and a log's genesis has `rights` in place of `authorityRules`: logs of before don't open. A Worker that can't compile Wasm at run time gives the module with `installRights`, as it does the one for signatures; elsewhere it loads by itself (`preloadRights` does that ahead).
   - What an entry costs no longer grows with the number of people in a log.
