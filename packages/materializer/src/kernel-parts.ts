@@ -274,7 +274,7 @@ export class KernelParts {
     return this.#text(path, [...all(p.pids), ...all(p.tids), ...all(p.groups), ...all(p.sessions), p.parent, ...(p.terminal === undefined ? [0] : [1, ...p.terminal]), p.state, p.threads, p.comm,
       p.memory, p.most, p.shared, p.limit, p.page, p.ran, p.children, p.began, p.own, p.pending, p.blocked, p.ignored, p.caught, p.umask, p.uid, p.gid, p.files, p.exit])
   }
-  /** `cmdline` and `environ`. */
+  /** `account` (none or one text), `cmdline` and `environ`. */
   procList(path: string, texts: readonly string[]): Uint8Array { return this.#text(path, texts) }
   procDescriptor(path: string, d: ProcDescriptor): Uint8Array {
     const { more } = d

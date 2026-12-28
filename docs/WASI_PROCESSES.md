@@ -454,7 +454,7 @@ A file that begins with `#!` starts the program that its first line names, by Li
 
 With `posix-processes-v1`, and in every long-running job, `/proc` shows a process its own job, in Linux's format (`proc-fs.ts`; the names and texts are in `rust/kernel-parts`).
 
-- **Of each process** `/proc/<pid>` has `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd`, `fdinfo`, `maps`, `mountinfo`, `mounts`, `stat`, `statm`, `status`, `task` and what containers ask for (`cgroup`, `gid_map`, `ns`, `setgroups`,
+- **Of each process** `/proc/<pid>` has `account` ([whose writes it sends](#whose-writes-a-step-sends), which Linux has not), `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd`, `fdinfo`, `maps`, `mountinfo`, `mounts`, `stat`, `statm`, `status`, `task` and what containers ask for (`cgroup`, `gid_map`, `ns`, `setgroups`,
   `uid_map`). `self` and `thread-self` lead to who looks. One that has ended and that nobody has waited for is a zombie without arguments, descriptors or a directory.
 - **Of the job** there are `cpuinfo`, `loadavg`, `meminfo`, `stat`, `uptime`, `version` and `sys/…`, whose limits are those that the kernel holds to. It is Linux 6.8 on `wasm32` with one processor. A job is a boot: `boot_id` is
   made of the operation that first asked, and stays.
@@ -1476,6 +1476,13 @@ and it waits for that account: `waitsFor` in the record names the accounts that 
 `writer` where nothing else goes on. A `step` of such an account moves it, with no input needed; one by anybody else is
 `proc:input_pending` where nothing else waits. A step that nothing of the job has a saved place to stop at, a first step, is
 refused as `proc:wasi:another_writer`. What a killed or left-over process of another account had not sent is dropped.
+
+A program learns its account from `/proc/self/account`: the account's id and a newline, of the input or message it took last,
+or else of the starter (of the forker, in a fork of the whole job). `/proc/<pid>/account` is that of another process of the job.
+The file is empty where accounts are not told apart (a one-shot run) and of a process that has ended. Every read of typed input
+has one account's bytes, so who typed them is what the file says when opened next. A line editor that does its own lines looks
+after each read, and drops what it holds when the account is another. A program that keeps anything per person (`HOME`,
+`PATH`, aliases) looks before it acts on a line. A first step that looks is not the one that everybody shares.
 
 What is typed keeps who typed it: a read has one account's input, and a line that one account began is dropped when another
 types. What `/src` was changed lands when the job ends, so only the starter's account changes it (`EACCES` for others), and only

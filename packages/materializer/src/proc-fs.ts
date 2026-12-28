@@ -37,6 +37,8 @@ export interface ProcJobHost<F extends FileDescription> {
   readonly tables: () => Iterable<ExtDescriptors<F>>
   readonly launchOf: (pid: number) => ProcessLaunch | undefined
   readonly isCommand: (name: string) => boolean
+  /** The account that the process writes for, where a job tells accounts apart (docs/WASI_PROCESSES.md, "Whose writes a step sends"). Whoever asks learns it. */
+  readonly account?: (pid: number) => string | undefined
   /** The bytes that the memory of the process has now. */
   readonly memory: () => number
   /** The most that a process may have. */
@@ -186,11 +188,12 @@ export class ProcFs<F extends FileDescription> {
   read(path: string): Uint8Array | null {
     const at = this.#at(path)
     if (at?.kind !== 'file') return null
-    const { parts, schedule, launchOf, mounts } = this.host, below = path.slice(6)
+    const { parts, schedule, launchOf, mounts, account } = this.host, below = path.slice(6)
     if (at.pid === undefined) return this.#job(below)
     const its = this.#tableOf(at.pid)
     switch (at.what) {
       case 'stat': case 'statm': case 'status': case 'comm': return parts.procProcess(below, this.#process(at.pid, at.thread ?? at.pid))
+      case 'account': { const who = its === undefined ? undefined : account?.(at.pid); return parts.procList(below, who === undefined ? [] : [who]) }
       // One that has ended has neither
       case 'cmdline': return parts.procList(below, its === undefined ? [] : launchOf(at.pid)?.args ?? [])
       case 'environ': return parts.procList(below, its === undefined ? [] : Object.entries(launchOf(at.pid)?.env ?? {}).sort(([a], [b]) => a < b ? -1 : 1).map(([name, value]) => `${name}=${value}`))

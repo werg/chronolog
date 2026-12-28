@@ -2181,6 +2181,8 @@ function buildQuantumWasiHost(init: {
   /** The accounts that started the job and that sign this step. Without them nobody's writes are told apart. */
   readonly owner: string | undefined
   readonly signer: string | undefined
+  /** `owner`, for a program that asks whose it is: a start that everybody shares ends there, like one that looks at the time. */
+  readonly starter: () => string | undefined
   /** Processes that this step runs no further, because they came to write for another account than `signer`. */
   readonly held: ReadonlyMap<number, string>
   /** Terminal input delivered since the checkpoint, processed by the line discipline on arrival, and the signals. */
@@ -3503,6 +3505,7 @@ function buildQuantumWasiHost(init: {
       const launch = processes.get(pid)?.launch
       return launch === NOT_LOOKED_AT ? init.launchOf(pid) : launch
     },
+    account: pid => processes.get(pid)?.writer ?? init.starter(),
     mounts: () => me.view === undefined ? ALL_MOUNTS : me.view.mounts(),
     memory: () => u8().byteLength, memoryLimit: init.tmpCap,
     clock: () => ({ now: clockNs(1), busy: workNs(init.fuel.used + stepFuel()) }), beganMs: () => init.timeMs - init.elapsedMs,
@@ -6405,6 +6408,7 @@ async function runStep(
         : {}),
       state: { ...baseState, inbox, ...(tty !== undefined ? { tty } : {}) },
       owner, signer, held: attempts.held,
+      starter: () => owner ?? (shared ? needsTimeAndId() : undefined),
       input: typed.map(({ account, chunks }) => ({ account, bytes: joinBytes(chunks) })), signals, answers,
       packages: new PackageMounts({ cas, partition: readPart, packages: options.packages ?? {}, pathInodes: true }),
       // `/tmp` holds at most what the process's memory may: the descriptor's cap

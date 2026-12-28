@@ -10,6 +10,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- A program in a job learns whose writes it sends from `/proc/self/account` ([docs](docs/WASI_PROCESSES.md#whose-writes-a-step-sends)): the account of the input or message it took last, or else the starter's. A shell can keep `HOME`, `PATH`, aliases and history per person, and a line editor can drop its line when the typist changes (`chronolog/proc-tree` release 20).
+
 ## [0.15.1] - 2026-12-28
 
 ### Outer shell

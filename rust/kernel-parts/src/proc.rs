@@ -60,6 +60,7 @@ pub const JOB_FILES: [(&str, JobFile); 18] = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Of {
+    Account,
     Cgroup,
     CmdLine,
     Comm,
@@ -85,7 +86,8 @@ pub enum Of {
     Ns,
     Task,
 }
-const PARTS: [(&str, Of); 21] = [
+const PARTS: [(&str, Of); 22] = [
+    ("account", Of::Account),
     ("cgroup", Of::Cgroup),
     ("cmdline", Of::CmdLine),
     ("comm", Of::Comm),
@@ -514,6 +516,11 @@ impl core::fmt::Octal for OctalLikeC {
         let digits = if self.0 == 0 { String::from("0") } else { format!("0{:o}", self.0) };
         write!(f, "{digits:0>width$}", width = f.width().unwrap_or(0))
     }
+}
+
+/// `account`: whose writes the process sends (docs/WASI_PROCESSES.md, "Whose writes a step sends"), on a line. Empty where nobody is told apart, and of a zombie.
+pub fn account_text(account: Option<&str>) -> String {
+    account.map_or_else(String::new, |account| format!("{account}\n"))
 }
 
 /// `cmdline` and `environ`: each with a zero after it. A zombie has none.

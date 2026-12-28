@@ -45,6 +45,11 @@ describe('/proc', () => {
     expect(ended.endsWith(`E${NOENT} ;0 E${NOENT} `)).toBe(true)
   })
 
+  it('names no account where nobody is told apart, and none of one that ended', async () => {
+    // A one-shot run, and a job that is told of no accounts (those of a proc-tree job: `proc-tree-accounts.test.ts`)
+    expect(await says(`${$('say', "'['")}${cat('/proc/self/account')}${cat('/proc/1/account')}${fork('')}${drop('(call $yield)')}${cat('/proc/2/account')}${$('say', "']'")}${$('wait', '(local.get $pid)', 0)}`)).toBe('[]0 ')
+  })
+
   it('shows the descriptors, and opens them again', async () => {
     const open = `${pipe}${$('file', "'/tmp/a b'")}${drop($('openr', "'/tmp/a b'"))}`
     expect(await says(`${open}${link('/proc/self/fd/4')}${link('/proc/self/fd/6')}${link('/proc/self/fd/9')}${list('/proc/self/fd')}`)).toMatch(new RegExp(`^pipe:\\[\\d+\\];/tmp/a b;E${NOENT} ;0 1 2 3 4 5 6 7 $`, 'u'))

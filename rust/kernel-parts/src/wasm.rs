@@ -289,6 +289,7 @@ pub extern "C" fn proc_text(size: usize) -> i32 {
                 Of::Statm => statm_text(&f.process()?).into_bytes(),
                 Of::Status => status_text(&f.process()?),
                 Of::Comm => comm_text(&f.process()?),
+                Of::Account => account_text(f.rest(Fields::text)?.first().copied()).into_bytes(),
                 Of::CmdLine | Of::Environ => list_text(f.rest(Fields::text)?).into_bytes(),
                 Of::Maps | Of::Smaps => {
                     let (memory, page) = (f.n()?, f.n()?);

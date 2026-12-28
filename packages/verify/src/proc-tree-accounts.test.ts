@@ -37,6 +37,16 @@ function told(): Uint8Array {
   try { return module.emitBinary() } finally { module.dispose() }
 }
 
+// Prints the file at a path
+const CAT = `(func $cat (param $at i32) (param $n i32) (local $fd i32)
+  (if (call $path_open (i32.const 3) (i32.const 1) (local.get $at) (local.get $n) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 16)) (then (unreachable)))
+  (local.set $fd (i32.load (i32.const 16)))
+  (call $show (local.get $fd))
+  (drop (call $close (local.get $fd))))`
+const ME = $('cat', "'/proc/self/account'")
+// A terminal, and fuel enough that a step ends only where the program waits
+const AT_ONCE = { tty: { cols: 80, rows: 24 }, halt: { quantumFuel: 10_000_000 } }
+
 const LOOP = '(loop $l (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const 60000))))'
 const PROGRAMS = {
   told: told(),
@@ -50,6 +60,9 @@ const PROGRAMS = {
   shell: program(`${PIPE} ${fork(`(call $show ${PIPE_IN}) (call $file '/mnt/background')`)}
     (call $show (i32.const 0)) (call $file '/mnt/line') (drop (call $put ${PIPE_OUT} (i32.const 527) (i32.const 1))) (call $wait (i32.const -1) (i32.const 0))`),
   reader: program(`(call $show (i32.const 0)) (call $file '/mnt/typed')`),
+  // Says whom it reads for: before it reads, after each of two lines, and then a child of it of itself and of its parent
+  who: program(`${ME} (call $show (i32.const 0)) ${ME} (call $show (i32.const 0)) ${ME}
+    ${fork(`${ME} ${$('cat', "'/proc/1/account'")}`)} (call $wait (i32.const -1) (i32.const 0))`, CAT),
 }
 
 async function fixture(context: TestContext) {
@@ -240,4 +253,29 @@ it('lets another end a job that waits for its account, and writes nothing of it'
   expect(ended).toMatchObject({ status: 'killed' })
   expect(ended.waitsFor).toBeUndefined()
   expect(await writer('/mnt/later')).toBeNull()
+})
+
+it('tells a program the account it writes for, its starter\'s until it reads another\'s input', async context => {
+  const { ada, spawn, type, get, agree } = await fixture(context)
+  // The first step, which is asked for as one for everybody and made again for this starter
+  expect(await spawn('who', AT_ONCE)).toMatchObject({ outcome: 'accepted' })
+  expect((await get('who')).stdout).toBe(`${ada.id}\r\n`)
+  expect(await type('ada', 'who', 'one\n')).toMatchObject({ outcome: 'accepted' })
+  expect(await type('ada', 'who', 'two\n')).toMatchObject({ outcome: 'accepted' })
+  const said = `${ada.id}\r\n`
+  expect((await get('who')).stdout).toBe(`${said}one\r\none\r\n${said}two\r\ntwo\r\n${said}${said}${said}0 `)
+  await agree('who', [])
+})
+
+it('tells a program a second account once it reads that one\'s input, whoever computes the step', async context => {
+  const { ada, bob, send, spawn, type, get, agree } = await fixture(context)
+  expect(await spawn('who', AT_ONCE)).toMatchObject({ outcome: 'accepted' })
+  expect(await type('bob', 'who', 'one\n', false)).toMatchObject({ outcome: 'accepted' })
+  // Ada computes Bob's line: looking is not writing
+  expect(await send('ada', 'step', { pid: 'who' })).toMatchObject({ outcome: 'accepted' })
+  const first = `${ada.id}\r\n`, second = `${bob.id}\r\n`
+  expect((await get('who')).stdout).toBe(`${first}one\r\none\r\n${second}`)
+  expect(await type('ada', 'who', 'two\n')).toMatchObject({ outcome: 'accepted' })
+  expect((await get('who')).stdout).toBe(`${first}one\r\none\r\n${second}two\r\ntwo\r\n${first}${first}${first}0 `)
+  await agree('who', [])
 })

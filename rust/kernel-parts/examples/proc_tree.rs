@@ -40,6 +40,7 @@ fn main() {
                 let p = &Process { tids: vec![thread.unwrap_or(pid)], ..p.clone() };
                 let alive = p.state != State::Zombie;
                 match of {
+                    Of::Account => text(account_text(alive.then_some("someone"))),
                     Of::Stat => stat_text(p),
                     Of::Statm => text(statm_text(p)),
                     Of::Status => status_text(p),

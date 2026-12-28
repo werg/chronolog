@@ -689,16 +689,13 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   const context = driveState != null ? { drive: driveState } : {};
   const inputs = stepInputs(cur, proc, quantumFuel, tx);
   const { deliveries, left } = takeInbox(inputs, proc.inbox);
-  let run = withDeliveries(inputs, deliveries);
-  // Where the starter alone has any part in a first step, it says nothing of accounts
-  if (proc.checkpointRoot === null && principalOf(tx) === proc.owner && deliveries.every(d => d.author === undefined || d.author === proc.owner)) {
-    const { owner: _owner, signer: _signer, ...quantum } = run.quantum;
-    run = { ...run, quantum };
-  }
-  // A start is asked for without the time and the id, so that it is one run for everybody who starts the program like this,
-  // and with them only for a program that looks at either
+  const run = withDeliveries(inputs, deliveries);
+  // A start is asked for without the time and the id, and where the starter alone has any part in it, without accounts: so it is
+  // one run for everybody who starts the program like this, and with all of them only for a program that looks at one
   const { timeMs: _time, intentId: _id, elapsedMs: _elapsed, ...start } = run;
-  let out = proc.checkpointRoot === null ? derive({ fn: proc.descriptorRef, inputs: { ...start, quantum: { ...start.quantum, shared: true } }, context }) : undefined;
+  const { owner: _owner, signer: _signer, ...anybody } = start.quantum;
+  const alone = principalOf(tx) === proc.owner && deliveries.every(d => d.author === undefined || d.author === proc.owner);
+  let out = proc.checkpointRoot === null ? derive({ fn: proc.descriptorRef, inputs: { ...start, quantum: { ...(alone ? anybody : start.quantum), shared: true } }, context }) : undefined;
   if (out === undefined || out?.rejected === 'wasi:needs_time_and_id') out = derive({ fn: proc.descriptorRef, inputs: run, context });
   if (!out || out.rejected !== undefined) {
     return { ok: false, code: 'proc:' + String(out?.rejected ?? 'quantum_failed') };
