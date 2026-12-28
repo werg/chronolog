@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- A program's start reads what its packages say once while the store holds them. It decoded them again at each start, 1.2 MB of CBOR for every command of an OS.
+
 ### On-log modules
 
 ## [0.12.0] - 2026-12-28

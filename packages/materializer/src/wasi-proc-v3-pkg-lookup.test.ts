@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { CAS_BLOB_CHUNK_BYTES, casRef, ContentAddressedStore, MemoryBytesStore, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
 import { prefetchStartFiles } from './wasi-proc-v3-vfs.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -195,6 +195,10 @@ describe('wasi-proc-v3: a lookup in a mounted package', () => {
     await bring([tool.hash, stranger.hash, ...await full.reachable([tool.manifest.files['bin/tool.wasm']!.slice(-64)])])
     for (let again = 0; again < 2; again++) await prefetchStartFiles(here, tool.ref, [stranger.ref, tool.ref], bring)
     expect(asked.slice(1)).toEqual([2, start.length, 3])
+    // Every start of a program looks at its packages: what they say is decoded once while the store holds them
+    resetPerfCounters()
+    await prefetchStartFiles(here, tool.ref, [stranger.ref, tool.ref], bring)
+    expect(perfCounters()['cbor.decode.bytes'] ?? 0).toBe(0)
     clearPureWasiProcV3Memo()
     const ran = await executeWasiProcV3({
       cas: here, partition: 'public', inputs: {}, context: {}, fetchMissing: async () => { throw new Error('asked for more') },

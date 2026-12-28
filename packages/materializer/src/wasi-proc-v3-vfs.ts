@@ -889,12 +889,14 @@ export async function prefetchStartFiles(
   cas: ContentAddressedStore, program: string, packages: Iterable<string>,
   fetch: (hashes: readonly string[], options: { readonly links: false }) => Promise<unknown>, partition: CasPartition | 'any' = 'public',
 ): Promise<void> {
+  // The store's own nodes, not copies: what a package says is decoded once for them (`packageNodeOf`)
+  const held = (hashes: readonly string[]) => cas.getMany(hashes, partition, { view: true })
   const bring = async (hashes: Iterable<string>) => {
-    const all = [...hashes], held = await cas.getMany(all, partition), lacking = all.filter((_, i) => held[i] === null)
+    const all = [...hashes], have = await held(all), lacking = all.filter((_, i) => have[i] === null)
     if (lacking.length > 0) await fetch(lacking, { links: false })
-    return cas.getMany(all, partition)
+    return held(all)
   }
-  const refs = [...new Set(packages)], nodes = await cas.getMany(refs.map(parseCasRef), partition)
+  const refs = [...new Set(packages)], nodes = await held(refs.map(parseCasRef))
   for (const [i, node] of nodes.entries()) {
     const pkg = node === null ? null : packageNodeOf(node), lib = pkg?.tool?.libRoot
     if (lib === undefined || !Object.hasOwn(pkg!.files, START_FILES)) continue
