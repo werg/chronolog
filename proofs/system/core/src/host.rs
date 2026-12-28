@@ -2007,6 +2007,7 @@ impl Process {
         sh.vfs.modes.clear();
         sh.vfs.times.clear();
         sh.vfs.inodes = state.inodes.iter().map(|(p, ino)| (p.clone(), *ino as i64)).collect();
+        sh.vfs.inodes_chosen = state.inodes_chosen;
         for (p, m) in &state.modes {
             sh.vfs.modes.insert(p.clone(), i64::from(*m));
         }
@@ -2473,6 +2474,7 @@ impl Process {
             times,
             symlinks,
             inodes,
+            inodes_chosen: sh.vfs.inodes_chosen,
             tmp_root,
             locks: Vec::new(),
             changed_ns,

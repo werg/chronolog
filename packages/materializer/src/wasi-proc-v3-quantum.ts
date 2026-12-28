@@ -275,6 +275,8 @@ interface StoredWasiHostState {
   readonly modes?: Readonly<Record<string, number>>
   /** The inodes that the program has seen of them. */
   readonly inodes?: Readonly<Record<string, number>>
+  /** How many inodes the job has chosen: the next one is another, in whichever step it is chosen. */
+  readonly inodesChosen?: number
   readonly times?: Readonly<Record<string, string>>
   /** The time of the last change to a file, which no clock runs behind. */
   readonly changedNs?: string
@@ -314,7 +316,7 @@ const FILE_KINDS: ReadonlySet<string> = new Set<FileKind>(['file', 'dir', 'symli
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
   const asked = exchangeContents(state.exchanges), watched = watchContents(state.watches), refs = [...asked.refs, ...watched.refs], bodies = [...asked.bodies, ...watched.bodies]
   if (!refs.every(ref => CAS_REF_RE.test(ref) && links.has(parseCasRef(ref))) || !bodies.every(body => isStoredContent(body, links))) return false
-  return (state.admitted ?? []).every(hash => links.has(hash)) && Object.values(state.symlinks ?? {}).every(isLinkTarget) && Object.values(state.modes ?? {}).every(isFileMode) && Object.values(state.inodes ?? {}).every(ino => Number.isSafeInteger(ino) && ino > 1) && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
+  return (state.admitted ?? []).every(hash => links.has(hash)) && Object.values(state.symlinks ?? {}).every(isLinkTarget) && Object.values(state.modes ?? {}).every(isFileMode) && Object.values(state.inodes ?? {}).every(ino => Number.isSafeInteger(ino) && ino > 1) && Number.isSafeInteger(state.inodesChosen ?? 0) && (state.inodesChosen ?? 0) >= 0 && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
     [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
     (state.openFds ?? []).every((fd, at, all) => fd.place !== undefined ? FILE_KINDS.has(fd.place) && [fd.content, fd.contentOf, fd.builtin, fd.directory].every(other => other === undefined)
       : fd.content !== undefined ? isStoredContent(fd.content, links)
@@ -2298,7 +2300,7 @@ function buildQuantumWasiHost(init: {
    * keeps its inode: so the step chooses it, and the command that makes the file carries it.
    */
   const inodes = new Map(Object.entries(init.state.inodes ?? {}).filter(([path]) => overlay.has(path) || overlayDirs.has(path) || symlinks.has(path)))
-  let inodesChosen = 0
+  let inodesChosen = init.state.inodesChosen ?? 0
   const inodeOf = (sub: string, kind: VfsEntry['kind']): number => {
     const chosen = inodes.get(sub)
     if (chosen !== undefined) return chosen
@@ -4969,7 +4971,7 @@ function buildQuantumWasiHost(init: {
         overlayFiles,
         ...(src === undefined ? {} : { src }),
         deletedPaths: treeRoot === null ? [...deleted].sort() : [],
-        ...kept('modes', modes, overlayFiles), ...kept('inodes', inodes, overlayFiles), ...kept('times', times, overlayFiles), ...(changed ? { changedNs: String(changedNs) } : {}),
+        ...kept('modes', modes, overlayFiles), ...kept('inodes', inodes, overlayFiles), ...(inodesChosen > 0 ? { inodesChosen } : {}), ...kept('times', times, overlayFiles), ...(changed ? { changedNs: String(changedNs) } : {}),
         ...(treeRoot === null && flushedPaths.size > 0 ? { flushedPaths: [...flushedPaths].sort() } : {}),
         ...(treeRoot === null && overlayDirs.size > 0 ? { overlayDirs: [...overlayDirs].sort() } : {}),
         ...(treeRoot === null && symlinks.size > 0 ? { symlinks: Object.fromEntries([...symlinks].sort(([a], [b]) => (a < b ? -1 : 1))) } : {}),
