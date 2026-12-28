@@ -23,7 +23,8 @@ import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session
 import { sharedPolicy } from '../../peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../peer-session/src/log-application.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
-import { LogService, LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
+import { LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
+import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
 import { wasiSpinWasm } from './wasi-spin-fixture.js'
@@ -289,7 +290,7 @@ describe('reducer pool overhead and workers on demand', () => {
           expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
           authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
           factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: `op${i}` },
-          effectiveTimeMs: 1_000 + i, clockMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [], shown: [],
+          effectiveTimeMs: 1_000 + i, clockMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [], above: [], shown: [],
         } as unknown as FoldContext
         state = (await program.reduce(state, 'add', { by: 1 }, ctx)).state
         fuel += meter.totalFuel

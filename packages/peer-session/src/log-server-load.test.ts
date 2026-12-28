@@ -21,7 +21,8 @@ import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-applic
 import { wantedNeighbours } from './log-peer-mesh.js'
 // Loaded now: the mesh imports it lazily at its first dial, in real time, while the simulated clock runs on
 import './log-rtc.js'
-import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
 
 const SIZES = (process.env.CHRONOLOG_LOAD_SIZES ?? '1,6').split(',').map(Number)

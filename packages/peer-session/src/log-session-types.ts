@@ -418,6 +418,8 @@ export interface SelfAdmitted {
   readonly lockboxes: readonly GroupLockbox[]
   readonly genesis: DomainLogGenesis | null
   readonly standing: LogStanding | null
+  /** Optional first boot answer piggybacked onto `selfAdmit` when the caller supplied a `BootRequest` and became readable. */
+  readonly boot?: BootResponse
 }
 
 /** `deduplicated`: the log says it already, in another entry, and this one was not stored. */

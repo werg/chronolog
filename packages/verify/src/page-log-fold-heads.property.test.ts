@@ -1,3 +1,4 @@
+import { openRules } from '../../kernel/src/log-rules.fixture.js'
 import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
@@ -16,7 +17,7 @@ import {
   LogService,
   LogSession,
   notaryPolicy,
-  type AuthorityOracle,
+  type LogRules,
   type DomainFoldContext,
   type DomainProgram,
   type AuthoredEntry,
@@ -72,7 +73,7 @@ const program: DomainProgram = {
     return { state: [...((state as Seen[] | null) ?? []).slice(-2), seen] }
   },
 }
-const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'unmetered' }) }
+const authority: LogRules = openRules()
 const logId = bytesToHex(sha256Sync(utf8('verify:page-log-fold-heads')))
 
 function engine(): DomainFoldEngine {
@@ -83,7 +84,7 @@ function engine(): DomainFoldEngine {
 }
 
 const apply = (e: DomainFoldEngine, fact: AuthoredEntry) =>
-  e.fold([{ entry: fact.said, authority, authorityPosition: 0 }])
+  e.fold([{ entry: fact.said, rules: authority }])
 
 const headsOf = (e: DomainFoldEngine) => {
   const h = e.foldHeads()

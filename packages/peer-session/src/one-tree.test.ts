@@ -5,7 +5,8 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { bindLogEffects } from './log-effects.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** A log whose domains stand one below the other (docs/TOPIC_TREE.md): `a`, `a/b` in it, and the root. */
 

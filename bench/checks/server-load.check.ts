@@ -25,7 +25,8 @@ import { LogApplicationSession } from '../../packages/peer-session/src/log-appli
 import { wantedNeighbours } from '../../packages/peer-session/src/log-peer-mesh.js'
 // Loaded now: the mesh imports it lazily at its first dial, in real time, while the simulated clock runs on
 import '../../packages/peer-session/src/log-rtc.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity } from '../../packages/peer-session/src/log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity } from '../../packages/peer-session/src/log-session.js'
+import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Meter } from './page-harness.js'
 import { BUDGET } from './budgets.js'
 

@@ -1,5 +1,6 @@
+import { openRules } from '../../kernel/src/log-rules.fixture.js'
 import { written } from '../../peer-session/src/entries.fixture.js'
-import { DomainFoldEngine, ProgramRejectedError, type AuthorityOracle, type DomainProgram, type FoldedFact, type FoldRow } from '@chronolog/kernel'
+import { DomainFoldEngine, ProgramRejectedError, type LogRules, type DomainProgram, type FoldedFact, type FoldRow } from '@chronolog/kernel'
 import { principalIdHexSync } from '@chronolog/canonical'
 import { createLogIdentity, stateRootOf, type AuthoredEntry } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -9,7 +10,7 @@ import { describe, expect, it } from 'vitest'
 // small ledger in plain maps, which also says whose reads differ.
 
 const LOG_ID = 'a7'.repeat(32), LEDGER = 'b7'.repeat(32), CAP = 60
-const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }) }
+const oracle: LogRules = openRules()
 const people = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
 const ACCOUNTS = ['account/1', 'account/2', 'account/3', 'account/4', 'account/5', 'account/6'], ASSETS = ['asset/1', 'asset/2'], OBJECTS = ['object/1', 'object/2', 'object/3', 'object/4']
 
@@ -101,7 +102,7 @@ describe('an older entry', () => {
         const e = engine(), ran: string[] = []
         const outcomes = await e.fold(list.map((x): FoldRow => {
           const folded = kept.get(x.id)
-          return { entry: x.fact.said, authority: oracle, authorityPosition: x.at, ...(folded !== undefined ? { folded } : {}), begin: () => { ran.push(x.id) }, committed: f => { kept.set(x.id, f) } }
+          return { entry: x.fact.said, rules: oracle, ...(folded !== undefined ? { folded } : {}), begin: () => { ran.push(x.id) }, committed: f => { kept.set(x.id, f) } }
         }))
         return { e, ran: new Set(ran), outcomes }
       }
@@ -153,7 +154,7 @@ describe('an older entry', () => {
       const e = new DomainFoldEngine({ domain: 'd', label: 'public', logId: LOG_ID }), ran: AuthoredEntry[] = []
       e.registerProgram(sum)
       for (const t of ['n', 'tens', 'eye']) e.bindInitial(t, sum.hash, first)
-      await e.fold(facts.map((f): FoldRow => ({ entry: f.said, authority: oracle, authorityPosition: f.said.head.at!, ...(kept.has(f) ? { folded: kept.get(f)! } : {}), begin: () => { ran.push(f) }, committed: x => { kept.set(f, x) } })))
+      await e.fold(facts.map((f): FoldRow => ({ entry: f.said, rules: oracle, ...(kept.has(f) ? { folded: kept.get(f)! } : {}), begin: () => { ran.push(f) }, committed: x => { kept.set(f, x) } })))
       // One that ran ahead of its turn may have run twice
       return [...new Set(ran)]
     }

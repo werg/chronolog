@@ -4,7 +4,8 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { ackDeliveredOutbox, deliverPendingOutbox } from './outbox-courier.js'
 
 vi.mock('./outbox-pending.js', async real => (await import('./courier.fixture.js')).withHeldCourier(await real()))

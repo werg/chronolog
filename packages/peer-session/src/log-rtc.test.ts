@@ -6,7 +6,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogPeer, connectWorkerLogPeer, LOG_RTC_SIGNAL_TOPIC } from './log-rtc.js'
 import { serveWorkerWebRtcConnections, type ApplicationWorkerEndpoint } from './worker-transport.js'
-import { LogService, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const loopback = () => createNativePeerConnection({}, { iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceUseIpv6: false, iceUseTcp: false })
 

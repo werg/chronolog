@@ -37,21 +37,8 @@ import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction, QuorumCon
 import { anchorBinding } from './domain-records.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
-import {
-  createPseudonym,
-  createLogIdentity,
-  deriveLogPrincipal,
-  generateEpochKey,
-  groupEpoch,
-  LogService,
-  LogSession,
-  REQUEST_FRESHNESS_MS,
-  sealGroupLockbox,
-  addGroupPseudonyms,
-  admitPrincipal,
-  createLog,
-  rotateGroupEpoch,
-} from './log-session.js'
+import { createPseudonym, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LogSession, REQUEST_FRESHNESS_MS, sealGroupLockbox, addGroupPseudonyms, admitPrincipal, createLog, rotateGroupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-session.js'
 import { RECOVERY_COMMITMENTS } from './log-recovery.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './recovery-shares.js'

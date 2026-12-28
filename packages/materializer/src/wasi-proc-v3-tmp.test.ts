@@ -236,7 +236,7 @@ describe('a resident process\'s /tmp', () => {
     expect(first).toMatchObject({ status: 'suspended' })
     const [listing, env] = first.stdout!.split('|')
     // The root lists /tmp beside the drive and the system's directories, by name; HOME is /tmp
-    expect(direntNames(utf8(listing!))).toEqual(['bin', 'dev', 'mnt', 'tmp', 'usr'])
+    expect(direntNames(utf8(listing!))).toEqual(['bin', 'dev', 'mnt', 'proc', 'tmp', 'usr'])
     expect(env!.split('\0')).toContain('HOME=/tmp')
     expect(first.commands ?? []).toEqual([])
     // The checkpoint links /tmp; the file's bytes are a blob of it, not inline in the host state

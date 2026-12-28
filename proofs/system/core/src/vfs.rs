@@ -214,6 +214,7 @@ enum Ns {
     Tmp,
     Nix,
     Dev,
+    Proc,
     Log,
 }
 
@@ -296,7 +297,7 @@ fn split(raw: &str, posix: bool) -> Option<(Ns, String)> {
     }
     pick("/dev", Ns::Dev)
         .or_else(|| pick("/tmp", Ns::Tmp))
-        .or_else(|| if posix { pick("/nix", Ns::Nix) } else { None })
+        .or_else(|| if posix { pick("/nix", Ns::Nix).or_else(|| pick("/proc", Ns::Proc)) } else { None })
 }
 
 /// `movedPath`: `path` moved along with `from` to `to` (`from` itself or a path below it), or `None`.
@@ -778,6 +779,8 @@ impl Vfs {
         let dir = |ino: i64, mode: i64| Stat { kind: NodeKind::Dir, ino, size: 0, mode, updated_at_ms: 0, mtime_ns: None, target: None, read_only: true, committed: false };
         Ok(match ns {
             Ns::Root => Some(dir(1, 0o555)),
+            // What a run looks at there is not in its statement
+            Ns::Proc => return Err(Stop::Unsupported(String::from("/proc"))),
             Ns::Log => self.log_tree().stat(&sub)?.map(|found| found.stat),
             Ns::Dev => {
                 if sub == "/" {
@@ -877,7 +880,7 @@ impl Vfs {
         let item = |name: &str, kind: NodeKind, ino: i64| DirItem { name: String::from(name), kind, ino, fifo: false };
         Ok(match ns {
             Ns::Root => {
-                let own: &[(&str, i64)] = if self.posix { &[("bin", 22), ("dev", 20), ("mnt", 1), ("nix", 23), ("pkg", 3), ("tmp", 2), ("usr", 21)] } else { &[("dev", 20), ("mnt", 1), ("pkg", 3), ("tmp", 2)] };
+                let own: &[(&str, i64)] = if self.posix { &[("bin", 22), ("dev", 20), ("mnt", 1), ("nix", 23), ("pkg", 3), ("proc", 1), ("tmp", 2), ("usr", 21)] } else { &[("dev", 20), ("mnt", 1), ("pkg", 3), ("tmp", 2)] };
                 let mut out: Vec<DirItem> = own.iter().map(|(name, ino)| item(name, NodeKind::Dir, *ino)).collect();
                 if self.log.asks {
                     out.extend(log_files::roots());
@@ -885,6 +888,7 @@ impl Vfs {
                 }
                 Some(out)
             }
+            Ns::Proc => return Err(Stop::Unsupported(String::from("/proc"))),
             Ns::Log => self.log_tree().readdir(&sub)?,
             Ns::Dev => (sub == "/").then(|| DEVICES.iter().map(|(name, ino)| item(name, NodeKind::Device, *ino)).collect()),
             Ns::Tmp | Ns::Nix => {

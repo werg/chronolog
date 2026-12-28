@@ -11,7 +11,8 @@ import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /**
  * A signed root is a candidate, not verified state (docs/CRDT_CONTRACT.md section 4): a domain's

@@ -4,7 +4,8 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import type { LogServiceApi } from './log-service-runtime.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /**
  * The votes decide at once, and the fold works it out later: it may have to fetch content first. Until then nothing

@@ -4,7 +4,8 @@ import { expect, it } from 'vitest'
 import { section, sleb, str } from '../../materializer/src/wasi-process-test-fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { CHECKPOINT_TAIL_FUEL, LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const REDUCER = `
 import { derive } from 'chronolog:derive';

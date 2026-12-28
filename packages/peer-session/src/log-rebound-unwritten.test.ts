@@ -4,7 +4,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 const src = (by: number) => utf8(`export default { reduce(state, tx) { return { ok: true, state: { n: (state?.n ?? 0) + ${by} } } }, query(s) { return s } }`)
 it('a topic rebound before its first write is the same on a device that saw both and on one that comes later', async () => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()

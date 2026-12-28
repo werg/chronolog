@@ -128,6 +128,8 @@ pub enum Place {
     Top,
     Myself,
     MyThread,
+    /// `mounts`, which is one's own.
+    MyMounts,
     /// A directory below `sys`, by how many bytes of which entry of `JOB_FILES` name it.
     Folder(usize, usize),
     Job(JobFile),
@@ -142,7 +144,7 @@ impl Place {
         match self {
             Place::Top | Place::Folder(..) => Kind::Directory,
             Place::Part { of, .. } if of as u32 >= Of::Itself as u32 => Kind::Directory,
-            Place::Myself | Place::MyThread | Place::Namespace { .. } | Place::Descriptor { info: false, .. } => Kind::Link,
+            Place::Myself | Place::MyThread | Place::MyMounts | Place::Namespace { .. } | Place::Descriptor { info: false, .. } => Kind::Link,
             Place::Part { of: Of::Cwd | Of::Exe | Of::Root, .. } => Kind::Link,
             _ => Kind::File,
         }
@@ -165,6 +167,7 @@ impl Place {
             Place::Top => 1,
             Place::Myself => 2,
             Place::MyThread => 3,
+            Place::MyMounts => 4,
             Place::Folder(n, len) => 1 << 16 | (n as u64) << 8 | len as u64,
             Place::Job(file) => 16 + file as u64,
             Place::Part { pid, thread, of } => part(pid, thread, of as u64, 0),
@@ -188,6 +191,7 @@ pub fn walk(path: &str) -> Result<(Place, &str), Refused> {
         "" => return Ok((Place::Top, "")),
         "self" => return Ok((Place::Myself, rest)),
         "thread-self" => return Ok((Place::MyThread, rest)),
+        "mounts" => return Ok((Place::MyMounts, rest)),
         _ => {}
     }
     if let Some(pid) = number(first).filter(|pid| *pid > 0) {
@@ -248,7 +252,7 @@ pub fn names(place: Place, numbers: &[u32]) -> Vec<(Kind, Cow<'static, str>)> {
                 }
             }
             if place == Place::Top {
-                for name in ["self", "thread-self"] {
+                for name in ["mounts", "self", "thread-self"] {
                     out.insert(out.partition_point(|(_, other)| **other < *name), (Kind::Link, name.into()));
                 }
             }

@@ -626,9 +626,8 @@ impl Judge<'_> {
         }
         if new.is_none() {
             for p in self.before.ruled(name) {
-                match self.before.rules(&p).iter().find(|o| o.ways.is_empty() || (o.counts() && !self.agreed(&p, o))) {
-                    Some(o) => return no(Why::Rule, None, o.words.trailing_zeros(), &p),
-                    None => {}
+                if let Some(o) = self.before.rules(&p).iter().find(|o| o.ways.is_empty() || (o.counts() && !self.agreed(&p, o))) {
+                    return no(Why::Rule, None, o.words.trailing_zeros(), &p);
                 }
             }
         }

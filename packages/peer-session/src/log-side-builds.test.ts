@@ -18,7 +18,8 @@ import {
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, putTreeDag } from '@chronolog/records'
 import { describe, expect, it, type TestContext } from 'vitest'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const fixture = (name: string): Uint8Array =>
   new Uint8Array(readFileSync(new URL(`../../materializer/src/fixtures/dynamic-linking/${name}`, import.meta.url)))

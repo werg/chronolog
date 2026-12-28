@@ -44,7 +44,7 @@ async function session(body: string) {
     (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
     (import "wasi_snapshot_preview1" "random_get" (func $random (param i32 i32) (result i32)))
     (memory (export "memory") 1)
-    (data (i32.const 64) "/mnt/a") (data (i32.const 80) "/tmp/d") (data (i32.const 96) "/proc/self/info.json")
+    (data (i32.const 64) "/mnt/a") (data (i32.const 80) "/tmp/d") (data (i32.const 96) "/sys/info.json")
     (func (export "_start") ${body}))`)
   const bytes = m.emitBinary()
   m.dispose()
@@ -106,7 +106,7 @@ describe('a program started twice runs once, unless it looked at the time or its
   })
 
   it('twice, each with its own time: one that reads a file whose text shows it', async () => {
-    const { start, runs } = await session(print(96, 20) + PROMPT)
+    const { start, runs } = await session(print(96, 14) + PROMPT)
     expect((await start('a', 10)).stdout).toContain('"timeMs": 10')
     expect((await start('b', 20)).stdout).toContain('"timeMs": 20')
     expect(runs()).toBe(2)

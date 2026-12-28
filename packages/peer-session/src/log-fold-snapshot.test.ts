@@ -11,7 +11,8 @@ import { createAuthorityEntry } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { notaryPolicy } from './log-anchors.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 // A device keeps its own fold of each domain across reopen (log-session-fold-snapshot.ts): a reopen
 // folds only the facts after it, and a kept fold that no longer matches what is held is discarded.

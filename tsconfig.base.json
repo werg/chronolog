@@ -166,6 +166,9 @@
       "@chronolog/transport-webrtc": [
         "./packages/transport-webrtc/src/index.ts"
       ],
+      "@chronolog/transport-webrtc/signal-messages": [
+        "./packages/transport-webrtc/src/signal-messages.ts"
+      ],
       "@chronolog/transport-webrtc/native": [
         "./packages/transport-webrtc/src/native.ts"
       ],

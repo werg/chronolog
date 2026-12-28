@@ -254,6 +254,7 @@ pub extern "C" fn proc_walk(size: usize) -> i32 {
             Place::Top => ("top", None, None, None),
             Place::Myself => ("self", None, None, None),
             Place::MyThread => ("thread-self", None, None, None),
+            Place::MyMounts => ("mounts", None, None, None),
             Place::Folder(..) => ("folder", None, None, None),
             Place::Job(_) => ("job", None, None, None),
             Place::Part { pid, thread, of } => (part_name(of), Some(pid), thread, None),

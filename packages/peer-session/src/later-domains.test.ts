@@ -8,7 +8,8 @@ import { give } from './entries.fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
-import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import type { TopicOptions } from './log-session-types.js'
 
 /** Domains that begin after the log did (docs/ONE_TREE.md, "Domains that begin later"), at devices that hear of it at different times. */

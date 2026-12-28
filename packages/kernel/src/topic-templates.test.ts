@@ -1,12 +1,14 @@
+import { openRules } from './log-rules.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { entryBy } from './entry.fixture.js'
 import type { EntryDraft, LogEntry } from './log-entry.js'
 import { templateOf } from '@chronolog/canonical'
-import { DomainFoldEngine, ProgramRejectedError, type AuthorityOracle, type DomainProgram, type FoldRow } from './domain-fold.js'
+import { DomainFoldEngine, ProgramRejectedError, type DomainProgram, type FoldRow } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 
 const LOG_ID = 'a1'.repeat(32), OLD = 'b1'.repeat(32), NEW = 'b2'.repeat(32), PLAIN = 'b3'.repeat(32)
 const seed = new Uint8Array(32).fill(7)
-const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }), reservedTopic: name => name === 'account/house' }
+const authority: LogRules = openRules({ reserved: name => name === 'account/house' })
 
 let running = 0, most = 0
 const adds = (hash: string, by: number, instanceCommands?: readonly string[]): DomainProgram => ({
@@ -36,7 +38,7 @@ function engine(): DomainFoldEngine {
 let at = 1_000
 const fact = (topic: string, command: string, input: unknown = null, more: Pick<EntryDraft, 'expects'> = {}, time = at++): LogEntry =>
   entryBy(seed, time, { commands: [{ topic, command, input }], ...more })
-const row = (f: LogEntry): FoldRow => ({ entry: f, authority, authorityPosition: f.head.at! })
+const row = (f: LogEntry): FoldRow => ({ entry: f, rules: authority })
 const fold = async (e: DomainFoldEngine, ...facts: LogEntry[]) => (await e.fold(facts.map(row))).map(o => o.reason ?? o.status)
 
 describe('topics made by their first command', () => {
@@ -67,7 +69,7 @@ describe('topics made by their first command', () => {
       for (const template of templates) e.bindTemplate(template, OLD)
       return e
     }
-    const run = async (e: DomainFoldEngine, ...facts: LogEntry[]) => (await e.fold(facts.map(f => ({ entry: f, authority: { ...authority, domainOf }, authorityPosition: f.head.at! })))).map(o => o.reason ?? o.status)
+    const run = async (e: DomainFoldEngine, ...facts: LogEntry[]) => (await e.fold(facts.map(f => ({ entry: f, rules: { ...authority, domainOf: name => domainOf(name, f.head.at!) } })))).map(o => o.reason ?? o.status)
     const old = open('/', 'team/*/*'), begun = open('team/ledger', 'team/ledger/*')
     const early = fact('team/ledger/x', 'add', null, {}, 4_999), first = fact('team/ledger/x', 'add', null, {}, 5_000), beside = fact('team/plans/x', 'add', null, {}, 5_001)
     expect(await run(old, early, first, beside)).toEqual(['accepted', 'TOPIC_IN_DOMAIN:team/ledger/x:team/ledger', 'accepted'])
@@ -90,7 +92,7 @@ describe('topics made by their first command', () => {
     await expect(fold(knows, fact('ledger/ada', 'add', null, {}, 700))).rejects.toThrow('TOPIC_PROGRAM_MISSING:ledger/ada@unbound')
     await expect(fold(knows, fact('book', 'add', null, {}, 701))).rejects.toThrow('TOPIC_PROGRAM_MISSING:book@unbound')
     const early = fact('book', 'add', null, {}, 702)
-    await expect(other.fold([{ ...row(early), authority: { ...authority, unread: true } }])).rejects.toThrow('TOPIC_PROGRAM_MISSING:book@unbound')
+    await expect(other.fold([{ ...row(early), rules: { ...authority, unread: true } }])).rejects.toThrow('TOPIC_PROGRAM_MISSING:book@unbound')
     expect([...knows.topics, ...other.topics].sort()).toEqual(['list', 'list'])
   })
 

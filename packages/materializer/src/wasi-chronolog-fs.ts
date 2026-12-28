@@ -14,12 +14,11 @@
 //            `conflicts.json`, and writable Plan 9 SQL control file `/db/<topic>/exec` (`/db/exec`).
 //   /www   — Live published UI bundle (`$publications` `chronolog-tree/v1`), read-only zero-copy CAS
 //            mount, plus `/www/.branches/<name>/...` and `/www/.meta.json`.
-//   /proc  — Live Chronolog process table (`proc-tree` / `proc-tree/*`): `/proc/<pid>/status.json`,
-//            `/proc/<pid>/cmdline`, `/proc/<pid>/stdout`, and `/proc/self/info.json`.
 //   /sys   — Plan 9 topic & CAS introspection/control:
-//            `/sys/log/topics.json`, `/sys/topics/<topic>/state.json`, writable
+//            `/sys/info.json`, `/sys/log/topics.json`, `/sys/topics/<topic>/state.json`, writable
 //            `/sys/topics/<topic>/ctl` (stages `topic_write`), `/sys/topics/<name>.json` shorthand,
-//            and `/sys/cas/<sha256>` (admitted CAS blobs only).
+//            `/sys/cas/<sha256>` (admitted CAS blobs only), and of each process of the OS
+//            `/sys/procs/<number>/{status.json,cmdline,stdout}`. `/proc` is a program's own job (`proc-fs.ts`).
 
 import { pushAll } from './push-all.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, compareBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
@@ -48,7 +47,7 @@ const ERRNO_ROFS = 69
 const SOURCE_TREE_MEDIA_TYPE = 'application/vnd.chronolog.source-tree+json'
 const HEX64_RE = /^[0-9a-f]{64}$/u
 const SHA1_RE = /^[0-9a-f]{40}$/u
-/** The number of a process, and what `/proc` has of one. */
+/** The number of a process, and what `/sys/procs` has of one. */
 const PROCESS_RE = /^[1-9][0-9]{0,9}$/u, PROCESS_FILES: readonly string[] = ['cmdline', 'status.json', 'stdout']
 const CAS_REF_RE = /^cas:sha256-([0-9a-f]{64})$/u
 
@@ -204,9 +203,9 @@ function splitSqlStatements(text: string): string[] {
   return out
 }
 
-export type ChronologFsNamespace = 'src' | 'db' | 'www' | 'proc' | 'sys'
+export type ChronologFsNamespace = 'src' | 'db' | 'www' | 'sys'
 
-export const CHRONOLOG_FS_ROOTS: readonly ChronologFsNamespace[] = ['db', 'proc', 'src', 'sys', 'www']
+export const CHRONOLOG_FS_ROOTS: readonly ChronologFsNamespace[] = ['db', 'src', 'sys', 'www']
 
 /** What a Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`) commands. */
 export interface ControlFile {
@@ -1093,11 +1092,11 @@ export class ChronologFs {
     return this.#readdirWwwTree(this.#wwwDefaultTreeRoot(), sub, '/www', extra)
   }
 
-  // ---- /proc (the processes of the OS) ------------------------------------------------------------
+  // ---- /sys/procs (the processes of the OS) --------------------------------------------------------
 
   /**
    * Where each process of the OS stands, by its number: the list that the OS topic makes of its trees (`{ query: 'processes' }`), which holds no ended one.
-   * Whoever opens `/proc/meminfo` asks for no process, and reads nothing of them.
+   * A program's own job is in `/proc`, whose numbers are others.
    */
   #processes(): ReadonlyMap<string, { readonly topic: string; readonly pid: string }> {
     if (this.#processCache !== null) return this.#processCache
@@ -1110,34 +1109,19 @@ export class ChronologFs {
     return (this.#processCache = found)
   }
 
-  #statProc(sub: string): ChronologFsStat | null {
-    const dir = (): ChronologFsStat => ({ kind: 'dir', ino: stableIno(sub === '/' ? '/proc' : '/proc' + sub), size: 0, mode: 0o555, readOnly: true })
-    const file = (text: string): ChronologFsStat => {
-      const bytes = utf8(text)
-      return { kind: 'file', ino: stableIno('/proc' + sub), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
-    }
-    if (sub === '/' || sub === '/self') return dir()
-    if (sub === '/self/info.json') {
-      return file(JSON.stringify({ osTopic: this.#host.osTopic ?? null, sourceTopic: this.#resolveSourceTopic(), dbTopics: this.#listDbTopics(), timeMs: this.#host.timeMs }, null, 2) + '\n')
-    }
+  #statProcs(sub: string): ChronologFsStat | null {
     const [number, name, ...more] = sub.slice(1).split('/')
     if (!PROCESS_RE.test(number!) || more.length > 0 || (name !== undefined && !PROCESS_FILES.includes(name))) return null
-    const at = this.#processes().get(number!)
+    const at = this.#processes().get(number!), ino = stableIno('/sys/procs' + sub)
     if (at === undefined) return null
-    if (name === undefined) return dir()
+    if (name === undefined) return { kind: 'dir', ino, size: 0, mode: 0o555, readOnly: true }
     const proc = this.#askValue(at.topic, { query: 'get', arguments: { pid: at.pid } })
     if (!isRecord(proc)) return null
-    if (name === 'status.json') return file(JSON.stringify({ topic: at.topic, ...proc }, null, 2) + '\n')
-    if (name === 'stdout') return file(typeof proc.stdout === 'string' ? proc.stdout : '')
     // As on Linux, each argument ends with a NUL
-    return file(Array.isArray(proc.argv) ? proc.argv.map(arg => String(arg) + '\0').join('') : '')
-  }
-
-  #readdirProc(sub: string): ChronologFsDirEntry[] | null {
-    if (sub === '/') return ['self', ...this.#processes().keys()].map(name => ({ name, kind: 'dir', ino: stableIno('/proc/' + name) }))
-    if (sub === '/self') return [{ name: 'info.json', kind: 'file', ino: stableIno('/proc/self/info.json') }]
-    if (!PROCESS_RE.test(sub.slice(1)) || !this.#processes().has(sub.slice(1))) return null
-    return PROCESS_FILES.map(name => ({ name, kind: 'file', ino: stableIno(`/proc${sub}/${name}`) }))
+    const bytes = utf8(name === 'status.json' ? JSON.stringify({ topic: at.topic, ...proc }, null, 2) + '\n'
+      : name === 'stdout' ? typeof proc.stdout === 'string' ? proc.stdout : ''
+        : Array.isArray(proc.argv) ? proc.argv.map(arg => String(arg) + '\0').join('') : '')
+    return { kind: 'file', ino, size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
   }
 
   // ---- /sys (Plan 9 topic & CAS introspection + control) ----------------------------------------
@@ -1149,6 +1133,12 @@ export class ChronologFs {
       const bytes = utf8(JSON.stringify(this.#listTopics(), null, 2) + '\n')
       return { kind: 'file', ino: stableIno('/sys/log/topics.json'), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
+    if (sub === '/info.json') {
+      const bytes = utf8(JSON.stringify({ osTopic: this.#host.osTopic ?? null, sourceTopic: this.#resolveSourceTopic(), dbTopics: this.#listDbTopics(), timeMs: this.#host.timeMs }, null, 2) + '\n')
+      return { kind: 'file', ino: stableIno('/sys/info.json'), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
+    }
+    if (sub === '/procs') return { kind: 'dir', ino: stableIno('/sys/procs'), size: 0, mode: 0o555, readOnly: true }
+    if (sub.startsWith('/procs/')) return this.#statProcs(sub.slice('/procs'.length))
     if (sub === '/cas') return { kind: 'dir', ino: stableIno('/sys/cas'), size: 0, mode: 0o555, readOnly: true }
     if (sub.startsWith('/cas/')) {
       const raw = sub.slice('/cas/'.length)
@@ -1208,12 +1198,19 @@ export class ChronologFs {
     if (sub === '/') {
       return [
         { name: 'cas', kind: 'dir', ino: stableIno('/sys/cas') },
+        { name: 'info.json', kind: 'file', ino: stableIno('/sys/info.json') },
         { name: 'log', kind: 'dir', ino: stableIno('/sys/log') },
+        { name: 'procs', kind: 'dir', ino: stableIno('/sys/procs') },
         { name: 'topics', kind: 'dir', ino: stableIno('/sys/topics') },
       ]
     }
     if (sub === '/log') return [{ name: 'topics.json', kind: 'file', ino: stableIno('/sys/log/topics.json') }]
     if (sub === '/cas') return []
+    if (sub === '/procs') return [...this.#processes().keys()].map(name => ({ name, kind: 'dir', ino: stableIno('/sys/procs/' + name) }))
+    if (sub.startsWith('/procs/')) {
+      const number = sub.slice('/procs/'.length)
+      return !PROCESS_RE.test(number) || !this.#processes().has(number) ? null : PROCESS_FILES.map(name => ({ name, kind: 'file', ino: stableIno(`/sys${sub}/${name}`) }))
+    }
     if (sub === '/topics' || sub.startsWith('/topics/')) {
       const prefix = sub === '/topics' ? '' : sub.slice('/topics/'.length)
       const topics = this.#listTopics()
@@ -1251,7 +1248,6 @@ export class ChronologFs {
       case 'src': return this.#statSrc(s.sub)
       case 'db': return this.#statDb(s.sub)
       case 'www': return this.#statWww(s.sub)
-      case 'proc': return this.#statProc(s.sub)
       case 'sys': return this.#statSys(s.sub)
     }
   }
@@ -1263,7 +1259,6 @@ export class ChronologFs {
       case 'src': return this.#readdirSrc(s.sub)
       case 'db': return this.#readdirDb(s.sub)
       case 'www': return this.#readdirWww(s.sub)
-      case 'proc': return this.#readdirProc(s.sub)
       case 'sys': return this.#readdirSys(s.sub)
     }
   }

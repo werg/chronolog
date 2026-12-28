@@ -1095,7 +1095,7 @@ export interface LogApplicationStatus {
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'finalityJets', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferSync', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
@@ -1227,6 +1227,12 @@ export interface OpenLogApplicationOptions {
    * anonymous device opening a public page so its initial cold boot uses cacheable GET.
    */
   readonly bootAuthenticated?: boolean
+  /**
+   * When `true`, skip the eager initial `#kick(0)` sync during `open()` (e.g. when the caller
+   * immediately calls `join()` on a private log so it does not fire a doomed pre-join `boot` +
+   * `standing` round-trip before `selfAdmit`).
+   */
+  readonly deferSync?: boolean
   /** The keys that came with this device's join (`LogEntered.lockboxes`), where it joined before it opened the log. */
   readonly lockboxes?: readonly GroupLockbox[]
 }
@@ -1972,7 +1978,7 @@ export class LogApplicationSession {
     app.#watchPeerCheckpoints()
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
-    app.#kick(0)
+    if (options.deferSync !== true) app.#kick(0)
     app.session.tagRelay = app.#tagRelay
     app.session.claimPeers = {
       online: () => app.#signalEngine?.presence.active === true ? new Set(app.#signalEngine.presence.online().map(e => e.device)) : null,
@@ -4758,10 +4764,17 @@ export class LogApplicationSession {
    * Boot from the host, starting each empty domain it can read from the answer's checkpoint
    * (every boot of the application does: a joining device's first one included).
    */
+  #lastBootAtMs = 0
+  #pendingJoinBoot: BootResponse | undefined = undefined
+  #keepBoxlessOnce = false
+
   #bootFromHost(): ReturnType<LogSession['bootFromHost']> {
     const authenticated = this.#openOptions.bootAuthenticated !== false || this.isMember() || !isOpen(this.genesis)
+    const preloadedBoot = this.#pendingJoinBoot
+    this.#pendingJoinBoot = undefined
     return this.session.bootFromHost({
       authenticated,
+      ...(preloadedBoot !== undefined ? { preloadedBoot } : {}),
       ...(this.#checkpointTrust === 'none'
         ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
         : {
@@ -4781,6 +4794,7 @@ export class LogApplicationSession {
       .then(answer => {
         // The service answered: its checkpoints were tried, the held domains read on from it
         this.#serviceAnswered = true
+        this.#lastBootAtMs = Date.now()
         this.#due.drop('service')
         return answer
       }, (error: unknown) => {
@@ -5239,7 +5253,10 @@ export class LogApplicationSession {
       this.#needsBoot = false
     }
     const gained = await this.session.adoptGroupKeys(keyring)
-    if (gained > 0) await this.sync()
+    if (gained > 0) {
+      this.#keepBoxlessOnce = true
+      await this.sync()
+    }
     return gained
   }
 
@@ -5325,7 +5342,18 @@ export class LogApplicationSession {
     let entered: string
     this.#joining++
     try {
-      const { id, standing, lockboxes } = await this.#atSomeHost(async () => (await this.session.entrance()).join(how, this.session.seatSecrets))
+      const { id, standing, lockboxes, boot } = await this.#atSomeHost(async () => {
+        const bootReq = this.#needsBoot
+          ? await this.session.prepareBootRequest({
+              authenticated: true,
+              ...(this.#checkpointTrust === 'none'
+                ? { checkpoints: false }
+                : { pictures: this.#openOptions.onPictures !== undefined }),
+            })
+          : undefined
+        return (await this.session.entrance()).join(how, this.session.seatSecrets, bootReq)
+      })
+      if (boot !== undefined) this.#pendingJoinBoot = boot
       // The sync brings the rights; keys the service sealed in its answer wait for them
       await this.session.ingestPeerLockboxes(lockboxes)
       this.session.takeStanding(standing)
@@ -6339,6 +6367,23 @@ export class LogApplicationSession {
     })
   }
 
+  /**
+   * True when the recent boot answer already holds checkpoint offers / first-page deltas for every
+   * newly readable held domain (e.g. right after `unlockWith(keyring)`), avoiding a redundant full
+   * `/boot` round trip and re-download of all authority entries and reducer modules.
+   */
+  #canReuseLastBootForCheckpoints(): BootResponse | null {
+    const last = this.session.lastBootResponse
+    if (last === null || this.#lastBootAtMs === 0 || Date.now() - this.#lastBootAtMs > 60_000) return null
+    const due = this.session.peerDomains().map(spec => spec.domain)
+      .filter(domain => this.session.heldForCheckpoint(domain) && this.#takes(domain))
+    if (due.length === 0) return null
+    for (const domain of due) {
+      if (!Object.hasOwn(last.bestCheckpoints, domain)) return null
+    }
+    return last
+  }
+
   async #runSync(boot: boolean): Promise<void> {
     // Manual syncs, queued writes and reconnect kicks must respect the same deadline as timers.
     while (!this.#closed && this.#retryAt > Date.now()) {
@@ -6369,16 +6414,32 @@ export class LogApplicationSession {
       // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
       // explicit syncs and timer polls must still discover writes without a notice.
       let afterBoot: BootResponse | undefined
+      let reusedBoot = false
       if (boot) {
-        const { response } = await this.#bootFromHost()
-        afterBoot = response
-        this.#needsBoot = false
+        const reused = !this.#needsBoot ? this.#canReuseLastBootForCheckpoints() : null
+        if (reused !== null) {
+          reusedBoot = true
+          // Install checkpoints / first-page deltas from the recent boot without re-fetching `/boot`,
+          // leaving `afterBoot` undefined so `syncWithHost` below still pulls any entries written since.
+          const due = this.session.peerDomains().map(spec => spec.domain)
+            .filter(domain => this.session.heldForCheckpoint(domain) && this.#takes(domain))
+          const res = await this.#startFromBootCheckpoints(reused)
+          if (res?.installing === undefined) {
+            await Promise.all(due.filter(domain => !this.session.heldForCheckpoint(domain)).map(domain => this.session.catchUpFromBoot(reused, domain)))
+          }
+        } else {
+          const { response } = await this.#bootFromHost()
+          afterBoot = response
+          this.#needsBoot = false
+        }
       }
       const waited = this.#waitingFor()
       await this.#hearFirst()
       // The stream tells of every change. But a connection can be dead without anybody noticing: now and then all is looked at
       if (asked || !this.#pushed || Date.now() - this.#lookedAt >= CHANGE_SYNC_LINKED_MS) { this.session.mayLack(); this.#lookedAt = Date.now() }
-      let res = await this.session.syncWithHost(afterBoot, { told: true })
+      const keepBoxless = reusedBoot || this.#keepBoxlessOnce || (this.#pushed && !asked)
+      this.#keepBoxlessOnce = false
+      let res = await this.session.syncWithHost(afterBoot, { told: true, keepBoxless })
       if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there. So with those that lack content

@@ -5,7 +5,8 @@ import { describe, expect, it, vi } from 'vitest'
 import * as contentMirror from './content-mirror.js'
 import { LogApplicationSession } from './log-application.js'
 import { CONTENT_FETCH_PARALLEL, CONTENT_FETCH_PART_NODES, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
-import { createLog, createLogIdentity, LOG_SERVICE_CONTENT_BATCH_BYTES, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, LOG_SERVICE_CONTENT_BATCH_BYTES, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const fresh = () => new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheBytes: 1 })
 const limits = (overrides: Partial<ContentFetchLimits> = {}): ContentFetchLimits => ({

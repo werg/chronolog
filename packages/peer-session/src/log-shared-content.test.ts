@@ -11,15 +11,8 @@ import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { admitAs } from './datalog-authority.js'
 import { encodeLogValue } from './log-wire.js'
 import { publicNames } from './public-name.js'
-import {
-  LogService,
-  LogSession,
-  createLog,
-  createLogIdentity,
-  type DomainLogGenesis,
-  type LogPrincipalIdentity,
-  type LogServiceApi,
-} from './log-session.js'
+import { LogSession, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const PROGRAM = `export default {
   reduce(state, tx) { return { ok: true, state: (state ?? 0) + 1 }; },

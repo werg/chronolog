@@ -8,7 +8,8 @@ import { contentAt, contentFrom, contentInStore, contentWhile, type ContentHost 
 import { signHostRequest } from './datalog-authority.js'
 import { pageWithHosts, type TestHost } from './hosts.fixture.js'
 import { connectLogService, createLogServiceHandler, decodeCompactContentQuery, openLogServiceHost } from './log-service.js'
-import { createLogIdentity, LogService } from './log-session.js'
+import { createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { publicNames } from './public-name.js'
 import { knownPublic } from '../../../tools/lib/vitest-asked-names.js'
 

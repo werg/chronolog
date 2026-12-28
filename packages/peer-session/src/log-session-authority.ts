@@ -146,6 +146,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
    * takes the domain.
    */
   readonly beforeCatchUp?: (response: BootResponse) => Promise<void | { readonly installing: Promise<void> }>
+  /** Optional boot response already fetched (e.g. piggybacked on `selfAdmit`) so this call skips a duplicate `/boot` RTT. */
+  readonly preloadedBoot?: BootResponse
 }): Promise<{
   readonly response: BootResponse
   readonly unwrappedLockboxCount: number
@@ -156,7 +158,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
 
   // Who asks without a name takes the answer that a cache has for everybody
-  const has = wantAuth && options?.checkpoints !== false && Object.keys(cursors).length === 0 ? await session.standardHere() : []
+  const has = wantAuth && options?.checkpoints !== false ? await session.standardHere() : []
   const bootOnce = (): Promise<BootResponse> => {
     const reader = wantAuth ? session.readRequest() : undefined
     return session.host!.boot({
@@ -169,10 +171,13 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     })
   }
   // What came along is kept in the store and not with the answer
-  const { content, ...answer } = await session.withHostClock(bootOnce).catch(async (err: unknown) => {
-    if (!errorMessage(err).startsWith('LOG_NOT_FOUND') || !await session.beginAtHost()) throw err
-    return session.withHostClock(bootOnce)
-  })
+  const preloaded = options?.preloadedBoot
+  const { content, ...answer } = preloaded !== undefined && Object.keys(cursors).length === 0
+    ? preloaded
+    : await session.withHostClock(bootOnce).catch(async (err: unknown) => {
+        if (!errorMessage(err).startsWith('LOG_NOT_FOUND') || !await session.beginAtHost()) throw err
+        return session.withHostClock(bootOnce)
+      })
   session.begun()
   const bestCheckpoints = Object.fromEntries(Object.entries(answer.bestCheckpoints).map(([domain, cp]) => [domain, cp === null ? null : checkpointWhole(cp, answer.votes[domain] ?? [])]))
   const response: BootResponse = { ...answer, bestCheckpoints, content: [] }

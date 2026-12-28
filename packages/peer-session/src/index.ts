@@ -144,6 +144,13 @@ export {
   type LawProofCheckResult,
   type ShownRecord,
 } from './laws.js'
+export {
+  LogService,
+  SIGNAL_RING_SIZE,
+  SIGNAL_TTL_MS,
+  createLogAuthorityCache,
+  contentOfLog,
+} from './log-service-runtime.js'
 export { publicNames, type PublicName } from './public-name.js'
 export { restoreLog, type LogHistorySource } from './log-restore.js'
 export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery, type PlaceBelow } from './batch-config.js'
@@ -223,7 +230,7 @@ export type {
   EffectSinkContract,
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
-export { can, capsOf, holdersOf, holdsWithin, withinUntil } from './authority-rights.js'
+export { can, capsOf, holdersOf, holdsWithin, lacksOf, withinUntil } from './authority-rights.js'
 export { bindingProgramHash, programBytes, releaseBytes, releaseDigest } from './named-bytes.js'
 export * from './program-registry.js'
 export * from './negentropy-index.js'

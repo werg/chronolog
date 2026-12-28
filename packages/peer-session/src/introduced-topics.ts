@@ -71,16 +71,16 @@ const takesUnknown = ({ topic, has }: ReducerAsked, config: unknown): boolean =>
 }
 
 export function decide(asked: ReducerAsked): ReducerDecision {
-  const { topic, domain, author, account, position, authority, was, above } = asked, input = readInput(asked.input)
+  const { topic, author, account, rules, was, above } = asked, input = readInput(asked.input)
   if (input === null || !isTopicName(topic) || isTemplate(topic)) return { refused: 'REDUCER_MALFORMED' }
   // What the log bound by its authority changes there alone
-  if (authority.reservedTopic?.(topic, position) === true) return { refused: 'REDUCER_IS_THE_LOGS' }
-  const who = authority.introduces?.(author, account, topic, domain, position)
+  if (rules.reserved?.(topic) === true) return { refused: 'REDUCER_IS_THE_LOGS' }
+  const who = rules.introduces?.(author, account, topic)
   if (who === undefined) return { refused: 'REDUCER_UNAUTHORIZED' }
   const mine = (own: OwnTopic): boolean => who.holds && ((who.trusted && own.owner === who.owner) || own.with === who.key || own.owner === who.key)
   let kept: KeptProgram | undefined, programHash = was?.programHash
   if (input.program !== undefined) {
-    const interpreterRef = authority.interpreter?.(input.program.interpreter, domain, position) ?? null
+    const interpreterRef = rules.interpreter?.(input.program.interpreter) ?? null
     // A batch program needs all topics it may ever use bound to it, which is for the log to say
     if (interpreterRef === null || interpreterRef === BATCH_INTERPRETER_REF) return { refused: 'REDUCER_INTERPRETER' }
     if (takesUnknown(asked, input.program.config)) return { refused: 'REDUCER_TAKES_UNKNOWN' }
@@ -91,6 +91,8 @@ export function decide(asked: ReducerAsked): ReducerDecision {
   if (was === undefined) {
     if (kept === undefined || input.from !== undefined) return { refused: 'REDUCER_NOT_THERE' }
     if (asked.there) return { refused: 'TOPIC_EXISTS' }
+    // Whoever has a name has a say in all below it, and those who made something there didn't ask for that
+    if (!who.binds && asked.over) return { refused: 'REDUCER_ABOVE_OTHERS' }
     if (!who.binds && !(who.holds && who.free && (above === undefined || above.below === 'writers' || mine(above)))) return { refused: 'REDUCER_UNAUTHORIZED' }
     return {
       own: { programHash: programHash!, program: kept, owner: input.owner ?? who.owner, with: who.trusted || input.owner !== undefined ? null : who.key, revision: 0, sealed: input.sealed === true, below: input.below ?? 'owner' },

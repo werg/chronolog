@@ -26,7 +26,7 @@ function b64uToHex(b64u: string): string | null {
 export function encodeCompactContentQuery(
   logId: string | null,
   hashes: readonly string[],
-  options?: { readonly encodings?: readonly string[]; readonly closure?: boolean },
+  options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly maxBytes?: number },
 ): string {
   const params = new URLSearchParams()
   if (logId !== null) params.set('l', logId)
@@ -37,15 +37,18 @@ export function encodeCompactContentQuery(
     params.set('e', options.encodings.join(','))
   }
   if (options?.closure === true) params.set('c', '1')
+  if (options?.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes > 0) {
+    params.set('b', String(Math.floor(options.maxBytes)))
+  }
   return params.toString()
 }
 
 /** Decode compact `GET /getContent` query string into `getContent(logId, hashes, options?)` arguments. */
 export function decodeCompactContentQuery(
   url: URL,
-): [string | null, string[]] | [string | null, string[], { readonly encodings?: string[]; readonly closure?: boolean }] | null {
+): [string | null, string[]] | [string | null, string[], { readonly encodings?: string[]; readonly closure?: boolean; readonly maxBytes?: number }] | null {
   for (const key of url.searchParams.keys()) {
-    if (key !== 'l' && key !== 'h' && key !== 'e' && key !== 'c' && key !== 'protocol') return null
+    if (key !== 'l' && key !== 'h' && key !== 'e' && key !== 'c' && key !== 'b' && key !== 'protocol') return null
   }
   const logId = url.searchParams.get('l')
   if (logId !== null && (logId.length === 0 || logId.length > 256)) return null
@@ -64,10 +67,17 @@ export function decodeCompactContentQuery(
   }
   const rawE = url.searchParams.get('e')
   const rawC = url.searchParams.get('c')
+  const rawB = url.searchParams.get('b')
   if (rawC !== null && rawC !== '1' && rawC !== '0') return null
-  const options: { encodings?: string[]; closure?: boolean } = {}
+  let maxBytes: number | undefined
+  if (rawB !== null) {
+    if (!/^[1-9]\d{0,8}$/u.test(rawB)) return null
+    maxBytes = Number(rawB)
+  }
+  const options: { encodings?: string[]; closure?: boolean; maxBytes?: number } = {}
   if (rawE !== null && rawE.length > 0) options.encodings = rawE.split(',')
   if (rawC === '1') options.closure = true
+  if (maxBytes !== undefined) options.maxBytes = maxBytes
   return Object.keys(options).length > 0 ? [logId, hashes, options] : [logId, hashes]
 }
 

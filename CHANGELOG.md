@@ -8,6 +8,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: one module says who may do what** ([AUTHORITY_MODEL.md](docs/AUTHORITY_MODEL.md#5-one-module)). `rust/core/rights`, built to `@chronolog/peer-session/rights.wasm`, judges every change of a log's rights and answers every question about them. The Datalog rules
+  are gone, and a log's genesis has `rights` in place of `authorityRules`: logs of before don't open. A Worker that can't compile Wasm at run time gives the module with `installRights`, as it does the one for signatures; elsewhere it loads by itself (`preloadRights` does that ahead).
+  - What an entry costs no longer grows with the number of people in a log.
+  - Several statements in one entry are judged by what they come to together. A change that would give somebody rights through a detour is refused: taking a person out of a role above one's own, or lifting a cut that an open invitation would profit from.
+- **Breaking: a fold asks `LogRules`** instead of an `AuthorityOracle`. A row has `rules`, already bound to the entry's place, and `admit(entry, topic)` says at once with what standing its author writes there: member, guest, by joining, with an approval, as a voice in a vote. Null: not at all.
+- **A program has a say in what is written below its topic** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#what-stands-above-has-a-say)): with `config.phases`, it is asked before a write (`admit`) and after it (`settle`), can refuse it, and can tell the programs below something (`tx.above`).
+- **Breaking: nobody introduces a topic above others that are there** (`REDUCER_ABOVE_OTHERS`), but who holds `bind`.
+- A page's tab starts with 5 KB less code (gzip): that of WebRTC connections comes right after its first script, from `rtc-connections.mjs`. Who serves the package's files one by one serves that one too.
 - **Breaking: Chronolog has one proof system for processes, its own** ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md), [WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md)). It has had no outside review yet.
   Proofs by RISC Zero and SP1 are refused as unknown, and their verifiers, guests, provers and fixtures are gone. What an application changes:
   - `installReceiptVerifierModule(module, profile)` is `installProcessProofVerifier(module)` in `@chronolog/peer-session/proofs`. The file to serve is `wasm-native-checker-metered.wasm`;
@@ -44,6 +52,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   `EPOLLEXCLUSIVE`, epolls in epolls). They watch all that a job has but files. A wait costs by what has changed and not by what is watched.
 - **An ELF file starts the command `/bin/ld.so`** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#scripts)), as a script starts its interpreter. A package by that name says what becomes of Linux executables.
   Without one, starting such a file stays `NOEXEC`.
+- **`/proc` is a program's own job** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#proc)), with Linux's names and texts: each process's `status`, `cmdline`, `fd`, `exe`, `maps` and more, and `meminfo`, `cpuinfo`, `uptime`, `sys/…` of the
+  job. **Breaking:** what `/proc/<number>` had of the OS's processes is in `/sys/procs/<number>`, and `/proc/self/info.json` is `/sys/info.json`.
+- A long-running program's new descriptor gets the lowest free number, as in a one-shot run: `close(0)` and `open` give 0.
 
 ### On-log modules
 

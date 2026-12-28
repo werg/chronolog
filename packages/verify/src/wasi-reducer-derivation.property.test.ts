@@ -9,7 +9,8 @@ import {
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm, buildWasiImportCallWasm } from '../../materializer/src/wasi-process-test-fixture.js'
-import { createLog, createLogIdentity, LogService, LogSession } from '../../peer-session/src/log-session.js'
+import { createLog, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
+import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { claimsAbout } from '../../peer-session/src/entries.fixture.js'
 
 const signer = '1'.repeat(64)

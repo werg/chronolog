@@ -7,7 +7,8 @@ import { offerForJob, type KeyLimit } from './datalog-authority.js'
 import { standingOf } from './authority-standing.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const TEAM = 'ab'.repeat(32), ANN = 'acct:ann', BEN = 'acct:ben'
 const NOTES = `export default {

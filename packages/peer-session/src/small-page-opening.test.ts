@@ -6,7 +6,8 @@ import { expect, it } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { encodeLogValue } from './log-wire.js'
-import { admitPrincipal, createLog, createLogIdentity, groupEpoch, LogService, LogSession, type LogServiceApi } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, groupEpoch, LogSession, type LogServiceApi } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const SLACK = 1_000, LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 

@@ -12,7 +12,8 @@ import * as Decides from '../packages/peer-session/src/authority-decides.js'
 import { LogApplicationSession } from '../packages/peer-session/src/log-application.js'
 import { authorityGenesisOf } from '../packages/peer-session/src/log-session-genesis.js'
 import { notaryPolicy } from '../packages/peer-session/src/log-anchors.js'
-import { createLog, createLogIdentity, LogService } from '../packages/peer-session/src/log-session.js'
+import { createLog, createLogIdentity } from '../packages/peer-session/src/log-session.js'
+import { LogService } from '../packages/peer-session/src/log-service-runtime.js'
 import { shownCheck } from '../packages/peer-session/src/shown-check.js'
 
 const LIST = `export default { reduce(state, tx) { return { ok: true, state: [...(state || []), tx.payload] } }, query(state) { return state } }`

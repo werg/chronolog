@@ -10,7 +10,7 @@
 //! through [`Spawner`], exactly as the runtime runs it.
 //!
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
-//! different program): `/proc` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
+//! different program): `/proc`, `/sys/procs` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
 //! safe integers.
 
 use crate::content::{Content, Hash};

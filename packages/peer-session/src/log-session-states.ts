@@ -31,8 +31,8 @@ export interface ContentAccess {
   bindings(): readonly BindRegister[]
   /** The states of the public domains, by topic. */
   openStates(): Iterable<ReadonlyMap<string, unknown>>
-  /** Fetches nodes into `cas` that are called so in the clear, such as sealed copies: with `links` also all that they link. */
-  fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<unknown>
+  /** Fetches nodes into `cas` that are called so in the clear, such as sealed copies: with `links` also all that they link (optionally capped to one bounded `maxBytes` closure RTT). */
+  fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean, maxBytes?: number): Promise<unknown>
 }
 
 export interface DomainStatesAccess extends ContentAccess {
@@ -316,8 +316,8 @@ export class DomainStates {
   async sealContent(domain: string, key: StateKey, hashes: readonly string[], most = Infinity): Promise<Copies | null> { return (await this.content()).seal(domain, key, hashes, most) }
   async openClaimed(...asked: Parameters<PrivateContent['openClaimed']>): Promise<void> { return (await this.content()).openClaimed(...asked) }
   /** Opens into `cas` what of `hashes` lies sealed, with `links` also all that is below. The answer is what lies in the clear (`PrivateContent.open`). */
-  async openInto(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<readonly string[]> {
-    return this.privateDomains().length === 0 ? hashes : (await this.content()).open(cas, hashes, links)
+  async openInto(cas: ContentAddressedStore, hashes: readonly string[], links: boolean, maxBytes?: number): Promise<readonly string[]> {
+    return this.privateDomains().length === 0 ? hashes : (await this.content()).open(cas, hashes, links, maxBytes)
   }
 
   /** Those of `hashes` that the service may be asked for (`PrivateContent.askable`). In a log without private domains all are. */

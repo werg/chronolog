@@ -45,7 +45,7 @@ import {
   startMinute,
 } from '@chronolog/authority'
 import type { GivenEntry } from './log-session-types.js'
-import { type AuthorityOracle, SOURCE_TOPICS, encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits, type WholeKey, copyBySealing, type EntrySealing } from '@chronolog/kernel'
+import { type Introducing, SOURCE_TOPICS, encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits, type WholeKey, copyBySealing, type EntrySealing } from '@chronolog/kernel'
 import type { LogHost } from './log-hosts.js'
 import {
   finalityFrom,
@@ -507,8 +507,8 @@ function visitorState(regs: AuthorityRegisters, state: AuthorityState, device: s
   return joinWaits(regs, signedIn, device, at) ? waitingState(state, device, account) : signedIn
 }
 
-/** What somebody may do with reducers that aren't the log's own (`AuthorityOracle.introduces`). */
-export function introducing(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string, account: string | null, topic: string, domain: string, at: number): ReturnType<NonNullable<AuthorityOracle['introduces']>> {
+/** What somebody may do with reducers that aren't the log's own (`LogRules.introduces`). */
+export function introducing(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string, account: string | null, topic: string, domain: string, at: number): Introducing {
   const joined = authorityStateOf(genesis, regs), key = deviceSubjectOf(principalHex), member = isJoined(regs, principalHex)
   const state = member ? joined : visitorState(regs, joined, key, account, at), target = topicTarget(topic)
   const person = member ? actsAs(joined, key) : account === null ? key : accountSubject(account)

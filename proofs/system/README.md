@@ -34,7 +34,7 @@ its answer, as for `log_query`, and an answer names its content by hash, so the 
 
 Refused by name:
 
-- `/proc`, but for its own `stat`, and content by `/sys/cas/<hash>` that the run was not told of.
+- `/proc`, `/sys/procs` and `/sys/info.json`, and content by `/sys/cas/<hash>` that the run was not told of.
 - A change of what may be written there: `/src` with the right to its topic, and the `exec` and `ctl` files. Commands go through `/dev/chronolog` or `topic_write`. Without the right it is the runtime's error.
 - A source directory that is sealed or has another form than a push gives it, and a source topic that answers with an error.
 - A run whose fuel ends while a source directory is read. The runtime pays for it on the way, the core after the call.

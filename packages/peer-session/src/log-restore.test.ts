@@ -10,24 +10,8 @@ import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogStoreKeys } from './log-session-storage.js'
 import { LOG_STORAGE_SCHEMA_SQL, connectLogService, createLogServiceHandler, createSqlLogStorage, openLogServiceHost } from './log-service.js'
-import {
-  LOG_SERVICE_METHODS,
-  LogService,
-  LogSession,
-  admitPrincipal,
-  createLog,
-  createLogIdentity,
-  generateEpochKey,
-  groupEpoch,
-  rotateGroupEpoch,
-  sealGroupLockbox,
-  type DomainLogGenesis,
-  type LogPrincipalIdentity,
-  type LogServiceApi,
-  type CopyPage,
-  type CopyStep,
-  type StoredLogEntry,
-} from './log-session.js'
+import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, rotateGroupEpoch, sealGroupLockbox, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi, type CopyPage, type CopyStep, type StoredLogEntry } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { domainsOf } from './domain-records.js'
 import { restoreLog } from './log-restore.js'
 import { follows, votesBy } from './votes.fixture.js'

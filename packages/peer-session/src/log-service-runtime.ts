@@ -1839,8 +1839,9 @@ export class LogService {
    * The whole keys that an answer brings along, each once: of who signed the rows of `parts` and the roots `shown`. `after`: the asker's cursor for a part. They
    * have everything stored up to there, and with it the keys that came first with that.
    */
-  async #keysBesides(log: HostLogState, parts: readonly { readonly after: string | undefined; readonly rows: readonly StoredLogEntry[] }[], shown: readonly ShownEntry[] = []): Promise<WholeKey[]> {
+  async #keysBesides(log: HostLogState, parts: readonly { readonly after: string | undefined; readonly rows: readonly StoredLogEntry[] }[], shown: readonly ShownEntry[] = [], extra: readonly PrincipalId[] = []): Promise<WholeKey[]> {
     const wanted = new Map<PrincipalId, string>(shown.map(({ head }) => [bytesToHex(head.by) as PrincipalId, '']))
+    for (const id of extra) wanted.set(id, '')
     for (const { after, rows } of parts) {
       const upTo = readUpTo(log, after)
       for (const by of entrySigners(rows.flatMap(({ entry }) => entry ?? []))) {
@@ -2217,13 +2218,16 @@ export class LogService {
    * `@signed-in`, its org groups), never from the device. Dated by a clock that is behind, it is refused (`FACT_STALE`) and made again.
    * The answer has what it opens the log with: `genesis`. While it does not read the log that is null, and `standing` says how it stands.
    */
-  selfAdmit(logId: string, given: SubmittedEntry): Promise<SelfAdmitted | SubmitRefusal> {
-    return this.#run(async () => {
-      const res = await this.#submitAuthorityEntry(logId, given, true)
-      if (!res.ok) return res
+  async selfAdmit(logId: string, given: SubmittedEntry, boot?: BootRequest): Promise<SelfAdmitted | SubmitRefusal> {
+    const res = await this.#run(async () => {
+      const admitted = await this.#submitAuthorityEntry(logId, given, true)
+      if (!admitted.ok) return admitted
       const log = await this.#getLog(logId), by = bytesToHex(decodeEntry(given.entry).head.by) as PrincipalId
-      return { ok: true, entry: res.entry, lockboxes: await this.#lockboxesFor(log, by), ...(this.#reads(log, by) ? { genesis: log.genesis, standing: null } : { genesis: null, standing: this.#standingOf(log, by) }) }
+      return { ok: true as const, entry: admitted.entry, lockboxes: await this.#lockboxesFor(log, by), ...(this.#reads(log, by) ? { genesis: log.genesis, standing: null } : { genesis: null, standing: this.#standingOf(log, by) }) }
     })
+    if (!res.ok || res.genesis === null || boot === undefined || boot.logId !== logId) return res
+    const booted = await this.boot(boot).catch(() => undefined)
+    return booted === undefined ? res : { ...res, boot: booted }
   }
 
   /**
@@ -2307,9 +2311,32 @@ export class LogService {
       const roots = [...(request.pictures === true ? offered.flatMap(({ picture }) => picture === undefined ? [] : [contentRootOf(picture)]) : []), ...offered.flatMap(({ bundle }) => bundle?.roots ?? [])]
       // Who comes back has the programs from when it was here
       const has = new Set(Array.isArray(request.has) ? request.has : []), parts = domainResults.flatMap(({ best, known, back }) => (known === undefined && best?.bundle !== undefined ? [...best.bundle.first ?? [], ...back ? [] : best.bundle.programs ?? []] : [])).filter(hash => !has.has(hash))
+      // On a cold boot of an uncheckpointed domain with entries (e.g. a fresh small page before its
+      // first checkpoint), bring its active bound public reducer modules along in the boot answer so
+      // the new device does not pay an extra serial `getContent` round trip before it can fold.
+      // Skip lazy OS/source/system topics (`source`, `vfs`, `procs`, `$*`) that don't fold on open.
+      const coldDomains = new Set(domainResults.filter(({ best, known, back, page }) => known === undefined && !back && best === null && page.entries.length > 0).map(({ domain }) => domain))
+      const coldPrograms: string[] = []
+      if (coldDomains.size > 0) {
+        const seen = new Set<string>([...has, ...parts])
+        const addRef = (ref: string | undefined): void => {
+          if (typeof ref !== 'string' || !ref.startsWith('cas:sha256-')) return
+          try {
+            const hash = parseCasRef(ref)
+            if (!seen.has(hash)) { seen.add(hash); coldPrograms.push(hash) }
+          } catch { /* ignore malformed ref */ }
+        }
+        for (const [topic, binding] of log.authority.bindings.entries()) {
+          if (!coldDomains.has(binding.domain)) continue
+          if (topic === 'source' || topic === 'vfs' || topic === 'procs' || topic.startsWith('$')) continue
+          addRef(binding.module)
+          for (const ref of Object.values(binding.imports)) addRef(ref)
+        }
+      }
       // Without it the device asks for the same, one round later
-      const give = async (hashes: readonly string[], closure: boolean) => (hashes.length === 0 ? [] : (await this.#contentOf(logId, hashes, { encodings: ['deflate-raw'], closure }).catch(() => ({ nodes: [] }))).nodes)
-      const content = (await Promise.all([give(roots, true), give([...new Set(parts)], false)])).flat()
+      const give = async (hashes: readonly string[], closure: boolean, maxBytes?: number) =>
+        (hashes.length === 0 ? [] : (await this.#contentOf(logId, hashes, { encodings: ['deflate-raw'], closure, ...(maxBytes !== undefined ? { maxBytes } : {}) }).catch(() => ({ nodes: [] }))).nodes)
+      const content = (await Promise.all([give(roots, true), give([...new Set(parts)], false), give(coldPrograms, true, 262_144)])).flat()
       const signed: Record<string, readonly StoredLogEntry[]> = {}
       const told = new Map(domainResults.flatMap(({ domain, known, voted }) => (known === undefined ? [[domain, votesTogether(voted.entries)] as const] : []))), ofAuthority = told.get(AUTHORITY_DOMAIN)
       // A vote that one on the authority is signed for comes with that one, also where the authority starts later
@@ -2330,8 +2357,22 @@ export class LogService {
           firstPages[domain] = { entries: page.entries.length, votes: voted.entries.length, more: page.more || voted.more, ...sinceOf(log, domain) }
         }
       }
-      // Who goes on from a cursor has the keys that came first before it. Those of the roots go to who starts from one
-      const keys = await this.#keysBesides(log, domainResults.map(({ domain, known, page }) => ({ after: known, rows: [...page.entries, ...signed[domain] ?? []] })), offered.flatMap(cp => cp.votes))
+      // Who goes on from a cursor has the keys that came first before it. Those of the roots go to who starts from one.
+      // On a cold boot, also include bare vote signers and (for small device sets) active device/notary keys so the
+      // client does not pay a serial `POST /keys` round trip right after boot for keys behind a checkpoint or sealed entry.
+      const coldBoot = Object.keys(request.cursors ?? {}).length === 0
+      const coldExtraKeys: PrincipalId[] = coldBoot
+        ? [
+            this.identity.id,
+            ...(log.authority.devices.size <= 16 ? [...log.authority.devices.keys()].filter(id => id !== principalHex) : []),
+          ]
+        : []
+      const keys = await this.#keysBesides(
+        log,
+        domainResults.map(({ domain, known, page }) => ({ after: known, rows: [...page.entries, ...(votes[domain] ?? signed[domain] ?? [])] })),
+        offered.flatMap(cp => cp.votes),
+        coldExtraKeys,
+      )
       const startless = request.checkpoints === false ? [] : domainResults.flatMap(({ domain, best }) => (best === null && log.since[domain] !== undefined ? [domain] : []))
       return {
         authenticated, principalHex, genesis: log.genesis, keys,
@@ -4654,7 +4695,7 @@ export class LogService {
   getContent(
     logId: string | null,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly signal?: AbortSignal },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly maxBytes?: number; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     return this.#contentOf(logId, hashes, options)
   }
@@ -4662,7 +4703,7 @@ export class LogService {
   #contentOf(
     logId: string | null,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly signal?: AbortSignal },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly maxBytes?: number; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     options?.signal?.throwIfAborted()
     return (async () => {
@@ -4782,10 +4823,13 @@ export class LogService {
       // round trip would cost). A read the answer never reaches (past its budget) is dropped, its
       // failure too.
       const reads = new Map<string, Promise<Got>>()
+      const budgetBytes = options?.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+        ? Math.min(LOG_SERVICE_CONTENT_BATCH_BYTES, Math.floor(options.maxBytes))
+        : LOG_SERVICE_CONTENT_BATCH_BYTES
       const readAhead = (upcoming: readonly string[], from: number) => {
         if (reads.has(upcoming[from]!)) return
         const left = nodes.length < LOG_SERVICE_CONTENT_READ_AHEAD ? LOG_SERVICE_CONTENT_READ_AHEAD
-          : Math.ceil(Math.min((LOG_SERVICE_CONTENT_BATCH_BYTES - bytes) / bytes, (LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES - plainBytes) / plainBytes) * nodes.length * 3 / 2)
+          : Math.ceil(Math.min((budgetBytes - bytes) / bytes, (LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES - plainBytes) / plainBytes) * nodes.length * 3 / 2)
         const size = Math.min(LOG_SERVICE_CONTENT_READ_AHEAD_MAX, Math.max(LOG_SERVICE_CONTENT_READ_AHEAD, left))
         const batch: string[] = []
         for (let at = from; at < upcoming.length && batch.length < size; at++) {
@@ -4800,7 +4844,7 @@ export class LogService {
         const got = await reads.get(hash)!
         options?.signal?.throwIfAborted()
         if (got === null) return 'absent'
-        if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
+        if (nodes.length > 0 && (bytes + got.body.byteLength > budgetBytes ||
           plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
         // The transport may mutate or transfer the returned buffer.
         nodes.push({ hash, encoded: new Uint8Array(got.body), partition: 'public', ...(options?.links === true ? { links: got.links } : {}) })

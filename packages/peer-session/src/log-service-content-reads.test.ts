@@ -3,7 +3,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { contentInStore } from './content-host.js'
 import { LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_READ_AHEAD } from './log-session-wire-limits.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** Bytes that do not compress: stored plain, as a host's shared image keeps every node. */
 function noise(seed: number, length: number): Uint8Array {

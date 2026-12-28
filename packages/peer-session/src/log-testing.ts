@@ -6,7 +6,6 @@ import {
   createLogIdentity,
   generateEpochKey,
   groupEpoch,
-  LogService,
   LogSession,
   sealGroupLockbox,
   type CreateDomainLogOptions,
@@ -15,6 +14,7 @@ import {
   type LogPrincipalIdentity,
   type LogServiceApi,
 } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** Two ends of an in-memory lane, for a `PeerFactLink` on each: what a data channel between two peers carries, in one process. */
 export { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
