@@ -1,7 +1,7 @@
 //! Closes a run that is proved as WebAssembly: this module begins where the program ended, in a memory of its own, and says the run's name (docs/RUN_STATEMENT.md).
 //!
 //! What it finds is what the machine kept of the run: arguments, input, both outputs, exit code, fuel, pages, and how it ended. What the prover adds (salt, limits, environment, place) only goes into the name: the
-//! program can't have seen it. A run with grants, effects or anything read besides its input has no proof here, so those fields are empty.
+//! program can't have seen it. A run with grants, commands, writes or anything read besides its input has no proof here, so those fields are empty.
 
 use chronolog_run_statement::{End, FIELDS, Field, PROCESS_RULES, fuel, head, key, names, outcome};
 use chronolog_wasm_lower::program::{Ended, HEADER, LINE, OPEN, Space};
@@ -41,6 +41,53 @@ fn args(salt: &Digest) -> Digest {
         }
         must(begin == len && begins.next().is_none());
     })
+}
+
+/// The run's effects: which of its streams the output names by reference, and it has no others here. As the runtime does it (`executeWasiProcV3`): what is no text, and of an output whose canonical JSON is past
+/// 64 KiB, first standard output and then the error output.
+fn by_reference(stdout: u64, stderr: u64, code: i32, instructions: u64) -> &'static [u8] {
+    let streams = [(Space::Stdout, stdout), (Space::Stderr, stderr)].map(|(space, n)| if n == 0 { Vec::new() } else { bytes(space, 0, n) });
+    let text = streams.each_ref().map(|s| core::str::from_utf8(s).ok());
+    let mut named = [false; 2];
+    let fits = |named: [bool; 2]| {
+        let long: usize = (0..2).filter(|&i| !named[i]).map(|i| streams[i].len()).sum();
+        // A byte takes at most six in JSON, and the rest of the output far less than 1,024: so most need not be counted
+        if long <= (65_536 - 1024) / 6 {
+            return true;
+        }
+        // Nor do those whose text alone is past the limit have to be
+        if (0..2).filter(|&i| !named[i] && text[i].is_some()).map(|i| streams[i].len()).sum::<usize>() > 65_536 {
+            return false;
+        }
+        const REST: &str = r#"{"commands":[],"exitCode":,"stderr":"","stdout":"","usage":{"bytesHashed":0,"casBytes":0,"jsTicks":0,"pageReads":0,"pageWrites":0,"sigVerifies":0,"sqlSteps":0,"wasmOps":},"writes":{}}"#;
+        // Of a stream by reference: a second field with the blob's name
+        const NAMED: usize = r#","stdoutRef":"cas:sha256-""#.len() + 64;
+        let digits = |n: u64| n.checked_ilog10().map_or(1, |d| d as usize + 1);
+        let mut length = REST.len() + usize::from(code < 0) + digits(code.unsigned_abs().into()) + digits(instructions);
+        for i in 0..2 {
+            length += if named[i] { NAMED } else { text[i].map_or(0, json_length) };
+        }
+        length <= 65_536
+    };
+    for i in 0..2 {
+        named[i] = !streams[i].is_empty() && (text[i].is_none() || !fits(named));
+    }
+    match named {
+        [false, false] => b"",
+        [true, false] => br#"{"byReference":["stdout"]}"#,
+        [false, true] => br#"{"byReference":["stderr"]}"#,
+        [true, true] => br#"{"byReference":["stdout","stderr"]}"#,
+    }
+}
+/// The bytes of a text within a string of canonical JSON.
+fn json_length(text: &str) -> usize {
+    text.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | 8 | b'\t' | b'\n' | 12 | b'\r' => 2,
+            0..0x20 => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
 #[unsafe(no_mangle)]
@@ -109,7 +156,8 @@ pub extern "C" fn _start() {
         Field::Stdout => from(field, Space::Stdout, 0, short(stdout)),
         Field::Stderr => from(field, Space::Stderr, 0, short(stderr)),
         Field::Fuel => own(field, &fuel(took, instructions)),
-        Field::Grants | Field::Effects | Field::Reads | Field::State | Field::Given => {
+        Field::Effects => own(field, by_reference(stdout, stderr, code as u32 as i32, instructions)),
+        Field::Grants | Field::Reads | Field::State | Field::Given => {
             own(field, &[])
         }
     });
