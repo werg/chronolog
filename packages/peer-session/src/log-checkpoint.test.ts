@@ -1091,6 +1091,52 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     for (const s of [m, m2, app]) await s.close()
   }, 120_000)
 
+  it('a private domain: a key that comes while the bundle is being read does not make a new member replay from the genesis', async context => {
+    const { host, now, settlement, settle } = anchoringService()
+    const owner = createLogIdentity(), member = createLogIdentity()
+    const groupId = 'a1'.repeat(32), key = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: owner, finality: settlement,
+      settings: { '/': { readers: { group: groupId } } },
+      initialGroups: [groupEpoch(groupId, key)],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
+    expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
+    const open = async (identity: LogPrincipalIdentity, publishEvery = 0) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery } })
+      context.onTestFinished(() => app.close())
+      return app
+    }
+    const app = await open(owner, 10)
+    app.session.setGroupKey(groupId, key)
+    await app.caughtUp()
+    await app.admitMember({ principalHex: member.id, role: 'reader' })
+    for (let i = 0; i < 25; i++) await app.write('counter', 'inc', { i })
+    await settle(app)
+    const bundle = (await host.getLatestCheckpoint(genesis.logId, '/', app.session.reader('/')))!.bundle!.refs[0]
+
+    // The member holds no key yet: nothing is sealed to it. The key comes while its first read is under way
+    const device = await open(member)
+    const get = device.content.get.bind(device.content)
+    let reads = 0
+    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => {
+      if (JSON.stringify(args[0]) !== JSON.stringify(bundle) || reads++ > 0) return get(...args)
+      try { return await get(...args) } finally { device.session.setGroupKey(groupId, key) }
+    })
+    resetPerfCounters()
+    await device.caughtUp()
+    await settle(device)
+    expect(reads).toBeGreaterThan(0)
+    expect(perfCounters()['session.checkpoint.replayFromGenesis'] ?? 0).toBe(0)
+    expect(device.session.checkpointBaseOf('/')).toBeDefined()
+    expect((await device.query<{ n: number }>('counter', null)).n).toBe(25)
+    expect(reduces()).toBeLessThan(10)
+    expect([...device.checkpointNotes]).toEqual([])
+  }, 120_000)
+
   it('a private domain: open content that its state names is not sealed again; content the host lost is refused by name', async context => {
     const { host, now, settlement, settle } = anchoringService()
     const owner = createLogIdentity()

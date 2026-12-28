@@ -6708,8 +6708,9 @@ export class LogApplicationSession {
   async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>, release?: Set<string>): Promise<void> {
     if (this.#checkpointTrust === 'none') return
     this.#readingCheckpoints += 1
+    let sealed: ReadonlyMap<string, BootCheckpoint> = new Map()
     try {
-      await this.#startFromCheckpointsNow(response, rebase)
+      sealed = await this.#startFromCheckpointsNow(response, rebase)
     } finally {
       this.#readingCheckpoints -= 1
       // Tried with the domain readable (installed, refused or none offered): the domain reads on
@@ -6717,6 +6718,9 @@ export class LogApplicationSession {
       // unless it votes on it: then it starts from no state, and takes the sealed entries.
       for (const spec of this.session.peerDomains()) {
         if (!this.#takes(spec.domain) || !this.session.heldForCheckpoint(spec.domain)) continue
+        // Its key came only after the bundle had been read without it: held for the next round, which opens it
+        const unread = sealed.get(spec.domain)
+        if (unread !== undefined && this.#opens(unread)) continue
         // Released with no checkpoint under it: the domain replays from its genesis
         if (this.session.checkpointBaseOf(spec.domain) === undefined) perfCount('session.checkpoint.replayFromGenesis')
         if (release !== undefined) { release.add(spec.domain); continue }
@@ -6756,12 +6760,20 @@ export class LogApplicationSession {
     return { kept: res.kept, refused: [...refused, ...res.refused] }
   }
 
-  async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
+  /** Whether this device holds what opens `checkpoint`'s bundle: the key of each sealed part's epoch. */
+  #opens(checkpoint: BootCheckpoint): boolean {
+    return (checkpoint.bundle?.refs ?? []).every(ref => !isPrivateContentReference(ref) || ref.group === undefined || this.session.getGroupKey(ref.group, ref.epoch)?.epoch === ref.epoch)
+  }
+
+  /** Returns the checkpoints it could not read and had no key for when it began to. */
+  async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<ReadonlyMap<string, BootCheckpoint>> {
+    const sealed = new Map<string, BootCheckpoint>()
     const results = await Promise.all(Object.entries(response.bestCheckpoints).map(async ([domain, cp]) => {
       if (cp === null || cp.bundle === undefined) return
       // A held domain starts from it though it holds what this device wrote while it waited
       if (rebase !== undefined ? !rebase.has(domain) : ((this.session.holdsFacts(domain) && !this.session.heldForCheckpoint(domain)) || this.session.checkpointBaseOf(domain) !== undefined)) return
       if (rebase !== undefined && cp.throughMs <= (this.session.checkpointBaseOf(domain)?.throughMs ?? -1)) return
+      const opened = this.#opens(cp)
       try {
         const bundle = await perfTimeAsync('session.checkpoint.read', () => this.#readBundle(cp, false))
         if (bundle === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
@@ -6771,6 +6783,7 @@ export class LogApplicationSession {
         // Why a checkpoint went unread, for diagnostics (its domain replays once released)
         perfCount(`session.checkpoint.unreadable:${err instanceof Error ? err.message.split(':')[0] : 'error'}`)
         this.#noteRetryAfter(err)
+        if (!opened) sealed.set(domain, cp)
         return { domain, error: err instanceof Error ? err.message : String(err) }
       }
     }))
@@ -6783,8 +6796,8 @@ export class LogApplicationSession {
       const { domain, throughMs } = result.checkpoint
       if (rebase === undefined || domain === AUTHORITY_DOMAIN || await this.session.settleOwnWrites(domain, throughMs)) candidates.push(result)
     }
-    if (candidates.length === 0) return
-    await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase === undefined ? undefined : { rebase, response }))
+    if (candidates.length > 0) await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase === undefined ? undefined : { rebase, response }))
+    return sealed
   }
 
   /**
