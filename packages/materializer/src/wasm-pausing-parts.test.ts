@@ -65,3 +65,22 @@ describe('a program emitted in parts', () => {
     expect(parts).toBeGreaterThan(0)
   }, 60_000)
 })
+
+describe('a large program', () => {
+  /** The same program with a custom section of `more` bytes, which changes nothing that it does. */
+  const padded = (bytes: Uint8Array, more: number): Uint8Array => {
+    const leb = (n: number): number[] => n < 128 ? [n] : [n & 127 | 128, ...leb(n >>> 7)]
+    const head = [0, ...leb(more + 2), 1, 0x78], out = new Uint8Array(bytes.byteLength + head.length + more)
+    out.set(bytes)
+    out.set(head, bytes.byteLength)
+    return out
+  }
+
+  it('answers as a small one does, however large it is', () => {
+    const small = large(3), program = compilePausing(padded(small, 17 << 20), OPTIONS), like = compilePausing(small, OPTIONS)
+    expect(program.framesOf(1).type).toBe(like.framesOf(1).type)
+    expect(program.resumeModule().callees).toEqual(like.resumeModule().callees)
+    // Another program is asked about in between
+    expect(compilePausing(small, OPTIONS).framesOf(2).type).toBe(program.framesOf(2).type)
+  }, 60_000)
+})

@@ -125,7 +125,7 @@ const isPerson = (subject: string): boolean => ['account', 'device'].includes(su
 /** A quorum in canonical form (lists sorted and distinct), or null when malformed. */
 export function parseQuorum(raw: unknown): QuorumConfig | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const { gated: words = ['govern'], approvers: by, noticeMs, votes, fallback: names, signers, ...rule } = raw as Record<string, unknown>
+  const { gated: words = ['govern'], approvers: by, noticeMs, votes, fallback: names, signers, renewOwnKeyrings: renews, ...rule } = raw as Record<string, unknown>
   const approvers = typeof by === 'string' ? by : sortedStrings(by, x => subjectKind(x) !== null && !isUnboundedSubject(x))
   if (approvers === null || approvers.length === 0) return null
   if (typeof approvers === 'string' && approvers !== 'signers' && (approvers.startsWith('holders:') ? capabilityProblem(approvers.slice(8)) !== null : subjectKind(approvers) === null)) return null
@@ -141,9 +141,11 @@ export function parseQuorum(raw: unknown): QuorumConfig | null {
   if (votes !== undefined && (typeof votes !== 'string' || votes.length === 0 || votes.length > 128 || approvers === 'signers' || noticeMs === undefined || fallback === undefined)) return null
   const steps = signers === undefined ? undefined : readSignerRule(signers)
   if (steps === null || (steps !== undefined && approvers === 'signers')) return null
+  // Where changes wait, none of them is one person's to make at once
+  if (renews !== undefined && (renews !== true || noticeMs !== undefined)) return null
   return {
     gated, approvers, ...rules, ...(noticeMs !== undefined ? { noticeMs: noticeMs } : {}), ...(votes !== undefined ? { votes: votes } : {}),
-    ...(fallback !== undefined ? { fallback } : {}), ...(steps !== undefined ? { signers: steps } : {}),
+    ...(fallback !== undefined ? { fallback } : {}), ...(steps !== undefined ? { signers: steps } : {}), ...(renews === true ? { renewOwnKeyrings: renews } : {}),
   }
 }
 /** The longest notice of a change. */

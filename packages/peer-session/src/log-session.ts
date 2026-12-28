@@ -5822,9 +5822,13 @@ export class LogSession {
       const { boxes: __, ...left } = mine ?? {}
       return { ...kept, ...(mine === undefined ? {} : { mine: { ...left, given: true } }) }
     })
-    for (const chunk of rest) await this.#storeLockboxChunk(chunk)
-    if (rest.length === 0) await this.#pullAfterAuthorityWrite(after, answer)
-    else await this.#pullAuthority()
+    // Whoever the change puts out (a keyring that put another in its own place) is taken, and reads and stores no more: what didn't fit follows from
+    // whoever else holds it
+    try {
+      for (const chunk of rest) await this.#storeLockboxChunk(chunk)
+      if (rest.length === 0) await this.#pullAfterAuthorityWrite(after, answer)
+      else await this.#pullAuthority()
+    } catch (err) { if (!/REQUEST_UNAUTHORIZED:read$/u.test(errorMessage(err))) throw err }
     this.#settleChanges()
     this.#tellSent(row.id, true)
     return answer
