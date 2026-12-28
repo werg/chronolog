@@ -23,7 +23,7 @@ import { getOwn } from '../../../../canonical/src/own-key.ts';
  *   at. A resize, a step, or any other process's write moves nothing it names.
  * - A step, non-HTTP delivery, signal or resize may name `expectedProcess` (the addressed PID's
  *   stateRoot and incarnation). Check it after permissions, before forwarding or stepping. A step's
- *   `fence` must hold as well.
+ *   `fence` (`incarnation`, `consumedStepId` and `checkpoint`, the checkpoint's bare hash) must hold as well.
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
  *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
@@ -328,10 +328,12 @@ function checkExpectedProcess(proc, expected) {
   return null;
 }
 
+// `checkpoint` is the checkpoint's bare hash. A `cas:` reference in a command is content that the
+// command brings along: each step would send the whole memory that the step before it changed.
 function matchesFence(proc, fence) {
   return proc.pendingContinuation && fence && typeof fence === 'object' &&
     fence.incarnation === proc.incarnation &&
-    fence.expectedCheckpointRoot === proc.checkpointRoot &&
+    typeof fence.checkpoint === 'string' && `cas:sha256-${fence.checkpoint}` === proc.checkpointRoot &&
     fence.consumedStepId === proc.pendingContinuation.stepId &&
     !Object.hasOwn(proc.consumedSteps, fence.consumedStepId);
 }
