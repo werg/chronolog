@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.14.0] - 2026-12-28
+
+### Outer shell
+
 - **Converting a large program into its pausable form is no longer quadratic in its functions.** Each function built a table of all of them: of Bun's 210,000 functions, 27 s natively and about 39 s in the runtime's
   main thread, now 4.4 s natively, with the same bytes.
 - **Proofs of a recorded job's steps can be made** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)): `chronolog-wasm-native-prover slices` and `proveJobSlicesWith` prove each step and fold the chain into one proof, and a second device goes on from a proved state. A job that reads files of its packages is proved with what `jobContent()` recorded while it ran.
