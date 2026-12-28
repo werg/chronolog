@@ -1,10 +1,10 @@
 /** What a session does with batch programs on request (docs/BATCH_PROGRAMS.md). It is loaded with the first such call: a page whose log has no batch program loads none of it. */
 import { TopicState, TopicTree, type DomainFoldEngine, type TreeState } from '@chronolog/kernel'
 import { equalBytes, templateOf } from '@chronolog/canonical'
-import type { BatchChanges } from '@chronolog/materializer/batch-program'
+import type { BatchHeld } from '@chronolog/materializer/batch-program'
 import type { Path } from '@chronolog/state-tree'
 import type { BatchBinding } from './batch-binding.js'
-import { isBatch, type BatchQuery, type PlaceBelow } from './batch-config.js'
+import { isBatch, type BatchQuery, type TakeChanges } from './batch-config.js'
 import { earlierBindings, type AuthorityAssertion, type BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import type { StateRef } from './domain-tree.js'
@@ -43,8 +43,10 @@ const treesIn = (states: ReadonlyMap<string, unknown>): ((topic: string) => Topi
 export class BatchCalls {
   constructor(readonly access: BatchCallsAccess) {}
 
-  /** What `program` answers to the states of a snapshot. */
-  ask(program: BatchBinding, input: BatchQuery, states: ReadonlyMap<string, unknown>): Promise<Uint8Array> { return program.ask(input, treesIn(states)) }
+  /** What `program` answers to the states of a snapshot, routing to a sub-program when `topic` names one. */
+  ask(program: BatchBinding, input: BatchQuery, states: ReadonlyMap<string, unknown>, topic?: string, atMs?: number): Promise<Uint8Array> {
+    return program.ask(input, treesIn(states), topic, atMs)
+  }
 
   async boundOf(domain: string, topic: string, payload: Uint8Array): Promise<BatchPayloadBound | null> {
     const { program } = await this.#at(domain, topic)
@@ -64,18 +66,30 @@ export class BatchCalls {
     return [...engine.topicStates().keys()].filter(topic => topic.startsWith(prefix) && (topic === template || templateOf(topic, domain) === template)).sort()
   }
 
-  async changes(domain: string, topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: (topic: string, part: BatchChanges) => void, at?: PlaceBelow): Promise<void> {
+  async changes(domain: string, topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: TakeChanges, below: boolean, atMs: number): Promise<void> {
     const now = await this.#states(domain, to), then = from === null ? null : await this.#states(domain, from), program = now.programOf(topic)
     if (!isBatch(program)) throw new Error(`SESSION_TOPIC_NOT_BATCH:${topic}`)
     const before = then?.programOf(topic)
     if (before === undefined ? then?.bound(topic) === true : !isBatch(before) || before.binding.module !== program.binding.module) throw new Error('BATCH_CHANGES_OTHER_PROGRAM')
     const was = then === null || before === undefined ? new TopicState() : then.states, own = program.binding.topics, stateOf = treesIn(now.states)
+    const place = await program.resolvePlace(topic, stateOf, atMs)
+    if (place !== undefined && isBatch(before)) {
+      const prevHeld = await before.held(place, treesIn(was))
+      const curHeld = await program.held(place, stateOf)
+      if (prevHeld !== null && curHeld !== null && prevHeld.program !== curHeld.program) throw new Error('BATCH_CHANGES_OTHER_PROGRAM')
+    }
     for (const changed of [...now.states.changedSince(was)].sort()) {
       if (!own.includes(changed) && !own.includes(templateOf(changed, domain) ?? '')) continue
-      if (!await program.owns(changed, at, stateOf)) continue
+      const isOwn = await program.owns(changed, place, stateOf), at = isOwn ? place : below ? await program.resolvePlace(changed, stateOf, atMs) : undefined
+      if (!isOwn && (at === undefined || place !== undefined && !at.topic.startsWith(`${place.topic}/`))) continue
       const [a, b] = [was, now.states].map(states => treesIn(states)(changed)?.state ?? null) as [TreeState | null, TreeState | null]
       if (a === b || a !== null && b !== null && equalBytes(a.root, b.root)) continue
-      for (const part of await program.changes(name, changed, a, b, at, stateOf)) take(changed, part)
+      if (isOwn) { for (const part of await program.changes(name, changed, a, b, place, stateOf)) take(changed, part); continue }
+      const held = (await program.held(at!, stateOf))!, earlier = isBatch(before) ? await before.held(at!, treesIn(was)) : null
+      if (earlier !== null && earlier.program !== held.program) throw new Error('BATCH_CHANGES_OTHER_PROGRAM')
+      const by = { topic: at!.topic, ...held }, parts = await program.offers(name, at!, stateOf) ? await program.changes(name, changed, a, b, at, stateOf) : []
+      if (parts.length === 0) take(changed, { emptied: [], rows: [] }, by)
+      for (const part of parts) take(changed, part, by)
     }
   }
 
@@ -109,11 +123,24 @@ export class BatchCalls {
     return rest
   }
 
-  async prove(domain: string, path: Path, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly cut?: FinalCut; readonly witness: Uint8Array }> {
+  async prove(domain: string, path: Path, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly cut?: FinalCut; readonly witness: Uint8Array; readonly path?: Path }> {
     if (path.length === 0) throw new Error('BATCH_PROOF_PATH: the first step is a topic')
     const final = at === 'final' ? await this.finalState(domain) : null, state = final?.state ?? at as StateRef
-    const { root, witness } = await this.access.states.reading(domain, state, tree => tree.proveTopics(state, path, options), true)
-    return { root, ...(final === null ? {} : { cut: final.cut }), witness: witness! }
+    const { root, witness, path: relPath } = await this.access.states.reading(domain, state, tree => tree.proveTopics(state, path, options), true)
+    return { root, ...(final === null ? {} : { cut: final.cut }), witness: witness!, ...(relPath === undefined ? {} : { path: relPath }) }
+  }
+
+  /** Proves a branch root `prefix` inside the domain state root (when `path === null`), or a row under `prefix` directly against `branchRoot`. */
+  async proveBranch(domain: string, prefix: string, path: Path | null, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly domainRoot: Uint8Array; readonly branchRoot: Uint8Array | null; readonly cut?: FinalCut; readonly path: Path; readonly witness: Uint8Array }> {
+    const final = at === 'final' ? await this.finalState(domain) : null, state = final?.state ?? at as StateRef
+    const res = await this.access.states.reading(domain, state, tree => tree.proveBranch(state, prefix, path, options), true)
+    return { ...res, ...(final === null ? {} : { cut: final.cut }) }
+  }
+
+  /** What program/config/notice holds at `topic` below a batch program at `atMs`, walking ancestors. */
+  async held(domain: string, topic: string, atMs: number, at: 'live' | 'final' = 'live'): Promise<BatchHeld | null> {
+    const { program, engine } = await this.#at(domain, topic, at)
+    return program.held({ topic, atMs }, name => engine.batchTopic(name))
   }
 
   /** The register that `a` makes, or makes of `bound`, as the authority fold does. */

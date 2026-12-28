@@ -51,6 +51,14 @@ export interface Introducing {
   readonly key: string
 }
 
+/** How a program was shown to keep a law. */
+export interface LawStands {
+  readonly by: string
+  readonly from: string | null
+  readonly output: string | null
+  readonly atMs: number
+}
+
 /** What the root of a log says where an entry is folded: as of its place in the log, for the domain that is folded. */
 export interface LogRules {
   /** This device hasn't read the log's rules yet: a name that nothing is bound to here may be a topic. */
@@ -77,6 +85,10 @@ export interface LogRules {
   signers?(): { readonly log: Uint8Array; readonly signers: unknown }
   /** Whether a STARK proof holds that the domain's registry lists a verifier for. */
   proven?(verifier: string, statement: Uint8Array, stark: Uint8Array): boolean | 'unlisted' | 'not-loaded'
+  /** Whether `program` is shown to keep `law`, and not convicted since: how, and since when. */
+  lawShown?(program: string, law: string): LawStands | null
+  /** Whether `topic` is held to a law that isn't shown of the program with this hash, or of which that was convicted. Then the program doesn't answer. */
+  unshown?(topic: string, programHash: string): boolean
   /** Each principal's words, as data for sandboxed programs. */
   words?(): Readonly<Record<string, readonly string[]>>
   /** The program capabilities that the log declares, sorted. */

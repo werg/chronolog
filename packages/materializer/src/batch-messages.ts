@@ -12,7 +12,7 @@
 import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, joinBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits, type Step } from '@chronolog/canonical'
 import type { Given } from '@chronolog/kernel'
 import {
-  MAX_ADOPT_STEPS, MAX_BATCH_ASKS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, MAX_BELOW_CONFIG_BYTES, type BatchAbout, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBegins, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason, type BatchFunction, type BatchNext, type GivenBelow,
+  MAX_ADOPT_STEPS, MAX_BATCH_ASKS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, MAX_BELOW_CONFIG_BYTES, type BatchAbout, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBegins, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason, type BatchFunction, type BatchNext, type BatchStartBelow, type GivenBelow,
   type BatchOutcome, type BatchPlaceToGoOn, type BatchSignature, type BatchStep, type BatchUse, type BatchVerdict,
 } from './batch-types.js'
 
@@ -153,9 +153,12 @@ export interface FactParts {
   readonly ran?: { readonly answer: Uint8Array; readonly up?: Uint8Array }
   readonly below?: readonly SaidBelow[]
 }
+/** A fact as a program below is told it, where the one above was told `as`: what others showed is in it as it stands there. */
+export const factBelow = (fact: BatchFact, as: CborValue | undefined): CborValue | undefined =>
+  as instanceof Map && as.has('shown') ? record({ id: fact.id, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact), shown: (as as ReadonlyMap<string, CborValue>).get('shown') }) : undefined
 /** `as`: the fact as another program's message had it. */
 export const partMessage = (kind: BatchFunction, module: string, context: Pick<BatchContext, 'config' | 'place'>, fact: BatchFact, { given, note, ran, below }: FactParts, as?: CborValue): Uint8Array => message(kind, {
-  ...placed(module, context), fact: as ?? factOf(fact), given: given && record({ ...given }), note, ran: ran && record({ ...ran }),
+  ...placed(module, context), fact: as ?? factOf(fact), given: given && record({ all: given.all, each: given.each }), note, ran: ran && record({ ...ran }),
   below: below?.map(b => record({ topic: b.topic, program: hexToBytes(b.program), answer: b.answer, up: b.up })),
 })
 
@@ -176,7 +179,7 @@ export const judgeMessage = (module: string, context: Pick<BatchContext, 'config
   ...('fact' in step ? { fact: factOf(step.fact) }
     : { adopt: record({ ...beforeOf(step.before), so: step.so && record({ root: step.so.root, at: step.so.at, left: BigInt(step.so.left) }) }) }),
   evidence: step.evidence, editKeys: step.editKeys, committed: step.committed,
-  ...('fact' in step ? { content: step.fact.content?.map(hexToBytes), given: step.given && record({ ...step.given }) } : {}),
+  ...('fact' in step ? { content: step.fact.content?.map(hexToBytes), given: step.given && record({ ...step.given, fuel: step.given.fuel === undefined ? undefined : BigInt(step.given.fuel) }) } : {}),
 })
 /** What a module is told of another's step. */
 export const verdictMessage = (verdict: BatchVerdict): Uint8Array => message('verdict', verdict.says !== 'outcome' ? { says: verdict.says }
@@ -202,7 +205,7 @@ export interface Admitted { readonly all?: Uint8Array; readonly each: ReadonlyMa
 export type BatchAnswer =
   | { readonly kind: 'about'; readonly about: BatchAbout }
   | { readonly kind: 'bound'; readonly bound: BatchBound }
-  | { readonly kind: 'done' }
+  | { readonly kind: 'done'; readonly begins?: readonly BatchStartBelow[] }
   | { readonly kind: 'admitted'; readonly admitted: Admitted }
   | { readonly kind: 'judged'; readonly outcome: SaidOutcome }
   | { readonly kind: 'answer'; readonly bytes: Uint8Array }
@@ -417,7 +420,17 @@ function body(r: Reader): BatchAnswer {
       approves: r.has('approves') && r.only('approves', true),
     } }
     case 'bound': return { kind, bound: boundOf(r) }
-    case 'done': return { kind }
+    case 'done': {
+      const begins = r.maps('begins', b => ({
+        topic: nameOf(b.text('topic'), b.what),
+        program: b.hex('program'),
+        config: b.bytes('config', MAX_BELOW_CONFIG_BYTES),
+        notice: b.whole('notice'),
+        genesis: b.bytes('genesis'),
+      }), { max: MAX_BATCH_USES, optional: true })
+      inOrder(begins.map(b => b.topic), `${r.what}.begins`)
+      return { kind, ...(begins.length > 0 ? { begins } : {}) }
+    }
     case 'admitted': return { kind, admitted: admittedOf(r) }
     case 'judged': return { kind, outcome: {
       ...outcomeOf(r), ...(r.has('lasts') ? { lasts: r.only('lasts', true) } : {}), ...(r.has('up') ? { up: r.bytes('up', MAX_SAID_BYTES) } : {}),
@@ -479,7 +492,7 @@ export function readJudge(module: string, bytes: Uint8Array): JudgeMessage | nul
         id: f.hash('id'), atMs: f.whole('atMs'), payload: f.bytes('payload'), seal: f.bytes('seal'), ...(f.has('author') ? { author: f.hash('author') } : {}), ...(content === undefined ? {} : { content }),
       }
     }), ...(r.has('given') ? { given: r.map('given', g => ({
-      ...(g.has('all') ? { all: g.bytes('all', MAX_GIVEN_BYTES) } : {}), ...(g.has('each') ? { each: g.bytes('each', MAX_GIVEN_BYTES) } : {}),
+      ...(g.has('all') ? { all: g.bytes('all', MAX_GIVEN_BYTES) } : {}), ...(g.has('each') ? { each: g.bytes('each', MAX_GIVEN_BYTES) } : {}), ...(g.has('fuel') ? { fuel: fuelOf(g) } : {}),
     })) } : {}) }
     const step = {
       ...about, topics, evidence: r.bytes('evidence'), ...(r.has('editKeys') ? { editKeys: r.bytes('editKeys') } : {}), ...(r.has('committed') ? { committed: r.hash('committed') } : {}),

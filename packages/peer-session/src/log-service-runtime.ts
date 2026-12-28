@@ -46,7 +46,9 @@ import { hkdfSha256 } from '@chronolog/crypto'
 import { LISTED_AT_ONCE, voteOf, type Vote } from './vote-book.js'
 import { shownCheck } from './shown-check.js'
 import * as Decides from './authority-decides.js'
-import { needsSources, logOf, type AuthorityCheck } from './authority-sources.js'
+import { needsLawProof, needsSources, logOf, type AuthorityCheck } from './authority-sources.js'
+import { readStatement } from './authority-relations.js'
+import { lawProofKey, type LawProofCheckResult } from './laws.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { earlyBetween, newsBetween, type EarlyAuthority, type SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
@@ -599,6 +601,8 @@ export class LogService {
   readonly #voteStore: BytesStore
   /** By log, its next voting pass (`#wakeVote`). */
   readonly #voteDue = new DueWork()
+  /** Verified `law_show` (`by: 'proof'`) results cached on the service, keyed by `lawProofKey(...)`. */
+  readonly #lawProofCache = new Map<string, Exclude<LawProofCheckResult, string>>()
 
   constructor(options?: LogServiceOptions) {
     assertKnownOptions(options, LOG_SERVICE_OPTIONS, 'LogService')
@@ -1865,11 +1869,33 @@ export class LogService {
 
   /** What checks what these entries of the authority show of other logs: with `keys` and those that came with earlier ones (`#storeEntry`). */
   async #checkOfShown(logId: string, entries: readonly LogEntry[], keys: readonly WholeKey[] = [], registers?: AuthorityRegisters): Promise<AuthorityCheck | undefined> {
-    const showing = entries.filter(needsSources)
-    if (showing.length === 0 && (registers === undefined || !needsMore(registers)) && !entries.some(setsMore)) return undefined
-    const known = await this.#keysOf(logId, [...new Set(showing.flatMap(e => signersIn(e).map(id => bytesToHex(id) as PrincipalId)))])
+    const showing = entries.filter(needsSources), proving = entries.some(needsLawProof)
+    if (showing.length === 0 && !proving && (registers === undefined || !needsMore(registers)) && !entries.some(setsMore)) return undefined
+    const known = showing.length === 0 ? new Map<PrincipalId, { readonly key: Uint8Array }>() : await this.#keysOf(logId, [...new Set(showing.flatMap(e => signersIn(e).map(id => bytesToHex(id) as PrincipalId)))])
     const beside = keysBeside(keys)
-    return { ...shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null), decides: Decides }
+    const hasPrivate = (this.#logs.get(logId)?.authority.groups.size ?? 0) > 0
+    if (proving) {
+      for (const e of entries) {
+        for (const s of e.says) {
+          if (s.relation !== 'law_show') continue
+          const a = readStatement(s.relation, s.value)
+          if (a === null || a.relation !== 'law_show' || a.by !== 'proof' || a.from === undefined || a.lawSpec === undefined) continue
+          const asked = { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, ...(a.bound === undefined ? {} : { bound: a.bound }) }, key = lawProofKey(asked)
+          if (this.#lawProofCache.has(key) || (hasPrivate && await this.#cas.getRaw(a.from, 'public') === null)) continue
+          const { runLawProofCheck } = await import('./law-proof-runner.js')
+          const verdict = await runLawProofCheck(asked, { cas: this.#cas, partition: 'public' })
+          // What is missing may be here next time
+          if (verdict !== 'pending' && verdict !== 'sealed') this.#lawProofCache.set(key, verdict)
+        }
+      }
+    }
+    return {
+      ...shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null),
+      decides: Decides,
+      ...(proving ? {
+        lawProof: input => this.#lawProofCache.get(lawProofKey(input)) ?? (hasPrivate ? 'sealed' : 'pending'),
+      } : {}),
+    }
   }
 
   /** The fold of a log's authority facts in the order they count, with `more` that aren't stored yet. `rules`: what folds it where somebody orders them. */

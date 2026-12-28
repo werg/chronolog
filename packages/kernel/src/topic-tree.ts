@@ -78,11 +78,14 @@ export class TopicTree {
 }
 export const EMPTY_TREE = new TopicTree(null)
 
+/** However short its notice, another program below a batch program, another config for it or its end stands no sooner than this after it is announced (`row` of a use). */
+export const LEAST_NOTICE_MS = 600_000
+
 /** What follows from a command's bytes alone. */
 export interface BatchCommandBound {
   readonly fuel: number
-  /** The topics it uses, each once. None for bytes that are no command of the program. `fixed`, `spends` and `turn` are for members that agree topic by topic. */
-  readonly uses: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add'; readonly fixed?: true; readonly spends?: true; readonly turn?: number }[]
+  /** The topics it uses, each once. None for bytes that are no command of the program. `fixed`, `row`, `spends` and `turn` are for members that agree topic by topic. */
+  readonly uses: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add'; readonly fixed?: true; readonly row?: true; readonly spends?: true; readonly turn?: number }[]
   /** Whose signatures it holds beside its author's, by the ids of their keys. */
   readonly signers: readonly Uint8Array[]
 }

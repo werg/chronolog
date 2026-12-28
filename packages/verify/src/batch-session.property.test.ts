@@ -15,6 +15,7 @@ import { check } from '../../state-tree/src/index.js'
 import { afterAll, describe, expect, it, vi, onTestFinished } from 'vitest'
 import { give as giveTo, handIn, held, sealed as sealedBy, written } from '../../peer-session/src/entries.fixture.js'
 import { BatchModules } from '../../peer-session/src/batch-binding.js'
+import { topicPathInTree } from '../../peer-session/src/domain-tree.js'
 import { MAX_WAITING, outerEntry } from '../../peer-session/src/entry-log.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
@@ -432,13 +433,13 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     // From a place in a private state anyone can try out what the key is
     if (sealed) await expect(a.prove(DOMAIN, ['t9', 'x'], 'final')).rejects.toThrow('STATE_TREE_NEIGHBOUR')
     const none = await a.prove(DOMAIN, ['t9', 'x'], 'final', { neighbours: sealed })
-    expect(check(one.topicsRoot, ['t9', 'x'], none.witness)).toEqual({ found: false })
+    expect(check(one.topicsRoot, topicPathInTree('t9', 'x'), none.witness)).toEqual({ found: false })
     expect([none.root, none.cut]).toEqual([one.topicsRoot, one.cut])
     // So has every topic of the program, down to its rows
     const paid: Path = [(await a.boundOf('t0', get(utf8('p1'))))!.topics[0]!.name, ...whereAmount('money', utf8('p1'))], row = await a.prove(DOMAIN, paid, one.state, { neighbours: sealed })
-    expect(check(one.topicsRoot, paid, row.witness)).toMatchObject({ found: 'value', value: 970 })
+    expect(check(one.topicsRoot, topicPathInTree(paid[0] as string, ...paid.slice(1)), row.witness)).toMatchObject({ found: 'value', value: 970 })
     if (sealed) await expect(a.prove(DOMAIN, ['t0', 'x'], one.state)).rejects.toThrow('STATE_TREE_NEIGHBOUR')
-    expect(check(one.topicsRoot, ['t0', 'x'], (await a.prove(DOMAIN, ['t0', 'x'], one.state, { neighbours: sealed })).witness)).toEqual({ found: false })
+    expect(check(one.topicsRoot, topicPathInTree('t0', 'x'), (await a.prove(DOMAIN, ['t0', 'x'], one.state, { neighbours: sealed })).witness)).toEqual({ found: false })
     await send(a, give('p1', 'p3', 5))
     await settle()
     const two = await a.finalState(DOMAIN)

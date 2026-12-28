@@ -68,6 +68,7 @@ import { type SequenceChain, isSequencePolicy, SEQUENCE_KINDS, sequenceMembers }
 import { workerOf, nextMembers, personOf, type MemberRegisters  } from './authority-members.js'
 import { DEFAULT_GUEST_LIMITS, deviceSubjectOf, isSetting, kindsOf, principalOfSubject, validSeal, type SettingName } from './authority-values.js'
 import { credential, guestName, keyLimit, isWritten, readStatement, writeStatement, type Said } from './authority-relations.js'
+import { isLaw, isLawShown, lawCheckersMap, lawCommit, lawId, lemmaProgramId, MAX_BIND_LAWS, shownId, verifyLawClaim, verifyLawRefutation, type Law, type LawClaim, type LawPolicy, type ShownRecord } from './laws.js'
 import { applySigners, endsAfter, ordersAfter, seedSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 import { isCircle } from '@chronolog/protocol'
 import { changeCircle, settleCircles, type CircleAssertion, type Circles } from './circles.js'
@@ -146,6 +147,8 @@ export interface BindRegister {
    * through all of them.
    */
   readonly earlier?: readonly BindRegister[]
+  /** Laws that the bound program must be shown to keep (`AuthorityRegisters.shown`). */
+  readonly laws?: readonly string[]
 }
 
 /**
@@ -846,6 +849,8 @@ export type AuthorityAssertion =
       readonly interpreter?: string
       /** The release line it follows from now on (`FollowedLine`). */
       readonly follows?: Omit<FollowedLine, 'withdrawn'>
+      /** Laws that the bound program must be shown to keep (`AuthorityRegisters.shown`). */
+      readonly laws?: readonly string[]
     }
   /**
    * Rebind bound `topics` to another pinned program (needs `bind` on each; refused once `bind` on one is
@@ -882,6 +887,8 @@ export type AuthorityAssertion =
       readonly from: { readonly programHash: string; readonly revision: number }
       readonly follows?: Omit<FollowedLine, 'withdrawn'>
       readonly release?: SaidRelease
+      /** Laws that the bound program must be shown to keep (`AuthorityRegisters.shown`). */
+      readonly laws?: readonly string[]
     }
   /**
    * Seal a capability on a resource for good (needs `seal` on its target, and dominance over the role
@@ -1036,6 +1043,34 @@ export type AuthorityAssertion =
       readonly ref: string
       readonly profile: string
       readonly body?: Uint8Array
+    }
+  /** Set or clear enrolled law checkers and liar bound L (needs `govern`). */
+  | { readonly relation: 'law_policy'; readonly policy: LawPolicy | null }
+  /** Phase-1 anti-copying commitment by an enrolled checker for `(program, law)`. */
+  | { readonly relation: 'law_commit'; readonly program: string; readonly law: string; readonly commitment: string }
+  /** Let `(program, law)` in by verified proof, L+1 enrolled checker claims, or a proved lemma. */
+  | {
+      readonly relation: 'law_show'
+      readonly program: string
+      readonly law: string
+      readonly by: 'proof' | 'claims' | 'lemma'
+      readonly from?: string
+      readonly output?: string
+      readonly marks?: string
+      readonly claims?: readonly LawClaim[]
+      readonly lawSpec?: Law
+      /** With a proof of a program that a topic is bound to: the content that holds what `program` is the hash of (`programBytes`). */
+      readonly bound?: string
+    }
+  /** Permanently convict a false `shown` record for `(program, law)` by L+1 enrolled checkers. */
+  | {
+      readonly relation: 'law_convict'
+      readonly program: string
+      readonly law: string
+      readonly proof: string
+      readonly reason: string
+      readonly refuters: readonly PrincipalId[]
+      readonly signatures: readonly string[]
     }
 
 /** The log's program registries (docs/SOVEREIGN_DOMAINS.md §4; standard entries in program-registry.ts). */
@@ -1804,6 +1839,12 @@ export interface AuthorityRegistersRecord {
   readonly domainUses: ReadonlyMap<string, readonly UsesSegment[]>
   /** Registry entries' segments by name (`registry_entry`). */
   readonly registry: ReadonlyMap<string, readonly RegistrySegment[]>
+  /** Enrolled proof checkers and liar bound `L` (`law_policy`); null when none. */
+  readonly lawPolicy: LawPolicy | null
+  /** Phase-1 anti-copying commitments (`law_commit`), keyed by `${shownId(program, law)}:${checker}`. */
+  readonly lawCommits: ReadonlyMap<string, string>
+  /** Shown `{ program, law }` records (`law_show`, `law_convict`), keyed by `shownId(program, law)`. */
+  readonly shown: ReadonlyMap<string, ShownRecord>
 }
 
 /**
@@ -2462,6 +2503,12 @@ export class AuthorityRegisters {
   readonly domainUses: Map<string, readonly UsesSegment[]>
   /** Registry entries' segments by name, oldest first (`registry_entry`). */
   readonly registry: Map<string, readonly RegistrySegment[]>
+  /** Enrolled law checkers and liar bound (`law_policy`); null when none. */
+  lawPolicy: LawPolicy | null = null
+  /** Phase-1 anti-copying commitments (`law_commit`), keyed by `${shownId(program, law)}:${checker}`. */
+  readonly lawCommits: Map<string, string>
+  /** Shown `{ program, law }` rows (`law_show`, `law_convict`), keyed by `shownId(program, law)`. */
+  readonly shown: Map<string, ShownRecord>
 
   #from: AuthorityRegisters | undefined
   /** The registers this one was cloned from, while they are still wanted. */
@@ -2521,6 +2568,8 @@ export class AuthorityRegisters {
       this.domainPrivacy = new LayeredMap()
       this.domainUses = new LayeredMap()
       this.registry = new LayeredMap()
+      this.lawCommits = new LayeredMap()
+      this.shown = new LayeredMap()
       return
     }
     // The clone finds who is where from what differs (`memberIndex`), so the one before it is kept, and no older one
@@ -2604,6 +2653,9 @@ export class AuthorityRegisters {
     this.readersMs = src.readersMs
     this.domainUses = cloneMap(src.domainUses)
     this.registry = cloneMap(src.registry)
+    this.lawPolicy = src.lawPolicy
+    this.lawCommits = cloneMap(src.lawCommits)
+    this.shown = cloneMap(src.shown)
   }
 
   /** What follows from `settings`, made once for all registers that share them. */
@@ -2827,6 +2879,9 @@ export class AuthorityRegisters {
       domainPrivacy: this.domainPrivacy,
       domainUses: this.domainUses,
       registry: this.registry,
+      lawPolicy: this.lawPolicy,
+      lawCommits: this.lawCommits,
+      shown: this.shown,
     }
   }
 
@@ -2900,6 +2955,9 @@ export class AuthorityRegisters {
     for (const [k, v] of record.domainPrivacy) { r.domainPrivacy.set(k, v); if (v.length > 1) r.readersMs = Math.max(r.readersMs, v.at(-1)!.from) }
     for (const [k, v] of record.domainUses) r.domainUses.set(k, v)
     for (const [k, v] of record.registry) r.registry.set(k, v)
+    r.lawPolicy = record.lawPolicy
+    for (const [k, v] of record.lawCommits) r.lawCommits.set(k, v)
+    for (const [k, v] of record.shown) r.shown.set(k, v)
     return r
   }
 
@@ -2944,6 +3002,17 @@ export type AuthorityRejection =
   /** A grant of `anchor` to an unbounded subject. */
   | 'AUTHORITY_ANCHOR_UNBOUNDED'
   | 'AUTHORITY_SEALED'
+  | 'AUTHORITY_LAW_DISABLED'
+  | 'AUTHORITY_LAW_NOT_CHECKER'
+  | 'AUTHORITY_LAW_ALREADY_COMMITTED'
+  | 'AUTHORITY_LAW_UNCOMMITTED'
+  | 'AUTHORITY_LAW_TOO_FEW_CLAIMS'
+  | 'AUTHORITY_LAW_INVALID_CLAIM'
+  | 'AUTHORITY_LAW_PROOF_INVALID'
+  | 'AUTHORITY_LAW_ALREADY_SHOWN'
+  | 'AUTHORITY_LAW_NOT_SHOWN'
+  | 'AUTHORITY_LAW_CONVICTED'
+  | 'AUTHORITY_LAW_LEMMA_MISSING'
   /** A `withdraw` in a domain that is, or was, on the `settled-sequence` lane: `hide` is what it takes. */
   | 'AUTHORITY_WITHDRAW_ORDERED'
   /** A `release` that replaces another release than the branch has. */
@@ -3429,6 +3498,11 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   }
   const before = authorityStateOf(genesis, regs)
   const next = regs.clone()
+  /** One of these laws that isn't shown of the program with this hash, which goes by all that decides what it does, and not by its module alone. */
+  const unshownLaw = (programHash: string, laws: readonly string[] = []): AuthorityRejected | null => {
+    const law = laws.find(l => !isLawShown(next.shown, programHash, l))
+    return law === undefined ? null : reject('AUTHORITY_LAW_NOT_SHOWN', `program ${programHash} is not shown to keep law ${law}`)
+  }
   next.timeMs = nowMs
   next.history = bytesToHex(historyAfter(hexToBytes(regs.history), hexToBytes(entry.id)))
   const creatorKey = genesis.creator
@@ -4188,12 +4262,14 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
           const programHash = bindingProgramHash({ ...a, interpreterRef })
           // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
-          if (held.length === 1 && sameNames(held[0]!.topics, a.topics) && held[0]!.programHash === programHash && sameValue(held[0]!.initialState, a.initialState) && sameLine(held[0]!, a)) break
+          if (held.length === 1 && sameNames(held[0]!.topics, a.topics) && held[0]!.programHash === programHash && sameValue(held[0]!.initialState, a.initialState) && sameLine(held[0]!, a) && sameNames(held[0]!.laws ?? [], a.laws ?? [])) break
           if (held.length > 0) return reject('AUTHORITY_BIND_EXISTS', `${held.flatMap(b => b.topics).join(', ')} is already bound; change its program with rebind`)
           const made = madeByTemplate(a.topics)
           if (made !== null) return made
           const named = interpreterRefusal(next, interpreter, domain, nowMs + 1) ?? unknownLine(a)
           if (named !== null) return named
+          const unshown = unshownLaw(programHash, a.laws)
+          if (unshown !== null) return unshown
           next.setBinding({
             topics: a.topics,
             domain,
@@ -4207,6 +4283,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
             interpreterRef,
             programHash,
             ...(a.follows === undefined ? {} : { follows: a.follows }),
+            ...(a.laws === undefined ? {} : { laws: a.laws }),
             revision: 0,
             boundMs: a.topics.map(() => nowMs),
             sinceMs: nowMs,
@@ -4224,8 +4301,11 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
           const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
           const programHash = bindingProgramHash({ ...a, interpreterRef })
+          // What a topic is held to stays: a rebind can only add to it
+          const laws = [...new Set([...bound.laws ?? [], ...a.laws ?? []])].sort()
+          if (laws.length > MAX_BIND_LAWS) return reject('AUTHORITY_MALFORMED', `a topic has at most ${MAX_BIND_LAWS} laws`)
           // Already running it: a repeat or a raced twin changes nothing
-          if (sameNames(bound.topics, a.topics) && bound.programHash === programHash && (a.initialState === undefined || sameValue(bound.initialState, a.initialState)) && sameLine(bound, a)) break
+          if (sameNames(bound.topics, a.topics) && bound.programHash === programHash && (a.initialState === undefined || sameValue(bound.initialState, a.initialState)) && sameLine(bound, a) && sameNames(bound.laws ?? [], laws)) break
           if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {
             return reject('AUTHORITY_REBIND_STALE', `${bound.topics.join(', ')} is no longer ${a.from.programHash} at revision ${a.from.revision}`)
           }
@@ -4235,6 +4315,8 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (made !== null) return made
           const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1) ?? unknownLine(a)
           if (named !== null) return named
+          const unshown = unshownLaw(programHash, laws)
+          if (unshown !== null) return unshown
           next.dropBinding(bound)
           next.setBinding({
             topics: a.topics,
@@ -4250,6 +4332,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
             interpreterRef,
             programHash,
             ...(a.follows === undefined ? {} : { follows: a.follows }),
+            ...(laws.length === 0 ? {} : { laws }),
             revision: bound.revision + 1,
             boundMs: a.topics.map(t => bound.boundMs[bound.topics.indexOf(t)] ?? nowMs),
             sinceMs: nowMs,
@@ -4894,6 +4977,123 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           next.registry.set(a.name, withSegment(next.registry.get(a.name) ?? [], { from: nowMs + 1, registry: a.registry, ref: a.ref, profile: a.profile }))
           break
         }
+        case 'law_policy': {
+          const refused = governs('setting the law checker policy')
+          if (refused !== null) return refused
+          next.lawPolicy = a.policy
+          break
+        }
+        case 'law_commit': {
+          const policy = next.lawPolicy
+          if (policy === null) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled')
+          const checkers = lawCheckersMap(policy)
+          if (!checkers.has(author)) return reject('AUTHORITY_LAW_NOT_CHECKER', 'only an enrolled checker commits to a law check')
+          const key = shownId(a.program, a.law), current = next.shown.get(key)
+          if (current !== undefined && current.convicted !== null) return reject('AUTHORITY_LAW_CONVICTED', 'this program was convicted under this law')
+          if (isLawShown(next.shown, a.program, a.law)) return reject('AUTHORITY_LAW_ALREADY_SHOWN', 'this program is already shown under this law')
+          const commitKey = `${key}:${author}`
+          if (next.lawCommits.has(commitKey)) return reject('AUTHORITY_LAW_ALREADY_COMMITTED', 'this checker already committed for this program and law')
+          next.lawCommits.set(commitKey, a.commitment)
+          break
+        }
+        case 'law_show': {
+          const key = shownId(a.program, a.law), current = next.shown.get(key)
+          if (current !== undefined && current.convicted !== null) return reject('AUTHORITY_LAW_CONVICTED', 'this program was permanently convicted under this law')
+          if (isLawShown(next.shown, a.program, a.law)) return reject('AUTHORITY_LAW_ALREADY_SHOWN', 'this program is already shown under this law')
+          if (a.by === 'proof') {
+            if (!holds('bind') && !holds('govern') && !holds('publisher')) return reject('AUTHORITY_UNAUTHORIZED', 'showing a law by direct proof requires bind, govern or publisher')
+            if (a.from === undefined || a.lawSpec === undefined || !isLaw(a.lawSpec)) {
+              return reject('AUTHORITY_MALFORMED', 'showing a law by proof requires proof hash and lawSpec')
+            }
+            if (lawId(a.lawSpec) !== a.law) {
+              return reject('AUTHORITY_MALFORMED', 'lawSpec does not match law')
+            }
+            if (check?.lawProof === undefined) {
+              throw new FoldInterruptedError({ reason: 'host-fault', detail: 'LAW_PROOF_CHECKER_NOT_LOADED' })
+            }
+            const verdict = check.lawProof({
+              program: a.program,
+              law: a.law,
+              lawSpec: a.lawSpec,
+              proof: a.from,
+              ...(a.bound === undefined ? {} : { bound: a.bound }),
+            })
+            if (verdict === 'pending') {
+              throw new FoldInterruptedError({ reason: 'missing-content', missing: [a.from, a.lawSpec.checker, ...(a.bound === undefined ? [] : [a.bound])], detail: `LAW_PROOF_PENDING:${key}` })
+            }
+            if (verdict !== 'sealed' && !verdict.ok) {
+              return reject('AUTHORITY_LAW_PROOF_INVALID', verdict.reason)
+            }
+            const output = verdict === 'sealed' ? a.output ?? null : verdict.output
+            if (a.output !== undefined && output !== a.output) {
+              return reject('AUTHORITY_LAW_PROOF_INVALID', 'proof checker output does not match declared output')
+            }
+            next.shown.set(key, {
+              program: a.program, law: a.law, by: 'proof', from: a.from, atMs: nowMs,
+              output, marks: null, claims: [], convicted: null,
+            })
+            break
+          }
+          if (a.by === 'lemma') {
+            if (a.from === undefined || a.from === a.law) return reject('AUTHORITY_MALFORMED', 'a lemma must name another law')
+            if (!holds('read') && !holds('write') && !holds('bind') && !holds('govern')) return reject('AUTHORITY_UNAUTHORIZED', 'only a member may apply a lemma')
+            if (!isLawShown(next.shown, a.program, a.from) || !isLawShown(next.shown, lemmaProgramId(a.from, a.law), a.law)) {
+              return reject('AUTHORITY_LAW_LEMMA_MISSING', 'both the source law for this program and the lemma must be shown')
+            }
+            next.shown.set(key, {
+              program: a.program, law: a.law, by: 'lemma', from: a.from, atMs: nowMs,
+              output: null, marks: null, claims: [], convicted: null,
+            })
+            break
+          }
+          // by === 'claims': L + 1 distinct enrolled checkers, each committed first with matching marks
+          const policy = next.lawPolicy
+          if (policy === null) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled')
+          const need = policy.liars + 1, claims = a.claims ?? []
+          if (claims.length < need) return reject('AUTHORITY_LAW_TOO_FEW_CLAIMS', `need at least ${need} distinct enrolled checkers`)
+          if (a.from === undefined || a.marks === undefined) return reject('AUTHORITY_MALFORMED', 'claims require proof and marks')
+          const checkers = lawCheckersMap(policy), output = a.output ?? null
+          for (let i = 0; i < claims.length; i++) {
+            const c = claims[i]!
+            if (i > 0 && claims[i - 1]!.checker >= c.checker) return reject('AUTHORITY_MALFORMED', 'checker claims must be strictly sorted by id')
+            const pubKey = checkers.get(c.checker)
+            if (pubKey === undefined) return reject('AUTHORITY_LAW_NOT_CHECKER', `${c.checker} is not an enrolled checker`)
+            const committed = next.lawCommits.get(`${key}:${c.checker}`)
+            if (committed === undefined) return reject('AUTHORITY_LAW_UNCOMMITTED', `${c.checker} did not commit first`)
+            if (committed !== lawCommit(a.law, a.program, a.from, c.checker, a.marks)) return reject('AUTHORITY_LAW_INVALID_CLAIM', 'revealed marks or proof do not match commitment')
+            if (!verifyLawClaim(pubKey, genesis.logId, { law: a.law, program: a.program, proof: a.from, marks: a.marks, output }, c.signatureHex)) {
+              return reject('AUTHORITY_LAW_INVALID_CLAIM', 'checker claim signature is invalid')
+            }
+          }
+          next.shown.set(key, {
+            program: a.program, law: a.law, by: 'claims', from: a.from, atMs: nowMs,
+            output, marks: a.marks, claims: claims.map(c => c.checker), convicted: null,
+          })
+          break
+        }
+        case 'law_convict': {
+          const policy = next.lawPolicy
+          if (policy === null) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled')
+          const need = policy.liars + 1
+          if (a.refuters.length < need || a.refuters.length !== a.signatures.length) return reject('AUTHORITY_LAW_TOO_FEW_CLAIMS', `need at least ${need} distinct enrolled checkers to convict`)
+          const key = shownId(a.program, a.law), current = next.shown.get(key)
+          if (current === undefined) return reject('AUTHORITY_LAW_NOT_SHOWN', 'no shown record exists for this program and law')
+          if (current.convicted !== null) return reject('AUTHORITY_LAW_CONVICTED', 'this program is already convicted under this law')
+          if (current.by === 'lemma' || current.from !== a.proof) return reject('AUTHORITY_LAW_INVALID_CLAIM', 'refutation proof does not match the shown record')
+          const checkers = lawCheckersMap(policy)
+          for (let i = 0; i < a.refuters.length; i++) {
+            const refuter = a.refuters[i]!, pubKey = checkers.get(refuter)
+            if (pubKey === undefined) return reject('AUTHORITY_LAW_NOT_CHECKER', `${refuter} is not an enrolled checker`)
+            if (!verifyLawRefutation(pubKey, genesis.logId, { law: a.law, program: a.program, proof: a.proof, reason: a.reason }, a.signatures[i]!)) {
+              return reject('AUTHORITY_LAW_INVALID_CLAIM', 'refuter signature is invalid')
+            }
+          }
+          next.shown.set(key, {
+            ...current,
+            convicted: { atMs: nowMs, guilty: current.claims, refuters: a.refuters, reason: a.reason },
+          })
+          break
+        }
       }
       if (byRule) part = next.clone()
     }
@@ -5033,6 +5233,8 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     if (needs.length > 0) return reject('AUTHORITY_RELEASE', `an administrator has to give ${names} what the release needs: ${needs.join(', ')}`)
     const { compatibleSchemaVersions, migrationProgram, stateSchemaVersion } = release, follows = { ...stands, seq: release.seq, stateSchemaVersion }
     if (runs && stateSchemaVersion === line.stateSchemaVersion) { put({ follows }); return null }
+    const unshown = unshownLaw(programHash, bound.laws)
+    if (unshown !== null) return unshown
     const { earlier: _before, ...rest } = bound, made = { ...rest, module, exportName, imports, programHash, follows, takes: { compatibleSchemaVersions, migrationProgram }, revision: bound.revision + 1, sinceMs: nowMs }
     next.setBinding({ ...made, ...earlierBindings(bound, made, settlesSingly(next, bound.domain)) })
     return null

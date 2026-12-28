@@ -197,6 +197,7 @@ export const PROLLY_BUILTIN_DESCRIPTOR = JSON.stringify({
   format: '@chronolog/prolly root header / branch / leaf nodes; value blob links = prollyValueLinks(value): every ASCII cas:sha256-<64 hex> and every canonical CBOR ["cas", bstr(32)] reference it names, sorted and unique',
   transport: 'roots returned as cas:sha256- references, accepted as references or bare hashes; keys and values UTF-8 strings',
   fuel: 'every CAS node read or written: 1 pageReads/pageWrites + hostBytesFuel(node bytes), charged as the walk proceeds; transfer: casBytes hostBytesFuel(bytes); spliceTree reads each node on the way to the paths it writes once, and no value beside them; changedKeys reads the nodes that only one of the trees has, and no value; range scans and changedKeys stop at limit or fuel',
+  list: 'spliceTree: chronolog-file-list/v1 rows [path, ref, size, mode?, mtimeNs?, ino?], null for what is left out before another; a file without ino keeps the one it replaces or takes nextIno',
   reads: 'roots read that are neither in the invocation state nor produced/linked during it are reported to onCasRead',
 })
 

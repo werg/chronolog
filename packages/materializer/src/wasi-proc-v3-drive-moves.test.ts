@@ -93,6 +93,8 @@ const guest = (resident: boolean) => {
       (call $print ${ptr('bar')})
       (call $ok ${open('d', 2)})
       (call $ok (call $dir (i32.load (i32.const 0)) (i32.const 8192) (i32.const 512) (i64.const 0) (i32.const 20)))
+      ;; Without the inodes of its two entries, whose names have one letter
+      (i64.store (i32.const 8200) (i64.const 0)) (i64.store (i32.const 8225) (i64.const 0))
       (call $print (i32.const 8192) (i32.load (i32.const 20)))
       ${resident ? `(loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
       (call $print ${ptr('bar')})
@@ -166,7 +168,8 @@ it('stages the commands before each rename, then a move, and sees the moved entr
   // The committed file read where the moves took it, and the moved directory lists it
   expect(moved).toBe('A')
   expect(direntNames(utf8(listing!))).toEqual(['a', 'g'])
-  expect(output.commands).toEqual(STAGED)
+  // What it made has inodes that the step chose, but for what it made last and nobody has asked about
+  expect(output.commands).toEqual(STAGED.map(({ command, arguments: args }) => ({ command, arguments: command === 'move' ? args : { ...args, ino: expect.any(Number) } })))
   // Its bytes were never read (no read of its pages), only its entry, where it stood
   expect(result.reads.entries).toHaveProperty('/note/a')
   expect(result.reads.entries).not.toHaveProperty('/note/e/a')

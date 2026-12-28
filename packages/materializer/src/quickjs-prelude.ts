@@ -55,7 +55,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, before, deadline, domainTopic, domainQuery, config, logId, hasDomain, txShown) => {
+  (topic, query, can, lawShown, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, before, deadline, domainTopic, domainQuery, config, logId, hasDomain, txShown) => {
     const _ofMatch = (of, f) => {
       if (!f) return true;
       if (f.source !== undefined) return of === f.source;
@@ -116,7 +116,7 @@ ${VIEW_PRELUDE}
       }
       return null;
     };
-    return _freeze({ logId, topic, query, can, before, deadline, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, shownRow, shownZk, config,
+    return _freeze({ logId, topic, query, can, lawShown, before, deadline, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, shownRow, shownZk, config,
       ...(hasDomain ? { domain: (name) => _freeze({ topic: (t) => domainTopic(name, t), query: (t, q) => domainQuery(name, t, q) }) } : {}),
       effectId(slot) {
         const result = effectId(slot);

@@ -67,7 +67,7 @@ export interface BatchState {
 }
 
 /** The longest name of a topic, in bytes of UTF-8. */
-export const MAX_BATCH_NAME_BYTES = 160
+export const MAX_BATCH_NAME_BYTES = 512
 /** The most memory of a program that a batch program keeps in its state and asks (whole pages), and the longest answer of one. */
 export const ASKED_MEMORY_BYTES = 16 * 1024 * 1024
 export const MAX_ASKED_ANSWER_BYTES = 128 * 1024
@@ -99,6 +99,11 @@ export interface BatchUse {
   readonly how: BatchHow
   /** Something it reads that never changes once it is there, such as a program under its hash. Whoever reads it needn't wait for what others may still write there. */
   readonly fixed?: true
+  /**
+   * Only which program stands there matters to it, which the runner looks up for whoever asks that program. No announcement changes that sooner than `LEAST_NOTICE_MS` after it, so it
+   * needn't wait for what others may still write there since. The runner alone says so.
+   */
+  readonly row?: true
   /** It writes there, and nothing that others add before it can make it fail, as with a payment out of a balance. Without this it may, and then it isn't sure of its effect before that time is closed. */
   readonly spends?: true
   /**
@@ -171,6 +176,13 @@ export interface BatchBegins {
   readonly config: Uint8Array
   /** So long before it holds has a change to be announced (ms). */
   readonly notice: number
+}
+/** A topic below another program that begins during `start`. */
+export interface BatchStartBelow extends BatchBegins {
+  /** As the one above names it. */
+  readonly topic: string
+  readonly program: string
+  readonly genesis: Uint8Array
 }
 /** The most programs that one asks for one fact, how many layers there can be with the topmost, and the longest config of one below. */
 export const MAX_BATCH_ASKS = 16, MAX_BATCH_LAYERS = 4, MAX_BELOW_CONFIG_BYTES = 64 * 1024
@@ -246,8 +258,8 @@ export interface BatchTrace {
   readonly topics?: readonly string[]
   readonly given?: GivenBelow
 }
-/** What a program gave to one below: to all that it asked, and to this one. */
-export interface GivenBelow { readonly all?: Uint8Array; readonly each?: Uint8Array }
+/** What a program gave to one below: to all that it asked, to this one, and the fuel of the ask. Without `fuel` it is what the program says itself that it needs. */
+export interface GivenBelow { readonly all?: Uint8Array; readonly each?: Uint8Array; readonly fuel?: number }
 
 /** A new node, ready for `cas.putPrepared(node.prepared, partition)`. Its hash is `node.prepared.hash`. */
 export interface BatchNode extends CasNode {

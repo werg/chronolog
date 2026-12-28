@@ -603,8 +603,23 @@ it('gives the files of a list their modes and times, and what a list of times na
     expect(await h.run('writeTree', { path: '/d', tree: await tree(0o755, '5000000007') })).toMatchObject({ ok: true })
     expect(await h.query('stat', { path: '/d/b' })).toMatchObject({ mode: 0o755, mtimeNs: '5000000007' })
     expect(await h.query('stat', { path: '/d/a' })).not.toHaveProperty('mtimeNs')
+    // An inode that a run chose, in a list and in single writes; the drive counts on for the others
+    const inode = async (path: string) => (await h.query<{ ino: number }>('stat', { path })).ino, counted = await inode('/d/b'), ino = 2 ** 48 + 7
+    expect(await h.run('writeTree', { path: '/d', tree: await tree(null, null, ino) })).toMatchObject({ ok: true })
+    expect([await inode('/d/b'), await inode('/d/a')]).toEqual([ino, counted - 1])
+    expect(await h.query('stat', { path: '/d/b' })).toMatchObject({ mode: 0o755 })
+    expect(await h.run('writeFile', { path: '/d/c', text: 'x', ino: ino + 1 })).toMatchObject({ ok: true })
+    expect(await h.run('writeFile', { path: '/d/c', text: 'y' })).toMatchObject({ ok: true })
+    expect(await h.run('mkdir', { path: '/d/e', ino: ino + 2 })).toMatchObject({ ok: true })
+    expect(await h.run('symlink', { path: '/d/l', target: 'c', ino: ino + 3 })).toMatchObject({ ok: true })
+    expect(await h.run('mkdir', { path: '/d/n' })).toMatchObject({ ok: true })
+    expect(await Promise.all(['/d/c', '/d/e', '/d/l', '/d/n'].map(inode))).toEqual([ino + 1, ino + 2, ino + 3, counted + 1])
+    for (const wrong of [0, 1, -5, 1.5, 2 ** 53, '7']) {
+      expect(await h.run('writeFile', { path: '/d/w', text: 'x', ino: wrong }), String(wrong)).toMatchObject({ ok: false, code: 'vfs:invalid_inode' })
+      expect(await h.run('writeTree', { path: '/d', tree: await tree(null, null, wrong) }), String(wrong)).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
+    }
     const before = h.state()
-    for (const file of [['755'], [1.5], [0o644, 7], [0o644, '-7'], [0o644, '7', 1]]) {
+    for (const file of [['755'], [1.5], [0o644, 7], [0o644, '-7'], [0o644, '7', 1], [null], [0o644, null], [0o644, '7', null], [0o644, '7', 9, 9]]) {
       expect(await h.run('writeTree', { path: '/d', tree: await tree(...file) }), JSON.stringify(file)).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
     }
     const list = (times: readonly unknown[]) => blob(JSON.stringify({ format: 'chronolog-time-list/v1', times }))

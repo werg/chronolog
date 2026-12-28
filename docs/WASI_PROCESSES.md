@@ -798,7 +798,7 @@ stages one command. Where an output does not fit with small files inline, every 
 reference. A proc-tree process can also put a whole package directory on the drive without copying
 it: the `/dev/chronolog` call `link` (below) makes every file below a `/pkg` directory a file below
 a drive directory, holding the same blob, and the step stages them as a `writeTree` too. `tree` is a
-[content list](#content-lists) whose text is a `chronolog-file-list/v1` blob, ASCII JSON `{"format", "files": [[path, ref, size, mode?, mtimeNs?], …]}` with the
+[content list](#content-lists) whose text is a `chronolog-file-list/v1` blob, ASCII JSON `{"format", "files": [[path, ref, size, mode?, mtimeNs?, ino?], …]}` (null for what is left out before another) with the
 paths relative, normalized and strictly increasing, and no file also another's directory, at most
 65,536 files and 8 MiB (a run splits a longer one); the output links it. The drive writes each file as `writeFile { ref, size }`
 would, with the mode and the modification time the list gives it, makes the directories they need, and replaces what stands at their paths: a file where a
@@ -832,6 +832,13 @@ the size itself is held to `maxMemoryBytes`.
 paths are found from 3 also after it closed the number or put a file or a pipe there, in the programs it starts too, and
 `fd_prestat_get` goes on naming it. Only a directory of the program's own at 3 is what paths from 3 begin in. A program that
 `posix_spawn` or `proc_exec` starts has the root open at 3 again where its parent had closed the number, since a libc asks for its rights too.
+
+**What a step makes on the drive has its inode at once, and keeps it.** The step chooses the inode as soon as the
+program asks for it, from the operation's id, above all that the drive counts up to, and the command that makes the
+file, directory or link carries it (`ino`). So two new files are never taken for one, as `cp` and `find` would, and a
+program that has a file open finds the same one at its path in the next step, as SQLite asks. A file renamed over
+another keeps its own inode. The drive counts on for what a command names no inode for, and refuses one that is none
+with `vfs:invalid_inode`. An open file that has no name any more shows inode 10.
 
 **A file open more than once is one file**, as on Linux: what is written through one descriptor shows
 in all others at once, in every process of the run and after a checkpoint, and an `O_TRUNC` empties it for

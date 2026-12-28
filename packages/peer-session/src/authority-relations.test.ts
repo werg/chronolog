@@ -1,11 +1,12 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { PAGE } from '@chronolog/authority'
-import { bytesToHex, principalIdHexSync, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, principalIdHexSync, sha256Sync, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
 import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
 import { acceptMessage, joinAttestationMessage, type AuthorityAssertion } from './datalog-authority.js'
+import { lawId, type Law } from './laws.js'
 
 /**
  * One statement and more of each relation, for readers in other languages: `fields` with bytes as { hex }, and `bytes`, the canonical CBOR
@@ -21,6 +22,8 @@ const MODULE = `cas:sha256-${hash('program')}`, T0 = 1_800_000_000_000
 const program = { module: MODULE, exportName: 'default', imports: { 'app/more': MODULE }, builtins: {} }
 const attested = { issuerHex: whole, issuedAtMs: T0, expiresAtMs: T0 + 1, signatureHex: some(3309, 9) }
 const step = { number: 2, hash: hash('step') }
+const sampleLaw: Law = { checker: hash('checker'), asks: ['before', 'after'], shell: null, of: 'whole' }
+const sampleLawId = lawId(sampleLaw)
 const share = { encapsulatedKeyHex: some(1088, 1), ciphertextHex: some(48, 2) }
 
 type Relation = AuthorityAssertion['relation']
@@ -102,6 +105,14 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
     { topic: 'app', limits: { fuel: null, guests: null }, rulesMs: null },
   ],
   registry_entry: [{ registry: 'interpreter', name: 'other-js', ref: MODULE, profile: 'p' }, { registry: 'proof', name: 'own', ref: MODULE, profile: 'p', body: new Uint8Array([1, 2]) }],
+  law_policy: [{ policy: { liars: 0, checkers: [whole as KeyHex] } }, { policy: null }],
+  law_commit: [{ program: hash('prog'), law: hash('law'), commitment: hash('commit') }],
+  law_show: [
+    { program: hash('prog'), law: sampleLawId, lawSpec: sampleLaw, by: 'proof', from: hash('proof'), output: hash('out') },
+    { program: hash('prog'), law: hash('law'), by: 'claims', from: hash('proof'), marks: hash('marks'), claims: [{ checker: ann, signatureHex: some(3309, 6) }] },
+    { program: hash('prog'), law: hash('law2'), by: 'lemma', from: hash('law') },
+  ],
+  law_convict: [{ program: hash('prog'), law: hash('law'), proof: hash('proof'), reason: 'wrong marks', refuters: [ann], signatures: [some(3309, 7)] }],
 }
 
 const all = Object.entries(SAID).flatMap(([relation, said]) => said.map(fields => ({ relation, ...fields }) as AuthorityAssertion))

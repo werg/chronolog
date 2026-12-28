@@ -1,7 +1,7 @@
 import { SharedMap, SharedSet } from './shared-map.js'
 import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './own-topics.js'
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
-import type { Ballot, GuestStanding, LogRules, Standing } from './log-rules.js'
+import type { Ballot, GuestStanding, LawStands, LogRules, Standing } from './log-rules.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView, withEntry } from './topic-view.js'
@@ -582,6 +582,8 @@ export interface DomainFoldContext {
   /** The domain's topic and author heads before this write (the whole fact: its parts commit together). */
   foldHeads(): DomainFoldHeads
   can(action: string, resource: string, principalHex?: string): boolean
+  /** Whether `program` is shown to keep `law` where this command stands (`LogRules.lawShown`). */
+  lawShown?(program: string, law: string): LawStands | null
   /** Present when the author wrote as a guest: a key that has not joined the log. */
   readonly guest?: GuestStanding
   /**
@@ -1735,6 +1737,11 @@ export class DomainFoldEngine {
     return domain === this.domain ? null : `TOPIC_IN_DOMAIN:${topic}:${domain}`
   }
 
+  /** Why the program `hash` doesn't answer for `topic` at the place of `row`, or null: a law that the topic is held to isn't shown of it, or no longer. */
+  #unshown(row: FoldRow, topic: string, hash: string): string | null {
+    return row.rules.unshown?.(topic, hash) === true ? `PROGRAM_NOT_SHOWN:${topic}` : null
+  }
+
   /** Why it refuses the command itself, or null. */
   #refusedBatch(row: FoldRow, batch: BatchPlan): string | null {
     const { entry } = row
@@ -1743,6 +1750,8 @@ export class DomainFoldEngine {
       if (elsewhere !== null) return elsewhere
     }
     if (batch.refused !== undefined) return batch.refused
+    const unshown = this.#unshown(row, batch.topic, batch.program.hash)
+    if (unshown !== null) return unshown
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
     const { by: authorHex } = entry
     // Without a key nobody can tell whether it signed. The log has those of all whom the entry names
@@ -2346,6 +2355,7 @@ export class DomainFoldEngine {
           label: this.label,
           topic,
           declaredCapabilities: () => rules.declared?.(),
+          lawShown: (program, law) => rules.lawShown?.(program, law) ?? null,
           // A key whose write joins an open page holds its role's words from this write on
           authorityGrants: () => (joins === undefined || joins.length === 0 ? rules.words?.() : withEntry(rules.words?.(), authorHex, joins)),
           // Each of these is of the moment it is asked for, whatever commits while the program runs
@@ -2405,6 +2415,8 @@ export class DomainFoldEngine {
               const most = Math.min(rules.fuel(topic), factFuel(rules.fuel(topic), this.#costSchedule) - fuelUsed), why = (reason: string): string => `${phase === 'admit' ? 'NOT_ADMITTED' : 'NOT_SETTLED'}:${topic}: ${reason}`
               if (most <= 0) { no ??= why('FACT_FUEL_EXCEEDED'); continue }
               const meter = new SovereignFuelMeter({ budget: most, schedule: this.#costSchedule }), person = rules.person(writing)
+              const unshown = this.#unshown(row, topic, program.hash)
+              if (unshown !== null) { no ??= why(unshown); continue }
               note(topic)
               try {
                 meter.charge('jsTicks', 5)
@@ -2516,6 +2528,8 @@ export class DomainFoldEngine {
             const prog = progHash ? await this.#programOf(progHash, getOwn(topic)) : undefined
             // The log bound the topic to this program: a device that does not have it cannot decide
             if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${progHash ?? 'unbound'}` })
+            const unshown = this.#unshown(row, topic, prog.hash)
+            if (unshown !== null) throw new ProgramRejectedError(unshown)
             if (prog.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${topic}`)
             if (prog.phases?.includes(command as Phase) === true) throw new ProgramRejectedError(`PHASE_ONLY_BY_FOLD:${topic}`)
             // Resolve `g.of` (self-source, self-introducing `[Uint8Array, domain]`, or named `source/<name>`)
@@ -2666,6 +2680,8 @@ export class DomainFoldEngine {
               if (targetSince !== undefined ? placeOf(row) < targetSince : targetHash === undefined) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
               const targetProg = targetHash ? await this.#programOf(targetHash, getOwn(target)) : undefined
               if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
+              const targetUnshown = this.#unshown(row, target, targetProg.hash)
+              if (targetUnshown !== null) throw new ProgramRejectedError(targetUnshown)
               if (targetProg.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${target}`)
               // A topic says whose writes it takes: the author's rights alone would let any program they run write anywhere
               const taken = targetProg.takesFrom, sender = templateOf(topic, this.domain)

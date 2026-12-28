@@ -4,7 +4,7 @@ import { FoldInterruptedError, TopicPage, type DomainFoldEngine, type DomainRows
 import type { BatchKey } from '@chronolog/materializer/batch-program'
 import { contentResourceHashes, MemoryBytesStore, sealedContentIds, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import { Tree } from '@chronolog/state-tree'
-import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateRef, type TopicStore } from './domain-tree.js'
+import { ContentPlaceMissing, DomainTree, stateKeyOf, treeTopicPath, treeTopicSkeleton, type StateKey, type StateRef, type TopicStore } from './domain-tree.js'
 import type { BindRegister } from './datalog-authority.js'
 import type { LogProgram } from './log-programs.js'
 import type { LogRows } from './log-rows.js'
@@ -193,7 +193,8 @@ export class DomainStates {
       let own = made.get(topic)
       if (own === undefined) {
         if (made.size >= TOPIC_KEYS_KEPT) made.delete(made.keys().next().value!)
-        made.set(topic, own = tree.keysAt(['tree', topic]).map((key, i) => ({ number: all[i]!.epoch, ...key })))
+        const skel = Tree.of(treeTopicSkeleton(topic), all)
+        try { made.set(topic, own = skel.keysAt(treeTopicPath(topic)).map((key, i) => ({ number: all[i]!.epoch, ...key }))) } finally { skel.release() }
       }
       return own
     } }

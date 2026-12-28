@@ -6,9 +6,14 @@ import { promisify } from 'node:util'
 import { expect, it } from 'vitest'
 import type { TlaCheckVerdict } from './tla.js'
 
-/** Search budgets of the models larger than the default. */
-const bounds: Readonly<Record<string, { maxStates?: number; maxDepth?: number; timeout?: number }>> = {
+/** Search budgets of the models larger than the default, plus expected invariant violations for mutant configs. */
+const bounds: Readonly<Record<string, { maxStates?: number; maxDepth?: number; timeout?: number; expectedViolation?: string }>> = {
   AuthorityModel: { timeout: 120_000 },
+  'BranchRoots-twice': { expectedViolation: 'BegunOnce' },
+  'BranchRoots-deep': { expectedViolation: 'LayersBounded' },
+  'BranchRoots-leak': { expectedViolation: 'BranchIsolated' },
+  'BranchRoots-noprune': { expectedViolation: 'CanonicalBranch' },
+  'BranchRoots-orphan': { expectedViolation: 'ParentBeforeChild' },
   BranchingAndInclusion: { maxStates: 200_000 },
   DerivedCommands: { maxStates: 600_000 },
   DomainBegins: { maxStates: 600_000, timeout: 120_000 },
@@ -35,10 +40,15 @@ it('has a configuration for every model', () => {
 
 // Several at once, each on a processor of its own. `Model.cfg`, and `Model-other.cfg` for the same model with other bounds
 for (const name of files.filter(file => file.endsWith('.cfg')).map(file => file.slice(0, -4)).sort()) {
-  const { maxStates = 100_000, maxDepth = 48, timeout = 60_000 } = bounds[name] ?? {}
+  const { maxStates = 100_000, maxDepth = 48, timeout = 60_000, expectedViolation } = bounds[name] ?? {}
   it.concurrent(`exhaustively verifies specs/tla/${name}.cfg`, async ({ signal }) => {
     const { stdout } = await run(process.execPath, ['--import', 'tsx', model, root, name, String(maxStates), String(maxDepth)], { signal })
     const result = JSON.parse(stdout) as Pick<TlaCheckVerdict, 'verdict' | 'reason' | 'violationName'>
-    expect(result.verdict, `${name} failed: ${result.reason ?? ''} (${result.violationName ?? ''})`).toBe('proved')
+    if (expectedViolation !== undefined) {
+      expect(result.verdict, `${name} mutant should violate ${expectedViolation}`).toBe('refuted')
+      expect(result.violationName).toBe(expectedViolation)
+    } else {
+      expect(result.verdict, `${name} failed: ${result.reason ?? ''} (${result.violationName ?? ''})`).toBe('proved')
+    }
   }, 2 * timeout)
 }

@@ -18,7 +18,7 @@ import {
   LogService,
   notaryPolicy,
 } from '@chronolog/peer-session'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 import { runWasmContinuationQuantum } from '../../materializer/src/wasm-continuation-prototype.js'
 
@@ -303,7 +303,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         if (cur.status === 'exited') return cur.resultValue
         const fence = cur.pendingContinuation !== null ? {
           incarnation: cur.pendingContinuation.incarnation,
-          expectedCheckpointRoot: cur.pendingContinuation.checkpointRoot,
+          checkpoint: parseCasRef(cur.pendingContinuation.checkpointRoot),
           consumedStepId: cur.pendingContinuation.stepId,
         } : undefined
         const step = await writer.submit({

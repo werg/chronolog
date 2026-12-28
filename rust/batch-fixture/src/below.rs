@@ -74,7 +74,8 @@ impl All {
                 let told = ["given", "note", "ran", "below"].iter().filter_map(|name| Some((*name, m.get(name)?.clone())));
                 let seen = ["admit", "run", "settle"].iter().map(|kind| own.get(&[Step::Bytes(&[b"seen ", kind.as_bytes()].concat())]).map_or(V::Null, V::B));
                 let size = V::U(own.size(&[]) as u64);
-                let answer = map(told.chain([("seen", V::L(seen.collect())), ("size", size), ("id", V::B(fact.id.clone()))])).bytes();
+                let shown = m.get("fact").and_then(|f| f.get("shown")).map(|shown| ("shown", shown.clone()));
+                let answer = map(told.chain(shown).chain([("seen", V::L(seen.collect())), ("size", size), ("id", V::B(fact.id.clone()))])).bytes();
                 let changes = self.says.get("changes").map(|c| ("changes", c.clone()));
                 Ok(message("judged", judged("accepted", answer).into_iter().chain([("up", here("settled"))]).chain(changes)))
             }

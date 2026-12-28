@@ -36,11 +36,11 @@ export function apart(below: readonly string[]): boolean {
 
 // ---- what a fact may touch ----
 
-/** Both at once. Nothing is `spends` or `fixed` that isn't so for both, and it comes as late as the later of them. */
+/** Both at once. Nothing is `spends`, `fixed` or `row` that isn't so for both, and it comes as late as the later of them. */
 function both(a: BatchUse, b: BatchUse): BatchUse {
   const how = a.how === b.how ? a.how : 'write', turn = Math.max(a.turn ?? 0, b.turn ?? 0)
   return {
-    name: a.name, how, ...(how === 'read' && a.fixed === true && b.fixed === true ? { fixed: true } : {}), ...(how === 'write' && a.spends === true && b.spends === true ? { spends: true } : {}),
+    name: a.name, how, ...(how === 'read' && a.fixed === true && b.fixed === true ? { fixed: true } : {}), ...(how === 'read' && a.row === true && b.row === true ? { row: true } : {}), ...(how === 'write' && a.spends === true && b.spends === true ? { spends: true } : {}),
     ...(turn > 0 ? { turn } : {}),
   }
 }
@@ -67,7 +67,7 @@ export function withAsks(own: BatchBound, below: readonly string[], at: string |
     if (placeIn(below, ask.topic) !== 'is') throw wrong(`it asks ${ask.topic}, where it does not say that it keeps programs`)
     for (const use of ask.uses) add({ ...use, name: nameAt(ask.topic, use.name), turn: after + (use.turn ?? 0) })
     // The runner looks at its row, or writes one. Nothing that is added there changes that
-    if (ask.begins !== undefined || uses.get(ask.topic)?.how !== 'write') add({ name: ask.topic, how: ask.begins === undefined ? 'read' : 'write', turn: after })
+    if (ask.begins !== undefined || uses.get(ask.topic)?.how !== 'write') add({ name: ask.topic, ...(ask.begins === undefined ? { how: 'read', row: true } : { how: 'write' }), turn: after })
     for (const id of ask.signers) signers.set(bytesToHex(id), id)
     fuel += ask.fuel
   }

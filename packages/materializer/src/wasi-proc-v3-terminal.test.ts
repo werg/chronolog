@@ -46,6 +46,23 @@ const FORKS = (() => {
   return bytes
 })()
 
+/** Opens the terminal twice more, once not to wait: writes what a read of that one answers, waits for a line at the other, writes it, and reads the first again. */
+const TWICE = (() => {
+  const say = '(i32.store (i32.const 8) (i32.const 16)) (i32.store (i32.const 12) (i32.const 1)) (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 24)))'
+  const read = (fd: string) => `(i32.store (i32.const 8) (i32.const 17)) (i32.store (i32.const 12) (i32.const 1)) (i32.store8 (i32.const 16) (i32.add (i32.const 65) (call $read (local.get ${fd}) (i32.const 8) (i32.const 1) (i32.const 24)))) ${say}`
+  const open = (flags: number, fd: string) => `(if (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 7) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const ${flags}) (i32.const 28)) (then (unreachable))) (local.set ${fd} (i32.load (i32.const 28)))`
+  const module = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1) (data (i32.const 100) "dev/tty")
+    (func (export "_start") (local $now i32) (local $later i32)
+      ${open(4, '$now')} ${open(0, '$later')} ${read('$now')} ${read('$later')} (i32.store8 (i32.const 16) (i32.load8_u (i32.const 17))) ${say} ${read('$now')}))`)
+  const bytes = module.emitBinary()
+  module.dispose()
+  return bytes
+})()
+
 interface Output { status?: string; checkpointRoot?: string; stdout?: string; stderr?: string; exitCode?: number; cumulativeFuelUsed?: string }
 
 async function setup(bytes = PROGRAM) {
@@ -90,6 +107,14 @@ describe('a resident process\'s standard error', () => {
     const { run } = await setup(FORKS)
     expect(await run({ tty: {} })).toMatchObject({ status: 'exited', stdout: 'aBc\r\nD\r\nef', stderr: '' })
   })
+})
+
+it('a terminal that was opened not to wait answers AGAIN, also in later steps, and another open of it waits', async () => {
+  const { run, cold } = await setup(TWICE), first = await run({ tty: { raw: true } })
+  expect(first).toMatchObject({ status: 'suspended', waitReason: 'stdin', stdout: 'G' })
+  const next = { checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'stdin', data: 'x' }] }, last = await run(next)
+  expect(last).toMatchObject({ status: 'exited', stdout: 'GAxG' })
+  expect(await cold()(next)).toEqual(last)
 })
 
 async function executions(bytes = PROGRAM) {

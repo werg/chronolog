@@ -75,7 +75,7 @@ its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole 
 - **Each fact is a call of its own, and so is its `bound`.** Several in one call would let a program answer one by what it saw of another, and devices don't cut batches alike. A session
   asks for the bound of a payload once and remembers it, so a fact that runs again is one call.
 - **A fact also pays for the evidence that its step may need,** if somebody elsewhere has to judge it: 125 instructions a byte, so no more than 80 bytes for each unit of fuel. What counts is the most it can take, whatever others keep beside its rows
-  ([STATE_TREE.md](STATE_TREE.md) §8.7): 9,030 bytes for each step of a path that this call hasn't gone yet, and what stands at its end; for a list both its ends, and 583 bytes and the name for each name. *Otherwise a program could cheaply
+  ([STATE_TREE.md](STATE_TREE.md) §8.7): 9,030 bytes for each step of a path that the program hasn't gone yet for this fact, be it in `admit`, `run` or `settle`, and what stands at its end; for a list both its ends, and 583 bytes and the name for each name. *Otherwise a program could cheaply
   make a step that is too large to be shown,* and whoever has to show it would be at fault. The topics come on top, at 9,300 bytes each, and whoever reads the bound knows how many there are. A step to a new row so costs 113 units,
   and with the usual `maxGuard` one fact can change some 6,000 rows. Queries pay none of this.
 - **How much a fact may read follows from its bytes.** `bound` gives its `fuel` from them alone, and a name of a list costs 5,000 instructions besides its evidence, so it can be no more than 2 for each unit of
@@ -119,6 +119,7 @@ again, for a node that is missing or for a fact that is run ahead.
 | `run` | the fact; what the one above gave it | its outcome, and `up`: what it has to say to the one above |
 | `settle` | the fact, its `note`, and of each below: the topic, the program, the answer and its `up` | its outcome, and its own `up` |
 
+- **What the fact shows of other logs ([SHOWN.md](SHOWN.md)) every program below hears too,** as it does the time, the id and the author. Its `payload` is the `input` of the ask, and its `seal` is empty.
 - **Whom a fact asks, and all that comes of it, follows from its bytes.** `bound` names them: `asks: [{ topic, program, fuel, input, uses?, signers?, begins? }]`, in the order of the topics, each once. `input` is the part of the payload
   that is for that one. `uses` and `signers` are for all that happens below, in the same form as in `bound`, by the names that the one below has for its topics; without `uses` it writes its own topic. *So nobody needs the module of the one below,
   or the state, to know what a fact may touch and cost.* Whoever writes the entry asks that program for its `bound` and puts the answer in.
@@ -129,24 +130,25 @@ again, for a node that is missing or for a fact that is run ahead.
   An `admit` that fails or needs more than its fuel has written nothing and says no. In a topic that begins with this fact nothing stays either, since then it has not begun.
 - **One no is enough,** whoever says it. The outcome has the code of whoever said it, and `at`, the topic. What fails or needs more than its own fuel has said no.
 - **`settle` is always called once nobody said no,** also where nobody below was asked. It gets everything at once.
-- **Each runs on the fuel that its own `bound` says.** `fuel` in the ask has to cover that, its asks and what the runner takes for calling it (`boundBelow` gives the sum). With less it is a no, and more changes nothing: so what comes of a program doesn't depend on who asks it. The bound of the fact counts the ask whole, whether it is used or not.
+- **Each runs on the fuel that the ask gives it,** less what the runner takes for calling it and what its own asks may take. `fuel` in the ask has to cover at least what its `bound` says and that call (`boundBelow` gives the sum); with less it is a no before it runs. *A program can't know how much it will be told:* what `admit` above gives it, and what the fact shows of other logs. So whoever tells it more than a little gives it more. The bound of the fact counts the ask whole, whether it is used or not.
 - **Nobody writes in the state of another.** A topic with a program of its own is written by that one alone. The one above may read it: it names the topic in its `uses`, as any other. In `admit` and `run` it sees what stood there before the one below did anything, in `settle` what that one left. One below reads and writes at its own name and below, and knows no other names. What else it has to know it is given.
 - **Names are put before names.** What stands at `book/deal-7` calls itself the topic with the empty name. Its parts are `x`, `y`. So a program is the same wherever it stands.
 
 **Which program a topic has stands in its own state,** under the empty text, a key that no word of a program takes and no list names: `{ program, config, notice, next? }`. So one witness shows the program with the state, and nowhere is there
 a second table. No row means that nothing began there. Who wants to know what stands below a topic asks the runner of this device, which looks at the rows.
 
-- *A topic begins* by an ask with `begins: { config, notice }`, and only where nothing stands: its row is written if the fact counts. Else the fact is refused (`program:begun`). Without `begins` there has to be a row with this program (`program:other`).
+- *A topic begins* by an ask with `begins: { config, notice }`, and only where nothing stands: its row is written if the fact counts. Else the fact is refused (`program:begun`). Without `begins` there has to be a row with this program (`program:other`). A program's genesis `start` may also return `begins: [{ topic, program, config, notice, genesis }]` in its `done` answer; the runner writes each child's row and runs its `start` recursively up to 4 layers, aborting the whole start if any child refuses.
 - *Another program, another config, a shorter notice and the end* are for the one above to say, in `settle`: `changes: [{ topic, from, program?, config?, notice?, end? }]`. It names the topic in its `uses` as `write`, which gives it the row and nothing of the state.
   Each is announced first, as `next`. The runner takes none whose `from` is earlier than the fact's time and the notice in force (`program:early`). From `from` on it holds without anybody doing anything: whoever asks names the new program. What counts is the
   time of the fact that asks, never a clock. Another announcement takes the place of the one before and begins the time anew; `{ topic, stays: true }` takes it back; `{ topic, notice }` makes the notice longer at once.
+- *However short the notice,* nothing announced holds sooner than ten minutes later (`LEAST_NOTICE_MS`). So whoever only asks a program (`row` in the uses of the bound) needn't wait for what others may still write at that topic: with members who agree topic by topic, an entry lasts after one exchange as if nothing stood above the topics that it writes.
 - *The notice in force* is the smallest of those on the way down from below the topmost program. The end of a topic takes along all below it, and nobody can promise more than what stands above does.
 - *A program that has ended* keeps its row, so its name is never given again, and nothing below it can be asked.
 - *Another program goes on from the state as it is,* if its `about` says that it can (`adopts`, `same`) and it has all of its tables of amounts. The entry that announces it declares both modules. Else it is refused (`program:follows`). *Not in this step:* a conversion below a program.
 
 **A step can be judged at each layer.** `judge` runs the same functions over evidence. Whoever holds a judge for `book` alone can judge what the book and those below made of its `input`, and needs to know nothing of what stands above:
 
-- *The step* has `given`, what the book was given, and `input` as its payload. All names are the book's own. A run with `traceAt: "book"` gives the evidence, the topics and `given`.
+- *The step* has `given`, what the book was given and the `fuel` of the ask for it, and `input` as its payload. All names are the book's own. A run with `traceAt: "book"` gives the evidence, the topics and `given`.
 - *Its own topic is among them,* with the row in it: a program or config that didn't stand there at that time gives `none`. So does the step in which it began.
 - *Not judged:* whether one above said no, so that nothing of it counts. The roots after the step say that.
 - This is for a program that the topmost one asks. Of one further below the notice in force and the number of layers depend on those above it.
@@ -168,6 +170,8 @@ await session.authorCommand({ topic: topics[0].name, command: 'entry', input: pa
 await session.query('bank/account/*', { name: 'ledger/read/1', ask })        // also queryFinal and queryAtSnapshot
 ```
 
+- **Programs that begin with it are named too**, with the last argument of `batchConfig` (`names`): the host reads neither the program's own bytes nor its genesis, and a device that starts with nothing, or a
+  service that keeps content, goes by what the log says in the clear. Whatever begins later is declared by the entry that begins it.
 - **It stands anywhere in the tree.** The program names topics from its command's bytes alone, here `account/7f…`. Its binding says below which name it stands (`below: 'bank'`, or nothing for the
   root). The log puts that name and a `/` before every name that the program gives, and takes them away from every name that it tells the program. So calls, rights and states have the topic's one name,
   `bank/account/7f…`, and the program knows nothing of `bank`. All names it is bound to have to be below it (`BATCH_GENESIS_REFUSED`), and it stays there: a new version with another `below` is refused.
@@ -179,11 +183,12 @@ await session.query('bank/account/*', { name: 'ledger/read/1', ask })        // 
 | `openCandidate` with `after` | What a change would do before anybody carries it out: a copy of the domain that goes on as if these `bind`s and `rebind`s had just been carried out, such as those of a proposal that waits. `simulate` tries commands on it and `query` reads it. `CANDIDATE_BIND_REFUSED` if the program can't take over |
 | `boundOf` | The topics a payload uses, its fuel, and `signers`: whose signatures it holds. `null`: it would be refused with `program:work_limit`. `BATCH_PROGRAM_FAULT`: the module broke the interface, and says how |
 | `boundBelow` | What a program says of an `input` if it stands below the bound one: `fuel`, `uses` and `signers` for the ask |
-| `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers |
+| `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers. Naming a topic held by a sub-program routes to that sub-program directly (or pass `at` explicitly) |
+| `held` | The program, config, effective minimum notice and `ended` state holding at a sub-program topic at `atMs`, walking ancestor prefixes |
 | `batchTopics` | The names of the topics that have something in them |
-| `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
+| `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. If the topic has a program of its own below another, it is about that one. What stands below it is left out, or with `below: true` each program there tells its own, and `take` hears which one it is. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
 | `finalState` | Where the final state lies, the root over all topics, the cut and the binding |
-| `prove` | A witness for what a final state has at a path, or that it has nothing there. The path begins with the topic. It leads to the root over all topics |
+| `prove`, `proveBranch` | A witness for what a final state has at a path, or that it has nothing there. `proveBranch(prefix, path, at)` proves a branch root inside the domain root (`path: null`) or a row directly against that branch root |
 
 - **The program says who may write.** Neither the log's `write` nor the domain's guest limits judge an entry whose commands are all for batch programs, so nobody
   can freeze through the page what somebody has in a ledger ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.9). Anybody's entry reaches it, from a key that

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, type CborValue } from '@chronolog/canonical'
+import { LEAST_NOTICE_MS } from '@chronolog/kernel'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { apart, placeIn } from './batch-below.js'
 import { judgeMessage, verdictMessage } from './batch-messages.js'
@@ -9,6 +10,7 @@ import {
   aboveOf, all, calls, cbor, config, declaring, fact, get, inCuts, judged, key, load, look, MODULE, NOW, onto, patched, privately, PUBLIC, put, random, recorded, rootsOf, run, set, settle, spin, Store, topicOf, topsOf, type Says, type Setting, type World,
 } from './batch-program.test-support.js'
 
+const MINUTE = 60_000, NOTHING = new Uint8Array()
 const WASM = new Uint8Array(readFileSync(new URL('./fixtures/batch-program/program.wasm', import.meta.url)))
 const NONE = new Uint8Array(0)
 /** The program that has others below it, the same as it is without, and the version before that. */
@@ -68,9 +70,9 @@ class Here {
   #alone(before: World, after: World, fact: BatchFact, at: string, program: string): void {
     const { traces, bounds } = settle(above, before, [fact], this.store, { ...this.setting, trace: 'evidence', traceAt: at, neighbours: true, each: true }), { witness, keys, editKeys, topics, given } = traces![0]!
     const { input, begins } = bounds[0]!.asks!.find(ask => ask.topic === at)!, whole = (name: string): string => name === '' ? at : `${at}/${name}`
-    const held = above.held(topicOf(this.setting, before, at), fact.atMs, this.store), { shown: _shown, ...plain } = fact
+    const held = above.held(topicOf(this.setting, before, at), fact.atMs, this.store)
     const step = {
-      topics: topics!.map(name => { const root = before.get(whole(name))?.root; return { name, ...(root === undefined ? {} : { root }) } }), fact: { ...plain, payload: input, seal: NONE }, evidence: witness!, given: given!,
+      topics: topics!.map(name => { const root = before.get(whole(name))?.root; return { name, ...(root === undefined ? {} : { root }) } }), fact: { ...fact, payload: input, seal: NONE }, evidence: witness!, given: given!,
       ...(keys === undefined ? {} : { editKeys: keys, committed: editKeys! }),
     }
     const context = { place: this.setting.place, config: held?.config ?? PUBLIC.config }, judge = programs.get(program)!, verdict = judge.judge(context, step, this.store)
@@ -122,6 +124,22 @@ for (const [what, setting] of [['a public', PUBLIC], ['a private', privately(PUB
     expect(told(here.do(deal(get(key('hello'))))).below).toMatchObject([{ answer: { below: [{ answer: 'you' }] } }])
     expect(here.held('book/deal/7')).toEqual({ program: PLAIN, config: PUBLIC.config, notice: 0, ended: false })
     expect(here.held('top')).toBeNull()
+  })
+
+  it('pay once for the evidence of what they look at in each of their calls', () => {
+    const here = new Here(setting), way = 2 * PRICE.evidence * WAY_BYTES / 10_000, at = (looks: [string, Uint8Array][]) => here.do(all('top', { looks })).fuel
+    here.do(all('top', {}))
+    const none = at([]), one = at([['top', key('x')]])
+    // `admit`, `run` and `settle` look at it. Its path has two steps
+    expect(one - none).toBeGreaterThan(way)
+    expect(one - none).toBeLessThan(2 * way)
+  })
+
+  it('each see what the entry is shown of other logs', () => {
+    const shown = [{ of: 'bank', root: new Uint8Array(32).fill(7), by: null, rows: [{ path: ['tree', 'x'], found: 'value' as const, value: { amount: 42 }, taken: null }] }]
+    const here = new Here(setting), answer = told(here.do(deal(HELLO, { begins: {} }), NOW, fact => ({ ...fact, shown })))
+    expect(answer.shown).toMatchObject([{ of: 'bank', rows: [{ path: ['tree', 'x'], value: { amount: 42 } }] }])
+    expect(answer.below).toMatchObject([{ answer: { shown: answer.shown } }])
   })
 
   it('count together or not at all, but for what was admitted before the first no', () => {
@@ -181,28 +199,39 @@ for (const [what, setting] of [['a public', PUBLIC], ['a private', privately(PUB
   })
 
   it('have a notice that nobody shortens at once, and a name that is given once', () => {
-    const here = new Here(setting), at = (ms: number) => NOW + ms, changed = (change: Record<string, unknown>, ms: number): BatchOutcome => here.do(all('top', { changes: [{ topic: 'deal/1', ...change }] }), at(ms))
-    here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: { notice: 10 } })))
-    expect(changed({ notice: 5 }, 0).code).toBe('program:early')
-    expect(changed({ notice: 20 }, 0).code).toBe('accepted')
+    const here = new Here(setting), at = (minutes: number) => NOW + minutes * MINUTE, changed = (change: Record<string, unknown>, minutes: number): BatchOutcome => here.do(all('top', { changes: [{ topic: 'deal/1', ...change }] }), at(minutes))
+    here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: { notice: 10 * MINUTE } })))
+    expect(changed({ notice: 5 * MINUTE }, 0).code).toBe('program:early')
+    expect(changed({ notice: 20 * MINUTE }, 0).code).toBe('accepted')
     expect(changed({ from: at(19), end: true }, 0).code).toBe('program:early')
     expect(changed({ from: at(20), notice: 0 }, 0).code).toBe('accepted')
     expect(changed({ from: at(39), end: true }, 19).code).toBe('accepted')
     expect(changed({ stays: true }, 20).code).toBe('accepted')
     // The end took the place of the shorter notice, and went itself
-    expect(here.held('deal/1', at(100))).toMatchObject({ notice: 20, ended: false })
+    expect(here.held('deal/1', at(100))).toMatchObject({ notice: 20 * MINUTE, ended: false })
     expect(changed({ from: at(41), end: true }, 21).code).toBe('accepted')
     expect(here.do(all('top', {}, ask('deal/1', PLAIN, HELLO)), at(40)).code).toBe('accepted')
     for (const begins of [undefined, {}]) expect(here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, begins === undefined ? {} : { begins })), at(41)).code).toBe(begins === undefined ? 'program:other' : 'program:begun')
     expect(changed({ stays: true }, 41)).toMatchObject({ code: 'program:other', at: 'deal/1' })
   })
 
+  it('stay for ten minutes at least, so that whoever only asks one needn\'t wait for what others write there', () => {
+    const here = new Here(setting), end = (from: number): string => here.do(all('top', { changes: [{ topic: 'deal/1', from, end: true }] })).code
+    here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: { notice: 0 } })))
+    expect([end(NOW + LEAST_NOTICE_MS - 1), end(NOW + LEAST_NOTICE_MS)]).toEqual(['program:early', 'accepted'])
+    // It changes what is there, or reads more of it than which program stands there
+    const bound = (payload: Uint8Array) => above.bound(PUBLIC, [{ payload, seal: NOTHING }])[0]!.uses.find(u => u.name === 'deal/1')
+    expect(bound(all('top', {}, ask('deal/1', PLAIN, HELLO, { uses: [['t0', 'write']] })))).toEqual({ name: 'deal/1', how: 'read', row: true, turn: 1 })
+    expect(bound(all('top', {}, ask('deal/1', PLAIN, HELLO, { uses: [['', 'read'], ['t0', 'write']] })))).not.toHaveProperty('row')
+    expect(bound(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: {} })))).toMatchObject({ how: 'write' })
+  })
+
   it('have no more notice than what stands above them', () => {
     const here = new Here(setting)
-    here.do(deal(HELLO, { begins: { notice: 100 }, topBegins: { notice: 10 } }))
-    const end = (ms: number): BatchOutcome => here.do(all('top', {}, ask('book', ABOVE, all('', { changes: [{ topic: 'deal/7', from: NOW + ms, end: true }] }))))
-    expect(end(9)).toMatchObject({ code: 'program:early', at: 'book/deal/7' })
-    expect(end(10).code).toBe('accepted')
+    here.do(deal(HELLO, { begins: { notice: 100 * MINUTE }, topBegins: { notice: 20 * MINUTE } }))
+    const end = (minutes: number): BatchOutcome => here.do(all('top', {}, ask('book', ABOVE, all('', { changes: [{ topic: 'deal/7', from: NOW + minutes * MINUTE, end: true }] }))))
+    expect(end(19)).toMatchObject({ code: 'program:early', at: 'book/deal/7' })
+    expect(end(20).code).toBe('accepted')
   })
 
   it('come to the same in any cut, on a device that has nothing in memory, and one that has to fetch each node', () => {
@@ -338,19 +367,19 @@ describe('a verdict on a step in which programs below were asked', () => {
   })
 
   it('holds one that is judged alone to its own notice, and to as many layers as its log allows', () => {
-    const here = new Here(), end = (ms: number): Uint8Array => all('', { changes: [{ topic: 'deal/7', from: NOW + ms, end: true }] })
-    here.do(deal(HELLO, { begins: { notice: 100 }, topBegins: { notice: 10 } }))
-    here.do(all('top', {}, ask('book', ABOVE, end(10))))
+    const here = new Here(), end = (minutes: number): Uint8Array => all('', { changes: [{ topic: 'deal/7', from: NOW + minutes * MINUTE, end: true }] })
+    here.do(deal(HELLO, { begins: { notice: 100 * MINUTE }, topBegins: { notice: 20 * MINUTE } }))
+    here.do(all('top', {}, ask('book', ABOVE, end(20))))
     const { step, context } = here.layer!
     const judge = (payload: Uint8Array): BatchVerdict => above.judge(context, { ...step, fact: { ...step.fact, payload } }, here.store)
-    expect(judge(end(10))).toMatchObject({ code: 'accepted' })
-    expect(judge(end(9))).toMatchObject({ code: 'program:early', at: 'deal/7' })
+    expect(judge(end(20))).toMatchObject({ code: 'accepted' })
+    expect(judge(end(19))).toMatchObject({ code: 'program:early', at: 'deal/7' })
     // A deal in a deal in a deal: with the book, and what stands above it, one too many
     const chain = (n: number): Uint8Array => n === 0 ? HELLO : all('', {}, ask('deal/8', n === 1 ? PLAIN : ABOVE, chain(n - 1), { begins: {} }))
     const deep = (n: number): string => {
-      const input = chain(n), names = new Set(['', ...step.topics.map(t => t.name), ...above.needs(context, input)!.uses.map(u => u.name)]), shown = decodeCanonicalCbor(step.evidence, DEFAULT_DECODE_LIMITS) as readonly CborValue[]
+      const input = chain(n), { fuel, uses } = above.needs(context, input)!, names = new Set(['', ...step.topics.map(t => t.name), ...uses.map(u => u.name)]), shown = decodeCanonicalCbor(step.evidence, DEFAULT_DECODE_LIMITS) as readonly CborValue[]
       const topics = [...names].sort().map(name => step.topics.find(t => t.name === name) ?? { name })
-      const verdict = above.judge(context, { ...step, topics, fact: { ...step.fact, payload: input }, evidence: encodeCanonicalCbor(topics.map(t => shown[step.topics.indexOf(t)] ?? [null, []])) }, here.store) as BatchJudged
+      const verdict = above.judge(context, { ...step, topics, given: { ...step.given, fuel }, fact: { ...step.fact, payload: input }, evidence: encodeCanonicalCbor(topics.map(t => shown[step.topics.indexOf(t)] ?? [null, []])) }, here.store) as BatchJudged
       const whole = here.do(all('top', {}, ask('book', ABOVE, input)))
       expect(whole.at).toBe(verdict.at === undefined ? undefined : `book/${verdict.at}`)
       expect(whole.code).toBe(verdict.code)
@@ -360,13 +389,17 @@ describe('a verdict on a step in which programs below were asked', () => {
   })
 })
 
-it('gives a program below what it says that it needs, however much more the ask brings', () => {
+it('gives a program below what the ask brings, which is at least what it says that it needs', () => {
   const here = new Here(), needs = (input: Uint8Array): number => programs.get(PLAIN)!.needs(PUBLIC, input)!.fuel, by = (input: Uint8Array, fuel: number) => here.do(all('top', {}, ask('deal/1', PLAIN, input, { fuel })))
   here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: {} })))
   expect([by(HELLO, needs(HELLO) - 1).code, by(HELLO, needs(HELLO)).code]).toEqual(['program:work_limit', 'accepted'])
-  // It says 100 and works for 50,000
-  const short = spin(100, 50_000)
-  expect([by(short, needs(short)), by(short, 10 * needs(spin(60_000, 50_000)))]).toMatchObject([{ code: 'program:work_limit', at: 'deal/1' }, { code: 'program:work_limit', at: 'deal/1' }])
+  // It says 100 and works for 50,000, as one does that is told more than it could know
+  const short = spin(100, 50_000), enough = needs(spin(60_000, 50_000))
+  expect([by(short, needs(short)), by(short, enough)]).toMatchObject([{ code: 'program:work_limit', at: 'deal/1' }, { code: 'accepted' }])
+  // The fuel is part of what it was given, for whoever judges its step alone. Without it the program has what it says itself
+  const { program, context, step } = here.layer!, { fuel: gave, ...said } = step.given!, judge = (fuel?: number) => programs.get(program)!.judge(context, { ...step, given: { ...said, ...(fuel === undefined ? {} : { fuel }) } }, here.store)
+  expect(gave).toBe(enough)
+  expect([judge(enough), judge(needs(short)), judge(needs(short) - 1), judge()].map(v => (v as BatchJudged).code)).toEqual(['accepted', 'program:work_limit', 'program:work_limit', 'program:work_limit'])
 })
 
 describe('what a fact may touch', () => {

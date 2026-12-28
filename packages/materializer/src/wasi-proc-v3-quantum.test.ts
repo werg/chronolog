@@ -5,11 +5,11 @@ import { createLog, createLogIdentity, LogApplicationSession, LogService, notary
 import { canonicalJson, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import { bytesToBase64, decodeUtf8, perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
-import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, putTreeDag, readBlobDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, openContentList, parseCasRef, putTreeDag, readBlobDag, readBlobDagSync } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
-import { digestStr, driveTreeCommands, type DriveTree } from './wasi-proc-v3-vfs.js'
+import { digestStr, driveTreeCommands, driveTreeFile, type DriveCommand, type DriveTree } from './wasi-proc-v3-vfs.js'
 import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
 import { clearSideBuilds, clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
@@ -26,6 +26,14 @@ const open = (path: number, length: number, flags = 0) =>
 const fd = '(i32.load (i32.const 0))'
 /** The command that puts `files` below `/note/site`. */
 const writeTree = (files: DriveTree['files']) => driveTreeCommands([{ path: '/note/site', files }], [])[0]!
+/** `commands` without the inodes that the step chose, in the list of a `writeTree` too: what the drive counts for itself where nobody has looked. */
+const withoutInodes = (cas: ContentAddressedStore, commands: unknown) => (commands as DriveCommand[]).flatMap(({ command, arguments: { ino: _, ...args } }) => {
+  if (command !== 'writeTree') return [{ command, arguments: args }]
+  const held = (hash: string) => cas.getSyncView(hash, 'public')!
+  const list = openContentList(parseCasRef(args.tree as string), hashes => hashes.map(held))
+  const { files } = JSON.parse(decodeUtf8(readBlobDagSync(cas, parseCasRef(list.text as string), 'public', hash => { throw new Error(`missing:${hash}`) }))) as { files: DriveTree['files'] }
+  return driveTreeCommands([{ path: args.path as string, files: files.map(([path, ref, size, mode, mtimeNs]) => driveTreeFile(path, ref, size, mode ?? undefined, mtimeNs ?? undefined)) }], [])
+})
 const check = (call: string, errno = 0) => `(if (i32.ne ${call} (i32.const ${errno})) (then (unreachable)))`
 const wait = '(loop $wait (br_if $wait (i32.eqz (call $wait (i32.const 0)))))'
 const read = `${check(open(64, 11))}
@@ -902,10 +910,12 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
   const request = `${JSON.stringify({ call: 'link', request: { from: '/pkg/wheels/pkg', to: '/mnt/note/site' } })}\n`
   const step = async (extra: Parameters<typeof linkGuest>[3], paths?: number) => {
     const d = await deviceDescriptors(cas, linkGuest(request, null, false, extra))
-    return (await executeWasiProcV3({
+    const { output } = await executeWasiProcV3({
       cas, descriptor: { ...d.resident, packages: { wheels: tree.ref } }, context: { drive: drive('A') }, partition: 'public',
       inputs: { quantum: { entry: '_start', quantumFuel: 50_000, vfsAllow: ['/mnt/note'], ...(paths === undefined ? {} : { paths }) } },
-    })).output as { status?: string; stdout?: string; commands?: unknown[] }
+    })
+    const { commands, ...rest } = output as { status?: string; stdout?: string; commands?: unknown[] }
+    return { ...rest, ...(commands === undefined ? {} : { commands: withoutInodes(cas, commands) }) }
   }
   const data = `(data (i32.const 300) "mnt/note/site/a.py") (data (i32.const 330) "mnt/note/site/RECORD")
     (data (i32.const 360) "mnt/note/site/sub") (data (i32.const 380) "mnt/note/a") (data (i32.const 400) "mnt/note")
@@ -919,6 +929,8 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
   const moveSub = '(call $rename (i32.const 3) (i32.const 360) (i32.const 17) (i32.const 3) (i32.const 420) (i32.const 18))'
   expect(await step({ data, after: `(call $ok ${rename}) (call $is ${rmdir(360, 17)} (i32.const 55)) (call $is ${stat(300, 18)} (i32.const 44)) (call $ok ${moveSub})` }))
     .toMatchObject({ status: 'suspended', commands: [
+      // Made by the link, with inodes that the program may still ask for
+      ...['/note/site', '/note/site/sub'].map(path => ({ command: 'mkdir', arguments: { path } })),
       command,
       { command: 'writeFile', arguments: { path: '/note/site/RECORD', base64: bytesToBase64(utf8('print(1)')), mode: 0o644 } },
       { command: 'move', arguments: { from: '/note/site/sub', to: '/note/site/sub2' } },
@@ -930,6 +942,8 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
     .toMatchObject({ status: 'suspended', commands: [
       { command: 'delete', arguments: { path: '/note/a' } },
       { command: 'delete', arguments: { path: '/note' } },
+      // The program has seen its inode
+      { command: 'mkdir', arguments: { path: '/note' } },
       { command: 'writeTree', arguments: { path: '/note/site', tree: expect.any(String) } },
     ] })
 })
@@ -1159,7 +1173,7 @@ it('goes on in a next step once it changed as many drive paths as one fold call 
         inputs: { quantum: { entry: '_start', quantumFuel: 100_000_000, vfsAllow: ['/mnt/note'], ...(paths === undefined ? {} : { paths }), ...(from === undefined ? {} : { checkpointRoot: from }) } } })
       const step = output as { waitReason: string; checkpointRoot: string; commands: unknown }
       from = step.checkpointRoot
-      steps.push([step.waitReason, step.commands])
+      steps.push([step.waitReason, withoutInodes(cas, step.commands)])
     } while (steps.at(-1)![0] === 'quantum')
     return steps
   }

@@ -20,6 +20,7 @@ import type { AuthorityRegisters } from './datalog-authority.js'
 import { personOf } from './authority-members.js'
 import type * as SourceRules from './source-rules.js'
 import type * as Decides from './authority-decides.js'
+import type { LawProofCheck } from './laws.js'
 
 /** How a member of a followed audience was seen there last. */
 export interface SeenSeat {
@@ -58,6 +59,9 @@ const SETS: ReadonlySet<string> = new Set(['source', 'propose', 'voice', 'carry_
 /** Whether judging an entry can take the code for sources (`AuthorityCheck`): it shows something of another log, or may set a source. */
 export const needsSources = ({ shown, says }: { readonly shown: readonly unknown[]; readonly says: readonly { readonly relation: string }[] }): boolean =>
   shown.length > 0 || says.some(({ relation }) => SETS.has(relation))
+/** Whether an entry carries a `law_show` (`by: 'proof'`) that requires deterministic proof verification (`AuthorityCheck.lawProof`). */
+export const needsLawProof = ({ says }: { readonly says: readonly { readonly relation: string; readonly value?: unknown }[] }): boolean =>
+  says.some(s => s.relation === 'law_show' && s.value !== null && typeof s.value === 'object' && (s.value as { readonly by?: unknown }).by === 'proof')
 export interface SourceAssertion {
   readonly relation: 'source'
   readonly name: string
@@ -87,6 +91,8 @@ export interface AuthorityCheck extends ShownCheck {
   readonly rules: Pick<typeof SourceRules, 'readSources' | 'settleSources'>
   /** How a log decides where that is more than a number of voices (`decidesMore`): it loads with the first such rule. */
   readonly decides?: typeof Decides
+  /** Deterministic proof-checker verification for `law_show` (`by: 'proof'`). */
+  readonly lawProof?: LawProofCheck
 }
 /** What was shown of a topic's state, by path (`JSON.stringify`): the value there, null for nothing. A map or a list is no value. */
 export type ShownValues = ReadonlyMap<string, unknown>

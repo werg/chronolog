@@ -345,6 +345,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         : await options.declared(options.cas, binding.domain, ctx)
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), declaredCapabilities: ctx.declaredCapabilities(), foldHeads: ctx.foldHeads() }),
+        ...(ctx.lawShown === undefined ? {} : { lawShown: (program: string, law: string) => ctx.lawShown!(program, law) }),
         // A step runs only on state that stays: where the fold may still change what this read, it reads again first
         ...(host === undefined ? {} : { derive: {
           answer: (request, view, factId) => host.answer(request, view, factId),

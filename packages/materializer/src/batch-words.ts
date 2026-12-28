@@ -4,7 +4,7 @@
  * A word is paid out of the same fuel as the program's own instructions, by what was asked and by the bytes of the answer, and before any more is done. So the price
  * says nothing of how a device keeps the state, and is the same on a warm one and a cold one. What isn't there ends the call (`Lacks`): that decides nothing.
  *
- * A fact also pays for the evidence that somebody needs who judges it elsewhere (`shows`), at the most that others can make of it by what they keep beside it. So its
+ * A fact also pays for the evidence that somebody needs who judges it elsewhere (`shown`), at the most that others can make of it by what they keep beside it. So its
  * fuel says how large that can get, and nobody can make a step that costs little and is too large to be shown.
  */
 import { decodeUtf8 } from '@chronolog/canonical'
@@ -54,8 +54,8 @@ export interface WordHost {
   read(topic: number): TopicNow
   /** One that it may write. */
   write(topic: number): TopicNow
-  /** Whether somebody elsewhere may have to be shown all that this call looks at. */
-  readonly shows: boolean
+  /** Which paths the evidence is paid for, for whoever may have to be shown elsewhere what this looks at. Null: nobody has to. */
+  readonly shown: Set<string> | null
   /** The tables of amounts that the program says it has (`tableKey`), and in a conversion those that it takes from the program before. */
   readonly tables: ReadonlySet<string>
   /** Null: this is no conversion. In one amounts are only moved. */
@@ -80,8 +80,6 @@ export interface Speaker {
   pay(instructions: number): void
   /** What the last word gave besides its number, until `answer` fetches it. */
   said: Uint8Array
-  /** What this call has paid the evidence for. */
-  readonly shown: Set<string>
 }
 
 type Word = (speaker: Speaker, host: WordHost, ...args: number[]) => number | void
@@ -118,18 +116,18 @@ function amountAt(speaker: Speaker, at: number, size: number): Uint8Array {
   if (!isTreeValue(value, 0) || !isAmount(value)) throw wrong('it gives something for an amount that is no whole number from 0 to the largest')
   return value
 }
-/** Pays for the way to a place, but for the part of it that this call has paid for. */
+/** Pays for the way to a place, but for the part of it that the program has paid for with this fact. */
 function payWay(speaker: Speaker, host: WordHost, topic: number, { key, ends }: WordPath): void {
-  if (!host.shows) return
+  if (host.shown === null) return
   for (const end of ends) {
     const at = `${topic} ${key.slice(0, end)}`
-    if (!speaker.shown.has(at)) { speaker.pay(PRICE.evidence * WAY_BYTES); speaker.shown.add(at) }
+    if (!host.shown.has(at)) { speaker.pay(PRICE.evidence * WAY_BYTES); host.shown.add(at) }
   }
 }
 /** And for what stands there, once. */
 function payShown(speaker: Speaker, host: WordHost, topic: number, path: WordPath, bytes: () => number): void {
   const at = `${topic} ${path.key} is`
-  if (host.shows && !speaker.shown.has(at)) { speaker.pay(PRICE.evidence * bytes()); speaker.shown.add(at) }
+  if (host.shown?.has(at) === false) { speaker.pay(PRICE.evidence * bytes()); host.shown.add(at) }
 }
 /** What evidence has of a value in CBOR: a short one as it is, all else opened with each item, and told once more. */
 function shownBytes(value: Uint8Array): number {
@@ -207,8 +205,8 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
     const now = host.read(topic)
     payWay(speaker, host, topic, path)
     // Both ends
-    if (host.shows) speaker.pay(2 * PRICE.evidence * WAY_BYTES)
-    return names(speaker, most, after, afterSize, (n, from) => now.list(path, n, from), host.shows ? PRICE.evidence : 0)
+    if (host.shown !== null) speaker.pay(2 * PRICE.evidence * WAY_BYTES)
+    return names(speaker, most, after, afterSize, (n, from) => now.list(path, n, from), host.shown === null ? 0 : PRICE.evidence)
   }],
   differ: [[I32, I32, I32, I32, I32], [I32], (speaker, host, at, size, most, after, afterSize) => {
     const path = pathAt(speaker, at, size)

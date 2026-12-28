@@ -6,7 +6,7 @@
  * One table does both ways, so that whatever is written can be read.
  */
 import { areSignerChanges, capabilityProblem, fromOf, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind, type Says } from '@chronolog/authority'
-import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type KeyHex, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, isOrigin, type GuestLimits, readSealing, readShownRequest, sealingValues } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
 import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
@@ -16,6 +16,7 @@ import {
   canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
 import type { ApprovalRule, AuthorityAssertion, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
+import { isLaw, lawId, MAX_BIND_LAWS, MAX_LAW_ASK_BYTES, MAX_LAW_CHECKERS, MAX_LAW_REASON_BYTES, type Law, type LawClaim, type LawPolicy } from './laws.js'
 import { readHosts, writeHosts } from './log-hosts.js'
 import { MAX_FACT_FUEL, settingsProblem } from './domain-records.js'
 import type { DomainPrivacy, TopicSettings, VerifierBinding } from './log-session-types.js'
@@ -342,11 +343,11 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   circle: record<Omit<CircleAssertion, 'relation'>>({
     circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
   }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
-  bind: record({ topics, ...program, initialState: orNull('state', any), follows }),
+  bind: record({ topics, ...program, initialState: orNull('state', any), follows, laws: may('laws', set(hash, MAX_BIND_LAWS, 1)) }),
   rebind: record({
     topics, ...program, initialState: may('state', any),
     from: must('from', record<{ readonly programHash: string; readonly revision: number }>({ programHash: must('program', hash), revision: must('revision', count()) })),
-    follows, release: may('release', release),
+    follows, release: may('release', release), laws: may('laws', set(hash, MAX_BIND_LAWS, 1)),
   }, a => a.release === undefined || (a.follows === undefined && a.initialState === undefined)),
   seal: record({ action: must('action', text() as Kind<SealableAction>), resource: must('resource', name) }, s => validSeal(s.action, s.resource)),
   wrap_key: record({ wrapKeyHex: must('wrapKey', wrapKey) }),
@@ -392,6 +393,55 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     registry: must('registry', one('interpreter', 'proof', 'finality')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),
     body: may('body', of((v): v is Uint8Array => v instanceof Uint8Array)),
   }),
+  law_policy: record({
+    policy: orNull('policy', record<LawPolicy>({
+      liars: must('liars', count(0, MAX_LAW_CHECKERS - 1)),
+      checkers: must('checkers', set<KeyHex>({ write: wholeKey.write, read: v => wholeKey.read(v) as KeyHex | undefined }, MAX_LAW_CHECKERS, 1)),
+    }, p => p.liars + 1 <= p.checkers.length)),
+  }),
+  law_commit: record({
+    program: must('program', hash),
+    law: must('law', hash),
+    commitment: must('commitment', hash),
+  }),
+  law_show: record({
+    program: must('program', hash),
+    law: must('law', hash),
+    by: must('by', one('proof', 'claims', 'lemma')),
+    from: may('from', hash),
+    output: may('output', hash),
+    marks: may('marks', hash),
+    claims: may('claims', list(record<LawClaim>({ checker: must('checker', keyId), signatureHex: must('signature', bytes(3309)) }), 1, MAX_LAW_CHECKERS)),
+    lawSpec: may('lawSpec', record<Law>({
+      checker: must('checker', hash),
+      asks: must('asks', list(text(MAX_LAW_ASK_BYTES, 0), 2, 2) as unknown as Kind<readonly [string, string]>),
+      shell: orNull('shell', hash),
+      of: must('of', one('answer', 'whole')),
+    })),
+    bound: may('bound', hash),
+  }, a => {
+    if (a.by !== 'proof' && a.bound !== undefined) return false
+    if (a.by === 'claims') {
+      return a.from !== undefined && a.marks !== undefined && a.claims !== undefined
+        && a.lawSpec === undefined
+        && a.claims.every((c, i) => i === 0 || a.claims![i - 1]!.checker < c.checker)
+    }
+    if (a.by === 'lemma') {
+      return a.from !== undefined && a.from !== a.law && a.marks === undefined && a.claims === undefined && a.output === undefined
+        && a.lawSpec === undefined
+    }
+    // by === 'proof': MUST carry proof hash and exact Law descriptor matching `law`; checker descriptors and args come from `lawSpec.checker` in CAS, never from the submitter.
+    return a.from !== undefined && a.marks === undefined && a.claims === undefined
+      && a.lawSpec !== undefined && isLaw(a.lawSpec) && lawId(a.lawSpec) === a.law
+  }),
+  law_convict: record({
+    program: must('program', hash),
+    law: must('law', hash),
+    proof: must('proof', hash),
+    reason: must('reason', text(MAX_LAW_REASON_BYTES, 1)),
+    refuters: must('refuters', set(keyId, MAX_LAW_CHECKERS, 1)),
+    signatures: must('signatures', list(bytes(3309), 1, MAX_LAW_CHECKERS)),
+  }, a => a.refuters.length === a.signatures.length),
 }
 
 /** `[relation, fields]`, as a signed entry has it. */

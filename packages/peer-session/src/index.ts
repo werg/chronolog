@@ -107,6 +107,44 @@ export * from './application-binding.js'
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
 export {
+  LAW_CHECKER_FORMAT,
+  MAX_BIND_LAWS,
+  MAX_LAW_ARG_BYTES,
+  MAX_LAW_ARGS,
+  MAX_LAW_ASK_BYTES,
+  MAX_LAW_CHECKER_STEPS,
+  MAX_LAW_CHECKERS,
+  MAX_LAW_REASON_BYTES,
+  isLaw,
+  isLawChecker,
+  isLawShown,
+  lawCheckersMap,
+  lawClaimMessage,
+  lawCommit,
+  lawId,
+  lawProofKey,
+  lawRefuteMessage,
+  lemmaProgramId,
+  parseLawPolicy,
+  putLawChecker,
+  readLawChecker,
+  shownId,
+  signLawClaim,
+  signLawRefutation,
+  verifyLawClaim,
+  verifyLawRefutation,
+  type Law,
+  type LawChecker,
+  type LawCheckerStep,
+  type LawClaim,
+  type LawConviction,
+  type LawPolicy,
+  type LawProofCheck,
+  type LawProofCheckInput,
+  type LawProofCheckResult,
+  type ShownRecord,
+} from './laws.js'
+export {
   LogService,
   SIGNAL_RING_SIZE,
   SIGNAL_TTL_MS,
@@ -115,8 +153,8 @@ export {
 } from './log-service-runtime.js'
 export { publicNames, type PublicName } from './public-name.js'
 export { restoreLog, type LogHistorySource } from './log-restore.js'
-export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery, type PlaceBelow } from './batch-config.js'
-export type { BatchAdopted, BatchAdoptStep, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchLimits, BatchPlace, BatchPlaceToGoOn, BatchRefused, BatchRow, BatchStarted } from '@chronolog/materializer/batch-program'
+export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery, type PlaceBelow, type TakeChanges } from './batch-config.js'
+export type { BatchAdopted, BatchAdoptStep, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchHeld, BatchLimits, BatchPlace, BatchPlaceToGoOn, BatchRefused, BatchRow, BatchStarted } from '@chronolog/materializer/batch-program'
 export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './authority-index.js'

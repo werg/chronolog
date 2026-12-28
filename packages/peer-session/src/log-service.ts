@@ -402,5 +402,43 @@ export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvi
 
 export { evaluateLogAuthority } from './log-entries.js'
 export { DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
+export {
+  LAW_CHECKER_FORMAT,
+  MAX_BIND_LAWS,
+  MAX_LAW_ARG_BYTES,
+  MAX_LAW_ARGS,
+  MAX_LAW_ASK_BYTES,
+  MAX_LAW_CHECKER_STEPS,
+  MAX_LAW_CHECKERS,
+  MAX_LAW_REASON_BYTES,
+  isLaw,
+  isLawChecker,
+  isLawShown,
+  lawCheckersMap,
+  lawClaimMessage,
+  lawCommit,
+  lawId,
+  lawProofKey,
+  lawRefuteMessage,
+  lemmaProgramId,
+  parseLawPolicy,
+  putLawChecker,
+  readLawChecker,
+  shownId,
+  signLawClaim,
+  signLawRefutation,
+  verifyLawClaim,
+  verifyLawRefutation,
+  type Law,
+  type LawChecker,
+  type LawCheckerStep,
+  type LawClaim,
+  type LawConviction,
+  type LawPolicy,
+  type LawProofCheck,
+  type LawProofCheckInput,
+  type LawProofCheckResult,
+  type ShownRecord,
+} from './laws.js'
 export { installStateTree } from '@chronolog/state-tree'
 export { installRights } from '@chronolog/authority/rights'

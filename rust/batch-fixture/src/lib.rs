@@ -149,6 +149,7 @@ fn names(fact: &Fact, split: u64) -> Vec<(String, Vec<u8>, How)> {
         "put" | "empty" => vec![row(NOTES.as_bytes().to_vec(), How::Write)],
         "judge" if args.len() > 2 => vec![row(bytes(&args, 2), How::Read)],
         "signed" | "unnamed" if args.len() > 3 => vec![row(bytes(&args, 3), How::Read)],
+        "own" if args.len() > 3 => vec![row(bytes(&args, 3), How::Write)],
         "bad" | "keep" | "spin" if args.len() > 3 => vec![row(bytes(&args, 3), How::Write)],
         "many" => many(&args).map(|key| row(key, How::Write)).collect(),
         _ => Vec::new(),
@@ -531,6 +532,29 @@ fn run(f: &Fact, split: u64) -> Res<V> {
 
 fn start(genesis: &[u8], split: u64) -> Res<V> {
     let genesis = V::read(genesis);
+    if let Some(V::M(_)) = genesis.as_ref() {
+        let g = genesis.as_ref().unwrap();
+        if let Some(own) = g.get("own").and_then(|v| v.l()) {
+            let topic = Topic::named("");
+            for r in own {
+                let r = r.l().ok_or(MESSAGE)?;
+                set(topic, &bytes(r, 0), &bytes(r, 1));
+            }
+        }
+        if let Some(rows) = g.get("rows").and_then(|v| v.l()) {
+            let mut by: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
+            for r in rows {
+                let r = r.l().ok_or(MESSAGE)?;
+                by.entry(topic(&bytes(r, 0), split)).or_default().insert(bytes(r, 0), bytes(r, 1));
+            }
+            for (name, rows) in by {
+                let topic = Topic::named(&name);
+                rows.iter().for_each(|(key, row)| set(topic, key, row));
+            }
+        }
+        let begins = g.get("begins").map(|b| ("begins", b.clone()));
+        return Ok(message("done", begins));
+    }
     let Some(rows) = genesis.as_ref().and_then(|g| g.l()) else {
         return Ok(message("refused", [("code", V::T("genesis".into()))]));
     };

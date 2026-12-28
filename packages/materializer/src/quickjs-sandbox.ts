@@ -316,6 +316,8 @@ export interface ReducerInvocationInput {
   readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
   /** The capabilities the log declares (`capability` facts), sorted: programs may ask for these besides the standard words. */
   readonly declaredCapabilities?: readonly string[] | undefined
+  /** Live lookup into `AuthorityRegisters.shown` (`ctx.lawShown(program, law)`). */
+  readonly lawShown?: ((program: string, law: string) => { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null) | undefined
   /**
    * The domain fold's last writes as data (`DomainFoldHeads` of `@chronolog/kernel`):
    * `ctx.topicLastOpId` / SQL `chronolog_topic_last_op` and `ctx.authorLastOpId` /
@@ -612,7 +614,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'lawShown', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -2406,15 +2408,18 @@ export class QuickJsSandbox {
                 }
                 return true
               }
-              const files: Array<readonly [string, string, number, number | undefined, string | undefined]> = []
+              const files: Array<readonly [string, string, number, number | undefined, string | undefined, number | undefined]> = []
               let previous: string | null = null
               const relSet = new Set<string>()
               for (const item of parsedList.files) {
-                if (!Array.isArray(item) || item.length < 3 || item.length > 5) {
+                if (!Array.isArray(item) || item.length < 3 || item.length > 6) {
                   return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
                 }
-                const [rel, blobRef, size, mode, mtimeNs] = item as [unknown, unknown, unknown, unknown, unknown]
-                if ((item.length > 3 && !Number.isSafeInteger(mode)) || (item.length > 4 && (typeof mtimeNs !== 'string' || !/^(?:0|[1-9][0-9]{0,18})$/u.test(mtimeNs)))) {
+                // What is left out before another one is null; the last is never
+                const [rel, blobRef, size, ...more] = item as unknown[]
+                if (more.at(-1) === null) return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+                const [mode, mtimeNs, ino] = more.map(value => value ?? undefined)
+                if ((mode !== undefined && !Number.isSafeInteger(mode)) || (ino !== undefined && !(Number.isSafeInteger(ino) && (ino as number) > 1)) || (mtimeNs !== undefined && (typeof mtimeNs !== 'string' || !/^(?:0|[1-9][0-9]{0,18})$/u.test(mtimeNs)))) {
                   return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
                 }
                 if (typeof rel !== 'string' || !isNormRel(rel)) {
@@ -2433,7 +2438,7 @@ export class QuickJsSandbox {
                 }
                 relSet.add(rel)
                 previous = rel
-                files.push([rel, blobRef, size, mode as number | undefined, mtimeNs as string | undefined])
+                files.push([rel, blobRef, size, mode as number | undefined, mtimeNs, ino as number | undefined])
               }
               // A file the list does not link never came with it
               try { list.check(files.map(([, ref]) => parseCasRef(ref))) } catch { return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' })) }
@@ -2549,7 +2554,7 @@ export class QuickJsSandbox {
               }
 
               dirAt(basePath)
-              for (const [rel, blobRef, size, mode, mtimeNs] of files) {
+              for (const [rel, blobRef, size, mode, mtimeNs, ino] of files) {
                 const target = pathPrefix + rel
                 let existing = getEntry(target)
                 if (existing !== null && existing.kind === 'dir') {
@@ -2575,7 +2580,7 @@ export class QuickJsSandbox {
                   key: utf8(target),
                   value: utf8(JSON.stringify({
                     kind: 'file',
-                    ino: existing !== null && typeof existing.ino === 'number' ? existing.ino : nextIno++,
+                    ino: ino ?? (existing !== null && typeof existing.ino === 'number' ? existing.ino : nextIno++),
                     path: target,
                     ref: blobRef,
                     pageRoot: null,
@@ -2800,6 +2805,13 @@ export class QuickJsSandbox {
               }
               fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
               return held ? ctx.true : ctx.false
+            }
+            case 'lawShown': {
+              const program = vmString(args[0])
+              const law = vmString(args[1])
+              fuel.charge(hostBytesFuel(utf8(program).length + utf8(law).length + 64))
+              const rec = input.lawShown?.(program, law) ?? null
+              return rec === null ? ctx.null : vmView(rec)
             }
             case 'before': case 'deadline': {
               const timeH = args[0], t = timeH !== undefined && ctx.typeof(timeH) === 'number' ? ctx.getNumber(timeH) : NaN, date = input.tx?.authorTimestampMs

@@ -7,7 +7,7 @@
  * Or they offer it beside the log's own (`offer`), for whoever would rather use that one. Nobody has looked at it then, and it costs nobody anything: the device of whoever picks it checks
  * it against the log's spec before it runs (`chosen` in `local-verify.ts`).
  */
-import type { LogApplicationSession } from '@chronolog/peer-session/log-service'
+import { lawId, putLawChecker, type Law, type LogApplicationSession } from '@chronolog/peer-session/log-service'
 import { casRef, type ContentAddressedStore, parseCasRef, putBlobDag, putTreeDag, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/peer-session/kernel'
 import { makeApp, type AppModule } from './app.js'
 import { isBound } from './bind.js'
@@ -33,6 +33,10 @@ export function released(topic: string, module: string, load: (code: string) => 
   return { topic, async get(app) {
     const is = await queryReleased(app, topic)
     if (!is) return null
+    const asks = boundTo(app, topic).config as Partial<Asks> | null
+    if (asks?.law !== undefined && app.session.shownLaw(parseCasRef(is.release), asks.law)?.convicted != null) {
+      throw new Error('This release was convicted under the log law')
+    }
     if (last?.program !== is.program) last = { program: is.program, made: make(app, is.program) }
     const { made } = last
     try { return await made } catch (error) { if (last?.made === made) last = null; throw error }
@@ -61,8 +65,7 @@ export interface Released { readonly release: string; readonly program: string; 
  * `{ handIn, spec }`: it waits, in place of what waited before. Nobody has checked it yet, so it costs nobody anything. `{ over }`: it doesn't wait any more.
  * `{ offer, title }`: it can be had beside the log's own. `{ takeBack }`: not any more, by whoever offered it or may release.
  */
-export const RELEASE_REDUCER = `import { derive } from 'chronolog:derive'
-const REF = /^cas:sha256-[0-9a-f]{64}$/, isRef = x => typeof x === 'string' && REF.test(x);
+export const RELEASE_REDUCER = `const REF = /^cas:sha256-[0-9a-f]{64}$/, isRef = x => typeof x === 'string' && REF.test(x);
 const TITLE = /^[\\p{L}\\p{N}](?:[\\p{L}\\p{M}\\p{N} .,&'()-]{0,58}[\\p{L}\\p{M}\\p{N}.)])?$/u, EACH = 4, ALL = 64;
 export default {
   reduce(state, tx, ctx) {
@@ -96,16 +99,14 @@ export default {
     }
     if (!isRef(release)) return { ok: false, code: 'app:not_a_release' };
     if (!ctx.can('publisher')) return { ok: false, code: 'app:not_yours_to_release' };
-    // The same questions whoever asks, so that one answer serves everybody
-    const pins = '/pkg/spec/spec.json', [checker, second] = ctx.config.derive.descriptors;
-    const [said, too] = [[checker, ['lean-program', 'check', pins]], [second, ['lean-second', pins]]].map(([fn, args]) => derive({ fn, inputs: { args, env: {}, stdinRef: release }, context: null }));
-    for (const it of [said, too]) {
-      if (it.rejected) return { ok: false, code: 'app:not_checked', detail: String(it.rejected) };
-      if (it.exitCode !== 0) return { ok: false, code: 'app:not_proved', detail: it.stderr.slice(0, 300) };
-    }
+    // Unified letting-in (Spec 28 §4.2 part 1): accepted ONLY if shown (by verified proof or L+1 claims) under the log's app law.
+    const releaseHash = release.slice('cas:sha256-'.length);
+    const shown = ctx.lawShown(releaseHash, ctx.config.law);
+    if (!shown || typeof shown.output !== 'string') return { ok: false, code: 'app:not_proved', detail: 'release is not shown under the log law' };
+    const program = 'cas:sha256-' + shown.output;
     const still = holds === true && state && state.waits && state.waits.release === release ? { waits: state.waits } : {};
     const others = state && state.others ? { others: state.others } : {};
-    return { ok: true, state: { release, program: said.stdoutRef, by: tx.account ?? tx.author, at: tx.authorTimestampMs, ...still, ...others } };
+    return { ok: true, state: { release, program, by: tx.account ?? tx.author, at: tx.authorTimestampMs, ...still, ...others } };
   },
   query(state) { return state; },
 };
@@ -126,15 +127,35 @@ export async function putChecker(cas: ContentAddressedStore, checker: Uint8Array
 }
 
 /** What the topic of the releases is bound with. `spec`, `checker` and `second` say of what the descriptors were made, so that others can be made of the same checkers. */
-export interface Asks { readonly derive: { readonly descriptors: readonly [string, string] }; readonly spec: string; readonly checker: string; readonly second: string }
+export interface Asks { readonly derive: { readonly descriptors: readonly [string, string] }; readonly checkerSpec: string; readonly spec: string; readonly checker: string; readonly second: string; readonly law: string }
+/** The canonical Chronolog `Law` for an app release topic (`Asks`). */
+export function appLaw(asks: Pick<Asks, 'checkerSpec' | 'spec'>): Law {
+  return {
+    checker: asks.checkerSpec,
+    asks: [asks.spec, ''],
+    shell: null,
+    of: 'whole',
+  }
+}
 export async function asksOf(cas: ContentAddressedStore, { checker, second }: Checkers, spec: Uint8Array): Promise<Asks> {
   const put = async (bytes: Uint8Array): Promise<string> => casRef((await putBlobDag(cas, bytes, 'public')).hash)
-  return { derive: { descriptors: [await putChecker(cas, checker, spec), await putChecker(cas, second, spec)] }, spec: await put(spec), checker: await put(checker), second: await put(second) }
+  const descriptors: readonly [string, string] = [await putChecker(cas, checker, spec), await putChecker(cas, second, spec)]
+  const checkerSpec = await putLawChecker(cas, {
+    binding: 'self',
+    steps: [
+      { descriptor: descriptors[0], args: ['lean-program', 'check', '/pkg/spec/spec.json'] },
+      { descriptor: descriptors[1], args: ['lean-second', '/pkg/spec/spec.json'] },
+    ],
+  })
+  const specRef = await put(spec)
+  const law = lawId(appLaw({ checkerSpec, spec: specRef }))
+  return { derive: { descriptors }, checkerSpec, spec: specRef, checker: await put(checker), second: await put(second), law }
 }
 
 /** Binds the topic, for an owner or administrator. `spec`: what `ui spec` made. */
 export async function bindReleases(app: LogApplicationSession, topic: string, checkers: Checkers, spec: Uint8Array): Promise<void> {
   const config = await asksOf(app.cas, checkers, spec), module = casRef(await app.cas.put(new TextEncoder().encode(RELEASE_REDUCER), [], 'public')), bound = { topic, module, config }
+  await app.session.publishContent([config.checkerSpec, ...config.derive.descriptors.map(parseCasRef)]).catch(() => undefined)
   if (isBound(app, topic)) await app.rebindTopic(bound)
   else await app.bindTopic(bound)
 }
@@ -149,10 +170,44 @@ async function say(app: LogApplicationSession, topic: string, id: string, comman
   return (await queryReleased(app, topic))!
 }
 const put = async (app: LogApplicationSession, topic: string, bytes: Uint8Array): Promise<string> => (await putBlobDag(app.cas, bytes, app.content.visibilityFor(app.session.domainOf(topic)))).hash
-/** Releases an app: an export of it with its proof (`ui release`). */
+/** Show `(hash, appLaw(asks))` through Chronolog's unified `showLaw` FIRST; throws `app:not_proved` or `app:not_yours_to_release` on failure. */
+async function showAppRelease(app: LogApplicationSession, topic: string, hash: string, asks: Asks): Promise<string> {
+  const law = asks.law ?? lawId(appLaw(asks))
+  const existing = app.session.isLawShown(hash, law) ? app.session.shownLaw(hash, law) : null
+  if (existing !== null && existing.output !== null) return existing.output
+  const visibility = app.content.visibilityFor(app.session.domainOf(topic))
+  const descriptors = asks.derive.descriptors.map(parseCasRef)
+  await app.session.publishContent(visibility === 'public' ? [hash, asks.checkerSpec, ...descriptors] : [asks.checkerSpec, ...descriptors]).catch(() => undefined)
+  try {
+    const shown = await app.session.showLaw({
+      program: hash,
+      law,
+      lawSpec: appLaw(asks),
+      by: 'proof',
+      from: hash,
+      partition: visibility === 'public' ? 'public' : 'private',
+    })
+    if (shown.output === null) throw Object.assign(new Error('The log refused this release: app:not_proved: checker produced no program'), { code: 'app:not_proved' })
+    return shown.output
+  } catch (error) {
+    const err = error as { readonly code?: string; readonly detail?: string; readonly message?: string }
+    if (err.code === 'AUTHORITY_UNAUTHORIZED') {
+      throw Object.assign(new Error('The log refused this release: app:not_yours_to_release'), { code: 'app:not_yours_to_release' })
+    }
+    if (err.code === 'AUTHORITY_LAW_PROOF_INVALID') {
+      const detail = err.detail ?? err.message ?? ''
+      throw Object.assign(new Error(`The log refused this release: app:not_proved: ${detail}`), { code: 'app:not_proved' })
+    }
+    throw error
+  }
+}
+
+/** Releases an app: verifies and lets it in through Chronolog's unified `showLaw` FIRST, then records the release in the topic. */
 export async function release(app: LogApplicationSession, topic: string, id: string, exported: Uint8Array): Promise<Released> {
   const hash = await put(app, topic, exported)
-  return await say(app, topic, id, 'release', { release: casRef(hash) }, [hash])
+  const asks = boundTo(app, topic).config as Asks
+  const programHash = await showAppRelease(app, topic, hash, asks)
+  return await say(app, topic, id, 'release', { release: casRef(hash) }, [hash, programHash])
 }
 /** Hands one in, for whoever may write but not release. `spec`: what `ui spec` made for it, whether that is another one than now or not. */
 export async function handIn(app: LogApplicationSession, topic: string, id: string, exported: Uint8Array, spec: Uint8Array): Promise<Released> {
@@ -237,7 +292,12 @@ export async function takeRelease(app: LogApplicationSession, { releases, rules,
       onlyItsWords(before, after)
       await rebind(app, releases, { config: await asksOf(app.cas, { checker, second }, after) })
     }
-    try { await say(app, releases, id(), 'release', { release, holds: true }, [parseCasRef(release)]) } catch (error) {
+    const asksNow = boundTo(app, releases).config as Asks
+    const hash = parseCasRef(release)
+    try {
+      const programHash = await showAppRelease(app, releases, hash, asksNow)
+      await say(app, releases, id(), 'release', { release, holds: true }, [hash, programHash])
+    } catch (error) {
       if (spec !== was.spec) await rebind(app, releases, { config: was })
       throw String((error as { code?: unknown }).code).startsWith('app:not_proved') ? new Error('Its proof does not hold for what it says of itself, so the page stays as it was') : error
     }

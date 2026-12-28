@@ -1,7 +1,7 @@
 /** What whoever binds or asks a batch program (docs/BATCH_PROGRAMS.md) writes. What runs one is in batch-binding.ts, which only a log with such a binding loads. */
 import { bytesToHex } from '@chronolog/canonical'
 import type { FactLabel } from '@chronolog/kernel'
-import type { BatchLimits } from '@chronolog/materializer/batch-program'
+import type { BatchChanges, BatchHeld, BatchLimits } from '@chronolog/materializer/batch-program'
 import { putBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BatchBinding } from './batch-binding.js'
 import type { LogProgram } from './log-programs.js'
@@ -20,9 +20,14 @@ export interface BatchBindingConfig {
    * this before each name that it gives, and takes it from each that it is told. All that it is bound to lies below this name.
    */
   readonly below?: string
+  /**
+   * Programs (`cas:sha256-…`) that begin with this one, by what `program` or the genesis says. The host reads neither, so here they are named in the clear. A device that starts with
+   * nothing asks for them by these names, in a private domain too.
+   */
+  readonly names?: readonly string[]
 }
-export const batchConfig = (program: Uint8Array, limits: BatchLimits = BATCH_LIMITS, below?: string): BatchBindingConfig =>
-  ({ program: bytesToHex(program), limits: { ...limits }, ...(below === undefined ? {} : { below }) })
+export const batchConfig = (program: Uint8Array, limits: BatchLimits = BATCH_LIMITS, below?: string, names: readonly string[] = []): BatchBindingConfig =>
+  ({ program: bytesToHex(program), limits: { ...limits }, ...(below === undefined ? {} : { below }), ...(names.length === 0 ? {} : { names }) })
 
 /** Stores what a program begins with, for `initialState` of its binding. */
 export const putGenesis = async (cas: ContentAddressedStore, genesis: Uint8Array): Promise<string> => `cas:sha256-${(await putBlobDag(cas, genesis)).hash}`
@@ -46,8 +51,8 @@ export interface BatchAccess {
   parts(domain: string, hashes: readonly string[]): Promise<readonly CasNode[]>
   /** This part is a damaged or wrong one: from now on `parts` looks elsewhere for it. */
   bad(domain: string, hash: string): void
-  /** Brings this content into the store with all it links, if it isn't there. It throws when it is not to be had. */
-  content(hash: string): Promise<void>
+  /** Brings this content of a program of `domain` into the store with all it links, if it isn't there. It throws when it is not to be had. What a public domain runs is asked for by its name: nothing else in the log need say it in the clear. */
+  content(domain: string, hash: string): Promise<void>
   /** Which contents a fact of a private domain means that declares these (`OwnContent.declared`). */
   declared(domain: string, ids: readonly string[], atMs: number): Promise<readonly string[]>
 }
@@ -65,6 +70,9 @@ export interface PlaceBelow {
   readonly topic: string
   readonly atMs: number
 }
+
+/** Gets what differs in `topic`, in parts (`LogSession.changes`). `by`: the program that says it and the topic where that stands, if it isn't the one that was asked. */
+export type TakeChanges = (topic: string, part: BatchChanges, by?: BatchHeld & { readonly topic: string }) => void
 
 /** The program doesn't offer this interface: another version of it may. */
 export class BatchInterfaceUnknownError extends Error {
