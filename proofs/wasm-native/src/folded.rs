@@ -121,7 +121,7 @@ pub fn slice_process(modules: &[(&[u8], bool)]) -> Result<Program, Error> {
 fn too_many(rows: &[[usize; 2]]) -> Error {
     let most: Vec<String> = SETS.iter().map(|set| {
         let of = |tables| set.iter().filter(|rows| **rows == tables).count();
-        format!("{} small, {} large, {} wide and {} huge", of(SMALL), of(LARGE), of(WIDE), of(HUGE))
+        format!("{} small, {} large, {} wide, {} huge and {} giant", of(SMALL), of(LARGE), of(WIDE), of(HUGE), of(GIANT))
     }).collect();
     format!("too many modules for a folded proof: the run has {}, and there are places for {}", rows.len(), most.join(", or ")).into()
 }
@@ -198,21 +198,31 @@ const fn size(class: usize, shards: usize) -> Size {
 }
 /// Tables for modules, as rows of lines and of cells: for 344,000 lines and 118,000 cells (`SMALL`, up to 1 MB and Node.js);
 /// for 1,376,000 and 237,000 (`LARGE`, the shell with all commands); for 2,752,000 and 475,000 (`WIDE`, OpenBLAS at 2.55M lines
-/// and numpy's `_multiarray_umath` at 1.99M lines); and for 5,505,000 and 475,000 (`HUGE`, CPython at 3.07M lines).
+/// and numpy's `_multiarray_umath` at 1.99M lines); for 5,505,000 and 475,000 (`HUGE`, CPython at 3.07M lines);
+/// and for 11,010,000 and 1,900,000 (`GIANT`, CPython lowered for slices, which also writes and reads the frame of each of its
+/// 136,000 stops and has a table of where those lines are: 6.53M lines and 993,000 cells).
 const SMALL: [usize; 2] = [13, 11];
 const LARGE: [usize; 2] = [15, 12];
 const WIDE: [usize; 2] = [16, 13];
 const HUGE: [usize; 2] = [17, 13];
-pub(crate) const TABLES: [[usize; 2]; 4] = [SMALL, LARGE, WIDE, HUGE];
+const GIANT: [usize; 2] = [18, 15];
+pub(crate) const TABLES: [[usize; 2]; 5] = [SMALL, LARGE, WIDE, HUGE, GIANT];
 /// The places of a run's modules: for small programs (4), for shell commands (8), for CPython (16), and for CPython with
-/// large scientific libraries such as numpy's OpenBLAS + `_multiarray_umath` + extensions (32). All of them are proved once
-/// for a run, so what an empty place costs is little, but a proof shows which of these it has.
-const SETS: [&[[usize; 2]]; 4] = [
+/// large scientific libraries such as numpy's OpenBLAS + `_multiarray_umath` + extensions (32); and the last with a `GIANT` place
+/// for a slice of a job of such a program. All of them are proved once for a run, so what an empty place costs is little, but
+/// a proof shows which of these it has. A run takes the first set with room.
+const SETS: [&[[usize; 2]]; 5] = [
     &[SMALL; 4],
     &[LARGE, LARGE, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL],
     &[HUGE, LARGE, LARGE, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL],
     &[
         HUGE, WIDE, WIDE, LARGE, LARGE,
+        SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL,
+        SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL,
+        SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL,
+    ],
+    &[
+        GIANT, WIDE, WIDE, LARGE, LARGE,
         SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL,
         SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL,
         SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL,

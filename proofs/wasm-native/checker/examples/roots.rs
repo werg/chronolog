@@ -1,4 +1,4 @@
-//! `roots <nothing|system|slices|folded> <module>...`: for each module the hash that a proof knows it by, whether that root is for programs with exceptions, which only makes a difference for a library, and its root beside that, as the checker takes it (`wire::write_root`). A module that no run can begin with, or that has no proof, is named on stderr.
+//! `roots <nothing|system|slices|folded|folded-slice> <module>...` (`folded-slice`: of a program whose job is proved step by step): for each module the hash that a proof knows it by, whether that root is for programs with exceptions, which only makes a difference for a library, and its root beside that, as the checker takes it (`wire::write_root`). A module that no run can begin with, or that has no proof, is named on stderr.
 //!
 //! A proof knows a program that throws or catches, has threads or loads libraries by the plain module that it runs as (`wasiProcessProofModule`), so that is what is lowered, hashed and rooted here. A library is lowered as it is loaded, and is known by its own bytes.
 //!
@@ -35,6 +35,7 @@ fn main() {
         Some("system") => Beside::System,
         Some("slices") => Beside::Slices,
         Some("folded") => Beside::Folded,
+        Some("folded-slice") => Beside::FoldedSlice,
         _ => panic!("beside what?"),
     };
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
