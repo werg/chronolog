@@ -922,7 +922,8 @@ impl Vfs {
             return Ok(Some(device));
         }
         let Some(mut st) = self.stat(path)? else { return Ok(None) };
-        if let Some((Ns::Mnt, sub)) = self.place(path) {
+        // Only the engine that runs a job in slices chooses inodes; a whole run has those that its files were made with
+        if let (true, Some((Ns::Mnt, sub))) = (self.in_slices, self.place(path)) {
             let made = self.mnt_overlay.contains_key(&sub);
             if sub != "/" && (made || (self.drive.mounted && self.record_mnt_read(&sub)?.is_some_and(|e| e.ino.is_none()))) {
                 st.ino = self.drive_ino(&sub, st.kind)?;
@@ -945,7 +946,7 @@ impl Vfs {
             return Ok(Some(Vec::new()));
         }
         let mut items = self.readdir(path)?;
-        if let (Some((Ns::Mnt, sub)), Some(items)) = (self.place(path), &mut items) {
+        if let (true, Some((Ns::Mnt, sub)), Some(items)) = (self.in_slices, self.place(path), &mut items) {
             // In the order of their names, as the runtime looks at them
             for item in items.iter_mut() {
                 let child = if sub == "/" { alloc::format!("/{}", item.name) } else { alloc::format!("{sub}/{}", item.name) };
@@ -1278,7 +1279,7 @@ impl Vfs {
             return Ok(ERRNO_SUCCESS);
         }
         if st.kind == NodeKind::Symlink {
-            let ino = if from_ns == Ns::Mnt { Some(self.drive_ino(&from, st.kind)?) } else { None };
+            let ino = if self.in_slices && from_ns == Ns::Mnt { Some(self.drive_ino(&from, st.kind)?) } else { None };
             if dst.is_some() {
                 self.unlink(to_raw, false)?;
             }
@@ -1333,7 +1334,7 @@ impl Vfs {
             return Ok(ERRNO_SUCCESS);
         }
         // It is the file that was there, whatever it replaces
-        let ino = if from_ns == Ns::Mnt && st.kind == NodeKind::File { Some(self.drive_ino(&from, st.kind)?) } else { None };
+        let ino = if self.in_slices && from_ns == Ns::Mnt && st.kind == NodeKind::File { Some(self.drive_ino(&from, st.kind)?) } else { None };
         let (bytes, base) = match self.open_stored(from_raw)? {
             Some(file) => (file, true),
             None => self.read_overlay(from_raw),
