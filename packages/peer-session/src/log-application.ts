@@ -6491,8 +6491,9 @@ export class LogApplicationSession {
       let res = await this.session.syncWithHost(afterBoot, { told: true, keepBoxless })
       if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
-      // domains again from the newest checkpoint, then go on from there. So with those that lack content
-      const behind = [...new Set([...this.session.prunedBehind(), ...this.session.domains.flatMap(({ domain }) => this.session.lacksContent(domain) ? [domain] : [])])]
+      // domains again from the newest checkpoint, then go on from there. So with those that lack content,
+      // and those at a step this device can't finish that others did
+      const behind = [...new Set([...this.session.prunedBehind(), ...this.session.domains.flatMap(({ domain }) => this.session.lacksContent(domain) ? [domain] : []), ...await this.#finishedElsewhere()])]
       if (behind.length > 0 && this.#checkpointTrust !== 'none') {
         const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set(behind)) })
         res = await this.session.syncWithHost(response, { told: true })
@@ -6609,6 +6610,28 @@ export class LogApplicationSession {
    * claimer's role. A refused or missing checkpoint leaves the domain to replay from the genesis.
    */
   #readingCheckpoints = 0
+
+  /** By domain, the newest signed state this device has gone to past a step it couldn't finish. */
+  readonly #wentOnFrom = new Map<string, number>()
+
+  /**
+   * The domains where this device stands at a step it can't finish and a signed state covers that step: others finished it,
+   * and this device goes on from their state, as one that is new to the log would.
+   */
+  async #finishedElsewhere(): Promise<readonly string[]> {
+    if (this.#checkpointTrust === 'none' || this.session.host === null) return []
+    const found: string[] = []
+    for (const [domain, stop] of this.session.interruptedFolds) {
+      const at = stop.reason === 'host-fault' && stop.factId !== undefined ? this.session.knownFact(domain, stop.factId)?.head.at : undefined
+      if (at === undefined || at === null || !this.#readable(domain)) continue
+      // A service that doesn't answer now is asked again by the next sync
+      const latest = await this.session.host.getLatestCheckpoint(this.logId, domain, this.session.reader(domain)).catch(() => null)
+      if (latest?.bundle === undefined || latest.throughMs < at || latest.throughMs <= (this.#wentOnFrom.get(domain) ?? Number.NEGATIVE_INFINITY)) continue
+      this.#wentOnFrom.set(domain, latest.throughMs)
+      found.push(domain)
+    }
+    return found
+  }
 
   /**
    * Why domains here lack history nobody gives this device any more: the service dropped it, and no
