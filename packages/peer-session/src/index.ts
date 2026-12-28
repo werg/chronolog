@@ -192,7 +192,7 @@ export type {
   EffectSinkContract,
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
-export { can, capsOf, holdersOf, holdsWithin, withinUntil } from './authority-rights.js'
+export { can, capsOf, holdersOf, holdsWithin, lacksOf, withinUntil } from './authority-rights.js'
 export { bindingProgramHash, programBytes, releaseBytes, releaseDigest } from './named-bytes.js'
 export * from './program-registry.js'
 export * from './negentropy-index.js'
