@@ -8,10 +8,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.15.0] - 2026-12-28
+
+### Outer shell
+
 - **A program's proof can be checked with only the parts of the program that the run used** ([WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md)): a large program is lowered to a file in chunks, and the run lists those it read. The checker takes such proofs with `chronolog_zk_verify_file`. Such proofs have kind 3 (folded ones 2, 4 and 5).
 - **Breaking: proofs, module roots and checker pins from before are not taken.** An instruction of a lowered program is written differently, and the modules of the prover and checker are rebuilt.
 - Steps of a job whose program takes signals are proved, CPython among them. A step of a job with POSIX processes is refused.
-- Steps of a job whose program takes signals are proved. A step of a job with POSIX processes is refused, and CPython's step form is still larger than any folded proof has room for.
+- **A device stopped at a command it can't finish goes on from what others signed.** It stayed stopped there even after a reload, while a new device with the same fault showed the whole page from the signed checkpoint. It now takes a signed checkpoint that covers the command, its own or another's, unless it is set to take none.
 - A device folding several commands at once no longer spins for ever, its tab or process answering nothing, when they set time limits or sent to another topic: a command that read the limits or the waiting rows an earlier one had left was run again every time.
 - A run decodes a package once where it decoded it twice, to find its files and again for its pinned builds.
 - A check that bytes are canonical CBOR no longer writes the decoded value again to compare: the decoder refuses every other encoding itself. It was a large part of a device's first command in Chronolog OS, which came a quarter sooner without it.
