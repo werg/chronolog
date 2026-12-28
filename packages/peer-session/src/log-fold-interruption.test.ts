@@ -216,6 +216,50 @@ describe('a fold interrupted by a fault of this device', () => {
     await writer.close()
   }, 120_000)
 
+  it.each(['another\'s', 'its own'])('goes on from a signed state that covers %s command it cannot finish, and stays stuck where it takes no checkpoints', async whose => {
+    const { host, owner, genesis } = await page()
+    const writer = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
+    await writer.sync()
+    const identity = createLogIdentity()
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+    // A device whose runtime runs out of memory on this command for good
+    const real = new QuickJsSandbox()
+    const sandbox: ReducerSandbox = {
+      get sqliteBuiltinId() { return real.sqliteBuiltinId },
+      get disposed() { return real.disposed },
+      async invoke(input: ReducerInvocationInput) {
+        if ((input.payload as { crash?: boolean } | null)?.crash === true) throw new RangeError('WebAssembly.Memory(): could not allocate memory')
+        return real.invoke(input)
+      },
+      dispose: () => real.dispose(),
+    }
+    const open = async (options: { readonly checkpoints?: { readonly trust: 'none' } } = {}, store = new MemoryBytesStore()) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host, store, sandbox: { ...sandbox, get disposed() { return false }, get sqliteBuiltinId() { return real.sqliteBuiltinId }, dispose: () => {} }, syncIntervalMs: 0, ...options })
+      await app.sync()
+      return app
+    }
+    const stuck = await open(), refusing = await open({ checkpoints: { trust: 'none' } })
+    const author = whose === 'its own' ? stuck : writer
+    const op = await author.write('doc', 'see', { ref: null, crash: true })
+    await writer.sync()
+    expect(await (await writer.write('doc', 'see', { ref: null })).finalized()).toMatchObject({ outcome: 'accepted' })
+    for (const device of [stuck, refusing]) {
+      await device.sync()
+      expect(device.status.interruptedFolds).toMatchObject([{ reason: 'host-fault', factId: op.id }])
+    }
+
+    await writer.publishCheckpoint()
+    await vi.waitFor(async () => { await writer.sync(); expect(await host.getLatestCheckpoint(genesis.logId, '/')).not.toBeNull() }, { timeout: 30_000, interval: 200 })
+    await vi.waitFor(async () => { await stuck.sync(); expect(stuck.status.interruptedFolds).toEqual([]) }, { timeout: 30_000, interval: 200 })
+    expect(stuck.session.checkpointBaseOf('/')).toBeDefined()
+    expect(await stuck.query('doc', null)).toEqual(await writer.query('doc', null))
+    // It writes and reads on
+    expect(await (await stuck.write('doc', 'see', { ref: null })).finalized()).toMatchObject({ outcome: 'accepted' })
+    await refusing.sync()
+    expect(refusing.status.interruptedFolds).toMatchObject([{ reason: 'host-fault', factId: op.id }])
+    await Promise.all([stuck.close(), refusing.close(), writer.close()])
+  }, 120_000)
+
   it.each(['here', 'by another tab'])('goes on when somebody puts the content into the store %s, though nobody else gives it', async where => {
     const { host, owner, genesis } = await page()
     const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

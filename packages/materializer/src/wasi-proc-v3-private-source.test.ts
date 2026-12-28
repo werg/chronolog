@@ -14,7 +14,7 @@ import { device, wat } from './wasi-proc-v3-test-fixture.js'
 type Ref = { readonly profile: string; readonly id?: string; readonly hash?: string; readonly bytes: number; readonly mediaType: string }
 type Entry = [name: string, mode: string, sha: string, ref: JsonValue]
 type Tree = { readonly [name: string]: string | Uint8Array | Tree }
-interface Way { readonly resident?: boolean; readonly public?: boolean }
+interface Way { readonly resident?: boolean; readonly public?: boolean; readonly accounts?: { readonly owner: string; readonly signer: string } }
 
 const HEAD = '1'.repeat(40)
 const idOf = (ref: Ref): string => (ref.id ?? ref.hash)!
@@ -84,7 +84,7 @@ async function page(program: Uint8Array, given: Tree | ((log: ReturnType<typeof 
       sandbox: { invoke: ({ payload }: { payload: JsonValue }) => Promise.resolve({ ok: true, value: answers(payload) }) } as never,
       ...(way.public === true ? {} : { privateContent: { get: async (ref: JsonValue) => get(idOf(ref as unknown as Ref)) } }),
     })
-    const request = { fn, inputs: way.resident === true ? { quantum: { entry: '_start', topicWrites: ['source'] } } : { intentId: '4'.repeat(64), writes: ['source'] }, context: {} }
+    const request = { fn, inputs: way.resident === true ? { quantum: { entry: '_start', topicWrites: ['source'], ...way.accounts } } : { intentId: '4'.repeat(64), writes: ['source'] }, context: {} }
     await table.resolve(request, view)
     const output = table.known(request)!.output as { rejected?: string; exitCode?: number; writes?: { source?: { arguments: { commits: [{ treeRef: string; files: number }] } }[] } }
     const commit = output.writes?.source?.[0]?.arguments.commits[0]
@@ -112,6 +112,12 @@ const FILES: Tree = { 'a.txt': 'a', lib: { 'x.txt': 'x', 'y.txt': 'y' }, 'z.txt'
 const WAYS: [string, Way][] = [['one-shot, private', {}], ['resident, public', { resident: true, public: true }]]
 const interrupted = (error: unknown): unknown => (error as { code?: unknown }).code
 const NOT_JSON = utf8('no tree'), DEEP = utf8(`{"format":"chronolog-source-tree/v2","entries":${'['.repeat(100_000)}${']'.repeat(100_000)}}`)
+
+it('lands what a job changed in /src only by a step of the account that started it', async () => {
+  const by = async (signer: string) => (await page(writes('/src/lib/new'), FILES, { resident: true, public: true, accounts: { owner: 'ada', signer } })).run()
+  expect(await by('ada')).toMatchObject({ outcome: 0, files: 5 })
+  expect(await by('bob')).toEqual({ outcome: 'wasi:another_writer' })
+})
 
 describe.each(WAYS)('/src of a %s run', (_what, way) => {
   it('waits for a directory that is not here, and then commits all files', async () => {

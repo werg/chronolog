@@ -18,6 +18,7 @@ const bounds: Readonly<Record<string, { maxStates?: number; maxDepth?: number; t
   DerivedCommands: { maxStates: 600_000 },
   DomainBegins: { maxStates: 600_000, timeout: 120_000 },
   OrderedRules: { maxStates: 1_700_000, timeout: 400_000 },
+  'ProcessAccounts-starter': { expectedViolation: 'SentByWhoTyped' },
   ProcessSchedule: { maxStates: 200_000, timeout: 120_000 },
   'ProcessSchedule-limits': { maxStates: 250_000, timeout: 180_000 },
   'ProcessSchedule-steps': { maxStates: 150_000, timeout: 120_000 },

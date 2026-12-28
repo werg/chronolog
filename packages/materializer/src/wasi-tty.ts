@@ -316,6 +316,16 @@ export class Terminal {
     return { echo, signals }
   }
 
+  /** Whether there is a canonical line that nothing has ended yet. */
+  get unfinished(): boolean { return this.#pending.line.length > 0 || this.#pending.next }
+
+  /** Drop that line, as where another takes over the typing. Answers what is echoed. */
+  discardLine(): Uint8Array {
+    if (!this.unfinished) return new Uint8Array(0)
+    this.#pending = NOTHING
+    return this.has(ECHO) ? postOutput(this.#termios, Uint8Array.of(10)) : new Uint8Array(0)
+  }
+
   /** How much a read may have now: one line in canonical mode, or the end of the file. */
   readable(): { readonly count: number; readonly eof: boolean } {
     const [end] = this.#eofs, limit = end ?? this.input.length
