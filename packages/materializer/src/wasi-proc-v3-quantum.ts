@@ -199,6 +199,7 @@ interface StoredOpenFd {
   readonly writable: boolean
   readonly writeOnly?: true
   readonly append: boolean
+  readonly nonblock?: true
   readonly dirty: boolean
   /** A file's content, which the checkpoint links. Without it the file is opened again where it is: a package's, or an unchanged Chronolog virtual one. */
   readonly content?: StoredContent
@@ -283,7 +284,7 @@ interface StoredWasiHostState {
   readonly tty?: ProcTtySpec
   /** The guest's terminal mode, its unfinished canonical line and end-of-file marks in `stdinBase64`. */
   readonly terminal?: StoredTerminal
-  /** O_NONBLOCK set on standard input: an empty read answers EAGAIN instead of waiting. */
+  /** O_NONBLOCK of standard input, where `openFds` doesn't have it (`QuantumFd.nonblock`). */
   readonly stdinNonblock?: true
   readonly frame?: JsonValue | null
   /** The sockets of its processes. */
@@ -1729,6 +1730,8 @@ interface QuantumFd {
   /** Opened without the right to read: reads and maps are refused. */
   readonly writeOnly?: true
   readonly append: boolean
+  /** O_NONBLOCK of an open terminal: an empty read answers EAGAIN instead of waiting. */
+  nonblock?: boolean
   dirty: boolean
   detached?: boolean
   /** `/dev/chronolog`: the request written so far (its answer is `data`). */
@@ -2357,7 +2360,6 @@ function buildQuantumWasiHost(init: {
     }
   }
   const tty = init.state.tty
-  let stdinNonblock = init.state.stdinNonblock === true
 
   const net = new LocalNetwork()
   net.opened = () => liveFds()
@@ -2618,7 +2620,7 @@ function buildQuantumWasiHost(init: {
   const builtin = (kind: 'stdin' | 'stdout' | 'stderr' | 'preopen', writable: boolean): QuantumFd =>
     ({ kind, path: kind === 'preopen' ? '/' : `/dev/${kind}`, data: new Uint8Array(0), offset: 0, writable, append: kind === 'stdout' || kind === 'stderr', dirty: false })
   /** The open descriptions of the checkpoint, by its numbers for them. Processes that have one in common share its position. */
-  const open = new Map<number, QuantumFd>(extUsed ? [] : [[0, builtin('stdin', false)], [1, builtin('stdout', true)], [2, builtin('stderr', true)], [3, builtin('preopen', true)]])
+  const open = new Map<number, QuantumFd>(extUsed ? [] : [[0, { ...builtin('stdin', false), nonblock: init.state.stdinNonblock === true }], [1, builtin('stdout', true)], [2, builtin('stderr', true)], [3, builtin('preopen', true)]])
   /** The contents of the checkpoint's open files that nothing compared with their paths or changed since. */
   const fromBefore = new WeakSet<PagedFile>()
   if (init.state.openFds !== undefined) {
@@ -2652,6 +2654,7 @@ function buildQuantumWasiHost(init: {
           writable: saved.writable,
           ...(saved.writeOnly && { writeOnly: true }),
           append: saved.append,
+          ...(saved.nonblock && { nonblock: true }),
           dirty: saved.dirty,
           ...(saved.detached ? { detached: true } : {}),
           ...(saved.requestBase64 !== undefined ? { request: base64ToBytes(saved.requestBase64) } : {}),
@@ -3609,7 +3612,7 @@ function buildQuantumWasiHost(init: {
       const rc = me.ext.openDevice(full, fd, opensToRead(rights), opensToWrite(rights), (fdflags & 4) !== 0)
       if (rc !== undefined && rc !== 0) return rc
       // Another description of the terminal that the job is at
-      if (rc === undefined) me.ext.table.files.set(fd, { kind: 'stdin', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
+      if (rc === undefined) me.ext.table.files.set(fd, { kind: 'stdin', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, ...((fdflags & 4) !== 0 && { nonblock: true }), dirty: false })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     }
@@ -3825,7 +3828,7 @@ function buildQuantumWasiHost(init: {
       const entry = me.ext.table.files.get(fd)
       if (isStdio(entry)) {
         view.setUint8(p, 2)
-        view.setUint16(p + 2, entry!.kind === 'stdin' && stdinNonblock ? 4 : entry!.append ? 1 : 0, true)
+        view.setUint16(p + 2, entry!.nonblock ? 4 : entry!.append ? 1 : 0, true)
         // A terminal cannot seek or tell, which is how Preview 1 guests recognize one (isatty).
         const rights = tty !== undefined ? 0x1fff_ffffn & ~0x24n : 0x1fff_ffffn
         view.setBigUint64(p + 8, rights, true)
@@ -3851,7 +3854,7 @@ function buildQuantumWasiHost(init: {
       // Only standard input can wait; APPEND is fixed at open. Other flags are not supported.
       if (flags & ~5 || (flags & 1) !== (entry.append ? 1 : 0)) return 58
       if (flags & 4 && entry.kind !== 'stdin') return 58
-      if (entry.kind === 'stdin') stdinNonblock = (flags & 4) !== 0
+      if (entry.kind === 'stdin') entry.nonblock = (flags & 4) !== 0
       return 0
     },
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
@@ -3876,7 +3879,7 @@ function buildQuantumWasiHost(init: {
         // Raw mode with VMIN 0 never waits. Otherwise an empty terminal read suspends the guest.
         const waits = tty !== undefined && tty.blockingStdin !== false && outside.waits
         if (total === 0 && asked > 0 && waits) {
-          if (stdinNonblock) return 6
+          if (entry.nonblock) return 6
           // A program with events of its own goes back to them when one comes: the read says AGAIN
           if (me.takesEvents && inbox.some(isEvent)) return 6
           return waitFor(me.takesEvents ? { stdin: true, event: true } : { stdin: true })
@@ -4898,6 +4901,7 @@ function buildQuantumWasiHost(init: {
         if (entry.content !== undefined && first === undefined) contents.set(entry.content, fd)
         openFds.push({
           fd, path: entry.path, ...(entry.name === undefined ? {} : { name: entry.name }), ...(entry.readOnly && { readOnly: true }), offset: entry.offset, writable: entry.writable, ...(entry.writeOnly && { writeOnly: true }), append: entry.append,
+          ...(entry.nonblock && { nonblock: true }),
           dirty: entry.dirty,
           ...(first !== undefined ? { contentOf: first } : entry.content !== undefined && !entry.inPlace ? { content: saveContent(entry.content) } : {}),
           ...(entry.control !== undefined ? { control: entry.control } : {}),
@@ -4967,7 +4971,7 @@ function buildQuantumWasiHost(init: {
         ...(!several && since !== undefined ? { pollSince: since } : {}),
         ...(tty !== undefined ? { tty } : {}),
         ...(tty !== undefined ? { terminal: outside.snapshot() } : {}),
-        ...(stdinNonblock ? { stdinNonblock: true as const } : {}),
+        ...(!extUsed && first?.ext.table.files.get(0)?.nonblock ? { stdinNonblock: true as const } : {}),
         ...(frame() !== null ? { frame: frame() } : {}),
       }
       const streams = { stdin: stdinOff === 0 ? stdinBuf : stdinBuf.slice(stdinOff), stdout: stdout.kept(), stderr: stderr.kept() }
