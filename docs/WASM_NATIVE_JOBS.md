@@ -1,6 +1,6 @@
 # Wasm-native proofs of long jobs
 
-Status: slices of a job of one process without files are proved, and a chain of them is checked by names, in Rust (`proofs/wasm-native/src/slices.rs`). A device can go on by them without running anything (`packages/materializer/src/job-slices.ts`), but no session does it yet: the checker that Chronolog pins refuses slices, so nothing on a device can say that one is proved. [What is built](#what-is-built) has the figures and the limits. The rest of the page is the design. Where a number is measured, it says by what.
+Status: slices of a job of one process without a drive are proved, by the native prover, and a device goes on by them without running anything (`packages/materializer/src/job-slices.ts`), step by step or by one proof of the chain. No session makes or uses such proofs yet. [What is built](#what-is-built) has the figures and the limits. The rest of the page is the design. Where a number is measured, it says by what.
 
 A long job runs in slices. Each goes on from the state that the last one saved. This page says how a slice gets a proof, so that a replica can take the state after it without running anything, and how a run of any length is cut into proofs.
 
@@ -166,7 +166,8 @@ Each has a test that tries it and has to fail, with a proof that holds next to i
 - **Lines for frames** (`lower/src/slices.rs`): for each stop some that write its frame as the runtime has it, and some that read it. A table of public cells (`Space::Sites`) says which lines belong to which stop. The system goes to them between slices, and they talk to it through a few cells (`Space::Border`).
 - **The system** (`seal/system/src/slices.rs`, built as `slices.wasm`): takes the state before in, runs the slice, hashes the state after it, and says the slice's name. It looks only at the pages that the prover names, and has a row for all others.
 - **The chain** (`src/slices.rs`): `follow` makes each name from the end of the slice before, so nothing that somebody hands in is compared with anything but a name.
-- **On a device** (`packages/materializer/src/job-slices.ts`): the same names in TypeScript, and from each slice the checkpoint that the runtime would have saved, to the byte. The runtime goes on from it, and `ContinuationChain.advanceFromSlices` moves a chain by it. Whether a slice is proved is asked of the caller.
+- **On a device** (`packages/materializer/src/job-slices.ts`): the same names in TypeScript, and from each slice the checkpoint that the runtime would have saved, to the byte. The runtime goes on from it, and `ContinuationChain.advanceFromSlices` moves a chain by it. Whether a slice is proved is asked of the caller, or of the checker (`slicesHold`).
+- **Proving a recorded job** (`proveJobSlicesWith`, `packages/materializer/src/native-process-prover.ts`): from the job and the fuel of each step. A job that opened files of its packages needs their bytes, too: run every step of the job with the store `jobContent(cas).cas`, and give the prover that `content`. `checkJobSlicesWith` says, without proving, whether every step has a proof.
 
 **Compared with the runtime:** 320 jobs with 3,891 slices leave the same frames, globals and memory (`tests/slices.rs`, `SLICES_OF`). For the jobs in `tests/slices.txt` also the state's name is the same, as TypeScript makes it from the runtime's checkpoint.
 

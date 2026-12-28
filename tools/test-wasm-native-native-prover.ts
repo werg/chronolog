@@ -1,5 +1,5 @@
 // Proves recorded runs with the machine's prover (proofs/wasm-native/native) and checks each certificate as a device does: a run that reads a file, and one that starts another program. Then the steps of
-// a recorded job, which makes files on the drive: a device that runs nothing takes each by its proof, and all of them by one.
+// recorded jobs, which make files on the drive and read one of their package: a device that runs nothing takes each step by its proof, and all of them by one.
 //
 //   node --import tsx tools/test-wasm-native-native-prover.ts     builds the prover first. Some GB of memory and some minutes
 //
@@ -13,15 +13,15 @@ import { fileURLToPath, URL } from 'node:url'
 import console from 'node:console'
 import process from 'node:process'
 import { CASES, scenarioStore, type Case } from '../packages/materializer/src/wasi-process-proof-fixture.js'
-import { adoptWasiProcessProof, putWasiProcessProof, runWasiProcessForProof, type WasiProcessProof } from '../packages/materializer/src/wasi-process-proof.js'
-import { checkWasmNativeWith, proveJobSlicesWith, proveWasmNativeWith } from '../packages/materializer/src/native-process-prover.js'
+import { adoptWasiProcessProof, jobContent, putWasiProcessProof, runWasiProcessForProof, type WasiProcessProof } from '../packages/materializer/src/wasi-process-proof.js'
+import { checkJobSlicesWith, checkWasmNativeWith, proveJobSlicesWith, proveWasmNativeWith } from '../packages/materializer/src/native-process-prover.js'
 import { followJobSliceChain, followJobSlices, type JobState, putJobState, type SlicedJob, slicesHold } from '../packages/materializer/src/job-slices.js'
 import { compileWasmContinuation } from '../packages/materializer/src/wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from '../packages/materializer/src/wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../packages/materializer/src/wasi-proc-v3.js'
 import binaryen from 'binaryen'
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag } from '@chronolog/records'
 
 const root = fileURLToPath(new URL('../', import.meta.url)), crate = `${root}proofs/wasm-native/native`
 assert.equal(spawnSync(process.env.CHRONOLOG_PROOF_CARGO ?? 'cargo', ['build', '--locked', '--release'], { cwd: crate, stdio: 'inherit' }).status, 0, 'the prover was not built')
@@ -68,40 +68,55 @@ const executables = Array.from({ length: 40 }, (_, i) => {
 })
 await assert.rejects(checkWasmNativeWith(prover, { ...many, input: { ...many.input, executables } }, work), /WASM_NATIVE_TOO_LARGE: too many modules/u)
 await assert.rejects(checkWasmNativeWith(prover, { ...many, input: { ...many.input, format: 'nothing' as typeof many.input.format } }, work), /WASM_NATIVE_NO_PROOF/u)
-// A long job, recorded on the runtime step by step
-const QUANTUM = 16_000, bytes = binaryen.parseText(await readFile(`${root}proofs/wasm-native/tests/driven.wat`, 'utf8')).emitBinary()
-const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-const compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: 1 << 20, allowWasi: true, polls: 'io+fuel', residency: true })
-const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 1 << 20, maxFuel: 1 << 24, program: await putWasmContinuationProgram(cas, compiled, 'public') }
-const checkpoints: string[] = []
-for (let at: string | undefined; ;) {
-  const quantum = { entry: '_start', quantumFuel: QUANTUM, save: true, ...(at === undefined ? { argv: ['job'], stdin: '' } : { checkpointRoot: at }) }
-  at = ((await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum, intentId: '' } })).output as { checkpointRoot?: string }).checkpointRoot
-  if (at === undefined) break
-  checkpoints.push(at)
-}
-assert(checkpoints.length >= 2, 'a job of some steps')
-const header = JSON.parse(decodeUtf8((await cas.get(parseCasRef(checkpoints[0]!), 'public'))!.bytes)) as { commitment: string }
-const job: SlicedJob = {
-  module: casRef((await putBlobDag(cas, bytes, 'public')).hash), commitment: header.commitment,
-  of: { args: ['job'], env: {}, stdin: utf8(''), timeMs: 0, intentId: '', maxFuel: 1 << 24, maxMemoryBytes: 1 << 20, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
-}
-const steps = Array.from({ length: checkpoints.length + 1 }, () => ({ quantumFuel: QUANTUM }))
-let start = performance.now()
-const proved = await proveJobSlicesWith(prover, job, steps, cas, work)
-console.log(`a job of ${steps.length} steps: proved in ${Math.round(performance.now() - start)} ms, a chain of ${proved.chain.length} bytes, size ${proved.size}`)
+// Long jobs, recorded on the runtime step by step: one that makes files on the drive, and one that reads a file of its package
+const QUANTUM = 16_000, MEMORY = 1 << 20, MAX_FUEL = 1 << 24
 
-// A device that runs nothing takes each step by its proof, and has the checkpoint of the runtime after each
-const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
-let state: JobState | null = null
-for (const [i, told] of proved.slices.entries()) {
-  state = await followJobSlices(job, state, [told], slicesHold(cas, job, [proved.proofs[i]!]))
-  if (i < checkpoints.length) assert.equal(await putJobState(other, job, state!, QUANTUM), checkpoints[i], `the checkpoint after step ${i}`)
-  else assert.equal(state, null, 'the job ended')
+/** A job of the program in `proofs/wasm-native/tests/<name>.wat`, run step by step as whoever wants it proved runs it. */
+async function recordedJob(name: string, files?: Readonly<Record<string, Uint8Array>>) {
+  const bytes = binaryen.parseText(await readFile(`${root}proofs/wasm-native/tests/${name}.wat`, 'utf8')).emitBinary()
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), content = jobContent(cas)
+  const compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: MEMORY, allowWasi: true, polls: 'io+fuel', residency: true })
+  const packages: Record<string, string> = files === undefined ? {} : { data: (await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { ...files } })).ref }
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: MAX_FUEL, program: await putWasmContinuationProgram(cas, compiled, 'public'), packages }
+  const checkpoints: string[] = []
+  for (let at: string | undefined; ;) {
+    const quantum = { entry: '_start', quantumFuel: QUANTUM, save: true, ...(at === undefined ? { argv: ['job'], stdin: '' } : { checkpointRoot: at }) }
+    at = ((await executeWasiProcV3({ cas: content.cas, descriptor, partition: 'public', context: {}, inputs: { quantum, intentId: '' } })).output as { checkpointRoot?: string }).checkpointRoot
+    if (at === undefined) break
+    checkpoints.push(at)
+  }
+  assert(checkpoints.length >= 2, 'a job of some steps')
+  const header = JSON.parse(decodeUtf8((await cas.get(parseCasRef(checkpoints[0]!), 'public'))!.bytes)) as { commitment: string }
+  const job: SlicedJob = {
+    module: casRef((await putBlobDag(cas, bytes, 'public')).hash), commitment: header.commitment,
+    of: { args: ['job'], env: {}, stdin: utf8(''), timeMs: 0, intentId: '', maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages, executables: [], writes: [] },
+  }
+  return { cas, content, job, checkpoints, steps: Array.from({ length: checkpoints.length + 1 }, () => ({ quantumFuel: QUANTUM })) }
 }
-start = performance.now()
-assert.equal(await followJobSliceChain(cas, job, null, proved.slices, proved.chain, proved.size), null)
-console.log(`its chain: checked in ${Math.round(performance.now() - start)} ms`)
+
+/** Proves the job, and follows it as a device that runs nothing: step by step, and by its chain. */
+async function provedJob(name: string, files?: Readonly<Record<string, Uint8Array>>) {
+  const { cas, content, job, checkpoints, steps } = await recordedJob(name, files)
+  const would = await checkJobSlicesWith(prover, job, steps, cas, { ...work, content })
+  let start = performance.now()
+  const proved = await proveJobSlicesWith(prover, job, steps, cas, { ...work, content })
+  console.log(`${name}: a job of ${steps.length} steps proved in ${Math.round(performance.now() - start)} ms, a chain of ${proved.chain.length} bytes, size ${proved.size}`)
+  assert.deepEqual([proved.size, proved.modules], [would.size, would.modules])
+  // Each step by its proof: the checkpoint of the runtime after each
+  const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  let state: JobState | null = null
+  for (const [i, told] of proved.slices.entries()) {
+    state = await followJobSlices(job, state, [told], slicesHold(cas, job, [proved.proofs[i]!]))
+    if (i < checkpoints.length) assert.equal(await putJobState(other, job, state!, QUANTUM), checkpoints[i], `the checkpoint after step ${i}`)
+    else assert.equal(state, null, 'the job ended')
+  }
+  start = performance.now()
+  assert.equal(await followJobSliceChain(cas, job, null, proved.slices, proved.chain, proved.size), null)
+  console.log(`${name}: its chain checked in ${Math.round(performance.now() - start)} ms`)
+  return { cas, job, steps, proved }
+}
+
+const { cas, job, steps, proved } = await provedJob('driven')
 // What is not what happened has no proof
 const last = proved.slices.at(-1)!, lie = [...proved.slices.slice(0, -1), { ...last, stdout: utf8('a lie') }]
 await assert.rejects(followJobSlices(job, null, lie, slicesHold(cas, job, proved.proofs)), /WASI_PROCESS_PROOF_INVALID/u)
@@ -109,4 +124,10 @@ await assert.rejects(followJobSliceChain(cas, job, null, lie, proved.chain, prov
 await assert.rejects(followJobSliceChain(cas, job, null, proved.slices.slice(0, -1), proved.chain, proved.size), /WASI_PROCESS_PROOF_INVALID/u)
 await assert.rejects(followJobSliceChain(cas, { ...job, of: { ...job.of, args: ['job', 'other'] } }, null, proved.slices, proved.chain, proved.size), /WASI_PROCESS_PROOF_INVALID/u)
 await assert.rejects(proveJobSlicesWith(prover, job, [...steps, { quantumFuel: QUANTUM }], cas, work), /WASM_NATIVE_NO_PROOF: the job ended in step/u)
+
+const note = utf8('a file of the package that is longer than what one step of this job reads of it, which is eight bytes\n')
+const packaged = await provedJob('packaged', { note })
+assert.equal(decodeUtf8(Buffer.concat(packaged.proved.slices.map(s => s.stdout))), decodeUtf8(note))
+// Without what the job read, the prover has no bytes of its package
+await assert.rejects(proveJobSlicesWith(prover, packaged.job, packaged.steps, packaged.cas, work), /WASM_NATIVE_NO_PROOF/u)
 console.log('the prover of this machine: all passed')

@@ -6,11 +6,12 @@ import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, decodeUtf8, utf8 } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, ContinuationChain, putContinuationDefinition, putContinuationSeed } from './continuation-chain.js'
 import { DerivationTable } from './derivation-table.js'
 import { decodeHostProcessState } from './job-state-format.js'
 import { MissingDependencyError } from './sandbox-errors.js'
+import { jobContent } from './wasi-process-run.js'
 import { followJobSlices, jobSlice, type JobState, jobStateName, putJobState, putSlicedJob, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -285,3 +286,26 @@ it('a second device with nothing of the first\'s goes on from a proved state to 
     expect(last).toMatchObject({ status: 'exited', exitCode: out.exitCode, quantumFuelUsed: out.quantumFuelUsed, stdout: out.stdout!, stderr: out.stderr! })
   }
 }, 240_000)
+
+it('records what a job read of its packages, for the prover', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), content = jobContent(cas)
+  const bytes = binaryen.parseText(readFileSync(new URL('../../../proofs/wasm-native/tests/packaged.wat', import.meta.url), 'utf8')).emitBinary()
+  const compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: MEMORY, allowWasi: true, polls: 'io+fuel', residency: true })
+  const note = utf8('longer than what a step reads of it\n'), other = utf8('nobody opens this one\n')
+  const packages = { data: (await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { note, other } })).ref }
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: MAX_FUEL, program: await putWasmContinuationProgram(cas, compiled, 'public'), packages }
+  let written = ''
+  for (let at: string | undefined; ;) {
+    const quantum = { entry: '_start', quantumFuel: QUANTUM, save: true, ...(at === undefined ? { argv: ['job'], stdin: '' } : { checkpointRoot: at }) }
+    const out = (await executeWasiProcV3({ cas: content.cas, descriptor, partition: 'public', context: {}, inputs: { quantum } })).output as unknown as Output
+    at = out.checkpointRoot
+    written += out.stdoutDelta ?? out.stdout ?? ''
+    if (at === undefined) break
+  }
+  expect(written).toContain(decodeUtf8(note).slice(-8))
+  const read = content.nodes(packages).map(n => n.bytesBase64)
+  expect(read).toContain(bytesToBase64(note))
+  expect(read).not.toContain(bytesToBase64(other))
+  expect(content.nodes({}), 'nothing but what the packages reach').toEqual([])
+})
+

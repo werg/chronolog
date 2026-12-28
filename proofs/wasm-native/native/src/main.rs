@@ -4,6 +4,7 @@
 //! ```text
 //! chronolog-wasm-native-prover check <request.json>
 //! chronolog-wasm-native-prover prove <request.json> <out-dir>
+//! chronolog-wasm-native-prover check-slices <job.json>
 //! chronolog-wasm-native-prover slices <job.json> <out-dir>
 //! ```
 //!
@@ -35,7 +36,7 @@ use chronolog_wasm_native::{
 use chronolog_wasm_native_checker::wire;
 
 const USAGE: &str =
-    "usage: chronolog-wasm-native-prover check <request.json> | prove <request.json> <out-dir> | slices <job.json> <out-dir>";
+    "usage: chronolog-wasm-native-prover check <request.json> | prove <request.json> <out-dir> | check-slices <job.json> | slices <job.json> <out-dir>";
 /// More than the largest size has room for.
 const MOST_STEPS: u64 = 1 << 29;
 
@@ -91,26 +92,12 @@ impl Ran {
     }
 
     fn line(&self) -> String {
-        let others: Vec<String> = self.modules[1..]
-            .iter()
-            .map(|(m, exceptions)| {
-                let exceptions = if *exceptions {
-                    r#","exceptions":true"#
-                } else {
-                    ""
-                };
-                format!(
-                    r#"{{"module":"cas:sha256-{}"{exceptions}}}"#,
-                    hex(&blob_dag_hash(m))
-                )
-            })
-            .collect();
         format!(
-            r#"{{"run":"{}","steps":{},"size":{},"modules":[{}]}}"#,
+            r#"{{"run":"{}","steps":{},"size":{},"modules":{}}}"#,
             hex(&self.name),
             self.run.steps,
             self.size,
-            others.join(",")
+            beside(&self.modules)
         )
     }
 
@@ -139,6 +126,22 @@ impl Ran {
         write(out.join("proof.json"), format!("{line}\n").as_bytes())?;
         Ok(line)
     }
+}
+
+/// The modules beside the program, as a certificate names them.
+fn beside(modules: &[(Vec<u8>, bool)]) -> String {
+    let named: Vec<String> = modules[1..]
+        .iter()
+        .map(|(m, exceptions)| {
+            let exceptions = if *exceptions {
+                r#","exceptions":true"#
+            } else {
+                ""
+            };
+            format!(r#"{{"module":"cas:sha256-{}"{exceptions}}}"#, hex(&blob_dag_hash(m)))
+        })
+        .collect();
+    format!("[{}]", named.join(","))
 }
 
 /// The steps of a recorded job.
@@ -254,8 +257,8 @@ impl Job {
         )
     }
 
-    fn prove(&self, out: &Path) -> Result<String, Refusal> {
-        // One circuit's size for all steps, so that they are of one list: what each takes is found by running them all first
+    /// The size of circuits for all steps, so that they are of one list: what each takes is found by running them all.
+    fn size(&self) -> Result<usize, Refusal> {
         let (mut from, mut size) = (None, 0);
         for i in 0..self.steps.len() {
             let step = self.step(i, from.as_ref())?;
@@ -265,6 +268,15 @@ impl Job {
             size = size.max(fits);
             from = step.kept;
         }
+        Ok(size)
+    }
+
+    fn line(&self, size: usize) -> String {
+        format!(r#"{{"size":{size},"slices":{},"modules":{}}}"#, self.steps.len(), beside(&self.modules))
+    }
+
+    fn prove(&self, out: &Path) -> Result<String, Refusal> {
+        let size = self.size()?;
         let write = |path: std::path::PathBuf, bytes: &[u8]| {
             std::fs::write(&path, bytes).map_err(|e| no(format!("cannot write {}: {e}", path.display())))
         };
@@ -301,7 +313,7 @@ impl Job {
             out.join("slices.json"),
             format!("{{\"size\":{size},\"slices\":[{}]}}\n", told.join(",")).as_bytes(),
         )?;
-        Ok(format!(r#"{{"size":{size},"slices":{}}}"#, self.steps.len()))
+        Ok(self.line(size))
     }
 }
 
@@ -313,6 +325,7 @@ fn main() -> ExitCode {
         ["prove", request, out] => {
             Ran::of(Path::new(request)).and_then(|ran| ran.prove(Path::new(out)))
         }
+        ["check-slices", job] => Job::of(Path::new(job)).and_then(|job| job.size().map(|size| job.line(size))),
         ["slices", job, out] => Job::of(Path::new(job)).and_then(|job| job.prove(Path::new(out))),
         _ => {
             eprintln!("{USAGE}");
