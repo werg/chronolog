@@ -365,12 +365,14 @@ export function decodeCanonicalCbor(input: Uint8Array, limits: DecodeLimits): Cb
   perfCount('cbor.decode')
   return new Decoder(input, limits).decode()
 }
+/**
+ * What `input` says, if it is the canonical encoding of that. The decoder refuses every other way of writing a value (a longer
+ * head, an indefinite length, keys out of order or twice, a bignum that fits an integer, bytes that are no UTF-8, floats), so
+ * what it takes is what the encoder writes, and nothing is written again to compare. Nothing deeper than the encoder goes is taken.
+ */
 export function assertCanonicalCbor(input: Uint8Array, limits: DecodeLimits): CborValue {
-  const value = decodeCanonicalCbor(input, limits)
-  canonicalInvariant(equalBytes(encodeCanonicalCbor(value), input), 'CBOR_NON_CANONICAL', 'CBOR bytes are not canonical')
-  return value
+  return decodeCanonicalCbor(input, limits.maxDepth > MAX_ENCODE_DEPTH ? { ...limits, maxDepth: MAX_ENCODE_DEPTH } : limits)
 }
-
 
 /** Compute the exact canonical length without copying blob payloads. */
 export function canonicalCborSize(value: CborValue): number {

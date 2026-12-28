@@ -82,8 +82,11 @@ struct Judge<'a> {
     /// Limits given out of the author's own, to be weighed against what they gave up.
     shares: Vec<Power>,
     /// Keyrings that stand in the place of one which goes by this change, each with how that one came in.
-    heirs: Vec<(Who, Option<([u8; 32], i64)>)>,
+    heirs: Vec<Heir>,
 }
+
+/// A keyring that stands in another one's place, with how that one came in.
+type Heir = (Who, Option<([u8; 32], i64)>);
 
 /// Whether the author may make this change. An error names the first thing found that they may not do.
 pub fn gained(state: &dyn State, c: &Change) -> Result<(), Refusal> {
@@ -379,7 +382,7 @@ impl Judge<'_> {
         };
         let heir = self.heirs.iter().find(|h| h.0 == *who);
         // (an heir may stand where the one before it stood)
-        if !heir.is_some_and(|h| h.1 == new.came) && new.came != old.came && new.came.is_some_and(|c| (c.1 > at || !through(&c.0) || !new_here) && !passed_on(c)) {
+        if heir.is_none_or(|h| h.1 != new.came) && new.came != old.came && new.came.is_some_and(|c| (c.1 > at || !through(&c.0) || !new_here) && !passed_on(c)) {
             return no(Why::Theirs, Some(who), ADMIT, ROOT);
         }
         // A key that works for a person speaks in their name: they let it in themselves, it shows that they signed in with it, or it is let in by who
@@ -555,7 +558,7 @@ impl Judge<'_> {
     /// The keyrings of this change that take the place of another one of their person's, like for like, where the page's quorum leaves that to the
     /// person: each new one with one that goes, which nothing else in the change takes the place of. The person says so with a confirmed device of
     /// theirs, or with the keyring that goes. A new one that holds anything more, or that was here before, is judged like any other.
-    fn heirs(&self, changed: &[Who]) -> Vec<(Who, Option<([u8; 32], i64)>)> {
+    fn heirs(&self, changed: &[Who]) -> Vec<Heir> {
         let mut heirs = Vec::new();
         if !self.before.rules(ROOT).iter().any(|r| r.kind == RENEWS && r.counts()) {
             return heirs;

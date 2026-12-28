@@ -10,7 +10,6 @@ import {
   contentResourceHashes,
   putBlobDag,
   readBlobDag,
-  tryDecodePackageNode,
   parseCasRef,
   CasContentInvalidError,
   CasMissingNodeError,
@@ -948,9 +947,11 @@ export async function descriptorPins(cas: ContentAddressedStore, descriptor: Was
     if (!HEX64_RE.test(hash)) continue
     let builds = packagePins.get(hash)
     if (builds === undefined) {
-      const node = await cas.get(hash, partition)
-      if (node === null) { whole = false; continue }
-      builds = isWasmMagic(node.bytes) ? {} : tryDecodePackageNode(node.bytes, node.links)?.tool?.builds ?? {}
+      const loaded = cas.getSyncView(hash, partition) ?? await cas.get(hash, partition)
+      if (loaded === null) { whole = false; continue }
+      // The store's own node where it holds it: the run that asks has decoded that one already, or is about to
+      const node = cas.getSyncView(hash, partition) ?? loaded
+      builds = isWasmMagic(node.bytes) ? {} : packageNodeOf(node)?.tool?.builds ?? {}
       if (packagePins.size >= 4096) packagePins.clear()
       packagePins.set(hash, builds)
     }
