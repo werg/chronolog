@@ -20,6 +20,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - A proved run or slice leaves a `filestat` with all 64 bytes written, and a job's `proc_chdir` by a path costs what the job engine charges for it.
 - Two files that a job makes on the drive in different steps under one operation id no longer get the same inode. The checkpoint says how many the job has chosen (`wasiState.inodesChosen`).
 - **Breaking: the state of a job's step that is proved has that count** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)), so states and their slice proofs from before no longer match.
+- **Breaking:** a host request is signed by its SHA-256 (`chronolog/host-request/v5`), so hosts and clients move together. A large upload
+  was run through ML-DSA's SHAKE in JavaScript at both ends: a 32 MB request took 250 ms to sign and as long to verify, now 45 ms.
+
+### On-log modules
+
+## [0.13.2] - 2026-12-28
+
+### Outer shell
+
+- A command that only starts in a directory of a drive is reused between logs again, where their drives' roots are the same. Since 0.12.0 it read the root, and no result that read anything was kept.
 
 ### On-log modules
 

@@ -29,6 +29,7 @@ import {
   inviteIdOf,
   signInviteRedeem,
   signJoinAttestation,
+  verifyHostRequestSignature,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
@@ -2189,5 +2190,17 @@ describe('evaluation work', () => {
     expect(fast.rejected).toBe(oracleRejected)
     expect(fast.registers.toRecord()).toEqual(oracleRegs.toRecord())
     expect(fast.registers.displayNames.size).toBe(15)
+  })
+})
+
+describe('a signed host request', () => {
+  it('holds for the request it was made of, and not with one byte of a large body changed', async () => {
+    const signer = createLogIdentity()
+    const body = { nodes: [new Uint8Array(2 * 1024 * 1024).fill(7)] }
+    const request = signHostRequest({ action: 'fetch_lockbox', to: 'service', logId: 'log', body, issuedAtMs: 1, signer })
+    expect(verifyHostRequestSignature(request)).toBe(true)
+    const changed = body.nodes[0]!.slice()
+    changed[changed.length - 1] = 8
+    expect(verifyHostRequestSignature({ ...request, body: { nodes: [changed] } })).toBe(false)
   })
 })
