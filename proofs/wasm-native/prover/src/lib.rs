@@ -7,8 +7,9 @@
 //! ```
 
 use chronolog_wasm_native::{
+    machine::{Program, Run},
     sizes::{Kind, class_for},
-    stated::{self, Proof, Question, TOO_LARGE},
+    stated::{self, Commitment, Proof, Question, TOO_LARGE},
 };
 use chronolog_wasm_native_checker::wire;
 use rand::{SeedableRng, rngs::StdRng};
@@ -33,13 +34,20 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The run's name, what a hidden program is known by (32 bytes, or zeros), and the proof. `most_words`: how much is committed to at once; it takes about 100 bytes of memory for each.
-///
-/// A run that doesn't fit into so many is refused before anything is proved. In several parts its proof would be larger than a device takes.
-pub fn prove(
-    asked: &[u8],
-    most_words: usize,
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+type Refused = Box<dyn std::error::Error + Send + Sync>;
+
+/// A run that was asked about, run.
+struct Ran {
+    program: Program,
+    run: Run,
+    name: [u8; 32],
+    known_by: Option<Commitment>,
+    /// Zero salt and a program that all may know.
+    open: bool,
+    rng: StdRng,
+}
+
+fn ran(asked: &[u8]) -> Result<Ran, Refused> {
     let mut asked = Reader(asked);
     let seed: [u8; 32] = asked.array()?;
     if seed == [0; 32] {
@@ -75,23 +83,60 @@ pub fn prove(
     let rng = StdRng::from_seed(seed);
     let (run, name, known_by) = stated::run(&program, secret.as_ref(), &of, MOST_STEPS)?;
     let open = of.salt == [0; 32] && !program.hidden;
-    // The tables of an open run are only as large as it needs, and their size shows when they are made
-    if !open {
-        let kind = if program.hidden {
-            Kind::Hidden
-        } else {
-            Kind::Known
-        };
-        let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
-        let (class, shards) = class_for(kind, &rows, 0, most_words)?;
-        if shards > 1 {
-            return Err(format!(
-                "{TOO_LARGE}: {} steps take {shards} parts of 2^{class} words",
-                run.steps
-            )
-            .into());
-        }
+    Ok(Ran {
+        program,
+        run,
+        name,
+        known_by,
+        open,
+        rng,
+    })
+}
+
+/// Whether the run fits into one part of `most_words`.
+fn fits(of: &Ran, most_words: usize) -> Result<(), Refused> {
+    let kind = if of.program.hidden {
+        Kind::Hidden
+    } else {
+        Kind::Known
+    };
+    let rows: Vec<usize> = of.run.n_rows().iter().map(|(_, n)| *n).collect();
+    let (class, shards) = class_for(kind, &rows, 0, most_words)?;
+    match shards {
+        1 => Ok(()),
+        _ => Err(format!(
+            "{TOO_LARGE}: {} steps take {shards} parts of 2^{class} words",
+            of.run.steps
+        )
+        .into()),
     }
+}
+
+/// The run's name, if [`prove`] would make a proof of it: what is asked is run, and nothing is proved. Of an open run, whose tables are only as large as it needs, a no is by the sizes of a hidden one, so
+/// that there are runs close to the limit that have a proof although this says that they have none.
+pub fn look(asked: &[u8], most_words: usize) -> Result<Vec<u8>, Refused> {
+    let ran = ran(asked)?;
+    fits(&ran, most_words)?;
+    Ok(ran.name.to_vec())
+}
+
+/// The run's name, what a hidden program is known by (32 bytes, or zeros), and the proof. `most_words`: how much is committed to at once; it takes about 100 bytes of memory for each.
+///
+/// A run that doesn't fit into so many is refused before anything is proved. In several parts its proof would be larger than a device takes.
+pub fn prove(asked: &[u8], most_words: usize) -> Result<Vec<u8>, Refused> {
+    let ran = ran(asked)?;
+    // The tables of an open run are only as large as it needs, and their size shows when they are made
+    if !ran.open {
+        fits(&ran, most_words)?;
+    }
+    let Ran {
+        program,
+        run,
+        name,
+        known_by,
+        open,
+        rng,
+    } = ran;
     let proof = Proof {
         run: name,
         program: known_by,
@@ -119,8 +164,29 @@ pub unsafe extern "C" fn chronolog_prover_prove(
     len: usize,
     most_words: usize,
 ) -> u64 {
-    let asked = unsafe { core::slice::from_raw_parts(asked, len) };
-    let (bytes, refused) = match prove(asked, most_words) {
+    answer(prove(
+        unsafe { core::slice::from_raw_parts(asked, len) },
+        most_words,
+    ))
+}
+
+/// The same answer, with the run's name alone where there would be a proof.
+/// # Safety
+/// `asked` points to `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_prover_look(
+    asked: *const u8,
+    len: usize,
+    most_words: usize,
+) -> u64 {
+    answer(look(
+        unsafe { core::slice::from_raw_parts(asked, len) },
+        most_words,
+    ))
+}
+
+fn answer(of: Result<Vec<u8>, Refused>) -> u64 {
+    let (bytes, refused) = match of {
         Ok(bytes) => (bytes, 0),
         Err(why) => (why.to_string().into_bytes(), 1 << 63),
     };

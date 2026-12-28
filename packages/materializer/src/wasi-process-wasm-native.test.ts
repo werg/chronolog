@@ -14,7 +14,7 @@ import {
 } from './wasi-process-proof.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { runWasiProcessForProof } from './wasi-process-run.js'
-import { proveWasmNative, wasmNativeAsk } from './wasm-native-prover.js'
+import { checkWasmNative, proveWasmNative, wasmNativeAsk } from './wasm-native-prover.js'
 import { ZK_VERIFY_BUDGET, processProofVerifier, type RunBeside } from './process-proof-verifier.js'
 import { followJobSlices, type SlicedJob, slicesHold, type ToldSlice } from './job-slices.js'
 import { type ModuleRoots, parseModuleRoots, type RunModule } from './module-roots.js'
@@ -262,6 +262,16 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
   it("are made by a session's prover, which refuses a private run that is too large before it proves anything", async () => {
     const name = 'private-notes', run = await runScenario(scenario(name)), ask = wasmNativeAsk(run, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name).module}`)))
     await expect(proveWasmNative(ask, 2 ** 22)).rejects.toThrow('WASM_NATIVE_TOO_LARGE')
+  }, 120_000)
+
+  it("need no proving to tell whether a session's prover has one, and why not", async () => {
+    const run = await runScenario(scenario('private-balance')), program = (of: string) => new Uint8Array(readFileSync(`${FIXTURES}/${scenario(of).module}`))
+    expect(bytesToHex((await checkWasmNative(wasmNativeAsk(run, program('private-balance')))).run)).toBe(bytesToHex(run.stated.run))
+    // A run that reads a file needs the system, which that prover doesn't have
+    const reads = await runScenario(asked('drive-cat'))
+    await expect(checkWasmNative(wasmNativeAsk(reads, program('drive-cat')))).rejects.toThrow('WASM_NATIVE_NO_PROOF: no proof')
+    const large = await runScenario(scenario('private-notes'))
+    await expect(checkWasmNative(wasmNativeAsk(large, program('private-notes')), 2 ** 22)).rejects.toThrow('WASM_NATIVE_TOO_LARGE')
   }, 120_000)
 
   it('are checked by `zk` for a program inside, which gets no other answer than a device', async () => {
