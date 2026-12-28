@@ -4963,7 +4963,13 @@ export class LogApplicationSession {
   /** Install checkpoint candidates (`LogSession.installCheckpoints`) and note what came of each domain. */
   async #installCheckpointCandidates(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], over?: { readonly rebase: ReadonlySet<string>; readonly response: BootResponse }) {
     const res = await this.session.installCheckpoints(candidates, over)
-    for (const r of res.refused) { this.checkpointNotes.set(r.domain, r.reason); perfCount(`session.checkpoint.refused:${r.reason.split(':')[0]}`) }
+    for (const r of res.refused) {
+      // Another round had installed this one, or a later one, meanwhile: the domain starts from it
+      const has = this.session.checkpointBaseOf(r.domain)?.throughMs
+      if (r.reason === 'CHECKPOINT_DOMAIN_NOT_EMPTY' && has !== undefined && candidates.some(({ checkpoint }) => checkpoint.domain === r.domain && checkpoint.throughMs <= has)) { this.checkpointNotes.delete(r.domain); continue }
+      this.checkpointNotes.set(r.domain, r.reason)
+      perfCount(`session.checkpoint.refused:${r.reason.split(':')[0]}`)
+    }
     perfCount('session.checkpoint.installed', res.installed.length)
     for (const d of res.installed) {
       this.checkpointNotes.delete(d)
