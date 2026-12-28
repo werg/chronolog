@@ -134,10 +134,15 @@ fn places(program: &Program) -> u64 {
     }
 }
 
-/// The same ranges without the cells that `closed` names, each from one to the one after the last, in order and apart from each other.
+/// The same ranges without the cells that `closed` names, each from one to the one after the last, in order and apart from each other. A space that was empty to begin
+/// with stays: its chain begins all the same, and its file ends it.
 pub(crate) fn open(ranges: impl IntoIterator<Item = Range>, closed: &[[u64; 2]]) -> Vec<Range> {
     let mut all = vec![];
     for s in ranges {
+        if s.start >= s.end {
+            all.push(s);
+            continue;
+        }
         let mut open = |start: u64, end: u64| {
             if start < end {
                 all.push(Range { start, end, ..s });
@@ -417,4 +422,21 @@ impl Rooted {
 pub struct Checked {
     pub outline: Outline,
     pub roots: Vec<Root>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_space_stays_and_a_closed_one_goes() {
+        let range = |start, end, by_file| Range { start, end, by_file };
+        let of = |closed: &[[u64; 2]]| {
+            let spaces = [range(4, 4, true), range(10, 12, false)];
+            open(spaces, closed).iter().map(|r| (r.start, r.end, r.by_file)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(&[]), [(4, 4, true), (10, 12, false)]);
+        assert_eq!(of(&[[10, 12]]), [(4, 4, true)]);
+        assert_eq!(of(&[[11, 12]]), [(4, 4, true), (10, 11, false)]);
+    }
 }
