@@ -73,6 +73,36 @@ describe('DomainFoldEngine: the parallel window', () => {
     expect(par.e.getTopicState('a')).toEqual(['slow-a1', 'a2'])
   })
 
+  // Every fold applies the finished facts to a new copy: what a later one read of them is still the same
+  it.each<[string, (n: number) => object]>([
+    ['a deadline', n => ({ deadlines: { set: [10_000_000 + n], relied: [] } })],
+    ['an outbox row', n => ({ outbox: [{ to: { domain: 'other', topic: 'in' }, slot: 'x', payload: n }] })],
+  ])('runs a fact once that read %s an earlier finished one left, while the first still runs', async (_, sends) => {
+    const facts = [fact(1, [{ topic: 'a', command: 'hold' }]), fact(2, [{ topic: 'b', command: '2' }]), fact(3, [{ topic: 'b', command: '3' }])]
+    let release = (): void => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    const engine = (parallel: boolean) => {
+      const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID }), runs: string[] = []
+      e.registerProgram({ hash: PROG, parallel, async reduce(_state, command) {
+        // A fold that runs one fact over and over never yields: let the first go, so this fails instead of hanging
+        if (runs.push(command) > 20) release()
+        if (command === 'hold') await held
+        return { state: command, ...(command === 'hold' ? {} : sends(Number(command))) }
+      } })
+      for (const t of ['a', 'b']) e.bindInitial(t, PROG, null)
+      return { e, runs }
+    }
+    const par = engine(true), folded = par.e.fold(batch(facts))
+    await new Promise(resolve => setTimeout(resolve, 10))
+    release()
+    const outcomes = await folded
+    expect(par.runs).toEqual(['hold', '2', '3'])
+    const ser = engine(false)
+    expect(await ser.e.fold(batch(facts))).toEqual(outcomes)
+    expect(par.e.exportState()).toEqual(ser.e.exportState())
+    expect(outcomes.map(o => o.status)).toEqual(['accepted', 'accepted', 'accepted'])
+  })
+
   it('a program that took the last writes before another fact changed them, and reads them after, runs again', async () => {
     const facts = [fact(1, [{ topic: 'a', command: 'write' }]), fact(2, [{ topic: 'b', command: 'look' }])]
     const run = async (parallel: boolean) => {

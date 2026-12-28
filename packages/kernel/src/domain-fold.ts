@@ -363,7 +363,13 @@ const DEADLINE_KEPT_MS = 86_400_000
 const isTopic = (rows: DomainRows, topic: string): boolean => rows.topics.has(topic)
 /** Tables read as a whole: the same while they hold the same. */
 class WholeRead { constructor(readonly tables: readonly (SharedMap<unknown> | SharedSet)[]) {} }
-/** What `key` reads as at `cut`: `sameValue` compares it. A topic's state is compared as the object it is, so nobody goes through one. */
+/** A receiver's rows: the same while it holds the same ones. */
+class PendingRows { constructor(readonly rows: ReadonlyMap<string, OutboxRow> | undefined) {} }
+/**
+ * What `key` reads as at `cut`: `sameValue` compares it. A topic's state is compared as the object it is, so nobody goes through one.
+ * What `applyTo` builds anew each time (deadlines, a receiver's rows) is compared by what it holds: a run that read it from a copy
+ * would otherwise never stand, and run for ever.
+ */
 function valueIn(cut: DomainRows, key: string): unknown {
   const at = key.indexOf('\0')
   if (at < 0) return cut.states.has(key) ? cut.states.raw(key) : isTopic(cut, key) ? undefined : ABSENT
@@ -375,8 +381,8 @@ function valueIn(cut: DomainRows, key: string): unknown {
     case '\0author': return cut.authors.get(name)?.opId ?? null
     case '\0import': return cut.imported.has(name)
     case '\0once': return cut.once.peek(name)
-    case '\0deadlines': return cut.deadlines.get(name)
-    case '\0out': return cut.out.get(name)
+    case '\0deadlines': return cut.deadlines.get(name)?.join()
+    case '\0out': return new PendingRows(cut.out.get(name))
     case HEADS: return new WholeRead([cut.writes.copy(), cut.authors.copy()])
     case NAMES: return new WholeRead([cut.topics.copy()])
     case GUESTS: return new WholeRead([cut.guests.copy()])
@@ -386,6 +392,7 @@ function valueIn(cut: DomainRows, key: string): unknown {
 function sameValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true
   if (a instanceof TopicTree || b instanceof TopicTree) return (b === ABSENT || b instanceof TopicTree) && (a === ABSENT || a instanceof TopicTree) && (a === ABSENT ? EMPTY_TREE : a).same(b === ABSENT ? EMPTY_TREE : b)
+  if (a instanceof PendingRows && b instanceof PendingRows) return (a.rows?.size ?? 0) === (b.rows?.size ?? 0) && [...a.rows ?? []].every(([id, row]) => b.rows!.get(id) === row)
   return a instanceof WholeRead && b instanceof WholeRead && a.tables.every((table, i) => table.changedSince(b.tables[i] as never).next().done === true)
 }
 

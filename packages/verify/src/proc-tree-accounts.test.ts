@@ -93,7 +93,7 @@ async function fixture(context: TestContext) {
   const type = (who: Member, pid: string, data: string, step = true) => send(who, 'deliver', { pid, kind: 'stdin', data, step })
   const get = async (pid: string, session = owner) => {
     await session.sync()
-    return (await session.query<Record<string, JsonValue>>('procs', { query: 'get', arguments: { pid } }))!
+    return (await session.query<Record<string, JsonValue>>('procs', { query: 'get', arguments: { pid } }))
   }
   /** Who wrote the drive's file, by name; null where there is none. */
   const writer = async (path: string, session = owner) => {
@@ -177,7 +177,7 @@ it('takes the typer\'s account when a process reads their input, whoever compute
   expect(await send('bob', 'step', { pid: 'reader' })).toMatchObject({ outcome: 'accepted' })
   expect(await get('reader')).toMatchObject({ status: 'exited', exitCode: 0 })
   expect(await writer('/mnt/typed')).toBe('bob')
-  expect(String((await get('reader')).stdout)).toContain('hi')
+  expect((await get('reader')).stdout).toEqual(expect.stringContaining('hi'))
   await agree('reader', ['/mnt/typed'])
 })
 
@@ -189,7 +189,7 @@ it('does not end another\'s unfinished line', async context => {
   expect(await get('reader')).toMatchObject({ status: 'exited', exitCode: 0 })
   expect(await writer('/mnt/typed')).toBe('ada')
   // The terminal showed Bob's characters as they came; what the program read is Ada's line alone
-  expect(String((await get('reader')).stdout)).toBe('planted \r\nmine\r\nmine\r\n')
+  expect((await get('reader')).stdout).toBe('planted \r\nmine\r\nmine\r\n')
 })
 
 it('writes for who sent the message that a process takes, to topics as to the drive', async context => {
