@@ -183,7 +183,7 @@ await session.query('bank/account/*', { name: 'ledger/read/1', ask })        // 
 | `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers. Naming a topic held by a sub-program routes to that sub-program directly (or pass `at` explicitly) |
 | `held` | The program, config, effective minimum notice and `ended` state holding at a sub-program topic at `atMs`, walking ancestor prefixes |
 | `batchTopics` | The names of the topics that have something in them |
-| `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. Naming a sub-program topic (or passing `at`) streams only that sub-program's own topics. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
+| `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. If the topic has a program of its own below another, it is about that one. What stands below it is left out, or with `below: true` each program there tells its own, and `take` hears which one it is. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
 | `finalState` | Where the final state lies, the root over all topics, the cut and the binding |
 | `prove`, `proveBranch` | A witness for what a final state has at a path, or that it has nothing there. `proveBranch(prefix, path, at)` proves a branch root inside the domain root (`path: null`) or a row directly against that branch root |
 

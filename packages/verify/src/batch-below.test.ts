@@ -38,13 +38,13 @@ it('a program below another is begun, asked, exchanged as announced, and asked b
   const reads = (of: LogSession) => of.query('top', { name: 'fixture/read/1', ask: hello, at })
   expect(await reads(s)).toEqual(utf8('you'))
 
-  const changed = async (of: LogSession, at?: { topic: string; atMs: number }): Promise<string[]> => {
+  const changed = async (of: LogSession, whose = 'top'): Promise<string[]> => {
     const found: string[] = []
-    await of.changes('top', 'fixture/rows/1', null, of.captureSnapshot(), (topic, part) => { found.push(...part.rows.map(r => `${topic} ${new TextDecoder().decode(r.key)}`)) }, at)
+    await of.changes(whose, 'fixture/rows/1', null, of.captureSnapshot(), (topic, part) => { found.push(...part.rows.map(r => `${topic} ${new TextDecoder().decode(r.key)}`)) })
     return found.sort()
   }
   // Each program is told of what is its own
-  expect(await changed(s, at)).toEqual(['deal/1/t0 hello'])
+  expect(await changed(s, 'deal/1')).toEqual(['deal/1/t0 hello'])
   expect((await changed(s)).every(row => row.startsWith('top '))).toBe(true)
 
   // Announced now, and gone by the time of an entry, whatever the clock of whoever folds it

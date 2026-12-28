@@ -503,6 +503,9 @@ export class BatchBinding implements BatchDomainProgram {
     return program.needs({ config, place: ready.context.place }, input)
   }
 
+  /** Whether the program that stands at `at` knows the interface `name`. */
+  async offers(name: string, at: PlaceBelow, stateOf: StateOf): Promise<boolean> { return (await this.#at(at, stateOf))?.program.about.interfaces.includes(name) === true }
+
   async #offering(name: string, at?: PlaceBelow, stateOf?: StateOf): Promise<Ready> {
     const ready = await this.#at(at, stateOf), offers = ready?.program.about.interfaces ?? []
     if (ready === null || !offers.includes(name)) throw new BatchInterfaceUnknownError(name, offers)

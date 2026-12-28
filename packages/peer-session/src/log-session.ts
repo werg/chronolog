@@ -110,8 +110,8 @@ import { LogAuthorityView, type RulesPlace } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
 import type { OwnContent } from './own-content.js'
-import { isBatch, type BatchQuery, type PlaceBelow } from './batch-config.js'
-import type { BatchChanges, BatchHeld } from '@chronolog/materializer/batch-program'
+import { isBatch, type BatchQuery, type TakeChanges } from './batch-config.js'
+import type { BatchHeld } from '@chronolog/materializer/batch-program'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
 import type { OwnReadingAccess } from './own-reading.js'
 import { isSeatGroup } from './authority-seats.js'
@@ -3602,11 +3602,12 @@ export class LogSession {
    * in parts to be applied in this order; `from` null is the state with nothing in it. A state is a snapshot, or one that `finalState` gave and that may have
    * been written down: then the parts of it have to be there still, or this throws. Where it throws, what `take` was given so far is to be dropped.
    * It throws `BATCH_CHANGES_OTHER_PROGRAM` when another module wrote `from`: whoever keeps a copy begins again from nothing.
-   * Topics that have a program of their own below it are left out. With `at` it is about one of those and what that program keeps, in the words of its interface.
+   * Topics that have a program of their own below it are left out, unless `below` says otherwise: then each of those tells its own, and `take` hears of which program it is.
+   * One that doesn't know the interface has a part with nothing in it. If `topic` has a program of its own below another, it is about that one.
    */
-  async changes(topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: (topic: string, part: BatchChanges) => void, at?: PlaceBelow): Promise<void> {
+  async changes(topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: TakeChanges, { below = false }: { readonly below?: boolean } = {}): Promise<void> {
     this.#assertOpen()
-    return (await this.#batchCalls()).changes(this.domainOf(topic), topic, name, from, to, take, at, this.#now())
+    return (await this.#batchCalls()).changes(this.domainOf(topic), topic, name, from, to, take, below, this.#now())
   }
 
   /**

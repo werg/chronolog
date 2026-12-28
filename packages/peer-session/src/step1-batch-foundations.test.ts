@@ -163,6 +163,14 @@ describe('Step 1: Chronolog foundations (C1, C2, C3, C4, C7, C8)', () => {
     })
     expect(bookRows).toEqual(['book:bookRow=book-val'])
 
+    // With `below` each program says what it has, and which one it is
+    const withBelow = async (from: typeof snap1 | null, to: typeof snap1) => {
+      const told: string[] = []
+      await session.changes('book', 'fixture/rows/1', from, to, (topic, part, by) => { told.push(...part.rows.map(r => `${topic}:${new TextDecoder().decode(r.key)}=${new TextDecoder().decode(r.value)} of ${by === undefined ? 'book' : `${by.topic} ${by.program}`}`)) }, { below: true })
+      return told
+    }
+    expect((await withBelow(null, snap1)).sort()).toEqual([`book/deal/${longId}/t0:bal=init-ok of book/deal/${longId} ${plainHash}`, 'book:bookRow=book-val of book'])
+
     // Update layer-3 state and verify incremental `changes` delta on the sub-program by its topic
     const updateLeaf = set(key('bal'), key('updated-v2'))
     const leafNeeds = (await session.boundBelow('top', { module: `cas:sha256-${plainHash}`, config: PUBLIC.config, input: updateLeaf }))!
@@ -180,6 +188,7 @@ describe('Step 1: Chronolog foundations (C1, C2, C3, C4, C7, C8)', () => {
       deltaRows.push(...part.rows.map(r => `${topic}:${new TextDecoder().decode(r.key)}=${new TextDecoder().decode(r.value)}`))
     })
     expect(deltaRows).toEqual([`book/deal/${longId}/t0:bal=updated-v2`])
+    expect((await withBelow(snap1, snap2)).filter(told => told.startsWith('book/deal/'))).toContain(`book/deal/${longId}/t0:bal=updated-v2 of book/deal/${longId} ${plainHash}`)
 
     // C7: ending `book` (layer 2) causes `held('book/deal/<longId>')` (layer 3) to report `ended: true`!
     const endAt = clock.t + 35_000

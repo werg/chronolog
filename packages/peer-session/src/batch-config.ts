@@ -1,7 +1,7 @@
 /** What whoever binds or asks a batch program (docs/BATCH_PROGRAMS.md) writes. What runs one is in batch-binding.ts, which only a log with such a binding loads. */
 import { bytesToHex } from '@chronolog/canonical'
 import type { FactLabel } from '@chronolog/kernel'
-import type { BatchLimits } from '@chronolog/materializer/batch-program'
+import type { BatchChanges, BatchHeld, BatchLimits } from '@chronolog/materializer/batch-program'
 import { putBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BatchBinding } from './batch-binding.js'
 import type { LogProgram } from './log-programs.js'
@@ -65,6 +65,9 @@ export interface PlaceBelow {
   readonly topic: string
   readonly atMs: number
 }
+
+/** Gets what differs in `topic`, in parts (`LogSession.changes`). `by`: the program that says it and the topic where that stands, if it isn't the one that was asked. */
+export type TakeChanges = (topic: string, part: BatchChanges, by?: BatchHeld & { readonly topic: string }) => void
 
 /** The program doesn't offer this interface: another version of it may. */
 export class BatchInterfaceUnknownError extends Error {
