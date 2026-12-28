@@ -88,9 +88,6 @@ impl<'s> Slices<'s> {
         if stops.functions.len() < m.funcs.len() || stops.imported as usize != m.imports.len() {
             return Err("the stops of another module".into());
         }
-        if stops.interrupt.is_some() {
-            return Err("a program that takes signals has no slices yet".into());
-        }
         if (m.funcs.iter().flat_map(|f| &f.ops)).any(|op| matches!(op, Op::DataDrop(_))) {
             return Err("a program that drops a segment has no slices yet".into());
         }

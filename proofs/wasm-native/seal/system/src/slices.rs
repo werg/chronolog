@@ -330,6 +330,11 @@ pub fn main() {
         asked.arrived = arrived_extra;
     }
     let (header, mut sh, mut launch, stdin) = setup_by(inv, &root).unwrap_or_else(|why| refuse(&why));
+    // With POSIX processes a program's signals arrive between instructions, which no slice does. Without them nothing
+    // queues one, so what the runtime runs to raise them does nothing
+    if sh.posix_processes {
+        refuse("a slice of a job with POSIX processes is not proved yet");
+    }
     if !launch.env.iter().any(|(k, _)| k == "HOME") {
         launch.env.push((String::from("HOME"), String::from("/tmp")));
     }

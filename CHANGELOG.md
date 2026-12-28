@@ -10,6 +10,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A program's proof can be checked with only the parts of the program that the run used** ([WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md)): a large program is lowered to a file in chunks, and the run lists those it read. The checker takes such proofs with `chronolog_zk_verify_file`. Such proofs have kind 3 (folded ones 2, 4 and 5).
 - **Breaking: proofs, module roots and checker pins from before are not taken.** An instruction of a lowered program is written differently, and the modules of the prover and checker are rebuilt.
+- Steps of a job whose program takes signals are proved, CPython among them. A step of a job with POSIX processes is refused.
 - A full cache no longer spends its time finding what to evict. The content cache, the verified-node cache, Merkle page, Prolly node, signature and IndexedDB caches took the oldest key with a new `keys().next()`, which walks past every key deleted since the Map was last rebuilt: at 65,536 entries 100,000 evictions took 1.2 s, now 19 ms. `takeOldest` (`@chronolog/canonical`) keeps one iterator for each Map.
 - A proof of a large program that the device has no root for is refused as `WASI_PROCESS_MODULE_NOT_LISTED`, not as a broken proof.
 - A list of module roots (`checker/examples/roots`) lists a program that throws or catches, has threads or loads libraries by the module a proof names, which is its lowered one. Its line named the file's own bytes, or there was none.

@@ -199,7 +199,7 @@ It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about 
 
 - A slice is one proof. How many steps that can have is in [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 - One process, without files. It may read its input, write its outputs, and ask for its arguments, environment and descriptors. Any other call is refused before anything is proved.
-- Refused by name: programs that take signals or drop a data segment, and those with a vector in a global or in a frame at a stop.
+- Refused by name: jobs with POSIX processes, programs that drop a data segment, and those with a vector in a global or in a frame at a stop. A program that exports `raise`, as C programs with signals do, is proved: without processes nothing queues a signal.
 
 ## The order
 
