@@ -2,7 +2,7 @@
 // that has only the checkpoint, whatever way the parts of an answer come.
 import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
-import { casRef, computeBlobDagHash, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, parseCasRef, putBlobDag, readBlobDag, readCasClosure } from '@chronolog/records'
 import { requestDigest, type AnswerPart } from './wasi-exchange.js'
 import { clearWarmContinuationInstances, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import { $, drop, fork, job, num, oneShot, program, proves, type Step } from './wasi-job-test-fixture.js'
@@ -132,8 +132,8 @@ describe('an exchange', () => {
     expect(cut.outputs.length).toBeGreaterThan(5)
     for (const { end } of [whole, cut]) expect(end).toMatchObject({ status: 'exited', stdout: `0 ${HEAD}${hash} 0 ` })
     expect(cut.end.cumulativeFuelUsed).toBe(whole.end.cumulativeFuelUsed)
-    const checkpoint = await step.cas.get(parseCasRef(cut.outputs[4]!.checkpointRoot!), 'public')
-    expect(checkpoint!.links).toContain(blob)
+    const { nodes } = await readCasClosure(step.cas, [parseCasRef(cut.outputs[4]!.checkpointRoot!)])
+    expect(nodes.map(({ hash }) => hash)).toContain(blob)
   })
 
   it('says how much of an answer is unread', async () => {

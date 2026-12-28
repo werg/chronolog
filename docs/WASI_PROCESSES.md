@@ -1374,38 +1374,49 @@ seconds while the page is hidden, and on a phone as soon as it is hidden.
 
 ### What a step saves
 
-Saving a step's memory costs more than most steps: each page it changed is compared, compressed and hashed. So a step of a
-job of one process that ends only because its fuel ran out (`waitReason: 'quantum'`), and a small waiting step, is noted
-instead. Its checkpoint (`chronolog-wasm-replay-checkpoint/v1`,
-[`wasm-replay-checkpoint.ts`](../packages/materializer/src/wasm-replay-checkpoint.ts)) names the last checkpoint that has the
-memory (`base`, or `null` when the job began fresh), and what each step since then was given, with a hash of the drive
+Saving a step's memory costs more than most steps: each page it changed is compared, compressed and hashed. So a step that
+ends only because its fuel ran out (`waitReason: 'quantum'`), and a small waiting step of one process, is noted instead.
+Its checkpoint (`chronolog-wasm-replay-checkpoint/v1`,
+[`wasm-replay-checkpoint.ts`](../packages/materializer/src/wasm-replay-checkpoint.ts)) names the last checkpoint that was
+saved (`base`, or `null` when the job began fresh), and what each step since then was given, with a hash of the drive
 commands and topic writes it gave. The output then has a `checkpointRoot` and no `memoryRoot`, and its usage counts no
 written pages.
 
-- **On the device that keeps the instance** the next step goes on in it. The memory is nowhere else, so where the instance is
-  gone when the run comes to it (another program took its room, the device needed the memory, nobody used it for long), the
-  step begins again as on any other device. It never goes on from the saved image, which is older, and its loss is never a
-  recorded result.
-- **On any other** the noted steps are made again from `base`, keeping the instance between them where it can, and the last has
-  to give the very checkpoint it is made for. If it does not (also where the fuel or the commands differ), the checkpoint is
-  refused (`wasi:invalid_checkpoint`). What came out is remembered, so a device repeats a step once.
+- **On the device that keeps the instances** the next step goes on in them: one instance for each process that has run
+  since `base`. Their memory is nowhere else, so where one is gone when the step comes to it (another program took its
+  room, the device needed the memory, nobody used it for long), the step begins again as on any other device. It never
+  goes on from a saved image, which is older, and its loss is never a recorded result.
+- **On any other** the noted steps are made again from `base`, keeping the instances between them where it can, and the
+  last has to give the very checkpoint it is made for. If it does not (also where the fuel or the commands differ), the
+  checkpoint is refused (`wasi:invalid_checkpoint`). What came out is remembered, so a device repeats a step once.
+
+**Written pages.** The step that next saves counts each page that a process has changed, against the image that process
+is counted against: the one saved of it at `base`; for a copy (`fork`), its forker's; none for a program started since,
+also by `proc_exec`, so that all its pages count. This follows from `base` and the noted steps alone, so a device that
+kept the instances and one that made the steps again count the same. A process that has had no turn in the saving step is
+saved from its instance, and counted too.
 
 A step is noted only if all of this holds. It depends on the step alone, never on what a device has or can hold, so each
 device gives the same checkpoint:
 
-- the program loads its pages one by one (`residency`);
-- it went on from one process by itself or from nothing, ran that process alone and started none, and what is left is one
-  process by itself with one thread (one that has called `proc_exec` does not count, so its later steps are saved);
-- its memory is at most 128 MiB (`REPLAY_MAX_MEMORY_BYTES`), which every device can keep;
-- it read nothing of the log or the accounts, made no source fork, asks for no HTTP exchange, and `quantum.save` is not set;
+- every program that runs loads its pages one by one (`residency`), and each process that has run since `base` has one
+  thread (a job with more saves, until only processes with one thread run);
+- at most 8 processes have run since `base` and are alive (`REPLAY_MAX_PROCESSES`), with at most 128 MiB of memory
+  between them (`REPLAY_MAX_MEMORY_BYTES`), which every device can keep. Those that have had no turn since `base` are not
+  counted: they stay where they are saved;
+- it read nothing of the log or the accounts, was given no answer over HTTP (whose body its note would not name), made no
+  source fork, asks for no HTTP exchange, holds no process back for another account's step, and `quantum.save` is not set;
+- where it leaves one process by itself (with no pipes, its usual descriptors and no `proc_exec` behind it), it went on
+  from such a one or from nothing, ran it alone and started none: the step after which a job is such a process again saves;
 - **ran out of fuel:** the steps since `base`, with it, are at most 32 and used at most 4,000,000,000 fuel, and the note is at
   most 64 KiB;
-- **waits:** it goes on from a saved checkpoint with no step that ran out of fuel since, read nothing of the drive, gave no
-  commands and wrote no topic, its `/tmp`, libraries and the contents of its open files are those of the saved checkpoint, and
-  the steps since `base`, with it, are at most 32 and used at most 500,000,000 fuel.
+- **waits:** the job is one process by itself, which ran alone and started none, and was none other at `base`. It goes on
+  from a saved checkpoint with no step that ran out of fuel since, read nothing of the drive, gave no commands and wrote
+  no topic, its `/tmp`, libraries and the contents of its open files are those of the saved checkpoint, and the steps
+  since `base`, with it, are at most 32 and used at most 500,000,000 fuel.
 
-Any other step saves, and so does every step of a job of several processes. `quantum.save: true` asks for it, for a
-checkpoint that others are to start from, such as a template.
+Any other step saves. `quantum.save: true` asks for it, for a checkpoint that others are to start from, such as a
+template.
 
 ### A long-running job
 

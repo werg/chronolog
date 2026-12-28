@@ -19,11 +19,17 @@ const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
  */
 export const REPLAY_MAX_FUEL = 500_000_000, REPLAY_MAX_QUANTUM_FUEL = 4_000_000_000, REPLAY_MAX_STEPS = 32
 /**
- * The most linear memory with which a step is noted. Below the least a device keeps of its programs
+ * The most linear memory with which a step is noted, of all the processes of a job that it keeps. Below the least a device keeps of its programs
  * (`keptProgramBytes`: 160 MiB), so each can keep the instance. A protocol limit, never read from the device:
  * what a step saves is part of its output.
  */
 export const REPLAY_MAX_MEMORY_BYTES = 128 * 1024 * 1024
+/**
+ * The most processes of a job with which a step is noted: those that have run since the saved checkpoint, each of
+ * which every device keeps in an instance of its own, together at most `REPLAY_MAX_MEMORY_BYTES`. Below the most
+ * instances that are kept (16).
+ */
+export const REPLAY_MAX_PROCESSES = 8
 const LIMITS = { maxBytes: 64 * 1024, maxNodes: 8192, maxDepth: 24 }
 const HEX64 = /^[0-9a-f]{64}$/u
 

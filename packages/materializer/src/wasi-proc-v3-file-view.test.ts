@@ -53,11 +53,11 @@ async function jobOf(bytes: Uint8Array, { mounts, vfsAllow }: Sight) {
   const treeRoot = casRef(mutateProllyTreeSync(cas, empty, entries.map(entry => ({ type: 'set' as const, key: utf8(entry.path), value: utf8(JSON.stringify(entry)) })), { partition: 'public' }))
   const compiled = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, { allowWasi: true, residency: true, maxMemoryBytes: LIMITS.maxMemoryBytes, stackMemoryBytes: 64 * 1024 }), 'public')
   const pack = casRef((await putPackageDag(cas, { name: 'p', version: '1.0.0', runtime: 'wasi-proc-v3', files: { see: CHILD }, tool: { bin: { p: 'see' } } }, 'public')).hash)
-  const step = async (quantumFuel: number, checkpointRoot?: string) => {
+  const step = async (quantumFuel: number, checkpointRoot?: string, save = false) => {
     const { output, reads } = await executeWasiProcV3({
       cas, partition: 'public', context: { drive: { treeRoot } }, ...(mounts === undefined ? {} : { mounts }),
       descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: compiled, packages: { p: pack }, ...LIMITS },
-      inputs: { timeMs: 1_000, quantum: { entry: '_start', argv: ['t'], quantumFuel, ...(vfsAllow === undefined ? {} : { vfsAllow }), ...(checkpointRoot === undefined ? {} : { checkpointRoot }) } },
+      inputs: { timeMs: 1_000, quantum: { entry: '_start', argv: ['t'], quantumFuel, ...(vfsAllow === undefined ? {} : { vfsAllow }), ...(checkpointRoot === undefined ? {} : { checkpointRoot }), ...(save ? { save } : {}) } },
     })
     return { output: output as unknown as WasiProcV3QuantumOutput, reads: JSON.stringify(reads) }
   }
@@ -210,7 +210,7 @@ it('stays within what the whole job may reach', async () => {
 
 it('refuses a checkpoint whose view is none, or names a private file system that is not there', async () => {
   const { cas, step } = await jobOf(extra(num(stat('/in/f')) + num(stat('/mnt/secret/key'))), { mounts: SANDBOX })
-  const { checkpointRoot } = (await step(100)).output, node = (await cas.get(parseCasRef(checkpointRoot!), 'public'))!, text = decodeUtf8(node.bytes)
+  const { checkpointRoot } = (await step(100, undefined, true)).output, node = (await cas.get(parseCasRef(checkpointRoot!), 'public'))!, text = decodeUtf8(node.bytes)
   const goesOn = async (change: (text: string) => string, same = false) => {
     const changed = change(text)
     expect(changed === text).toBe(same)

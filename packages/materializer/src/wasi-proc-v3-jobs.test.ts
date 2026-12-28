@@ -108,9 +108,9 @@ async function job(program: string, { packages = {}, residency = true }: { packa
   } }
 }
 /** Steps of `quantumFuel` until it ends or waits: every output. */
-async function runAll({ step }: Job, quantumFuel: number, memory: Memory = 'warm'): Promise<WasiProcV3QuantumOutput[]> {
-  const all = [await step({ quantumFuel }, { memory })]
-  while (all.at(-1)!.waitReason === 'quantum') all.push(await step({ quantumFuel, checkpointRoot: all.at(-1)!.checkpointRoot! }, { memory }))
+async function runAll({ step }: Job, quantumFuel: number, memory: Memory = 'warm', save = false): Promise<WasiProcV3QuantumOutput[]> {
+  const given = { quantumFuel, ...(save ? { save } : {}) }, all = [await step(given, { memory })]
+  while (all.at(-1)!.waitReason === 'quantum') all.push(await step({ ...given, checkpointRoot: all.at(-1)!.checkpointRoot! }, { memory }))
   return all
 }
 
@@ -351,7 +351,7 @@ describe('a job in steps', () => {
   })
 
   it('names all that a device needs to go on from a checkpoint, for each of its processes', async () => {
-    const forks = await job(FORKS), all = await runAll(forks, 40)
+    const forks = await job(FORKS), all = await runAll(forks, 40, 'warm', true)
     const parts = (ref: string, asked: string[][]) => wasmCheckpointParts(parseCasRef(ref), async hashes => { asked.push([...hashes]); return forks.cas.getMany(hashes, 'public') })
     let several = 0
     for (const { checkpointRoot, processes } of all) {

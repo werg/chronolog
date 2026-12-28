@@ -837,6 +837,62 @@ export function peekWarmContinuationState(commitment: string, warmCheckpointKey:
   }
 }
 
+/** A state of several instances, each kept by itself (a job's noted step): that of the newest whose state `is` takes. */
+export function findWarmContinuationState(is: (state: unknown) => boolean): unknown {
+  let found: unknown
+  for (const { state } of warmInstances.values()) if (state !== undefined && is(state)) found = state
+  return found
+}
+/** The instance kept under `(commitment, key)` with `state`, if it is still there. */
+function keptAs(commitment: string, key: string, state: unknown): WarmContinuationInstance | undefined {
+  const entry = warmInstances.get(`${commitment}:${key}`)
+  return entry?.state === state ? entry : undefined
+}
+/** The snapshot of the instance kept under `(commitment, key)` with `state`; undefined where it is not there. */
+export function peekWarmContinuation(commitment: string, key: string, state: unknown): { readonly snapshot?: Uint8Array; readonly snapshotHashes?: Uint8Array } | undefined {
+  const entry = keptAs(commitment, key, state)
+  return entry === undefined ? undefined : {
+    ...(entry.snapshotMemory === undefined ? {} : { snapshot: entry.snapshotMemory }),
+    ...(entry.snapshotHashes === undefined ? {} : { snapshotHashes: entry.snapshotHashes }),
+  }
+}
+/** The kept instance goes on as part of `next`, as the newest of those kept. */
+export function restateWarmContinuation(commitment: string, key: string, state: unknown, next: unknown): void {
+  const entry = keptAs(commitment, key, state)
+  if (entry === undefined) return
+  warmInstances.delete(entry.key)
+  warmInstances.set(entry.key, Object.assign(entry, { state: next, parkedAtMs: Date.now() }))
+}
+/**
+ * Take a kept instance for its memory alone. `resident`: by page, 1 where it has loaded it. `park` keeps it again, under
+ * the key of the checkpoint that has its memory now.
+ */
+export function takeWarmContinuationMemory(commitment: string, key: string, state: unknown): {
+  readonly memory: Uint8Array
+  readonly resident: Uint8Array
+  readonly park: (nextKey: string) => void
+} | undefined {
+  const entry = keptAs(commitment, key, state)
+  if (entry === undefined) return undefined
+  warmInstances.delete(entry.key)
+  warmInstanceBytes -= entry.accountingBytes
+  warmChanged()
+  return {
+    memory: new Uint8Array(entry.memory.buffer), resident: entry.residentPages,
+    park: nextKey => {
+      const { state: _, snapshotMemory: _snapshot, snapshotHashes: _hashes, ...bare } = entry
+      parkWarmInstanceEntry({ ...bare, key: `${commitment}:${nextKey}`, accountingBytes: entry.imageBytes, parkedAtMs: Date.now() })
+    },
+  }
+}
+/** The host has put these pages into the kept instance's memory: it does not load them. */
+export function markWarmContinuationResident(commitment: string, key: string, pages: readonly number[]): void {
+  const entry = warmInstances.get(`${commitment}:${key}`)
+  if (entry !== undefined) for (const page of pages) entry.residentPages[page] = 1
+}
+/** The most memory that the kept instances may hold. */
+export function warmContinuationLimit(): number { return warmBytes() }
+
 function isFullyResident(residentPages: Uint8Array): boolean {
   for (let i = 0; i < residentPages.length; i++) {
     if (residentPages[i] !== 1) return false

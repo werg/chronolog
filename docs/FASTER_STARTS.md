@@ -51,15 +51,15 @@ another form.
 
 ## A. Save memory when there is a reason to
 
-**Implemented for jobs of one process** ([what a step saves](WASI_PROCESSES.md)). A step that ends only because its fuel is
-used is noted instead of saved, up to 32 steps and 4,000,000,000 fuel since the last save and 128 MiB of memory. It may read
-the drive, give commands and write `/tmp`; the note fixes what each step was given and a hash of what it gave. A job saves when
-it waits for something from outside (after noted steps), exits, or `quantum.save` asks.
+**Implemented** ([what a step saves](WASI_PROCESSES.md)). A step that ends only because its fuel is used is noted instead of
+saved, up to 32 steps and 4,000,000,000 fuel since the last save. That holds for a job of several processes too (a shell while
+its command runs, a program after `proc_exec`), while at most 8 of them have run since the save, with at most 128 MiB of
+memory between them. It may read the drive, give commands and write `/tmp`; the note fixes what each step was given and a hash
+of what it gave. A job saves when it waits for something from outside (after noted steps), exits, or `quantum.save` asks. The
+pages that the save writes are counted for each process against an image that follows from the saved checkpoint and the noted
+steps, so a device that kept the instances and one that made the steps again count the same.
 
-**Not done: several processes.** Every step of such a job saves, also a shell's while its command runs, and every step of a
-program that `proc_exec` put in another's place. Noting them needs, for each process, the image against which a warm device
-counts written pages (a forked process has its parent's, a program begun by `proc_exec` none) to come out of a repeat too,
-and all of the job's instances to be had at once on the device that goes on.
+**Not done:** a job in which a process with more than one thread has run since the last save is saved at every step.
 
 **To do:** choose the fuel bound from a measurement of replay. A device without the instance repeats the chain in one turn
 that nothing interrupts.
@@ -117,7 +117,8 @@ cold second device, before and after.
 ## Tests
 
 - **A:** a cold device repeats the noted steps and reaches the same checkpoint hash; a step interrupted between saves; a fork
-  of a noted checkpoint; a changed note is refused (`wasi:invalid_checkpoint`).
+  of a noted checkpoint; a changed note is refused (`wasi:invalid_checkpoint`). Of jobs that fork, spawn and `proc_exec`: the
+  whole outputs, usage included, with any step made on a cold device; one process's instance lost within a step.
 - **B:** a module a device kept gives the same results as one emitted afresh; a pin or a claim is never asked for; one that
   is not the build its key names is emitted again; changed bytes under the same compiler version fail.
 - **D:** an array changed by its caller after a write leaves the stored node as it was; `npm test` and the retention tests.
