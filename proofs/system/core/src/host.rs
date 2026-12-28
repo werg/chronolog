@@ -994,7 +994,7 @@ impl Shared {
             Ok(path) => path,
             Err(errno) => return Ok(errno),
         };
-        Ok(match self.vfs.shown(&path)?.map(|st| st.kind) {
+        Ok(match self.vfs.shown_kind(&path)? {
             None => ERRNO_NOENT,
             Some(NodeKind::Dir) => {
                 self.enter(table, &path, false);
@@ -1538,9 +1538,9 @@ fn resolve_path(sh: &mut Shared, path: &str, follow: bool) -> Result<Result<Stri
             Ok(at) => at,
             Err(errno) => return Ok(Err(errno)),
         };
-        match sh.vfs.shown(&at)? {
+        match sh.vfs.shown_kind(&at)? {
             None => return Ok(Err(ERRNO_NOENT)),
-            Some(st) if st.kind != NodeKind::Dir => return Ok(Err(ERRNO_NOTDIR)),
+            Some(kind) if kind != NodeKind::Dir => return Ok(Err(ERRNO_NOTDIR)),
             Some(_) => {}
         }
         let mut left: Vec<String> = vfs::parent_of(&at).split('/').map(String::from).collect();
@@ -1901,9 +1901,11 @@ impl Process {
         }
     }
 
-    /// A long-running job gives a new descriptor the lowest free number, as the runtime does: it counts none up.
-    pub(crate) fn takes_lowest_free(&mut self) {
+    /// The run is a slice of a long job, which the runtime's other engine runs (`wasi-proc-v3-quantum.ts`): it gives a new
+    /// descriptor the lowest free number and counts none up, and `fd_filestat_get` costs nothing there.
+    pub fn runs_in_slices(&mut self, sh: &mut Shared) {
         self.table.first = 0;
+        sh.vfs.in_slices = true;
     }
 
     /// Restores this process's host-side state from a canonical `HostProcessState` and verified `HostRestoreData`.
@@ -2004,6 +2006,7 @@ impl Process {
         sh.vfs.mnt_deleted.clear();
         sh.vfs.modes.clear();
         sh.vfs.times.clear();
+        sh.vfs.inodes = state.inodes.iter().map(|(p, ino)| (p.clone(), *ino as i64)).collect();
         for (p, m) in &state.modes {
             sh.vfs.modes.insert(p.clone(), i64::from(*m));
         }
@@ -2092,7 +2095,7 @@ impl Process {
         self.rng_counter = state.rng_counter;
         self.next_fd = if state.next_fd == 0 { 4 } else { state.next_fd as i32 };
         // A saved state is a long-running job's
-        self.takes_lowest_free();
+        self.runs_in_slices(sh);
         self.table.umask = state.umask as i32;
         self.table.nonblock = state.nonblock.iter().map(|&f| f as i32).collect();
         if state.stdin_nonblock {
@@ -2431,6 +2434,13 @@ impl Process {
             .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p))
             .map(|(p, &t)| (p.clone(), t))
             .collect();
+        let inodes: Vec<(String, u64)> = sh
+            .vfs
+            .inodes
+            .iter()
+            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p))
+            .map(|(p, &ino)| (p.clone(), ino as u64))
+            .collect();
         let flushed_paths: Vec<String> = sh.vfs.flushed_paths.iter().cloned().collect();
         let changed_ns = sh.vfs.changed.then_some(sh.vfs.shown_ns);
 
@@ -2462,6 +2472,7 @@ impl Process {
             modes,
             times,
             symlinks,
+            inodes,
             tmp_root,
             locks: Vec::new(),
             changed_ns,
@@ -2639,7 +2650,7 @@ impl Process {
             Ok(found) => found,
             Err(errno) => return Ok(Err(errno)),
         };
-        if slash && sh.vfs.shown(&full)?.is_some_and(|st| st.kind != NodeKind::Dir) {
+        if slash && sh.vfs.shown_kind(&full)?.is_some_and(|kind| kind != NodeKind::Dir) {
             return Ok(Err(ERRNO_NOTDIR));
         }
         Ok(Ok(full))
@@ -2951,7 +2962,9 @@ impl Process {
                 Ok(errno)
             }
             ("wasi_snapshot_preview1", "fd_filestat_get") => {
-                sh.charge_host(inst, 0)?;
+                if !sh.vfs.in_slices {
+                    sh.charge_host(inst, 0)?;
+                }
                 if self.table.handles.contains_key(&s(0)) {
                     return self.ext_filestat(sh, inst, s(0), s(1));
                 }
@@ -2959,7 +2972,7 @@ impl Process {
                 let path = sh.descs[i].path.clone();
                 let p = u64::from(u(1));
                 if sh.descs[i].kind == FdKind::File {
-                    let there = if sh.descs[i].detached { None } else { sh.vfs.stat(&path)? };
+                    let there = if sh.descs[i].detached { None } else { sh.vfs.shown(&path)? };
                     let st = there.unwrap_or(Stat {
                         kind: NodeKind::File,
                         ino: 10,
@@ -3144,7 +3157,7 @@ impl Process {
                         let path = sh.descs[i].path.clone();
                         let p = u64::from(u(4));
                         if sh.descs[i].kind == FdKind::File {
-                            let there = if sh.descs[i].detached { None } else { sh.vfs.stat(&path)? };
+                            let there = if sh.descs[i].detached { None } else { sh.vfs.shown(&path)? };
                             let st = there.unwrap_or(Stat {
                                 kind: NodeKind::File,
                                 ino: 10,
@@ -3208,7 +3221,13 @@ impl Process {
                 }
             }
             ("wasi_snapshot_preview1", "path_rename") => {
-                sh.charge_host(inst, u64::from(u(2)) + u64::from(u(5)))?;
+                if sh.vfs.in_slices {
+                    // A call for each name, as the engine that runs a job in slices pays
+                    sh.charge_host(inst, u64::from(u(2)))?;
+                    sh.charge_host(inst, u64::from(u(5)))?;
+                } else {
+                    sh.charge_host(inst, u64::from(u(2)) + u64::from(u(5)))?;
+                }
                 let from = self.resolve_there(sh, inst.memory(), s(0), u(1), u(2), false, false)?;
                 let to = match self.resolve_rel(sh, inst.memory(), s(3), u(4), u(5), false, false)? {
                     // Only a directory goes to a directory's name
@@ -4220,7 +4239,8 @@ impl Process {
             if creat || trunc {
                 return Ok(vfs::ERRNO_ISDIR);
             }
-            self.install(sh, fd, OpenFd::new(FdKind::Dir, &full, !st.read_only, false, Vec::new()));
+            // The engine that runs a job in slices saves no directory as writable
+            self.install(sh, fd, OpenFd::new(FdKind::Dir, &full, !st.read_only && !sh.vfs.in_slices, false, Vec::new()));
             return Ok(ERRNO_SUCCESS);
         }
         if st.kind == NodeKind::Device {
@@ -4331,7 +4351,7 @@ impl Process {
         let (kind, sock_type, pipe) = (ep.kind, ep.sock_type, if ep.kind == EndpointKind::Write { ep.writes } else { ep.reads });
         let used = pipe.map_or(0, |p| sh.schedule.length(p) as u64);
         if let Some(path) = self.fifo_path(sh, fd) {
-            if let Some(st) = sh.vfs.stat(&path)? {
+            if let Some(st) = sh.vfs.shown(&path)? {
                 if extended {
                     Self::write_posix_mode(inst.memory(), u64::from(ptr as u32), &st)?;
                 }
@@ -4376,7 +4396,7 @@ impl Process {
         let path = sh.descs[i].path.clone();
         let p = u64::from(out_ptr);
         if sh.descs[i].kind == FdKind::File {
-            let there = if sh.descs[i].detached { None } else { sh.vfs.stat(&path)? };
+            let there = if sh.descs[i].detached { None } else { sh.vfs.shown(&path)? };
             let st = there.unwrap_or(Stat {
                 kind: NodeKind::File,
                 ino: 10,

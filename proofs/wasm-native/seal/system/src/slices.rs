@@ -336,6 +336,7 @@ pub fn main() {
     sh.vfs.tmp_next_ino = Some(1 << 30);
     let program = ctx.compile(&module, most_memory, false).unwrap_or_else(|_| no());
     let mut process: Process = root_process(&mut sh, launch, stdin);
+    process.runs_in_slices(&mut sh);
     let sink = process.sink;
     let Ok(live) = LiveInstance::instantiate(program) else { no() };
     let Some([_, first_frame]) = live.thread.at else { no() };

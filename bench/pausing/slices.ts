@@ -1,7 +1,7 @@
 /**
  * Runs jobs in slices on the runtime and writes what it saves after each, for `proofs/wasm-native/tests/slices.rs` to compare with.
  *   npx tsx bench/pausing/slices.ts <random programs> [first seed] > proofs/wasm-native/tests/slices.txt
- * First the job of `tests/slices.wat`, then random programs. A line `= name module input quantum`, then one for each slice: how it ended, its fuel, and in base64 what it wrote, the frames and the globals,
+ * First the job of `tests/slices.wat`, then that of `tests/driven.wat`, which looks at the inodes of files that it makes on the drive, then random programs. A line `= name module input quantum`, then one for each slice: how it ended, its fuel, and in base64 what it wrote, the frames and the globals,
  * then the memory's bytes, the hash of its tree, and the state's name as a device makes it (`job-slices.ts`). Of a job of more than 50 slices the first 50.
  */
 import { readFileSync } from 'node:fs'
@@ -25,7 +25,7 @@ async function job(name: string, module: Uint8Array, stdin: string, quantumFuel:
   const lines = [`= ${name} ${base64(module)} ${base64(Buffer.from(stdin))} ${quantumFuel}`]
   for (let at: string | undefined, n = 0; n === 0 || at !== undefined && n < 50; n++) {
     const quantum: Record<string, JsonValue> = { entry: '_start', quantumFuel, save: true, ...(at === undefined ? { argv: ['job'], stdin } : { checkpointRoot: at }) }
-    const out = (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum } })).output as Output
+    const out = (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum, intentId: '' } })).output as Output
     const head = [out.rejected ?? `${out.status}${out.waitReason === undefined ? '' : `:${out.waitReason}`}`, out.quantumFuelUsed ?? 0, base64(Buffer.from(out.stdout ?? ''))]
     at = out.status === 'suspended' ? out.checkpointRoot : undefined
     if (at === undefined) { lines.push(head.join(' ')); break }
@@ -41,6 +41,8 @@ async function job(name: string, module: Uint8Array, stdin: string, quantumFuel:
 }
 const wat = readFileSync(new URL('../../proofs/wasm-native/tests/slices.wat', import.meta.url), 'utf8'), own = binaryen.parseText(wat)
 for (const quantum of [5000, 1000, 170]) await job('job', own.emitBinary(), 'some input for it', quantum)
+const driven = binaryen.parseText(readFileSync(new URL('../../proofs/wasm-native/tests/driven.wat', import.meta.url), 'utf8'))
+for (const quantum of [3000, 700]) await job('driven', driven.emitBinary(), '', quantum)
 
 /** With a function that calls the one to run, as its beginning. */
 function begins(seed: number): Uint8Array {

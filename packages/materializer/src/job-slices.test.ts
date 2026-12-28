@@ -2,12 +2,14 @@
  * What a device makes of the slices of a job without running them (docs/WASM_NATIVE_JOBS.md), beside a device that runs them: after each slice both have the same checkpoint, to the byte. That a proof
  * holds is stood in for here by the names of the slices that were really run.
  */
+import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag } from '@chronolog/records'
 import { CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, ContinuationChain, putContinuationDefinition, putContinuationSeed } from './continuation-chain.js'
 import { DerivationTable } from './derivation-table.js'
+import { decodeHostProcessState } from './job-state-format.js'
 import { followJobSlices, jobSlice, type JobState, jobStateName, putJobState, putSlicedJob, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -36,10 +38,13 @@ const program = (times: number) => binaryen.parseText(`(module
       (if (local.tee $n (i32.load (i32.const 8))) (then (call $put (local.get $n) (i32.const ${times})) (br $l))))
     (call $exit (i32.const 3))))`).emitBinary()
 
+/** Makes files on the drive and writes the inodes that it sees at them, between waits that last some slices (the Rust comparison runs it too). */
+const driven = () => binaryen.parseText(readFileSync(new URL('../../../proofs/wasm-native/tests/driven.wat', import.meta.url), 'utf8')).emitBinary()
+
 interface Output { readonly status?: string; readonly exitCode?: number; readonly checkpointRoot?: string; readonly stdoutDelta?: string; readonly stdout?: string; readonly stderr?: string; readonly quantumFuelUsed: number }
 /** Runs a job on the runtime. What it says of each slice is read from the checkpoints, as whoever proves a slice has it. */
-async function ran(times: number, stdin: string) {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), bytes = program(times), compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: MEMORY, allowWasi: true, polls: 'io+fuel', residency: true })
+async function ran(times: number, stdin: string, bytes = program(times)) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: MEMORY, allowWasi: true, polls: 'io+fuel', residency: true })
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: MAX_FUEL, program: await putWasmContinuationProgram(cas, compiled, 'public') }
   const json = async (ref: string) => JSON.parse(decodeUtf8((await cas.get(parseCasRef(ref), 'public'))!.bytes)) as { commitment: string }
   let job: SlicedJob | undefined, before: JobState | null = null
@@ -59,7 +64,7 @@ async function ran(times: number, stdin: string) {
     }
     told.push({
       quantumFuel: QUANTUM, end: after === null ? 'exit' : 'suspended', ...(after === null ? { code: out.exitCode! } : {}), fuel: out.quantumFuelUsed, instructions: out.quantumFuelUsed, stdout: wrote('stdout'), stderr: wrote('stderr'),
-      ...(after === null ? {} : { state: { memory: after.memory, frames: after.frames, globals: after.globals, unread: after.unread.length } }),
+      ...(after === null ? {} : { state: { memory: after.memory, frames: after.frames, globals: after.globals, unread: after.unread.length, ...(after.hostState === undefined ? {} : { hostState: after.hostState }) } }),
     })
     if (at === undefined || after === null) { expect(at, 'a state that is read is one that is written').toBeUndefined(); return { cas, descriptor, job, told, checkpoints, out } }
     checkpoints.push(at)
@@ -167,4 +172,21 @@ it('a chain goes on by proved slices without running anything, all of them or no
   }
   await expect((await opened({ sequence: 0, stateRef: asked }, [])).advanceFromSlices(job, told, holds)).rejects.toThrow('CONTINUATION_JOB_BINDING')
   await expect((await opened({ sequence: 0, stateRef: asked }, undefined, QUANTUM + 1)).advanceFromSlices(job, told, holds)).rejects.toThrow('CONTINUATION_QUANTUM')
+}, 120_000)
+
+it('a job that made files on the drive has its states, with the inodes that it saw', async () => {
+  const { cas, job, told, checkpoints, out } = await ran(1, '', driven())
+  expect(out).toMatchObject({ exitCode: 3 })
+  expect(checkpoints.length).toBeGreaterThan(2)
+  const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  let state: JobState | null = null
+  for (const [i, checkpoint] of checkpoints.entries()) {
+    state = await followJobSlices(job, state, [told[i]!], () => Promise.resolve())
+    expect(await putJobState(other, job, state!, QUANTUM), `slice ${i}`).toBe(checkpoint)
+    expect(jobStateName((await readJobState(cas, job, checkpoint))!)).toEqual(jobStateName(state!))
+  }
+  // Those of the files that are there are part of the last state
+  expect(Object.keys(decodeHostProcessState(state!.hostState!).inodes).sort()).toEqual(['/new', '/two'])
+  const said = told.map(t => decodeUtf8(t.stdout)).join('').trim().split(' ')
+  expect(said.slice(0, 3), 'a file keeps its inode from slice to slice').toEqual([said[0], said[0], said[0]])
 }, 120_000)

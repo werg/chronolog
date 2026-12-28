@@ -114,6 +114,7 @@ pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result
         users: core::mem::take(&mut inv.users).into_iter().collect(),
         ..Default::default()
     };
+    sh.vfs.intent_id = sh.intent_id.clone();
     sh.vfs.log.asks = inv.queries_log;
     sh.vfs.log.writes_allowed = core::mem::take(&mut inv.writes);
     sh.vfs.log.answers = core::mem::take(&mut inv.answers).into_iter().collect();

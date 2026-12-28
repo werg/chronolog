@@ -392,6 +392,8 @@ pub struct Vfs {
     pub mnt_overlay: BTreeMap<String, OverlayNode>,
     pub mnt_deleted: BTreeSet<String>,
     pub(crate) flushed_paths: BTreeSet<String>,
+    /// Set by `Process::runs_in_slices`.
+    pub(crate) in_slices: bool,
     pub tmp_nodes: BTreeMap<String, OverlayNode>,
     pub nix_nodes: BTreeMap<String, OverlayNode>,
     pub read_entries: BTreeMap<String, Option<String>>,
@@ -402,6 +404,11 @@ pub struct Vfs {
     pub(crate) times: BTreeMap<String, u64>,
     pub(crate) modes: BTreeMap<String, i64>,
     next_ino: i64,
+    /// The operation's id, and the inodes that it chose for what it made on the drive (`inodeOf` of the runtime). A program may see one
+    /// before the drive has the file, and a file keeps its inode: it is part of the state that a slice leaves.
+    pub(crate) intent_id: String,
+    pub(crate) inodes: BTreeMap<String, i64>,
+    inodes_chosen: u64,
     /// When `Some`, `/tmp` allocates inodes independently from this counter (starting at `1 << 30` in sliced/quantum jobs to match `ProcTmp`).
     pub tmp_next_ino: Option<i64>,
     // A drive rename of a directory, or of a file the drive holds as the phase begins, moves it by
@@ -485,6 +492,7 @@ impl Vfs {
             mnt_overlay: BTreeMap::new(),
             mnt_deleted: BTreeSet::new(),
             flushed_paths: BTreeSet::new(),
+            in_slices: false,
             tmp_nodes,
             nix_nodes: BTreeMap::new(),
             read_entries: BTreeMap::new(),
@@ -494,6 +502,9 @@ impl Vfs {
             times: BTreeMap::new(),
             modes: BTreeMap::new(),
             next_ino: 1_000_000,
+            intent_id: String::new(),
+            inodes: BTreeMap::new(),
+            inodes_chosen: 0,
             tmp_next_ino: None,
             moves: Vec::new(),
             phase: 0,
@@ -864,6 +875,28 @@ impl Vfs {
         })
     }
 
+    /// The inode of what is at `sub` on the drive, where the drive has none for it: the one that was chosen, the one of what stood
+    /// there in the drive, or a new one, above all that a drive counts up to and below 2^53.
+    fn drive_ino(&mut self, sub: &str, kind: NodeKind) -> Result<i64, Stop> {
+        if let Some(&ino) = self.inodes.get(sub) {
+            return Ok(ino);
+        }
+        if !self.phase_deleted.contains_key(sub) && !self.sealed_gone.contains(sub) {
+            if let Some(before) = self.record_mnt_read(sub)? {
+                if NodeKind::from_entry(&before.kind) == kind {
+                    if let Some(ino) = before.ino {
+                        return Ok(ino);
+                    }
+                }
+            }
+        }
+        let hash = crate::statement::sha256(&[alloc::format!("{}\0inode\0{}", self.intent_id, self.inodes_chosen).as_bytes()]);
+        self.inodes_chosen += 1;
+        let ino = hash[..6].iter().fold(1i64, |ino, &b| ino * 256 + i64::from(b));
+        self.inodes.insert(String::from(sub), ino);
+        Ok(ino)
+    }
+
     /// A file the run put there, and its `base`.
     pub fn read_overlay(&self, raw: &str) -> (Content, bool) {
         let node = match split(raw, self.posix) {
@@ -882,11 +915,27 @@ impl Vfs {
         Some(Stat { kind, ino, size: 0, mode, updated_at_ms: 0, mtime_ns: None, target: None, read_only: false, committed: false })
     }
 
-    /// What is at `path` for who looks at it: such a device, else what `stat` says. Calls that change something know of no such device.
+    /// What is at `path` for who looks at it: such a device, else what `stat` says, with the inode that the program sees
+    /// (`shownStat` of the runtime). Calls that change something know of no such device.
     pub fn shown(&mut self, path: &str) -> Result<Option<Stat>, Stop> {
+        if let Some(device) = self.job_device(path) {
+            return Ok(Some(device));
+        }
+        let Some(mut st) = self.stat(path)? else { return Ok(None) };
+        if let Some((Ns::Mnt, sub)) = self.place(path) {
+            let made = self.mnt_overlay.contains_key(&sub);
+            if sub != "/" && (made || (self.drive.mounted && self.record_mnt_read(&sub)?.is_some_and(|e| e.ino.is_none()))) {
+                st.ino = self.drive_ino(&sub, st.kind)?;
+            }
+        }
+        Ok(Some(st))
+    }
+
+    /// The kind of what `shown` has at `path`: nobody is told an inode, so none is chosen.
+    pub fn shown_kind(&mut self, path: &str) -> Result<Option<NodeKind>, Stop> {
         match self.job_device(path) {
-            Some(device) => Ok(Some(device)),
-            None => self.stat(path),
+            Some(device) => Ok(Some(device.kind)),
+            None => Ok(self.stat(path)?.map(|st| st.kind)),
         }
     }
 
@@ -896,6 +945,15 @@ impl Vfs {
             return Ok(Some(Vec::new()));
         }
         let mut items = self.readdir(path)?;
+        if let (Some((Ns::Mnt, sub)), Some(items)) = (self.place(path), &mut items) {
+            // In the order of their names, as the runtime looks at them
+            for item in items.iter_mut() {
+                let child = if sub == "/" { alloc::format!("/{}", item.name) } else { alloc::format!("{sub}/{}", item.name) };
+                if self.mnt_overlay.contains_key(&child) {
+                    item.ino = self.drive_ino(&child, item.kind)?;
+                }
+            }
+        }
         if let (true, "/dev", Some(items)) = (self.posix, path, &mut items) {
             items.extend(JOB_DEVICES.map(|(name, ino)| DirItem { name: String::from(name), kind: if name == "pts" { NodeKind::Dir } else { NodeKind::Device }, ino, fifo: false }));
             items.sort_by(|a, b| js_cmp(&a.name, &b.name));
@@ -1144,6 +1202,7 @@ impl Vfs {
                 self.flushed_paths.remove(&sub);
                 self.times.remove(&sub);
                 self.modes.remove(&sub);
+                self.inodes.remove(&sub);
                 self.phase_deleted.entry(sub).or_insert(cur.kind);
             }
             _ => unreachable!(),
@@ -1219,11 +1278,37 @@ impl Vfs {
             return Ok(ERRNO_SUCCESS);
         }
         if st.kind == NodeKind::Symlink {
+            let ino = if from_ns == Ns::Mnt { Some(self.drive_ino(&from, st.kind)?) } else { None };
             if dst.is_some() {
                 self.unlink(to_raw, false)?;
             }
             let rc = self.symlink(st.target.as_deref().unwrap_or(""), to_raw)?;
-            return if rc == ERRNO_SUCCESS { self.unlink(from_raw, false) } else { Ok(rc) };
+            if rc != ERRNO_SUCCESS {
+                return Ok(rc);
+            }
+            let rc = self.unlink(from_raw, false)?;
+            if let (ERRNO_SUCCESS, Some(ino)) = (rc, ino) {
+                self.inodes.insert(to, ino);
+            }
+            return Ok(rc);
+        }
+        // Without a drive tree, the engine that runs a job in slices moves a file's entry itself: the file keeps its time and permissions, and counts as written to the drive
+        if self.in_slices && !self.drive.mounted && from_ns == Ns::Mnt && st.kind == NodeKind::File {
+            let ino = self.drive_ino(&from, st.kind)?;
+            let Some(node) = self.mnt_overlay.remove(&from) else { return Ok(ERRNO_NOSYS) };
+            self.mnt_overlay.insert(to.clone(), node);
+            self.times.remove(&to);
+            self.modes.remove(&to);
+            move_keys(&mut self.times, &from, &to);
+            move_keys(&mut self.modes, &from, &to);
+            self.inodes.remove(&from);
+            self.inodes.insert(to.clone(), ino);
+            self.mnt_deleted.remove(&to);
+            self.mnt_deleted.insert(from.clone());
+            self.flushed_paths.remove(&from);
+            self.flushed_paths.insert(to);
+            self.phase_deleted.entry(from).or_insert(NodeKind::File);
+            return Ok(ERRNO_SUCCESS);
         }
         let phase_owns = from_ns == Ns::Mnt && (self.mnt_overlay.get(&from).is_some_and(|n| n.phase == Some(self.phase)) || self.phase_deleted.contains_key(&from));
         if from_ns == Ns::Mnt && (st.kind == NodeKind::Dir || (self.drive.mounted && !phase_owns && self.at_phase_start(&from)?)) {
@@ -1239,12 +1324,16 @@ impl Vfs {
             move_set(&mut self.sealed_gone, &from, &to);
             move_keys(&mut self.times, &from, &to);
             move_keys(&mut self.modes, &from, &to);
+            self.inodes.remove(&to);
+            move_keys(&mut self.inodes, &from, &to);
             if self.posix {
                 self.times.insert(to.clone(), st.mtime_ns.unwrap_or((i128::from(st.updated_at_ms) * 1_000_000) as u64));
             }
             self.moves.push((from, to));
             return Ok(ERRNO_SUCCESS);
         }
+        // It is the file that was there, whatever it replaces
+        let ino = if from_ns == Ns::Mnt && st.kind == NodeKind::File { Some(self.drive_ino(&from, st.kind)?) } else { None };
         let (bytes, base) = match self.open_stored(from_raw)? {
             Some(file) => (file, true),
             None => self.read_overlay(from_raw),
@@ -1263,7 +1352,11 @@ impl Vfs {
                 self.times.remove(&to);
             }
         }
-        self.unlink(from_raw, false)
+        let rc = self.unlink(from_raw, false)?;
+        if let (ERRNO_SUCCESS, Some(ino)) = (rc, ino) {
+            self.inodes.insert(to, ino);
+        }
+        Ok(rc)
     }
 
     /// What the run did on the drive in its current phase. A deleted path counts only if the drive holds it as the phase

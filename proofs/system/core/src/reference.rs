@@ -610,7 +610,7 @@ pub fn run_slices(inv: Invocation, module: &[u8], quantum_fuel: u64) -> Result<V
 
     sh.vfs.tmp_next_ino = Some(crate::host::TMP_FIRST_INO);
     let mut root = crate::root_process(&mut sh, launch, stdin);
-    root.takes_lowest_free();
+    root.runs_in_slices(&mut sh);
     let sink = root.sink;
     sh.schedule = ProcessSchedule::default();
     let mut job = Job { ctx: ctx.clone(), sh, procs: BTreeMap::from([(1, JobProcess::new(program, None, root))]), caller: None };
