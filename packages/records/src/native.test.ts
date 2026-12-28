@@ -16,9 +16,7 @@ it('accounts incremental writes, replacements and failures under exclusive owner
     expect(await store.get('overflow')).toBeNull()
     expect(store.usageBytes()).toBe(1024)
     const replacement = Buffer.alloc(7, 5)
-    const writing = store.put('record/0', replacement)
-    replacement.fill(9)
-    await writing
+    await store.put('record/0', replacement)
     const captured = await store.get('record/0')
     expect(captured).toEqual(new Uint8Array(7).fill(5))
     captured!.fill(1)

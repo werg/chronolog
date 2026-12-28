@@ -146,7 +146,7 @@ function captureUpdate(update: CasRetentionUpdate, limit: number): Required<CasR
   })
   const writes = (update.writes ?? []).map(({ key, value }) => {
     if (typeof key !== 'string' || key.startsWith(NAMESPACE) || (value !== null && !(value instanceof Uint8Array))) throw new Error('CAS_RETENTION_WRITE_INVALID')
-    return { key, value: value === null ? null : Uint8Array.from(value) }
+    return { key, value }
   })
   if (owners.length + writes.length + 1 > limit) throw new Error('BYTES_STORE_BATCH_LIMIT')
   return { owners, writes, requireActive: (update.requireActive ?? []).map(validName) }
@@ -297,54 +297,58 @@ export class CasRetention {
     let mutations: BytesStoreMutation[]
     try {
       if (revision.revision === 0n) await this.#assertEmptyUninitialized()
-      const read = new Map<string, CasRetentionOwner | null>(), changed = new Map<string, CasRetentionOwner | null>()
-      const getPrior = async (owner: string): Promise<CasRetentionOwner | null> => {
-        if (!read.has(owner)) {
-          const value = await this.#store.get(this.#ownerKey(owner))
-          read.set(owner, value === null ? null : decodeOwner(owner, value))
+      if (update.owners.length === 0 && update.requireActive.length === 0) {
+        mutations = [...update.writes, { key: this.#revisionKey, value: revisionBytes(next) }]
+      } else {
+        const read = new Map<string, CasRetentionOwner | null>(), changed = new Map<string, CasRetentionOwner | null>()
+        const getPrior = async (owner: string): Promise<CasRetentionOwner | null> => {
+          if (!read.has(owner)) {
+            const value = await this.#store.get(this.#ownerKey(owner))
+            read.set(owner, value === null ? null : decodeOwner(owner, value))
+          }
+          return read.get(owner)!
         }
-        return read.get(owner)!
-      }
-      const get = async (owner: string): Promise<CasRetentionOwner | null> => changed.has(owner) ? changed.get(owner)! : await getPrior(owner)
-      for (const change of update.owners) {
-        const generation = ownerGeneration(change.owner)
-        if ('release' in change) {
-          if (generation !== null) {
-            if (generation > revision.revision) throw new Error('CAS_RETENTION_CREATE_INVALID')
-            // Allocated release is an idempotent deletion. requireActive below still checks
-            // the prior record when the caller needs proof that this owner was live.
-            changed.set(change.owner, null)
+        const get = async (owner: string): Promise<CasRetentionOwner | null> => changed.has(owner) ? changed.get(owner)! : await getPrior(owner)
+        for (const change of update.owners) {
+          const generation = ownerGeneration(change.owner)
+          if ('release' in change) {
+            if (generation !== null) {
+              if (generation > revision.revision) throw new Error('CAS_RETENTION_CREATE_INVALID')
+              // Allocated release is an idempotent deletion. requireActive below still checks
+              // the prior record when the caller needs proof that this owner was live.
+              changed.set(change.owner, null)
+            } else {
+              const prior = await get(change.owner)
+              changed.set(change.owner, { owner: change.owner, parent: prior?.parent ?? null, roots: [], released: true })
+            }
           } else {
             const prior = await get(change.owner)
-            changed.set(change.owner, { owner: change.owner, parent: prior?.parent ?? null, roots: [], released: true })
+            if (change.create === true) {
+              if (generation !== next.revision || prior !== null) throw new Error('CAS_RETENTION_CREATE_INVALID')
+            } else if (generation !== null && prior === null) throw new Error('CAS_RETENTION_OWNER_RELEASED')
+            if (prior?.released === true) throw new Error('CAS_RETENTION_OWNER_RELEASED')
+            if (generation === null && change.mode === 'replace' && update.writes.length === 0) throw new Error('CAS_RETENTION_REPLACEMENT_UNGUARDED')
+            const parent = change.parent ?? prior?.parent ?? null
+            if (parent === change.owner || (prior !== null && parent !== prior.parent)) throw new Error('CAS_RETENTION_PARENT_INVALID')
+            const union = change.mode === 'union' || (generation === null && change.mode === undefined)
+            const roots = union ? rootsOf([...new Set([...(prior?.roots ?? []), ...change.roots])]) : change.roots
+            changed.set(change.owner, { owner: change.owner, parent, roots, released: false })
           }
-        } else {
-          const prior = await get(change.owner)
-          if (change.create === true) {
-            if (generation !== next.revision || prior !== null) throw new Error('CAS_RETENTION_CREATE_INVALID')
-          } else if (generation !== null && prior === null) throw new Error('CAS_RETENTION_OWNER_RELEASED')
-          if (prior?.released === true) throw new Error('CAS_RETENTION_OWNER_RELEASED')
-          if (generation === null && change.mode === 'replace' && update.writes.length === 0) throw new Error('CAS_RETENTION_REPLACEMENT_UNGUARDED')
-          const parent = change.parent ?? prior?.parent ?? null
-          if (parent === change.owner || (prior !== null && parent !== prior.parent)) throw new Error('CAS_RETENTION_PARENT_INVALID')
-          const union = change.mode === 'union' || (generation === null && change.mode === undefined)
-          const roots = union ? rootsOf([...new Set([...(prior?.roots ?? []), ...change.roots])]) : change.roots
-          changed.set(change.owner, { owner: change.owner, parent, roots, released: false })
         }
+        for (const owner of changed.values()) if (owner !== null && !owner.released && owner.parent !== null) {
+          const parent = await get(owner.parent)
+          if (parent === null || parent.parent !== null) throw new Error('CAS_RETENTION_PARENT_INVALID')
+          if (parent.released) throw new Error('CAS_RETENTION_OWNER_RELEASED')
+        }
+        for (const name of update.requireActive) {
+          const owner = await getPrior(name)
+          if (owner === null || owner.released) throw new Error('CAS_RETENTION_OWNER_RELEASED')
+          if (owner.parent !== null && (await getPrior(owner.parent))?.released !== false) throw new Error('CAS_RETENTION_OWNER_RELEASED')
+        }
+        mutations = [...update.writes,
+          ...[...changed].map(([name, owner]) => ({ key: this.#ownerKey(name), value: owner === null ? null : encodeOwner(owner) })),
+          { key: this.#revisionKey, value: revisionBytes(next) }]
       }
-      for (const owner of changed.values()) if (owner !== null && !owner.released && owner.parent !== null) {
-        const parent = await get(owner.parent)
-        if (parent === null || parent.parent !== null) throw new Error('CAS_RETENTION_PARENT_INVALID')
-        if (parent.released) throw new Error('CAS_RETENTION_OWNER_RELEASED')
-      }
-      for (const name of update.requireActive) {
-        const owner = await getPrior(name)
-        if (owner === null || owner.released) throw new Error('CAS_RETENTION_OWNER_RELEASED')
-        if (owner.parent !== null && (await getPrior(owner.parent))?.released !== false) throw new Error('CAS_RETENTION_OWNER_RELEASED')
-      }
-      mutations = [...update.writes,
-        ...[...changed].map(([name, owner]) => ({ key: this.#ownerKey(name), value: owner === null ? null : encodeOwner(owner) })),
-        { key: this.#revisionKey, value: revisionBytes(next) }]
     } catch (error) {
       if (!equalRevision(revision, await this.revision())) return null
       throw error

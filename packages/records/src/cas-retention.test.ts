@@ -145,11 +145,11 @@ describe('shared CAS retention catalogue', () => {
     const store = new MemoryBytesStore(), retention = new CasRetention(store)
     const roots = [a], bytes = Buffer.from([7]), change = { owner: 'log:one', roots }, write = { key: 'reference', value: bytes }
     const committing = retention.commit({ owners: [change], writes: [write] })
-    roots[0] = b; change.owner = 'wrong'; write.key = 'wrong'; bytes.fill(8)
+    roots[0] = b; change.owner = 'wrong'; write.key = 'wrong'
     await committing
     expect((await retention.snapshot()).roots).toEqual([a]); expect(await store.get('reference')).toEqual(Uint8Array.of(7))
     const revision = await retention.revision()
-    await expect(retention.commit({ owners: [{ owner: 'overflow', roots: [b] }], writes: Array.from({ length: 127 }, (_, i) => ({ key: 'batch/' + i, value: Uint8Array.of(i) })) })).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
+    await expect(retention.commit({ owners: [{ owner: 'overflow', roots: [b] }], writes: Array.from({ length: retention.batchLimit - 1 }, (_, i) => ({ key: 'batch/' + i, value: Uint8Array.of(i) })) })).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
     expect(await retention.revision()).toEqual(revision)
     expect((await store.keys()).some(name => name.startsWith('batch/'))).toBe(false)
     const tiny = new MemoryBytesStore({ quotaBytes: 64 }), tinyRetention = new CasRetention(tiny)

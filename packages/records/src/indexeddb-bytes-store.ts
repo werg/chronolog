@@ -157,7 +157,7 @@ export class IndexedDbBytesStore implements BytesStore {
     const value = decodeRecordValueSync(key, raw, 'INDEXEDDB_VALUE_CORRUPT')
     if (lease === undefined || lease !== this.#releaseLease || !this.#cacheable(key)) return value
     this.#cacheValue(key, value)
-    return value.slice()
+    return new Uint8Array(value)
   }
 
   async get(key: string): Promise<Uint8Array | null> {
@@ -200,7 +200,7 @@ export class IndexedDbBytesStore implements BytesStore {
           if (cached !== undefined) {
             this.#cache.delete(key)
             this.#cache.set(key, cached)
-            out[i] = cached.slice()
+            out[i] = new Uint8Array(cached)
           } else {
             missingIndices.push(i)
           }
@@ -253,7 +253,7 @@ export class IndexedDbBytesStore implements BytesStore {
     if (key !== undefined) assertRecordKey(key)
     if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
     if (condition !== null && changes.length > this.conditionalBatchLimit) throw new Error('BYTES_STORE_BATCH_LIMIT')
-    const before = expected === null ? null : Uint8Array.from(expected)
+    const before = expected
     const encoded = new Map<string, Uint8Array | null>()
     for (const change of changes) {
       assertRecordKey(change.key)

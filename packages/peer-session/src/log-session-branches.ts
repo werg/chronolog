@@ -270,6 +270,8 @@ function branchBuilds(session: ProgramBuilds): ProgramBuilds {
   return {
     find: (key, pinned) => own.get(key) ?? session.find(key, pinned),
     built: (key, programRef) => { own.set(key, programRef.slice('cas:sha256-'.length)) },
+    own: key => own.get(key) ?? session.own?.(key),
+    keep: (key, programRef) => { own.set(key, programRef.slice('cas:sha256-'.length)) },
     claims: key => session.claims(key),
   }
 }

@@ -134,6 +134,12 @@ export interface WasmContinuationQuantumOptions {
    */
   readonly warmCheckpointKey?: string
   /**
+   * Internal, with `warmCheckpointKey`: a noted step, whose memory is saved nowhere. The run goes on in the kept
+   * instance that has `state` and this much linear memory, or throws `WasmContinuationKeptLostError`: the image
+   * that the caller names is older, so loading from it would go on with other memory.
+   */
+  readonly keptInstance?: { readonly state: unknown; readonly imageBytes: number }
+  /**
    * Internal: the program can have several threads (docs/THREADS.md), and this turn is of the one whose frames and globals the row
    * has, whatever the instance was left with. It begins where there are no frames. `ends`, asked when it returns: only it has
    * ended, and the row then has no frames. `returned`: not by `thread_exit`.
@@ -159,7 +165,39 @@ export interface WasmContinuationQuantumOptions {
   readonly exactTrap?: boolean
   /** Internal: paired with `exactTrap: true` during trap replay — completing without trapping is a HostFaultError. */
   readonly expectTrap?: boolean
+  /**
+   * Optional build cache / store for emitted WebAssembly modules (`WASM_EMITTED_BUILD_FORMAT`):
+   * loads shipped, claimed, or locally persisted emitted variants instead of re-emitting from
+   * `prepared`, and optionally offloads missing emissions to a worker thread.
+   */
+  readonly emittedBuilds?: EmittedModuleBuilds
 }
+
+/** Variant options for an emitted WebAssembly module (`stoppableProgram(...).code.emit()`). */
+export interface EmittedModuleVariant {
+  readonly pages: boolean
+  readonly exactTrap: boolean
+  readonly importMemory: boolean
+}
+
+/** Hook for looking up, storing, and optionally offloading emitted WebAssembly module builds. */
+export interface EmittedModuleBuilds {
+  /** Return validated emitted Wasm bytes for `(preparedHash, variant)`, or undefined if absent/mismatched. */
+  find(preparedHash: string, variant: EmittedModuleVariant): Promise<Uint8Array<ArrayBuffer> | undefined>
+  /** A run uses the program prepared as `preparedHash`: its `keep` is for that program's modules. */
+  saw?(preparedHash: string): void
+  /** Wasm bytes emitted here, to be kept by `keep`: emitting often outlasts the run that asked for it. */
+  made?(preparedHash: string, variant: EmittedModuleVariant, bytes: Uint8Array<ArrayBuffer>): void
+  /** Store what was emitted here for the programs this run used, at its end. */
+  keep?(): Promise<void>
+  /** Optional off-thread emitter (worker pool) used when `find` misses. */
+  emit?(prepared: Uint8Array, variant: EmittedModuleVariant): Promise<Uint8Array<ArrayBuffer> | null>
+}
+/** The kept instance that a noted step goes on in is gone (`keptInstance`): its steps have to be made again. */
+export class WasmContinuationKeptLostError extends Error {
+  constructor() { super('WASM_CONTINUATION_KEPT_LOST') }
+}
+
 /**
  * Thrown when a guest trapped under the fast (non-`exactTrap`) build while host imports were active:
  * the caller must recreate its host state from the pre-step checkpoint and replay with `{ exactTrap: true, expectTrap: true }`.
@@ -522,6 +560,8 @@ interface ModuleImportInfo {
   readonly raises: boolean
   /** Whether the module imports its guest linear memory (`PAUSE_MODULE.PAUSE_MEMORY`) for zero-copy changeover. */
   readonly importsMemory: boolean
+  /** Whether the module imports the lazy-memory residency fault handler (`PAUSE_MODULE.miss`). */
+  readonly hasResidency: boolean
   readonly allFunctionImports: boolean
 }
 
@@ -541,6 +581,7 @@ function inspectModuleImports(module: WebAssembly.Module): ModuleImportInfo {
       takesEvents,
       raises,
       importsMemory: imports.some(i => i.module === PAUSE_MODULE && i.kind === 'memory' && i.name === PAUSE_MEMORY),
+      hasResidency: has(PAUSE_MODULE, 'miss'),
       allFunctionImports: imports.every(i => i.kind === 'function' || (i.module === PAUSE_MODULE && i.kind === 'memory' && i.name === PAUSE_MEMORY)),
     }
     moduleImportCache.set(module, info)
@@ -750,6 +791,7 @@ export async function hydrateWarmContinuation(
   program: WasmContinuationProgram,
   warmCheckpointKey: string,
   memory: LazyContinuationMemory & { readonly fetch: (pages: readonly number[]) => Promise<void> },
+  emittedBuilds?: EmittedModuleBuilds,
 ): Promise<boolean> {
   const key = `${programCommitment(program)}:${warmCheckpointKey}`, entry = warmInstances.get(key)
   if (entry === undefined || entry.unguarded || entry.imageBytes > HYDRATE_MAX_BYTES) return false
@@ -774,7 +816,7 @@ export async function hydrateWarmContinuation(
     }
   }
   if (!isFullyResident(entry.residentPages)) return false
-  await wantUnguarded(program)
+  await wantUnguarded(program, emittedBuilds)
   perfCount('wasm-continuation.background-hydrated')
   return true
 }
@@ -1101,11 +1143,12 @@ export function installCompiledWasmContinuation(moduleHash: string, module: WebA
   }
 }
 
-function unguardedKeyOf(moduleHash: string): string {
-  return `${moduleHash}:unguarded`
+/** Forms emitted from a program's `prepared` data go by that data's hash: programs with the same `bytes` need not share it. */
+function unguardedKeyOf(preparedHash: string): string {
+  return `${preparedHash}:unguarded`
 }
-function exactTrapKeyOf(moduleHash: string, pages: boolean): string {
-  return `${moduleHash}:exactTrap${pages ? ':pages' : ''}`
+function exactTrapKeyOf(preparedHash: string, pages: boolean): string {
+  return `${preparedHash}:exactTrap${pages ? ':pages' : ''}`
 }
 
 /** By the hash of what they are opened from, with/without page checks, exactTrap, and imported guest memory. */
@@ -1121,16 +1164,54 @@ function stoppableProgram(program: WasmContinuationProgram, pages: boolean, exac
   return found
 }
 
+/** Emit a WebAssembly module variant synchronously from a prepared continuation program. */
+export function emitWasmContinuationModule(program: WasmContinuationProgram, variant: EmittedModuleVariant): Uint8Array<ArrayBuffer> {
+  const steps = stoppableProgram(program, variant.pages, variant.exactTrap, variant.importMemory).code.emit()
+  for (;;) {
+    const step = steps.next()
+    if (step.done === true) return step.value
+  }
+}
+
+/** Validate and compile a pre-emitted module taken from `emittedBuilds`; returns null if it does not match `variant`. */
+async function tryCompileEmitted(bytes: Uint8Array<ArrayBuffer>, variant: EmittedModuleVariant): Promise<WebAssembly.Module | null> {
+  try {
+    assertContinuationAdmitted(bytes)
+    const module = await WebAssembly.compile(bytes)
+    const info = inspectModuleImports(module)
+    if (info.importsMemory !== variant.importMemory || info.hasResidency !== variant.pages) return null
+    return module
+  } catch {
+    return null
+  }
+}
+
 /** Lazily emit and compile the exact-trap form of a program on its first trap. */
-function compileExactTrap(program: WasmContinuationProgram, pages: boolean): Promise<WebAssembly.Module> {
-  const key = exactTrapKeyOf(program.moduleHash, pages), cached = compiled.get(key)
+function compileExactTrap(program: WasmContinuationProgram, pages: boolean, emittedBuilds?: EmittedModuleBuilds): Promise<WebAssembly.Module> {
+  const key = exactTrapKeyOf(program.preparedHash, pages), cached = compiled.get(key)
   if (cached !== undefined) return cached
+  const variant: EmittedModuleVariant = { pages, exactTrap: true, importMemory: false }
   const make = async (): Promise<WebAssembly.Module> => {
-    const steps = stoppableProgram(program, pages, true).code.emit()
-    for (;;) {
-      const step = steps.next()
-      if (step.done === true) return WebAssembly.compile(step.value)
+    if (emittedBuilds !== undefined) {
+      const stored = await emittedBuilds.find(program.preparedHash, variant).catch(() => undefined)
+      if (stored !== undefined) {
+        const compiledStored = await tryCompileEmitted(stored, variant)
+        if (compiledStored !== null) {
+          perfCount('wasm-continuation.emitted-build-hit')
+          return compiledStored
+        }
+      }
     }
+    let bytes: Uint8Array<ArrayBuffer> | null = null
+    if (emittedBuilds?.emit !== undefined) {
+      bytes = await emittedBuilds.emit(program.prepared, variant).catch(() => null)
+    }
+    if (bytes === null) {
+      bytes = emitWasmContinuationModule(program, variant)
+    }
+    const module = await WebAssembly.compile(bytes)
+    emittedBuilds?.made?.(program.preparedHash, variant, bytes)
+    return module
   }
   const pending = make().catch((error: unknown) => {
     if (compiled.get(key) === pending) {
@@ -1155,9 +1236,15 @@ const ranGuarded = new Map<string, number>()
 /** Whether a program whose form has `bytes`, and which has run for `ranMs`, is to get the one without page checks: of a large one, which may run once and briefly, only when it has run for as long as that takes. */
 export const isUnguardedWorthMaking = (bytes: number, ranMs: number): boolean => bytes <= UNGUARDED_AT_ONCE_BYTES || ranMs >= bytes * UNGUARDED_MS_PER_BYTE
 
-/** Have the form without page checks made in the background, if it is worth that. */
-function wantUnguarded(program: WasmContinuationProgram): Promise<unknown> {
-  return isUnguardedWorthMaking(program.bytes.byteLength, ranGuarded.get(program.moduleHash) ?? 0) ? compileUnguarded(program).catch(() => undefined) : Promise.resolve()
+/** Have the form without page checks made (or loaded from `emittedBuilds`) in the background, if it is worth that. */
+function wantUnguarded(program: WasmContinuationProgram, emittedBuilds?: EmittedModuleBuilds): Promise<unknown> {
+  if (isUnguardedWorthMaking(program.bytes.byteLength, ranGuarded.get(program.moduleHash) ?? 0)) {
+    return compileUnguarded(program, emittedBuilds).catch(() => undefined)
+  }
+  if (emittedBuilds !== undefined) {
+    return compileUnguarded(program, emittedBuilds, true).catch(() => undefined)
+  }
+  return Promise.resolve()
 }
 function noteRanGuarded({ moduleHash }: WasmContinuationProgram, ms: number): void {
   const before = ranGuarded.get(moduleHash) ?? 0
@@ -1167,22 +1254,44 @@ function noteRanGuarded({ moduleHash }: WasmContinuationProgram, ms: number): vo
 }
 
 /**
- * Make (and cache) the form of a resident program without page checks, in the background. It imports
- * its guest linear memory (`PAUSE_MEMORY`) so changeover from a guarded instance copies zero bytes.
+ * Make (or load from `emittedBuilds`) and cache the form of a resident program without page checks,
+ * in the background. It imports its guest linear memory (`PAUSE_MEMORY`) so changeover from a
+ * guarded instance copies zero bytes.
  */
-function compileUnguarded(program: WasmContinuationProgram): Promise<WebAssembly.Module> {
-  const key = unguardedKeyOf(program.moduleHash), cached = compiled.get(key)
+function compileUnguarded(program: WasmContinuationProgram, emittedBuilds?: EmittedModuleBuilds, findOnly = false): Promise<WebAssembly.Module> {
+  const key = unguardedKeyOf(program.preparedHash), cached = compiled.get(key)
   if (cached !== undefined) return cached
+  const variant: EmittedModuleVariant = { pages: false, exactTrap: false, importMemory: true }
   const make = async (): Promise<WebAssembly.Module> => {
-    const steps = stoppableProgram(program, false, false, true).code.emit()
-    for (let until = 0; ;) {
-      if (performance.now() >= until) {
-        await new Promise(resolve => { setTimeout(resolve, 0) })
-        until = performance.now() + EMIT_SLICE_MS
+    if (emittedBuilds !== undefined) {
+      const stored = await emittedBuilds.find(program.preparedHash, variant).catch(() => undefined)
+      if (stored !== undefined) {
+        const compiledStored = await tryCompileEmitted(stored, variant)
+        if (compiledStored !== null) {
+          perfCount('wasm-continuation.emitted-build-hit')
+          return compiledStored
+        }
       }
-      const step = steps.next()
-      if (step.done === true) return WebAssembly.compile(step.value)
     }
+    if (findOnly) throw new Error('WASM_EMITTED_BUILD_ABSENT')
+    let bytes: Uint8Array<ArrayBuffer> | null = null
+    if (emittedBuilds?.emit !== undefined) {
+      bytes = await emittedBuilds.emit(program.prepared, variant).catch(() => null)
+    }
+    if (bytes === null) {
+      const steps = stoppableProgram(program, false, false, true).code.emit()
+      for (let until = 0; ;) {
+        if (performance.now() >= until) {
+          await new Promise(resolve => { setTimeout(resolve, 0) })
+          until = performance.now() + EMIT_SLICE_MS
+        }
+        const step = steps.next()
+        if (step.done === true) { bytes = step.value; break }
+      }
+    }
+    const module = await WebAssembly.compile(bytes)
+    emittedBuilds?.made?.(program.preparedHash, variant, bytes)
+    return module
   }
   const pending = make().then(module => {
     try { onCompiledModule?.(key, module) } catch { /* sharing is optional */ }
@@ -1412,17 +1521,19 @@ export async function runContinuationParts(
   const argsImage = encodeArgs(entry.params, args)
   const commitment = programCommitment(program)
   const exactTrap = options.exactTrap === true
+  const emittedBuilds = options.emittedBuilds
+  emittedBuilds?.saw?.(program.preparedHash)
   const module = exactTrap
-    ? await compileExactTrap(program, residentProgram && lazy !== undefined)
+    ? await compileExactTrap(program, residentProgram && lazy !== undefined, emittedBuilds)
     : await compileVerified(program)
   // The form without page checks serves while the whole image is there: in memory that was filled at once, or once all of it was touched
-  const ready = !exactTrap && residentProgram ? compiledReady.get(unguardedKeyOf(program.moduleHash)) ?? null : null
+  const ready = !exactTrap && residentProgram ? compiledReady.get(unguardedKeyOf(program.preparedHash)) ?? null : null
   // A start keeps the checks where the next step has them too, or that one could not go on in its instance
   const held = options.held
   const eagerUnguarded = held === undefined && lazy === undefined && (checkpoint !== undefined || options.preferUnguardedWarm === true) ? ready : null
   const unguardedReady = options.preferUnguardedWarm === true ? ready : null
   // A program that starts here comes back, or another run of it does
-  if (!exactTrap && residentProgram && options.preferUnguardedWarm === true && checkpoint === undefined && ready === null) void wantUnguarded(program)
+  if (!exactTrap && residentProgram && options.preferUnguardedWarm === true && checkpoint === undefined && ready === null) void wantUnguarded(program, emittedBuilds)
   let activeModule: WebAssembly.Module = held?.at.module ?? eagerUnguarded ?? module
   let isUnguarded = held !== undefined ? held.at.unguarded : eagerUnguarded !== null || (exactTrap && (!residentProgram || lazy === undefined))
   const importInfo = inspectModuleImports(activeModule)
@@ -1459,14 +1570,12 @@ export async function runContinuationParts(
   // A lazily resumed image (docs/LAZY_MEMORY.md): pages of the image start absent and are filled
   // from `lazy` when the program (`miss`) or the host (`touch`) first touches them. Filling is
   // invisible to the program: no fuel, no quantum boundary, no checkpoint.
-  const imageBytes = held?.at.imageBytes ?? lazy?.byteLength ?? previous?.memory.length ?? 0
+  const imageBytes = held?.at.imageBytes ?? lazy?.byteLength ?? options.keptInstance?.imageBytes ?? previous?.memory.length ?? 0
   const imagePages = Math.ceil((held === undefined ? imageBytes : lazy?.byteLength ?? 0) / WASM_CONTINUATION_RESIDENT_PAGE)
   // Its host can be another one in its next turn
   const slotted = importInfo.allFunctionImports && options.borrowMemory === true && hasRequiredSlotImports(importInfo, options.extraImports)
   const canUseWarmCache = slotted && !exactTrap
-  const allowedWarmModules = unguardedReady !== null && unguardedReady !== module
-    ? [activeModule, module, unguardedReady]
-    : [activeModule]
+  const allowedWarmModules = [activeModule, ...(module !== activeModule ? [module] : []), ...(unguardedReady !== null && unguardedReady !== activeModule && unguardedReady !== module ? [unguardedReady] : [])]
   if (held !== undefined && (previous === undefined || !slotted || held.at.commitment !== commitment || held.at.hasDynamicLinking !== (linking !== undefined))) fail('HELD')
   const rawWarmHit = held !== undefined ? held.at : (canUseWarmCache && previous !== undefined && options.warmCheckpointKey !== undefined)
     ? takeWarmInstance(
@@ -1479,8 +1588,10 @@ export async function runContinuationParts(
   const warmHit = (rawWarmHit !== undefined && held === undefined && rawWarmHit.unguarded && lazy !== undefined && options.preferUnguardedWarm !== true)
     ? undefined
     : rawWarmHit
+  // Never a recorded failure: another device, or this one a moment earlier, has the instance
+  if (options.keptInstance !== undefined && warmHit?.state !== options.keptInstance.state) throw new WasmContinuationKeptLostError()
   let promotedFromWarm: WarmContinuationInstance | undefined
-  if (warmHit !== undefined && !exactTrap && (lazy !== undefined || held !== undefined) && options.preferUnguardedWarm === true) {
+  if (warmHit !== undefined && !exactTrap && (lazy !== undefined || held !== undefined || options.keptInstance !== undefined) && options.preferUnguardedWarm === true) {
     if (warmHit.unguarded) {
       activeModule = warmHit.module
       isUnguarded = true
@@ -1490,12 +1601,17 @@ export async function runContinuationParts(
         activeModule = unguardedReady
         isUnguarded = true
       } else {
-        void wantUnguarded(program)
+        activeModule = warmHit.module
+        isUnguarded = false
+        void wantUnguarded(program, emittedBuilds)
       }
+    } else {
+      activeModule = warmHit.module
+      isUnguarded = false
     }
-  } else if (warmHit !== undefined && warmHit.unguarded) {
+  } else if (warmHit !== undefined) {
     activeModule = warmHit.module
-    isUnguarded = true
+    isUnguarded = warmHit.unguarded
   }
   let activeLazy = isUnguarded ? undefined : lazy
   if (held === undefined && previous !== undefined && options.warmCheckpointKey !== undefined) {
@@ -1512,12 +1628,12 @@ export async function runContinuationParts(
   const canMidStepPromote = !exactTrap && residentProgram && !isUnguarded && options.preferUnguardedWarm === true && linking === undefined
   const maybeRequestMidStepPromote = (): void => {
     if (!canMidStepPromote || isUnguarded || midStepPromotePending || remainingAbsentCount > 0 || speculated.size > 0) return
-    const readyNow = compiledReady.get(unguardedKeyOf(program.moduleHash))
+    const readyNow = compiledReady.get(unguardedKeyOf(program.preparedHash))
     if (readyNow !== undefined) {
       midStepPromotePending = true
       if (sliceGlobal !== undefined) sliceGlobal.value = LEAVES
     } else {
-      void wantUnguarded(program)
+      void wantUnguarded(program, emittedBuilds)
     }
   }
   let sliceGlobal: WebAssembly.Global | undefined
@@ -1719,6 +1835,7 @@ export async function runContinuationParts(
         if (imageBytes % PAGE !== 0 || imageBytes > program.maxMemoryBytes) {
           return fail('CHECKPOINT_MEMORY')
         }
+        if (!isUnguarded && residentProgram && isFullyResident(residentPages)) residentMap().fill(0)
       }
     } else if (previous !== undefined) {
       if (activeLazy !== undefined && (previous.memory.length !== 0 || imageBytes % PAGE !== 0 || imageBytes > program.maxMemoryBytes)) {
@@ -1828,7 +1945,7 @@ export async function runContinuationParts(
           if (midStepPromotePending && !isUnguarded && speculated.size === 0) {
             // Mid-step zero-copy changeover: all pages are now resident and the unguarded
             // module is compiled. Swap to it on the exact same `WebAssembly.Memory` and continue.
-            const readyNow = compiledReady.get(unguardedKeyOf(program.moduleHash))
+            const readyNow = compiledReady.get(unguardedKeyOf(program.preparedHash))
             midStepPromotePending = false
             if (readyNow !== undefined) {
               if (activeLazy !== undefined) fillHeld(0, imagePages - 1)

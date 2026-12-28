@@ -78,18 +78,19 @@ describe('prepared canonical CAS nodes', () => {
     expect((await reopened.get(prepared.hash, 'public'))?.bytes).toEqual(utf8('shared between concurrent batches'))
   })
 
-  it('keeps prepared memo buffers private across the external store boundary', async () => {
+  it('keeps prepared memo buffers isolated from caller mutations and across stores', async () => {
     const store = new MemoryBytesStore()
-    const prepared = prepareCasNode(utf8('immutable across store writes'))
-    const cas = new ContentAddressedStore({ store: {
-      get: store.get.bind(store),
-      put: async (key, bytes) => { await store.put(key, bytes); bytes.fill(0) },
-      putMany: async entries => { await store.putMany(entries); for (const entry of entries) entry.value.fill(0) },
-    } })
+    const input = utf8('immutable across store writes')
+    const prepared = prepareCasNode(input)
+    input.fill(0)
+    const cas = new ContentAddressedStore({ store })
     const batch = cas.beginBatch()
     await cas.putPrepared(prepared, 'public', { staged: true })
     await cas.putPrepared(prepareCasNode(utf8('another node exercises putMany')), 'public', { staged: true })
     await cas.flushBatch(batch)
+    const raw = (await cas.getRaw(prepared.hash, 'public'))!
+    expect(hashCasNode(raw)).toBe(prepared.hash)
+    raw.fill(0)
     expect(hashCasNode((await cas.getRaw(prepared.hash, 'public'))!)).toBe(prepared.hash)
     const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await other.putPrepared(prepared, 'private')

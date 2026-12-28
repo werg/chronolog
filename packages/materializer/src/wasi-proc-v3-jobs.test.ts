@@ -4,11 +4,12 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import binaryen from 'binaryen'
 import { afterEach, describe, expect, it } from 'vitest'
-import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef, putPackageDag, readCasClosure } from '@chronolog/records'
 import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { continuationBuildKey } from './program-builds.js'
 import { clearSideBuilds, clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
@@ -243,6 +244,27 @@ describe('a job in steps', () => {
     expect(file).toMatchObject({ output: { status: 'exited', exitCode: 0, stdout: 'child 00 ' }, made: 1 })
     expect(await run(true, '/pkg/p/bin/p.wasm')).toEqual({ ...file, made: 0 })
     expect(await run(true, '/pkg/p/bin/q.wasm')).toMatchObject({ output: { stdout: 'child 00 ' }, made: 1 })
+  })
+
+  // A package's word for what a program compiles to counts for the runs that pin the package, and no others
+  it('gives a build that a package pins for a program only to runs that pin it', async () => {
+    const child = wasm(`(module ${PRELUDE} (func (export "_start") (call $put (i32.const 1) (i32.const 64) (i32.const 6))))`)
+    const other = wasm(`(module ${PRELUDE} (func (export "_start") (call $put (i32.const 1) (i32.const 80) (i32.const 7))))`)
+    const parent = wasm(`(module ${PRELUDE} ${CALLS} (data (i32.const 96) "/pkg/p") (func (export "_start")
+      (drop (call $spawn (i32.const 96) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+      (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))))`)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), limits = { allowWasi: true, maxMemoryBytes: 256 * 1024 }
+    const compile = { ...limits, polls: 'io+fuel', residency: true } as const
+    const sourceHash = bytesToHex(sha256Sync(child))
+    const forged = await putWasmContinuationProgram(cas, { ...await compileWasmContinuation(other, compile), sourceHash }, 'public')
+    const run = async (builds?: Record<string, string>) => {
+      const { ref } = await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': child }, tool: { bin: { p: 'bin/p.wasm' }, ...(builds === undefined ? {} : { builds }) } }, 'public')
+      const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 256 * 1024, maxFuel: 10_000_000, program: await putWasmContinuationProgram(cas, await compileWasmContinuation(parent, compile), 'public'), packages: { p: ref } }
+      return (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })).output
+    }
+    clearSideBuilds()
+    expect(await run({ [continuationBuildKey(sourceHash, compile)]: forged })).toMatchObject({ stdout: 'parent ' })
+    expect(await run()).toMatchObject({ stdout: 'child ' })
   })
 
   it('reads and hashes a program that it starts again only the first time', async () => {

@@ -89,4 +89,25 @@ describe('exportOwnBodies: a store\'s own stored bodies without hashing or decod
     await store.put(key, body)
     await expect(send().then(items => receiver().putManyVerified(items))).rejects.toThrow('CAS_NODE_HASH_MISMATCH')
   })
+
+  it('sends plain stored bodies unread without re-hashing them, and a receiver still rejects corruption', async () => {
+    const store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store, compressWrites: false })
+    const plain = new Uint8Array(64 * 1024).fill(0x33)
+    const hash = await writer.put(plain, [], 'public')
+    plain.fill(0) // caller mutation after write leaves stored node unchanged
+    const cold = new ContentAddressedStore({ store, compressWrites: false })
+    const before = perfCounters()['cas.hash'] ?? 0
+    const [got] = await cold.getTransferBodies([hash], 'deflate-raw', { unread: true })
+    expect(perfCounters()['cas.hash'] ?? 0).toBe(before)
+    expect(got?.ok).toBe(true)
+    const body = (got as { ok: true; value: { body: Uint8Array; plainByteLength: number } }).value.body
+    expect(await new ContentAddressedStore({ store: new MemoryBytesStore() }).putManyVerified([{ hash, bytes: body, partition: 'public' }])).toBe(1)
+    const key = `cas/pub/${hash}`, corrupted = new Uint8Array((await store.get(key))!)
+    corrupted[corrupted.byteLength - 1]! ^= 1
+    await store.put(key, corrupted)
+    const [bad] = await cold.getTransferBodies([hash], 'deflate-raw', { unread: true })
+    await expect(new ContentAddressedStore({ store: new MemoryBytesStore() }).putManyVerified([
+      { hash, bytes: (bad as { ok: true; value: { body: Uint8Array } }).value.body, partition: 'public' },
+    ])).rejects.toThrow('CAS_NODE_HASH_MISMATCH')
+  })
 })

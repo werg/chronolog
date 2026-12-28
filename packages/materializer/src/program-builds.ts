@@ -45,6 +45,13 @@ export interface ProgramBuilds {
   /** This device compiled the build `key` (of `format`), stored as `programRef`. */
   built(key: string, programRef: string, format: string): void
   /**
+   * The stored program this device made and kept for itself (`keep`): never one a package pins or
+   * another signer claims. For builds that only making them again could check (emitted modules).
+   */
+  own?(key: string): string | undefined
+  /** Keep a build made here for this device alone: it is not claimed. */
+  keep?(key: string, programRef: string): void
+  /**
    * Who claimed a build of `key`, trusted or not, so a page can name whose build its own matches:
    * each signer's first claim of each program (`outputRoot`), when its fact says (`atMs`, the
    * author's time; null when it names none), earliest first. Claims by a banned or removed signer
@@ -126,6 +133,10 @@ export interface WasiProgramBuilds {
   find(key: string, pinned?: string): string | undefined | Promise<string | undefined>
   /** The run built `key` (of `format`), stored as `programRef` (`cas:sha256-<root>`). */
   built(key: string, programRef: string, format: string): void | Promise<void>
+  /** `ProgramBuilds.own`. */
+  own?(key: string): string | undefined | Promise<string | undefined>
+  /** `ProgramBuilds.keep`. */
+  keep?(key: string, programRef: string): void | Promise<void>
 }
 
 /**
@@ -141,6 +152,8 @@ export function wasiProgramBuilds(builds: ProgramBuilds, fetch?: (hashes: readon
       return root
     },
     built: (key, programRef, format) => builds.built(key, programRef, format),
+    own: key => builds.own?.(key),
+    keep: (key, programRef) => builds.keep?.(key, programRef),
   }
 }
 
@@ -226,6 +239,64 @@ export class BuildsAhead {
 /** The key of side module `sideHash`'s build for `main`: its limits and profile. */
 export function sideBuildKey(main: WasmContinuationProgram, sideHash: string): string {
   return continuationBuildKey(sideHash, sideCompileOptions(main))
+}
+
+/** An emitted WebAssembly module build (unguarded or exact-trap form of a continuation program's `prepared` data). */
+export const WASM_EMITTED_BUILD_FORMAT = 'chronolog-build/wasm-emitted/v1' as const
+/** The CAS manifest format of a stored emitted WebAssembly module. */
+export const WASM_EMITTED_MODULE_FORMAT = 'chronolog-wasm-emitted-module/v1' as const
+
+/** Which emitted module variant of a prepared program is requested. */
+export interface WasmEmittedVariant {
+  readonly pages: boolean
+  readonly exactTrap: boolean
+  readonly importMemory: boolean
+}
+
+/** The stored CAS manifest of an emitted WebAssembly module (linking `wasmRef`). */
+export interface StoredEmittedModule {
+  readonly format: typeof WASM_EMITTED_MODULE_FORMAT
+  readonly preparedHash: string
+  readonly compiler: string
+  readonly pages: boolean
+  readonly exactTrap: boolean
+  readonly importMemory: boolean
+  readonly moduleHash: string
+  readonly wasmRef: string
+}
+
+/** The key of the emitted module build for `preparedHash`, `variant`, and the current compiler version. */
+export function emittedBuildKey(preparedHash: string, variant: WasmEmittedVariant, compiler: string = WASM_CONTINUATION_COMPILER): string {
+  return buildKey({
+    format: WASM_EMITTED_BUILD_FORMAT,
+    source: preparedHash,
+    profile: {
+      compiler,
+      pages: variant.pages,
+      exactTrap: variant.exactTrap,
+      importMemory: variant.importMemory,
+    },
+    limits: {},
+  })
+}
+
+/**
+ * Whether `stored` and `wasmBytes` match the emitted build `emittedBuildKey(preparedHash, variant)` names:
+ * its format, prepared hash, compiler version, variant flags, and SHA-256 of the emitted Wasm bytes.
+ */
+export function isEmittedBuildOf(
+  stored: StoredEmittedModule,
+  preparedHash: string,
+  variant: WasmEmittedVariant,
+  wasmBytes: Uint8Array,
+): boolean {
+  return stored.format === WASM_EMITTED_MODULE_FORMAT
+    && stored.preparedHash === preparedHash
+    && stored.compiler === WASM_CONTINUATION_COMPILER
+    && stored.pages === variant.pages
+    && stored.exactTrap === variant.exactTrap
+    && stored.importMemory === variant.importMemory
+    && bytesToHex(sha256Sync(wasmBytes)) === stored.moduleHash
 }
 
 /**

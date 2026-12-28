@@ -204,4 +204,21 @@ describe('CAS retention across shared store owners', () => {
     expect((await cas.retention.snapshot()).roots).toEqual([rootOf(1), rootOf(2)])
     expect(cas.isPinned(rootOf(2))).toBe(true)
   })
+
+  it('flushes a single-chunk batch and its retention owner in one conditionalBatch commit', async () => {
+    let commits = 0
+    class CountingBatchStore extends MemoryBytesStore {
+      override conditionalBatch(condition: BytesStoreCondition | null, changes: readonly BytesStoreMutation[], options?: BytesStoreWriteOptions): Promise<boolean> {
+        commits++
+        return super.conditionalBatch(condition, changes, options)
+      }
+    }
+    const store = new CountingBatchStore(), cas = new ContentAddressedStore({ store })
+    const batch = cas.beginBatch()
+    const hashes = Array.from({ length: 16 }, (_, i) => cas.putSync(utf8(`node-${i}`), [], 'public'))
+    commits = 0
+    await cas.flushBatch(batch, { retention: { owner: 'step:1', roots: hashes } })
+    expect(commits).toBe(1)
+    expect((await cas.retention.snapshot()).roots).toEqual([...hashes].sort())
+  })
 })

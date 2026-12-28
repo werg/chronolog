@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { createCommitteeEngine, type CommitteeKind } from './sequence-member.js'
-export { createNodeReducerHostAt, createNodeWasiRunLane, type NodeReducerHostOptions } from './reducer-host-node.js'
+export { createNodeProcessWorkers, createNodeReducerHostAt, createNodeWasiRunLane, type NodeReducerHostOptions } from './reducer-host-node.js'
 export { nodeReducerEndpoint, type NodeReducerWorker } from './reducer-endpoints.js'
 export { LogApplicationSession, LogSession, LogService, createLog, createLogIdentity } from './runtime.js'
 export { ContentAddressedStore } from '@chronolog/records'

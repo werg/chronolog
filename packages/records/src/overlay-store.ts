@@ -41,12 +41,15 @@ abstract class OverlayBase {
  * It is intended for immutable content candidates, never durable signing or delivery journals.
  */
 export class OverlayBytesStore extends OverlayBase implements BytesStore {
+  readonly conditionalBatchLimit = 2048
   readonly #base: BytesStore
   readonly #changes = new Map<string, Uint8Array | null>()
   constructor(base: BytesStore) { super(); this.#base = base }
 
   async #read(key: string): Promise<Uint8Array | null> {
-    return this.#changes.has(key) ? this.#changes.get(key)?.slice() ?? null : this.#base.get(key)
+    if (!this.#changes.has(key)) return this.#base.get(key)
+    const value = this.#changes.get(key)
+    return value == null ? null : new Uint8Array(value)
   }
   async getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> {
     await this.settled
@@ -54,7 +57,7 @@ export class OverlayBytesStore extends OverlayBase implements BytesStore {
     const values: (Uint8Array | null)[] = keys.map((key, index) => {
       const row = this.#changes.get(key)
       if (row === undefined) missing.push(index)
-      return row?.slice() ?? null
+      return row == null ? null : new Uint8Array(row)
     })
     if (missing.length) {
       const inherited = await readBytesMany(this.#base, missing.map(index => keys[index]!))
@@ -65,22 +68,22 @@ export class OverlayBytesStore extends OverlayBase implements BytesStore {
   async get(key: string): Promise<Uint8Array | null> { await this.settled; return this.#read(key) }
   clear(): Promise<void> { return this.exclusive(async () => { this.#changes.clear() }) }
   put(key: string, value: Uint8Array): Promise<void> {
-    const bytes = Uint8Array.from(value)
-    return this.exclusive(async () => { this.#changes.set(key, bytes) })
+    return this.exclusive(async () => { this.#changes.set(key, value) })
   }
   delete(key: string): Promise<void> { return this.exclusive(async () => { this.#changes.set(key, null) }) }
   putMany(entries: readonly BytesStoreEntry[]): Promise<void> {
-    const copy = entries.map(({ key, value }) => ({ key, value: Uint8Array.from(value) }))
-    return this.exclusive(async () => { for (const entry of copy) this.#changes.set(entry.key, entry.value) })
+    const staged = entries.map(({ key, value }) => ({ key, value }))
+    return this.exclusive(async () => { for (const entry of staged) this.#changes.set(entry.key, entry.value) })
   }
   conditionalBatch(condition: BytesStoreCondition | null, mutations: readonly BytesStoreMutation[]): Promise<boolean> {
-    if (condition !== null && mutations.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
-    const expected = condition?.expected ? Uint8Array.from(condition.expected) : null
-    const changes = mutations.map(({ key, value }) => ({ key, value: value === null ? null : Uint8Array.from(value) }))
+    if (condition !== null && mutations.length > this.conditionalBatchLimit) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
+    const expected = condition?.expected ?? null
+    const keyCheck = condition?.key
+    const changes = mutations.map(({ key, value }) => ({ key, value }))
     if (new Set(changes.map(item => item.key)).size !== changes.length) return Promise.reject(new Error('BYTES_STORE_DUPLICATE_KEY'))
     return this.exclusive(async () => {
-      const current = condition && await this.#read(condition.key)
-      if (expected === null ? current !== null : current === null || !equalBytes(expected, current)) return false
+      const current = keyCheck === undefined ? null : await this.#read(keyCheck)
+      if (keyCheck !== undefined && (expected === null ? current !== null : current === null || !equalBytes(expected, current))) return false
       for (const { key, value } of changes) this.#changes.set(key, value)
       return true
     })
@@ -91,7 +94,7 @@ export class OverlayBytesStore extends OverlayBase implements BytesStore {
   /** Snapshot staged writes for a caller-owned atomic publication boundary. */
   async mutations(prefix = ''): Promise<readonly BytesStoreMutation[]> {
     await this.settled
-    return [...this.#changes].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value: value === null ? null : Uint8Array.from(value) }))
+    return [...this.#changes].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value: value === null ? null : new Uint8Array(value) }))
   }
   async keys(prefix = ''): Promise<readonly string[]> {
     await this.settled
@@ -187,15 +190,16 @@ export class PersistentOverlayBytesStore extends OverlayBase implements BytesSto
 
   #conditionalBatch(condition: BytesStoreCondition | null, mutations: readonly BytesStoreMutation[]): Promise<boolean> {
     if (condition !== null && mutations.length > (this.conditionalBatchLimit ?? BYTES_STORE_CONDITIONAL_BATCH_LIMIT)) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
-    const expected = condition?.expected ? Uint8Array.from(condition.expected) : null
+    const expected = condition?.expected ?? null
+    const condKey = condition?.key
     const changes = mutations.map(m => ({ key: this.#key(m.key), value: this.#encode(m.value) }))
     if (new Set(changes.map(item => item.key)).size !== changes.length) return Promise.reject(new Error('BYTES_STORE_DUPLICATE_KEY'))
     return this.exclusive(async () => {
       if (!this.#base.conditionalBatch) throw new Error('PERSISTENT_OVERLAY_ATOMIC_STORE_REQUIRED')
-      if (condition === null) return this.#base.conditionalBatch(null, changes)
-      const physical = this.#key(condition.key)
+      if (condKey === undefined) return this.#base.conditionalBatch(null, changes)
+      const physical = this.#key(condKey)
       const row = await this.#base.get(physical)
-      const current = row === null ? await this.#base.get(condition.key) : this.#decode(row)
+      const current = row === null ? await this.#base.get(condKey) : this.#decode(row)
       if (expected === null ? current !== null : current === null || !equalBytes(expected, current)) return false
       return this.#base.conditionalBatch({ key: physical, expected: row }, changes)
     })

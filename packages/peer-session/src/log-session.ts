@@ -1192,6 +1192,13 @@ export class LogSession {
         else keep()
         if (domainLabel(this.#specOf(domain)) === 'public') this.#owed.built(key, { domain, programRef, format })
       },
+      own: key => this.#ownBuilds.get(key)?.slice('cas:sha256-'.length),
+      keep: (key, programRef) => {
+        this.#ownBuilds.set(key, programRef)
+        const keep = (): void => { if (this.#closing === null) this.#store?.putBuild(key, programRef) }, cas = this.#modulePrograms!.options.cas
+        if (cas.storing) void cas.stored([parseCasRef(programRef)]).then(kept => { if (kept) keep() })
+        else keep()
+      },
       claims: key => {
         const first = new Map<string, ProgramBuildClaim>()
         for (const c of this.#derivationClaims?.claims(key) ?? []) {

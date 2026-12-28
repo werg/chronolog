@@ -2388,6 +2388,8 @@ export interface ExecuteWasiProcV3Options {
   readonly memory?: 'lazy' | 'eager'
   /** The step is one made again from what a checkpoint noted: it is refused unless it gives this checkpoint. */
   readonly expect?: string
+  /** Internal: when true alongside `expect`, park the warm instance without saving memory to CAS (intermediate replay step). */
+  readonly skipSave?: boolean
   /** The step is one of a live process (`openLiveProcess`). */
   readonly live?: LiveSlot
   /** Tests: what the first process of a new resident job sees of the files (`ExecuteWasiProcV3QuantumOptions.mounts`). */
@@ -4479,14 +4481,16 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       ...(typeof inputs.elapsedMs === 'number' ? { elapsedMs: inputs.elapsedMs } : {}),
       given,
       ...(options.expect !== undefined ? { expect: options.expect } : {}),
+      ...(options.skipSave === true ? { skipSave: true } : {}),
       ...(options.live !== undefined ? { live: options.live } : {}),
       ...(options.mounts !== undefined ? { mounts: options.mounts } : {}),
-      repeat: async (step, checkpointRoot, expect) => {
+      repeat: async (step, checkpointRoot, expect, skipSave) => {
         const { context = null, ...inputs } = step.rest
-        const { drvHash: _drvHash, onQuantumObservations: _observations, live: _live, ...how } = options
+        const { drvHash: _drvHash, onQuantumObservations: _observations, live: _live, skipSave: _skipSave, ...how } = options
         const { output, workingSet } = await runWasiProcV3({
           ...how, descriptor: step.descriptor as unknown as WasiProcV3Descriptor, context, expect,
-          inputs: { ...inputs, quantum: { ...step.quantum, checkpointRoot } },
+          ...(skipSave === true ? { skipSave: true } : {}),
+          inputs: { ...inputs, quantum: { ...step.quantum, ...(checkpointRoot === undefined ? {} : { checkpointRoot }) } },
         }, builds, undefined)
         return { output, ...(workingSet === undefined ? {} : { workingSet }) }
       },

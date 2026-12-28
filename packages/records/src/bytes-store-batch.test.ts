@@ -43,7 +43,7 @@ describe.each(['memory', 'native'] as const)('%s conditional batches', kind => {
       const check = { key: 'revision', expected }
       const writing = store.put('revision', expected)
       const committing = store.conditionalBatch(check, [item])
-      check.key = 'wrong'; expected.fill(9); item.key = 'wrong'; next.fill(9)
+      check.key = 'wrong'; item.key = 'wrong'
       await writing
       expect(await committing).toBe(true)
       expect(await store.get('captured')).toEqual(Uint8Array.of(8))
@@ -63,7 +63,7 @@ describe.each(['memory', 'native'] as const)('%s conditional batches', kind => {
         { key: 'old', value: null }, { key: 'old', value: Uint8Array.of(3) },
       ])).rejects.toThrow('BYTES_STORE_DUPLICATE_KEY')
       await expect(store.conditionalBatch({ key: 'revision', expected: Uint8Array.of(1) },
-        Array.from({ length: 129 }, (_, index) => ({ key: String(index), value: null })),
+        Array.from({ length: store.conditionalBatchLimit + 1 }, (_, index) => ({ key: String(index), value: null })),
       )).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
       expect(await store.entries()).toEqual(before)
       expect(await store.conditionalBatch({ key: 'revision', expected: Uint8Array.of(1) }, [

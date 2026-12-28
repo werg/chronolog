@@ -2,6 +2,7 @@
 import { Worker } from 'node:worker_threads'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { createWorkerReducerHost, type WorkerReducerHost, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
+import { createProcessWorkers, type ProcessWorkers, type ProcessWorkersOptions } from '@chronolog/materializer/process-workers'
 import { createWasiRunLane, type WasiRunLane } from '@chronolog/materializer'
 import { nodeReducerEndpoint } from './reducer-endpoints.js'
 
@@ -55,4 +56,35 @@ export function createNodeWasiRunLane(options: Pick<NodeReducerHostOptions, 'wor
     ...(options.eval === true ? { eval: true } : {}),
     ...(options.execArgv === undefined ? {} : { execArgv: [...options.execArgv] }),
   })))
+}
+
+/**
+ * Process workers on Node `worker_threads` for parallel WASI processes and off-thread CAS hashing,
+ * compression, and module emission (`FASTER_STARTS.md` Part C).
+ */
+export function createNodeProcessWorkers(
+  options: Partial<Pick<NodeReducerHostOptions, 'workerUrl' | 'eval' | 'execArgv'>> & ProcessWorkersOptions = {},
+): ProcessWorkers {
+  let defaultUrl: URL
+  if (import.meta.url.endsWith('.ts')) {
+    defaultUrl = new URL('./reducer-worker.ts', import.meta.url)
+  } else {
+    try {
+      defaultUrl = new URL(import.meta.resolve('@chronolog/peer-session/reducer-worker'))
+    } catch {
+      defaultUrl = new URL(import.meta.url.endsWith('.mjs') ? './reducer-worker.mjs' : './reducer-worker.js', import.meta.url)
+    }
+  }
+  const workerUrl = options.workerUrl ?? defaultUrl
+  const execArgv = options.execArgv ?? (options.workerUrl === undefined && import.meta.url.endsWith('.ts') ? process.execArgv : undefined)
+  return createProcessWorkers(() => nodeReducerEndpoint(new Worker(workerUrl, {
+    name: 'chronolog-reducer:process',
+    workerData: { lane: 'process' },
+    ...(options.eval === true ? { eval: true } : {}),
+    ...(execArgv === undefined ? {} : { execArgv: [...execArgv] }),
+  })), {
+    ...(options.environment === undefined ? {} : { environment: options.environment }),
+    ...(options.most === undefined ? {} : { most: options.most }),
+    ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+  })
 }

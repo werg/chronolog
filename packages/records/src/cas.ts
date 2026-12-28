@@ -17,7 +17,7 @@ import {
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
-import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBodyAsync, isCompressedCasBody, NATIVE_STREAM_MIN_BYTES, type CasCompression } from './cas-body-encoding.js'
+import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBodyAsync, isCompressedCasBody, NATIVE_POOLED_DEFLATE_MIN_BYTES, NATIVE_STREAM_MIN_BYTES, type CasCompression } from './cas-body-encoding.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -67,11 +67,25 @@ function preparedData(prepared: PreparedCasNode): PreparedNodeData {
 /** A prepared node's own bytes, never to be written to. */
 export function preparedCasBytes(prepared: PreparedCasNode): Uint8Array { return preparedData(prepared).node.bytes }
 
+export interface CasOffload {
+  /**
+   * Hash canonical CAS node encodings off-thread. `buffers` are the bytes hashed, at the same indices.
+   * Return `null` to fall back to the calling thread; `items` stay usable either way.
+   */
+  hashNodes?(items: readonly Uint8Array[]): Promise<{ readonly hashes: readonly string[]; readonly buffers: readonly Uint8Array[] } | null>
+  /**
+   * Compress canonical CAS node encodings off-thread (`encodeCasBody`). Return `null` to fall back.
+   */
+  compressNodes?(items: readonly Uint8Array[], compression: CasCompression): Promise<readonly Uint8Array[] | null>
+}
+
 export interface CasOptions {
   readonly store: BytesStore
   readonly prefix?: string
   /** Verified log identity for private-node access. Omit only for trusted host storage utilities. */
   readonly scope?: string
+  /** Optional off-thread offload for CAS hashing and compression (process workers). */
+  readonly offload?: CasOffload
   /**
    * Entry bound of the in-memory read cache (default: one entry per KiB of `maxCacheBytes`). The
    * byte bound is the real limit; this one only caps per-entry overhead, so small nodes (a machine's
@@ -177,6 +191,8 @@ const CAS_GET_MANY_CHUNK = 128
 export const CAS_NODES_AT_ONCE = CAS_READS_AT_ONCE * CAS_GET_MANY_CHUNK
 /** Most bytes of nodes from elsewhere that are read from memory while the store takes them in (`putManyVerified` with `soon`): from there on whoever brings more waits. */
 export const CAS_ARRIVED_BYTES = 32 * 1024 * 1024
+/** Minimum total bytes for offloading a CAS hash or compression batch to a worker thread. */
+const CAS_OFFLOAD_MIN_BYTES = 32 * 1024
 
 /** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. `own`: as `hashAgainstExpected`'s. */
 async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[], own = false): Promise<void> {
@@ -602,6 +618,7 @@ export class ContentAddressedStore {
   #gcInProgress = false
   #bytesWritten = 0
   readonly #compressWrites: boolean
+  #offload: CasOffload | undefined
   /** Optional one-collection grace period for producers not yet named by committed state. */
   #recent: Set<string> | null = null
   /**
@@ -626,6 +643,41 @@ export class ContentAddressedStore {
     this.#maxChunkBytes = options.maxChunkBytes ?? DEFAULT_CAS_MAX_CHUNK_BYTES
     this.#compression = options.compression ?? 'deflate-raw'
     this.#compressWrites = options.compressWrites ?? true
+    this.#offload = options.offload
+  }
+
+  /** Attach or clear an off-thread worker offload for CAS hashing and compression. */
+  setOffload(offload: CasOffload | undefined): void { this.#offload = offload }
+
+  /** Verify a batch of stored canonical node encodings, offloading large owned batches when configured. */
+  async #verifyCasHashes(items: { readonly hash: string; raw: Uint8Array }[], own = false): Promise<void> {
+    const toHash: { readonly hash: string; raw: Uint8Array }[] = []
+    let totalBytes = 0
+    for (const item of items) {
+      const known = verifiedNodes.get(item.hash)
+      if (known !== undefined && equalBytes(known, item.raw)) {
+        verifiedNodes.delete(item.hash)
+        verifiedNodes.set(item.hash, known)
+        continue
+      }
+      toHash.push(item)
+      totalBytes += item.raw.byteLength
+    }
+    if (toHash.length === 0) return
+    if (own && this.#offload?.hashNodes !== undefined && (totalBytes >= CAS_OFFLOAD_MIN_BYTES || toHash.length >= 8)) {
+      const offloaded = await this.#offload.hashNodes(toHash.map(item => item.raw)).catch(() => null)
+      if (offloaded !== null && offloaded.hashes.length === toHash.length && offloaded.buffers.length === toHash.length) {
+        countHash(toHash.length)
+        for (let i = 0; i < toHash.length; i++) {
+          const item = toHash[i]!, raw = offloaded.buffers[i]!
+          item.raw = raw
+          if (offloaded.hashes[i] !== item.hash) throw new Error(`CAS_CORRUPT: ${item.hash}`)
+          if (raw.byteLength <= MAX_VERIFIED_NODE_BYTES) rememberVerifiedBytes(item.hash, raw)
+        }
+        return
+      }
+    }
+    await assertCasHashesMatch(toHash, own)
   }
 
   /** Monotonic sweep epoch incremented whenever nodes are deleted by GC or `deleteNodes`. */
@@ -664,6 +716,7 @@ export class ContentAddressedStore {
       maxCacheEntries: this.#maxCacheEntries, maxCacheBytes: this.#maxCacheBytes, maxChunkBytes: this.#maxChunkBytes,
       maxRetainedBytes: this.#maxRetainedBytes, compression: this.#compression,
       compressWrites: options.compressWrites ?? this.#compressWrites,
+      ...(this.#offload === undefined ? {} : { offload: this.#offload }),
     })
     candidate.markPartial()
     if (options.readThrough === true) candidate.#syncParent = this
@@ -822,19 +875,14 @@ export class ContentAddressedStore {
   #readBody(raw: Uint8Array, partition: CasPartition, hash: string): Uint8Array | null {
     const body = this.#storedBody(raw, partition)
     if (body === null) return null
-    let plain: Uint8Array
-    try { plain = decodeCasBody(body, this.#maxChunkBytes + 65_536) } catch { throw new Error(`CAS_CORRUPT: ${hash}`) }
-    // A plain public body is the store's buffer: copy it. Inflated and envelope bodies are fresh.
-    return plain === raw ? copyBytes(raw) : plain
+    try { return decodeCasBody(body, this.#maxChunkBytes + 65_536) } catch { throw new Error(`CAS_CORRUPT: ${hash}`) }
   }
 
   /** `#readBody`, inflating with the platform's native inflate where only an asynchronous one exists (`decodeCasBodyAsync`). */
   async #readBodyAsync(raw: Uint8Array, partition: CasPartition, hash: string): Promise<Uint8Array | null> {
     const body = this.#storedBody(raw, partition)
     if (body === null) return null
-    let plain: Uint8Array
-    try { plain = await decodeCasBodyAsync(body, this.#maxChunkBytes + 65_536) } catch { throw new Error(`CAS_CORRUPT: ${hash}`) }
-    return plain === raw ? copyBytes(raw) : plain
+    try { return await decodeCasBodyAsync(body, this.#maxChunkBytes + 65_536) } catch { throw new Error(`CAS_CORRUPT: ${hash}`) }
   }
 
   /** The body a stored value frames: itself in public, its envelope's body in private, or null when this scope may not read it. */
@@ -855,7 +903,7 @@ export class ContentAddressedStore {
     const key = this.#key(node.partition, node.hash)
     const body = bodies?.get(node) ?? await this.#encodeBody(node)
     bodies?.set(node, body)
-    if (node.partition === 'public') return { key, value: body === node.encoded ? copyBytes(body) : body }
+    if (node.partition === 'public') return { key, value: body }
     const old = await this.#store.get(key)
     const envelope = old === null ? null : decodePrivateCasEnvelope(old, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
     // The incoming body was verified before this transaction. It can repair corrupt stored
@@ -1123,12 +1171,12 @@ export class ContentAddressedStore {
   }
 
   /** Persist node bytes and a publication's provisional roots in the same fenced transaction. */
-  async #persistNodes(input: readonly WriteNode[], publication?: PublicationData): Promise<number> {
+  async #persistNodes(input: readonly WriteNode[], publication?: PublicationData, owners?: readonly { readonly owner: string; readonly roots: readonly string[] }[]): Promise<number> {
     if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
     if (this.#scope !== null && !this.retention.supported && input.some(node => node.partition === 'private')) throw new Error('CAS_SCOPE_REQUIRES_ATOMIC_STORE')
     if (publication !== undefined) publication.pending++
     for (const hashes of this.#writeRecords) for (const node of input) hashes.add(node.hash)
-    const task = this.#writeTail.then(() => this.#persistNodesInLane(input, publication))
+    const task = this.#writeTail.then(() => this.#persistNodesInLane(input, publication, owners))
     this.#writeTail = task.then(() => {}, () => {})
     try {
       const written = await task
@@ -1186,10 +1234,11 @@ export class ContentAddressedStore {
     if (from < nodes.length) yield nodes.slice(from)
   }
 
-  async #persistNodesInLane(input: readonly WriteNode[], publication?: PublicationData): Promise<number> {
+  async #persistNodesInLane(input: readonly WriteNode[], publication?: PublicationData, owners?: readonly { readonly owner: string; readonly roots: readonly string[] }[]): Promise<number> {
     const nodes = [...new Map(input.map(node => [this.#key(node.partition, node.hash), node])).values()]
     let written = 0
-    for (const chunk of this.#writeChunks(nodes)) {
+    const chunks = nodes.length === 0 && owners !== undefined && owners.length > 0 ? [[]] : [...this.#writeChunks(nodes)]
+    for (const chunk of chunks) {
       if (!this.retention.supported) {
         const missing = chunk.filter(node => node.force === true || !this.#persisted(node.hash, node.partition))
         const writes = await Promise.all(missing.map(node => this.#prepareWrite(node)))
@@ -1202,20 +1251,34 @@ export class ContentAddressedStore {
         // A guard the store refused can follow a sweep, so presence is re-read on each attempt.
         // Compressed before the guard is read, so a commit's window holds no compression.
         const bodies = new Map<WriteNode, Uint8Array>()
-        await Promise.all(chunk.map(async node => {
-          if (node.force === true || !this.#persisted(node.hash, node.partition)) bodies.set(node, await this.#encodeBody(node))
+        const toWrite = chunk.filter(node => node.force === true || !this.#persisted(node.hash, node.partition))
+        if (this.#offload?.compressNodes !== undefined && this.#compressWrites && this.#compression !== 'none') {
+          const toCompress = toWrite.filter(node => node.body === undefined && node.encoded.byteLength >= CAS_COMPRESSION_MIN_BYTES && node.encoded.byteLength < NATIVE_POOLED_DEFLATE_MIN_BYTES && !(this.packsValues && node.encoded.byteLength < NATIVE_STREAM_MIN_BYTES))
+          const compressBytes = toCompress.reduce((sum, node) => sum + node.encoded.byteLength, 0)
+          const minNodes = NATIVE_POOLED_DEFLATE_MIN_BYTES === Infinity ? 4 : 16
+          const minBytes = NATIVE_POOLED_DEFLATE_MIN_BYTES === Infinity ? CAS_OFFLOAD_MIN_BYTES : 128 * 1024
+          if (toCompress.length >= minNodes && compressBytes >= minBytes) {
+            const compressed = await this.#offload.compressNodes(toCompress.map(node => node.encoded), this.#compression).catch(() => null)
+            if (compressed !== null && compressed.length === toCompress.length) {
+              for (let i = 0; i < toCompress.length; i++) bodies.set(toCompress[i]!, compressed[i]!)
+            }
+          }
+        }
+        await Promise.all(toWrite.map(async node => {
+          if (!bodies.has(node)) bodies.set(node, await this.#encodeBody(node))
         }))
         const done = await this.retention.commitGuarded(async revision => {
           this.#observeRevision(revision)
           const missing = chunk.filter(node => node.force === true || !this.#persisted(node.hash, node.partition))
           const owner = publication?.owner === null || publication === undefined ? null : casRetentionOwner(revision, 'chunks')
+          const hasOwners = owners !== undefined && owners.length > 0
           const writes = await Promise.all(missing.map(node => this.#prepareWrite(node, bodies)))
           const result = await this.retention.tryCommit(revision, {
             writes,
-            ...(owner === null ? {} : {
+            ...(owner !== null ? {
               owners: [{ owner, create: true, parent: publication!.owner!, roots: [...new Set(chunk.map(node => node.hash))] }],
               requireActive: [publication!.owner!],
-            }),
+            } : hasOwners ? { owners } : {}),
           }, { durability: 'relaxed' })
           return result === null ? null : { result, writes, owner, count: missing.length }
         })
@@ -1263,10 +1326,9 @@ export class ContentAddressedStore {
       data.closing = true
       const task = (async (): Promise<boolean> => {
         if (data.owner === null) {
-          const writes = (update.writes ?? []).map(write => ({ key: write.key, value: write.value === null ? null : copyBytes(write.value) }))
-          for (const write of writes) {
+          for (const write of update.writes ?? []) {
             if (write.value === null) await deleteBytesMany(this.#store, [write.key], { durability: 'relaxed' })
-            else await this.#store.put(write.key, copyBytes(write.value), { durability: 'relaxed' })
+            else await this.#store.put(write.key, write.value, { durability: 'relaxed' })
           }
         } else {
           const changes: CasRetentionUpdate = { ...update,
@@ -1296,10 +1358,9 @@ export class ContentAddressedStore {
         try {
           if (data.owner === null) {
             const update = await prepare(undefined)
-            const writes = (update.writes ?? []).map(write => ({ key: write.key, value: write.value === null ? null : copyBytes(write.value) }))
-            for (const write of writes) {
+            for (const write of update.writes ?? []) {
               if (write.value === null) await deleteBytesMany(this.#store, [write.key], { durability: 'relaxed' })
-              else await this.#store.put(write.key, copyBytes(write.value), { durability: 'relaxed' })
+              else await this.#store.put(write.key, write.value, { durability: 'relaxed' })
             }
           } else {
             const owner = data.owner
@@ -1405,15 +1466,22 @@ export class ContentAddressedStore {
     let publication: CasPublication | null = null
     try {
       if (this.#loose.size > 0) await this.#linksStored(items)
-      publication = await this.beginPublication()
-      // Reuse already verified immutable bytes, without re-encoding or hashing the staged graph.
-      await this.#persistNodes(items, this.#publications.get(publication))
       const owners = options.retention === undefined ? [] : [{ owner: options.retention.owner, roots: options.retention.roots }]
-      if (data.publication?.owner !== undefined && data.publication.owner !== null) {
-        // A batch inside a build/upload scope must keep its output until that outer reference commits.
-        await this.#persistNodes(items, data.publication)
+      const singleChunk = this.retention.supported && data.publication === undefined
+        && items.length <= this.retention.batchLimit - 2 // as `#writeChunks` splits
+        && items.reduce((sum, item) => sum + item.encoded.byteLength, 0) <= CAS_WRITE_BYTES
+      if (singleChunk) {
+        if (items.length > 0 || owners.length > 0) await this.#persistNodes(items, undefined, owners)
+      } else {
+        publication = await this.beginPublication()
+        // Reuse already verified immutable bytes, without re-encoding or hashing the staged graph.
+        await this.#persistNodes(items, this.#publications.get(publication))
+        if (data.publication?.owner !== undefined && data.publication.owner !== null) {
+          // A batch inside a build/upload scope must keep its output until that outer reference commits.
+          await this.#persistNodes(items, data.publication)
+        }
+        await publication.finish({ owners })
       }
-      await publication.finish({ owners })
       for (const item of items) this.#touchCache(item.hash, item.encoded, item.partition, true)
       if (data.publication !== undefined) data.publication.pending--
       if (discarded) this.#gaveUp()
@@ -1632,9 +1700,9 @@ export class ContentAddressedStore {
     assertHashHex(expectedHash)
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
-    const node: CasNode = { bytes: copyBytes(bytes), links: unique }
-    const encoded = encodeSortedCasNode(node.bytes, node.links)
-    if (hashAgainstExpected(expectedHash, encoded) !== expectedHash) throw new Error('CAS_HASH_MISMATCH')
+    const encoded = encodeSortedCasNode(bytes, unique), at = 1 + headBytes(bytes.byteLength)
+    const node: CasNode = { bytes: encoded.subarray(at, at + bytes.byteLength), links: unique }
+    if (hashAgainstExpected(expectedHash, encoded, true) !== expectedHash) throw new Error('CAS_HASH_MISMATCH')
     await this.#persistOne({ hash: expectedHash, encoded, node, partition }, publication)
     if (options.cache !== false) this.#touchCache(expectedHash, encoded, partition, true)
   }
@@ -1969,7 +2037,7 @@ export class ContentAddressedStore {
         return raw === null ? null : { hash, partition, raw }
       }))
       const held = read.filter(item => item !== null)
-      await assertCasHashesMatch(held, true)
+      await this.#verifyCasHashes(held, true)
       for (const { hash, partition, raw } of held) {
         const node = checkedNodeView(raw)
         this.#learn(hash, partition, node)
@@ -2095,13 +2163,13 @@ export class ContentAddressedStore {
     return view === null ? null : { bytes: copyBytes(view.bytes), links: [...view.links] }
   }
 
-  // Share physical reads, never decoded buffers. Scope checks, verification
-  // and defensive copies in #readBody still run separately for each caller.
+  // Share physical reads, never mutable buffers: the first caller owns the store's fresh buffer
+  // directly (zero copy), and only a second concurrent caller on the same key copies it.
   readonly #reading = new Map<string, Promise<Uint8Array | null>>()
   #readStored(partition: CasPartition, hash: string): Promise<Uint8Array | null> {
     const key = this.#key(partition, hash)
     const pending = this.#reading.get(key)
-    if (pending !== undefined) return pending
+    if (pending !== undefined) return pending.then(bytes => bytes === null ? null : copyBytes(bytes))
     const read = this.#store.get(key)
     this.#reading.set(key, read)
     const release = (): void => {
@@ -2123,11 +2191,12 @@ export class ContentAddressedStore {
       if (stored === null) continue
       const raw = await this.#readBodyAsync(stored, partition, hash)
       if (raw === null) continue
-      await assertCasHashesMatch([{ hash, raw }], true)
+      const checked = { hash, raw }
+      await this.#verifyCasHashes([checked], true)
       if (epoch !== this.#sweepEpoch) return this.get(hash, allowedPartition, options)
-      const node = checkedNodeView(raw)
+      const node = checkedNodeView(checked.raw)
       this.#learn(hash, partition, node)
-      if (options.cache !== false) this.#touchCache(hash, raw, partition)
+      if (options.cache !== false) this.#touchCache(hash, checked.raw, partition)
       return { bytes: copyBytes(node.bytes), links: [...node.links] }
     }
     return null
@@ -2166,7 +2235,7 @@ export class ContentAddressedStore {
     if (missingHashes.length === 0) return out
     const epoch = this.#sweepEpoch
     const partitions: readonly CasPartition[] = allowedPartition === 'any' ? ['public', 'private'] : [allowedPartition]
-    const fetched: { readonly hash: string; readonly partition: CasPartition; readonly raw: Uint8Array }[] = []
+    const fetched: { readonly hash: string; readonly partition: CasPartition; raw: Uint8Array }[] = []
     let remaining = missingHashes
     for (const partition of partitions) {
       if (remaining.length === 0) break
@@ -2181,7 +2250,7 @@ export class ContentAddressedStore {
       remaining = nextRemaining
     }
     if (fetched.length > 0) {
-      await assertCasHashesMatch(fetched, true)
+      await this.#verifyCasHashes(fetched, true)
       if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
       for (const { hash, partition, raw } of fetched) {
         const node = checkedNodeView(raw)
@@ -2263,7 +2332,7 @@ export class ContentAddressedStore {
     }
     if (missingIndices.length === 0) return out
     const epoch = this.#sweepEpoch
-    const fetched: { readonly hash: string; readonly partition: CasPartition; readonly raw: Uint8Array }[] = []
+    const fetched: { readonly hash: string; readonly partition: CasPartition; raw: Uint8Array }[] = []
     const byPublic = new Map<string, Uint8Array>()
     const byPrivate = new Map<string, Uint8Array>()
     for (const [from, found] of [['public', byPublic], ['private', byPrivate]] as const) {
@@ -2279,9 +2348,10 @@ export class ContentAddressedStore {
       })
     }
     if (fetched.length > 0) {
-      await assertCasHashesMatch(fetched)
+      await this.#verifyCasHashes(fetched, true)
       if (epoch !== this.#sweepEpoch) return this.#readMany(requests, asStored)
-      for (const { hash, partition } of fetched) {
+      for (const { hash, partition, raw } of fetched) {
+        ;(partition === 'public' ? byPublic : byPrivate).set(hash, raw)
         this.#learn(hash, partition)
       }
     }
@@ -2361,10 +2431,39 @@ export class ContentAddressedStore {
       }
     }
     for (const value of stored.values()) value.catch(() => {})
+    const handed = new Set<Uint8Array>()
+    const ownOut = (bytes: Uint8Array): Uint8Array => {
+      if (handed.has(bytes)) return copyBytes(bytes)
+      handed.add(bytes)
+      return bytes
+    }
+    // Batch off-thread compression of plain stored bodies for `packsValues` stores on `unread: true`
+    const precompressed = new Map<string, Uint8Array>()
+    if (options.unread === true && options.links !== true && this.packsValues && this.#compression !== 'none' && this.#offload?.compressNodes !== undefined) {
+      const settledRaws = await Promise.all(read.map(async hash => [hash, await (stored.get(hash)?.catch(() => null) ?? null)] as const))
+      const toPack = settledRaws.filter((entry): entry is readonly [string, Uint8Array] =>
+        entry[1] !== null && !isCompressedCasBody(entry[1]) && entry[1].byteLength >= CAS_COMPRESSION_MIN_BYTES && entry[1].byteLength < NATIVE_POOLED_DEFLATE_MIN_BYTES && entry[1].byteLength < NATIVE_STREAM_MIN_BYTES)
+      const packBytes = toPack.reduce((sum, [, raw]) => sum + raw.byteLength, 0)
+      if (toPack.length >= 4 && packBytes >= CAS_OFFLOAD_MIN_BYTES) {
+        const compressed = await this.#offload.compressNodes(toPack.map(([, raw]) => raw), this.#compression).catch(() => null)
+        if (compressed !== null && compressed.length === toPack.length) {
+          for (let i = 0; i < toPack.length; i++) precompressed.set(toPack[i]![0], compressed[i]!)
+        }
+      }
+    }
     return Promise.all(hashes.map(hash => settle(async () => {
       const raw = await stored.get(hash)
-      const plainByteLength = options.unread === true && options.links !== true && raw != null ? compressedCasBodyPlainLength(raw) : null
-      if (plainByteLength !== null) return { body: copyBytes(raw!), plainByteLength }
+      if (options.unread === true && options.links !== true && raw != null) {
+        const plainByteLength = compressedCasBodyPlainLength(raw)
+        if (plainByteLength !== null) return { body: ownOut(raw), plainByteLength }
+        if (!isCompressedCasBody(raw)) {
+          if (this.packsValues && this.#compression !== 'none' && raw.byteLength < NATIVE_STREAM_MIN_BYTES) {
+            const body = precompressed.get(hash) ?? await encodeCasBodyAsync(raw, this.#compression)
+            return { body: body === raw ? ownOut(raw) : ownOut(body), plainByteLength: raw.byteLength }
+          }
+          return { body: ownOut(raw), plainByteLength: raw.byteLength }
+        }
+      }
       const got = raw === undefined || epoch !== this.#sweepEpoch
         ? await this.#getTransferPublic(hash) : await this.#transferFromStored(hash, raw)
       return transferOf(got, options.links === true)
@@ -2407,7 +2506,7 @@ export class ContentAddressedStore {
     if (epoch === this.#sweepEpoch) {
       this.#knowPart(hash, 'public')
     }
-    return { plain, body: copyBytes(stored) }
+    return { plain, body: stored }
   }
 
   hasSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): boolean {

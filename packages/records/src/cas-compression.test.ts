@@ -88,7 +88,7 @@ describe('CAS at-rest compression', () => {
   it('a store that packs its values gets the pages of a memory as they are, in few transactions, and whoever asks gets them compressed', async () => {
     class Packs extends MemoryBytesStore {
       readonly packsValues = true
-      readonly conditionalBatchLimit: number = 2048
+      override readonly conditionalBatchLimit: number = 2048
       batches = 0
       override async conditionalBatch(...[condition, changes, options]: Parameters<MemoryBytesStore['conditionalBatch']>): Promise<boolean> {
         if (changes.length > this.conditionalBatchLimit) throw new Error('BYTES_STORE_BATCH_LIMIT')

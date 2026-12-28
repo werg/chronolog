@@ -14,7 +14,8 @@ import { observeOperation } from './operation-observer.js'
  * and folded provisionally; `finalized()` resolves when the log service has settled it.
  */
 import type { ReducerSandbox } from '@chronolog/materializer'
-import type { ReducerHost } from '@chronolog/materializer/reducer-host'
+import { createWorkerReducerHost, type ReducerHost } from '@chronolog/materializer/reducer-host'
+import type { ProcessWorkers } from '@chronolog/materializer/process-workers'
 import { defaultReducerHost } from './reducer-host-default.js'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime } from './builtin-providers.js'
@@ -1094,7 +1095,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'finalityJets', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'processWorkers', 'finalityJets', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferSync', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
@@ -1147,6 +1148,8 @@ export interface OpenLogApplicationOptions {
    * `createNodeReducerHostAt(...)` for worker threads in Node.
    */
   readonly reducerHost?: ReducerHost
+  /** Process workers for off-thread CAS hashing/compression, module emission, and parallel WASI processes. */
+  readonly processWorkers?: ProcessWorkers
   /** The registry finality verifier jets are asked from first (`LogSessionOptions.finalityJets`). */
   readonly finalityJets?: LogSessionOptions['finalityJets']
   /**
@@ -1914,7 +1917,10 @@ export class LogApplicationSession {
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
       createBuiltinRuntime()
     // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
-    const reducerHost = options.reducerHost ?? defaultReducerHost()
+    if (options.processWorkers !== undefined) cas.setOffload(options.processWorkers.casOffload())
+    const reducerHost = options.reducerHost ?? (options.processWorkers !== undefined
+      ? createWorkerReducerHost({ processWorkers: options.processWorkers })
+      : defaultReducerHost())
     // The one worker pool also runs compute tasks (signature checks of a catch-up) where it has workers
     const computePool = isComputeRunner(reducerHost) && reducerHost.cap > 0 ? reducerHost : null
     const sandbox = options.sandbox ?? reducerHost.sandbox({

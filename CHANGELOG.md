@@ -8,36 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
-### On-log modules
-
-- A program in a job learns whose writes it sends from `/proc/self/account` ([docs](docs/WASI_PROCESSES.md#whose-writes-a-step-sends)): the account of the input or message it took last, or else the starter's. A shell can keep `HOME`, `PATH`, aliases and history per person, and a line editor can drop its line when the typist changes (`chronolog/proc-tree` release 20).
-
-## [0.15.1] - 2026-12-28
-
-### Outer shell
-
-- The `zk` command (`WASI_PROCESS_ZK_COMMAND_SHA256`) has the bytes of 0.14.0 again. That of 0.15.0 was built on another kind of machine than the releases' usual one and had others, so whoever keeps a copy of the command refused it.
-- A folded proof of a job's step has room for CPython. Lowered for slices it is 6.53 million lines and 993,000 cells, more than the largest place took, so a set of places with one of 11 million lines and 1.9 million cells was added. `roots folded-slice` makes the root that a checker is to have of such a program.
-### On-log modules
-
-## [0.15.0] - 2026-12-28
-
-### Outer shell
-
-- **A program's proof can be checked with only the parts of the program that the run used** ([WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md)): a large program is lowered to a file in chunks, and the run lists those it read. The checker takes such proofs with `chronolog_zk_verify_file`. Such proofs have kind 3 (folded ones 2, 4 and 5).
-- **Breaking: proofs, module roots and checker pins from before are not taken.** An instruction of a lowered program is written differently, and the modules of the prover and checker are rebuilt.
-- Steps of a job whose program takes signals are proved, CPython among them. A step of a job with POSIX processes is refused.
-- **A device stopped at a command it can't finish goes on from what others signed.** It stayed stopped there even after a reload, while a new device with the same fault showed the whole page from the signed checkpoint. It now takes a signed checkpoint that covers the command, its own or another's, unless it is set to take none.
-- A device folding several commands at once no longer spins for ever, its tab or process answering nothing, when they set time limits or sent to another topic: a command that read the limits or the waiting rows an earlier one had left was run again every time.
-- A run decodes a package once where it decoded it twice, to find its files and again for its pinned builds.
-- A check that bytes are canonical CBOR no longer writes the decoded value again to compare: the decoder refuses every other encoding itself. It was a large part of a device's first command in Chronolog OS, which came a quarter sooner without it.
 - A full cache no longer spends its time finding what to evict. The content cache, the verified-node cache, Merkle page, Prolly node, signature and IndexedDB caches took the oldest key with a new `keys().next()`, which walks past every key deleted since the Map was last rebuilt: at 65,536 entries 100,000 evictions took 1.2 s, now 19 ms. `takeOldest` (`@chronolog/canonical`) keeps one iterator for each Map.
 - A proof of a large program that the device has no root for is refused as `WASI_PROCESS_MODULE_NOT_LISTED`, not as a broken proof.
 - A list of module roots (`checker/examples/roots`) lists a program that throws or catches, has threads or loads libraries by the module a proof names, which is its lowered one. Its line named the file's own bytes, or there was none.
 
 ### On-log modules
-
-- **Breaking: a step of a job sends only its signer's writes** (`chronolog/proc-tree` release 19, [WASI_PROCESSES.md](docs/WASI_PROCESSES.md#whose-writes-a-step-sends)). A member who stepped another's job sent its writes with their own rights: with rights the job's starter did not have, recorded as theirs. Now a process writes for the account that started the job, or that typed what it last read, and only a device of that account sends it. Others compute the job up to there; the record says in `waitsFor` whom it waits for, and `waitReason` may be `writer`. A first step of another that would write at once is refused (`proc:wasi:another_writer`), a line that one account began is dropped when another types, and only the starter's account changes `/src`. Whoever schedules steps sends one for an account only if `waitsFor` or input says it has something to do.
 
 ## [0.14.0] - 2026-12-28
 

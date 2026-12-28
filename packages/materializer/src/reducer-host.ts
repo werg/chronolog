@@ -18,6 +18,7 @@ import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
 import type { DerivationJob, DerivationJobEnv, DerivationJobResult, MissingContent } from './derivation-job.js'
 import { programOf, programStart, type ProgramStart } from './program-start.js'
+import type { ProcessWorkers } from './process-workers.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { MissingContentNodesError, MissingContentTreeError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { ReducerStuckError } from './sandbox-errors.js'
@@ -268,7 +269,7 @@ export interface HostReadPayloads {
   readonly grants: { readonly who?: string }
   readonly lawShown: { readonly program: string; readonly law: string }
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
-  readonly programBuild: { readonly key: string; readonly pinned?: string } | { readonly key: string; readonly programRef: string; readonly format: string }
+  readonly programBuild: { readonly key: string; readonly pinned?: string; readonly own?: true } | { readonly key: string; readonly programRef: string; readonly format?: string }
   readonly missing: MissingContent
   readonly builtin: { readonly builtin: 'chronolog:sqlite' }
 }
@@ -381,8 +382,10 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
     async serve({ job }: HostReadContext, payload: HostReadPayloads['programBuild']): Promise<unknown> {
       const builds = job?.programBuilds
       if (builds === undefined) return undefined
-      if (!('programRef' in payload)) return (await builds.find(payload.key, payload.pinned)) ?? null
-      await builds.built(payload.key, payload.programRef, payload.format)
+      if (!('programRef' in payload)) return (payload.own === true ? await builds.own?.(payload.key) : await builds.find(payload.key, payload.pinned)) ?? null
+      // Without a format it is one to keep, not to claim
+      if (payload.format === undefined) await builds.keep?.(payload.key, payload.programRef)
+      else await builds.built(payload.key, payload.programRef, payload.format)
       return null
     },
   },
@@ -471,6 +474,8 @@ export interface WorkerReducerHostOptions {
    * that, a call while some call waits on a nested run goes to the in-process endpoint, never a queue.
    */
   readonly nestedWorkers?: number
+  /** Process workers forwarded to the in-process endpoint when no reducer worker threads are spawned. */
+  readonly processWorkers?: ProcessWorkers
 }
 
 /** Default workers beyond the cap that calls waiting on nested runs may hold (`WorkerReducerHostOptions.nestedWorkers`). */
@@ -914,8 +919,8 @@ function settle(cas: ContentAddressedStore, reply: Done, onCasRead?: (hash: stri
  * materializer's index imports that module. Not imported here: passive entries that export this
  * module must not load QuickJS.
  */
-let inProcessEndpoint: (() => ReducerWorkerEndpoint) | undefined
-export function registerInProcessReducerEndpoint(create: () => ReducerWorkerEndpoint): void { inProcessEndpoint ??= create }
+let inProcessEndpoint: ((processWorkers?: ProcessWorkers) => ReducerWorkerEndpoint) | undefined
+export function registerInProcessReducerEndpoint(create: (processWorkers?: ProcessWorkers) => ReducerWorkerEndpoint): void { inProcessEndpoint ??= create }
 
 /** Compiles nobody waits on hold hundreds of megabytes each. */
 const MAX_BACKGROUND_RUNS = 4
@@ -1117,7 +1122,7 @@ interface Waiter {
  * computes in process, whichever worker ran it.
  */
 const WORKER_REDUCER_HOST_OPTIONS = optionKeys<WorkerReducerHostOptions>()([
-  'spawn', 'startupTimeoutMs', 'sqliteWasmModule', 'deferStart', 'idleMs', 'spareAfterMs', 'agingMs', 'maxWorkers', 'nestedWorkers',
+  'spawn', 'startupTimeoutMs', 'sqliteWasmModule', 'deferStart', 'idleMs', 'spareAfterMs', 'agingMs', 'maxWorkers', 'nestedWorkers', 'processWorkers',
 ])
 
 /** The programs a worker host remembers for its next worker: those of one page's view. */
@@ -1368,7 +1373,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   #loopbackWorker(): PoolWorker {
     if (this.#loopback !== null) return this.#loopback
     if (inProcessEndpoint === undefined) throw new Error('REDUCER_HOST_LOCAL_UNLOADED: load @chronolog/materializer before calling a reducer host')
-    return this.#loopback = new PoolWorker(this, inProcessEndpoint(), true)
+    return this.#loopback = new PoolWorker(this, inProcessEndpoint(this.#options.processWorkers), true)
   }
 
   #take(worker: PoolWorker, priority?: ComputePriority): PoolWorker {

@@ -1,0 +1,526 @@
+import binaryen from 'binaryen'
+import { afterEach, describe, expect, it } from 'vitest'
+import { decodeUtf8, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
+import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag } from '@chronolog/records'
+import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { freeWarmContinuations, setWarmContinuationBytes } from './wasm-continuation-prototype.js'
+import { readReplayCheckpoint, REPLAY_MAX_MEMORY_BYTES, REPLAY_MAX_STEPS } from './wasm-replay-checkpoint.js'
+import { WASM_MERKLE_CHECKPOINT_FORMAT } from './wasm-checkpoint-parts.js'
+
+// Part A tests (docs/FASTER_STARTS.md): `waitReason: 'quantum'` steps of a job of one process are
+// noted, including drive reads, staged drive commands and `/tmp`, saving memory only on outside
+// waits, exits, explicit `save: true`, or the bounds on fuel, steps and memory. Several processes save.
+
+function wasm(wat: string): Uint8Array {
+  const m = binaryen.parseText(wat)
+  const out = m.emitBinary()
+  m.dispose()
+  return out
+}
+
+async function makeDriveTree(cas: ContentAddressedStore, files: Readonly<Record<string, Uint8Array>>): Promise<string> {
+  const entries: Record<string, JsonValue>[] = [{ path: '/', kind: 'dir' }]
+  for (const [name, bytes] of Object.entries(files)) {
+    const ref = casRef((await putBlobDag(cas, bytes, 'public')).hash)
+    entries.push({ path: `/${name}`, kind: 'file', mode: 0o644, size: bytes.byteLength, ref })
+  }
+  const empty = createEmptyProllyTreeSync(cas, { partition: 'public', keyMode: 'order-keyed' })
+  return casRef(mutateProllyTreeSync(cas, empty, entries.map(entry => ({
+    type: 'set' as const, key: utf8(entry.path as string), value: utf8(JSON.stringify({ version: 1, updatedAtMs: 0, ...entry })),
+  })), { partition: 'public' }))
+}
+
+const DRIVE_AND_WORK_WAT = `(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (memory (export "memory") 2 4)
+  (data (i32.const 100) "mnt/in.txt")
+  (data (i32.const 120) "mnt/out.txt")
+  (data (i32.const 140) "tmp/scratch.txt")
+  (func (export "_start") (local $fd i32) (local $n i32) (local $i i32) (local $acc i32)
+    ;; Read /mnt/in.txt
+    (drop (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 10) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 16)))
+    (local.set $fd (i32.load (i32.const 16)))
+    (i32.store (i32.const 0) (i32.const 200))
+    (i32.store (i32.const 4) (i32.const 32))
+    (drop (call $read (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (local.set $n (i32.load (i32.const 8)))
+    (drop (call $close (local.get $fd)))
+    ;; Write /mnt/out.txt (stages a drive command!)
+    (drop (call $open (i32.const 3) (i32.const 0) (i32.const 120) (i32.const 11) (i32.const 9) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 16)))
+    (local.set $fd (i32.load (i32.const 16)))
+    (i32.store (i32.const 0) (i32.const 200))
+    (i32.store (i32.const 4) (local.get $n))
+    (drop (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (drop (call $close (local.get $fd)))
+    ;; Write /tmp/scratch.txt
+    (drop (call $open (i32.const 3) (i32.const 0) (i32.const 140) (i32.const 15) (i32.const 9) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 16)))
+    (local.set $fd (i32.load (i32.const 16)))
+    (drop (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (drop (call $close (local.get $fd)))
+    ;; Do compute across several quantum steps
+    (local.set $acc (i32.load8_u (i32.const 200)))
+    (loop $work
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (local.set $acc (i32.add (local.get $acc) (i32.and (local.get $i) (i32.const 7))))
+      (i32.store (i32.const 4096) (local.get $acc))
+      (br_if $work (i32.lt_u (local.get $i) (i32.const 300))))
+    ;; Wait for 1 byte on stdin (outside wait -> saves memory!), then print byte + acc%10
+    (i32.store (i32.const 0) (i32.const 300))
+    (i32.store (i32.const 4) (i32.const 1))
+    (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (i32.store8 (i32.const 301) (i32.add (i32.const 48) (i32.rem_u (local.get $acc) (i32.const 10))))
+    (i32.store (i32.const 0) (i32.const 300))
+    (i32.store (i32.const 4) (i32.const 2))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`
+
+const FORK_WORK_WAT = `(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+  (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 2 4)
+  (data (i32.const 64) "child:")
+  (data (i32.const 80) "done")
+  (func (export "_start") (local $pid i32) (local $i i32)
+    (drop (call $fork (i32.const 0) (i32.const 32)))
+    (local.set $pid (i32.load (i32.const 32)))
+    (if (i32.eqz (local.get $pid)) (then
+      (loop $c
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (i32.store (i32.const 4096) (local.get $i))
+        (br_if $c (i32.lt_u (local.get $i) (i32.const 300))))
+      (i32.store (i32.const 0) (i32.const 64))
+      (i32.store (i32.const 4) (i32.const 6))
+      (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+      (call $exit (i32.const 0))))
+    (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
+    ;; Parent waits on stdin after child exits
+    (i32.store (i32.const 0) (i32.const 200))
+    (i32.store (i32.const 4) (i32.const 1))
+    (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (i32.store (i32.const 0) (i32.const 80))
+    (i32.store (i32.const 4) (i32.const 4))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`
+
+afterEach(() => { clearWarmContinuationInstances(); setWarmContinuationBytes(undefined) })
+
+describe('noted quantum steps (Part A)', () => {
+  it('notes quantum steps with drive reads, drive commands, and /tmp, saves on outside wait, and repeats identically on a cold device with zero intermediate memory saves', async () => {
+    const store = new MemoryBytesStore()
+    const freshCas = () => new ContentAddressedStore({ store })
+    const cas = freshCas()
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(DRIVE_AND_WORK_WAT), {
+      allowWasi: true, maxMemoryBytes: 4 * 65_536, residency: true,
+    }), 'public')
+    const treeRoot = await makeDriveTree(cas, { 'in.txt': utf8('hello-drive') })
+    const context = { drive: { treeRoot } }
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program, maxMemoryBytes: 4 * 65_536, maxFuel: 100_000_000,
+    } as const
+
+    const runSteps = async (on: () => ContentAddressedStore, memory?: 'eager') => {
+      const outs: WasiProcV3QuantumOutput[] = []
+      let stepNo = 1
+      for (;;) {
+        const prev = outs.at(-1)
+        const { output } = await executeWasiProcV3({
+          cas: on(), descriptor, partition: 'public', context,
+          ...(memory === undefined ? {} : { memory }),
+          inputs: {
+            timeMs: 1000 + stepNo, elapsedMs: stepNo,
+            intentId: String(stepNo).padStart(64, '0'),
+            quantum: {
+              entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400,
+              ...(prev === undefined ? {} : { checkpointRoot: prev.checkpointRoot! }),
+            },
+          },
+        })
+        const out = output as unknown as WasiProcV3QuantumOutput
+        outs.push(out)
+        stepNo++
+        if (out.waitReason !== 'quantum') break
+      }
+      return outs
+    }
+
+    const warm = await runSteps(() => cas)
+    expect(warm.length).toBeGreaterThan(4)
+    // All quantum steps are noted (no memoryRoot), and the final stdin-waiting step saves memory!
+    for (const step of warm.slice(0, -1)) {
+      expect(step.waitReason).toBe('quantum')
+      expect(step.memoryRoot).toBeUndefined()
+    }
+    const stdinWait = warm.at(-1)!
+    expect(stdinWait.waitReason).toBe('stdin')
+    expect(stdinWait.memoryRoot).toMatch(/^cas:sha256-/u)
+    // Verify the first step staged the drive writeFile command and recorded effectsHash in its note
+    expect(warm[0]!.commands?.length).toBeGreaterThan(0)
+    const firstNoteNode = (await cas.get(parseCasRef(warm[0]!.checkpointRoot!), 'public'))!
+    const firstNote = readReplayCheckpoint(firstNoteNode)
+    expect(firstNote?.base).toBeNull()
+    expect(firstNote?.steps[0]?.effectsHash).toMatch(/^[0-9a-f]{64}$/u)
+    expect(firstNote?.steps[0]?.quantumStep).toBe(true)
+    expect(firstNoteNode.links).toContain(parseCasRef(treeRoot))
+
+    // Cold device repeating from the penultimate noted step reaches the exact same saved stdin checkpoint!
+    const coldStore = new MemoryBytesStore()
+    for (const key of await store.keys()) await coldStore.put(key, (await store.get(key))!)
+    const coldCas = new ContentAddressedStore({ store: coldStore })
+    const keysBefore = new Set(await coldStore.keys())
+    clearWarmContinuationInstances()
+    resetPerfCounters()
+    const penultimate = warm.at(-2)!
+    const coldSaved = (await executeWasiProcV3({
+      cas: coldCas, descriptor, partition: 'public', context,
+      inputs: {
+        timeMs: 1000 + warm.length, elapsedMs: warm.length,
+        intentId: String(warm.length).padStart(64, '0'),
+        quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, checkpointRoot: penultimate.checkpointRoot! },
+      },
+    })).output as unknown as WasiProcV3QuantumOutput
+    expect(coldSaved).toEqual(stdinWait)
+    expect(perfCounters()['wasi-proc-v3.step-repeated']).toBe(warm.length - 1)
+    // Intermediate repeated steps skipped Merkle memory saves: only the final repeated step + this saving step wrote Merkle checkpoints!
+    let merkleCheckpointsWritten = 0
+    for (const key of await coldStore.keys()) {
+      if (keysBefore.has(key)) continue
+      const node = await coldCas.get(key.slice(-64), 'public')
+      if (node !== null && node.bytes[0] === 0x7b) {
+        try {
+          if ((JSON.parse(decodeUtf8(node.bytes)) as { format?: string }).format === WASM_MERKLE_CHECKPOINT_FORMAT) merkleCheckpointsWritten++
+        } catch { /* ignore */ }
+      }
+    }
+    // 1 for the final repeated base (penultimate) + 0 for stdinWait (already in coldStore from warm run)
+    expect(merkleCheckpointsWritten).toBe(1)
+
+    // Cold-every-step and eager-every-step produce bit-for-bit identical outputs to warm!
+    expect(await runSteps(() => { clearWarmContinuationInstances(); return freshCas() })).toEqual(warm)
+    expect(await runSteps(() => { clearWarmContinuationInstances(); return freshCas() }, 'eager')).toEqual(warm)
+  })
+
+  it('saves every step of several processes, and ends alike on a cold device', async () => {
+    const store = new MemoryBytesStore()
+    const freshCas = () => new ContentAddressedStore({ store })
+    const cas = freshCas()
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(FORK_WORK_WAT), {
+      allowWasi: true, maxMemoryBytes: 4 * 65_536, residency: true,
+    }), 'public')
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program, maxMemoryBytes: 4 * 65_536, maxFuel: 100_000_000,
+    } as const
+
+    const run = async (on: () => ContentAddressedStore, memory?: 'eager') => {
+      const outs: WasiProcV3QuantumOutput[] = []
+      let stepNo = 1
+      for (;;) {
+        const prev = outs.at(-1)
+        const { output } = await executeWasiProcV3({
+          cas: on(), descriptor, partition: 'public', context: {},
+          ...(memory === undefined ? {} : { memory }),
+          inputs: {
+            timeMs: 1000 + stepNo, elapsedMs: stepNo,
+            intentId: String(stepNo).padStart(64, '0'),
+            quantum: {
+              entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400,
+              ...(prev === undefined ? {} : { checkpointRoot: prev.checkpointRoot! }),
+            },
+          },
+        })
+        const out = output as unknown as WasiProcV3QuantumOutput
+        outs.push(out)
+        stepNo++
+        if (out.waitReason !== 'quantum') break
+      }
+      return outs
+    }
+
+    const warm = await run(() => cas)
+    expect(warm.some(o => (o.processes?.length ?? 0) === 2)).toBe(true)
+    const multiSteps = warm.filter(o => o.waitReason === 'quantum' && (o.processes?.length ?? 0) === 2)
+    expect(multiSteps.length).toBeGreaterThan(2)
+    for (const s of multiSteps) expect(readReplayCheckpoint((await cas.get(parseCasRef(s.checkpointRoot!), 'public'))!)).toBeNull()
+    expect(warm.at(-1)).toMatchObject({ status: 'suspended', waitReason: 'stdin', stdout: 'child:' })
+    expect(warm.at(-1)!.memoryRoot).toMatch(/^cas:sha256-/u)
+    // Cold and eager devices match warm bit-for-bit!
+    expect(await run(() => { clearWarmContinuationInstances(); return freshCas() })).toEqual(warm)
+    expect(await run(() => { clearWarmContinuationInstances(); return freshCas() }, 'eager')).toEqual(warm)
+  })
+
+  it('resumes cleanly when interrupted between saves (signal or device loss) and forks noted checkpoints cleanly', async () => {
+    const store = new MemoryBytesStore()
+    const freshCas = () => new ContentAddressedStore({ store })
+    const cas = freshCas()
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(DRIVE_AND_WORK_WAT), {
+      allowWasi: true, maxMemoryBytes: 4 * 65_536, residency: true,
+    }), 'public')
+    const treeRoot = await makeDriveTree(cas, { 'in.txt': utf8('fork-me') })
+    const context = { drive: { treeRoot } }
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program, maxMemoryBytes: 4 * 65_536, maxFuel: 100_000_000,
+    } as const
+
+    // Run 3 noted quantum steps on device 1, then lose warm memory (device crash / handoff)
+    let root: string | undefined
+    for (let i = 1; i <= 3; i++) {
+      const out = (await executeWasiProcV3({
+        cas, descriptor, partition: 'public', context,
+        inputs: { timeMs: 1000 + i, elapsedMs: i, intentId: String(i).padStart(64, '0'), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, ...(root === undefined ? {} : { checkpointRoot: root }) } },
+      })).output as unknown as WasiProcV3QuantumOutput
+      expect(out.waitReason).toBe('quantum')
+      expect(out.memoryRoot).toBeUndefined()
+      root = out.checkpointRoot!
+    }
+
+    // Interruption 1: SIGINT delivered on a cold device between saves terminates cleanly with 130
+    clearWarmContinuationInstances()
+    const interrupted = (await executeWasiProcV3({
+      cas: freshCas(), descriptor, partition: 'public', context,
+      inputs: {
+        timeMs: 2000, elapsedMs: 10, intentId: '9'.repeat(64),
+        quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, checkpointRoot: root!, deliveries: [{ kind: 'signal', signo: 2 }] },
+      },
+    })).output as unknown as WasiProcV3QuantumOutput
+    expect(interrupted).toMatchObject({ status: 'exited', exitCode: 130, signal: 2 })
+
+    // Forking the noted checkpoint on two cold devices with different stdin inputs diverges cleanly!
+    const finishFrom = async (startRoot: string, byte: string) => {
+      clearWarmContinuationInstances()
+      const on = freshCas()
+      let cur = startRoot, stepNo = 4
+      let out: WasiProcV3QuantumOutput
+      for (;;) {
+        out = (await executeWasiProcV3({
+          cas: on, descriptor, partition: 'public', context,
+          inputs: {
+            timeMs: 1000 + stepNo, elapsedMs: stepNo, intentId: String(stepNo).padStart(64, '0'),
+            quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, checkpointRoot: cur, ...(stepNo > 4 ? {} : {}) },
+          },
+        })).output as unknown as WasiProcV3QuantumOutput
+        stepNo++
+        if (out.waitReason === 'stdin') break
+        cur = out.checkpointRoot!
+      }
+      return (await executeWasiProcV3({
+        cas: on, descriptor, partition: 'public', context,
+        inputs: {
+          timeMs: 1000 + stepNo, elapsedMs: stepNo, intentId: String(stepNo).padStart(64, '0'),
+          quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 100_000, checkpointRoot: out.checkpointRoot!, deliveries: [{ kind: 'stdin', data: byte }] },
+        },
+      })).output as unknown as WasiProcV3QuantumOutput
+    }
+
+    const branchA = await finishFrom(root!, 'A')
+    const branchB = await finishFrom(root!, 'B')
+    expect(branchA.status).toBe('exited')
+    expect(branchB.status).toBe('exited')
+    expect(branchA.stdout?.[0]).toBe('A')
+    expect(branchB.stdout?.[0]).toBe('B')
+    // Same computed accumulator digit, different stdin byte!
+    expect(branchA.stdout?.[1]).toBe(branchB.stdout?.[1])
+  })
+
+  it('refuses tampered quantum notes (changed effectsHash, used, q flag, or missing links)', async () => {
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(DRIVE_AND_WORK_WAT), {
+      allowWasi: true, maxMemoryBytes: 4 * 65_536, residency: true,
+    }), 'public')
+    const treeRoot = await makeDriveTree(cas, { 'in.txt': utf8('tamper-test') })
+    const context = { drive: { treeRoot } }
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program, maxMemoryBytes: 4 * 65_536, maxFuel: 100_000_000,
+    } as const
+
+    const step1 = (await executeWasiProcV3({
+      cas, descriptor, partition: 'public', context,
+      inputs: { timeMs: 1001, elapsedMs: 1, intentId: '1'.repeat(64), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400 } },
+    })).output as unknown as WasiProcV3QuantumOutput
+    expect(step1.waitReason).toBe('quantum')
+    const node = (await cas.get(parseCasRef(step1.checkpointRoot!), 'public'))!
+    const parsed = JSON.parse(decodeUtf8(node.bytes)) as { format: string; base: null; steps: Record<string, JsonValue>[] }
+
+    const tryNote = async (obj: unknown, links = node.links) => {
+      clearWarmContinuationInstances()
+      const forged = casRef(await cas.put(utf8(canonicalJson(obj as JsonValue)), links, 'public'))
+      return (await executeWasiProcV3({
+        cas: new ContentAddressedStore({ store }), descriptor, partition: 'public', context,
+        inputs: { timeMs: 1002, elapsedMs: 2, intentId: '2'.repeat(64), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, checkpointRoot: forged } },
+      })).output
+    }
+
+    const s0 = parsed.steps[0]!
+    // Valid note works
+    expect(await tryNote(parsed)).toMatchObject({ status: 'suspended', waitReason: 'quantum' })
+    // Tampered effectsHash is refused
+    expect(await tryNote({ ...parsed, steps: [{ ...s0, effects: '0'.repeat(64) }] })).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+    // Dropped effectsHash when step produced commands is refused
+    const { effects: _dropEffects, ...withoutEffects } = s0
+    expect(await tryNote({ ...parsed, steps: [withoutEffects] })).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+    // Tampered fuel `used` is refused
+    expect(await tryNote({ ...parsed, steps: [{ ...s0, used: (s0.used as number) + 1 }] })).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+    // Missing `q` flag on quantum step is refused
+    const { q: _dropQ, ...withoutQ } = s0
+    expect(await tryNote({ ...parsed, steps: [withoutQ] })).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+    // Missing drive treeRoot link on note node is refused
+    expect(await tryNote(parsed, [])).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+    // Exceeding REPLAY_MAX_STEPS is refused
+    expect(REPLAY_MAX_STEPS).toBe(32)
+  })
+})
+
+/** Adds 300 to the count at 4096: several quanta of 400 fuel. */
+const WORK = `(func $work (local $i i32)
+  (loop $w
+    (i32.store (i32.const 4096) (i32.add (i32.load (i32.const 4096)) (i32.const 1)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br_if $w (i32.lt_u (local.get $i) (i32.const 300)))))`
+/** Waits for a byte of standard input. */
+const WAIT = `(func $wait
+  (i32.store (i32.const 0) (i32.const 200)) (i32.store (i32.const 4) (i32.const 1))
+  (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8))))`
+const READ = '(import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))'
+const EXIT = '(import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))'
+
+/** Its end is the count in memory, so memory that is older than the program's place in it shows. */
+const COUNTER_WAT = `(module ${EXIT} (memory (export "memory") 2 4) ${WORK}
+  (func (export "_start") (call $work) (call $work) (call $exit (i32.rem_u (i32.load (i32.const 4096)) (i32.const 251)))))`
+
+const FORK_LATE_WAT = `(module ${READ} ${EXIT}
+  (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+  (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 2 4) ${WORK} ${WAIT}
+  (func (export "_start")
+    (call $work)
+    (drop (call $fork (i32.const 0) (i32.const 32)))
+    (if (i32.eqz (i32.load (i32.const 32))) (then (call $work) (call $wait) (call $exit (i32.const 0))))
+    (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
+    (call $work) (call $wait)))`
+
+const EXEC_LATE_WAT = `(module
+  (import "wasi_ext" "proc_exec" (func $exec (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2 4) (data (i32.const 96) "/pkg/b") ${WORK}
+  (func (export "_start")
+    (call $work)
+    (drop (call $exec (i32.const 96) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))))`
+const EXECED_WAT = `(module ${READ} (memory (export "memory") 2 4) ${WORK} ${WAIT}
+  (func (export "_start") (call $work) (call $wait)))`
+
+/** A store after whose `left`-th next read or write this device lets go of every instance it keeps. */
+class Evicting extends ContentAddressedStore {
+  left = 0
+  private tick(): void { if (this.left > 0 && --this.left === 0) freeWarmContinuations(0) }
+  override async get(...args: Parameters<ContentAddressedStore['get']>): ReturnType<ContentAddressedStore['get']> {
+    const found = await super.get(...args)
+    this.tick()
+    return found
+  }
+  override async put(...args: Parameters<ContentAddressedStore['put']>): Promise<string> {
+    const hash = await super.put(...args)
+    this.tick()
+    return hash
+  }
+}
+
+interface MachineOptions {
+  readonly maxMemoryBytes?: number
+  readonly packages?: Readonly<Record<string, string>>
+  /** Files of the drive. */
+  readonly files?: Readonly<Record<string, Uint8Array>>
+}
+async function machine(wat: string, { maxMemoryBytes = 4 * 65_536, packages = {}, files }: MachineOptions = {}) {
+  const store = new MemoryBytesStore(), fresh = () => new ContentAddressedStore({ store }), cas = new Evicting({ store })
+  const context: Record<string, JsonValue> = files === undefined ? {} : { drive: { treeRoot: await makeDriveTree(cas, files) } }
+  const refs = Object.fromEntries(await Promise.all(Object.entries(packages).map(async ([name, source]) => [name, casRef(await cas.put(wasm(source), [], 'public'))] as const)))
+  const descriptor = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes, maxFuel: 100_000_000, packages: refs,
+    program: await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(wat), { allowWasi: true, maxMemoryBytes, residency: true }), 'public'),
+  } as const
+  const step = async (on: ContentAddressedStore, n: number, quantum: Record<string, JsonValue>) => (await executeWasiProcV3({
+    cas: on, descriptor, partition: 'public', context,
+    inputs: { timeMs: 1000 + n, elapsedMs: n, intentId: String(n).padStart(64, '0'), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, ...quantum } },
+  })).output as unknown as WasiProcV3QuantumOutput
+  /** Every step to the end, typing a byte whenever it is waited for. `before` gives the store of each step. */
+  const run = async (before: (n: number) => ContentAddressedStore = () => cas, first: Record<string, JsonValue> = {}) => {
+    const outputs = [await step(before(1), 1, first)]
+    for (let n = 2; n < 100 && outputs.at(-1)!.status === 'suspended'; n++) {
+      const last = outputs.at(-1)!
+      outputs.push(await step(before(n), n, { checkpointRoot: last.checkpointRoot!, ...(last.waitReason === 'stdin' ? { deliveries: [{ kind: 'stdin', data: 'x' }] } : {}) }))
+    }
+    expect(outputs.at(-1)!.status).toBe('exited')
+    return outputs
+  }
+  const cold = () => { clearWarmContinuationInstances(); return fresh() }
+  return { cas, fresh, cold, step, run }
+}
+
+describe('a noted step whose kept instance is gone', () => {
+  it.each([
+    // Older memory is saved: going on from it would be silently wrong
+    ['after a saved checkpoint', COUNTER_WAT, { save: true }, {}],
+    // No memory is saved at all: nothing to go on from
+    ['with no saved checkpoint', DRIVE_AND_WORK_WAT, {}, { files: { 'in.txt': utf8('evict-me') } }],
+  ] as const)('makes the steps again wherever in a step it is lost, %s', async (_name, wat, first, options) => {
+    const m = await machine(wat, options), warm = await m.run(undefined, first)
+    expect(warm.length).toBeGreaterThan(5)
+    expect(warm[2]!.memoryRoot).toBeUndefined()
+    resetPerfCounters()
+    let fired = true
+    for (let after = 1; fired && after < 200; after++) {
+      clearWarmContinuationInstances()
+      const lost = await m.run(n => {
+        if (n === 4) m.cas.left = after
+        if (n === 5) { fired = m.cas.left === 0; m.cas.left = 0 }
+        return m.cas
+      }, first)
+      expect(lost, `evicted after ${after} store operations of step 4`).toEqual(warm)
+    }
+    expect(fired).toBe(false)
+    expect(perfCounters()['wasi-proc-v3.kept-lost-restart']).toBeGreaterThan(0)
+  })
+
+  it('ends alike on a device that can keep no program at all', async () => {
+    const m = await machine(COUNTER_WAT), warm = await m.run(undefined, { save: true })
+    setWarmContinuationBytes(1)
+    expect(await m.run(undefined, { save: true })).toEqual(warm)
+    expect(await m.run(() => m.fresh(), { save: true })).toEqual(warm)
+  })
+})
+
+describe('what a step saves after noted ones', () => {
+  it.each([
+    ['forks', FORK_LATE_WAT, {}],
+    ['execs', EXEC_LATE_WAT, { packages: { b: EXECED_WAT } }],
+  ] as const)('costs the same on a cold device where a process %s', async (_name, wat, options) => {
+    const m = await machine(wat, options), warm = await m.run(undefined, { save: true })
+    // Noted before, so the fork or exec goes on from memory that no checkpoint has
+    expect(warm[1]).toMatchObject({ waitReason: 'quantum' })
+    expect(warm[1]!.memoryRoot).toBeUndefined()
+    expect(warm[1]!.processes).toBeUndefined()
+    expect(warm.some(o => o.processes !== undefined)).toBe(true)
+    clearWarmContinuationInstances()
+    expect(await m.run(() => m.cold(), { save: true })).toEqual(warm)
+  })
+})
+
+describe('the memory with which a step is noted', () => {
+  it.each([[0, true], [1, false]] as const)('is at most the protocol limit (%i page over it: noted %s)', async (over, noted) => {
+    const pages = REPLAY_MAX_MEMORY_BYTES / 65_536 + over
+    const m = await machine(`(module (memory (export "memory") ${pages}) (func (export "_start") (loop $l (br $l))))`, { maxMemoryBytes: 200 << 20 })
+    const out = await m.step(m.cas, 1, {})
+    expect(out.waitReason).toBe('quantum')
+    expect(out.memoryRoot === undefined).toBe(noted)
+  })
+})

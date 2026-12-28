@@ -6,7 +6,8 @@
  * instance; it sends the bytes a call may touch along with it, and gets those back that the call changed. Which device
  * has workers, and how fast they are, shows in no result.
  */
-import { instantiateWasm, perfCount } from '@chronolog/canonical'
+import { bytesToHex, hashDomainSync, instantiateWasm, perfCount } from '@chronolog/canonical'
+import { encodeCasBody, type CasCompression, type CasOffload } from '@chronolog/records'
 import { computePoolCap, type ComputeEnvironment } from '@chronolog/kernel'
 import { PROCESS_TURN_FUEL } from './process-schedule.js'
 import { copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
@@ -19,7 +20,7 @@ import { placesOf, placesWithin } from './wasm-call-places.js'
 import { DYNAMIC_LINK_FUNCTIONS } from './wasm-dynamic-linking.js'
 import { canPause, pausable } from './wasm-paused-reads.js'
 import { WasmModuleRejectedError } from './wasm-reader.js'
-import { CALL_STOPS, emitPausingPart, LEAVES, PAUSE_MODULE, PAUSE_SLICE, type PausingPart, type PausingWork } from './wasm-pausing.js'
+import { CALL_STOPS, emitPausingPart, LEAVES, openPausing, PAUSE_MODULE, PAUSE_SLICE, type PausingPart, type PausingWork } from './wasm-pausing.js'
 import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals } from './wasm-stoppable-calls.js'
 
 /** Bytes of a program's memory, and where they lie. */
@@ -36,7 +37,14 @@ export type AwayMessage = { readonly used: bigint; readonly size: number } & (
   | { readonly t: 'returned' }
   | { readonly t: 'trapped'; readonly message: string; readonly depth: number; readonly growRefused: number; readonly outOfFrames: boolean }
 )
-type FromWorker = AwayMessage | { readonly t: 'emitted'; readonly part: PausingPart | null } | { readonly t: 'ready' } | { readonly t: 'free' } | { readonly t: 'failed'; readonly message: string }
+type FromWorker = AwayMessage
+  | { readonly t: 'emitted'; readonly part: PausingPart | null }
+  | { readonly t: 'emittedModule'; readonly id: number; readonly bytes: Uint8Array<ArrayBuffer> | null }
+  | { readonly t: 'hashedCas'; readonly id: number; readonly hashes: readonly string[]; readonly buffers: readonly Uint8Array[] }
+  | { readonly t: 'compressedCas'; readonly id: number; readonly packed: Uint8Array; readonly lengths: readonly number[] }
+  | { readonly t: 'ready' }
+  | { readonly t: 'free' }
+  | { readonly t: 'failed'; readonly message: string }
 
 type ToWorker =
   /** `programs`: its own and then its libraries, each `opened` unless the worker has it. */
@@ -46,6 +54,12 @@ type ToWorker =
   | { readonly t: 'end' }
   /** Functions of a program to emit, while it has no process. */
   | { readonly t: 'emit'; readonly work: PausingWork }
+  /** Emit a complete module variant from `prepared` data off-thread. */
+  | { readonly t: 'emitModule'; readonly id: number; readonly prepared: Uint8Array; readonly pages: boolean; readonly exactTrap: boolean; readonly importMemory: boolean }
+  /** Hash canonical CAS nodes off-thread, transferring buffers both ways (zero copy). */
+  | { readonly t: 'hashCas'; readonly id: number; readonly buffers: readonly Uint8Array[] }
+  /** Compress packed canonical CAS nodes off-thread, transferring buffers both ways. */
+  | { readonly t: 'compressCas'; readonly id: number; readonly packed: Uint8Array; readonly lengths: readonly number[]; readonly compression: CasCompression }
 
 /** The fuel a call cost. `turn`: the process waited there, and after `before` of it began a new turn. `leaves`: the call has stopped it, and its turn is over at the next place where it may stop. */
 export interface AwayCharge { readonly before: bigint; readonly turn: boolean; readonly after: bigint; readonly leaves: boolean }
@@ -122,6 +136,14 @@ export interface ProcessWorkers {
   take(start: AwayStart): AwayProcess | null
   /** Emits a large program's functions in all workers the device has room for and here, in the order of the works. Null when it has none, or a part is refused. */
   emit(works: readonly PausingWork[]): Promise<readonly PausingPart[] | null>
+  /** Emit a complete continuation module variant off-thread (Part B/C). Returns null when no worker is available. */
+  emitModule(prepared: Uint8Array, variant: { readonly pages: boolean; readonly exactTrap: boolean; readonly importMemory: boolean }): Promise<Uint8Array<ArrayBuffer> | null>
+  /** Hash canonical CAS node encodings off-thread with zero-copy buffer handoff. Returns null when no worker is available. */
+  hashCas(items: readonly Uint8Array[]): Promise<{ readonly hashes: readonly string[]; readonly buffers: readonly Uint8Array[] } | null>
+  /** Compress canonical CAS node encodings off-thread with transferable buffers. Returns null when no worker is available. */
+  compressCas(items: readonly Uint8Array[], compression: CasCompression): Promise<readonly Uint8Array[] | null>
+  /** A `CasOffload` adapter backed by this worker pool. */
+  casOffload(): CasOffload
   close(): void
 }
 
@@ -171,20 +193,81 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
   }
   /** Told of a worker that has nothing to do, instead of it resting. */
   let wanted: ((worker: HeldWorker) => void) | null = null
+  const utilityWaiters: ((worker: HeldWorker | null) => void)[] = []
+  let closed = false
+  let nextUtilityId = 1
   const rest = (worker: HeldWorker): void => {
     worker.serve = worker.fail = null
     if (wanted !== null) { wanted(worker); return }
+    const waiter = utilityWaiters.shift()
+    if (waiter !== undefined) { waiter(worker); return }
     worker.endpoint.setBusy?.(false)
     idle.push(worker)
     worker.idle = setTimeout(() => { drop(worker) }, idleMs)
     ;(worker.idle as { unref?: () => void }).unref?.()
+  }
+  /**
+   * A worker with nothing to do, or null: the caller then does its work itself. A busy one is never waited for, since its
+   * process may run for long, and what waits for this is often a step. `boot`: work of seconds waits for one that starts.
+   */
+  const acquireUtility = (boot: boolean): Promise<HeldWorker | null> => {
+    if (closed || room <= 0) return Promise.resolve(null)
+    const worker = idle.pop()
+    if (worker !== undefined) { clearTimeout(worker.idle); return Promise.resolve(worker) }
+    if (every.size < room) start()
+    if (!boot || starting === 0) return Promise.resolve(null)
+    return new Promise<HeldWorker | null>(resolve => { utilityWaiters.push(resolve) })
+  }
+  const runUtility = async <T extends FromWorker>(
+    build: (id: number) => { readonly message: ToWorker; readonly transfer?: readonly ArrayBuffer[] },
+    expectType: T['t'],
+    boot = false,
+  ): Promise<T | null> => {
+    const worker = await acquireUtility(boot)
+    if (worker === null) return null
+    const id = nextUtilityId++
+    const { message, transfer } = build(id)
+    worker.endpoint.setBusy?.(true)
+    return new Promise<T | null>(resolve => {
+      let settled = false
+      const finish = (value: T | null): void => {
+        if (settled) return
+        settled = true
+        resolve(value)
+      }
+      worker.fail = () => { finish(null) }
+      worker.serve = reply => {
+        if (reply.t === expectType && 'id' in reply && reply.id === id) {
+          rest(worker)
+          finish(reply as T)
+        } else if (reply.t === 'failed') {
+          drop(worker)
+          finish(null)
+        }
+      }
+      try { worker.endpoint.postMessage(message, transfer) } catch { drop(worker); finish(null) }
+    })
+  }
+  /** How many of the workers with nothing to do a batch is split over; one more is started for the next batch. */
+  const shardsFor = (items: number, bytes: number): number => {
+    if (items < 16 || bytes < 128 * 1024) return 1
+    if (every.size < Math.min(room, 4)) start()
+    return Math.max(1, Math.min(4, idle.length))
+  }
+  const sent = (id: number, items: readonly Uint8Array[]): { readonly message: ToWorker; readonly transfer: readonly ArrayBuffer[] } => {
+    const buffers = items.map(item => new Uint8Array(item))
+    return { message: { t: 'hashCas', id, buffers }, transfer: buffers.map(buffer => buffer.buffer) }
   }
   const start = (): void => {
     const worker: HeldWorker = { endpoint: spawn(), builds: new Set(), serve: null, fail: null, idle: undefined }
     const begun = (): void => { starting--; worker.serve = worker.fail = null }
     starting++
     worker.serve = () => { begun(); rest(worker) }
-    worker.fail = begun
+    worker.fail = () => {
+      begun()
+      // Those waiting for it do their work themselves
+      for (const waiter of utilityWaiters.splice(0)) waiter(null)
+    }
     every.add(worker)
     worker.endpoint.onError(error => {
       const { fail } = worker
@@ -193,7 +276,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
     })
     worker.endpoint.onMessage(raw => { worker.serve?.(raw as FromWorker) })
   }
-  return {
+  const workers: ProcessWorkers = {
     free() {
       if (idle.length > 0) return true
       if (starting === 0 && every.size < cap) start()
@@ -211,7 +294,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       worker.endpoint.setBusy?.(true)
       worker.fail = error => { failed = error; told() }
       worker.serve = message => {
-        if (message.t === 'ready' || message.t === 'emitted') return
+        if (message.t === 'ready' || message.t === 'emitted' || message.t === 'emittedModule' || message.t === 'hashedCas' || message.t === 'compressedCas') return
         if (message.t === 'free') { rest(worker); return }
         if (message.t === 'failed') { failed = new Error(message.message); drop(worker); told(); return }
         waits = message.t === 'call' || message.t === 'cut' && message.waits
@@ -294,8 +377,101 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       perfCount('wasi-proc-v3.program-emitted-elsewhere')
       return parts as PausingPart[]
     },
-    close() { for (const worker of [...every]) drop(worker) },
+    async emitModule(prepared, variant) {
+      if (closed || room <= 0) return null
+      const reply = await runUtility<Extract<FromWorker, { t: 'emittedModule' }>>(
+        id => ({ message: { t: 'emitModule', id, prepared, ...variant } }),
+        'emittedModule',
+        true,
+      )
+      if (reply === null || reply.bytes === null) return null
+      perfCount('wasi-proc-v3.module-emitted-elsewhere')
+      return reply.bytes
+    },
+    async hashCas(items) {
+      if (closed || room <= 0 || items.length === 0) return null
+      let total = 0
+      for (const item of items) total += item.byteLength
+      const shards = shardsFor(items.length, total)
+      if (shards <= 1) {
+        const reply = await runUtility<Extract<FromWorker, { t: 'hashedCas' }>>(
+          id => sent(id, items),
+          'hashedCas',
+        )
+        if (reply === null || reply.hashes.length !== items.length) return null
+        perfCount('cas.hash.offloaded', items.length)
+        return { hashes: reply.hashes, buffers: items }
+      }
+      const chunk = Math.ceil(items.length / shards)
+      const slices: Uint8Array[][] = []
+      for (let at = 0; at < items.length; at += chunk) slices.push(items.slice(at, at + chunk))
+      const parts = await Promise.all(slices.map(slice => runUtility<Extract<FromWorker, { t: 'hashedCas' }>>(
+        id => sent(id, slice),
+        'hashedCas',
+      )))
+      if (parts.some((reply, i) => reply === null || reply.hashes.length !== slices[i]!.length)) return null
+      perfCount('cas.hash.offloaded', items.length)
+      return { hashes: parts.flatMap(reply => reply!.hashes), buffers: items }
+    },
+    async compressCas(items, compression) {
+      if (closed || room <= 0 || items.length === 0) return null
+      let total = 0
+      for (const item of items) total += item.byteLength
+      const runSlice = async (slice: readonly Uint8Array[]): Promise<Uint8Array[] | null> => {
+        let bytes = 0
+        const lengths = new Array<number>(slice.length)
+        for (let i = 0; i < slice.length; i++) { lengths[i] = slice[i]!.byteLength; bytes += lengths[i]! }
+        const packed = new Uint8Array(bytes)
+        let at = 0
+        for (const item of slice) { packed.set(item, at); at += item.byteLength }
+        const reply = await runUtility<Extract<FromWorker, { t: 'compressedCas' }>>(
+          id => ({ message: { t: 'compressCas', id, packed, lengths, compression }, transfer: [packed.buffer] }),
+          'compressedCas',
+        )
+        if (reply === null || reply.lengths.length !== slice.length) return null
+        const out = new Array<Uint8Array>(slice.length)
+        let pos = 0
+        for (let i = 0; i < reply.lengths.length; i++) {
+          const len = reply.lengths[i]!
+          // Each its own: a store keeps what it is given, and a view would keep all of them
+          out[i] = reply.packed.slice(pos, pos + len)
+          pos += len
+        }
+        return out
+      }
+      const shards = shardsFor(items.length, total)
+      if (shards <= 1) {
+        const out = await runSlice(items)
+        if (out === null) return null
+        perfCount('cas.compress.offloaded', items.length)
+        return out
+      }
+      const chunk = Math.ceil(items.length / shards)
+      const slices: Uint8Array[][] = []
+      for (let at = 0; at < items.length; at += chunk) slices.push(items.slice(at, at + chunk))
+      const parts = await Promise.all(slices.map(runSlice))
+      if (parts.some(p => p === null)) return null
+      perfCount('cas.compress.offloaded', items.length)
+      return parts.flat() as Uint8Array[]
+    },
+    casOffload() {
+      return {
+        hashNodes: items => workers.hashCas(items),
+        compressNodes: (items, compression) => workers.compressCas(items, compression),
+      }
+    },
+    close() {
+      closed = true
+      while (utilityWaiters.length > 0) utilityWaiters.shift()!(null)
+      for (const worker of [...every]) {
+        // What still waits for its answer is told there is none
+        const { fail } = worker
+        drop(worker)
+        fail?.(new Error('PROCESS_WORKERS_CLOSED'))
+      }
+    },
   }
+  return workers
 }
 
 // ---- the worker's side
@@ -405,6 +581,53 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
         if (!(error instanceof WasmModuleRejectedError)) { post({ t: 'failed', message: error instanceof Error ? error.message : String(error) }); return }
       }
       post({ t: 'emitted', part }, part === null ? [] : [part.code.buffer as ArrayBuffer, part.marks.buffer as ArrayBuffer])
+      return
+    }
+    if (message.t === 'emitModule') {
+      let bytes: Uint8Array<ArrayBuffer> | null
+      try {
+        const steps = openPausing(message.prepared, message.pages ? 'checked' : undefined, message.exactTrap, message.importMemory).emit()
+        for (;;) {
+          const step = steps.next()
+          if (step.done === true) { bytes = step.value; break }
+        }
+      } catch {
+        bytes = null
+      }
+      post({ t: 'emittedModule', id: message.id, bytes }, bytes === null ? [] : [bytes.buffer])
+      return
+    }
+    if (message.t === 'hashCas') {
+      const hashes = message.buffers.map(buf => bytesToHex(hashDomainSync('cas', buf)))
+      const seen = new Set<ArrayBuffer>(), transfer: ArrayBuffer[] = []
+      for (const buf of message.buffers) {
+        if (buf.buffer instanceof ArrayBuffer && buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength && !seen.has(buf.buffer)) {
+          seen.add(buf.buffer)
+          transfer.push(buf.buffer)
+        }
+      }
+      post({ t: 'hashedCas', id: message.id, hashes, buffers: message.buffers }, transfer)
+      return
+    }
+    if (message.t === 'compressCas') {
+      const results = new Array<Uint8Array>(message.lengths.length)
+      let at = 0, total = 0
+      for (let i = 0; i < message.lengths.length; i++) {
+        const len = message.lengths[i]!, slice = message.packed.subarray(at, at + len)
+        at += len
+        const encoded = encodeCasBody(slice, message.compression)
+        results[i] = encoded
+        total += encoded.byteLength
+      }
+      const packed = new Uint8Array(total), lengths = new Array<number>(results.length)
+      let pos = 0
+      for (let i = 0; i < results.length; i++) {
+        const buf = results[i]!
+        packed.set(buf, pos)
+        lengths[i] = buf.byteLength
+        pos += buf.byteLength
+      }
+      post({ t: 'compressedCas', id: message.id, packed, lengths }, [packed.buffer])
       return
     }
     if (message.t !== 'start') { const h = hear; hear = null; h?.(message); return }

@@ -135,6 +135,15 @@ export const JOB_READ_PROXIES: { readonly [K in 'topicQuery' | 'programBuild' | 
         const reply = await reads.load({ kind: 'programBuild', payload: { key, programRef, format } })
         if ('error' in reply) throw fromWireError(reply.error)
       },
+      own: async (key: string) => {
+        const reply = await reads.load({ kind: 'programBuild', payload: { key, own: true } })
+        if ('error' in reply) throw fromWireError(reply.error)
+        return typeof reply.value === 'string' ? reply.value : undefined
+      },
+      keep: async (key: string, programRef: string) => {
+        const reply = await reads.load({ kind: 'programBuild', payload: { key, programRef } })
+        if ('error' in reply) throw fromWireError(reply.error)
+      },
     },
   }),
   missing: (reads: HostReads): Partial<DerivationJobEnv> => ({
@@ -163,7 +172,7 @@ class SessionBackedStore implements BytesStore {
   constructor(fetch: (keys: readonly string[]) => Promise<readonly (Uint8Array | null)[]>) { this.#fetch = fetch }
   async get(key: string): Promise<Uint8Array | null> { return (await this.getMany([key]))[0] ?? null }
   async getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> {
-    const own = keys.map(key => this.#wrote !== null && this.#wrote.by === this.durable ? this.#wrote.bytes.get(key) ?? null : null)
+    const own = keys.map(key => this.#wrote !== null && this.#wrote.by === this.durable ? this.#wrote.bytes.get(key)?.slice() ?? null : null)
     const asked = keys.filter((_, i) => own[i] === null)
     const got = asked.length === 0 ? [] : await this.#fetch(asked)
     let next = 0
@@ -268,6 +277,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       post({ t: 'get', rid, id: current, keys })
     }))
     cas = new WorkerCas(store, options.cacheBytes ?? (detectEnvironment().mobile === true ? 24 * 1024 * 1024 : DEFAULT_CAS_CACHE_BYTES))
+    if (options.processWorkers !== undefined) cas.setOffload(options.processWorkers.casOffload())
     cas.markPartial()
     stores.set(cid, cas)
     while (stores.size > MAX_CAS) stores.delete(stores.keys().next().value!)
@@ -545,14 +555,14 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
  * worker protocol served on the calling thread, so a host without threads runs the same code path
  * (messages, host reads, proxies, errors) with the session's own sandbox options and CAS.
  */
-export function inProcessReducerEndpoint(): ReducerWorkerEndpoint {
+export function inProcessReducerEndpoint(processWorkers?: ProcessWorkers): ReducerWorkerEndpoint {
   let toHost: ((message: unknown) => void) | undefined
   let toWorker: ((message: unknown) => void) | undefined
   let closed = false
   serveReducerWorker({
     postMessage: message => { queueMicrotask(() => { if (!closed) toHost?.(message) }) },
     onMessage: listener => { toWorker = listener },
-  }, { loopback: true })
+  }, { loopback: true, ...(processWorkers === undefined ? {} : { processWorkers }) })
   return {
     postMessage: message => { queueMicrotask(() => { if (!closed) toWorker?.(message) }) },
     onMessage: listener => { toHost = listener },

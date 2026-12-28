@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads'
-import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore, type BytesStoreCondition, type BytesStoreEntry, type BytesStoreMutation, type BytesStoreWriteOptions } from './bytes-store.js'
+import type { BytesStore, BytesStoreCondition, BytesStoreEntry, BytesStoreMutation, BytesStoreWriteOptions } from './bytes-store.js'
 import { nativeWorkerSource } from './native-worker.js'
 
 export interface NativeBytesStoreOptions {
@@ -77,6 +77,7 @@ let pool: NativeStorePool | undefined
  * Await open() for acquisition and close() for release; each store keeps its own file and exclusive lock.
  */
 export class NativeBytesStore implements BytesStore {
+  readonly conditionalBatchLimit = 2048
   readonly #pool: NativeStorePool
   readonly #handle: number
   readonly #ready: Promise<void>
@@ -131,8 +132,7 @@ export class NativeBytesStore implements BytesStore {
   }
   put(key: string, value: Uint8Array): Promise<void> {
     if (!(value instanceof Uint8Array) || value.length > this.#maxValueBytes) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
-    const copy = Uint8Array.from(value)
-    return this.#enqueue(() => this.#request('put', { key, value: copy }))
+    return this.#enqueue(() => this.#request('put', { key, value }))
   }
   compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array, options?: BytesStoreWriteOptions): Promise<boolean> {
     if (!(next instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
@@ -141,13 +141,13 @@ export class NativeBytesStore implements BytesStore {
   conditionalBatch(condition: BytesStoreCondition | null, changes: readonly BytesStoreMutation[], _options?: BytesStoreWriteOptions): Promise<boolean> {
     const expected = condition?.expected ?? null
     if (expected !== null && !(expected instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_COMPARE_INVALID'))
-    if (condition !== null && changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
-    const check = condition && { key: condition.key, expected: expected === null ? null : Uint8Array.from(expected) }
+    if (condition !== null && changes.length > this.conditionalBatchLimit) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
+    const check = condition && { key: condition.key, expected }
     const captured: BytesStoreMutation[] = [], seen = new Set<string>()
     for (const { key, value } of changes) {
       if (seen.has(key)) return Promise.reject(new Error('BYTES_STORE_DUPLICATE_KEY'))
       if (value !== null && (!(value instanceof Uint8Array) || value.length > this.#maxValueBytes)) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
-      seen.add(key); captured.push({ key, value: value === null ? null : Uint8Array.from(value) })
+      seen.add(key); captured.push({ key, value })
     }
     // The worker's FULL synchronous transaction also satisfies relaxed writes.
     return this.#enqueue(() => this.#request('conditionalBatch', { condition: check, changes: captured }))
@@ -158,7 +158,7 @@ export class NativeBytesStore implements BytesStore {
     const captured: BytesStoreEntry[] = []
     for (const entry of entries) {
       if (!(entry.value instanceof Uint8Array) || entry.value.length > this.#maxValueBytes) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
-      captured.push({ key: entry.key, value: Uint8Array.from(entry.value) })
+      captured.push({ key: entry.key, value: entry.value })
     }
     return this.#enqueue(() => this.#request('putMany', { entries: captured }))
   }
@@ -235,7 +235,7 @@ export class NativeBytesStore implements BytesStore {
   }
   putAllIfEmpty(entries: readonly BytesStoreEntry[]): Promise<boolean> {
     if (entries.some(entry => !(entry.value instanceof Uint8Array) || entry.value.length > this.#maxValueBytes)) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
-    const captured = entries.map(entry => ({ key: entry.key, value: Uint8Array.from(entry.value) }))
+    const captured = entries.map(entry => ({ key: entry.key, value: entry.value }))
     return this.putStreamIfEmpty((async function* () { yield* captured })())
   }
   putStreamIfEmpty(entries: AsyncIterable<BytesStoreEntry>): Promise<boolean> {

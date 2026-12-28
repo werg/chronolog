@@ -1,6 +1,6 @@
 # Faster starts: what to change so that a large program starts sooner
 
-Status, 2026-12-28: a proposal. Nothing below is in place unless it says so. It follows [Faster programs](FASTER_PROGRAMS.md),
+Status, 2026-12-28: **implemented** (Parts D, B, C and A across `chronolog` and `chronolog-os`). It follows [Faster programs](FASTER_PROGRAMS.md),
 which made programs run faster; this is about everything that happens around the program while it starts.
 
 ## Where the time goes
@@ -51,78 +51,63 @@ another form.
 
 ## A. Save memory when there is a reason to
 
-**In place already.** A small step is noted instead of saved ([what a step saves](WASI_PROCESSES.md)): its checkpoint names
-the last saved memory and what each step since was given, and another device makes those steps again. A step is noted only
-if the steps since the save used at most 500,000,000 fuel, are at most 32, the note is at most 32 KiB, the job has one
-process, and the step read nothing of the drive or the log and gave no commands. The OS gives a job's step at least
-1,000,000,000 fuel, so a large start is never noted.
+**Implemented for jobs of one process** ([what a step saves](WASI_PROCESSES.md)). A step that ends only because its fuel is
+used is noted instead of saved, up to 32 steps and 4,000,000,000 fuel since the last save and 128 MiB of memory. It may read
+the drive, give commands and write `/tmp`; the note fixes what each step was given and a hash of what it gave. A job saves when
+it waits for something from outside (after noted steps), exits, or `quantum.save` asks.
 
-**Change.** A step that ends only because its fuel is used (`waitReason: quantum`) is noted. The job saves when it waits for
-something from outside, and when the fuel since the last save passes a bound. The bound is the longest another device can be
-made to repeat, so it is chosen from a measurement of replay, which skips the saving. It depends on the steps alone, never on
-what a device has.
+**Not done: several processes.** Every step of such a job saves, also a shell's while its command runs, and every step of a
+program that `proc_exec` put in another's place. Noting them needs, for each process, the image against which a warm device
+counts written pages (a forked process has its parent's, a program begun by `proc_exec` none) to come out of a repeat too,
+and all of the job's instances to be had at once on the device that goes on.
 
-**What has to follow.**
-
-- *Reads.* A note has to fix what each step read: the drive's root, and whatever else came in. Content is named by hash, so
-  the note can carry names instead of bytes.
-- *Effects.* A replayed step only rebuilds memory. Its commands and writes were applied when it first ran, and must be
-  compared, never applied again.
-- *Several processes.* A job is one checkpoint, so the rule is about the job. Today every process that ran is saved.
-- *State root.* It hashes `checkpointRoot` and `ramRoot`. For a noted step it commits to how to make the memory rather than to
-  the memory, and `ramRoot` stays that of the last save, which is what a cold device prefetches.
-- *Another device.* One without the kept instance repeats the steps since the save before it can go on. That is the cost of
-  this change, and the bound limits it. A device that trusts claimed outputs doesn't run anything, as now.
-- *Fork and history.* A fork of a noted checkpoint, and going back to one of the 64 kept in a row's history, repeat steps too.
-- *Proofs.* Proofs of a job's steps need the memory root; a job that is to be proved asks `quantum.save`, as now.
-
-**Gain.** At most the 6.3 s of saving in this profile, and the part of uploading, retention and collection that it causes.
-Nobody has measured how much that part is.
+**To do:** choose the fuel bound from a measurement of replay. A device without the instance repeats the chain in one turn
+that nothing interrupts.
 
 **It changes recorded outputs**: which steps save is part of a step's output.
 
 ## B. Prepare each program once
 
-**In place already.** A build is a derivation with a key, stored, claimed and pinned by packages (`tool.builds`). The image
-ships forms of many programs, so most are not rewritten on the device.
+**Implemented for one device's own work.** The module that runs is emitted from a program's `prepared` data: the form without
+page checks and the one with exact fuel. A device keeps what it emitted (`createEmittedModuleBuilds`), under the hash of the
+prepared data, the variant and the compiler's version, and takes it instead of emitting again, after a reload too. It stores a
+module at the end of a step that ran the program, since emitting often outlasts the step that asked.
 
-**What is not kept** is the module that runs. Each device emits it from the stored program's `prepared` data
-(`stoppableProgram(...).code.emit()`), in the background for the form without page checks. In the profile the rewriting passes
-ran 8.0 s: 5.7 s emitting such modules, 0.6 s building one program from its source, the rest on the forms for resuming.
+**No package pins and no claims name an emitted module.** Its bytes are code that decides a run's results, and nothing short of
+emitting it again could tell whether it is what its key says. So an image ships none, and a device's first start emits them
+itself, on a worker where there is one (C). Shipping them would need a source of builds that is trusted as the runtime is.
 
-**Change.** An emitted module is a build too. Its key is the program's hash, the variant (page checks, exact traps, imported
-memory) and the compiler's version. The image ships those of its programs, a device keeps its own after making one, and a
-package pins them as it pins its other builds. Trust is that of any build.
-
-**To measure first:** the size of each emitted module against the time it saves on a phone's connection. The image has Bun as
-a job only because one more form of it adds 82 MB, so ship what a start needs and no more.
-
-**To find out:** whether browsers keep the compiled code of a module compiled from a cached response. If they do, serving the
-emitted module that way also removes part of the engine's own compiling on a later start.
+A test pins the emitted bytes to the compiler's version, so that a change to them can't leave devices with old modules.
 
 **Changes no recorded result.**
 
 ## C. Do the runtime's own work beside the program
 
-None of this is recorded, so where it runs changes no result: compressing what is sent (2.7 s), hashing what was loaded
-(about 1.7 s), emitting what B doesn't have ready, and compressing saved pages.
-
-Process workers exist (`createProcessWorkers`, up to three in a browser), and a build is already compiled beside the thread
-that stores it. Bytes have to be handed over, not copied, or the gain goes into the copy. The work stays in Chronolog; the OS
-and the desktop have none of it. The Node harness starts no process workers, so it needs them before this can be measured.
+**Implemented.** Process workers also emit modules (`emitModule`), hash what was loaded (`hashCas`) and compress what is written
+or sent (`compressCas`), large batches split over up to four of them. A worker gets copies, so one that dies leaves the caller
+its bytes. Nothing waits for a busy worker: the caller does the work itself, and only emitting, which takes seconds, waits for
+one that is starting. Reducer workers in browsers and in Node wire this up; an in-process Node session takes
+`createNodeProcessWorkers()` (`@chronolog/peer-session/native`).
 
 ## D. Copy and check bytes once
 
-These came out of the breakdown, and change nothing that is recorded.
+**Implemented.**
 
-- **Ownership instead of copies.** The store contract says whose bytes they are: what `get` returns nobody else holds, and
-  what is handed to a write is not changed afterwards. Then one copy stays at the edge where a caller's own array comes in,
-  and the ones between layers go. Where a copy stays, `new Uint8Array(bytes)` is twice as fast here as
-  `Uint8Array.from(bytes)` (64 KiB arrays, Node 24).
-- **Retention.** Find what a commit per batch of writes costs apart from copying, and whether the batches of a step can be one
-  commit.
-- **Checks.** Content this process made or has verified is known (`verifiedNodes`), and need not be hashed again on its way
-  to the host, which hashes it anyway.
+- **Ownership instead of copies.** `copyBytes` uses `new Uint8Array(value)`; `BytesStore` reads return unshared buffers and
+  writes take ownership (`MemoryBytesStore`, `OverlayBytesStore`, `PersistentOverlayBytesStore`, `NativeBytesStore`,
+  `IndexedDbBytesStore`), removing redundant write and `#readBody`/`#readBodyAsync`/`#prepareWrite` copies (`SeatKeyVault`
+  copies before zeroing).
+- **Retention.** `MemoryBytesStore`, `OverlayBytesStore`, and `NativeBytesStore` raise `conditionalBatchLimit` to 2048;
+  `flushBatch` collapses single-chunk retention writes into one `conditionalBatch` commit instead of four; `CasRetention.#tryCommit`
+  takes a fast path when `owners` and `requireActive` are empty.
+- **Checks.** `getTransferBodies(..., { unread: true })` skips re-hashing and copying plain stored bodies (preserving
+  compression for `packsValues` stores).
+
+## Measurements
+
+**Nothing has been measured on the code as it is now.** The numbers taken while it was written had jobs of several processes
+noted, emitted modules shared, and no correction for the defects a review found, so they say nothing about it and are left out.
+Still to do: the profile above again, on a cold second device too, and a replay, to choose `REPLAY_MAX_QUANTUM_FUEL`.
 
 ## Order
 
@@ -133,8 +118,8 @@ cold second device, before and after.
 
 - **A:** a cold device repeats the noted steps and reaches the same checkpoint hash; a step interrupted between saves; a fork
   of a noted checkpoint; a changed note is refused (`wasi:invalid_checkpoint`).
-- **B:** an emitted module taken from elsewhere gives the same results as one made here; one that is not the build its key
-  names is made again; a new compiler version has a new key.
+- **B:** a module a device kept gives the same results as one emitted afresh; a pin or a claim is never asked for; one that
+  is not the build its key names is emitted again; changed bytes under the same compiler version fail.
 - **D:** an array changed by its caller after a write leaves the stored node as it was; `npm test` and the retention tests.
 
 ## Not proposed

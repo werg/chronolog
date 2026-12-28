@@ -74,6 +74,8 @@ const HEADER_BYTES = 8
 export const CAS_COMPRESSION_MIN_BYTES = 512
 /** Bodies of this plain length or more deflate and inflate on Node's thread pool where the caller can wait: several at a time, beside the event loop. */
 const POOLED_MIN_BYTES = 32 * 1024
+/** Plain length at or above which `encodeCasBodyAsync` already runs on Node's native thread pool (`Infinity` in browsers/Workers). */
+export const NATIVE_POOLED_DEFLATE_MIN_BYTES = nativeZlib?.deflateRaw !== undefined ? POOLED_MIN_BYTES : Infinity
 /** Hard ceiling on a compressed body's declared plain length, whatever the caller allows. */
 export const CAS_COMPRESSED_MAX_PLAIN_BYTES = 256 * 1024 * 1024
 /**

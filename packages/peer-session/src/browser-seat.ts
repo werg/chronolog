@@ -668,7 +668,7 @@ export class SeatKeyVault {
         : crypto.getRandomValues(new Uint8Array(SEAT_SEED_BYTES))
       if (generated.byteLength !== SEAT_SEED_BYTES) throw new Error('SEAT_KEY_SEED_LENGTH_INVALID')
       seed = copyBytes(generated)
-      await options.store.put(key, seed, { durability: 'strict' })
+      await options.store.put(key, copyBytes(seed), { durability: 'strict' })
       createdFresh = true
     }
     const publicKeyBytes = mldsa65PublicKeyFromSeedSync(seed)

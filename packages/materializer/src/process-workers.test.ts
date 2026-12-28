@@ -333,4 +333,58 @@ describe('processes in workers', () => {
     expect(changedIn(sent, memory).map(([at, bytes]) => [at, bytes.length])).toEqual([[5500, 500]])
     expect(touchedBy('chronolog_proc', 'cas_put', [0, 0], memory).map(([at, bytes]) => [at, bytes.length])).toEqual([[0, 65_536]])
   })
+
+  it('offloads module emission, CAS hashing, and CAS compression onto workers with identical results (Part C)', async () => {
+    const w = threads()
+    open.push(w)
+    // 1) Off-thread module emission matches local emitWasmContinuationModule bit-for-bit
+    const wasm = assemble(`(module (memory (export "memory") 1 4) (func (export "run") (param i32) (result i32) (i32.add (local.get 0) (i32.const 1))))`)
+    const prog = compileWasmContinuationSync(wasm, { maxMemoryBytes: 4 * 65_536, polls: 'io+fuel', residency: true })
+    const { emitWasmContinuationModule } = await import('./wasm-continuation-prototype.js')
+    const variant = { pages: false, exactTrap: false, importMemory: true }
+    resetPerfCounters()
+    const offloadedModule = await w.emitModule(prog.prepared, variant)
+    expect(offloadedModule).toEqual(emitWasmContinuationModule(prog, variant))
+    expect(perfCounters()['wasi-proc-v3.module-emitted-elsewhere']).toBe(1)
+
+    // 2) Off-thread CAS hashing and compression through ContentAddressedStore.setOffload
+    const { ContentAddressedStore, MemoryBytesStore, encodeCasNode, hashCasNode } = await import('@chronolog/records')
+    const store = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store, offload: w.casOffload() })
+    const pages = Array.from({ length: 40 }, (_, i) => {
+      const p = new Uint8Array(4096)
+      for (let j = 0; j < p.length; j++) p[j] = (i + (j >> 4)) & 0xff
+      return p
+    })
+    resetPerfCounters()
+    const batch = writer.beginBatch()
+    const hashes = pages.map(p => writer.putSync(p, [], 'public'))
+    await writer.flushBatch(batch)
+    expect(perfCounters()['cas.compress.offloaded']).toBe(40)
+
+    // Read cold through a second CAS with offload enabled: verifiedNodes already knows those 16 pages
+    const reader = new ContentAddressedStore({ store, offload: w.casOffload() })
+    resetPerfCounters()
+    const loaded = await reader.getMany(hashes, 'public')
+    expect(loaded.map(n => n?.bytes)).toEqual(pages)
+    expect(perfCounters()['cas.hash.offloaded'] ?? 0).toBe(0)
+    // Nodes larger than MAX_VERIFIED_NODE_BYTES (128 KiB) aren't memoized in verifiedNodes, so getMany offloads their hashing!
+    const largeNodes = Array.from({ length: 2 }, (_, i) => {
+      const p = new Uint8Array(140 * 1024).fill(i + 1)
+      return p
+    })
+    const largeHashes = await Promise.all(largeNodes.map(p => writer.put(p, [], 'public')))
+    const coldReader = new ContentAddressedStore({ store, offload: w.casOffload() })
+    resetPerfCounters()
+    const loadedLarge = await coldReader.getMany(largeHashes, 'public')
+    expect(loadedLarge.map(n => n?.bytes)).toEqual(largeNodes)
+    expect(perfCounters()['cas.hash.offloaded']).toBe(2)
+    // Explicitly test hashCas directly with fresh buffers
+    const fresh = pages.map((p, i) => encodeCasNode(new Uint8Array(p.map(b => b ^ (i + 77)))))
+    const expected = fresh.map(b => hashCasNode(b))
+    resetPerfCounters()
+    const hashed = await w.hashCas(fresh)
+    expect(hashed?.hashes).toEqual(expected)
+    expect(perfCounters()['cas.hash.offloaded']).toBe(40)
+  })
 })

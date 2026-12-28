@@ -12,30 +12,47 @@ export const WASM_REPLAY_CHECKPOINT_FORMAT = 'chronolog-wasm-replay-checkpoint/v
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
-/** The most a device repeats to go on from one: fuel that all its steps used, and their number. */
-export const REPLAY_MAX_FUEL = 500_000_000, REPLAY_MAX_STEPS = 32
-const LIMITS = { maxBytes: 32 * 1024, maxNodes: 4096, maxDepth: 24 }
+/**
+ * The most a device repeats to go on from one: fuel for small waiting steps, fuel for quantum chains, and max steps.
+ * A device without the instance repeats a chain in one turn that nothing interrupts: the quantum bound is four OS
+ * slices, a guess that is to be chosen from a measurement of replay.
+ */
+export const REPLAY_MAX_FUEL = 500_000_000, REPLAY_MAX_QUANTUM_FUEL = 4_000_000_000, REPLAY_MAX_STEPS = 32
+/**
+ * The most linear memory with which a step is noted. Below the least a device keeps of its programs
+ * (`keptProgramBytes`: 160 MiB), so each can keep the instance. A protocol limit, never read from the device:
+ * what a step saves is part of its output.
+ */
+export const REPLAY_MAX_MEMORY_BYTES = 128 * 1024 * 1024
+const LIMITS = { maxBytes: 64 * 1024, maxNodes: 8192, maxDepth: 24 }
+const HEX64 = /^[0-9a-f]{64}$/u
 
 type Fields = Readonly<Record<string, JsonValue>>
 
-/** What a step was given, all but its checkpoint, and the fuel it used. */
+/** What a step was given, all but its checkpoint, the fuel it used, and optional hash of its staged effects. */
 export interface ReplayStep {
   readonly descriptor: Fields
   readonly quantum: Fields
   /** Its clock, operation and context (`inputs` of the run beside `quantum`). */
   readonly rest: Fields
   readonly used: number
+  /** SHA-256 of canonical JSON `{ commands, writes }` when the step produced drive commands or topic writes. */
+  readonly effectsHash?: string
+  /** Sorted unique CAS hashes of blobs referenced by staged commands or writes, linked from the note node. */
+  readonly effectRefs?: readonly string[]
+  /** True when the step ended with `waitReason: 'quantum'` (may repeat up to `REPLAY_MAX_QUANTUM_FUEL`). */
+  readonly quantumStep?: boolean
 }
 
 export interface ReplayCheckpoint {
-  /** The saved checkpoint the first step began from. */
-  readonly base: string
+  /** The saved checkpoint the first step began from, or null when step 0 started fresh (no prior checkpoint). */
+  readonly base: string | null
   readonly steps: readonly ReplayStep[]
 }
 
 const PARTS = ['descriptor', 'quantum', 'rest'] as const
 /** A step as it is stored: of each part the fields that differ from the step before, and the names of those it lacks. */
-type StoredStep = { readonly used: number } & { readonly [K in typeof PARTS[number]]?: { readonly set?: Fields; readonly gone?: readonly string[] } }
+type StoredStep = { readonly used: number; readonly effects?: string; readonly effectRefs?: readonly string[]; readonly q?: true } & { readonly [K in typeof PARTS[number]]?: { readonly set?: Fields; readonly gone?: readonly string[] } }
 
 const NOTHING: Omit<ReplayStep, 'used'> = { descriptor: {}, quantum: {}, rest: {} }
 const isFields = (value: unknown): value is Fields => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -64,15 +81,51 @@ export interface ReplayNote extends ReplayCheckpoint {
   readonly size: JsonSize
 }
 
-/** The checkpoint `base` with no step after it, which is stored as itself. */
-export const replayNote = (base: string): ReplayNote => ({ base, steps: [], fuel: 0, rows: '', size: { bytes: 0, nodes: 0, depth: 0 } })
+/** The checkpoint `base` (or fresh start `null`) with no step after it, which is stored as itself. */
+export const replayNote = (base: string | null): ReplayNote => ({ base, steps: [], fuel: 0, rows: '', size: { bytes: 0, nodes: 0, depth: 0 } })
+
+/** Collect all CAS hashes referenced by `value` (drive roots, delivery blobs, etc.). */
+function collectCasRefs(value: JsonValue | undefined, out: Set<string>): void {
+  if (typeof value === 'string') {
+    if (CAS_REF_RE.test(value)) out.add(value.slice(-64))
+  } else if (Array.isArray(value)) {
+    for (const item of value as readonly JsonValue[]) collectCasRefs(item, out)
+  } else if (value !== null && typeof value === 'object') {
+    for (const v of Object.values(value)) collectCasRefs(v, out)
+  }
+}
+
+/**
+ * The sorted unique CAS links a replay checkpoint node must carry: its `base` (when non-null),
+ * plus any CAS refs in each step's `rest.context` (e.g. drive `treeRoot`) and `quantum.deliveries`.
+ * Package refs in `descriptor.packages` are intentionally NOT linked (they remain lazy, as in descriptors).
+ */
+export function replayLinks(note: ReplayCheckpoint): string[] {
+  const links = new Set<string>()
+  if (note.base !== null && CAS_REF_RE.test(note.base)) links.add(note.base.slice(-64))
+  for (const step of note.steps) {
+    if (step.rest.context !== undefined) collectCasRefs(step.rest.context, links)
+    if (step.quantum.deliveries !== undefined) collectCasRefs(step.quantum.deliveries, links)
+    if (step.effectRefs !== undefined) for (const hash of step.effectRefs) if (HEX64.test(hash)) links.add(hash)
+  }
+  return [...links].sort()
+}
 
 /** `note` after one more step; undefined where that is more than one may hold. The step can change afterwards. */
-export function addReplayStep(note: ReplayNote, step: ReplayStep): ReplayNote | undefined {
+export function addReplayStep(note: ReplayNote, step: ReplayStep, maxFuel: number = REPLAY_MAX_QUANTUM_FUEL): ReplayNote | undefined {
   const fuel = note.fuel + step.used, before = note.steps.at(-1) ?? NOTHING
-  if (note.steps.length >= REPLAY_MAX_STEPS || fuel > REPLAY_MAX_FUEL) return undefined
+  if (note.steps.length >= REPLAY_MAX_STEPS || fuel > maxFuel) return undefined
+  if (step.effectsHash !== undefined && !HEX64.test(step.effectsHash)) return undefined
+  const effectRefs = step.effectRefs === undefined || step.effectRefs.length === 0 ? undefined : [...new Set(step.effectRefs)].sort()
+  if (effectRefs !== undefined && !effectRefs.every(hash => HEX64.test(hash))) return undefined
   try {
-    const row: Record<string, JsonValue> = { used: step.used }, now: Record<string, Fields> = {}
+    const row: Record<string, JsonValue> = {
+      used: step.used,
+      ...(step.effectsHash === undefined ? {} : { effects: step.effectsHash }),
+      ...(effectRefs === undefined ? {} : { effectRefs }),
+      ...(step.quantumStep === true ? { q: true } : {}),
+    }
+    const now: Record<string, Fields> = {}
     for (const part of PARTS) {
       const changed = change(before[part], step[part])
       now[part] = changed.now
@@ -81,7 +134,14 @@ export function addReplayStep(note: ReplayNote, step: ReplayStep): ReplayNote | 
     const added = jsonSize(row), first = note.steps.length === 0, size = {
       bytes: note.size.bytes + added.bytes + (first ? 0 : 1), nodes: note.size.nodes + added.nodes, depth: Math.max(note.size.depth, added.depth),
     }
-    const made = { base: note.base, steps: [...note.steps, { ...now, used: step.used } as unknown as ReplayStep], fuel, size }
+    const storedStep: ReplayStep = {
+      ...(now as unknown as Pick<ReplayStep, 'descriptor' | 'quantum' | 'rest'>),
+      used: step.used,
+      ...(step.effectsHash === undefined ? {} : { effectsHash: step.effectsHash }),
+      ...(effectRefs === undefined ? {} : { effectRefs }),
+      ...(step.quantumStep === true ? { quantumStep: true } : {}),
+    }
+    const made = { base: note.base, steps: [...note.steps, storedStep], fuel, size }
     // The list of rows is a value of its own, and they lie two deep
     const whole = { bytes: allButRows(note.base).length + size.bytes, nodes: size.nodes + 4, depth: size.depth + 2 }
     return withinJson(whole, LIMITS) ? { ...made, rows: `${note.rows}${first ? '' : ','}${canonicalJson(row, LIMITS)}` } : undefined
@@ -92,9 +152,9 @@ export function addReplayStep(note: ReplayNote, step: ReplayStep): ReplayNote | 
 }
 
 /** All of its text but the rows. */
-const allButRows = (base: string): string => canonicalJson({ format: WASM_REPLAY_CHECKPOINT_FORMAT, base, steps: [] })
+const allButRows = (base: string | null): string => canonicalJson({ format: WASM_REPLAY_CHECKPOINT_FORMAT, base, steps: [] })
 
-/** The bytes of the node of `note`, which links its base alone. */
+/** The bytes of the node of `note`. */
 export const replayBytes = ({ base, rows }: ReplayNote): Uint8Array => utf8(`${allButRows(base).slice(0, -2)}${rows}]}`)
 
 /** The bytes of a checkpoint's node; undefined where they are more than one may hold. */
@@ -109,12 +169,21 @@ export function readReplayCheckpoint(node: { readonly bytes: Uint8Array; readonl
   let parsed: { readonly format?: unknown; readonly base?: unknown; readonly steps?: unknown }
   try { parsed = JSON.parse(decodeUtf8(node.bytes)) as typeof parsed } catch { return null }
   if (!isFields(parsed) || parsed.format !== WASM_REPLAY_CHECKPOINT_FORMAT) return null
-  if (typeof parsed.base !== 'string' || !CAS_REF_RE.test(parsed.base) || node.links.length !== 1 || node.links[0] !== parsed.base.slice(-64) ||
+  if ((parsed.base !== null && (typeof parsed.base !== 'string' || !CAS_REF_RE.test(parsed.base))) ||
       !Array.isArray(parsed.steps) || parsed.steps.length === 0 || parsed.steps.length > REPLAY_MAX_STEPS) return undefined
   let note = replayNote(parsed.base)
   for (const row of parsed.steps as Partial<StoredStep>[]) {
     if (!isFields(row) || !Number.isSafeInteger(row.used) || (row.used as number) < 0) return undefined
-    const step: Record<string, unknown> = { used: row.used }, before = note.steps.at(-1) ?? NOTHING
+    if (row.effects !== undefined && (typeof row.effects !== 'string' || !HEX64.test(row.effects))) return undefined
+    if (row.effectRefs !== undefined && (!Array.isArray(row.effectRefs) || row.effectRefs.length === 0 || !row.effectRefs.every((h, i, arr) => typeof h === 'string' && HEX64.test(h) && (i === 0 || arr[i - 1]! < h)))) return undefined
+    if (row.q !== undefined && row.q !== true) return undefined
+    const step: Record<string, unknown> = {
+      used: row.used,
+      ...(row.effects === undefined ? {} : { effectsHash: row.effects }),
+      ...(row.effectRefs === undefined ? {} : { effectRefs: row.effectRefs }),
+      ...(row.q === true ? { quantumStep: true } : {}),
+    }
+    const before = note.steps.at(-1) ?? NOTHING
     for (const part of PARTS) {
       const changed = row[part]
       if (changed !== undefined && !isFields(changed)) return undefined
@@ -122,10 +191,13 @@ export function readReplayCheckpoint(node: { readonly bytes: Uint8Array; readonl
       if (!isFields(set) || !Array.isArray(gone)) return undefined
       step[part] = Object.fromEntries(Object.entries({ ...before[part], ...set }).filter(([name]) => !gone.includes(name)))
     }
-    const next = addReplayStep(note, step as unknown as ReplayStep)
+    const maxFuel = row.q === true ? REPLAY_MAX_QUANTUM_FUEL : REPLAY_MAX_FUEL
+    const next = addReplayStep(note, step as unknown as ReplayStep, maxFuel)
     if (next === undefined) return undefined
     note = next
   }
+  const expectedLinks = replayLinks(note)
+  if (node.links.length !== expectedLinks.length || node.links.some((link, i) => link !== expectedLinks[i])) return undefined
   // One checkpoint has one encoding
   return equalBytes(replayBytes(note), node.bytes) ? note : undefined
 }
@@ -134,5 +206,6 @@ export function readReplayCheckpoint(node: { readonly bytes: Uint8Array; readonl
 export function replayBase(node: { readonly bytes: Uint8Array; readonly links: readonly string[] }): string | undefined {
   // These are JSON; other nodes may hold bytes that are no text
   if (node.bytes[0] !== 0x7b || node.bytes.byteLength > LIMITS.maxBytes) return undefined
-  return readReplayCheckpoint(node)?.base.slice(-64)
+  const base = readReplayCheckpoint(node)?.base
+  return base == null ? undefined : base.slice(-64)
 }
