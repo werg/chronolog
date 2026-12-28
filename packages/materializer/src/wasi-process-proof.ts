@@ -3,7 +3,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, putBlobDag, readBlobDag, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
 import { moduleKnownBy, type ModuleRoots, moduleRoots, type RunModule } from './module-roots.js'
-import { MAX_PROCESS_PROOF_BYTES, processProofVerifier, WASM_NATIVE_MAX_MODULE_BYTES } from './process-proof-verifier.js'
+import { batchLists, besideOfProof, MAX_PROCESS_PROOF_BYTES, processProofVerifier, WASM_NATIVE_MAX_MODULE_BYTES } from './process-proof-verifier.js'
 import { WASM_NATIVE_CHECKER_CAS_REF } from './wasm-native-checker-artifact.js'
 import { fitsWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, wasiRunCommand, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
@@ -129,7 +129,7 @@ export async function putWasiProcessProof(cas: ContentAddressedStore, { proof, r
 const MOST_RUN_MODULES = 510
 /** What a proof of a program that all may know is checked against: roots, or the program itself for one that is folded. Which it is stands behind the form's name (`With` in proofs/wasm-native/checker/src/wire.rs). */
 async function byModules(cas: ContentAddressedStore, proof: Uint8Array, modules: readonly RunModule[], roots: ModuleRoots | undefined, fuel: FuelMeter): Promise<{ readonly module: Uint8Array } | { readonly roots: Uint8Array }> {
-  const [first, ...others] = modules, beside = ({ 0: 1, 1: 2, 7: 4 } as const)[proof[15]!]
+  const [first, ...others] = modules, beside = besideOfProof(proof)
   // Only beside the system there are others
   if ((beside === undefined || beside === 1) && others.length > 0) throw new Error('WASI_PROCESS_PROOF_FORMAT')
   if (beside === undefined) return { module: await readProofBlob(cas, first!.module, WASM_NATIVE_MAX_MODULE_BYTES, fuel) }
@@ -147,20 +147,6 @@ function provedPrograms({ engine, image, modules = [] }: WasiProcessProof['proof
   if (program === undefined || !HEX64.test(image) || bytesToHex(program) !== image) throw new Error('WASI_PROCESS_IMAGE_MISMATCH')
   return { modules: [{ module: casRef(image) }, ...others as readonly RunModule[]] }
 }
-/** What stands in the list of a batch: how long each kind of entry is, by its first byte. */
-const BATCH_ENTRIES: Readonly<Record<number, number>> = { 1: 65, 2: 33, 3: 65 }
-/** Whether a batch's list says that the program known by `knownBy` had the run `run`. */
-function listed(list: Uint8Array, run: Uint8Array, knownBy: Uint8Array): boolean {
-  let at = 0, found = false
-  while (at < list.length) {
-    const length = BATCH_ENTRIES[list[at]!]
-    if (length === undefined || at + length > list.length) throw new Error('WASI_PROCESS_PROOF_FORMAT')
-    found ||= list[at] === 1 && equal(list.subarray(at + 1, at + 33), run) && equal(list.subarray(at + 33, at + 65), knownBy)
-    at += length
-  }
-  return found
-}
-
 export interface WasiProcessProofOptions {
   /** What the hidden programs are known by that this device takes proofs of: it checked the proof that each is of a module, or trusts whoever did. */
   readonly hiddenPrograms?: ReadonlySet<string>
@@ -212,7 +198,7 @@ export async function verifyWasiProcessProof(cas: ContentAddressedStore, certifi
   // What a run with other modules is known by in a list, the verifier doesn't say yet
   if ('modules' in by && by.modules.length > 1) throw new Error('WASI_PROCESS_PROOF_FORMAT')
   const list = await readProofBlob(cas, said.batchRef, MAX_BATCH_BYTES, fuel), knownBy = 'image' in by ? by.image : await moduleKnownBy(cas, by.modules[0]!.module, fuel)
-  if (!listed(list, run.run, knownBy)) throw new Error('WASI_PROCESS_BATCH_MISMATCH')
+  if (!batchLists(list, run.run, knownBy)) throw new Error('WASI_PROCESS_BATCH_MISMATCH')
   const batch = `${said.receiptRef} ${said.batchRef}`, verified = options.verifiedBatches
   if (verified?.has(batch) !== true) {
     (await processProofVerifier()).verifyBatch(await proof(), list, fuel)

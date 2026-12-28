@@ -11,6 +11,7 @@ import { guestJson, type GuestMemory, guestObject, guestString, parseJson } from
 import { HostFaultError } from './sandbox-errors.js'
 import { sqlTopicQuery } from './wasi-chronolog-device.js'
 import { loadedProcessProofVerifier, MAX_PROCESS_PROOF_BYTES, type ProvedRun, WASM_NATIVE_MAX_MODULE_BYTES, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './process-proof-verifier.js'
+import { checkZkOf, MOST_ZK_OF_BYTES, readZkOf, startsZkOf, type ZkOf, zkOfRoots } from './zk-verify-of.js'
 import { SOURCE_TOPIC_RE, SQL_TOPIC_RE } from './wasi-vfs-router.js'
 import { FuelExhaustedError, FuelMeter } from './wasm-sandbox.js'
 
@@ -47,21 +48,29 @@ export function chronologCalls(host: ChronologCallHost): Record<string, (...a: n
   /** Whether this proof holds of the run with this name: 1 or 0, -2 for bad arguments, -3 over the fixed budget. The verifier runs natively for a fixed charge: the verdict depends on the bytes alone. */
   const checked = (proofPtr: number, proofLen: number, runPtr: number, runLen: number, of: 'image' | 'module', ptr: number, len: number): number => {
     const pl = proofLen >>> 0, rl = runLen >>> 0, size = host.guest.bytes().byteLength
-    if (pl === 0 || rl > 32768 || len === 0 || len > WASM_NATIVE_MAX_MODULE_BYTES || (proofPtr >>> 0) + pl > size || (runPtr >>> 0) + rl > size || (ptr >>> 0) + len > size) return -2
+    const many = of === 'module' && ptr + len <= size && startsZkOf(host.guest.range(ptr >>> 0, Math.min(len, 32)))
+    if (pl === 0 || rl > 32768 || len === 0 || len > (many ? MOST_ZK_OF_BYTES : WASM_NATIVE_MAX_MODULE_BYTES) || (proofPtr >>> 0) + pl > size || (runPtr >>> 0) + rl > size || (ptr >>> 0) + len > size) return -2
     const begins = (text: string): boolean => pl >= text.length && host.guest.range(proofPtr, text.length).every((byte, i) => byte === text.charCodeAt(i)), ours = begins(PROOF_MAGIC)
     // What the system module of today's proofs does before it stops (`zk_verify` in proofs/system/core/src/host.rs): with another answer or another charge here, a proof could contradict this
     if (pl > (ours ? MAX_PROCESS_PROOF_BYTES : 1024 * 1024) || (pl >= 8 && ptr === 0 && begins('CGZ1'))) return -2
     host.charge(pl + rl + (of === 'module' ? len : 0))
-    host.pay(ZK_VERIFY_FUEL)
+    const bytes = (at: number, length: number): Uint8Array => host.guest.range(at, length).slice()
+    // Beside its one module, a proof can be checked by more (`zk-verify-of.ts`): each module that the verifier works through costs as much as a check
+    const all: ZkOf | undefined = of === 'module' && ours ? many ? readZkOf(bytes(ptr, len)) : { modules: [{ module: bytes(ptr, len), exceptions: false }] } : undefined
+    if (many && ours && all === undefined) return -2
+    host.pay(ZK_VERIFY_FUEL * (1 + (all === undefined ? 0 : zkOfRoots(host.guest.range(proofPtr, Math.min(pl, 16)), all))))
     if (!ours) {
       host.proofChecked?.({ proof: new Uint8Array(), run: new Uint8Array() }, 0)
       return 0
     }
     // The first call may stop the run to load it. So the answer never says whether it was there
-    const verifier = loadedProcessProofVerifier(), bytes = (at: number, length: number): Uint8Array => host.guest.range(at, length).slice()
+    const verifier = loadedProcessProofVerifier()
     const input = { proof: bytes(proofPtr, pl), run: bytes(runPtr, rl), ...(of === 'image' && ptr === 0 ? {} : { [of]: bytes(ptr, len) }) }
     let told = 1
-    try { verifier.verify(input, new FuelMeter(ZK_VERIFY_BUDGET)) } catch (error) {
+    try {
+      if (all === undefined) verifier.verify(input, new FuelMeter(ZK_VERIFY_BUDGET))
+      else checkZkOf(verifier, input.proof, input.run, all)
+    } catch (error) {
       if (error instanceof HostFaultError) throw error
       told = error instanceof FuelExhaustedError ? -3 : 0
     }

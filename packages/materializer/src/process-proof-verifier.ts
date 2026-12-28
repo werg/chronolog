@@ -56,6 +56,27 @@ const REQUIRED_EXPORTS: Readonly<Record<string, WebAssembly.ImportExportKind>> =
 }
 const DEFAULT_FUEL = 2_000_000
 
+/**
+ * What a run's modules run beside, by what a proof says of itself (its byte after the form's name: `With` and the folded kinds in proofs/wasm-native/checker/src/wire.rs). Undefined: the proof is checked by
+ * its one module itself. Beside anything else it goes by the roots of all modules.
+ */
+export const besideOfProof = (proof: Uint8Array): RunBeside | undefined => ({ 0: 1, 1: 2, 7: 4 } as const)[proof[15]!]
+
+/** What stands in the list of a batch: how long each kind of entry is, by its first byte. */
+const BATCH_ENTRIES: Readonly<Record<number, number>> = { 1: 65, 2: 33, 3: 65 }
+const equalFrom = (list: Uint8Array, at: number, bytes: Uint8Array): boolean => bytes.every((byte, i) => list[at + i] === byte)
+/** Whether a batch's list says that the program known by `knownBy` had the run `run`. */
+export function batchLists(list: Uint8Array, run: Uint8Array, knownBy: Uint8Array): boolean {
+  let at = 0, found = false
+  while (at < list.length) {
+    const length = BATCH_ENTRIES[list[at]!]
+    if (length === undefined || at + length > list.length) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+    found ||= list[at] === 1 && run.length === 32 && equalFrom(list, at + 1, run) && equalFrom(list, at + 33, knownBy)
+    at += length
+  }
+  return found
+}
+
 function createProcessProofVerifier(module: WebAssembly.Module): ProcessProofVerifier {
   const actual = new Map(WebAssembly.Module.exports(module).map(item => [item.name, item.kind]))
   if (Object.entries(REQUIRED_EXPORTS).some(([name, kind]) => actual.get(name) !== kind)) throw new Error('WASI_PROCESS_PROOF_ABI_INVALID')
