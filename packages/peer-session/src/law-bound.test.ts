@@ -126,3 +126,15 @@ it('holds a topic that runs already to a law that a rebind adds, and lets none g
   await convict(program)
   expect(await write('held')).toBe('PROGRAM_NOT_SHOWN:held')
 }, 60_000)
+
+it('a program that has a say in what is written below its topic has none once it was convicted, and nothing is admitted there', async () => {
+  const { mine, put, programOf, show, convict, write, both, sync } = await log(), config = { phases: ['admit'] }
+  const gate = await put("export default { reduce(s) { return { ok: true, state: (s ?? 0) + 1, result: {} } }, query(s) { return s } }"), program = await programOf(gate, { config })
+  await show(program)
+  await mine.bindTopic({ topic: 'gate', module: casRef(gate), config, laws: [law] })
+  await mine.bindTopic({ topic: 'gate/below', module: casRef(await put(COUNTS)) }); await sync()
+  expect([await write('gate/below'), await both('gate'), await both('gate/below')]).toEqual(['accepted', [1, 1], [1, 1]])
+  await convict(program)
+  expect(await write('gate/below')).toBe('NOT_ADMITTED:gate: PROGRAM_NOT_SHOWN:gate')
+  expect([await both('gate'), await both('gate/below')]).toEqual([[1, 1], [1, 1]])
+}, 60_000)
