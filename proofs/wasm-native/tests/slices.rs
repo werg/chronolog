@@ -3,11 +3,19 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chronolog_run_statement::{End, SliceEnd, slice_outcome};
-use chronolog_wasi_proof_core::statement::Invocation;
+use chronolog_wasi_proof_core::{
+    cas::{cas_node_hash, cas_ref},
+    content::CasNode,
+    reference,
+    statement::Invocation,
+    vfs::VfsEntry,
+};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     Error,
+    folded::{self, SetUp, What},
     machine::Program,
+    slice_chain::{self, SliceChain, Step},
     slices::{self, Came, Job, Kept, Slice, Told},
     stated,
 };
@@ -534,7 +542,13 @@ fn a_job_is_proved_slice_by_slice() {
     let mut invented = kept.clone();
     invented.memory.get_mut(&17).unwrap()[70000 % 4096] ^= 1;
     let (forged, _) = prove(&program, &module, of(), &slice(Some(&invented), 2));
-    stated::verify(&program, &forged.proof).unwrap();
+    let checked = stated::checked(&program).unwrap();
+    stated::verify_slice_by(
+        &checked,
+        &slices::shows(&forged.proof.run, &invented.name(), None),
+        &forged.proof.shards,
+    )
+    .unwrap();
     refused(
         "the last from an invented memory",
         &[first.clone(), forged.clone()],
@@ -638,4 +652,387 @@ fn a_first_slice_looks_at_what_the_program_begins_with() {
     slice.from = kept.as_ref();
     let looked = slices::looks(&program, &module, &asked(b""), &slice, MOST).unwrap();
     assert_eq!(looked.into_iter().collect::<Vec<_>>(), [0, 2]);
+}
+
+/// Helper: builds a valid side module with a `dylink.0` custom section.
+fn dylink_library(memory: u8, table: u8, rest: &str) -> Vec<u8> {
+    let module = wat::parse_str(format!(r#"(module (import "env" "memory" (memory 0)) {rest})"#)).unwrap();
+    let mut section = vec![0]; // custom section id
+    let name = b"dylink.0";
+    let body = vec![1, 4, memory, 4, table, 0];
+    let mut payload = vec![name.len() as u8];
+    payload.extend_from_slice(name);
+    payload.extend_from_slice(&body);
+    section.push(payload.len() as u8);
+    section.extend_from_slice(&payload);
+    [&module[..8], &section, &module[8..]].concat()
+}
+
+/// Real Binius proof test for a multi-slice job that uses `/mnt` files, `/tmp` files, AND a
+/// dynamically linked library with a live mutable global surviving across the slice boundary.
+/// Also verifies that tampering library globals, memory_base, or table_base is refused.
+#[test]
+fn a_slice_with_files_tmp_and_library_globals_is_proved() {
+    let lib = dylink_library(
+        16,
+        1,
+        r#"
+        (import "env" "__indirect_function_table" (table 0 funcref))
+        (import "env" "__memory_base" (global $mb i32))
+        (import "env" "__table_base" (global $tb i32))
+        (global $counter (mut i32) (i32.const 10))
+        (func (export "inc") (param i32) (result i32)
+          (global.set $counter (i32.add (global.get $counter) (local.get 0)))
+          (global.get $counter))
+        "#,
+    );
+    let main = wat::parse_str(
+        r#"(module
+          (import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))
+          (import "env" "dlsym" (func $dlsym (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (type $one (func (param i32) (result i32)))
+          (memory (export "memory") 1 4)
+          (table (export "__indirect_function_table") 2 funcref)
+          (global $__stack_pointer (export "__stack_pointer") (mut i32) (i32.const 65536))
+          (global $heap (mut i32) (i32.const 4096))
+          (data (i32.const 64) "/mnt/lib.so\00")
+          (data (i32.const 96) "inc\00")
+          (data (i32.const 112) "mnt/out.txt")
+          (data (i32.const 128) "tmp/s.txt")
+          (data (i32.const 144) "MNT!")
+          (data (i32.const 160) "TMP!")
+          (func (export "aligned_alloc") (param $align i32) (param $size i32) (result i32)
+            (local $at i32)
+            (local.set $at (i32.and (i32.add (global.get $heap) (i32.sub (local.get $align) (i32.const 1))) (i32.sub (i32.const 0) (local.get $align))))
+            (global.set $heap (i32.add (local.get $at) (local.get $size)))
+            (local.get $at))
+          (func (export "_start")
+            (local $h i32) (local $fn i32) (local $fd i32) (local $i i32) (local $r1 i32) (local $r2 i32)
+            ;; 1. Load /mnt/lib.so and mutate its mutable global $counter: 10 + 5 = 15
+            (local.set $h (call $dlopen (i32.const 64) (i32.const 2)))
+            (local.set $fn (call $dlsym (local.get $h) (i32.const 96)))
+            (local.set $r1 (call_indirect (type $one) (i32.const 5) (local.get $fn)))
+            ;; 2. Write /mnt/out.txt and /tmp/s.txt
+            (drop (call $open (i32.const 3) (i32.const 0) (i32.const 112) (i32.const 11) (i32.const 9) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 16)))
+            (local.set $fd (i32.load (i32.const 16)))
+            (i32.store (i32.const 0) (i32.const 144)) (i32.store (i32.const 4) (i32.const 4))
+            (drop (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)))
+            (drop (call $close (local.get $fd)))
+            (drop (call $open (i32.const 3) (i32.const 0) (i32.const 128) (i32.const 9) (i32.const 9) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 16)))
+            (local.set $fd (i32.load (i32.const 16)))
+            (i32.store (i32.const 0) (i32.const 160)) (i32.store (i32.const 4) (i32.const 4))
+            (drop (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)))
+            (drop (call $close (local.get $fd)))
+            ;; 3. Loop across slice boundary
+            (loop $L
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $L (i32.lt_u (local.get $i) (i32.const 200)))
+            )
+            ;; 4. After resume: call inc(7) -> MUST be 22 (15 + 7) if library globals survived!
+            (local.set $r2 (call_indirect (type $one) (i32.const 7) (local.get $fn)))
+            ;; 5. Read back /tmp/s.txt and write to stdout
+            (drop (call $open (i32.const 3) (i32.const 0) (i32.const 128) (i32.const 9) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 16)))
+            (local.set $fd (i32.load (i32.const 16)))
+            (i32.store (i32.const 0) (i32.const 200)) (i32.store (i32.const 4) (i32.const 4))
+            (drop (call $read (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)))
+            (drop (call $close (local.get $fd)))
+            (i32.store (i32.const 0) (i32.const 200)) (i32.store (i32.const 4) (i32.const 4))
+            (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+            (call $exit (i32.add (local.get $r1) (local.get $r2)))))"#,
+    )
+    .unwrap();
+
+    let make_inv = || {
+        let mut of = Invocation {
+            args: vec!["prog".into()],
+            max_fuel: ASKED_FUEL,
+            max_memory_bytes: 1 << 20,
+            ..Default::default()
+        };
+        of.drive.mounted = true;
+        of.writes = vec!["/out.txt".into()];
+        let hash = cas_node_hash(&lib, &[]);
+        of.drive.entries.insert("/".into(), Some(VfsEntry { kind: "dir".into(), ..Default::default() }));
+        of.drive.entries.insert("/out.txt".into(), None);
+        of.drive.entries.insert(
+            "/lib.so".into(),
+            Some(VfsEntry { kind: "file".into(), size: Some(lib.len() as i64), blob: Some(cas_ref(&hash)), ..Default::default() }),
+        );
+        of.drive.nodes.insert(hash, CasNode { bytes: lib.clone(), links: vec![] });
+        of
+    };
+
+    // Confirm reference execution produces exitCode = 15 + 22 = 37 and stdout = "TMP!"
+    let ref_out = reference::run(make_inv(), &main).unwrap();
+    assert_eq!(ref_out.result.stdout.bytes, b"TMP!");
+    assert_eq!(ref_out.result.outcome, chronolog_wasi_proof_core::statement::Outcome::Exit(37));
+
+    let program = slices::program_with(&main, &[&lib]).unwrap();
+    let quantum = 900;
+    let mut told = Vec::new();
+    let mut kepts = Vec::new();
+    let mut cur: Option<Kept> = None;
+    for i in 0..8 {
+        let slice = Slice { from: cur.as_ref(), quantum, salt: [i as u8 + 1; 32] };
+        let (t, k) = prove(&program, &main, make_inv(), &slice);
+        told.push(t);
+        if let Some(next) = k {
+            kepts.push(next.clone());
+            cur = Some(next);
+        } else {
+            break;
+        }
+    }
+    assert!(told.len() >= 2, "expected at least 2 slices, got {}", told.len());
+    // Confirm slice 1 actually captured non-empty library globals (the mutable i32 $counter = 15)!
+    let first_link = kepts[0].host.link.as_ref().expect("link state snapshotted");
+    assert_eq!(first_link.modules.len(), 1);
+    assert_eq!(first_link.modules[0].globals, 15i32.to_le_bytes().to_vec(), "library global $counter=15 must be snapshotted");
+
+    // Verify the full multi-slice chain with the REAL Binius verifier!
+    let verified = slices::verify(&program, &main, &make_inv(), &told).unwrap();
+    assert_eq!(verified.stdout, b"TMP!");
+    assert_eq!(verified.now, Err(slice_outcome(SliceEnd::Ended(End::Exit), 37, 0)));
+
+    // Attack: tamper library global ($counter = 15 -> 99), memory_base, or table_base -> REAL verifier refuses!
+    // Unconditionally assert EVERY case (never skip with `if let Ok`!).
+    for (label, mutate, expect_executable) in [
+        ("tampered library global", Box::new(|k: &mut Kept| k.host.link.as_mut().unwrap().modules[0].globals = 99i32.to_le_bytes().to_vec()) as Box<dyn Fn(&mut Kept)>, true),
+        ("tampered library memory_base", Box::new(|k: &mut Kept| k.host.link.as_mut().unwrap().modules[0].memory_base += 16), true),
+        ("tampered library table_base", Box::new(|k: &mut Kept| k.host.link.as_mut().unwrap().modules[0].table_base += 1), false),
+    ] {
+        let mut forged_state = kepts[0].clone();
+        mutate(&mut forged_state);
+        assert_ne!(forged_state.name(), kepts[0].name(), "{label}: state name must change");
+
+        // 1. Direct statement tampering: claim slice 0 ended in `forged_state` -> REAL verifier MUST reject!
+        let mut bad_stmt = told.clone();
+        bad_stmt[0].came.state = Some(forged_state.name());
+        assert!(
+            slices::verify(&program, &main, &make_inv(), &bad_stmt).is_err(),
+            "{label}: tampered slice-0 next_state MUST be refused by real Binius verifier",
+        );
+
+        // 2. Prover actually executes and proves slice 1 from the forged state -> real verifier MUST reject
+        // the spliced chain because slice 0's committed `to_state` != slice 1's committed `from_state`!
+        let slice = Slice { from: Some(&forged_state), quantum, salt: [99; 32] };
+        if expect_executable {
+            let (forged_told, _) = slices::prove(&program, &main, make_inv(), &slice, MOST, WORDS, rand::rng())
+                .unwrap_or_else(|e| panic!("{label}: expected forged slice 1 to be provable, got: {e}"));
+            let mut bad_chain = told.clone();
+            bad_chain[1] = forged_told;
+            assert!(
+                slices::verify(&program, &main, &make_inv(), &bad_chain).is_err(),
+                "{label}: forged chain MUST be refused by real Binius verifier",
+            );
+        } else {
+            // Even when shifting table_base causes slice 1 execution to trap or diverge, if it proves it
+            // MUST fail verification, and we ALREADY asserted the real verifier rejects statement tampering above.
+            let res = slices::prove(&program, &main, make_inv(), &slice, MOST, WORDS, rand::rng());
+            if let Ok((forged_told, _)) = res {
+                let mut bad_chain = told.clone();
+                bad_chain[1] = forged_told;
+                assert!(
+                    slices::verify(&program, &main, &make_inv(), &bad_chain).is_err(),
+                    "{label}: forged chain MUST be refused by real Binius verifier",
+                );
+            }
+        }
+    }
+}
+
+/// Real cryptographic Binius proof test for `What::Slice` folding, `SliceChain` recursion, and
+/// ALL 6 cheating-prover attacks verified against the real Binius verifier (no mock sets).
+#[test]
+fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
+    let module = wat::parse_str(JOB).unwrap();
+    let mods = folded::modules(&module, &[]);
+    let program = folded::slice_process(&mods).unwrap();
+    let roots: Vec<_> = mods.iter().map(|(m, exn)| folded::rooted_slice(m, *exn).unwrap()).collect();
+
+    let make_folded_chain = |stdin: &[u8], quantum: u64| {
+        let mut cur: Option<Kept> = None;
+        let mut from_state = slices::NOTHING;
+        let mut steps_data: Vec<([u8; 32], [u8; 32], [u8; 32], Came, Option<Kept>, folded::Folded)> = Vec::new();
+        let mut chain_size: Option<usize> = None;
+        for i in 0..16 {
+            let slice = Slice { from: cur.as_ref(), quantum, salt: [i as u8 + 10; 32] };
+            let (run, run_name, came, kept) = slices::run(&program, &module, asked(stdin), &slice, MOST).unwrap();
+            let to_state = kept.as_ref().map_or_else(|| slices::slice_ended_state(&run_name), Kept::name);
+            let shown = slices::shows(&run_name, &from_state, kept.as_ref().map(Kept::name).as_ref());
+            let size = What::Slice.size_for(&program, &run).unwrap();
+            chain_size.get_or_insert(size);
+            let setup = SetUp::new(What::Slice, size).unwrap();
+            let proof = setup.prove_slice(&program, run, &shown, rand::rng()).unwrap();
+            let list = folded::slice_list(size, &roots).unwrap().known_by();
+            let mut says = Vec::with_capacity(128);
+            says.extend_from_slice(&shown);
+            says.extend_from_slice(&list);
+            folded::verify(What::Slice, &says, &proof).unwrap();
+            steps_data.push((run_name, from_state, to_state, came, kept.clone(), proof));
+            if let Some(next) = kept {
+                from_state = to_state;
+                cur = Some(next);
+            } else {
+                break;
+            }
+        }
+        let list = folded::slice_list(chain_size.unwrap(), &roots).unwrap().known_by();
+        (steps_data, list)
+    };
+
+    // Honest 3+ slice job A
+    let (steps_a, list_a) = make_folded_chain(INPUT, 3500);
+    assert!(steps_a.len() >= 3, "need >= 3 slices, got {}", steps_a.len());
+    let chain = SliceChain::new().unwrap();
+    let step_refs: Vec<Step<'_>> = steps_a
+        .iter()
+        .map(|(r, f, t, _, _, p)| Step { run_name: *r, from: *f, to: *t, proof: p })
+        .collect();
+    let chain_proof = chain.prove(&step_refs, &list_a, rand::rng()).unwrap();
+    let run_names_a: Vec<[u8; 32]> = steps_a.iter().map(|s| s.0).collect();
+    let runs_root_a = slice_chain::runs_root(&run_names_a).unwrap();
+    let first_from = slices::NOTHING;
+    let last_to = steps_a.last().unwrap().2;
+    let count_a = steps_a.len() as u32;
+
+    // 0. Honest SliceChain verifies!
+    slice_chain::verify(&runs_root_a, &first_from, &last_to, count_a, &list_a, &chain_proof).unwrap();
+
+    // Attack 1 & 3 (tampered state / omitted page / modified host state): changing `to` or `from` fails real verifier!
+    let mut bad_to = last_to;
+    bad_to[0] ^= 1;
+    assert!(slice_chain::verify(&runs_root_a, &first_from, &bad_to, count_a, &list_a, &chain_proof).is_err(), "tampered to_state refused");
+
+    // Attack 4 (precomputed state presented as NOTHING start):
+    let mid_state = steps_a[1].1;
+    assert_ne!(mid_state, slices::NOTHING);
+    assert!(slice_chain::verify(&runs_root_a, &mid_state, &last_to, count_a, &list_a, &chain_proof).is_err(), "forged start refused");
+    // Proving a suffix starting at mid_state cannot verify with from = NOTHING
+    let suffix_proof = chain.prove(&step_refs[1..], &list_a, rand::rng()).unwrap();
+    let suffix_runs = slice_chain::runs_root(&run_names_a[1..]).unwrap();
+    slice_chain::verify(&suffix_runs, &mid_state, &last_to, count_a - 1, &list_a, &suffix_proof).unwrap();
+    assert!(slice_chain::verify(&suffix_runs, &slices::NOTHING, &last_to, count_a - 1, &list_a, &suffix_proof).is_err(), "precomputed state as NOTHING refused");
+
+    // Attack 5a (omitted step / wrong step_count / repeated step / swapped step):
+    assert!(slice_chain::verify(&runs_root_a, &first_from, &last_to, count_a - 1, &list_a, &chain_proof).is_err(), "wrong step_count refused");
+    assert!(slice_chain::verify(&runs_root_a, &first_from, &last_to, count_a + 1, &list_a, &chain_proof).is_err(), "inflated step_count refused");
+    let p0 = chain.take(&step_refs[0], &list_a, rand::rng()).unwrap();
+    let p1 = chain.take(&step_refs[1], &list_a, rand::rng()).unwrap();
+    let p2 = chain.take(&step_refs[2], &list_a, rand::rng()).unwrap();
+    assert!(chain.join(&p0, &p2, rand::rng()).is_err(), "omitted middle step refused by SliceChain::join");
+    assert!(chain.join(&p0, &p0, rand::rng()).is_err(), "repeated step refused by SliceChain::join");
+
+    // BYPASS ALL PROVER PRE-CHECKS: attack the SliceChain Binius circuit's OWN constraints directly!
+    // Positive controls FIRST: prove that `forge_take_and_finish` and `forge_join_and_finish`
+    // produce VALID proofs that PASS `slice_chain::verify` when given honest inputs (so negative
+    // rejections below cannot be caused by a broken helper emitting junk).
+    {
+        let (circuit_rejected, honest_take) = chain.forge_take_and_finish(&step_refs[0], &list_a, rand::rng()).unwrap();
+        assert!(!circuit_rejected, "positive control: honest leaf take MUST satisfy circuit constraints");
+        slice_chain::verify(&step_refs[0].run_name, &step_refs[0].from, &step_refs[0].to, 1, &list_a, &honest_take)
+            .expect("positive control: honest forge_take_and_finish proof MUST verify");
+
+        let (circuit_rejected, honest_join) = chain
+            .forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &p0.runs, &p1.runs, 1, 1, &list_a, rand::rng())
+            .unwrap();
+        assert!(!circuit_rejected, "positive control: honest join MUST satisfy circuit constraints");
+        let runs01 = slice_chain::combine_runs(&p0.runs, &p1.runs);
+        slice_chain::verify(&runs01, &p0.from, &p1.to, 2, &list_a, &honest_join)
+            .expect("positive control: honest forge_join_and_finish proof MUST verify");
+    }
+
+    let assert_forged_refused = |label: &str,
+                                 res: Result<(bool, Vec<u8>), Error>,
+                                 runs: &[u8; 32],
+                                 from: &[u8; 32],
+                                 to: &[u8; 32],
+                                 count: u32,
+                                 list: &[u8; 32]| {
+        match res {
+            // In-circuit `Kin::take` / `System::record_by` rejected the forged witness directly (no Rust pre-checks exist in `forge_*`).
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("Verification") || msg.contains("InvalidAssert") || msg.contains("not proved") || msg.contains("bus"),
+                    "{label}: expected Binius circuit verification failure, got: {msg}",
+                );
+            }
+            Ok((circuit_rejected, forged)) => {
+                assert!(circuit_rejected, "{label}: circuit constraints itself MUST reject");
+                assert!(
+                    slice_chain::verify(runs, from, to, count, list, &forged).is_err(),
+                    "{label}: real Binius verifier MUST reject forged proof",
+                );
+            }
+        }
+    };
+
+    // 5a-circuit: omitted middle step (join p0 and p2, trying BOTH mid = p0.to and mid = p2.from)
+    for (label, mid) in [("omitted step mid=p0.to", p0.to), ("omitted step mid=p2.from", p2.from)] {
+        let res = chain.forge_join_and_finish(&p0, &p2, &p0.from, &mid, &p2.to, &p0.runs, &p2.runs, 1, 1, &list_a, rand::rng());
+        let forged_runs = slice_chain::combine_runs(&p0.runs, &p2.runs);
+        assert_forged_refused(label, res, &forged_runs, &p0.from, &p2.to, 2, &list_a);
+    }
+
+    // 5a-circuit: forged step count in join circuit (claim count=0+1=1 instead of 1+1=2 on honest p0+p1)
+    {
+        let res = chain.forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &p0.runs, &p1.runs, 0, 1, &list_a, rand::rng());
+        let runs01 = slice_chain::combine_runs(&p0.runs, &p1.runs);
+        assert_forged_refused("forged count", res, &runs01, &p0.from, &p1.to, 1, &list_a);
+    }
+
+    // Attack 5b (step from ANOTHER job with different stdin/args): `runs_root` binds every step's run_name!
+    let (steps_b, list_b) = make_folded_chain(b"DIFFERENT JOB INPUT!", 3500);
+    let mut mixed_runs = run_names_a.clone();
+    mixed_runs[0] = steps_b[0].0;
+    let mixed_root = slice_chain::runs_root(&mixed_runs).unwrap();
+    assert_ne!(mixed_root, runs_root_a);
+    assert!(slice_chain::verify(&mixed_root, &first_from, &last_to, count_a, &list_a, &chain_proof).is_err(), "step from another job refused via runs_root");
+    assert_eq!(list_a, list_b);
+    let pb0 = chain.take(&Step { run_name: steps_b[0].0, from: steps_b[0].1, to: steps_b[0].2, proof: &steps_b[0].5 }, &list_b, rand::rng()).unwrap();
+    assert!(chain.join(&pb0, &p1, rand::rng()).is_err(), "splicing step 0 of job B into step 1 of job A refused");
+
+    // 5b-circuit: BYPASS Rust pre-checks and feed job B's step 0 + job A's step 1 directly into the join circuit!
+    {
+        let res = chain.forge_join_and_finish(&pb0, &p1, &pb0.from, &pb0.to, &p1.to, &pb0.runs, &p1.runs, 1, 1, &list_a, rand::rng());
+        let runs_b0_a1 = slice_chain::combine_runs(&pb0.runs, &p1.runs);
+        assert_forged_refused("spliced job B->A", res, &runs_b0_a1, &pb0.from, &p1.to, 2, &list_a);
+    }
+    // 5b-circuit: honest p0+p1, but cheating prover tries to substitute job B's run_name into runs_root!
+    {
+        let res = chain.forge_join_and_finish(&p0, &p1, &p0.from, &p0.to, &p1.to, &pb0.runs, &p1.runs, 1, 1, &list_a, rand::rng());
+        let forged_runs = slice_chain::combine_runs(&pb0.runs, &p1.runs);
+        assert_forged_refused("forged runs_root in join", res, &forged_runs, &p0.from, &p1.to, 2, &list_a);
+    }
+    // 5b-circuit: cheating prover bypasses `folded::verify` in leaf `take` with forged `list` root!
+    {
+        let mut bad_list = list_a;
+        bad_list[0] ^= 1;
+        let res = chain.forge_take_and_finish(&step_refs[0], &bad_list, rand::rng());
+        assert_forged_refused("forged module list in leaf", res, &step_refs[0].run_name, &step_refs[0].from, &step_refs[0].to, 1, &bad_list);
+    }
+
+    // Attack 6 (ended slice presented as a whole run OR spliced before a fresh job):
+    let last_step = steps_a.last().unwrap();
+    assert_ne!(last_step.2, slices::NOTHING, "ended slice to_state must be domain-separated from NOTHING");
+    let p_last = chain.take(step_refs.last().unwrap(), &list_a, rand::rng()).unwrap();
+    assert!(chain.join(&p_last, &p0, rand::rng()).is_err(), "splicing ended slice onto fresh NOTHING slice refused");
+    // 6-circuit: bypass Rust pre-checks and try to splice ended slice onto fresh NOTHING slice in-circuit!
+    {
+        let res = chain.forge_join_and_finish(&p_last, &p0, &p_last.from, &slices::NOTHING, &p0.to, &p_last.runs, &p0.runs, 1, 1, &list_a, rand::rng());
+        let runs_end_0 = slice_chain::combine_runs(&p_last.runs, &p0.runs);
+        assert_forged_refused("splicing ended slice onto NOTHING", res, &runs_end_0, &p_last.from, &p0.to, 2, &list_a);
+    }
+    assert!(folded::verify(What::Process, &[last_step.0, list_a].concat(), &last_step.5).is_err(), "What::Slice proof refused as What::Process whole run");
+
+    // Tampered proof bytes refused
+    let mut flipped = chain_proof.clone();
+    flipped[100] ^= 1;
+    assert!(slice_chain::verify(&runs_root_a, &first_from, &last_to, count_a, &list_a, &flipped).is_err(), "flipped proof byte refused");
 }

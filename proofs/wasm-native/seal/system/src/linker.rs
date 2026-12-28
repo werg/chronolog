@@ -29,6 +29,12 @@ pub struct Library {
     /// Of the module among those of the run, and the line that sets it up.
     number: u64,
     setup: u64,
+    #[cfg(feature = "slices")]
+    save_globals: u64,
+    #[cfg(feature = "slices")]
+    load_globals: u64,
+    #[cfg(feature = "slices")]
+    globals_bytes: u32,
     /// Why the runtime refuses it after it has found all that it wants, or nothing.
     refused: String,
     exports: Exports,
@@ -130,18 +136,35 @@ impl Linkable {
         match flags >> 8 {
             0 => File::Refused(facts.text()),
             1 => {
-                // Its lines have five bits for its number, and further on it would share its globals with another one
+                // Its lines have nine bits for its number, and further on it would share its globals with another one
                 if self.number as u64 >= MODULES {
-                    refuse("a library in too high a place: a run can load those in places 2 to 31");
+                    refuse(&format!("a library in too high a place: a run can load those in places 2 to {}", MODULES - 1));
                 }
                 let refused = facts.text();
                 let exports = Exports::read(&mut facts);
-                let [setup, mem_size, mem_align, table_size, table_align] = core::array::from_fn(|_| facts.word());
+                let [setup, save_globals, load_globals, globals_bytes, mem_size, mem_align, table_size, table_align] = core::array::from_fn(|_| facts.word());
                 let needed = (0..facts.word()).map(|_| facts.text()).collect();
                 let data = (0..facts.word()).map(|_| [facts.word() as u32, facts.word() as u32]).collect();
                 let wanted = (0..facts.word()).map(|_| Want { from: facts.word(), what: facts.word(), name: facts.text() }).collect();
                 let (memory, table) = ([mem_size as u32, mem_align as u32], [table_size as u32, table_align as u32]);
-                File::Library(Library { number: self.number as u64, setup, refused, exports, memory, table, needed, data, wanted })
+                let _ = (save_globals, load_globals, globals_bytes);
+                File::Library(Library {
+                    number: self.number as u64,
+                    setup,
+                    #[cfg(feature = "slices")]
+                    save_globals,
+                    #[cfg(feature = "slices")]
+                    load_globals,
+                    #[cfg(feature = "slices")]
+                    globals_bytes: globals_bytes as u32,
+                    refused,
+                    exports,
+                    memory,
+                    table,
+                    needed,
+                    data,
+                    wanted,
+                })
             }
             // The runtime may have it, and nothing here says how
             _ => no(),
@@ -159,10 +182,16 @@ impl Linkable {
 
 struct Linked {
     path: String,
+    #[cfg(feature = "slices")]
+    hash: Digest,
     global: bool,
     refs: u32,
     base: u32,
+    #[cfg(feature = "slices")]
+    table_base: u32,
     needed: Vec<usize>,
+    #[cfg(feature = "slices")]
+    bindings: Vec<(String, i64)>,
     of: Rc<Library>,
 }
 /// What the linker of a program has done.
@@ -205,6 +234,8 @@ fn link<T>(why: String) -> Result<T> {
 
 struct Planned {
     path: String,
+    #[cfg(feature = "slices")]
+    hash: Digest,
     of: Rc<Library>,
     needed: Vec<usize>,
 }
@@ -492,17 +523,34 @@ impl LiveInstance {
             }
             bases.push([base, table]);
         }
-        for (p, [base, _]) in plan.iter().zip(&bases) {
+        for (p, [base, table]) in plan.iter().zip(&bases) {
             let i = self.dl().modules.len();
-            let linked = Linked { path: p.path.clone(), global, refs: (i == root) as u32, base: *base, needed: p.needed.clone(), of: p.of.clone() };
+            let linked = Linked {
+                path: p.path.clone(),
+                #[cfg(feature = "slices")]
+                hash: p.hash,
+                global,
+                refs: (i == root) as u32,
+                base: *base,
+                #[cfg(feature = "slices")]
+                table_base: *table,
+                needed: p.needed.clone(),
+                #[cfg(feature = "slices")]
+                bindings: Vec::new(),
+                of: p.of.clone(),
+            };
             self.dl().modules.push(linked);
         }
         // Entries come in the order of the imports of all, behind those of the libraries themselves. The reference sets its cells up before it looks for them, which nobody sees
         let mut values: Vec<Vec<u64>> = Vec::new();
-        for ((p, all), [base, table]) in plan.iter().zip(&resolved).zip(&bases) {
+        #[cfg(feature = "slices")]
+        let first_new = self.dl().modules.len() - plan.len();
+        for (idx, ((p, all), [base, table])) in plan.iter().zip(&resolved).zip(&bases).enumerate() {
             let mut given = alloc::vec![p.of.number << ENTRY_MODULE, *table as u64, *base as u64];
+            #[cfg(feature = "slices")]
+            let mut bindings = Vec::new();
             for (want, (by, found)) in p.of.wanted.iter().zip(all) {
-                given.push(match want.from {
+                let val = match want.from {
                     GOT_MEMORY => self.address(*by, *found) as u64,
                     ENV if want.what > FOREIGN => {
                         // The reference's engine would have refused it, in words that the runtime may not share
@@ -515,13 +563,34 @@ impl LiveInstance {
                         found.value
                     }
                     _ => self.entry(*by, &want.name, *found).map_err(|_| no()).unwrap_or(0) as u64,
-                });
+                };
+                #[cfg(feature = "slices")]
+                {
+                    let prefix = match want.from {
+                        ENV => "env",
+                        GOT_MEMORY => "GOT.mem",
+                        _ => "GOT.func",
+                    };
+                    let rec = if want.from == ENV {
+                        // Record the provider index (-1 for main, >=0 for module) matching `wasm-dynamic-linking.ts`
+                        by.map_or(-1i64, |i| i as i64)
+                    } else {
+                        val as i64
+                    };
+                    bindings.push((format!("{prefix}.{}", want.name), rec));
+                }
+                given.push(val);
             }
+            #[cfg(feature = "slices")]
+            {
+                self.dl().modules[first_new + idx].bindings = bindings;
+            }
+            let _ = idx;
             values.push(given);
         }
         for (p, given) in plan.iter().zip(&values) {
             give(Border::Values, given);
-            self.guest(host, p.of.setup | (FRAME | p.of.number) << ENTRY_MODULE, [0; 2])?;
+            self.run_lib_setup(p.of.number, p.of.setup);
         }
         for p in &plan {
             for name in [APPLY_GLOBAL_RELOCS, "__wasm_apply_data_relocs", "__wasm_call_ctors"] {
@@ -562,7 +631,13 @@ impl LiveInstance {
             });
         }
         visiting.remove(&path);
-        plan.push(Planned { path, of: Rc::new(of), needed });
+        plan.push(Planned {
+            path,
+            #[cfg(feature = "slices")]
+            hash,
+            of: Rc::new(of),
+            needed,
+        });
         Ok(loaded + plan.len() - 1)
     }
 
@@ -707,4 +782,178 @@ fn needs<'a>(of: impl Fn(usize) -> &'a Vec<usize>, first: usize) -> Vec<usize> {
         at += 1;
     }
     all
+}
+
+impl LiveInstance {
+    /// Runs a library's zero-fuel `setup` function directly (ending in `End::Settle`), usable both during `dlopen` and during slice restore.
+    fn run_lib_setup(&mut self, module_number: u64, line: u64) {
+        use chronolog_wasm_lower::program::{LINE_BITS, NOWHERE, FUEL_BIT};
+        const FIRST: u64 = GUEST_STACK.1 - (HOST_CALLED_DEPTH as u64 + 1) * FRAME;
+        const PLACES: u64 = (1 << PLACE) - 1;
+        must(line != 0 && line < NOWHERE as u64);
+        let Some([_, frame]) = self.thread.at else { no() };
+        if frame & PLACES >= FIRST {
+            refuse("dlopen where the calls nest deep");
+        }
+        let setup_frame = (frame & !PLACES) | FIRST;
+        // SAFETY: there is one thread
+        let used = unsafe { super::USED };
+        give(Border::Line, &[(module_number << LINE_BITS) | line, setup_frame]);
+        give(Border::Allowed, &[used, u64::MAX]);
+        runtime::enter();
+        must(number(Space::Border, 8 * Border::Time as u32) >> FUEL_BIT == used);
+    }
+
+    /// Runs a zero-fuel helper (`save_globals` / `load_globals`) inside library `module_number`.
+    #[cfg(feature = "slices")]
+    fn run_lib_globals_fn(&mut self, module_number: u64, line: u64, first_frame: u64, buf_ptr: u64) {
+        use chronolog_wasm_lower::program::{LINE_BITS, NOWHERE, FUEL_BIT};
+        use chronolog_wasm_lower::slices::at_border;
+        must(line != 0 && line < NOWHERE as u64);
+        // SAFETY: there is one thread
+        let used = unsafe { super::USED };
+        give(Border::Line, &[(module_number << LINE_BITS) | line, first_frame]);
+        give(Border::Allowed, &[used, u64::MAX]);
+        runtime::give_at(at_border::TO, &[buf_ptr]);
+        runtime::give_at(at_border::FROM, &[buf_ptr]);
+        runtime::enter();
+        must(number(Space::Border, 8 * Border::Time as u32) >> FUEL_BIT == used);
+    }
+}
+
+#[cfg(feature = "slices")]
+impl LiveInstance {
+
+    /// Captures the dynamic linker's canonical `LinkState` (including every library's live own mutable globals) at a slice boundary.
+    pub fn snapshot_link_state(&mut self, first_frame: u64) -> Option<chronolog_wasi_proof_core::state_format::LinkState> {
+        use chronolog_wasi_proof_core::state_format::{LinkState, LinkedModuleState};
+        let n_mods = self.linker.as_ref()?.modules.len();
+        let mut globals_list: Vec<Vec<u8>> = Vec::with_capacity(n_mods);
+        for i in 0..n_mods {
+            let (num, save_line, nbytes) = {
+                let of = &self.dl().modules[i].of;
+                (of.number, of.save_globals, of.globals_bytes as usize)
+            };
+            let mut buf = alloc::vec![0u8; nbytes];
+            if nbytes > 0 {
+                self.run_lib_globals_fn(num, save_line, first_frame, buf.as_mut_ptr() as u64);
+            }
+            globals_list.push(buf);
+        }
+        let dl = self.linker.as_ref()?;
+        let modules = dl.modules.iter().zip(globals_list).map(|(m, globals)| LinkedModuleState {
+            path: m.path.clone(),
+            hash: m.hash,
+            global: m.global,
+            refs: m.refs,
+            memory_base: m.base,
+            table_base: m.table_base,
+            needed: m.needed.iter().map(|&n| n as u32).collect(),
+            bindings: m.bindings.clone(),
+            globals,
+        }).collect();
+        let mut slots: Vec<(u32, i32, String)> = dl
+            .entries
+            .iter()
+            .filter(|(_, &idx)| idx >= dl.own)
+            .map(|((by, name), &idx)| (idx, by.map_or(-1i32, |i| i as i32), name.clone()))
+            .collect();
+        slots.sort_by_key(|(idx, _, _)| *idx);
+        Some(LinkState {
+            table_size: dl.len,
+            error_buffer: dl.buffer,
+            last_error: dl.error.clone(),
+            modules,
+            slots,
+        })
+    }
+
+    /// Restores the dynamic linker state at the beginning of a resumed slice:
+    /// re-links every loaded library's `setup` (imported globals + table entries), appended `slots`,
+    /// and every library's own mutable globals without rewriting linear memory or re-running constructors.
+    pub fn restore_link_state(
+        &mut self,
+        host: &mut CoreHost<'_>,
+        first_frame: u64,
+        state: &chronolog_wasi_proof_core::state_format::LinkState,
+    ) {
+        let Some(own) = self.module.header.linker_table else {
+            refuse("resumed link state on a program without a linker table");
+        };
+        let (main, exceptions) = self.module.linkable.main();
+        let number = self.thread.at.unwrap_or_else(|| no())[0] >> 24;
+        self.linker = Some(alloc::boxed::Box::new(Linker {
+            main,
+            exceptions,
+            number,
+            own,
+            len: own,
+            modules: Vec::new(),
+            entries: BTreeMap::new(),
+            buffer: state.error_buffer,
+            error: state.last_error.clone(),
+            inside: false,
+        }));
+        self.grow(state.table_size);
+        for m in &state.modules {
+            let of = match host.ctx.library(&m.hash, exceptions) {
+                File::Library(lib) => Rc::new(lib),
+                File::Refused(why) => refuse(&why),
+            };
+            if m.globals.len() != of.globals_bytes as usize {
+                refuse("restored library globals length mismatch");
+            }
+            let needed: Vec<usize> = m.needed.iter().map(|&n| n as usize).collect();
+            self.dl().modules.push(Linked {
+                path: m.path.clone(),
+                hash: m.hash,
+                global: m.global,
+                refs: m.refs,
+                base: m.memory_base,
+                table_base: m.table_base,
+                needed,
+                bindings: m.bindings.clone(),
+                of,
+            });
+        }
+        // Restore appended table slots before re-running each library's `setup`
+        for (idx, provider, name) in &state.slots {
+            let by = if *provider < 0 { None } else { Some(*provider as usize) };
+            let found = self.offered(&[], by, name).unwrap_or_else(|| refuse("missing symbol in restored link slot"));
+            let entry_word = found.value | self.number_of(&[], by);
+            self.put(*idx, [found.code(), entry_word]);
+            self.dl().entries.insert((by, name.clone()), *idx);
+        }
+        // Re-apply each library's `setup` (imported globals + own table entries) and then restore its own mutable globals
+        let n_mods = self.dl().modules.len();
+        for i in 0..n_mods {
+            let (of, table_base, memory_base, bindings) = {
+                let m = &self.dl().modules[i];
+                (m.of.clone(), m.table_base, m.base, m.bindings.clone())
+            };
+            must(of.wanted.len() == bindings.len());
+            let mut given = alloc::vec![of.number << ENTRY_MODULE, table_base as u64, memory_base as u64];
+            for (want, (_, rec)) in of.wanted.iter().zip(&bindings) {
+                let val = if want.from == ENV {
+                    let by = if *rec < 0 { None } else { Some(*rec as usize) };
+                    let found = self.offered(&[], by, &want.name).unwrap_or_else(|| refuse("missing symbol in restored library binding"));
+                    if want.what > FOREIGN {
+                        must(want.what == found.code());
+                        found.value | self.number_of(&[], by)
+                    } else {
+                        must(want.what == found.what && (want.what == CONSTANT || want.what == VARIABLE && by.is_none()));
+                        found.value
+                    }
+                } else {
+                    *rec as u64
+                };
+                given.push(val);
+            }
+            give(Border::Values, &given);
+            self.run_lib_setup(of.number, of.setup);
+            if of.globals_bytes > 0 {
+                self.run_lib_globals_fn(of.number, of.load_globals, first_frame, state.modules[i].globals.as_ptr() as u64);
+            }
+        }
+    }
 }

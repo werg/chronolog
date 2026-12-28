@@ -142,13 +142,20 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     const job: SlicedJob = { module: run.module, commitment: '', of: run.invocation }, name = 'private-balance-job'
     const { quantum, slices } = JSON.parse(readFileSync(at(name, 'slices.json'), 'utf8')) as { readonly quantum: number; readonly slices: readonly ProvedSlice[] }
     const proofs = slices.map((_, i) => new Uint8Array(readFileSync(at(name, `proof-${i}.bin`))))
-    const told = slices.map(({ outcome, fuel, instructions, stdout, stderr, state }): ToldSlice => ({
-      quantumFuel: quantum, fuel, instructions, stdout: hexToBytes(stdout), stderr: hexToBytes(stderr), ...(state === null ? { end: 'exit', code: Number.parseInt(outcome.slice(2, 4), 16) } : {
-        end: 'suspended', state: { memory: utf8(JSON.stringify({ v: 1, pageSize: 4096, byteLength: state.bytes, depth: Math.ceil(Math.log(state.bytes / 4096) / Math.log(MERKLE_FANOUT)), treeRoot: state.root })), frames: hexToBytes(state.frames), globals: hexToBytes(state.globals), unread: state.unread },
+    const told = slices.map(({ outcome, fuel, instructions, stdout, stderr, reads, effects, state }: ProvedSlice & { readonly reads?: string; readonly effects?: string; readonly state: (ProvedSlice['state'] & { readonly host?: string }) | null }): ToldSlice => ({
+      quantumFuel: quantum, fuel, instructions, stdout: hexToBytes(stdout), stderr: hexToBytes(stderr),
+      ...(reads === undefined ? {} : { reads: hexToBytes(reads) }),
+      ...(effects === undefined ? {} : { effects: hexToBytes(effects) }),
+      ...(state === null ? { end: 'exit', code: Number.parseInt(outcome.slice(2, 4), 16) } : {
+        end: 'suspended', state: {
+          memory: utf8(JSON.stringify({ v: 1, pageSize: 4096, byteLength: state.bytes, depth: Math.ceil(Math.log(state.bytes / 4096) / Math.log(MERKLE_FANOUT)), treeRoot: state.root })),
+          frames: hexToBytes(state.frames), globals: hexToBytes(state.globals), unread: state.unread,
+          ...(state.host === undefined ? {} : { hostState: hexToBytes(state.host) }),
+        },
       }),
     }))
     const names: string[] = [], hold = slicesHold(cas, job, proofs), follow = (all: readonly ToldSlice[], by = hold) => followJobSlices(job, null, all, by)
-    expect(await follow(told, async (name, i) => { names.push(bytesToHex(name)); await hold(name, i) }), 'the job ended').toBeNull()
+    expect(await follow(told, async (name, i, fromState, toState) => { names.push(bytesToHex(name)); await hold(name, i, fromState, toState) }), 'the job ended').toBeNull()
     expect(names).toEqual(slices.map(s => s.run))
     // All of them together wrote what the whole run did
     expect(told.map(t => decodeUtf8(t.stdout)).join('')).toBe(decodeUtf8(run.fields.stdout))

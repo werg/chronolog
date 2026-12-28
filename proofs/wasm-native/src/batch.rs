@@ -49,6 +49,7 @@ fn label(what: What) -> u128 {
         What::Run => 1,
         What::Translation => 2,
         What::Process => 5,
+        What::Slice => unreachable!("slices are folded by SliceChain"),
     }
 }
 fn hash(label: u128, of: &[u8]) -> [u8; 32] {
@@ -141,6 +142,9 @@ impl Batch {
     pub(crate) fn of(pins: &[(What, Pin)]) -> Result<Self, Error> {
         let mut alike: Vec<Alike> = vec![];
         for (what, pin) in pins {
+            if *what == What::Slice {
+                continue;
+            }
             let root = <[B128; 2]>::try_from(cells(&pin.root)).expect("32 bytes");
             match alike.iter_mut().find(|a| a.what == *what && a.any.form == pin.form) {
                 Some(a) => a.roots.push(root),

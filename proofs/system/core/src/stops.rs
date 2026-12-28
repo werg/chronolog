@@ -215,7 +215,16 @@ pub struct Asks {
 
 /// For each function of the module that isn't imported, where it asks (`slices` in `wasm-pausing.ts`).
 pub fn asks(module: &[u8], linking: LinkingMode) -> Fail<Vec<Asks>> {
-    let source = read(module, Of::OneShot(linking))?;
+    asks_of(module, Of::OneShot(linking))
+}
+
+/// Same as [`asks`], using `Of::Job` (matching `stops()` and `wasm-pausing.ts` for sliced job execution).
+pub fn asks_job(module: &[u8]) -> Fail<Vec<Asks>> {
+    asks_of(module, Of::Job)
+}
+
+fn asks_of(module: &[u8], of: Of) -> Fail<Vec<Asks>> {
+    let source = read(module, of)?;
     let summaries = source.bodies.iter().map(summary);
     let summaries = summaries.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     let heights = heights(&source, &summaries);

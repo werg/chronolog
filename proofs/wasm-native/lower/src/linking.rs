@@ -76,8 +76,11 @@ pub struct Links {
     pub deep: bool,
     /// Whether it has the global by which functions say that they threw.
     pub exceptions: bool,
-    /// Of a library: where its lines begin that set it up, and what it wants.
+    /// Of a library: where its lines begin that set it up, save/load its own mutable globals, and what it wants.
     pub setup: u32,
+    pub save_globals: u32,
+    pub load_globals: u32,
+    pub globals_bytes: u32,
     pub wanted: Vec<Wanted>,
 }
 
@@ -311,8 +314,89 @@ pub(super) fn setup(lib: &CompiledLibrary, place: Place, places: &[Far], upper: 
             f.i(I::Store { a: first, v: whither, off: to + 8 * WHERE_CELLS, bytes: 8, traps: false });
         }
     }
-    f.end(super::End::Return);
+    f.end(super::End::Settle);
     Ok(f)
+}
+
+/// Own mutable defined globals of a library: `(places_index, optional_upper_places_index, byte_offset, byte_len)` and total bytes.
+pub(super) fn library_changing(m: &CompiledModule) -> Result<(Vec<(usize, Option<usize>, u64, u32)>, u32), String> {
+    let n = m.imported_globals.len();
+    let mut upper_of: Vec<Option<usize>> = Vec::with_capacity(m.globals.len());
+    let mut u = 0usize;
+    for g in &m.globals {
+        if g.ty == ValType::V128 {
+            upper_of.push(Some(m.globals.len() + u));
+            u += 1;
+        } else {
+            upper_of.push(None);
+        }
+    }
+    let mut off = 0u64;
+    let mut out = Vec::new();
+    for (i, g) in m.globals.iter().enumerate().skip(n) {
+        if !g.mutable {
+            continue;
+        }
+        let bytes = match g.ty {
+            ValType::I32 | ValType::F32 => 4,
+            ValType::I64 | ValType::F64 => 8,
+            ValType::V128 => 16,
+            _ => return Err("a library global that is no number or vector has no slices yet".into()),
+        };
+        out.push((i, upper_of[i], off, bytes));
+        off += u64::from(bytes);
+    }
+    Ok((out, off as u32))
+}
+
+/// Zero-fuel helper lines run between slices to save (`save == true`) or restore (`save == false`)
+/// a library's own mutable defined globals to/from `SYSTEM_MEMORY` at `at_border::TO` / `at_border::FROM`.
+pub(super) fn library_globals_fn(
+    m: &CompiledModule,
+    place: Place,
+    places: &[Far],
+    changing: &[(usize, Option<usize>, u64, u32)],
+    save: bool,
+) -> Fun {
+    let mut f = Fun::new(0, 0, 0, place);
+    let border_word = if save {
+        crate::slices::at_border::TO
+    } else {
+        crate::slices::at_border::FROM
+    };
+    let at_r = f.reg();
+    f.i(I::Get(at_r, Far::Cell(Space::Border.first_cell() + border_word as u64)));
+    let at = R(at_r);
+    for &(idx, upper, off, bytes) in changing {
+        if bytes == 16 {
+            let up = upper.expect("v128 upper global");
+            if save {
+                let lo = f.reg();
+                f.i(I::Get(lo, places[idx]));
+                f.i(I::Store { a: at, v: R(lo), off: SYSTEM_MEMORY + off, bytes: 8, traps: false });
+                let hi = f.reg();
+                f.i(I::Get(hi, places[up]));
+                f.i(I::Store { a: at, v: R(hi), off: SYSTEM_MEMORY + off + 8, bytes: 8, traps: false });
+            } else {
+                let lo = f.reg();
+                f.i(I::Load { d: lo, a: at, off: SYSTEM_MEMORY + off, bytes: 8, traps: false });
+                f.i(I::Put(R(lo), places[idx]));
+                let hi = f.reg();
+                f.i(I::Load { d: hi, a: at, off: SYSTEM_MEMORY + off + 8, bytes: 8, traps: false });
+                f.i(I::Put(R(hi), places[up]));
+            }
+        } else if save {
+            let v = f.reg();
+            f.i(I::Get(v, places[idx]));
+            f.i(I::Store { a: at, v: R(v), off: SYSTEM_MEMORY + off, bytes, traps: false });
+        } else {
+            let v = f.reg();
+            f.i(I::Load { d: v, a: at, off: SYSTEM_MEMORY + off, bytes, traps: false });
+            f.i(I::Put(R(v), places[idx]));
+        }
+    }
+    f.end(super::End::Settle);
+    f
 }
 fn is_table(m: &CompiledModule, g: u32) -> bool {
     m.imported_globals.get(g as usize).is_some_and(|(module, name)| module == "env" && name == "__table_base")

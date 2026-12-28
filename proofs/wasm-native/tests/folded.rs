@@ -172,7 +172,7 @@ fn a_run_is_the_same_wherever_its_modules_are() {
 
 #[test]
 fn a_run_with_more_modules_than_places_is_refused_and_told_why() {
-    let modules: Vec<Vec<u8>> = (0..17u8).map(|n| [&b"\0asm\x01\0\0\0"[..], &[0, 2, 1, n]].concat()).collect();
+    let modules: Vec<Vec<u8>> = (0..33u8).map(|n| [&b"\0asm\x01\0\0\0"[..], &[0, 2, 1, n]].concat()).collect();
     let all: Vec<_> = modules.iter().map(|m| (&m[..], false)).collect();
     let why = folded::process(&all).err().unwrap().to_string();
     println!("{why}");

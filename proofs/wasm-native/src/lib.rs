@@ -15,6 +15,7 @@ pub mod modules;
 pub mod opening;
 pub mod record;
 pub mod sizes;
+pub mod slice_chain;
 pub mod slices;
 pub mod stated;
 pub mod system;

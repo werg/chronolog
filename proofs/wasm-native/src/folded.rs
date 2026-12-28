@@ -25,6 +25,7 @@ use crate::{
     modules::{Outline, Parts, Rooted},
     record::{Num, Tape, record},
     sizes::{Kind, of_class},
+    slice_chain::SliceChain,
     stated::{self, Apart, Class},
     system::{self, System},
     wide::Root,
@@ -40,13 +41,21 @@ pub enum What {
     /// A run beside the system ([`process`]), which has whatever the reference has for one. It says the run's name, then the digest of the list of its modules ([`List::known_by`]). The device makes that list, from the
     /// modules that a run is said to have.
     Process,
+    /// One slice of a job beside `slices.wasm` ([`slice_process`]). It says `[run_name(32), from_state(32), to_state(32), list_known_by(32)]` (128 bytes total).
+    Slice,
 }
 impl What {
     fn kind(self) -> Kind {
         match self {
             Self::Run => Kind::Hidden,
             Self::Translation => Kind::Translation,
-            Self::Process => Kind::Beside,
+            Self::Process | Self::Slice => Kind::Beside,
+        }
+    }
+    fn beside(self) -> Beside {
+        match self {
+            Self::Slice => Beside::FoldedSlice,
+            _ => Beside::Folded,
         }
     }
     /// How many bytes it says.
@@ -54,6 +63,7 @@ impl What {
         match self {
             Self::Run | Self::Process => 64,
             Self::Translation => 32,
+            Self::Slice => 128,
         }
     }
     /// How many of them the run itself shows.
@@ -61,6 +71,7 @@ impl What {
         match self {
             Self::Run => 64,
             Self::Translation | Self::Process => 32,
+            Self::Slice => 96,
         }
     }
     /// From the smallest to the largest. A proof has the number of its size here.
@@ -68,14 +79,14 @@ impl What {
         match self {
             Self::Run => &RUNS,
             Self::Translation => &TRANSLATIONS,
-            Self::Process => &PROCESSES,
+            Self::Process | Self::Slice => &PROCESSES,
         }
     }
-    /// The smallest size that has room for a run, as its number. None if the largest hasn't. `program`: whose run it is, which a [`What::Process`] needs places for.
+    /// The smallest size that has room for a run, as its number. None if the largest hasn't. `program`: whose run it is, which a [`What::Process`] or [`What::Slice`] needs places for.
     pub fn size_for(self, program: &Program, run: &Run) -> Option<usize> {
         let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
         let modules = match self {
-            Self::Process => Outline::of(program).modules.split_off(1),
+            Self::Process | Self::Slice => Outline::of(program).modules.split_off(1),
             _ => vec![],
         };
         self.sizes().iter().position(|size| {
@@ -92,15 +103,24 @@ pub fn modules<'a>(module: &'a [u8], others: &[&'a [u8]]) -> Vec<(&'a [u8], bool
 }
 /// A run's program, as a proof of a [`What::Process`] takes it: the system, and these modules in their places. The run is made with it (`stated::run_process`).
 pub fn process(modules: &[(&[u8], bool)]) -> Result<Program, Error> {
-    let rows = modules.iter().map(|(module, exceptions)| Ok(tables(module, *exceptions)?.1)).collect::<Result<Vec<_>, Error>>()?;
+    let rows = modules.iter().map(|(module, exceptions)| Ok(tables_beside(Beside::Folded, module, *exceptions)?.1)).collect::<Result<Vec<_>, Error>>()?;
     let set = SETS.into_iter().find(|set| in_places(set, &rows).is_some()).ok_or_else(|| too_many(&rows))?;
     let places = in_places(set, &rows).into_iter().flatten().map(|of| of.map(|i| modules[i]));
     stated::in_places(&places.collect::<Vec<_>>())
 }
+/// A slice job's program, as a proof of a [`What::Slice`] takes it: `slices.wasm`, with `modules[0]` lowered for slicing and its libraries/other modules in their places.
+pub fn slice_process(modules: &[(&[u8], bool)]) -> Result<Program, Error> {
+    let rows = modules.iter().map(|(module, exceptions)| Ok(tables_beside(Beside::FoldedSlice, module, *exceptions)?.1)).collect::<Result<Vec<_>, Error>>()?;
+    let set = SETS.into_iter().find(|set| in_places(set, &rows).is_some()).ok_or_else(|| too_many(&rows))?;
+    let placed = in_places(set, &rows).ok_or_else(|| too_many(&rows))?;
+    let main_at = placed.iter().position(|of| *of == Some(0));
+    let places: Vec<_> = placed.into_iter().map(|of| of.map(|i| modules[i])).collect();
+    stated::in_places_slices(&places, main_at)
+}
 fn too_many(rows: &[[usize; 2]]) -> Error {
     let most: Vec<String> = SETS.iter().map(|set| {
         let of = |tables| set.iter().filter(|rows| **rows == tables).count();
-        format!("{} small, {} large and {} huge", of(SMALL), of(LARGE), of(HUGE))
+        format!("{} small, {} large, {} wide and {} huge", of(SMALL), of(LARGE), of(WIDE), of(HUGE))
     }).collect();
     format!("too many modules for a folded proof: the run has {}, and there are places for {}", rows.len(), most.join(", or ")).into()
 }
@@ -116,28 +136,40 @@ fn in_places(set: &[[usize; 2]], rows: &[[usize; 2]]) -> Option<Vec<Option<usize
 /// A module's root for a [`What::Process`]: at the rate of the proofs that are folded, and in the smallest tables of [`TABLES`] that it fits. Whoever checks makes it from the module itself, or has it from a list that
 /// they trust. `exceptions`: see [`stated::in_order`].
 pub fn rooted(module: &[u8], exceptions: bool) -> Result<Rooted, Error> {
-    let (parts, rows) = tables(module, exceptions)?;
+    let (parts, rows) = tables_beside(Beside::Folded, module, exceptions)?;
     Rooted::within(parts, rows, INNER)
 }
-fn tables(module: &[u8], exceptions: bool) -> Result<(Parts, [usize; 2]), Error> {
-    let parts = stated::alone(Beside::Folded, module, exceptions)?;
+/// A module's root for a [`What::Slice`].
+pub fn rooted_slice(module: &[u8], exceptions: bool) -> Result<Rooted, Error> {
+    let (parts, rows) = tables_beside(Beside::FoldedSlice, module, exceptions)?;
+    Rooted::within(parts, rows, INNER)
+}
+fn tables_beside(beside: Beside, module: &[u8], exceptions: bool) -> Result<(Parts, [usize; 2]), Error> {
+    let parts = stated::alone(beside, module, exceptions)?;
     let own = log_rows([parts.lines.len(), parts.cells.len(), parts.spans.len()]);
     let room = TABLES.into_iter().find(|room| own.iter().zip(room).all(|(own, room)| own <= room));
     Ok((parts, room.ok_or("a module that is larger than any that a folded proof has room for")?))
 }
-/// The list that a proof of this size says, if its run has the modules with these roots ([`rooted`]), in the order of [`modules`], and no others. A place without one has the root of nothing.
+/// The list that a [`What::Process`] proof of this size says, if its run has the modules with these roots ([`rooted`]), in the order of [`modules`], and no others. A place without one has the root of nothing.
 pub fn list(size: usize, roots: &[Rooted]) -> Result<List, Error> {
+    list_beside(Beside::Folded, size, roots)
+}
+/// The list that a [`What::Slice`] proof of this size says, for roots made with [`rooted_slice`].
+pub fn slice_list(size: usize, roots: &[Rooted]) -> Result<List, Error> {
+    list_beside(Beside::FoldedSlice, size, roots)
+}
+fn list_beside(beside: Beside, size: usize, roots: &[Rooted]) -> Result<List, Error> {
     let set = What::Process.sizes().get(size).ok_or("a size that there isn't")?.modules;
     let rows: Vec<_> = roots.iter().map(|root| root.log_rows).collect();
     let places = in_places(set, &rows).ok_or("a size without places for these modules")?;
     let places: Vec<_> = places.into_iter().zip(set).map(|(of, rows)| of.map_or_else(|| stated::empty_root(*rows), |i| roots[i])).collect();
-    Ok(list_of(places.iter().map(|of| (of.log_rows, of.root))))
+    Ok(list_of(beside, places.iter().map(|of| (of.log_rows, of.root))))
 }
-fn list_of(places: impl Iterator<Item = ([usize; 2], Root)>) -> List {
-    List(places.map(|(rows, root)| Entry { form: form(rows), root }).collect())
+fn list_of(beside: Beside, places: impl Iterator<Item = ([usize; 2], Root)>) -> List {
+    List(places.map(|(rows, root)| Entry { form: form(beside, rows), root }).collect())
 }
-fn form(log_rows: [usize; 2]) -> listed::Form {
-    listed::Form { beside: Beside::Folded, log_rows, log_inverse_rate: INNER }
+fn form(beside: Beside, log_rows: [usize; 2]) -> listed::Form {
+    listed::Form { beside, log_rows, log_inverse_rate: INNER }
 }
 
 /// Rates of the code, as powers of a half: of the proofs that never leave the prover, of the folds between, and of the one that leaves it.
@@ -163,18 +195,27 @@ impl Size {
 const fn size(class: usize, shards: usize) -> Size {
     Size { class, shards, modules: &[] }
 }
-/// Tables for modules, as rows of lines and of cells: for 344,000 lines and 118,000 cells, which programs of up to 1 MB stay under and Node.js has just room in; for 1,376,000 and 237,000, as the shell of the sandbox with all of
-/// its commands needs them (986,000 and 53,000); and for 5,505,000 and 475,000, as CPython does (3,070,000 and 468,000).
+/// Tables for modules, as rows of lines and of cells: for 344,000 lines and 118,000 cells (`SMALL`, up to 1 MB and Node.js);
+/// for 1,376,000 and 237,000 (`LARGE`, the shell with all commands); for 2,752,000 and 475,000 (`WIDE`, OpenBLAS at 2.55M lines
+/// and numpy's `_multiarray_umath` at 1.99M lines); and for 5,505,000 and 475,000 (`HUGE`, CPython at 3.07M lines).
 const SMALL: [usize; 2] = [13, 11];
 const LARGE: [usize; 2] = [15, 12];
+const WIDE: [usize; 2] = [16, 13];
 const HUGE: [usize; 2] = [17, 13];
-pub(crate) const TABLES: [[usize; 2]; 3] = [SMALL, LARGE, HUGE];
-/// The places of a run's modules: for small programs, for commands of the shell and what they start, and with CPython. All of them are proved once for a run, so what an empty place costs is little, but a proof shows
-/// which of these it has. A library has to be in one of the first 31 places.
-const SETS: [&[[usize; 2]]; 3] = [
+pub(crate) const TABLES: [[usize; 2]; 4] = [SMALL, LARGE, WIDE, HUGE];
+/// The places of a run's modules: for small programs (4), for shell commands (8), for CPython (16), and for CPython with
+/// large scientific libraries such as numpy's OpenBLAS + `_multiarray_umath` + extensions (32). All of them are proved once
+/// for a run, so what an empty place costs is little, but a proof shows which of these it has.
+const SETS: [&[[usize; 2]]; 4] = [
     &[SMALL; 4],
     &[LARGE, LARGE, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL],
     &[HUGE, LARGE, LARGE, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL],
+    &[
+        HUGE, WIDE, WIDE, LARGE, LARGE,
+        SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL,
+        SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL,
+        SMALL, SMALL, SMALL, SMALL, SMALL, SMALL, SMALL,
+    ],
 ];
 const fn beside(class: usize, shards: usize, modules: &'static [[usize; 2]]) -> Size {
     Size { class, shards, modules }
@@ -232,11 +273,12 @@ impl Pin {
         [&self.root[..], &(form.len() as u32).to_le_bytes(), &form].concat()
     }
 }
-/// The list: for each size of each kind its pin, first those of runs, and at the end that of batches (`batch`). Empty if it isn't one of these sizes.
+/// The list: for each size of each kind its pin, first those of runs, then batch, then slice chains. Empty if it isn't one of these sizes.
 #[derive(Default)]
 struct Circuits {
     all: Vec<(What, Pin)>,
     batch: Option<Pin>,
+    slice_chain: Option<Pin>,
 }
 fn circuits() -> &'static Circuits {
     static LIST: OnceLock<Circuits> = OnceLock::new();
@@ -254,9 +296,10 @@ fn read(mut rest: &[u8]) -> Option<Circuits> {
     let all = KINDS.iter().flat_map(|what| what.sizes().iter().map(|_| *what));
     let all = all.map(|what| Some((what, one()?))).collect::<Option<_>>()?;
     let batch = Some(one()?);
-    rest.is_empty().then_some(Circuits { all, batch })
+    let slice_chain = Some(one()?);
+    rest.is_empty().then_some(Circuits { all, batch, slice_chain })
 }
-const KINDS: [What; 3] = [What::Run, What::Translation, What::Process];
+const KINDS: [What; 4] = [What::Run, What::Translation, What::Process, What::Slice];
 
 pub(crate) fn pin(what: What, size: u8) -> Option<&'static Pin> {
     let mut own = circuits().all.iter().filter(|(of, _)| *of == what);
@@ -271,6 +314,9 @@ pub(crate) fn all_pins() -> Result<Vec<(What, Pin)>, Error> {
 pub(crate) fn batch_pin() -> Option<&'static Pin> {
     circuits().batch.as_ref()
 }
+pub(crate) fn slice_chain_pin() -> Option<&'static Pin> {
+    circuits().slice_chain.as_ref()
+}
 /// The list of circuits as this source has them. It takes some minutes.
 pub fn make_pins() -> Result<Vec<u8>, Error> {
     let mut all = vec![];
@@ -283,7 +329,8 @@ pub fn make_pins() -> Result<Vec<u8>, Error> {
         layers.clear();
     }
     let batch = Batch::of(&all)?.pin();
-    let pins = all.iter().map(|(_, pin)| pin).chain([&batch]);
+    let slice_chain = SliceChain::of(&all)?.pin();
+    let pins = all.iter().map(|(_, pin)| pin).chain([&batch, &slice_chain]);
     Ok(pins.flat_map(Pin::bytes).collect())
 }
 
@@ -336,8 +383,8 @@ impl Shards {
         let of = match what {
             What::Run => Of::One(Class::new(stated::hidden(), class, shards, INNER)?),
             What::Translation => Of::One(Class::new(stated::translation(), class, shards, INNER)?),
-            What::Process => {
-                let of = Apart::new(class, shards, modules, INNER)?;
+            What::Process | What::Slice => {
+                let of = Apart::new_beside(what.beside(), class, shards, modules, INNER)?;
                 let layer = match known.get(&(what, modules.len(), 0)) {
                     Some(layer) => layer.clone(),
                     None => {
@@ -350,14 +397,15 @@ impl Shards {
                 Of::Apart(of, layer)
             }
         };
+        let is_apart = matches!(what, What::Process | What::Slice);
         // The proof of the modules takes the room of the others in the last circuit
-        let left = if what == What::Process { 1 } else { AT_ONCE };
+        let left = if is_apart { 1 } else { AT_ONCE };
         let mut this = Self {
             what,
             of,
             layers: vec![],
         };
-        while this.n_shards() / this.below(this.layers.len()) > left || what == What::Process && this.layers.is_empty() {
+        while this.n_shards() / this.below(this.layers.len()) > left || is_apart && this.layers.is_empty() {
             let at = this.layers.len();
             let shards = this.below(at) * this.at_once(at);
             let layer = match known.get(&(what, class, shards)) {
@@ -451,7 +499,7 @@ impl Shards {
             let n = self.n_shards() / self.below(last);
             match (&self.of, below) {
                 (Of::Apart(of, layer), below) => {
-                    let known = roots_of(of, list, modules.map(|m| m.1))?;
+                    let known = roots_of(self.what.beside(), of, list, modules.map(|m| m.1))?;
                     let modules = Part {
                         fold: &layer.checker,
                         shards: 1,
@@ -500,7 +548,7 @@ impl Shards {
         let tape = part_of_modules(apart, &own, Some(&proofs[self.n_shards()..][..1]))?;
         let modules = layer.prove(&tape, &mut rng)?;
         let places = apart.outline.modules.iter().zip(roots).skip(1);
-        let list = list_of(places.map(|(rows, root)| (*rows, *root))).known_by();
+        let list = list_of(self.what.beside(), places.map(|(rows, root)| (*rows, *root))).known_by();
         self.fold(proofs, &common, &[says, &list].concat(), Some((&modules, roots)), rng)
     }
     /// `proofs`: those of the shards first, and the work, if there is any, last.
@@ -527,13 +575,13 @@ fn part_of_modules(of: &Apart, common: &[B128], proof: Option<&[Vec<u8>]>) -> Re
     out.map(|()| tape)
 }
 /// The roots of a run's modules by their places: that of the system, which is part of the circuit, and those whose list has this digest.
-fn roots_of(of: &Apart, list: &[u8], roots: Option<&[Root]>) -> Result<Vec<[Num; 2]>, Error> {
+fn roots_of(beside: Beside, of: &Apart, list: &[u8], roots: Option<&[Root]>) -> Result<Vec<[Num; 2]>, Error> {
     if roots.is_some_and(|roots| roots.len() != of.modules.len() + 1 || roots[0] != of.own) {
         return Err("another number of modules than there are places, or another system".into());
     }
     let mut all = vec![system::root_of(Some(&of.own), Num::from)];
     all.extend((1..=of.modules.len()).map(|n| system::root_of(roots.map(|roots| &roots[n][..]), Num::said)));
-    let digest = listed::record(of.modules.iter().map(|rows| form(*rows)), &all[1..]);
+    let digest = listed::record(of.modules.iter().map(|rows| form(beside, *rows)), &all[1..]);
     // It is said in words, like all else that a proof says
     for (half, cell) in list.as_chunks::<16>().0.iter().zip(&digest) {
         for (word, half) in half.as_chunks::<8>().0.iter().zip(cell.halves()) {
@@ -587,7 +635,7 @@ impl SetUp {
         says: &[u8],
         rng: impl CryptoRng,
     ) -> Result<Folded, Error> {
-        if self.shards.what == What::Process {
+        if matches!(self.shards.what, What::Process | What::Slice) {
             return Err("a run whose modules have to be on a list".into());
         }
         if says.len() != self.shards.what.len() {
@@ -604,6 +652,16 @@ impl SetUp {
             return Err("a run that takes other proofs has one only with them folded into it".into());
         }
         self.prove_by(program, run, name, rng)
+    }
+    /// The same of a [`What::Slice`]: `shows` is the 96 bytes `[run_name, from_state, to_state]`. The proof says `[shows, slice_list]`.
+    pub fn prove_slice(&self, program: &Program, run: impl Borrow<Run>, shows: &[u8; 96], rng: impl CryptoRng) -> Result<Folded, Error> {
+        if self.shards.what != What::Slice {
+            return Err("a proof that is not a slice".into());
+        }
+        if !run.borrow().claims.is_empty() {
+            return Err("a slice that takes other proofs has one only with them folded into it".into());
+        }
+        self.prove_by(program, run, shows, rng)
     }
     fn prove_by(&self, program: &Program, run: impl Borrow<Run>, says: &[u8], mut rng: impl CryptoRng) -> Result<Folded, Error> {
         let tape = self.shards.prove(program, run, says, &mut rng)?;
@@ -643,7 +701,7 @@ mod tests {
             let of = Apart::new(size.class, size.shards, size.modules, INNER).unwrap();
             let words = [&of.pair.shards, &of.pair.modules].map(|of| of.committed_words().ilog2() as usize);
             println!("{size:?}: {words:?}, {}", of.pair.shards.soundness);
-            if words != [size.class, [22, 24, 26][i / LONG.len()]] {
+            if words != [size.class, [22, 24, 26, 26][i / LONG.len()]] {
                 wrong.push(size);
             }
         }

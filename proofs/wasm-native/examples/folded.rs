@@ -34,7 +34,7 @@ fn prove(what: What, program: &Program, run: Run, says: &[u8], roots: &[Rooted])
     let kind = match what {
         What::Run => Kind::Hidden,
         What::Translation => Kind::Translation,
-        What::Process => Kind::Beside,
+        What::Process | What::Slice => Kind::Beside,
     };
     println!("one shard: class {:?}", class_for(kind, &rows, 0, 1 << 29));
     let size = what.size_for(program, &run).unwrap_or_else(|| panic!("no size is large enough: {:?}", run.n_rows()));
@@ -42,9 +42,14 @@ fn prove(what: What, program: &Program, run: Run, says: &[u8], roots: &[Rooted])
     let with = timed("set up", || SetUp::new(what, size).unwrap());
     let proof = timed("prove", || match what {
         What::Process => with.prove_process(program, run, says.try_into().unwrap(), rng()).unwrap(),
+        What::Slice => with.prove_slice(program, run, says.try_into().unwrap(), rng()).unwrap(),
         _ => with.prove(program, run, says, rng()).unwrap(),
     });
-    let list = if what == What::Process { folded::list(size, roots).unwrap().known_by().to_vec() } else { vec![] };
+    let list = match what {
+        What::Process => folded::list(size, roots).unwrap().known_by().to_vec(),
+        What::Slice => folded::slice_list(size, roots).unwrap().known_by().to_vec(),
+        _ => vec![],
+    };
     let says = &[says, &list].concat();
     println!("  {} bytes", proof.proof.len());
     if let Some(dir) = std::env::var_os("SAVE") {

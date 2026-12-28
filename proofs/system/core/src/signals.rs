@@ -34,6 +34,24 @@ pub struct Begins {
 }
 
 impl Signals {
+    /// Converts to canonical `SignalsState` for checkpoint hashing.
+    pub fn to_state(&self) -> crate::state_format::SignalsState {
+        crate::state_format::SignalsState {
+            caught: self.caught,
+            ignored: self.ignored,
+            blocked: self.blocked.iter().map(|(&t, &m)| (t, m)).collect(),
+            pending: self.pending.iter().map(|&s| s as u32).collect(),
+        }
+    }
+    /// Restores from canonical `SignalsState`.
+    pub fn from_state(s: &crate::state_format::SignalsState) -> Self {
+        Self {
+            caught: s.caught,
+            ignored: s.ignored,
+            blocked: s.blocked.iter().copied().collect(),
+            pending: s.pending.iter().map(|&sig| sig as i32).collect(),
+        }
+    }
     /// `sig_state`: those that wait, and those that it ignores.
     pub(crate) fn state(&self) -> (u64, u64) {
         (self.pending.iter().fold(0, |all, &signal| all | bit(signal)), self.ignored)

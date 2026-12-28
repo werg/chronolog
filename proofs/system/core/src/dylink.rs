@@ -703,10 +703,14 @@ pub(crate) mod runtime {
 
     pub struct LinkedRecord {
         pub path: String,
+        pub hash: [u8; 32],
         pub global: bool,
         pub refs: u32,
         pub memory_base: u32,
+        pub table_base: u32,
         pub needed: Vec<usize>,
+        pub bindings: Vec<(String, i64)>,
+        pub own_globals: Vec<Global>,
         pub instance: Instance,
     }
 
@@ -1280,9 +1284,171 @@ pub(crate) mod runtime {
 
     struct Planned {
         path: String,
+        hash: [u8; 32],
         side: SideModule,
         needed: Vec<usize>,
         module: Option<Module>,
+        own_global_names: Vec<String>,
+    }
+
+    /// Exports every defined mutable user global of a metered side module (excluding `__chronolog_turn_end`)
+    /// so `snapshot_link_state` can capture exact byte-for-byte library globals matching `wasm-continuation-prototype.ts`.
+    fn export_side_own_globals(metered: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
+        use crate::admission::{constant, sections};
+        use crate::meter::{encode_u32, WASM_TURN_END_GLOBAL_EXPORT};
+        let mut imp_globals: u32 = 0;
+        let mut turn_end_idx: Option<u32> = None;
+        let read_str = |r: &mut crate::meter::Reader<'_>| -> Result<String, String> {
+            let len = r.u32().map_err(|e| e.0)? as usize;
+            let end = r.pos.checked_add(len).filter(|&e| e <= r.bytes.len()).ok_or("unexpected_end")?;
+            let s = &r.bytes[r.pos..end];
+            r.pos = end;
+            core::str::from_utf8(s).map(|s| s.to_string()).map_err(|_| "invalid utf8".to_string())
+        };
+        for (id, mut r) in sections(metered).map_err(|e| e.0)? {
+            if id == 2 {
+                let n = r.u32().map_err(|e| e.0)?;
+                for _ in 0..n {
+                    let _m = read_str(&mut r)?;
+                    let _f = read_str(&mut r)?;
+                    let kind = r.byte().map_err(|e| e.0)?;
+                    match kind {
+                        0 => { let _ = r.u32().map_err(|e| e.0)?; }
+                        1 => {
+                            let _ = r.byte().map_err(|e| e.0)?;
+                            let f = r.byte().map_err(|e| e.0)?;
+                            let _ = r.u32().map_err(|e| e.0)?;
+                            if f & 1 != 0 { let _ = r.u32().map_err(|e| e.0)?; }
+                        }
+                        2 => {
+                            let f = r.byte().map_err(|e| e.0)?;
+                            let _ = r.u32().map_err(|e| e.0)?;
+                            if f & 1 != 0 { let _ = r.u32().map_err(|e| e.0)?; }
+                        }
+                        3 => {
+                            let _ = r.byte().map_err(|e| e.0)?;
+                            let _ = r.byte().map_err(|e| e.0)?;
+                            imp_globals += 1;
+                        }
+                        4 => {
+                            let _ = r.byte().map_err(|e| e.0)?;
+                            let _ = r.u32().map_err(|e| e.0)?;
+                        }
+                        _ => return Err(format!("unknown import kind {kind}")),
+                    }
+                }
+            } else if id == 7 {
+                let n = r.u32().map_err(|e| e.0)?;
+                for _ in 0..n {
+                    let name = read_str(&mut r)?;
+                    let kind = r.byte().map_err(|e| e.0)?;
+                    let idx = r.u32().map_err(|e| e.0)?;
+                    if kind == 3 && name == WASM_TURN_END_GLOBAL_EXPORT {
+                        turn_end_idx = Some(idx);
+                    }
+                }
+            }
+        }
+        let mut names = Vec::new();
+        let mut entries = Vec::new();
+        let mut out = metered[..8].to_vec();
+        let mut wrote_exports = false;
+        for (id, mut r) in sections(metered).map_err(|e| e.0)? {
+            let mut body = r.bytes.to_vec();
+            if id == 6 {
+                let n = r.u32().map_err(|e| e.0)?;
+                for i in 0..n {
+                    let _ty = r.byte().map_err(|e| e.0)?;
+                    let mut_flag = r.byte().map_err(|e| e.0)?;
+                    constant(&mut r, &[]).map_err(|e| e.0)?;
+                    let g_idx = imp_globals + i;
+                    if mut_flag == 1 && turn_end_idx != Some(g_idx) {
+                        let name = format!("__chronolog_side_global_{i}");
+                        encode_u32(&mut entries, name.len() as u32);
+                        entries.extend_from_slice(name.as_bytes());
+                        entries.push(3);
+                        encode_u32(&mut entries, g_idx);
+                        names.push(name);
+                    }
+                }
+            } else if id == 7 && !names.is_empty() {
+                wrote_exports = true;
+                let n = r.u32().map_err(|e| e.0)?;
+                body.clear();
+                encode_u32(&mut body, n + names.len() as u32);
+                body.extend_from_slice(&r.bytes[r.pos..]);
+                body.append(&mut entries);
+            }
+            if id > 7 && !wrote_exports && !names.is_empty() {
+                wrote_exports = true;
+                let mut sec7 = Vec::new();
+                encode_u32(&mut sec7, names.len() as u32);
+                sec7.append(&mut entries);
+                out.push(7);
+                encode_u32(&mut out, sec7.len() as u32);
+                out.append(&mut sec7);
+            }
+            out.push(id);
+            encode_u32(&mut out, body.len() as u32);
+            out.append(&mut body);
+        }
+        if !wrote_exports && !names.is_empty() {
+            let mut sec7 = Vec::new();
+            encode_u32(&mut sec7, names.len() as u32);
+            sec7.append(&mut entries);
+            out.push(7);
+            encode_u32(&mut out, sec7.len() as u32);
+            out.append(&mut sec7);
+        }
+        Ok((out, names))
+    }
+
+    impl DynamicLinkRuntime {
+        /// Snapshots canonical `LinkState` (matching `job-state-format.ts` / `state_format.rs`) when libraries have been used.
+        pub fn snapshot_link_state<T>(&self, ctx: impl wasmi::AsContext<Data = T>) -> Option<crate::state_format::LinkState> {
+            use crate::state_format::{LinkState, LinkedModuleState};
+            if !self.used && self.modules.is_empty() && self.error.is_none() && self.error_buffer == 0 {
+                return None;
+            }
+            let modules = self.modules.iter().map(|m| {
+                let mut globals = Vec::new();
+                for g in &m.own_globals {
+                    match g.get(&ctx) {
+                        Val::I32(v) => globals.extend_from_slice(&v.to_le_bytes()),
+                        Val::I64(v) => globals.extend_from_slice(&v.to_le_bytes()),
+                        Val::F32(v) => globals.extend_from_slice(&v.to_bits().to_le_bytes()),
+                        Val::F64(v) => globals.extend_from_slice(&v.to_bits().to_le_bytes()),
+                        Val::V128(v) => globals.extend_from_slice(&v.as_u128().to_le_bytes()),
+                        _ => {}
+                    }
+                }
+                LinkedModuleState {
+                    path: m.path.clone(),
+                    hash: m.hash,
+                    global: m.global,
+                    refs: m.refs,
+                    memory_base: m.memory_base,
+                    table_base: m.table_base,
+                    needed: m.needed.iter().map(|&n| n as u32).collect(),
+                    bindings: m.bindings.clone(),
+                    globals,
+                }
+            }).collect();
+            let mut slots: Vec<(u32, i32, String)> = self
+                .slot_of
+                .iter()
+                .filter(|(_, &idx)| idx >= self.main_table_end)
+                .map(|((prov, name), &idx)| (idx, *prov, name.clone()))
+                .collect();
+            slots.sort_by_key(|(idx, _, _)| *idx);
+            Some(LinkState {
+                table_size: self.table_size,
+                error_buffer: self.error_buffer,
+                last_error: self.error.clone(),
+                modules,
+                slots,
+            })
+        }
     }
 
     fn static_dl_name(name: &str) -> &'static str {
@@ -1395,6 +1561,7 @@ pub(crate) mod runtime {
             }
             visiting.insert(file_path.clone());
             let bytes = file_bytes.ok_or_else(|| CallError::Link(format!("{file_path}: cannot open shared object file")))?;
+            let hash = crate::statement::sha256(&[&bytes]);
             let side = parse_side_module(&bytes).map_err(|msg| CallError::Link(format!("{file_path}: {msg}")))?;
             let dir: String = match file_path.rfind('/') {
                 Some(0) | None => String::from("/"),
@@ -1411,7 +1578,7 @@ pub(crate) mod runtime {
                 let dep_idx = visit(caller, sh, proc, dl, plan, visiting, dep_path, dep_bytes)?;
                 needed.push(dep_idx);
             }
-            plan.push(Planned { path: file_path.clone(), side, needed, module: None });
+            plan.push(Planned { path: file_path.clone(), hash, side, needed, module: None, own_global_names: Vec::new() });
             visiting.remove(&file_path);
             Ok(dl.modules.len() + plan.len() - 1)
         }
@@ -1567,7 +1734,9 @@ pub(crate) mod runtime {
                     return Err(unlike::<T>(&p.path, &why));
                 }
             };
-            let compiled = match Module::new(&engine, &metered.bytes) {
+            let (exposed_bytes, own_global_names) = export_side_own_globals(&metered.bytes)
+                .map_err(|e| T::dl_make_host_error(Stop::Fault(e)))?;
+            let compiled = match Module::new(&engine, &exposed_bytes) {
                 Ok(m) => m,
                 Err(e) => {
                     caller.data_mut().dl_put_state(sh, proc, dl);
@@ -1575,6 +1744,7 @@ pub(crate) mod runtime {
                 }
             };
             p.module = Some(compiled);
+            p.own_global_names = own_global_names;
         }
 
         // Ensure main exports aligned_alloc (matching wasm-dynamic-linking.ts).
@@ -1749,12 +1919,33 @@ pub(crate) mod runtime {
                 }
             };
             T::dl_loaded(caller, &instance);
+            let mut bindings: Vec<(String, i64)> = Vec::with_capacity(p.side.imports.len());
+            for (j, imp) in p.side.imports.iter().enumerate() {
+                let key = format!("{}.{}", imp.module.as_str(), imp.name);
+                let prov = resolved[k][j];
+                if imp.module == SideImportModule::Env && prov != HOST_PROVIDER {
+                    bindings.push((key, prov as i64));
+                } else if imp.module != SideImportModule::Env {
+                    // Placeholder; filled when GOT values are written below
+                    bindings.push((key, 0));
+                }
+            }
+            let own_globals: Vec<Global> = p.own_global_names.iter().filter_map(|name| {
+                match instance.get_export(&*caller, name) {
+                    Some(Extern::Global(g)) => Some(g),
+                    _ => None,
+                }
+            }).collect();
             dl.modules.push(LinkedRecord {
                 path: p.path.clone(),
+                hash: p.hash,
                 global,
                 refs: if index == root_index { 1 } else { 0 },
                 memory_base,
+                table_base,
                 needed: p.needed.clone(),
+                bindings,
+                own_globals,
                 instance,
             });
         }
@@ -1770,6 +1961,10 @@ pub(crate) mod runtime {
             match val {
                 Ok(v) => {
                     let _ = g.set(&mut *caller, Val::I32(v as i32));
+                    let key = format!("{}.{}", imp.module.as_str(), imp.name);
+                    if let Some(entry) = dl.modules[index].bindings.iter_mut().find(|(k, _)| *k == key) {
+                        entry.1 = v as i64;
+                    }
                 }
                 Err(CallError::Link(msg)) => {
                     let v = dl.fail(msg);

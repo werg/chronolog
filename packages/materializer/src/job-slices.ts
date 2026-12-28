@@ -2,14 +2,17 @@
  * Slices of a long job that were proved (docs/WASM_NATIVE_JOBS.md): what a device makes of them without running anything. For now of one process without files, which has nothing open but its streams.
  * `proofs/wasm-native/src/slices.rs` gives the same names. Whether a slice is true, `holds` says (`slicesHold`), for a name that is made here from the state that the device already has.
  */
-import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, runFuel, sha256Sync, type SLICE_ENDS, SLICE_RULES, sliceOutcome, type StatedRun, stateRun, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, blake3Sync, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, runFuel, sha256Sync, type SLICE_ENDS, SLICE_RULES, sliceOutcome, type StatedRun, stateRun, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { type CasPartition, casRef, computeCasHash, type ContentAddressedStore, parseCasRef, readBlobDag, tryDecodeMerklePageManifest } from '@chronolog/records'
-import { type ModuleRoots, moduleRoots } from './module-roots.js'
+import { type CasPartition, casRef, computeCasHash, type ContentAddressedStore, decodeTreeNode, parseCasRef, readBlobDag, readMerklePageFile, tryDecodeMerklePageManifest } from '@chronolog/records'
+import { decodeHostProcessState, encodeCheckpointProcessState, encodePlainHostProcessState, processStateNameV2, putLinkRoot } from './job-state-format.js'
+import { type ModuleRoots, moduleRoots, type RunModule } from './module-roots.js'
 import { processProofVerifier } from './process-proof-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { WASM_MERKLE_CHECKPOINT_FORMAT } from './wasm-checkpoint-parts.js'
-import { KEPT_STDIO_BYTES, putCheckpoint, type StoredMerkleCheckpoint } from './wasi-proc-v3-quantum.js'
+import { compileWasmContinuation, compileWasmContinuationSide } from './wasm-continuation-compiler.js'
+import { programCommitment, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
+import { KEPT_STDIO_BYTES, putCheckpoint, putWasmContinuationProgram, readContinuationProgram, type StoredMerkleCheckpoint } from './wasi-proc-v3-quantum.js'
 import { FuelMeter } from './wasm-sandbox.js'
 import { stableJson, type WasiProcessInvocation, wasiProcessQuestion } from './wasi-process-statement.js'
 
@@ -18,12 +21,42 @@ const NONE = new Uint8Array()
 const NOTHING = new Uint8Array(32)
 /** Behind a program's own globals the runtime keeps how much fuel is left, and 8 bytes that such a job never sets. */
 const RUNTIME_GLOBALS = 16
+/** Domain separator matching `proofs/system/core/src/state_format.rs` (`ENDED_STATE_DOMAIN`). */
+const ENDED_STATE_DOMAIN = utf8('chronolog-wasm-ended/v2\0')
+/** Domain separator matching `proofs/wasm-native/src/slice_chain.rs` (`SLICE_RUNS_NODE_LABEL = 7`). */
+const SLICE_RUNS_NODE_LABEL = new Uint8Array([7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+/** Terminal state digest of an ended slice (`ended_state` in `proofs/system/core/src/state_format.rs`). */
+export function endedState(runName: Uint8Array): Uint8Array {
+  return sha256Sync(concatBytes(ENDED_STATE_DOMAIN, runName))
+}
+
+/** Canonical Merkle tree root of an ordered sequence of slice `run_name`s (matches `slice_chain::runs_root`). */
+export function sliceRunsRoot(runNames: readonly Uint8Array[]): Uint8Array {
+  if (runNames.length === 0) return no('EMPTY_CHAIN')
+  let level: Uint8Array[] = [...runNames]
+  while (level.length > 1) {
+    const next: Uint8Array[] = []
+    for (let i = 0; i < level.length; i += 2) {
+      const a = level[i]!, b = level[i + 1]
+      next.push(b === undefined ? a : blake3Sync(concatBytes(SLICE_RUNS_NODE_LABEL, a, b)))
+    }
+    level = next
+  }
+  return level[0]!
+}
 
 /** What is asked of a job, the same in all its slices. */
 export interface SlicedJob {
   readonly module: string
   /** Of the program as the runtime compiled it. A checkpoint says it, and no proof does: who starts a job knows it. */
   readonly commitment: string
+  /** Optional device-trusted compiled main continuation program CAS ref (used when rebuilding side modules for dynamic libraries). */
+  readonly program?: string
+  /** Optional main-program compile profile when `program` is omitted; defaults to `{ maxMemoryBytes: of.maxMemoryBytes, allowWasi: true, polls: 'io+fuel', residency: true }`. */
+  readonly compile?: { readonly stackMemoryBytes?: number; readonly polls?: 'io' | 'io+fuel'; readonly residency?: boolean }
+  /** Optional full module list (main program first, followed by loaded libraries) for multi-module slice proofs. */
+  readonly modules?: readonly RunModule[]
   /** With all of its input. */
   readonly of: WasiProcessInvocation
   readonly place?: Uint8Array
@@ -45,6 +78,8 @@ export interface JobState extends JobDone {
   readonly globals: Uint8Array
   readonly unread: Uint8Array
   readonly salt: Uint8Array
+  /** Full canonical binary `HostProcessState` (when the process uses files, `/tmp`, libraries, terminal, signals, locks, or mappings). */
+  readonly hostState?: Uint8Array
 }
 /** Stores what is asked of a job. A chain names it by this, and it stands for the job that hasn't begun. */
 export async function putSlicedJob(cas: ContentAddressedStore, { module, commitment, of, place }: SlicedJob, partition: CasPartition = 'public'): Promise<string> {
@@ -67,8 +102,14 @@ export interface ToldSlice {
   /** What was written in this slice. */
   readonly stdout: Uint8Array
   readonly stderr: Uint8Array
+  /** Additional stdin/input that arrived for this slice (default: full job stdin on first slice, empty on later slices). */
+  readonly arrived?: Uint8Array
+  /** Encoded `Field::Reads` of this slice (optional). */
+  readonly reads?: Uint8Array
+  /** Encoded `Field::Effects` of this slice (optional). */
+  readonly effects?: Uint8Array
   /** Where it was suspended. `unread`: how many bytes of the input nobody has read. */
-  readonly state?: Pick<JobState, 'memory' | 'frames' | 'globals'> & { readonly unread: number; readonly salt?: Uint8Array }
+  readonly state?: Pick<JobState, 'memory' | 'frames' | 'globals' | 'hostState'> & { readonly unread: number; readonly salt?: Uint8Array }
 }
 
 const no = (why: string): never => { throw new Error(`JOB_SLICE_${why}`) }
@@ -90,56 +131,231 @@ function memoryOf(state: Pick<JobState, 'memory'>): { readonly root: string; rea
   return pageSize === 4096 ? { root: computeCasHash(state.memory, links), bytes: byteLength, links } : no('MEMORY')
 }
 
-/** A state's name, which is all that a proof shows of it. */
+/** A state's canonical v2 name, which is all that a proof shows of it. */
 export function jobStateName(s: JobState): Uint8Array {
-  const host = sha256Sync(concatBytes(sha256Sync(s.unread), u64(written(s.stdout), written(s.stderr))))
-  return sha256Sync(concatBytes(utf8('chronolog-wasm-state/v1\0'), s.salt, hexToBytes(memoryOf(s).root), sha256Sync(s.frames), sha256Sync(s.globals), u64(s.slices, s.fuel), host))
+  const memRoot = hexToBytes(memoryOf(s).root)
+  const hostBytes = s.hostState ?? encodePlainHostProcessState(s.unread, BigInt(written(s.stdout)), BigInt(written(s.stderr)))
+  return processStateNameV2({
+    salt: s.salt,
+    memoryRootHash: memRoot,
+    frames: s.frames,
+    globals: s.globals,
+    slices: BigInt(s.slices),
+    fuel: BigInt(s.fuel),
+    hostBytes,
+  })
 }
 
 /** The run that a slice from `from` is, what the job has done after it, and what it goes on from, if it goes on. */
 export function jobSlice(job: SlicedJob, from: JobState | null, told: ToldSlice): { readonly run: StatedRun; readonly done: JobDone; readonly state: JobState | null } {
   if ((told.end === 'suspended') !== (told.state !== undefined)) no('END')
   const before = from ?? { slices: 0, fuel: 0, unread: job.of.stdin, stdout: { bytes: NONE, dropped: 0 }, stderr: { bytes: NONE, dropped: 0 } }
+  const arrived = told.arrived ?? (from === null ? job.of.stdin : NONE)
   const done: JobDone = { slices: before.slices + 1, fuel: before.fuel + told.fuel, stdout: kept(before.stdout, told.stdout), stderr: kept(before.stderr, told.stderr) }
   let state: JobState | null = null
   if (told.state !== undefined) {
-    const { unread, salt = NOTHING, memory, frames, globals } = told.state, read = before.unread.length - unread
+    const { unread, salt = NOTHING, memory, frames, globals, hostState } = told.state
+    const available = from === null ? before.unread : concatBytes(before.unread, arrived)
+    const read = available.length - unread
     if (!Number.isSafeInteger(unread) || unread < 0 || read < 0) no('INPUT')
-    state = { ...done, memory, frames, globals, salt, unread: before.unread.slice(read) }
+    state = {
+      ...done, memory, frames, globals, salt, unread: available.slice(read),
+      ...(hostState === undefined ? {} : { hostState }),
+    }
+    if (hostState !== undefined) assertHostStateMatchesJobState(state, decodeHostProcessState(hostState))
   }
   const run = stateRun(job.of.salt, {
     ...wasiProcessQuestion(job.module, job.of, job.place ?? NONE), rules: utf8(SLICE_RULES),
-    // All input is there from the beginning, so it arrives with the first slice
-    input: concatBytes(from === null ? NOTHING : jobStateName(from), u64(told.quantumFuel), from === null ? job.of.stdin : NONE),
-    outcome: sliceOutcome(told.end, told.code), stdout: told.stdout, stderr: told.stderr, state: state === null ? NONE : jobStateName(state), fuel: runFuel(told.fuel, told.instructions),
+    input: concatBytes(from === null ? NOTHING : jobStateName(from), u64(told.quantumFuel), arrived),
+    outcome: sliceOutcome(told.end, told.code), stdout: told.stdout, stderr: told.stderr,
+    ...(told.reads === undefined ? {} : { reads: told.reads }),
+    ...(told.effects === undefined ? {} : { effects: told.effects }),
+    state: state === null ? NONE : jobStateName(state), fuel: runFuel(told.fuel, told.instructions),
   })
   return { run, done, state }
 }
 
 /** Goes from `from` (null: from the beginning) through slices, each by a name that is made from the end of the one before. What the job goes on from then, or null if it ended. */
-export async function followJobSlices(job: SlicedJob, from: JobState | null, slices: readonly ToldSlice[], holds: (run: Uint8Array, index: number) => Promise<void>): Promise<JobState | null> {
+export async function followJobSlices(
+  job: SlicedJob,
+  from: JobState | null,
+  slices: readonly ToldSlice[],
+  holds: (run: Uint8Array, index: number, fromState: Uint8Array, toState: Uint8Array) => Promise<void>,
+): Promise<JobState | null> {
   let state = from
   for (const [i, told] of slices.entries()) {
     if (i > 0 && state === null) no('AFTER_THE_END')
+    const fromState = state === null ? NOTHING : jobStateName(state)
     const next = jobSlice(job, state, told)
-    await holds(next.run.run, i)
+    const toState = next.state === null ? endedState(next.run.run) : jobStateName(next.state)
+    await holds(next.run.run, i, fromState, toState)
     ;({ state } = next)
   }
   return state
 }
 
-/** `holds` for slices of which each has a proof of its own, in this order. All go by one root of the job's module. */
-export function slicesHold(cas: ContentAddressedStore, job: SlicedJob, proofs: readonly Uint8Array[], options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter } = {}): (run: Uint8Array, index: number) => Promise<void> {
+/** `holds` for slices of which each has a proof of its own (`With::Slice` = 6 or `What::Slice` = 8), in this order. */
+export function slicesHold(cas: ContentAddressedStore, job: SlicedJob, proofs: readonly Uint8Array[], options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter } = {}): (run: Uint8Array, index: number, fromState: Uint8Array, toState: Uint8Array) => Promise<void> {
   const { fuel = new FuelMeter(8_000_000 * Math.max(1, proofs.length)) } = options
-  let roots: Promise<Uint8Array> | undefined
-  return async (run, index) => {
+  const mods: readonly RunModule[] = job.modules ?? [{ module: job.module }]
+  let shardRoots: Promise<Uint8Array> | undefined
+  let foldedRoots: Promise<Uint8Array> | undefined
+  return async (run, index, fromState, toState) => {
     const proof = proofs[index]
-    // `With::Slice` in proofs/wasm-native/checker/src/wire.rs. Its name has rules of its own, too, so that nobody takes the last slice of a job for a whole run
-    if (proof?.[15] !== 6) return no('PROOF')
-    roots ??= moduleRoots(cas, [{ module: job.module }], 3, { ...options, fuel })
-    const by = await roots
-    ;(await processProofVerifier()).verify({ proof, run, roots: by }, fuel)
+    const tag = proof?.[15]
+    // `With::Slice` (6) or `What::Slice` (8) in proofs/wasm-native/checker/src/wire.rs.
+    // Both verify the 96-byte `[run_name, from_state, to_state]` statement so an ended slice can never be mistaken for a whole run or spliced with a fresh job.
+    if (proof === undefined || (tag !== 6 && tag !== 8)) return no('PROOF')
+    const statement = concatBytes(run, fromState, toState)
+    const by = tag === 8
+      ? await (foldedRoots ??= moduleRoots(cas, mods, 5, { ...options, fuel }))
+      : await (shardRoots ??= moduleRoots(cas, mods, 3, { ...options, fuel }))
+    ;(await processProofVerifier()).verify({ proof, run: statement, roots: by }, fuel)
   }
+}
+
+/** Verifies a single compact `SliceChain` proof covering all `slices` from `from`, returning the final `JobState` (or null if ended). */
+export async function followJobSliceChain(
+  cas: ContentAddressedStore,
+  job: SlicedJob,
+  from: JobState | null,
+  slices: readonly ToldSlice[],
+  chainProof: Uint8Array,
+  size: number,
+  options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter } = {},
+): Promise<JobState | null> {
+  if (slices.length === 0) return no('EMPTY_CHAIN')
+  if (chainProof[15] !== 9) return no('PROOF')
+  const { fuel = new FuelMeter(8_000_000) } = options
+  const mods: readonly RunModule[] = job.modules ?? [{ module: job.module }]
+  const runNames: Uint8Array[] = []
+  let state = from
+  const firstFrom = state === null ? NOTHING : jobStateName(state)
+  let lastTo: Uint8Array = NOTHING
+  for (const [i, told] of slices.entries()) {
+    if (i > 0 && state === null) no('AFTER_THE_END')
+    const next = jobSlice(job, state, told)
+    runNames.push(next.run.run)
+    lastTo = next.state === null ? endedState(next.run.run) : jobStateName(next.state)
+    ;({ state } = next)
+  }
+  const statement = concatBytes(sliceRunsRoot(runNames), firstFrom, lastTo)
+  const by = await moduleRoots(cas, mods, 5, { ...options, fuel })
+  ;(await processProofVerifier()).verifySliceChain({ proof: chainProof, statement, stepCount: slices.length, size, roots: by }, fuel)
+  return state
+}
+
+/** Reads a file from a `chronolog-tree/v1` package DAG by relative POSIX path. */
+async function readFromTreeDag(cas: ContentAddressedStore, treeRef: string, relPath: string, partition: CasPartition): Promise<Uint8Array | null> {
+  const node = await cas.get(parseCasRef(treeRef), partition)
+  if (node === null) return null
+  const tree = decodeTreeNode(node.bytes, node.links)
+  const fileRef = tree.entries[relPath]
+  if (fileRef === undefined) return null
+  return readBlobDag(cas, parseCasRef(fileRef), partition)
+}
+
+/** Reads a file stored as either a CAS blob DAG or a Merkle page file. */
+async function readStoredFileRef(cas: ContentAddressedStore, ref: string, partition: CasPartition): Promise<Uint8Array | null> {
+  const hash = parseCasRef(ref)
+  const node = await cas.get(hash, partition)
+  if (node === null) return null
+  if (tryDecodeMerklePageManifest(node.bytes, node.links) !== null) {
+    return (await readMerklePageFile(cas, hash, [partition]))?.bytes ?? null
+  }
+  return readBlobDag(cas, hash, partition)
+}
+
+/**
+ * Resolves raw library bytes by path from trusted job inputs (`packages`, overlay files, `/tmp`, or direct CAS blob)
+ * and cryptographically verifies `sha256(bytes) === expectedHash` before returning them.
+ */
+async function readVerifiedLibraryBytes(
+  cas: ContentAddressedStore,
+  job: SlicedJob,
+  decodedHost: ReturnType<typeof decodeHostProcessState>,
+  libPath: string,
+  expectedHash: string,
+  partition: CasPartition,
+): Promise<Uint8Array> {
+  let raw: Uint8Array | null = null
+  const pkgMatch = /^\/pkg\/([^/]+)\/(.+)$/.exec(libPath)
+  if (pkgMatch !== null && job.of.packages !== undefined) {
+    const pkgRef = job.of.packages[pkgMatch[1]!]
+    if (pkgRef !== undefined) {
+      raw = await readFromTreeDag(cas, pkgRef, pkgMatch[2]!, partition)
+    }
+  }
+  if (raw === null && libPath.startsWith('/mnt/')) {
+    const sub = libPath.slice('/mnt'.length)
+    const entry = decodedHost.overlayFiles[sub]
+    if (typeof entry === 'string') raw = base64ToBytes(entry)
+    else if (entry !== undefined && 'pageRoot' in entry) raw = (await readMerklePageFile(cas, parseCasRef(entry.pageRoot), [partition]))?.bytes ?? null
+    else if (entry !== undefined && 'ref' in entry) raw = await readStoredFileRef(cas, entry.ref, partition)
+  }
+  if (raw === null && libPath.startsWith('/tmp/') && decodedHost.tmpRoot !== undefined) {
+    const tmpNode = await cas.get(parseCasRef(decodedHost.tmpRoot), partition)
+    if (tmpNode !== null) {
+      // `chronolog-proc-tmp/v4`: `{ format, nextIno, dirs, files: [[path, ino, ref, size, stored, mode, mtime], ...], symlinks }`
+      const tmp = JSON.parse(decodeUtf8(tmpNode.bytes)) as {
+        readonly format?: unknown
+        readonly files?: readonly unknown[]
+      }
+      if (tmp.format === 'chronolog-proc-tmp/v4' && Array.isArray(tmp.files)) {
+        const rel = libPath.slice('/tmp'.length)
+        for (const row of tmp.files) {
+          if (Array.isArray(row) && row.length === 7 && row[0] === rel && typeof row[2] === 'string') {
+            raw = await readStoredFileRef(cas, row[2], partition)
+            break
+          }
+        }
+      }
+    }
+  }
+  if (raw === null) {
+    raw = await readBlobDag(cas, expectedHash, partition).catch(() => null)
+  }
+  if (raw === null) return no('LIBRARY_MISSING')
+  if (bytesToHex(sha256Sync(raw)) !== expectedHash) return no('LIBRARY_HASH_MISMATCH')
+  return raw
+}
+
+/** Ensures duplicated stream/stdin fields in `JobState` and `HostProcessState` match identically. */
+function assertHostStateMatchesJobState(state: JobState, h: ReturnType<typeof decodeHostProcessState>): void {
+  if (h.unread.length !== state.unread.length) return no('HOST_STATE_UNREAD_MISMATCH')
+  for (let i = 0; i < h.unread.length; i++) {
+    if (h.unread[i] !== state.unread[i]) return no('HOST_STATE_UNREAD_MISMATCH')
+  }
+  const stdoutTotal = BigInt(state.stdout.bytes.length) + BigInt(state.stdout.dropped)
+  const stderrTotal = BigInt(state.stderr.bytes.length) + BigInt(state.stderr.dropped)
+  if (h.written[0] !== stdoutTotal) return no('HOST_STATE_STDOUT_MISMATCH')
+  if (h.written[1] !== stderrTotal) return no('HOST_STATE_STDERR_MISMATCH')
+}
+
+/** Resolves the device's own trusted compiled main continuation program, verified against `job.module` and `job.commitment`. */
+async function resolveDeviceMainProgram(cas: ContentAddressedStore, job: SlicedJob, partition: CasPartition): Promise<WasmContinuationProgram> {
+  const mainRaw = await readBlobDag(cas, parseCasRef(job.module), partition)
+  if (mainRaw === null) return no('MAIN_MISSING')
+  const expectedSourceHash = bytesToHex(sha256Sync(mainRaw))
+  let mainProgram: WasmContinuationProgram
+  if (job.program !== undefined) {
+    mainProgram = await readContinuationProgram(cas, job.program, partition)
+    if (mainProgram.sourceHash !== expectedSourceHash) return no('MAIN_SOURCE_MISMATCH')
+  } else {
+    const baseOpts = {
+      maxMemoryBytes: job.of.maxMemoryBytes,
+      allowWasi: true,
+      polls: job.compile?.polls ?? 'io+fuel',
+      residency: job.compile?.residency ?? true,
+      ...(job.compile?.stackMemoryBytes === undefined ? {} : { stackMemoryBytes: job.compile.stackMemoryBytes }),
+    } as const
+    mainProgram = await compileWasmContinuation(mainRaw, baseOpts)
+    if (programCommitment(mainProgram) !== job.commitment && job.compile?.residency === undefined) {
+      mainProgram = await compileWasmContinuation(mainRaw, { ...baseOpts, residency: false })
+    }
+  }
+  if (programCommitment(mainProgram) !== job.commitment) return no('MAIN_COMMITMENT_MISMATCH')
+  return mainProgram
 }
 
 /** Saves a state as the runtime does, to the byte: a device that ran the slice has the same checkpoint. The memory's pages aren't stored here, only what they are named by. */
@@ -149,6 +365,66 @@ export async function putJobState(cas: ContentAddressedStore, job: SlicedJob, st
   const stream = (name: 'stdout' | 'stderr') => ({
     [`${name}Base64`]: bytesToBase64(state[name].bytes), ...(state[name].dropped > 0 ? { [`${name}Dropped`]: state[name].dropped } : {}),
   })
+  if (state.hostState !== undefined) {
+    const h = decodeHostProcessState(state.hostState)
+    assertHostStateMatchesJobState(state, h)
+    let linkRoot: string | undefined
+    if (h.link !== undefined) {
+      // Never accept compiled side-module programs or commitments from an untrusted prover:
+      // the device reads each library's raw bytes, verifies sha256(raw) === mod.hash (proved in HostProcessState),
+      // and compiles the side continuation program itself.
+      const sideRefs: string[] = []
+      const sideCommitments: string[] = []
+      if (h.link.state.modules.length > 0) {
+        const mainProgram = await resolveDeviceMainProgram(cas, job, partition)
+        for (const mod of h.link.state.modules) {
+          const rawLib = await readVerifiedLibraryBytes(cas, job, h, mod.path, mod.hash, partition)
+          const compiledSide = compileWasmContinuationSide(mainProgram, rawLib)
+          sideRefs.push(await putWasmContinuationProgram(cas, compiledSide, partition))
+          sideCommitments.push(programCommitment(compiledSide))
+        }
+      }
+      linkRoot = await putLinkRoot(cas, h.link.state, h.link.moduleGlobals, sideRefs, sideCommitments, partition)
+    }
+    const hasExt = h.cwd !== '/' || h.cwdName !== undefined || h.umask !== 0o022 || h.nonblock.length > 0 || h.cloexec.length > 0 || h.signals !== undefined || h.mappings.length > 0
+    const ext = hasExt ? {
+      handles: [],
+      mappings: h.mappings,
+      ...(h.nonblock.length > 0 ? { nonblock: [...h.nonblock] } : {}),
+      ...(h.cloexec.length > 0 ? { cloexec: [...h.cloexec] } : {}),
+      ...(h.cwd !== '/' ? { cwd: h.cwd } : {}),
+      ...(h.cwdName !== undefined ? { cwdName: h.cwdName } : {}),
+      ...(h.umask !== 0o022 ? { umask: h.umask } : {}),
+      ...(h.signals !== undefined ? { signals: h.signals } : {}),
+    } : undefined
+    const cpLinks = [memory.root, stackRoot, ...(linkRoot === undefined ? [] : [parseCasRef(linkRoot)]), ...(h.tmpRoot === undefined ? [] : [parseCasRef(h.tmpRoot)])]
+    const checkpoint = {
+      format: WASM_MERKLE_CHECKPOINT_FORMAT, commitment: job.commitment, entry: '_start', argsBase64: '', fuelPolicy: 'lifetime', maxFuel: job.of.maxFuel, quantumFuel,
+      index: String(state.slices), cumulativeFuelUsed: String(state.fuel), memoryRoot: casRef(memory.root), memoryBytes: memory.bytes, stackRoot: casRef(stackRoot),
+      globalsBase64: bytesToBase64(concatBytes(state.globals, u64(job.of.maxFuel - state.fuel, 0))),
+      ...(linkRoot === undefined ? {} : { linkRoot }),
+      ...(h.tmpRoot === undefined ? {} : { tmpRoot: h.tmpRoot }),
+      wasiState: {
+        args: job.of.args, env: job.of.env, stdinBase64: bytesToBase64(h.unread), stdinOffset: 0, ...stream('stdout'), ...stream('stderr'),
+        rngCounter: h.rngCounter, inbox: [], overlayFiles: h.overlayFiles, deletedPaths: [...h.deletedPaths],
+        ...(h.overlayDirs.length > 0 ? { overlayDirs: [...h.overlayDirs] } : {}),
+        ...(h.flushedPaths.length > 0 ? { flushedPaths: [...h.flushedPaths] } : {}),
+        ...(Object.keys(h.modes).length > 0 ? { modes: h.modes } : {}),
+        ...(Object.keys(h.times).length > 0 ? { times: h.times } : {}),
+        ...(h.changedNs !== undefined ? { changedNs: h.changedNs } : {}),
+        ...(h.openFds.length > 0 ? { openFds: [...h.openFds] } : {}),
+        ...(ext !== undefined ? { ext } : {}),
+        ...(h.aliases.length > 0 ? { aliases: [...h.aliases] } : {}),
+        ...(h.nextFd > 0 ? { nextFd: h.nextFd } : {}),
+        ...(h.terminal !== undefined ? { terminal: h.terminal } : {}),
+        ...(h.stdinNonblock ? { stdinNonblock: true as const } : {}),
+        ...(Object.keys(h.symlinks).length > 0 ? { symlinks: h.symlinks } : {}),
+        ...(h.locks.length > 0 ? { locks: [...h.locks] } : {}),
+        ...(h.pollSince !== undefined ? { pollSince: h.pollSince } : {}),
+      },
+    } as unknown as StoredMerkleCheckpoint
+    return putCheckpoint(cas, partition, checkpoint, [...cpLinks, ...h.contentLinks], [])
+  }
   const checkpoint = {
     format: WASM_MERKLE_CHECKPOINT_FORMAT, commitment: job.commitment, entry: '_start', argsBase64: '', fuelPolicy: 'lifetime', maxFuel: job.of.maxFuel, quantumFuel,
     index: String(state.slices), cumulativeFuelUsed: String(state.fuel), memoryRoot: casRef(memory.root), memoryBytes: memory.bytes, stackRoot: casRef(stackRoot),
@@ -169,10 +445,18 @@ export async function readJobState(cas: ContentAddressedStore, job: SlicedJob, c
   const large = at.wasiStateRoot === undefined ? null : await readBlobDag(cas, parseCasRef(at.wasiStateRoot), partition), host = large === null ? at.wasiState : JSON.parse(decodeUtf8(large)) as NonNullable<StoredMerkleCheckpoint['wasiState']>
   if (at.stackRoot === undefined || at.memoryRoot === undefined || at.globalsBase64 === undefined || at.quantumFuel === undefined || host === undefined) return null
   const globals = base64ToBytes(at.globalsBase64)
-  const state: JobState = {
+  const plain: JobState = {
     memory: await read(parseCasRef(at.memoryRoot)), frames: await read(parseCasRef(at.stackRoot)), globals: globals.slice(0, Math.max(0, globals.length - RUNTIME_GLOBALS)),
     slices: Number(at.index), fuel: Number(at.cumulativeFuelUsed), unread: base64ToBytes(host.stdinBase64), salt: NOTHING,
     stdout: { bytes: base64ToBytes(host.stdoutBase64), dropped: host.stdoutDropped ?? 0 }, stderr: { bytes: base64ToBytes(host.stderrBase64), dropped: host.stderrDropped ?? 0 },
   }
-  return await putJobState(cas, job, state, at.quantumFuel, partition).catch(() => null) === checkpoint ? state : null
+  if (await putJobState(cas, job, plain, at.quantumFuel, partition).catch(() => null) === checkpoint) return plain
+  // Try full binary ProcessState (with files, /tmp, libraries, terminal, signals, locks, mappings)
+  const encoded = await encodeCheckpointProcessState(cas, checkpoint, NOTHING, partition).catch(() => null)
+  if (encoded === null) return null
+  const full: JobState = {
+    ...plain,
+    hostState: encoded.hostBytes,
+  }
+  return await putJobState(cas, job, full, at.quantumFuel, partition).catch(() => null) === checkpoint ? full : null
 }

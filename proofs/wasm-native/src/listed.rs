@@ -26,6 +26,8 @@ pub enum Beside {
     Slices = 3,
     /// With the system, in a run whose proofs are folded: they have another rate, and a module has tables of one of a few sizes ([`crate::folded::rooted`]).
     Folded = 4,
+    /// In slices whose proofs are folded: lowered with `slices` sites, at the folded rate and fixed table sizes.
+    FoldedSlice = 5,
 }
 
 /// What a root is of, besides the module: a circuit has room for modules of one form, so it takes no other root.

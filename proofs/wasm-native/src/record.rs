@@ -397,7 +397,7 @@ impl Shr<u32> for Index {
     }
 }
 /// The low `upto` bits of a word, or all, in a cell of their own.
-fn bits_of(cell: Num, from: u32, bits: u32) -> Num {
+pub(crate) fn bits_of(cell: Num, from: u32, bits: u32) -> Num {
     if bits == 0 {
         return Num::zero();
     }
@@ -566,6 +566,23 @@ fn root_of(mut layer: Vec<[Num; 2]>) -> [Num; 2] {
 }
 pub fn both_equal(a: &[Num; 2], b: &[Num; 2]) {
     a.iter().zip(b).for_each(|(a, b)| a.equals(b));
+}
+/// Exact non-overflowing 32-bit integer addition over `B128` cells (each constrained to bits 0..32).
+pub(crate) fn add_u32(a: Num, b: Num) -> Num {
+    bits_of(a, 0, 32).equals(&a);
+    bits_of(b, 0, 32).equals(&b);
+    let mut sum = Num::zero();
+    let mut carry = Num::zero();
+    for i in 0..32u32 {
+        let ai = bits_of(a, i, 1);
+        let bi = bits_of(b, i, 1);
+        let xor = ai + bi;
+        let si = xor + carry;
+        carry = ai * bi + carry * xor;
+        sum += si * Num::from(B128::new(1u128 << i));
+    }
+    carry.equals(&Num::zero());
+    sum
 }
 /// A table of these numbers. One that is made again is the same.
 fn table(of: &[Num]) -> u32 {

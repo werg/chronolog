@@ -15,8 +15,8 @@ export interface ProvedRun {
   /** The roots of all modules that the run knows, the program first, as `root` gives them or as they are on a list that the caller trusts like the verifier. */
   readonly roots?: Uint8Array
 }
-/** What a run has beside its modules (`Beside` in proofs/wasm-native/src/listed.rs): nothing, the system, the system of one slice, or the system in a run whose proof is folded. */
-export type RunBeside = 1 | 2 | 3 | 4
+/** What a run has beside its modules (`Beside` in proofs/wasm-native/src/listed.rs): nothing, the system, the system of one slice, the system in a folded run, or a folded slice. */
+export type RunBeside = 1 | 2 | 3 | 4 | 5
 export interface RootOf { readonly module: Uint8Array; readonly beside: RunBeside; /** Of a library: whether it's for programs with exceptions. */ readonly exceptions?: boolean }
 /** Bytes of a module's root, with the sizes of its tables and what it runs beside. */
 export const MODULE_ROOT_BYTES = 35
@@ -29,10 +29,22 @@ export const WASM_NATIVE_MAX_MODULE_BYTES = 1_000_000
  * The verifier of process proofs (docs/WASI_PROCESS_PROOFS.md): the pinned checker of proofs/wasm-native, metered. It says that a program had a run of this name; what the name says is the caller's to check.
  * What it takes is charged to `fuel`, and one that runs out is no verdict.
  */
+export interface ProvedSliceChain {
+  readonly proof: Uint8Array
+  /** 96 bytes: `[runs_root(32), from_state(32), to_state(32)]`. */
+  readonly statement: Uint8Array
+  readonly stepCount: number
+  readonly size: number
+  /** Concatenated `Beside::FoldedSlice` (5) module roots. */
+  readonly roots: Uint8Array
+}
+
 export interface ProcessProofVerifier {
   verify(input: ProvedRun, fuel?: FuelMeter): void
   /** That everything in a list holds (`write_list` in proofs/wasm-native/checker/src/wire.rs). */
   verifyBatch(proof: Uint8Array, list: Uint8Array, fuel?: FuelMeter): void
+  /** Verifies a `SliceChain` proof committing to `[runs_root, from_state, to_state]`, `stepCount`, and `roots`. */
+  verifySliceChain(input: ProvedSliceChain, fuel?: FuelMeter): void
   /** What a program that isn't hidden is known by in such a list. It only depends on the module. */
   knownBy(module: Uint8Array, fuel?: FuelMeter): Uint8Array
   /** A module's root, for `roots`. It only depends on what is given here, so whoever keeps it needs neither the module nor this again. */
@@ -46,12 +58,13 @@ interface VerifierExports extends WebAssembly.Exports {
   readonly chronolog_zk_verify_module: (proof: number, proofLength: number, run: number, runLength: number, module: number, moduleLength: number) => number
   readonly chronolog_zk_verify_roots: (proof: number, proofLength: number, run: number, runLength: number, roots: number, rootsLength: number) => number
   readonly chronolog_zk_verify_batch: (proof: number, proofLength: number, list: number, listLength: number) => number
+  readonly chronolog_zk_verify_slice_chain: (proof: number, proofLength: number, statement: number, statementLength: number, stepCount: number, size: number, roots: number, rootsLength: number) => number
   readonly chronolog_zk_known_by: (module: number, moduleLength: number, to: number) => number
   readonly chronolog_zk_root: (module: number, moduleLength: number, beside: number, exceptions: number, to: number) => number
 }
 const REQUIRED_EXPORTS: Readonly<Record<string, WebAssembly.ImportExportKind>> = {
   memory: 'memory', chronolog_zk_alloc: 'function', chronolog_zk_verify_image: 'function', chronolog_zk_verify_module: 'function', chronolog_zk_verify_roots: 'function',
-  chronolog_zk_verify_batch: 'function', chronolog_zk_known_by: 'function', chronolog_zk_root: 'function',
+  chronolog_zk_verify_batch: 'function', chronolog_zk_verify_slice_chain: 'function', chronolog_zk_known_by: 'function', chronolog_zk_root: 'function',
   [WASM_FUEL_GLOBAL_EXPORT]: 'global', [WASM_DEPTH_GLOBAL_EXPORT]: 'global', [WASM_GROW_REFUSED_GLOBAL_EXPORT]: 'global',
 }
 const DEFAULT_FUEL = 2_000_000
@@ -95,7 +108,7 @@ function createProcessProofVerifier(module: WebAssembly.Module): ProcessProofVer
   return {
     verify({ proof, run, image, module: program, roots }, fuel = new FuelMeter(DEFAULT_FUEL)) {
       proofBytes(proof)
-      if (!(run instanceof Uint8Array) || run.length !== 32) throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
+      if (!(run instanceof Uint8Array) || (run.length !== 32 && run.length !== 96)) throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
       const by = image ?? program ?? roots
       if ([image, program, roots].filter(given => given !== undefined).length !== 1 || !(by instanceof Uint8Array) || (image !== undefined && image.length !== 32)) throw new Error('WASI_PROCESS_PROOF_IMAGE_INVALID')
       once(fuel, proof.length + run.length + by.length, (exports, put) => {
@@ -110,6 +123,18 @@ function createProcessProofVerifier(module: WebAssembly.Module): ProcessProofVer
       proofBytes(proof)
       once(fuel, proof.length + list.length, (exports, put) => {
         if (exports.chronolog_zk_verify_batch(put(proof), proof.length, put(list), list.length) !== 1) throw new Error('WASI_PROCESS_PROOF_INVALID')
+      })
+    },
+    verifySliceChain({ proof, statement, stepCount, size, roots }, fuel = new FuelMeter(DEFAULT_FUEL)) {
+      proofBytes(proof)
+      if (!(statement instanceof Uint8Array) || statement.length !== 96 || !(roots instanceof Uint8Array) || roots.length === 0 || !Number.isInteger(stepCount) || stepCount <= 0) {
+        throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
+      }
+      once(fuel, proof.length + statement.length + roots.length, (exports, put) => {
+        if (typeof exports.chronolog_zk_verify_slice_chain !== 'function') throw new Error('WASI_PROCESS_PROOF_ABI_INVALID')
+        if (exports.chronolog_zk_verify_slice_chain(put(proof), proof.length, put(statement), statement.length, stepCount, size, put(roots), roots.length) !== 1) {
+          throw new Error('WASI_PROCESS_PROOF_INVALID')
+        }
       })
     },
     knownBy(program, fuel = new FuelMeter(DEFAULT_FUEL)) {

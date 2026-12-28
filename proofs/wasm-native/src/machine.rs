@@ -376,7 +376,7 @@ fn chip(class: Class) -> Chip {
             m.d(&(&b ^ &change))
         }
         Put | Get => {
-            // Constants: a cell, and what of the frame's word is added to it. The five bits on top of that word say here which module the line is in, for globals that a library has beside the program's
+            // Constants: a cell, and what of the frame's word is added to it. The nine bits on top of that word say here which module the line is in, for globals that a library has beside the program's
             let mut m = Cpu::new(class, if class == Put { "put" } else { "get" }, 2);
             let word = &m.frame ^ &m.pc.shr(LINE_BITS as usize).shl(MODULE as usize);
             let word = m.c.and(&word, &m.k[1]);

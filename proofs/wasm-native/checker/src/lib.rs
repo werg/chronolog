@@ -11,6 +11,7 @@ use chronolog_wasm_native::{
     listed::Beside,
     machine::MOST_MODULES,
     modules::Rooted,
+    slice_chain,
     stated::{self, Commitment, Proof, Shards},
 };
 use wire::{Read, With};
@@ -35,25 +36,80 @@ pub struct Listed {
 }
 
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
-    let Ok(run) = run.try_into() else {
-        return false;
-    };
     if matches!(by, By::Module(module) if module.len() > MAX_MODULE_BYTES) {
         return false;
     }
     match wire::read(proof) {
-        Some(Read::Shards(With::Names, shards)) => shards_hold(Beside::Nothing, shards, run, by),
-        // A slice's name has rules of its own, so none is taken for a whole run
-        Some(Read::Shards(With::Slice, shards)) if !matches!(by, By::Hidden(_)) => shards_hold(Beside::Slices, shards, run, by),
-        // Only by roots: how many modules a run knows stands nowhere else
-        Some(Read::Shards(With::System, shards)) if matches!(by, By::Roots(_)) => shards_hold(Beside::System, shards, run, by),
-        Some(Read::Folded(What::Run, proof)) => folded_holds(&proof, run, by),
-        Some(Read::Folded(What::Process, proof)) => match by {
-            By::Roots(all) => process_holds(&proof, run, all),
-            _ => false,
-        },
-        _ => false,
+        Some(Read::Shards(With::Slice, shards)) if !matches!(by, By::Hidden(_)) => {
+            let Ok(shows): Result<[u8; 96], _> = run.try_into() else { return false };
+            slice_shards_hold(shards, shows, by)
+        }
+        Some(Read::Folded(What::Slice, proof)) => {
+            let Ok(shows): Result<[u8; 96], _> = run.try_into() else { return false };
+            match by {
+                By::Roots(all) => folded_slice_holds(&proof, shows, all),
+                _ => false,
+            }
+        }
+        other => {
+            let Ok(run): Result<[u8; 32], _> = run.try_into() else { return false };
+            match other {
+                Some(Read::Shards(With::Names, shards)) => shards_hold(Beside::Nothing, shards, run, by),
+                // Only by roots: how many modules a run knows stands nowhere else
+                Some(Read::Shards(With::System, shards)) if matches!(by, By::Roots(_)) => shards_hold(Beside::System, shards, run, by),
+                Some(Read::Folded(What::Run, proof)) => folded_holds(&proof, run, by),
+                Some(Read::Folded(What::Process, proof)) => match by {
+                    By::Roots(all) => process_holds(&proof, run, all),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
     }
+}
+
+fn slice_shards_hold(shards: Shards, shows: [u8; 96], by: By) -> bool {
+    match by {
+        By::Module(module) => stated::rooted(Beside::Slices, module, false)
+            .is_ok_and(|root| stated::verify_slice_by(&stated::checked_by(Beside::Slices, &[root]), &shows, &shards).is_ok()),
+        By::Roots(all) => {
+            let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::Slices).map(|m| m.root).collect();
+            roots.len() == all.len()
+                && (1..=MOST_MODULES).contains(&roots.len())
+                && stated::verify_slice_by(&stated::checked_by(Beside::Slices, &roots), &shows, &shards).is_ok()
+        }
+        By::Hidden(_) => false,
+    }
+}
+
+fn folded_slice_holds(proof: &Folded, shows: [u8; 96], all: &[Listed]) -> bool {
+    let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::FoldedSlice).map(|m| m.root).collect();
+    if roots.is_empty() || roots.len() != all.len() {
+        return false;
+    }
+    folded::slice_list(proof.size.into(), &roots).is_ok_and(|list| {
+        folded::verify(What::Slice, &[&shows[..], &list.known_by()].concat(), proof).is_ok()
+    })
+}
+
+/// Whether a `SliceChain` proof holds for `statement = [runs_root(32), from_state(32), to_state(32)]`,
+/// `step_count`, and the given `Beside::FoldedSlice` module roots (for `size`).
+pub fn slice_chain_holds(proof: &[u8], statement: &[u8], step_count: u32, size: u8, all: &[Listed]) -> bool {
+    let Ok(shows): Result<[u8; 96], _> = statement.try_into() else {
+        return false;
+    };
+    let runs: [u8; 32] = shows[..32].try_into().unwrap();
+    let from: [u8; 32] = shows[32..64].try_into().unwrap();
+    let to: [u8; 32] = shows[64..96].try_into().unwrap();
+    let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::FoldedSlice).map(|m| m.root).collect();
+    if roots.is_empty() || roots.len() != all.len() {
+        return false;
+    }
+    let Some(Read::SliceChain(proof)) = wire::read(proof) else {
+        return false;
+    };
+    folded::slice_list(size.into(), &roots)
+        .is_ok_and(|list| slice_chain::verify(&runs, &from, &to, step_count, &list.known_by(), &proof).is_ok())
 }
 
 fn shards_hold(beside: Beside, shards: Shards, run: [u8; 32], by: By) -> bool {
@@ -252,7 +308,7 @@ pub unsafe extern "C" fn chronolog_zk_verify_roots(
     u32::from(wire::read_roots(roots).is_some_and(|roots| holds(proof, run, By::Roots(&roots))))
 }
 
-/// Writes to `to` what [`chronolog_zk_verify_roots`] takes for this module, 35 bytes. `beside`: 1 for a run that only has a name, 2 for one with the system, 3 for a slice, 4 for a folded one with the system; `exceptions`: 1 for a library of programs
+/// Writes to `to` what [`chronolog_zk_verify_roots`] takes for this module, 35 bytes. `beside`: 1 for a run that only has a name, 2 for one with the system, 3 for a slice, 4 for a folded one with the system, 5 for a folded slice; `exceptions`: 1 for a library of programs
 /// with exceptions, else 0. 0 if there are no such proofs of this module.
 /// # Safety
 /// The pointers are to as many bytes as is said.
@@ -263,6 +319,7 @@ pub unsafe extern "C" fn chronolog_zk_root(module: *const u8, module_len: usize,
         2 => Beside::System,
         3 => Beside::Slices,
         4 => Beside::Folded,
+        5 => Beside::FoldedSlice,
         _ => return 0,
     };
     let module = unsafe { bytes(module, module_len) };
@@ -275,6 +332,32 @@ pub unsafe extern "C" fn chronolog_zk_root(module: *const u8, module_len: usize,
     let root = wire::write_root(&Listed { beside, root });
     unsafe { core::ptr::copy_nonoverlapping(root.as_ptr(), to, root.len()) };
     1
+}
+
+/// Verifies a `SliceChain` proof for `statement = [runs_root(32), from_state(32), to_state(32)]` (96 bytes),
+/// `step_count`, and `size` against `Beside::FoldedSlice` roots.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_slice_chain(
+    proof: *const u8,
+    proof_len: usize,
+    statement: *const u8,
+    statement_len: usize,
+    step_count: u32,
+    size: u32,
+    roots: *const u8,
+    roots_len: usize,
+) -> u32 {
+    let Ok(size) = u8::try_from(size) else { return 0 };
+    let (proof, statement, roots) = unsafe {
+        (
+            bytes(proof, proof_len),
+            bytes(statement, statement_len),
+            bytes(roots, roots_len),
+        )
+    };
+    u32::from(wire::read_roots(roots).is_some_and(|roots| slice_chain_holds(proof, statement, step_count, size, &roots)))
 }
 
 /// By this module.
