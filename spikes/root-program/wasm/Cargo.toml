@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["kit", "root", "door", "work"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.small]
+inherits = "release"
+opt-level = "s"

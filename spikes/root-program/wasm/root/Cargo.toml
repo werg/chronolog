@@ -1,0 +1,12 @@
+[package]
+name = "root"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kit = { path = "../kit" }
