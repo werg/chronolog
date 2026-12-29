@@ -22,7 +22,7 @@ class FakeKeyRange {
   static upperBound(u: Key, open = false) { return new FakeKeyRange(undefined, u, false, open) }
 }
 
-interface StoreData { rows: Map<Key, unknown> }
+interface StoreData { rows: Map<Key, unknown>; next?: number }
 interface DbData { version: number; stores: Map<string, StoreData> }
 const databases = new Map<string, DbData>()
 let lock: Promise<void> = Promise.resolve()
@@ -46,7 +46,7 @@ class FakeTransaction {
   #run(release: () => void): void {
     const snapshot = new Map(this.names.map(name => {
       const store = this.db.stores.get(name)!
-      return [name, { rows: new Map(store.rows) }] as const
+      return [name, { rows: new Map(store.rows), ...(store.next === undefined ? {} : { next: store.next }) }] as const
     }))
     while (this.#queue.length > 0 && !this.#aborted) this.#queue.shift()!()
     if (this.#aborted) {
@@ -71,16 +71,24 @@ class FakeTransaction {
   }
 }
 
+const throwNoKey = (): never => { throw new DOMException('no key', 'DataError') }
+
 class FakeObjectStore {
   constructor(readonly tx: FakeTransaction, readonly data: StoreData) {}
   get(key: Key) { return this.tx.request(() => this.data.rows.get(key)) }
   count() { return this.tx.request(() => this.data.rows.size) }
   clear() { return this.tx.request(() => { this.data.rows.clear() }) }
-  put(value: unknown, key: Key) {
+  put(value: unknown, given?: Key) {
     return this.tx.request(() => {
+      // Without a key: a store that numbers its records
+      const key: Key = given ?? this.data.next ?? throwNoKey()
+      if (given === undefined) this.data.next = (key as number) + 1
       this.data.rows.set(key, structuredClone(value))
       return key
     })
+  }
+  getAll(range?: FakeKeyRange | null) {
+    return this.tx.request(() => [...this.data.rows.keys()].filter(key => (range ?? new FakeKeyRange()).includes(key)).sort(compare).map(key => structuredClone(this.data.rows.get(key))))
   }
   add(value: unknown, key: Key) {
     return this.tx.request(() => {
@@ -122,7 +130,7 @@ class FakeDatabase {
   onversionchange: (() => void) | null = null
   constructor(readonly data: DbData) {}
   get objectStoreNames() { return { contains: (name: string) => this.data.stores.has(name) } }
-  createObjectStore(name: string) { this.data.stores.set(name, { rows: new Map() }) }
+  createObjectStore(name: string, options?: { autoIncrement?: boolean }) { this.data.stores.set(name, { rows: new Map(), ...(options?.autoIncrement === true ? { next: 1 } : {}) }) }
   transaction(names: string | readonly string[]) {
     const list = typeof names === 'string' ? [names] : [...names]
     for (const name of list) if (!this.data.stores.has(name)) throw new DOMException(name, 'NotFoundError')
@@ -158,7 +166,7 @@ const fakeIndexedDb = {
 
 /** From here on storing anything under `at` fails; the rest of its transaction must go with it. */
 const failPutAt = (at: string, message: string) => {
-  const put = Object.getOwnPropertyDescriptor(FakeObjectStore.prototype, 'put')!.value as (this: FakeObjectStore, value: unknown, key: Key) => FakeRequest
+  const put = Object.getOwnPropertyDescriptor(FakeObjectStore.prototype, 'put')!.value as (this: FakeObjectStore, value: unknown, key?: Key) => FakeRequest
   return vi.spyOn(FakeObjectStore.prototype, 'put').mockImplementation(function (this: FakeObjectStore, value, key) {
     return key === at ? this.tx.request(() => { throw new Error(message) }) : put.call(this, value, key)
   })
@@ -258,7 +266,7 @@ describe('IndexedDbBytesStore', () => {
       await writer.putMany([a, b, c].map(key => ({ key, value: bytes(1) })))
       const reads = vi.spyOn(FakeObjectStore.prototype, 'get')
       for (const key of [a, b, a, c, a, b]) expect(await reader.get(key)).toEqual(bytes(1))
-      expect(reads.mock.calls.filter(([key]) => key !== 'cas-generation')).toEqual([[a], [b], [c], [b]])
+      expect(reads.mock.calls.filter(([key]) => key !== 'cas-generation' && key !== 'pack-removals')).toEqual([[a], [b], [c], [b]])
       await writer.put(a, bytes(2))
       expect(await reader.get(a)).toEqual(bytes(2))
     } finally { await reader.close(); await writer.close() }
@@ -327,18 +335,83 @@ describe('IndexedDbBytesStore', () => {
     } finally { await a.close(); await b.close() }
   })
 
-  it('stores a body with one request, however many come, and one more for the whole write', async () => {
+  const body = (i: number) => ({ key: 'cas/pub/' + String(i).padStart(64, '0'), value: Uint8Array.of(i & 255, i >> 8) })
+
+  it('stores bodies that come many at a time joined: two records for each 16, and one more for the whole write', async () => {
     const store = await IndexedDbBytesStore.open('nothing-beside')
     const puts = vi.spyOn(FakeObjectStore.prototype, 'put'), adds = vi.spyOn(FakeObjectStore.prototype, 'add')
-    const body = (i: number) => ({ key: 'cas/pub/' + String(i).padStart(64, '0'), value: bytes(i) })
     try {
       await store.conditionalBatch(null, Array.from({ length: 1000 }, (_, i) => body(i)))
-      expect(puts.mock.calls.length + adds.mock.calls.length).toBe(1001)
+      expect(puts.mock.calls.length + adds.mock.calls.length).toBe(2 * 63 + 1)
       puts.mockClear()
-      await store.putMany(Array.from({ length: 100 }, (_, i) => body(1000 + i)))
+      // A few are records of their own, and so is what is no body
+      await store.putMany(Array.from({ length: 7 }, (_, i) => body(1000 + i)))
       await store.put('head', bytes(1))
-      expect(puts.mock.calls.length + adds.mock.calls.length).toBe(102)
-      expect((await store.keys('cas/')).length).toBe(1100)
+      expect(puts.mock.calls.length + adds.mock.calls.length).toBe(7 + 1 + 1)
+      expect((await store.keys('cas/')).length).toBe(1007)
+      expect(await store.get(body(999).key)).toEqual(body(999).value)
+      expect(await store.getMany([body(5).key, 'head', body(1003).key, body(2000).key])).toEqual([body(5).value, bytes(1), body(1003).value, null])
+    } finally { await store.close() }
+  })
+
+  it('finds joined bodies from another handle, after it opens again, and in scans', async () => {
+    const a = await IndexedDbBytesStore.open('packed'), b = await IndexedDbBytesStore.open('packed')
+    const many = Array.from({ length: 300 }, (_, i) => body(i))
+    try {
+      // The other handle has read the index before there was anything in it
+      expect(await b.get(body(0).key)).toBeNull()
+      await a.put('aaa', bytes(1))
+      await a.conditionalBatch(null, many)
+      await a.put('zzz', bytes(2))
+      expect(await b.get(body(250).key)).toEqual(body(250).value)
+      expect(await b.putAllIfEmpty([{ key: 'x', value: bytes(3) }])).toBe(false)
+      const all = [{ key: 'aaa', value: bytes(1) }, ...many, { key: 'zzz', value: bytes(2) }]
+      expect(await b.entries()).toEqual(all)
+      const scanned = []
+      for await (const entry of b.iteratePrefix('cas/pub/', { after: body(297).key })) scanned.push(entry)
+      expect(scanned).toEqual(many.slice(298))
+      await a.close()
+      const c = await IndexedDbBytesStore.open('packed')
+      try { expect(await c.getMany([body(7).key, body(299).key])).toEqual([body(7).value, body(299).value]) }
+      finally { await c.close() }
+    } finally { await a.close(); await b.close() }
+  })
+
+  it('takes a key out of its pack when it is written again or deleted, in every handle, and drops an empty pack', async () => {
+    const a = await IndexedDbBytesStore.open('unpacked'), b = await IndexedDbBytesStore.open('unpacked')
+    const many = Array.from({ length: 16 }, (_, i) => body(i))
+    const packsNow = () => databases.get('chronolog-data:unpacked')!.stores.get('packs')!.rows.size
+    try {
+      await a.conditionalBatch(null, many)
+      expect(await b.get(body(3).key)).toEqual(body(3).value)
+      expect(packsNow()).toBe(1)
+      // Written again: the later value is read, by both
+      await a.put(body(3).key, bytes(42))
+      expect(await b.get(body(3).key)).toEqual(bytes(42))
+      expect(await a.get(body(4).key)).toEqual(body(4).value)
+      await a.deleteMany([body(4).key, body(3).key])
+      expect(await b.getMany([body(3).key, body(4).key, body(5).key])).toEqual([null, null, body(5).value])
+      expect((await b.keys('cas/')).length).toBe(14)
+      await b.deleteMany(many.map(entry => entry.key))
+      expect(await a.keys()).toEqual([])
+      expect(packsNow()).toBe(0)
+      expect(await a.putAllIfEmpty([{ key: 'x', value: bytes(3) }])).toBe(true)
+    } finally { await a.close(); await b.close() }
+  })
+
+  it('writes nothing of a batch with joined bodies when a part of it fails, or its condition does not hold', async () => {
+    const store = await IndexedDbBytesStore.open('packed-or-nothing')
+    const many = Array.from({ length: 16 }, (_, i) => body(i))
+    try {
+      expect(await store.conditionalBatch({ key: 'head', expected: bytes(9) }, many)).toBe(false)
+      expect(await store.keys()).toEqual([])
+      const failing = failPutAt('head', 'forced-abort')
+      await expect(store.putMany([...many, { key: 'head', value: bytes(1) }])).rejects.toThrow('forced-abort')
+      failing.mockRestore()
+      expect(await store.keys()).toEqual([])
+      expect(await store.get(body(1).key)).toBeNull()
+      expect(await store.conditionalBatch({ key: 'head', expected: null }, [...many, { key: 'head', value: bytes(1) }])).toBe(true)
+      expect((await store.keys()).length).toBe(17)
     } finally { await store.close() }
   })
 
@@ -355,7 +428,7 @@ describe('IndexedDbBytesStore', () => {
       const reads = vi.spyOn(FakeObjectStore.prototype, 'get')
       expect(await store.get(key)).toEqual(bytes(42))
       expect(await store.getMany([key, 'ls/log1/f/os/fact1'])).toEqual([bytes(42), bytes(7)])
-      const tableKeys = reads.mock.calls.map(([k]) => k).filter(k => k !== 'cas-generation')
+      const tableKeys = reads.mock.calls.map(([k]) => k).filter(k => k !== 'cas-generation' && k !== 'pack-removals')
       expect(tableKeys).toEqual(['ls/log1/f/os/fact1'])
     } finally { await store.close() }
   })

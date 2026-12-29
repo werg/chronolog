@@ -11,15 +11,81 @@ import {
 const TABLE = 'values'
 const STAGING = 'checkpoint-staging'
 const META = 'changelog-meta'
+/**
+ * Content bodies that are written many at a time lie joined in `PACKS`, a few under each number, with one record in
+ * `PACK_INDEX` under the same number that says which key has which part. The numbers only grow. An engine under IndexedDB
+ * (LevelDB in Chrome) writes records under scattered keys again and again as it sorts them: the 111,000 bodies of one
+ * start of a large program, each under its hash, took Chromium 33 to 56 s to store, and 10 to 18 s in packs of 16.
+ * A key is found through an index this handle keeps in memory. Larger packs did not store faster, and reading keys that
+ * lie in many of them loads that much more.
+ */
+const PACKS = 'packs'
+const PACK_INDEX = 'pack-index'
+/** Under it in `META`: how many writes took keys out of packs, which tells a tab to read the whole index again. */
+const REMOVALS_KEY = 'pack-removals'
+const EVERY = [TABLE, PACKS, PACK_INDEX, META]
+/** Fewer bodies than this in one write, or one that is larger, is a record of its own. */
+const PACK_MIN_ENTRIES = 8
+const PACKED_VALUE_MAX_BYTES = 128 * 1024
+const PACK_MAX_ENTRIES = 16
+const PACK_MAX_BYTES = 1024 * 1024
+/** Bytes of packs kept from reads: what is read together was mostly written together. */
+const PACK_CACHE_BYTES = 8 * 1024 * 1024
 /** Under it in `META`: how many writes touched content bodies, which tells a tab that its read cache may be behind. */
 const GENERATION_KEY = 'cas-generation'
-const VERSION = 1
+const VERSION = 2
 const DEFAULT_READ_CACHE_BYTES = 32 * 1024 * 1024
 /**
  * The read cache holds content-addressed bodies only: the content store checks each body against
  * its hash on read, so the cache spares a transaction, never a check.
  */
 const CAS_BODY_KEY = /^cas\/(?:pub|priv)\/[0-9a-f]{64}$/u
+/** Whether keys that begin with `prefix` can be ones of content bodies, which may lie in packs. */
+const reachesBodies = (prefix: string): boolean => 'cas/'.startsWith(prefix) || prefix.startsWith('cas/')
+
+/** What a pack's record in the index holds: its keys, and for the i-th of them the bytes from `at[2i]` to `at[2i+1]`. */
+interface PackEntry { readonly keys: readonly string[]; readonly at: Uint32Array }
+interface Place { readonly pack: number; readonly from: number; readonly to: number }
+
+/** A change ready to be written: a record of its own (`raw`), or a part of a pack. */
+interface Prepared {
+  readonly keys: readonly string[]
+  readonly own: readonly { readonly key: string; readonly raw: Uint8Array | null }[]
+  readonly packs: readonly { readonly entry: PackEntry; readonly data: Uint8Array }[]
+}
+
+function prepare(changes: readonly BytesStoreMutation[]): Prepared {
+  const keys: string[] = [], seen = new Set<string>(), own: Prepared['own'][number][] = [], joinable: BytesStoreEntry[] = []
+  for (const { key, value } of changes) {
+    assertRecordKey(key)
+    if (value !== null && (!(value instanceof Uint8Array) || value.length > MAX_RECORD_VALUE_BYTES)) throw new Error('BYTES_STORE_VALUE_LIMIT')
+    if (seen.has(key)) throw new Error('BYTES_STORE_DUPLICATE_KEY')
+    seen.add(key)
+    keys.push(key)
+    if (value !== null && value.length <= PACKED_VALUE_MAX_BYTES && CAS_BODY_KEY.test(key)) joinable.push({ key, value })
+    else own.push({ key, raw: value === null ? null : encodeRecordValueSync(key, value) })
+  }
+  const packs: Prepared['packs'][number][] = []
+  if (joinable.length < PACK_MIN_ENTRIES) {
+    for (const { key, value } of joinable) own.push({ key, raw: encodeRecordValueSync(key, value) })
+    return { keys, own, packs }
+  }
+  for (let from = 0; from < joinable.length;) {
+    let to = from, bytes = 0
+    while (to < joinable.length && to - from < PACK_MAX_ENTRIES && (to === from || bytes + joinable[to]!.value.length <= PACK_MAX_BYTES)) bytes += joinable[to++]!.value.length
+    const data = new Uint8Array(bytes), at = new Uint32Array((to - from) * 2), names: string[] = []
+    for (let i = 0, offset = 0; i < to - from; i++) {
+      const { key, value } = joinable[from + i]!
+      data.set(value, offset)
+      at[i * 2] = offset
+      at[i * 2 + 1] = offset += value.length
+      names.push(key)
+    }
+    packs.push({ entry: { keys: names, at }, data })
+    from = to
+  }
+  return { keys, own, packs }
+}
 
 const generationOf = (value: unknown): number => typeof value === 'number' ? value : 0
 
@@ -56,6 +122,12 @@ export class IndexedDbBytesStore implements BytesStore {
   #cacheSize = 0
   #cacheGen = -1
   #releaseLease: (() => void) | undefined
+  /** Where each packed key lies, as far as the index has been read: up to pack `#indexed`, after `#removals` removals. */
+  readonly #places = new Map<string, Place>()
+  #indexed = 0
+  #removals = 0
+  readonly #packCache = new Map<number, Uint8Array>()
+  #packCacheSize = 0
   #pending: Promise<void> = Promise.resolve()
   #closing: Promise<void> | undefined
   #closed = false
@@ -80,14 +152,16 @@ export class IndexedDbBytesStore implements BytesStore {
     return new Promise((resolve, reject) => {
       let blocked = false, missing = false
       const request = indexedDB.open('chronolog-data:' + name, VERSION)
-      request.onupgradeneeded = () => {
+      request.onupgradeneeded = event => {
         if (blocked) { request.transaction?.abort(); return }
-        if (!create) {
+        if (!create && event.oldVersion === 0) {
           missing = true
           request.transaction?.abort()
           return
         }
-        for (const name of [TABLE, STAGING, META]) request.result.createObjectStore(name)
+        for (const name of [TABLE, STAGING, META, PACKS, PACK_INDEX]) {
+          if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name, name === PACKS ? { autoIncrement: true } : undefined)
+        }
       }
       request.onerror = () => {
         reject(missing ? new Error('APPLICATION_DATA_STORAGE_MISSING') : request.error ?? new Error('INDEXEDDB_STORE_OPEN_FAILED'))
@@ -122,20 +196,93 @@ export class IndexedDbBytesStore implements BytesStore {
     this.#cacheSize += size
   }
 
+  /** Read what the index has that this handle doesn't, then `then`, in the same transaction: what it asks for is as the index says. */
+  #sync(tx: IDBTransaction, then: () => void): void {
+    const removals = tx.objectStore(META).get(REMOVALS_KEY)
+    removals.onsuccess = () => {
+      const count = generationOf(removals.result), again = count > this.#removals
+      const index = tx.objectStore(PACK_INDEX), range = IDBKeyRange.lowerBound(again ? 0 : this.#indexed, true)
+      const numbers = index.getAllKeys(range), entries = index.getAll(range)
+      entries.onsuccess = () => {
+        // In one go: nothing else looks between forgetting and learning
+        if (again) { this.#places.clear(); this.#indexed = 0; this.#removals = count }
+        const found = entries.result as PackEntry[]
+        for (let i = 0; i < found.length; i++) this.#learn(numbers.result[i] as number, found[i]!)
+        then()
+      }
+    }
+  }
+
+  #learn(pack: number, { keys, at }: PackEntry): void {
+    for (let i = 0; i < keys.length; i++) {
+      // A later pack has the key's later value
+      if ((this.#places.get(keys[i]!)?.pack ?? 0) <= pack) this.#places.set(keys[i]!, { pack, from: at[i * 2]!, to: at[i * 2 + 1]! })
+    }
+    if (pack > this.#indexed) this.#indexed = pack
+  }
+
+  #keepPack(pack: number, data: Uint8Array): void {
+    if (this.#packCache.has(pack) || data.length > PACK_CACHE_BYTES) return
+    while (this.#packCacheSize + data.length > PACK_CACHE_BYTES) this.#packCacheSize -= takeOldest(this.#packCache)![1].length
+    this.#packCache.set(pack, data)
+    this.#packCacheSize += data.length
+  }
+
+  /** Ask for the values of `keys` in `tx`, after `#sync`. The answer, a copy of each, is there once their requests are. */
+  #lookup(tx: IDBTransaction, keys: readonly string[]): () => (Uint8Array | null)[] {
+    const packs = new Map<number, () => unknown>()
+    const reads = keys.map((key): () => Uint8Array | null => {
+      const place = this.#places.get(key)
+      if (place === undefined) {
+        const request = tx.objectStore(TABLE).get(key)
+        return () => {
+          const raw: unknown = request.result
+          if (raw === undefined) return null
+          if (!(raw instanceof Uint8Array) || raw.length > MAX_RECORD_ENVELOPE_BYTES) throw new Error('INDEXEDDB_VALUE_CORRUPT')
+          return decodeRecordValueSync(key, raw, 'INDEXEDDB_VALUE_CORRUPT')
+        }
+      }
+      let pack = packs.get(place.pack)
+      if (pack === undefined) {
+        const cached = this.#packCache.get(place.pack)
+        if (cached !== undefined) pack = () => cached
+        else {
+          const request = tx.objectStore(PACKS).get(place.pack)
+          pack = () => request.result as unknown
+        }
+        packs.set(place.pack, pack)
+      }
+      const read = pack
+      return () => {
+        const data = read()
+        if (!(data instanceof Uint8Array) || place.to > data.length) throw new Error('INDEXEDDB_VALUE_CORRUPT')
+        this.#keepPack(place.pack, data)
+        return data.slice(place.from, place.to)
+      }
+    })
+    return () => reads.map(read => read())
+  }
+
+  /** The values of `keys`, and how often content bodies had been written when they were read. */
+  #readKeys(keys: readonly string[]): Promise<{ casGen: number; values: (Uint8Array | null)[] }> {
+    return this.#readTx(EVERY, tx => {
+      const generation = tx.objectStore(META).get(GENERATION_KEY)
+      let values: () => (Uint8Array | null)[]
+      this.#sync(tx, () => { values = this.#lookup(tx, keys) })
+      return () => ({ casGen: generationOf(generation.result), values: values() })
+    })
+  }
+
   async #readValue(key: string, validate: boolean): Promise<Uint8Array | null> {
     // Outside a lease, notifications alone cannot prove that a different tab hasn't modified a CAS key.
     // Read the CAS generation counter in the same transaction as a cold miss; non-CAS writes
     // (facts, outbox, cursors) never bump casGen, so the immutable CAS body cache stays hot.
     if (validate) {
       const hit = this.#cache.has(key)
-      const { casGen, raw } = await this.#readTx(hit ? [META] : [TABLE, META], tx => {
-        const generation = tx.objectStore(META).get(GENERATION_KEY)
-        const request = hit ? undefined : tx.objectStore(TABLE).get(key)
-        return () => ({ casGen: generationOf(generation.result), raw: request?.result as unknown })
-      })
+      const { casGen, values } = await this.#readKeys(hit ? [] : [key])
       if (casGen !== this.#cacheGen) this.#clearCache()
       this.#cacheGen = casGen
-      if (!hit) return this.#decodeRead(key, raw)
+      if (!hit) return this.#keepRead(key, values[0]!)
     }
     const cached = this.#cache.get(key)
     if (cached !== undefined) {
@@ -143,19 +290,12 @@ export class IndexedDbBytesStore implements BytesStore {
       this.#cache.set(key, cached)
       return cached.slice()
     }
-    const raw = await this.#readTx(TABLE, table => {
-      const request = table.get(key)
-      return () => request.result as unknown
-    })
-    return this.#decodeRead(key, raw)
+    return this.#keepRead(key, (await this.#readKeys([key])).values[0]!)
   }
 
   /** `lease`: the one it was read under. What another tab may have changed since isn't kept. */
-  #decodeRead(key: string, raw: unknown, lease = this.#releaseLease): Uint8Array | null {
-    if (raw === undefined) return null
-    if (!(raw instanceof Uint8Array) || raw.length > MAX_RECORD_ENVELOPE_BYTES) throw new Error('INDEXEDDB_VALUE_CORRUPT')
-    const value = decodeRecordValueSync(key, raw, 'INDEXEDDB_VALUE_CORRUPT')
-    if (lease === undefined || lease !== this.#releaseLease || !this.#cacheable(key)) return value
+  #keepRead(key: string, value: Uint8Array | null, lease = this.#releaseLease): Uint8Array | null {
+    if (value === null || lease === undefined || lease !== this.#releaseLease || !this.#cacheable(key)) return value
     this.#cacheValue(key, value)
     return new Uint8Array(value)
   }
@@ -206,41 +346,93 @@ export class IndexedDbBytesStore implements BytesStore {
           }
         }
         if (missingIndices.length === 0) return out
-        const raw = await this.#readTx(TABLE, table => {
-          const requests = missingIndices.map(i => table.get(captured[i]!))
-          return () => requests.map(request => request.result as unknown)
-        })
+        const { values } = await this.#readKeys(missingIndices.map(i => captured[i]!))
         for (let j = 0; j < missingIndices.length; j++) {
           const idx = missingIndices[j]!
-          out[idx] = this.#decodeRead(captured[idx]!, raw[j], lease)
+          out[idx] = this.#keepRead(captured[idx]!, values[j]!, lease)
         }
         return out
       }
-      const raw = await this.#readTx(TABLE, table => {
-        const requests = captured.map(key => table.get(key))
-        return () => requests.map(request => request.result as unknown)
-      })
-      return raw.map((value, index) => {
-        if (value === undefined) return null
-        if (!(value instanceof Uint8Array) || value.length > MAX_RECORD_ENVELOPE_BYTES) throw new Error('INDEXEDDB_VALUE_CORRUPT')
-        return decodeRecordValueSync(captured[index]!, value, 'INDEXEDDB_VALUE_CORRUPT')
-      })
+      return (await this.#readKeys(captured)).values
     })
   }
 
-  async put(key: string, input: Uint8Array, options?: BytesStoreWriteOptions): Promise<void> {
-    assertRecordKey(key)
-    if (input.length > MAX_RECORD_VALUE_BYTES) return Promise.reject(new Error('BYTES_STORE_VALUE_LIMIT'))
-    const raw = encodeRecordValueSync(key, input)
-    const durability = options?.durability ?? 'relaxed'
-    const touchesCas = CAS_BODY_KEY.test(key)
-    return this.#enqueue(async () => {
-      await this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
-        tx.objectStore(TABLE).put(raw, key)
+  /**
+   * Write `prepared` in one transaction, under `condition` if there is one: a key that lies in a pack is taken out of it
+   * first, so that the latest write is the one a read finds.
+   */
+  #write(prepared: Prepared, durability: 'strict' | 'relaxed', condition?: BytesStoreCondition): Promise<boolean> {
+    const touchesCas = prepared.keys.some(key => CAS_BODY_KEY.test(key))
+    let failure: unknown, applied = false, removals = -1
+    const added: { pack: number; entry: PackEntry }[] = [], removed: string[] = []
+    return this.#writeTx(EVERY, durability, tx => {
+      const table = tx.objectStore(TABLE), packs = tx.objectStore(PACKS), index = tx.objectStore(PACK_INDEX), meta = tx.objectStore(META)
+      const apply = (): void => {
+        applied = true
+        const out = new Map<number, Set<string>>()
+        for (const key of prepared.keys) {
+          const place = this.#places.get(key)
+          if (place === undefined) continue
+          let keys = out.get(place.pack)
+          if (keys === undefined) out.set(place.pack, keys = new Set())
+          keys.add(key)
+          removed.push(key)
+        }
+        for (const [pack, gone] of out) {
+          const request = index.get(pack)
+          request.onsuccess = () => {
+            const { keys, at } = request.result as PackEntry, kept = keys.flatMap((key, i) => gone.has(key) ? [] : [i])
+            if (kept.length === 0) { index.delete(pack); packs.delete(pack); return }
+            index.put({ keys: kept.map(i => keys[i]!), at: Uint32Array.from(kept.flatMap(i => [at[i * 2]!, at[i * 2 + 1]!])) }, pack)
+          }
+        }
+        if (out.size > 0) {
+          const count = meta.get(REMOVALS_KEY)
+          count.onsuccess = () => { removals = generationOf(count.result) + 1; meta.put(removals, REMOVALS_KEY) }
+        }
+        for (const { key, raw } of prepared.own) {
+          if (raw === null) table.delete(key)
+          else table.put(raw, key)
+        }
+        for (const { entry, data } of prepared.packs) {
+          const request = packs.put(data)
+          request.onsuccess = () => {
+            added.push({ pack: request.result as number, entry })
+            index.put(entry, request.result)
+          }
+        }
         if (touchesCas) bumpCasGen(tx)
-        return () => undefined
+      }
+      this.#sync(tx, () => {
+        if (condition === undefined) { apply(); return }
+        const { key, expected } = condition, current = this.#lookup(tx, [key])
+        // Behind the value's own request: requests are answered in the order they were made
+        const behind = meta.get(REMOVALS_KEY)
+        behind.onsuccess = () => {
+          try {
+            const value = current()[0]!
+            if (expected === null ? value !== null : value === null || expected.length !== value.length ||
+              !expected.every((byte, index) => byte === value[index])) return
+            apply()
+          } catch (error) {
+            failure = error
+            tx.abort()
+          }
+        }
       })
-    })
+      return () => applied
+    }).then(done => {
+      // What this write did to the index, once it is there to be read. Where another write removed keys meanwhile, all is read again
+      for (const key of removed) this.#places.delete(key)
+      if (removals === this.#removals + 1) this.#removals = removals
+      for (const { pack, entry } of added) this.#learn(pack, entry)
+      return done
+    }, error => { throw failure ?? error })
+  }
+
+  async put(key: string, input: Uint8Array, options?: BytesStoreWriteOptions): Promise<void> {
+    const prepared = prepare([{ key, value: input }])
+    return this.#enqueue(async () => { await this.#write(prepared, options?.durability ?? 'relaxed') })
   }
 
   compareAndSwap(key: string, expected: Uint8Array | null, next: Uint8Array, options?: BytesStoreWriteOptions): Promise<boolean> {
@@ -253,94 +445,21 @@ export class IndexedDbBytesStore implements BytesStore {
     if (key !== undefined) assertRecordKey(key)
     if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
     if (condition !== null && changes.length > this.conditionalBatchLimit) throw new Error('BYTES_STORE_BATCH_LIMIT')
-    const before = expected
-    const encoded = new Map<string, Uint8Array | null>()
-    for (const change of changes) {
-      assertRecordKey(change.key)
-      if (encoded.has(change.key)) throw new Error('BYTES_STORE_DUPLICATE_KEY')
-      if (change.value !== null && (!(change.value instanceof Uint8Array) || change.value.length > MAX_RECORD_VALUE_BYTES)) throw new Error('BYTES_STORE_VALUE_LIMIT')
-      encoded.set(change.key, change.value === null ? null : encodeRecordValueSync(change.key, change.value))
-    }
-    const durability = options?.durability ?? 'relaxed'
-    const touchesCas = [...encoded.keys()].some(k => CAS_BODY_KEY.test(k))
-    return this.#enqueue(async () => {
-      let failure: unknown
-      try {
-        return await this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
-          const table = tx.objectStore(TABLE)
-          let written = false
-          const write = (): void => {
-            for (const [mutationKey, raw] of encoded) {
-              if (raw === null) table.delete(mutationKey)
-              else table.put(raw, mutationKey)
-            }
-            if (touchesCas) bumpCasGen(tx)
-            written = true
-          }
-          if (key === undefined) {
-            write()
-            return () => written
-          }
-          const request = table.get(key)
-          request.onsuccess = () => {
-            try {
-              const value: unknown = request.result
-              if (value !== undefined && (!(value instanceof Uint8Array) || value.length > MAX_RECORD_ENVELOPE_BYTES)) throw new Error('INDEXEDDB_VALUE_CORRUPT')
-              const current = value === undefined ? null : decodeRecordValueSync(key, value, 'INDEXEDDB_VALUE_CORRUPT')
-              if (before === null ? current !== null : current === null || before.length !== current.length ||
-                !before.every((byte, index) => byte === current[index])) return
-              write()
-            } catch (error) {
-              failure = error
-              tx.abort()
-            }
-          }
-          return () => written
-        })
-      } catch (error) { throw failure ?? error }
-    })
+    const prepared = prepare(changes), before = condition === null ? undefined : { key: condition.key, expected }
+    return this.#enqueue(() => this.#write(prepared, options?.durability ?? 'relaxed', before))
   }
 
   async putMany(entries: readonly BytesStoreEntry[], options?: BytesStoreWriteOptions): Promise<void> {
     if (entries.length === 0) return
     if (entries.length > 128) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
-    const encoded: { key: string; value: Uint8Array }[] = []
-    const seen = new Map<string, number>()
-    for (const entry of entries) {
-      assertRecordKey(entry.key)
-      if (entry.value.length > MAX_RECORD_VALUE_BYTES) return Promise.reject(new Error('BYTES_STORE_VALUE_LIMIT'))
-      const raw = encodeRecordValueSync(entry.key, entry.value)
-      const prevIdx = seen.get(entry.key)
-      if (prevIdx !== undefined) {
-        encoded[prevIdx] = { key: entry.key, value: raw }
-      } else {
-        seen.set(entry.key, encoded.length)
-        encoded.push({ key: entry.key, value: raw })
-      }
-    }
-    const durability = options?.durability ?? 'relaxed'
-    const touchesCas = encoded.some(entry => CAS_BODY_KEY.test(entry.key))
-    return this.#enqueue(async () => {
-      await this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
-        const table = tx.objectStore(TABLE)
-        for (const entry of encoded) {
-          table.put(entry.value, entry.key)
-        }
-        if (touchesCas) bumpCasGen(tx)
-        return () => undefined
-      })
-    })
+    // The last value given for a key is the one that is stored
+    const prepared = prepare([...new Map(entries.map(entry => [entry.key, entry])).values()])
+    return this.#enqueue(async () => { await this.#write(prepared, options?.durability ?? 'relaxed') })
   }
 
   async delete(key: string, options?: BytesStoreWriteOptions): Promise<void> {
-    assertRecordKey(key)
-    const durability = options?.durability ?? 'relaxed'
-    const touchesCas = CAS_BODY_KEY.test(key)
-    return this.#enqueue(() => this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
-      tx.objectStore(TABLE).delete(key)
-      if (touchesCas) bumpCasGen(tx)
-      return () => undefined
-    }))
+    const prepared = prepare([{ key, value: null }])
+    return this.#enqueue(async () => { await this.#write(prepared, options?.durability ?? 'relaxed') })
   }
 
   async deleteMany(keys: readonly string[], options?: BytesStoreWriteOptions): Promise<void> {
@@ -349,18 +468,7 @@ export class IndexedDbBytesStore implements BytesStore {
     for (const key of unique) assertRecordKey(key)
     const durability = options?.durability ?? 'relaxed'
     return this.#enqueue(async () => {
-      for (let i = 0; i < unique.length; i += 128) {
-        const chunk = unique.slice(i, i + 128)
-        const touchesCas = chunk.some(k => CAS_BODY_KEY.test(k))
-        await this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], durability, tx => {
-          const table = tx.objectStore(TABLE)
-          for (const key of chunk) {
-            table.delete(key)
-          }
-          if (touchesCas) bumpCasGen(tx)
-          return () => undefined
-        })
-      }
+      for (let i = 0; i < unique.length; i += 128) await this.#write(prepare(unique.slice(i, i + 128).map(key => ({ key, value: null }))), durability)
     })
   }
 
@@ -375,12 +483,12 @@ export class IndexedDbBytesStore implements BytesStore {
       encoded.push({ key: entry.key, value: encodeRecordValueSync(entry.key, entry.value) })
     }
     const touchesCas = encoded.some(entry => CAS_BODY_KEY.test(entry.key))
-    return this.#enqueue(() => this.#writeTx(touchesCas ? [TABLE, META] : [TABLE], 'strict', tx => {
+    return this.#enqueue(() => this.#writeTx(EVERY, 'strict', tx => {
       const table = tx.objectStore(TABLE)
       let initialized = false
-      const count = table.count()
+      const packed = tx.objectStore(PACK_INDEX).count(), count = table.count()
       count.onsuccess = () => {
-        if (count.result !== 0) return
+        if (count.result !== 0 || packed.result !== 0) return
         for (const entry of encoded) {
           table.add(entry.value, entry.key)
         }
@@ -393,36 +501,39 @@ export class IndexedDbBytesStore implements BytesStore {
 
   /** Sorted keys starting with `prefix` (`getAllKeys` over the key range: values are never read). */
   keys(prefix = ''): Promise<readonly string[]> {
-    return this.#enqueue(() => this.#readTx(TABLE, table => {
+    return this.#enqueue(() => this.#listKeys(prefix))
+  }
+
+  #listKeys(prefix: string): Promise<string[]> {
+    return this.#readTx(EVERY, tx => {
+      const table = tx.objectStore(TABLE)
       const request = prefix.length === 0 ? table.getAllKeys() : table.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff', false, true))
-      return () => (request.result as unknown[]).filter((key): key is string => typeof key === 'string')
-    }))
+      let packed: string[] = []
+      if (reachesBodies(prefix)) this.#sync(tx, () => { packed = [...this.#places.keys()].filter(key => key.startsWith(prefix)) })
+      return () => {
+        const own = (request.result as unknown[]).filter((key): key is string => typeof key === 'string')
+        return packed.length === 0 ? own : [...new Set([...own, ...packed])].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+      }
+    })
   }
 
   async *iteratePrefix(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry> {
     const upper = prefix + '\uffff'
     let after: string | undefined = options?.after !== undefined && options.after >= prefix ? options.after : undefined
     if (after !== undefined && after >= upper) return
+    if (reachesBodies(prefix)) {
+      // Some of them lie in packs: take the keys first, then their values
+      const keys = (await this.keys(prefix)).filter(key => after === undefined || key > after)
+      for (let i = 0; i < keys.length; i += 128) {
+        const chunk = keys.slice(i, i + 128), { values } = await this.#enqueue(() => this.#readKeys(chunk))
+        for (let j = 0; j < chunk.length; j++) if (values[j] !== null) yield { key: chunk[j]!, value: values[j]! }
+      }
+      return
+    }
     for (;;) {
-      const items = await this.#enqueue(() => this.#readTx(TABLE, table => {
-        const entries: { key: string; value: Uint8Array }[] = []
-        let failure: Error | undefined, bytes = 0
-        const range = after === undefined
-          ? IDBKeyRange.bound(prefix, upper, false, true)
-          : IDBKeyRange.bound(after, upper, true, true)
-        const request = table.openCursor(range)
-        request.onsuccess = () => {
-          const cursor = request.result
-          if (cursor === null) return
-          const key = cursor.key, raw: unknown = cursor.value
-          if (typeof key !== 'string' || !(raw instanceof Uint8Array) || raw.length > MAX_RECORD_ENVELOPE_BYTES) {
-            failure = new Error('INDEXEDDB_VALUE_CORRUPT'); return
-          }
-          entries.push({ key, value: raw }); bytes += raw.length
-          if (entries.length < 1024 && bytes < 8 * 1024 * 1024) cursor.continue()
-        }
-        return () => { if (failure !== undefined) throw failure; return entries }
-      }))
+      const items = await this.#enqueue(() => this.#readTable(after === undefined
+        ? IDBKeyRange.bound(prefix, upper, false, true)
+        : IDBKeyRange.bound(after, upper, true, true)))
       if (items.length === 0) break
       for (const entry of items) {
         after = entry.key
@@ -431,36 +542,58 @@ export class IndexedDbBytesStore implements BytesStore {
     }
   }
 
+  /** The next records of their own in `range`, as they are stored: no more than 1,024 or 8 MiB. */
+  #readTable(range: IDBKeyRange | undefined): Promise<{ key: string; value: Uint8Array }[]> {
+    return this.#readTx(TABLE, table => {
+      const entries: { key: string; value: Uint8Array }[] = []
+      let failure: Error | undefined, bytes = 0
+      const request = table.openCursor(range)
+      request.onsuccess = () => {
+        const cursor = request.result
+        if (cursor === null) return
+        const key = cursor.key, raw: unknown = cursor.value
+        if (typeof key !== 'string' || !(raw instanceof Uint8Array) || raw.length > MAX_RECORD_ENVELOPE_BYTES) {
+          failure = new Error('INDEXEDDB_VALUE_CORRUPT'); return
+        }
+        entries.push({ key, value: raw }); bytes += raw.length
+        if (entries.length < 1024 && bytes < 8 * 1024 * 1024) cursor.continue()
+      }
+      return () => { if (failure !== undefined) throw failure; return entries }
+    })
+  }
+
   async *iterateEntries(): AsyncIterable<BytesStoreEntry> {
     let release!: () => void, started!: () => void
     const held = new Promise<void>(resolve => { release = resolve }), ready = new Promise<void>(resolve => { started = resolve })
     const owner = this.#enqueue(async () => { started(); await held })
     await Promise.race([ready, owner])
     try {
+      // The packed keys, in order, go out between the records of their own
+      await this.#readTx(EVERY, tx => { this.#sync(tx, () => undefined); return () => undefined })
+      const packed = [...this.#places.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0), shadowed = new Set<string>()
+      let next = 0
+      const packedBefore = async function* (this: IndexedDbBytesStore, end: string | undefined): AsyncIterable<BytesStoreEntry> {
+        while (next < packed.length && (end === undefined || packed[next]! <= end)) {
+          const chunk: string[] = []
+          while (chunk.length < 128 && next < packed.length && (end === undefined || packed[next]! <= end)) {
+            if (packed[next] === end) shadowed.add(packed[next]!)
+            chunk.push(packed[next++]!)
+          }
+          const { values } = await this.#readKeys(chunk)
+          for (let i = 0; i < chunk.length; i++) if (values[i] !== null) yield { key: chunk[i]!, value: values[i]! }
+        }
+      }.bind(this)
       let after: string | undefined
       for (;;) {
-        const items = await this.#readTx(TABLE, table => {
-          const entries: { key: string; value: Uint8Array }[] = []
-          let failure: Error | undefined, bytes = 0
-          const request = table.openCursor(after === undefined ? undefined : IDBKeyRange.lowerBound(after, true))
-          request.onsuccess = () => {
-            const cursor = request.result
-            if (cursor === null) return
-            const key = cursor.key, raw: unknown = cursor.value
-            if (typeof key !== 'string' || !(raw instanceof Uint8Array) || raw.length > MAX_RECORD_ENVELOPE_BYTES) {
-              failure = new Error('INDEXEDDB_VALUE_CORRUPT'); return
-            }
-            entries.push({ key, value: raw }); bytes += raw.length
-            if (entries.length < 1024 && bytes < 8 * 1024 * 1024) cursor.continue()
-          }
-          return () => { if (failure !== undefined) throw failure; return entries }
-        })
+        const items = await this.#readTable(after === undefined ? undefined : IDBKeyRange.lowerBound(after, true))
         if (items.length === 0) break
         for (const entry of items) {
           after = entry.key
-          yield { key: entry.key, value: decodeRecordValueSync(entry.key, entry.value, 'INDEXEDDB_VALUE_CORRUPT') }
+          yield* packedBefore(entry.key)
+          if (!shadowed.delete(entry.key)) yield { key: entry.key, value: decodeRecordValueSync(entry.key, entry.value, 'INDEXEDDB_VALUE_CORRUPT') }
         }
       }
+      yield* packedBefore(undefined)
     } finally { release(); await owner }
   }
 
@@ -472,7 +605,10 @@ export class IndexedDbBytesStore implements BytesStore {
 
   putStreamIfEmpty(entries: AsyncIterable<BytesStoreEntry>): Promise<boolean> {
     return this.#enqueue(async () => {
-      const empty = await this.#readTx(TABLE, table => { const count = table.count(); return () => count.result === 0 })
+      const empty = await this.#readTx(EVERY, tx => {
+        const packed = tx.objectStore(PACK_INDEX).count(), count = tx.objectStore(TABLE).count()
+        return () => count.result === 0 && packed.result === 0
+      })
       if (!empty) return false
       // Multiple handles can stream restores to the same database. Only the final
       // transaction checks and initializes the live store; staging is per restore.
@@ -487,12 +623,12 @@ export class IndexedDbBytesStore implements BytesStore {
           const raw = encodeRecordValueSync(entry.key, entry.value)
           await this.#writeTx([STAGING], 'relaxed', tx => { tx.objectStore(STAGING).add(raw, prefix + entry.key); return () => undefined })
         }
-        committed = await this.#writeTx([TABLE, STAGING, META], 'strict', tx => {
+        committed = await this.#writeTx([TABLE, STAGING, META, PACK_INDEX], 'strict', tx => {
           const table = tx.objectStore(TABLE), staging = tx.objectStore(STAGING)
           let initialized = false
-          const count = table.count()
+          const packed = tx.objectStore(PACK_INDEX).count(), count = table.count()
           count.onsuccess = () => {
-            if (count.result !== 0) return
+            if (count.result !== 0 || packed.result !== 0) return
             initialized = true
             let touchedCas = false
             const cursor = staging.openCursor(range)
@@ -524,6 +660,8 @@ export class IndexedDbBytesStore implements BytesStore {
     this.#closing = this.#pending.then(() => Promise.allSettled(this.#reading)).then(async () => {
       this.#releaseLease?.()
       this.#clearCache()
+      this.#places.clear()
+      this.#packCache.clear()
       this.#database.close()
     })
     return this.#closing

@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A browser stores what a large program's steps save about three times as fast**, and reads neighbouring pages of it four times as fast. Content bodies that are written together now lie in packs ([browser-storage.md](docs/browser-storage.md)). Reading pages that lie scattered over many packs takes about twice as long as before. An open database gains two object stores; what it holds stays readable.
 - **Breaking: a step of a job is stated with its own time and id** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)), as a session gives them, instead of the job's. `ToldSlice.at` and the prover's `RecordedStep.at` carry them (`timeMs`, `elapsedMs`, `intentId`), and `SlicedJob.of` has neither. A step's clocks in a proof are now those of the runtime: before, a step that read a clock had a proof only where the two happened to agree. New proofs: the system's modules changed.
 - **Jobs that wait for a process group have proofs**, as a shell's job control does, and those that call `waitpid` with `WUNTRACED` or `WCONTINUED`. A job in which a process is stopped still has none. New proofs: the system's modules changed.
 - **A proved step ends by the rule that the job's engine has**, the same for the runtime, a device and the proof's guest ([JOB_ENGINE.md](docs/JOB_ENGINE.md)). What a step gives is unchanged. New proofs: the system's modules changed.

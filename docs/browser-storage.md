@@ -6,7 +6,7 @@ A browser profile keeps its records in one IndexedDB database, and the pictures 
 
 | Database | Contents | Opened by |
 | --- | --- | --- |
-| `chronolog-data:<name>` | `IndexedDbBytesStore`: values, and how many writes touched content bodies (it empties the read caches of other tabs) | `IndexedDbBytesStore.open(name)` |
+| `chronolog-data:<name>` | `IndexedDbBytesStore`: values; content bodies written many at a time, joined in packs of 16 with an index; how many writes touched content bodies (it empties the read caches of other tabs) | `IndexedDbBytesStore.open(name)` |
 | `chronolog-views:<name>` | Per log and account, answers to the queries the page asked first ([Pictures](ARCHITECTURE.md#pictures)) | `openPictures({ profileId, logId, account })` |
 
 `wipeBrowserProfile(name)` deletes both, with or without a session open. Open Chronolog connections close themselves on the deletion.
