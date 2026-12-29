@@ -134,3 +134,23 @@ it('a sync counts the writes that opened the log, once', async () => {
   const counts = await Promise.all(syncs.mock.results.map(async ({ value }) => ((await value) as { readonly pushedCount: number }).pushedCount))
   expect([counts.reduce((sum, n) => sum + n, 0), session.pendingCount]).toEqual([2, 0])
 }, 60_000)
+
+it('a change can be taken back until the request is on its way, and not from then on', async () => {
+  let meanwhile = async (): Promise<void> => undefined
+  const p = await begun(api => ({ submitTogether: async (...given) => { await meanwhile(); return api.submitTogether(...given) } })), ben = createLogIdentity()
+  await p.make(ben)
+  p.app.setOnline(true)
+  await p.app.sync()
+  p.app.setOnline(false)
+  const { session } = p.app, waiting = () => session.ownChanges().filter(change => change.state === 'here').map(({ id }) => id)
+  for (const topic of ['c', 'd']) expect(await session.bindTopic({ topic, module: p.module, initialState: [] })).toMatchObject({ ok: true })
+  const [first, second] = waiting()
+  expect(await session.takeBackChange(first!)).toBe(true)
+  await p.app.write('a', 'add', 'two')
+  const back: boolean[] = []
+  meanwhile = async () => { back.push(await session.takeBackChange(second!)) }
+  session.setOnline(true)
+  expect(await session.publishTogether()).toBeGreaterThan(1)
+  expect(back).toEqual([false])
+  expect(session.authority!.latest().registers.bindings.has('d')).toBe(true)
+}, 60_000)

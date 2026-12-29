@@ -5884,7 +5884,7 @@ export class LogSession {
     return all.gone - before
   }
 
-  readonly #together: JointRequests = { last: null, gone: 0, writes: 0, along: new Set() }
+  readonly #together: JointRequests = { last: null, gone: 0, writes: 0, along: new Set(), out: new Set() }
 
   /** Send what waits together, or open the log begun here with it. */
   #sendTogether(): Promise<unknown> {
@@ -5993,7 +5993,7 @@ export class LogSession {
   /** Take back a change made here that nobody else has. False: somebody may have it. */
   async takeBackChange(id: string): Promise<boolean> {
     const now = this.#saidAgainAs(id)
-    if (this.#asking.has(now) || !this.#isOnlyHere(this.#entries.row(AUTHORITY_DOMAIN, now))) return false
+    if (this.#asking.has(now) || this.#together.out.has(now) || !this.#isOnlyHere(this.#entries.row(AUTHORITY_DOMAIN, now))) return false
     await this.#takeBack(now)
     this.#tellSent(now, false)
     return true
