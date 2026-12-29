@@ -7194,7 +7194,7 @@ async function runStep(
   const noLogOrUserReads = reads.log.length === 0 && (reads.users === undefined || Object.keys(reads.users).length === 0)
   // An answer over HTTP may name its body in its text, where a note's links do not find it: the step that takes one saves
   const answered = Array.isArray(quantum.deliveries) && (quantum.deliveries as ProcInboxDelivery[]).some(({ kind }) => kind === 'http')
-  const canNoteQuantumBase = waiting.waitReason === 'quantum' && quantum.save !== true && host !== null && noLogOrUserReads &&
+  const canNoteQuantumBase = waiting.waitReason === 'quantum' && quantum.noted === true && quantum.save !== true && host !== null && noLogOrUserReads &&
     !effectsTooLarge && quantum.forks === undefined && waiting.httpRequest === undefined && !answered
   const buildNote = (isQuantum: boolean): ReplayNote | undefined => {
     const { checkpointRoot: _, ...given } = quantum

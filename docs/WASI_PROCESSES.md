@@ -1404,6 +1404,8 @@ device gives the same checkpoint:
 - at most 8 processes have run since `base` and are alive (`REPLAY_MAX_PROCESSES`), with at most 128 MiB of memory
   between them (`REPLAY_MAX_MEMORY_BYTES`), which every device can keep. Those that have had no turn since `base` are not
   counted: they stay where they are saved;
+- **ran out of fuel:** the process tree asks for it (`quantum.noted`, `chronolog/proc-tree` since release 21). What a step gives is in the
+  steps after it, so in a log with an older release of the program each such step saves, as it did when it was written;
 - it read nothing of the log or the accounts, was given no answer over HTTP (whose body its note would not name), made no
   source fork, asks for no HTTP exchange, holds no process back for another account's step, and `quantum.save` is not set;
 - where it leaves one process by itself (with no pipes, its usual descriptors and no `proc_exec` behind it), it went on
