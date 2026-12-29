@@ -16,7 +16,7 @@ import { observeOperation } from './operation-observer.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { createWorkerReducerHost, type ReducerHost } from '@chronolog/materializer/reducer-host'
 import type { ProcessWorkers } from '@chronolog/materializer/process-workers'
-import { defaultReducerHost } from './reducer-host-default.js'
+import { defaultProcessWorkers, defaultReducerHost } from './reducer-host-default.js'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime } from './builtin-providers.js'
 import type { LogBuiltinHints } from './log-builtin-hints.js'
@@ -1148,7 +1148,10 @@ export interface OpenLogApplicationOptions {
    * `createNodeReducerHostAt(...)` for worker threads in Node.
    */
   readonly reducerHost?: ReducerHost
-  /** Process workers for off-thread CAS hashing/compression, module emission, and parallel WASI processes. */
+  /**
+   * Process workers for off-thread CAS hashing/compression, module emission, and parallel WASI processes. Without it, the runs
+   * of a `sandbox` of the caller's own still take the tab owner's helpers, in a browser page Worker.
+   */
   readonly processWorkers?: ProcessWorkers
   /** The registry finality verifier jets are asked from first (`LogSessionOptions.finalityJets`). */
   readonly finalityJets?: LogSessionOptions['finalityJets']
@@ -1926,6 +1929,8 @@ export class LogApplicationSession {
     const sandbox = options.sandbox ?? reducerHost.sandbox({
       builtins,
     })
+    // For the runs this thread makes itself: a pooled host's workers have their own
+    const given = options.processWorkers, runHelpers = given !== undefined ? async () => given : defaultProcessWorkers()
     let hints: LogBuiltinHints | null = null
     const prefetchReporter: { report?: (error: unknown) => void } = {}
     const idle = options.idlePrefetch
@@ -1950,7 +1955,7 @@ export class LogApplicationSession {
       ...(options.tagsFrom !== undefined ? { tagsFrom: options.tagsFrom } : {}),
       ...(options.engine !== undefined ? { engine: options.engine } : {}),
       ...(options.host !== undefined ? { host: options.host } : {}),
-      modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
+      modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}), ...(runHelpers === undefined ? {} : { processWorkers: runHelpers }) },
       store: options.store,
       ...(options.signing !== undefined ? { signing: options.signing } : {}),
       // Working sets can be enabled independently of speculative builtin downloads.
