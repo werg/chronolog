@@ -1012,6 +1012,8 @@ export interface LogSessionOptions {
        */
       readonly runLane?: NonNullable<DerivationTableOptions['runLane']>
     }
+    /** `DerivationTableOptions.processWorkers`: helpers for the runs this thread makes itself. */
+    readonly processWorkers?: NonNullable<DerivationTableOptions['processWorkers']>
   }
   /**
    * The log's bindings changed (`bindings()`): called after the authority is pulled or a checkpoint

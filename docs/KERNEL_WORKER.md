@@ -352,6 +352,9 @@ thread, and everything below waits for it.
 - Node: `createNodeReducerHostAt({ workerUrl })` (`@chronolog/peer-session/native`) runs a
   worker entry that serves `@chronolog/peer-session/reducer-worker` in `worker_threads` (idle
   workers are unref'd).
+- A page log opened with a `sandbox` of the caller's own runs on the owner's thread. Its WASI runs
+  still get up to three process workers of this script from the tab owner, loaded with the first
+  such run: they compile a large program's parts and may take a run's processes.
 - A bundle that serves QuickJS elsewhere than beside the package's code says where with
   `provideQuickJsWasm(load)` (`@chronolog/peer-session/worker`), at the top of its worker script:
   the reducer workers run that script, and without it they look beside the code and fail.
