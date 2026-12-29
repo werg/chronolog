@@ -331,6 +331,7 @@ import {
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
+  isRefusal,
   noticeTag,
 } from './log-session-wire-limits.js'
 import { type EarlierVotes, type LogCheckpointBundle, baseOf, checkpointBaseRecord, unsigned, readCheckpointBaseRecord, sameCheckpointBase } from './log-session-checkpoint-format.js'
@@ -5886,7 +5887,7 @@ export class LogSession {
       try { answer = await this.#handInChange(row) } catch (err) {
         // A refusal of what this change names says nothing about the others: it waits, and they and the pull go on
         const reason = errorMessage(err), [code] = reason.split(':', 1) as [string]
-        if (!code.startsWith('CONTENT_')) throw err
+        if (!isRefusal(err) || !code.startsWith('CONTENT_')) throw err
         if (namesNothing(err)) await this.refuseChange(row.id, { code, reason })
         rejected.push({ factId: row.id, code, reason })
         continue

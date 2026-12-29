@@ -5,6 +5,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { GROUP, LIST, PATIENCE_MS, pageWithHosts } from './hosts.fixture.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { buildLogGenesis, createLogIdentity, groupEpoch, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+import { connectLogService } from './log-service.js'
 
 const SOON = { timeout: 20_000, interval: 25 }, WRITES = new Set(['openLog', 'submitEntries', 'submitTogether', 'putContent', 'storeLockboxes'])
 
@@ -358,6 +359,7 @@ it.each([
   ['refuses', new Error('CONTENT_UNAUTHORIZED: not from this device')],
   ['does not answer', new TypeError('fetch failed')],
   ['is too busy for', Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429 })],
+  ['is not heard about from a proxy, which answers for', Object.assign(new Error('CONTENT_UNAUTHORIZED: upstream'), { status: 502 })],
 ])('a change whose content the host %s does not hold back what a later sync could give', async (how, failure) => {
   let failing = false
   const fail = async <T>(call: () => Promise<T>): Promise<T> => { if (failing) throw failure; return call() }
@@ -390,4 +392,28 @@ it.each([
   failing = false
   await expect.poll(async () => { await p.app.sync(); return session.pendingCount }, SOON).toBe(0)
   expect(session.authority!.latest().registers.bindings.has('c')).toBe(true)
+}, 60_000)
+
+/** The error a client has for an answer of `status` with `body` as JSON, as something in front of a service gives it. */
+async function answered(status: number, body: unknown): Promise<Error> {
+  const client = connectLogService('https://proxy.test/log', { signals: false, fetch: async () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }) })
+  return client.holdsContent('a'.repeat(64), []).then(() => { throw new Error('answered') }, (err: Error) => err)
+}
+
+it.each([
+  [502, { error: 'upstream timed out' }, 'the service may have'],
+  [504, { error: { code: 'GATEWAY_TIMEOUT', message: 'the origin did not answer' } }, 'the service may have'],
+  [503, {}, 'the service may have'],
+  [408, { error: 'the request took too long' }, 'the service may have'],
+  [400, { error: 'FORBIDDEN: not all of it at once' }, 'nobody has'],
+])('a joint request answered %i %o leaves a change that %s', async (status, body, who) => {
+  const failure = await answered(status, body), refused = who === 'nobody has'
+  const p = await hosted(api => ({ submitTogether: async (...given) => { if (!refused) await api.submitTogether(...given); throw failure } })), cat = createLogIdentity(), { session } = p.app
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.write('a', 'add', 'two')
+  const [change] = p.changes()
+  session.setOnline(true)
+  if (refused) expect(await session.publishTogether()).toBe(0)
+  else await expect(session.publishTogether()).rejects.toThrow(failure.message)
+  expect(await session.takeBackChange(change!)).toBe(refused)
 }, 60_000)
