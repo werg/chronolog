@@ -45,7 +45,9 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity()
       const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner' })
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
+      // The sandbox is this thread's own, so the run is made here: it asks for helpers then, and goes on where there are none
+      const helpers = vi.fn(async () => undefined)
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } }, processWorkers: helpers } })
       await writer.bootFromHost()
       expect((await writer.bindTopic({ topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       await writer.syncWithHost()
@@ -113,6 +115,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       await writer.syncWithHost()
       const expected = await writer.query('process', null)
       expect(expected).toMatchObject({ count: 1, text: 'echo\0hello from inside the reducer', out: { exitCode: 0 } })
+      expect(helpers).toHaveBeenCalled()
 
       const coldCas = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
       const reader = new LogSession({

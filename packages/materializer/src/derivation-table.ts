@@ -10,6 +10,7 @@ import {
   describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
+import type { ProcessWorkers } from './process-workers.js'
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult, type FetchMissing } from './derivation-job.js'
 export { runDerivationJob }
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
@@ -211,6 +212,11 @@ export interface DerivationTableOptions {
   }
   /** Descriptors (`cas:sha256-`) the binding may ask for. */
   readonly allowed: ReadonlySet<string>
+  /**
+   * Helpers for a WASI run on this thread (a sandbox without `runJob`): they compile the parts of a large program and may take a
+   * run's processes. Asked when such a run starts; none where it gives undefined.
+   */
+  readonly processWorkers?: () => Promise<ProcessWorkers | undefined>
   /**
    * Refuse every request with this code, as an error the guest sees (deterministic): for a binding
    * whose derivations cannot run here on any replica, such as one in a private domain, whose outputs
@@ -1791,8 +1797,10 @@ export class DerivationTable implements DeriveHost {
       ...(this.#options.builds === undefined ? {} : { programBuilds: this.#ahead.forRun(this.#runBuilds(this.#options.builds)) }),
       ...(this.#options.fetchMissing === undefined ? {} : { fetchMissing: this.#options.fetchMissing }) }
     if (sandbox.runJob !== undefined) return sandbox.runJob(job, env)
+    const processWorkers = job.kind === 'wasi-proc-v3' ? await this.#options.processWorkers?.() : undefined
     return runDerivationJob(job, {
       ...env,
+      ...(processWorkers === undefined ? {} : { processWorkers }),
       // A lazy resume brings the pages it misses without ending the run (public checkpoints only)
       ...(this.partition === 'public' && this.#options.fetchClaimNodes !== undefined ? { fetchNodes: this.#options.fetchClaimNodes } : {}),
     })
