@@ -7,7 +7,7 @@
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { computePoolCap } from '@chronolog/kernel'
 import { createWorkerReducerHost, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
-import { createWasiRunLane, type WasiRunLane } from '../../materializer/src/wasi-run-lane.js'
+import type { WasiRunLane } from '../../materializer/src/wasi-run-lane.js'
 import { browserReducerEndpoint } from './reducer-endpoints.js'
 
 /** Browser tabs share renderer RAM; cap default parallel reducer workers to avoid multi-GiB fanout on high-core hosts. */
@@ -56,10 +56,25 @@ export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}
 /**
  * A run lane on nested dedicated Workers (`modules.derive.runLane`): each abortable one-shot run
  * gets a fresh worker of this Worker's own script, named `chronolog-reducer:run`, terminated when
- * the run ends or is aborted.
+ * the run ends or is aborted. The lane's own code loads with its first use: most pages never run one.
  */
 export function createBrowserWasiRunLane(options: Pick<BrowserReducerHostOptions, 'url'> = {}): WasiRunLane {
   const url = options.url ?? (globalThis as { readonly location?: { readonly href: string } }).location?.href
   if (url === undefined) throw new Error('REDUCER_WORKER_URL_REQUIRED')
-  return createWasiRunLane(() => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}run` })))
+  let lane: Promise<WasiRunLane> | null = null
+  const loaded = (): Promise<WasiRunLane> => {
+    lane ??= import('../../materializer/src/wasi-run-lane.js').then(({ createWasiRunLane }) =>
+      createWasiRunLane(() => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}run` }))))
+    lane.catch(() => { lane = null })
+    return lane
+  }
+  // What only ends an idle worker has nothing to do before the lane is there
+  const idle = (end: (lane: WasiRunLane) => void): void => { lane?.then(end, () => {}) }
+  return {
+    run: async (job, signal) => { signal.throwIfAborted(); return (await loaded()).run(job, signal) },
+    prove: async (asked, signal) => { signal.throwIfAborted(); return (await loaded()).prove(asked, signal) },
+    warm: async () => { await (await loaded()).warm?.() },
+    trimIdle: () => { idle(own => own.trimIdle?.()) },
+    close: () => { idle(own => own.close()) },
+  }
 }

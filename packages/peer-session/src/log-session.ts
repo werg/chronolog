@@ -1895,9 +1895,10 @@ export class LogSession {
       runs: binding => this.#runOf(binding),
       opens: binding => this.#opens(binding),
       declared: async (...asked) => (await this.#ownContent()).read(...asked),
-      deriveHost: binding => {
+      deriveHost: async binding => {
         const descriptors = bindingDerivations(binding)
         if (descriptors === null) return undefined
+        await this.#ensureDerivations()
         const claims = this.#derivationClaims!
         const label = domainLabel(this.#domainSpecs.get(binding.domain))
         const isPrivate = label !== 'public'
@@ -3158,7 +3159,6 @@ export class LogSession {
   }
 
   async #programFor(b: BindRegister, programs = this.#modulePrograms!): Promise<LogProgram> {
-    if (bindingDerivations(b) !== null) await this.#ensureDerivations()
     const missing = await programs.missing(b)
     if (missing.length > 0) {
       try { await this.#fetchBound(missing) }
@@ -8435,7 +8435,6 @@ export class LogSession {
     for (const own of engine.ownTopics().values()) {
       if (engine.hasProgram(own.programHash)) continue
       const binding = bindingOfOwn(own, domain)
-      if (bindingDerivations(binding) !== null) await this.#ensureDerivations()
       engine.registerProgram(await programs.prepare(binding))
     }
     const hashes = new Set<string>()
@@ -8443,7 +8442,6 @@ export class LogSession {
     for (const hash of hashes) {
       const binding = view.bindingOfProgram(domain, hash)
       if (binding === undefined) continue
-      if (bindingDerivations(binding) !== null) await this.#ensureDerivations()
       if (this.#runOf(binding) === undefined) await this.#opens(binding).catch(() => undefined)
       engine.registerProgram(await programs.prepare(binding))
     }
@@ -8583,9 +8581,8 @@ export class LogSession {
 
   /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
   #introducerMade: TopicIntroducer | null = null
-  /** The program of an introduced topic. Its content is asked for by its first run; what runs processes has to be here before that. */
+  /** The program of an introduced topic. Its content, and what runs processes, are asked for by its first run. */
   async #ownProgram(binding: BindRegister): Promise<LogProgram> {
-    if (bindingDerivations(binding) !== null) await this.#ensureDerivations()
     return this.#modulePrograms!.prepare(binding)
   }
   /** Decides about `setReducer`, and makes the programs it names. */

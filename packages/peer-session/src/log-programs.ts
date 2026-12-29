@@ -72,8 +72,8 @@ export interface ModuleProgramOptions {
   readonly maxMemoryBytes?: number
   /** Fuel for reads (`query`); defaults to the fold's per-fact ceiling. */
   readonly queryFuel?: number
-  /** The `chronolog:derive` host of a binding that is granted derivations (see `bindingDerivations`). */
-  readonly deriveHost?: (binding: BindRegister) => DeriveHost | undefined
+  /** The `chronolog:derive` host of a binding that is granted derivations (see `bindingDerivations`): asked for by its first run, not before. */
+  readonly deriveHost?: (binding: BindRegister) => DeriveHost | undefined | Promise<DeriveHost | undefined>
   /**
    * This device's author, by id: folding a fact it signed is this device's write, so its reduce
    * (and the derivations it waits on) runs as `own` work on a pooled host; any other fact's as
@@ -284,8 +284,13 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     : lazyRecord({ has: topic => programAt(programs, topic) !== undefined, names: () => programs.keys(), get: topic => programAt(programs, topic)! })
   let run = options.runs === undefined ? binding : options.runs(binding)
   // One host per binding: its answers serve every fold of it (re-runs, later parts, candidates)
-  let derive = run && options.deriveHost?.(run)
-  const opened = async () => { const own = await options.opens!(binding); if (run === undefined) { run = own; derive = options.deriveHost?.(own) } }
+  let derive: DeriveHost | undefined, ready = false, opening: Promise<void> | null = null
+  /** What a run needs besides its state. Asked for by the first one: a page that shows a topic without running it loads nothing for that. */
+  const opened = () => opening ??= (async () => {
+    run ??= await options.opens!(binding)
+    derive = await options.deriveHost?.(run)
+    ready = true
+  })().finally(() => { opening = null })
   // One invocation shape for writes and reads: only the method, its input and `tx` differ
   const base = ({ label, topics, topicPrograms, authorityGrants, declaredCapabilities, foldHeads }: ProgramReadContext) => {
     const bindings = topicBindings(topicPrograms)
@@ -339,7 +344,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       const asked = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
       if (ctx.from === undefined && (asked?.command === APPLY || asked?.action === APPLY)) throw new ProgramRejectedError(`APPLY_ONLY_BY_FOLD:${ctx.topic}`)
       if (Array.isArray(phases) && [asked?.command, asked?.action].some(said => said !== undefined && said !== command && phases.includes(said))) throw new ProgramRejectedError(`PHASE_ONLY_BY_FOLD:${ctx.topic}`)
-      if (run === undefined) await opened()
+      if (!ready) await opened()
       const host = derive
       const declared = ctx.label === 'public' || ctx.content.length === 0 || options.declared === undefined ? declaredContent({ commands: ctx.updates, says: [], content: ctx.content, takes: null }, ctx.label)
         : await options.declared(options.cas, binding.domain, ctx)
@@ -425,7 +430,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       }
     },
     async query(state, input, queryOptions) {
-      if (run === undefined) await opened()
+      if (!ready) await opened()
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
         domainLabel: queryOptions.label,
