@@ -102,9 +102,9 @@ async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting |
   }
   // Written again by a sibling tab meanwhile
   for (const [domain, some] of byDomain) if ((await session.handOut(domain, some.map(item => item.factId))).size > 0) return null
-  // Others were made or taken back meanwhile
-  const left = session.changes()
-  return left.length === changes.length && left.every(({ id }, i) => id === changes[i]!.id) ? { changes, items: sent, entries, content } : null
+  // Others were made or taken back meanwhile, or one of the writes was taken back
+  const left = session.changes(), queued = new Set(authoring.pendingOutbox)
+  return left.length === changes.length && left.every(({ id }, i) => id === changes[i]!.id) && items.every(item => queued.has(item)) ? { changes, items: sent, entries, content } : null
 }
 
 const refused = (): void => { perfCount('session.together.refused') }

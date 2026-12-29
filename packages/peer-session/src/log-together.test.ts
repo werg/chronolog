@@ -154,3 +154,67 @@ it('a change can be taken back until the request is on its way, and not from the
   expect(back).toEqual([false])
   expect(session.authority!.latest().registers.bindings.has('d')).toBe(true)
 }, 60_000)
+
+/** The id of the write of `topic` that carried `input`. */
+const written = async (app: LogApplicationSession, topic: string, input: string): Promise<string> =>
+  (await app.history({ topics: [topic], limit: 32 })).commands.find(one => one.parts.some(part => part.input === input))!.factId
+
+/** `length` bytes that don't compress. */
+function noise(length: number, seed: number): Uint8Array {
+  let x = seed + 1
+  return Uint8Array.from({ length }, () => { x = (Math.imul(x, 1664525) + 1013904223) >>> 0; return x >>> 24 })
+}
+
+/** A page that its host has, with `over` of Ann's calls, and no connection from here on. */
+async function hosted(over: Parameters<typeof begun>[0] = () => ({})) {
+  const p = await begun(over), ben = createLogIdentity()
+  await p.make(ben)
+  p.app.setOnline(true)
+  await p.app.sync()
+  p.app.setOnline(false)
+  /** A change that names content the host lacks. */
+  const bindNew = async (topic: string) => {
+    const module = `cas:sha256-${await p.app.cas.put(utf8(`${LIST}\n// ${topic}`), [], 'public')}`
+    expect(await p.app.session.bindTopic({ topic, module, initialState: [] })).toMatchObject({ ok: true })
+  }
+  const changes = () => p.app.session.ownChanges().filter(change => change.state === 'here').map(({ id }) => id)
+  /** Content of a write of `a` that is too large to go inside a request, so that it is uploaded by itself. */
+  const writeLarge = async (input: string): Promise<string> => {
+    const leaves: string[] = []
+    for (let i = 0; i < 12; i++) leaves.push(await p.app.cas.put(noise(256 * 1024, i), [], 'public'))
+    const content = await p.app.cas.put(utf8(input), leaves, 'public')
+    await p.app.submit({ updates: [{ topic: 'a', command: 'add', input }], content: [content] })
+    return content
+  }
+  return { ...p, ben, bindNew, changes, writeLarge }
+}
+
+it('a write taken back while the content goes out is not sent with the rest', async () => {
+  let onItsWay = async (): Promise<void> => undefined
+  const p = await hosted(api => ({ submitTogether: async (...given) => { await onItsWay(); return api.submitTogether(...given) } }))
+  await p.bindNew('c')
+  await p.app.write('a', 'add', 'gone'); await p.writeLarge('kept')
+  const gone = await written(p.app, 'a', 'gone'), kept = await written(p.app, 'a', 'kept'), { session } = p.app
+  const publish = session.publishContent.bind(session), back: boolean[] = []
+  vi.spyOn(session, 'publishContent').mockImplementation(async roots => { if (back.length === 0) back.push(await session.takeBack(gone)); return publish(roots) })
+  // Once the request is on its way somebody may have it
+  onItsWay = async () => { back.push(await session.takeBack(kept)) }
+  session.setOnline(true)
+  await session.publishTogether()
+  p.app.setOnline(true)
+  await p.app.sync()
+  expect([back[0], back.slice(1).every(one => !one), session.pendingCount]).toEqual([true, true, 0])
+  await expect.poll(() => p.reads(p.ben), SOON).toEqual([['one', 'kept'], ['secret']])
+}, 60_000)
+
+it('a write taken back while an earlier domain goes out is not sent after it', async () => {
+  let meanwhile = async (): Promise<void> => undefined
+  const p = await hosted(api => ({ submitEntries: async (...given) => { await meanwhile(); return api.submitEntries(...given) } }))
+  await p.app.write('a', 'add', 'two'); await p.app.write('b', 'add', 'gone')
+  const two = await written(p.app, 'a', 'two'), gone = await written(p.app, 'b', 'gone'), { session } = p.app, back: boolean[] = []
+  meanwhile = async () => { meanwhile = async () => undefined; back.push(await session.takeBack(gone), await session.takeBack(two)) }
+  session.setOnline(true)
+  await session.publishPending()
+  expect([back, session.pendingCount]).toEqual([[true, false], 0])
+  await expect.poll(() => p.reads(p.ben), SOON).toEqual([['one', 'two'], ['secret']])
+}, 60_000)
