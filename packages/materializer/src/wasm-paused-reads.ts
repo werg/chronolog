@@ -70,10 +70,10 @@ export interface PausedReads {
 
 /** `imports` for a program entered through `pausable`, whose calls pause for what they lack. */
 export function pausingImports(imports: WebAssembly.Imports, reads: PausedReads): WebAssembly.Imports {
-  const calls = [...(callsThatPause ??= pausingCalls()), { module: PAUSE_MODULE, name: 'miss', params: 'i', reading: false }]
+  const calls = callsHere()
   // Only the engine's own calls may lie between the program and where it pauses, so what asks for
   // the pause is Wasm: a loop around the host's call, which is an ordinary one until it lacks something.
-  const { exports } = instantiatePauses(calls.map(({ module, params }) => ({ params, answers: module !== PAUSE_MODULE })), {
+  const { exports } = instantiatePauses(signaturesOf(calls), {
     host: Object.fromEntries(calls.map(({ module, name, reading }, i) => {
       const call = imports[module]?.[name] as Call | undefined, places = placesOf(module, name)
       return [`${i}`, (...args: unknown[]) => {
@@ -104,6 +104,8 @@ export function pausingImports(imports: WebAssembly.Imports, reads: PausedReads)
   return out
 }
 let callsThatPause: readonly PausingCall[] | undefined
+const callsHere = (): PausingCall[] => [...(callsThatPause ??= pausingCalls()), { module: PAUSE_MODULE, name: 'miss', params: 'i', reading: false }]
+const signaturesOf = (calls: readonly PausingCall[]): Signature[] => calls.map(({ module, params }) => ({ params, answers: module !== PAUSE_MODULE }))
 
 let pauseModule: WebAssembly.Module | undefined
 /** `answers`: the program takes what the host answers. A missing page has no answer. */
@@ -111,13 +113,13 @@ interface Signature { readonly params: string; readonly answers: boolean }
 
 /** The module is ours and always the same, so what fails here is the device, never the program. */
 function instantiatePauses(signatures: readonly Signature[], imports: WebAssembly.Imports): WebAssembly.Instance {
-  try { return instantiateWasm(pauseModule ??= compilePauseModule(signatures), imports) } catch (error) {
+  try { return instantiateWasm(pauseModule ??= compileWasmSync(pauseModuleBytes(signatures), 'paused-reads'), imports) } catch (error) {
     throw new HostFaultError('wasm continuation: the engine could not instantiate the calls that pause', { cause: error })
   }
 }
 
 /** For each signature a function that makes `host.<i>` until it answers something else than `AGAIN`, with `pause.loaded` between. */
-function compilePauseModule(signatures: readonly Signature[]): WebAssembly.Module {
+function pauseModuleBytes(signatures: readonly Signature[]): Uint8Array {
   const count = signatures.length
   const u32 = (n: number): number[] => n < 0x80 ? [n] : [(n & 0x7f) | 0x80, ...u32(n >>> 7)]
   const sized = (bytes: readonly number[]): number[] => [...u32(bytes.length), ...bytes]
@@ -135,11 +137,13 @@ function compilePauseModule(signatures: readonly Signature[]): WebAssembly.Modul
       0x10, count, 0x0c, 0, 0x0b, // pause.loaded(); continue
       0x00, 0x0b])
   }
-  return compileWasmSync(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+  return new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
     // What the host is, for each what the program sees, and `loaded`
     ...section(1, [...signatures.map(({ params }) => type(params, true)), ...signatures.map(({ params, answers }) => type(params, answers)), [0x60, 0, 0]]),
     ...section(2, [...signatures.map((_, i) => [...name('host'), ...name(`${i}`), 0, i]), [...name('pause'), ...name('loaded'), 0, 2 * count]]),
     ...section(3, signatures.map((_, i) => [count + i])),
     ...section(7, signatures.map((_, i) => [...name(`${i}`), 0, count + 1 + i])),
-    ...section(10, signatures.map(body))]), 'paused-reads')
+    ...section(10, signatures.map(body))])
 }
+/** The module that calls pause with. */
+export const pausingModule = (): Uint8Array => pauseModuleBytes(signaturesOf(callsHere()))

@@ -33,7 +33,7 @@ const BODY = [
   0x41, 0, 0x20, 1, 0x37, 3, 0x80, 0xa0, 1,
   0x41, 0, 0x20, 2, 0x37, 3, 0x88, 0xa0, 1, 0x0b,
 ]
-const MODULE = Uint8Array.of(
+export const PAGE_MARKS_WASM = Uint8Array.of(
   0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1,
   7, 9, 2, 1, 0x6d, 2, 0, 1, 0x66, 0, 0, 10, BODY.length + 2, 1, BODY.length, ...BODY,
 )
@@ -44,7 +44,7 @@ let marker: { readonly bytes: Uint8Array; readonly run: () => void } | undefined
 export function pageMark(page: Uint8Array): Uint8Array {
   if (page.byteLength !== PAGE) throw new Error('PAGE_MARK_SIZE')
   if (marker === undefined) {
-    const { m, f } = instantiateWasm(compileWasmSync(MODULE, 'page-marks')).exports
+    const { m, f } = instantiateWasm(compileWasmSync(PAGE_MARKS_WASM, 'page-marks')).exports
     const bytes = new Uint8Array((m as WebAssembly.Memory).buffer)
     crypto.getRandomValues(bytes.subarray(PAGE, PAGE * 5))
     marker = { bytes, run: f as () => void }

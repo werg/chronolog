@@ -118,6 +118,12 @@ export function wasiProcV3BuildKey(source: string, options: { readonly maxMemory
   })
 }
 
+/** One-shot builds that a host was built with (`providePrebuiltPrograms`), by their key. */
+const broughtBuilds = new Map<string, () => Uint8Array>()
+export function provideBuild(key: string, read: () => Uint8Array): void { broughtBuilds.set(key, read) }
+export const providedBuild = (source: string, options: { readonly maxMemoryBytes: number; readonly lowering: WasiProcV3Lowering }): Uint8Array | undefined =>
+  broughtBuilds.size === 0 ? undefined : broughtBuilds.get(wasiProcV3BuildKey(source, options))?.()
+
 /**
  * The builds a WASI run takes and makes, kept beyond it: one-shot builds (`WASI_PROC_V3_BUILD_FORMAT`,
  * `wasiProcV3BuildKey`) and the side modules a process loads (`WASM_CONTINUATION_BUILD_FORMAT`,
