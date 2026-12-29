@@ -5,6 +5,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { GROUP, LIST, PATIENCE_MS, pageWithHosts } from './hosts.fixture.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { buildLogGenesis, createLogIdentity, groupEpoch, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+import { connectLogService } from './log-service.js'
 
 const SOON = { timeout: 20_000, interval: 25 }, WRITES = new Set(['openLog', 'submitEntries', 'submitTogether', 'putContent', 'storeLockboxes'])
 
@@ -246,27 +247,31 @@ it.each([
 }, 60_000)
 
 /** What the host does with what is handed in: takes it and loses the answer, says no, or takes it as it is. */
-function handing() {
+function handing(lost: Error = new TypeError('fetch failed')) {
   const host = { does: 'takes' as 'takes' | 'loses the answer' | 'refuses' }
   const over = (api: LogServiceApi): Partial<LogServiceApi> => ({
     submitTogether: async (...given) => {
       if (host.does === 'refuses') throw new Error('FORBIDDEN: not all of it at once')
       const out = await api.submitTogether(...given)
-      if (host.does === 'loses the answer') throw new TypeError('fetch failed')
+      if (host.does === 'loses the answer') throw lost
       return out
     },
     submitEntries: async (logId, params) => {
       if (host.does === 'refuses') return params.items.map(() => ({ ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: '', bucket: 0n }))
       const out = await api.submitEntries(logId, params)
-      if (host.does === 'loses the answer') throw new TypeError('fetch failed')
+      if (host.does === 'loses the answer') throw lost
       return out
     },
   })
   return { host, over }
 }
 
-it.each([['with a write, in one request', true], ['by itself', false]])('a change that went %s is taken back only where the host refused it', async (_, joint) => {
-  const { host, over } = handing(), p = await hosted(over), cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
+it.each([
+  ['with a write, in one request', true, new TypeError('fetch failed')],
+  ['with a write, in a request that timed out', true, new Error('LOG_SERVICE_TIMEOUT: submitTogether was silent for over 60000 ms')],
+  ['by itself', false, new TypeError('fetch failed')],
+])('a change that went %s is taken back only where the host refused it', async (_, joint, failure) => {
+  const { host, over } = handing(failure), p = await hosted(over), cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
   await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
   if (joint) await p.app.write('a', 'add', 'two')
   const [refused] = p.changes()
@@ -280,7 +285,7 @@ it.each([['with a write, in one request', true], ['by itself', false]])('a chang
   const [lost] = p.changes()
   host.does = 'loses the answer'
   session.setOnline(true)
-  await expect(joint ? session.publishTogether() : session.publishPending()).rejects.toThrow('fetch failed')
+  await expect(joint ? session.publishTogether() : session.publishPending()).rejects.toThrow(failure.message)
   expect(await session.takeBackChange(lost!)).toBe(false)
   await p.app.close()
   host.does = 'takes'
@@ -348,4 +353,67 @@ it.each(['takes', 'refuses'])('a time asked to be closed while a write waits is 
   expect(asked.length).toBe(does === 'takes' ? 1 : 0)
   await session.publishPending()
   expect(asked).toEqual([{ domain: session.domainOf('a'), after: true }])
+}, 60_000)
+
+it.each([
+  ['refuses', new Error('CONTENT_UNAUTHORIZED: not from this device')],
+  ['does not answer', new TypeError('fetch failed')],
+  ['is too busy for', Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429 })],
+  ['is not heard about from a proxy, which answers for', Object.assign(new Error('CONTENT_UNAUTHORIZED: upstream'), { status: 502 })],
+])('a change whose content the host %s does not hold back what a later sync could give', async (how, failure) => {
+  let failing = false
+  const fail = async <T>(call: () => Promise<T>): Promise<T> => { if (failing) throw failure; return call() }
+  // Not all of it in one request, so that the change goes by itself
+  const p = await hosted(api => ({
+    submitTogether: async () => { throw new Error('FORBIDDEN: not all of it at once') },
+    putContent: (...given) => fail(() => api.putContent(...given)),
+  })), cat = createLogIdentity(), { session } = p.app
+  const bens = await p.open(p.ben)
+  await bens.sync()
+  await bens.write('a', 'add', 'bens')
+  await bens.sync()
+  await p.bindNew('c')
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.write('a', 'add', 'two')
+  const [bind] = p.changes()
+  failing = true
+  session.setOnline(true)
+  p.app.setOnline(true)
+  if (how === 'refuses') {
+    expect((await session.publishPending()).rejected).toMatchObject([{ factId: bind, code: 'CONTENT_UNAUTHORIZED' }])
+    await p.app.sync()
+    expect([p.changes(), p.app.topic('a')]).toEqual([[bind], expect.arrayContaining(['one', 'bens', 'two'])])
+    await expect.poll(async () => { await bens.sync(); return [bens.topic('a'), bens.members().some(member => member.principalHex === cat.id)] }, SOON)
+      .toEqual([expect.arrayContaining(['one', 'bens', 'two']), true])
+  } else {
+    await expect(session.publishPending()).rejects.toThrow(failure.message)
+    expect(p.changes()).toHaveLength(2)
+  }
+  failing = false
+  await expect.poll(async () => { await p.app.sync(); return session.pendingCount }, SOON).toBe(0)
+  expect(session.authority!.latest().registers.bindings.has('c')).toBe(true)
+}, 60_000)
+
+/** The error a client has for an answer of `status` with `body` as JSON, as something in front of a service gives it. */
+async function answered(status: number, body: unknown): Promise<Error> {
+  const client = connectLogService('https://proxy.test/log', { signals: false, fetch: async () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }) })
+  return client.holdsContent('a'.repeat(64), []).then(() => { throw new Error('answered') }, (err: Error) => err)
+}
+
+it.each([
+  [502, { error: 'upstream timed out' }, 'the service may have'],
+  [504, { error: { code: 'GATEWAY_TIMEOUT', message: 'the origin did not answer' } }, 'the service may have'],
+  [503, {}, 'the service may have'],
+  [408, { error: 'the request took too long' }, 'the service may have'],
+  [400, { error: 'FORBIDDEN: not all of it at once' }, 'nobody has'],
+])('a joint request answered %i %o leaves a change that %s', async (status, body, who) => {
+  const failure = await answered(status, body), refused = who === 'nobody has'
+  const p = await hosted(api => ({ submitTogether: async (...given) => { if (!refused) await api.submitTogether(...given); throw failure } })), cat = createLogIdentity(), { session } = p.app
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.write('a', 'add', 'two')
+  const [change] = p.changes()
+  session.setOnline(true)
+  if (refused) expect(await session.publishTogether()).toBe(0)
+  else await expect(session.publishTogether()).rejects.toThrow(failure.message)
+  expect(await session.takeBackChange(change!)).toBe(refused)
 }, 60_000)

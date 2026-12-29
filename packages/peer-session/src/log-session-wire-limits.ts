@@ -8,6 +8,16 @@ export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+/**
+ * Whether `err` says that the service refused what was asked, so that it has none of it. False where that stays open: no answer or one too late, one
+ * that something in front of the service gave for it (a 5xx, a 408), or that there is too much to do now (429).
+ */
+export function isRefusal(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status
+  if (typeof status === 'number' && (status >= 500 || status === 408 || status === 429)) return false
+  return !(err instanceof TypeError) && !/^LOG_SERVICE_(?:UNREACHABLE|TIMEOUT|ERROR)\b/u.test(errorMessage(err))
+}
+
 /** Recipients one `lockboxPresence` request asks about at most. */
 export const MAX_LOCKBOX_PRESENCE = 4096
 

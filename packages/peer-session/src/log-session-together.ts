@@ -11,7 +11,7 @@ import type { LogServiceApi } from './log-service-runtime.js'
 import { sealForNow, unpublishedDeclaredRoots, type LogSessionAuthoringAccess } from './log-session-authoring.js'
 import type { DomainLogGenesis, GivenEntry, JointEntry, PendingOutboxItem, PutContentRequest, StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
-import { errorMessage, LOG_BATCH_BYTES, lockboxChunks, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
+import { isRefusal, LOG_BATCH_BYTES, lockboxChunks, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 
 export interface LogSessionTogetherAccess {
   readonly session: Pick<LogSession, 'closed' | 'noteSent'>
@@ -69,9 +69,6 @@ interface Waiting {
   readonly content: { readonly request: PutContentRequest; readonly hashes: readonly string[] } | null
 }
 
-/** Whether the service said no, rather than not being there or having too much to do now. */
-const isAnswer = (err: unknown): boolean => (err as { status?: unknown } | null)?.status !== 429 && !(err instanceof TypeError) && !errorMessage(err).startsWith('LOG_SERVICE_UNREACHABLE')
-
 /** What waits here, as one request takes it. Null: some of it has to go by itself, or it is too much for one. */
 async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting | null> {
   const { authoring, sentAt: { holds } } = session, changes = session.changes(), items = authoring.pendingOutbox.slice(), registers = authoring.authorityView?.latest().registers
@@ -102,7 +99,7 @@ async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting |
       else await authoring.publishContent([...roots])
     } catch (err) {
       // What is refused for good stops only the entry that names it, once each goes by itself
-      if (!isAnswer(err)) throw err
+      if (!isRefusal(err)) throw err
       return null
     }
   }
@@ -131,7 +128,7 @@ export async function giveTogether(session: LogSessionTogetherAccess): Promise<v
     if (taken.ok !== true) return refused()
     accepted = true
     await took(session, waiting, sentMs)
-  } catch (err) { if (accepted || session.session.closed || !isAnswer(err)) throw err; refused() }
+  } catch (err) { if (accepted || session.session.closed || !isRefusal(err)) throw err; refused() }
 }
 
 /** The host has all of it. */
