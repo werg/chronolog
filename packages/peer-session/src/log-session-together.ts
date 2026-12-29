@@ -95,10 +95,16 @@ async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting |
   let content: Waiting['content'] = null
   if (roots.size > 0) {
     if (cas === undefined) return null
-    const inline = await session.inline(cas, [...roots])
-    if (inline.kind === 'inline') content = inline
-    else if (session.begins !== null) return null
-    else await authoring.publishContent([...roots])
+    try {
+      const inline = await session.inline(cas, [...roots])
+      if (inline.kind === 'inline') content = inline
+      else if (session.begins !== null) return null
+      else await authoring.publishContent([...roots])
+    } catch (err) {
+      // What is refused for good stops only the entry that names it, once each goes by itself
+      if (!isAnswer(err)) throw err
+      return null
+    }
   }
   // Written again by a sibling tab meanwhile
   for (const [domain, some] of byDomain) if ((await session.handOut(domain, some.map(item => item.factId))).size > 0) return null

@@ -218,3 +218,29 @@ it('a write taken back while an earlier domain goes out is not sent after it', a
   expect([back, session.pendingCount]).toEqual([[true, false], 0])
   await expect.poll(() => p.reads(p.ben), SOON).toEqual([['one', 'two'], ['secret']])
 }, 60_000)
+
+it.each([
+  ['refused', new Error('CONTENT_UNAUTHORIZED: not this one')],
+  ['not answered', new TypeError('fetch failed')],
+])('content whose upload is %s does not keep the rest from going', async (how, failure) => {
+  const p = await hosted(), cat = createLogIdentity(), { session } = p.app
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.write('b', 'add', 'more')
+  const content = await p.writeLarge('named')
+  const publish = session.publishContent.bind(session)
+  const upload = vi.spyOn(session, 'publishContent').mockImplementation(async roots => { if (roots.includes(content)) throw failure; return publish(roots) })
+  session.setOnline(true)
+  p.app.setOnline(true)
+  if (how === 'refused') {
+    expect(await session.publishTogether()).toBe(0)
+    await p.app.sync()
+    await expect.poll(() => p.reads(p.ben), SOON).toEqual([['one', 'named'], ['secret', 'more']])
+    expect(p.app.members().map(member => member.principalHex)).toContain(cat.id)
+  } else {
+    // It may be there the next time: nothing goes before that
+    await expect(session.publishTogether()).rejects.toThrow('fetch failed')
+    upload.mockRestore()
+    await expect.poll(async () => { await p.app.sync(); return session.pendingCount }, SOON).toBe(0)
+    await expect.poll(() => p.reads(p.ben), SOON).toEqual([['one', 'named'], ['secret', 'more']])
+  }
+}, 60_000)
