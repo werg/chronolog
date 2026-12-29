@@ -132,8 +132,11 @@ export interface LiveRunner {
   sealing(all: boolean, most?: number): Promise<LiveSealing | null>
   close(): void
 }
-/** `kept` has to be stored before the command goes anywhere: it is good on the state after it too. */
-export type LiveSealing = Required<Pick<LiveCommand, 'from' | 'runs' | 'digest'>> & { readonly kept: LiveKept }
+/**
+ * `kept` has to be stored before the command goes anywhere: it is good on the state after it too. `until`: the tick up to which this asked for the record, which one
+ * command may stop short of.
+ */
+export type LiveSealing = Required<Pick<LiveCommand, 'from' | 'runs' | 'digest'>> & { readonly kept: LiveKept; readonly until: number }
 
 interface Fact { readonly key: string; readonly value: unknown }
 type Row = readonly Fact[]
@@ -636,8 +639,9 @@ export class LiveRun implements LiveRunner {
    */
   async sealing(all: boolean, most?: number): Promise<LiveSealing | null> {
     const part = await this.#inTurn(async () => {
+      let end = 0
       if (all) {
-        let end = Math.max(this.#tick, this.#active)
+        end = Math.max(this.#tick, this.#active)
         if (this.#keeps) {
           for (const [t, fact] of this.#facts[this.#own]!) if (t >= end && fact.key !== this.#neutral.key) end = t + 1
           this.#close(end)
@@ -657,12 +661,12 @@ export class LiveRun implements LiveRunner {
         this.#counts.ran += to - back
         this.#counts.again += to - back
       }
-      return { from: this.#sealed, to, runs: valuesOf(this.#record.between(this.#sealed, to)), saved: this.#saves.get(to) }
+      return { from: this.#sealed, to, until: all ? end : to, runs: valuesOf(this.#record.between(this.#sealed, to)), saved: this.#saves.get(to) }
     })
     if (part === null) return null
     const { digest } = await this.#sum(part.saved)
     this.#sealing = [part.to, digest]
-    return { from: part.from, runs: part.runs, digest, kept: this.#kept(true)! }
+    return { from: part.from, runs: part.runs, digest, until: part.until, kept: this.#kept(true)! }
   }
 
   /**

@@ -246,6 +246,13 @@ describe('the core of a live run', () => {
     expect(out!.picture).toEqual(inOrder(start([A, null]), sealed.runs))
     expect([...events, ...out!.events]).toEqual(Array.from({ length: 13 }, (_, t) => `tick ${t}`))
   })
+  it('says up to where all of it was asked for, also where one command takes only a part', async () => {
+    const a = await side(A, [A, null], { delay: 2 })
+    for (let t = 1; t <= 30; t++) await a.run.step({ now: t, ticks: 1, input: t === 30 ? 7 : 0, alone: true })
+    const part = (await a.run.sealing(true, 10))!
+    // Thirty ticks ran, and what was done last counts for the second after them
+    expect([part.from, part.runs.reduce((n, [count]) => n + count, 0), part.until]).toEqual([0, 10, 32])
+  })
 })
 
 describe('a page that is loaded again', () => {
@@ -545,6 +552,39 @@ describe('a live run on a log', () => {
     await live.seal()
     expect(stateOf(a).tick).toBeGreaterThan(6)
     port1.close(); port2.close()
+  }, 55_000)
+
+  /** A run of one player on a log, whose every step can be made to go on by at least a tick. */
+  const playing = async () => {
+    const { apps } = await gamePage(1), [a] = apps as [LogApplicationSession], faults: string[] = []
+    await accepted(a, { sit: 0 })
+    const live = await openLiveTopic<Game>(a, { topic: 'feed', neutral: 0, hz: 1000, segment: 1_000_000, onFault: e => { faults.push(e.message) } })
+    lives.push(live)
+    const tickOn = async (): Promise<void> => {
+      const from = live.tick
+      await expect.poll(async () => { await live.step(1); return live.tick }, { interval: 1 }).toBeGreaterThan(from)
+    }
+    while (live.tick < 10) await tickOn()
+    return { a, live, faults, tickOn, write: a.write.bind(a) }
+  }
+
+  it('seal comes back with what was played when it was called, though the run ticks on meanwhile', async () => {
+    const { a, live, tickOn, write } = await playing()
+    // The run goes on while a command is written, as it does while another peer plays
+    let writes = 0
+    vi.spyOn(a, 'write').mockImplementation(async (...args) => { if (++writes <= 5) await tickOn(); return write(...args) })
+    const { tick } = live
+    await live.seal()
+    expect([writes, live.counts.commands]).toEqual([1, 1])
+    expect(stateOf(a).tick).toBeGreaterThanOrEqual(tick)
+    expect(live.tick).toBeGreaterThan(stateOf(a).tick)
+  }, 55_000)
+
+  it('seal comes back when the log refuses its command, though the run ticks on meanwhile', async () => {
+    const { a, live, faults, tickOn, write } = await playing()
+    vi.spyOn(a, 'write').mockImplementation(async (topic, command, input) => { await tickOn(); return write(topic, command, { ...input as object, digest: 'another' }) })
+    await live.seal()
+    expect([live.counts.commands, live.counts.refused, faults.filter(f => f.startsWith('LIVE_SEAL')), stateOf(a).tick]).toEqual([0, 1, ['LIVE_SEAL_REFUSED:live_digest'], 0])
   }, 55_000)
 
   it('nothing that was played is lost when the page ends before the log has it', async () => {
