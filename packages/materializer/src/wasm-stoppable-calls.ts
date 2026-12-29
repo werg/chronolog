@@ -163,7 +163,7 @@ export class StoppableInstances {
   #place({ base, exports, imports }: StoppableModule, forms: readonly ResumeForm[]): void {
     for (const { module, holds, callees, exported } of new Set(forms)) {
       // Once for all of them: a table that grows is copied
-      roomForResumed(exports, base + Math.max(...holds))
+      roomForResumed(exports, base + holds.reduce((most, n) => Math.max(most, n), 0))
       const made = instantiateWasm(module, { ...imports, [PAUSE_MODULE]: exports, [PAUSE_FUNCTIONS]: pausingCallees(exports, callees) })
       for (const e of exported) (exports[PAUSE_RESUMED] as WebAssembly.Table).set(base + e, made.exports[e])
       for (const n of holds) this.#loaded.add(base + n)

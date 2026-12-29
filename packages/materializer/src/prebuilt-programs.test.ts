@@ -21,9 +21,12 @@ async function fresh() {
 }
 type Library = Awaited<ReturnType<typeof fresh>>
 
-async function run({ ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE }: Library, bytes: Uint8Array) {
+/** `pinned`: a build of the program that its package names. */
+async function run({ ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE }: Library, bytes: Uint8Array, pinned?: { readonly key: string; readonly build: Uint8Array }) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const build = pinned && (await putBlobDag(cas, pinned.build, 'public')).hash
   return executeWasiProcV3({
+    ...(pinned && { programBuilds: { find: (key: string) => (key === pinned.key ? build : undefined), built: () => {} } }),
     cas, partition: 'public', context: {}, inputs: { args: ['t'] },
     descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, program: casRef((await putBlobDag(cas, bytes, 'public')).hash), ...LIMITS },
   })
@@ -65,10 +68,15 @@ describe('prebuilt programs', () => {
         (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
     const library = await fresh(), { output } = await run(library, plain)
     expect(output).toMatchObject({ exitCode: 0, stdout: 'plain\n' })
-    expect((await run(await host(library.prebuildProgram(plain, LIMITS)), plain)).output).toMatchObject({ exitCode: 0, stdout: 'plain\n' })
+    const here = await host(library.prebuildProgram(plain, LIMITS))
+    expect((await run(here, plain)).output).toMatchObject({ exitCode: 0, stdout: 'plain\n' })
+    // Also where its package pins the form for a program that starts none, which nothing here has compiled
+    const another = await host(library.prebuildProgram(plain, LIMITS)), options = { ...LIMITS, lowering: 'static' as const }
+    const pinned = { key: library.wasiProcV3BuildKey(library.wasiProcV3BuildSource(plain, 'static'), options), build: library.wasiProcV3Build(plain, options) }
+    expect((await run(another, plain, pinned)).output).toMatchObject({ exitCode: 0, stdout: 'plain\n' })
   })
 
-  it('that load libraries come in the form that a run of them takes', async () => {
+  it('that load libraries have the key of the form that a run of them takes', async () => {
     const loads = wat(`(module (import "env" "dlopen" (func $open (param i32 i32) (result i32))) (memory (export "memory") 1) (table (export "__indirect_function_table") 1 funcref)
       (global (export "__stack_pointer") (mut i32) (i32.const 1024))
       (func (export "_start") (drop (call $open (i32.const 0) (i32.const 0)))))`)

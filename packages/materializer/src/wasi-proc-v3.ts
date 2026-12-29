@@ -1053,8 +1053,10 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
     const hit = (own ? ownV3Cache : compiledV3Cache).get(key)
     if (fits(hit)) return hit
   }
+  // A host that compiles nothing brings one build of a program, the form that stops, in which any may run. A kept build of another form is no use to it
+  const brings = own ? undefined : providedBuild(source, { maxMemoryBytes, lowering: 'stopping' })
   // A build kept beyond one run is taken instead of lowering and metering the source again.
-  if (!own) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
+  if (!own && brings === undefined) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
     const stored = builds?.takeMain(source, maxMemoryBytes, lowerings) ?? null
     if (stored === null) break
     let taken = takenV3Cache.get(`${stored.lowering}:${stored.root}`)
@@ -1068,12 +1070,8 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
   }
   const bytes = program.read()
   let lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || callsProcesses(bytes) ? 'stopping' : 'static'
-  let brought = own ? undefined : providedBuild(source, { maxMemoryBytes, lowering })
-  if (brought === undefined && !own && lowering === 'static') {
-    // A host brings one build of a program: the form that stops, in which any may run
-    brought = providedBuild(source, { maxMemoryBytes, lowering: 'stopping' })
-    if (brought !== undefined) lowering = 'stopping'
-  }
+  if (brings !== undefined) lowering = 'stopping'
+  const brought = brings ?? (own ? undefined : providedBuild(source, { maxMemoryBytes, lowering }))
   const build = brought === undefined ? mainBuild(source, bytes, maxMemoryBytes, lowering, own) : keptBuild(brought, () => bytes)
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
