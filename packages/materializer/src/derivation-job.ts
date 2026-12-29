@@ -37,6 +37,12 @@ export type DerivationJob =
     readonly file: string
     readonly partition: CasPartition
   }
+  | {
+    /** Store the emitted modules this thread made for `programs` and has not stored (`EmittedModuleBuilds`). */
+    readonly kind: 'keep-builds'
+    readonly programs: readonly string[]
+    readonly partition: CasPartition
+  }
 
 /** What the session lends a run: its CAS, and the log queries a descriptor that queries the log makes. */
 export interface DerivationJobEnv {
@@ -71,6 +77,11 @@ export interface DerivationJobResult {
   /** The libraries a quantum put on its drive (advice for `BuildsAhead`, never output). */
   readonly libraries?: readonly string[]
   readonly observed?: QuantumObservations
+  /**
+   * What the run has left to do for later runs, which nobody waits on: the host gives it to the
+   * thread that ran it, with the same `env`, once this answer is on its way.
+   */
+  readonly after?: DerivationJob
 }
 
 /** Run `job` against `env` (on whichever thread calls it). */
@@ -92,8 +103,18 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),
       ...(job.memoScope === undefined ? {} : { memoScope: job.memoScope }),
     })
-    return { ...(observed === undefined ? {} : { observed }), output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }),
+    return { ...(observed === undefined ? {} : { observed }),
+      ...(res.unkept === undefined ? {} : { after: { kind: 'keep-builds', programs: res.unkept, partition: job.partition } as const }),
+      output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }),
       ...(res.libraries === undefined ? {} : { libraries: res.libraries }) }
+  }
+  if (job.kind === 'keep-builds') {
+    if (env.programBuilds === undefined) return { output: false }
+    const { createEmittedModuleBuilds } = await import('./wasi-proc-v3-quantum.js')
+    const emitted = createEmittedModuleBuilds({ cas: env.cas, partition: job.partition, builds: env.programBuilds })
+    for (const program of job.programs) emitted.saw!(program)
+    await emitted.keep!()
+    return { output: true }
   }
   if (job.kind === 'side-build') {
     if (env.programBuilds === undefined) return { output: false }

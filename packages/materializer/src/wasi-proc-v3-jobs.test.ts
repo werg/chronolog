@@ -3,14 +3,16 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import binaryen from 'binaryen'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef, putPackageDag, readCasClosure } from '@chronolog/records'
 import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
-import { continuationBuildKey } from './program-builds.js'
-import { clearSideBuilds, clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
+import { continuationBuildKey, emittedBuildKey } from './program-builds.js'
+import { createInProcessSandbox } from './reducer-host-local.js'
+import { emitWasmContinuationModule } from './wasm-continuation-prototype.js'
+import { clearSideBuilds, clearWarmContinuationInstances, createEmittedModuleBuilds, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 afterEach(() => { clearWarmContinuationInstances() })
@@ -219,6 +221,22 @@ describe('a job in steps', () => {
     const second = await step({ checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'signal', signal: 'SIGINT', signo: 2 }] }, { timeMs: 1_040, memory: 'cold' })
     expect(second).toMatchObject({ status: 'suspended', waitTimeoutMs: 50, stdout: 'child ' })
     expect(await step({ checkpointRoot: second.checkpointRoot! }, { timeMs: 1_090 })).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'child parent ' })
+  })
+
+  it('stores what a step emitted once it has answered, not before', async () => {
+    const bytes = wasm(`(module ${PRELUDE} (func (export "_start") (call $put (i32.const 1) (i32.const 64) (i32.const 6))))`)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const program = await compileWasmContinuation(bytes, { allowWasi: true, maxMemoryBytes: 256 * 1024, polls: 'io+fuel', residency: true })
+    const variant = { pages: true, exactTrap: false, importMemory: true }, kept: string[] = []
+    const builds = { find: () => undefined, built: () => undefined, own: () => undefined, keep: (key: string) => { kept.push(key) } }
+    // As the emitting thread leaves it: made here, and stored by nobody yet
+    createEmittedModuleBuilds({ cas, partition: 'public', builds }).made!(program.preparedHash, variant, emitWasmContinuationModule(program, variant))
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 256 * 1024, maxFuel: 1_000_000, program: await putWasmContinuationProgram(cas, program, 'public') }
+    const job = { kind: 'wasi-proc-v3', descriptor, inputs: { quantum: { entry: '_start' } }, context: {}, partition: 'public' } as const
+    const result = await createInProcessSandbox().runJob(job, { cas, programBuilds: builds })
+    expect(result.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'child ' })
+    expect(kept).toEqual([])
+    await vi.waitFor(() => expect(kept).toEqual([emittedBuildKey(program.preparedHash, variant)]))
   })
 
   it('takes the build that a package has ready for its program, with the same outcome as one that this device makes', async () => {

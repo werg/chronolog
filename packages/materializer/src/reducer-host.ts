@@ -1018,7 +1018,10 @@ class WorkerSandbox implements ReducerSandbox {
         if (env.background === true && worker.loopback) throw new ComputeSkippedError(job.kind)
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
-        return await this.#runJobOn(worker, job, env)
+        const result = await this.#runJobOn(worker, job, env)
+        // Sent behind the answer and not waited for: the thread takes its calls in turn. Advice, so a failure is left be
+        if (result.after !== undefined) void this.#runJobOn(worker, result.after, env).catch(() => undefined)
+        return result
       } catch (error) {
         if (!(error instanceof WorkersUnavailableError) || worker.loopback) throw error
       } finally {
