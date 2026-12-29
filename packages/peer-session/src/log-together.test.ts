@@ -353,3 +353,41 @@ it.each(['takes', 'refuses'])('a time asked to be closed while a write waits is 
   await session.publishPending()
   expect(asked).toEqual([{ domain: session.domainOf('a'), after: true }])
 }, 60_000)
+
+it.each([
+  ['refuses', new Error('CONTENT_UNAUTHORIZED: not from this device')],
+  ['does not answer', new TypeError('fetch failed')],
+  ['is too busy for', Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429 })],
+])('a change whose content the host %s does not hold back what a later sync could give', async (how, failure) => {
+  let failing = false
+  const fail = async <T>(call: () => Promise<T>): Promise<T> => { if (failing) throw failure; return call() }
+  // Not all of it in one request, so that the change goes by itself
+  const p = await hosted(api => ({
+    submitTogether: async () => { throw new Error('FORBIDDEN: not all of it at once') },
+    putContent: (...given) => fail(() => api.putContent(...given)),
+  })), cat = createLogIdentity(), { session } = p.app
+  const bens = await p.open(p.ben)
+  await bens.sync()
+  await bens.write('a', 'add', 'bens')
+  await bens.sync()
+  await p.bindNew('c')
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.write('a', 'add', 'two')
+  const [bind] = p.changes()
+  failing = true
+  session.setOnline(true)
+  p.app.setOnline(true)
+  if (how === 'refuses') {
+    expect((await session.publishPending()).rejected).toMatchObject([{ factId: bind, code: 'CONTENT_UNAUTHORIZED' }])
+    await p.app.sync()
+    expect([p.changes(), p.app.topic('a')]).toEqual([[bind], expect.arrayContaining(['one', 'bens', 'two'])])
+    await expect.poll(async () => { await bens.sync(); return [bens.topic('a'), bens.members().some(member => member.principalHex === cat.id)] }, SOON)
+      .toEqual([expect.arrayContaining(['one', 'bens', 'two']), true])
+  } else {
+    await expect(session.publishPending()).rejects.toThrow(failure.message)
+    expect(p.changes()).toHaveLength(2)
+  }
+  failing = false
+  await expect.poll(async () => { await p.app.sync(); return session.pendingCount }, SOON).toBe(0)
+  expect(session.authority!.latest().registers.bindings.has('c')).toBe(true)
+}, 60_000)
