@@ -4,7 +4,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
-import { bytesToHex, concatBytes, decodeUtf8, hexToBytes, runFuel, type RunField, runOutcome, SLICE_RULES, stateRun, utf8 } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, runEnvironment, runFuel, type RunField, runOutcome, SLICE_RULES, stateRun, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { type Case, CASES, runScenario } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { putWasiProcessProof, wasiProcessProofBundle, type WasiProcessRun } from '../../materializer/src/wasi-process-proof.js'
@@ -14,7 +14,8 @@ import { PRIVATE_BALANCE_REF } from './sealed-programs.generated.js'
 
 const LOG = '12'.repeat(32), ANN = 'aa'.repeat(32), FIXTURES = new URL('../../../proofs/wasm-native/fixtures/', import.meta.url)
 const file = (name: string, of: string) => new Uint8Array(readFileSync(new URL(`${name}/${of}`, FIXTURES)))
-const quantumOf = (n: number) => { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n), true); return out }
+/** What a slice is asked: the state that it goes on from, its quantum, its time and how long the job has run (both 0 here), its id (none) and the input that came with it (none). */
+const sliceInput = (from: string, quantum: number) => { const out = new Uint8Array(32 + 3 * 8 + 1); out.set(hexToBytes(from)); new DataView(out.buffer).setBigUint64(32, BigInt(quantum), true); return out }
 
 it('a private topic takes the step of a whole run, and not the last slice that somebody proved from a memory of their own', async () => {
   const { scenario } = (JSON.parse(readFileSync(CASES, 'utf8')) as Case[]).find(c => c.name === 'private-balance')!
@@ -36,7 +37,7 @@ it('a private topic takes the step of a whole run, and not the last slice that s
 
   // As what it is. The name that the prover proved is made here again, so nothing but the topic's rules is between the lie and the log
   const honest = {
-    ...run.fields, ...output, rules: utf8(SLICE_RULES), input: concatBytes(hexToBytes(slice.from), quantumOf(slice.quantum)),
+    ...run.fields, ...output, rules: utf8(SLICE_RULES), input: sliceInput(slice.from, slice.quantum), environment: runEnvironment(0, '', scenario.env ?? {}),
     outcome: hexToBytes(slice.outcome), state: new Uint8Array(), fuel: runFuel(slice.fuel, slice.instructions),
   }
   expect(bytesToHex(stateRun(salt, honest).run)).toBe(bytesToHex(file('private-balance-last-slice', 'run.bin')))
