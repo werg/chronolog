@@ -1404,8 +1404,7 @@ device gives the same checkpoint:
 - at most 8 processes have run since `base` and are alive (`REPLAY_MAX_PROCESSES`). Those that have had no turn since
   `base` are not counted: they stay where they are saved. A device keeps the instances of the job it is stepping even
   beyond what it keeps of other programs, since their memory is nowhere else;
-- it read nothing of the log or the accounts, was given no answer over HTTP (whose body its note would not name), made no
-  source fork, asks for no HTTP exchange, holds no process back for another account's step, and `quantum.save` is not set;
+- it read nothing of the log or the accounts, made no source fork, asks for no HTTP approval, holds no process back for another account's step, and `quantum.save` is not set;
 - where it leaves one process by itself (with no pipes, its usual descriptors and no `proc_exec` behind it), it went on
   from such a one or from nothing, ran it alone and started none: the step after which a job is such a process again saves;
 - **ran out of fuel:** the steps since `base`, with it, are at most 128, the note is at most 64 KiB, and they used at most

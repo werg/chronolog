@@ -103,6 +103,22 @@ function collectCasRefs(value: JsonValue | undefined, out: Set<string>): void {
   }
 }
 
+/** A body that came over HTTP and is too large for its delivery is named in the delivery's text (`bodyRef`). */
+function collectBodyRefs(value: unknown, out: Set<string>): void {
+  if (value === null || typeof value !== 'object') return
+  for (const [name, item] of Object.entries(value)) {
+    if (name === 'bodyRef' && typeof item === 'string' && CAS_REF_RE.test(item)) out.add(item.slice(-64))
+    else collectBodyRefs(item, out)
+  }
+}
+function collectDeliveredBodies(deliveries: JsonValue, out: Set<string>): void {
+  if (!Array.isArray(deliveries)) return
+  for (const delivery of deliveries as readonly JsonValue[]) {
+    if (!isFields(delivery) || delivery.kind !== 'http' || typeof delivery.data !== 'string') continue
+    try { collectBodyRefs(JSON.parse(delivery.data), out) } catch { /* no program reads a body out of this */ }
+  }
+}
+
 /**
  * The sorted unique CAS links a replay checkpoint node must carry: its `base` (when non-null),
  * plus any CAS refs in each step's `rest.context` (e.g. drive `treeRoot`) and `quantum.deliveries`.
@@ -113,7 +129,10 @@ export function replayLinks(note: ReplayCheckpoint): string[] {
   if (note.base !== null && CAS_REF_RE.test(note.base)) links.add(note.base.slice(-64))
   for (const step of note.steps) {
     if (step.rest.context !== undefined) collectCasRefs(step.rest.context, links)
-    if (step.quantum.deliveries !== undefined) collectCasRefs(step.quantum.deliveries, links)
+    if (step.quantum.deliveries !== undefined) {
+      collectCasRefs(step.quantum.deliveries, links)
+      collectDeliveredBodies(step.quantum.deliveries, links)
+    }
     if (step.effectRefs !== undefined) for (const hash of step.effectRefs) if (HEX64.test(hash)) links.add(hash)
   }
   return [...links].sort()

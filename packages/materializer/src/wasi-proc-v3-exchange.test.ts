@@ -136,6 +136,22 @@ describe('an exchange', () => {
     expect(nodes.map(({ hash }) => hash)).toContain(blob)
   })
 
+  it('has a step that is given an answer noted, whose note brings a body that the delivery only names', async () => {
+    const step = await job(program(`${open()} ${put(m, GET)} (loop $l (br_if $l (i32.gt_s (call $get ${m}) (i32.const 0))))`))
+    const { hash: blob } = await putBlobDag(step.cas, Uint8Array.from({ length: 100_000 }, (_, i) => i & 0xff), 'public')
+    let out = await step({ quantumFuel: 100_000 })
+    const answers: Answers[] = [[[1, 0, head()]], [[1, 1, { data: { bodyRef: casRef(blob) }, size: 100_000 }]]]
+    for (const answer of answers) {
+      const given = { quantumFuel: 100_000, checkpointRoot: out.checkpointRoot!, deliveries: [http(answer)] }
+      out = await step(given)
+      expect(await step(given, true)).toEqual(out)
+      expect(out).toMatchObject({ waitReason: 'input', usage: { pageWrites: 0 } })
+      expect(out.memoryRoot).toBeUndefined()
+    }
+    const { nodes } = await readCasClosure(step.cas, [parseCasRef(out.checkpointRoot!)])
+    expect(nodes.map(({ hash }) => hash)).toContain(blob)
+  })
+
   it('says how much of an answer is unread', async () => {
     const { waits } = await talks(`${open()} ${open('$s')} ${put(m, GET)} ${put(other, GET)} ${$('show', m)} ${$('show', other)}`, [[[1, 0, head(), data('x')]], [[1, 2, data('y'.repeat(2000))]]])
     expect(waits.map(({ exchanges }) => exchanges!.map(({ n, got, taken }) => [n, got, taken]))).toEqual([[[0, 0, 0], [0, 0, 0]], [[2, 1, 1], [0, 0, 0]], [[3, 2001, 1], [0, 0, 0]]])

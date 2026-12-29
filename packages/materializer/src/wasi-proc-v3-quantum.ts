@@ -7192,10 +7192,8 @@ async function runStep(
     }
   }
   const noLogOrUserReads = reads.log.length === 0 && (reads.users === undefined || Object.keys(reads.users).length === 0)
-  // An answer over HTTP may name its body in its text, where a note's links do not find it: the step that takes one saves
-  const answered = Array.isArray(quantum.deliveries) && (quantum.deliveries as ProcInboxDelivery[]).some(({ kind }) => kind === 'http')
   const canNoteQuantumBase = waiting.waitReason === 'quantum' && quantum.save !== true && host !== null && noLogOrUserReads &&
-    !effectsTooLarge && quantum.forks === undefined && waiting.httpRequest === undefined && !answered
+    !effectsTooLarge && quantum.forks === undefined && waiting.httpRequest === undefined
   const buildNote = (isQuantum: boolean, memoryBytes: number): ReplayNote | undefined => {
     const { checkpointRoot: _, ...given } = quantum
     const baseRef = note !== undefined ? note.base : (saved?.ref ?? null)
@@ -7225,7 +7223,7 @@ async function runStep(
     const canNoteSmallWait = waiting.waitReason !== 'quantum' && oneKept && saved !== undefined &&
       (note === undefined || !note.steps.some(s => s.quantumStep === true)) &&
       nothingRead && commands.length === 0 && Object.keys(host!.writes).length === 0 &&
-      quantum.save !== true && quantum.forks === undefined && waiting.httpRequest === undefined && !answered &&
+      quantum.save !== true && quantum.forks === undefined && waiting.httpRequest === undefined &&
       equalBytes(row[12] instanceof Uint8Array ? row[12] : NOTHING, proc.prevLink ?? NOTHING) && tmpRoot === saved.tmpRoot &&
       content!.blobs.length === 0 && [...content!.links].every(link => saved.links.has(link))
     const next = canNoteQuantum ? buildNote(true, proc.bytes) : canNoteSmallWait ? buildNote(false, proc.bytes) : undefined
@@ -7284,7 +7282,7 @@ async function runStep(
     const sinceBytes = since.reduce((sum, { bytes }) => sum + bytes, 0)
     // It may wait too, where nothing quantum has run since the saved checkpoint: then whoever opens it repeats little
     const canNoteWait = waiting.waitReason !== 'quantum' && quantum.save !== true && noLogOrUserReads && !effectsTooLarge && quantum.forks === undefined &&
-      waiting.httpRequest === undefined && !answered && exchanges.length === 0 && note?.steps.some(s => s.quantumStep === true) !== true
+      waiting.httpRequest === undefined && note?.steps.some(s => s.quantumStep === true) !== true
     const noting = (canNoteQuantumBase || canNoteWait) && live.size > 0 && !savedMidStep && dirtyPages === 0 && starts.size === 0 && host!.heldThreads().size === 0 &&
       since.length <= REPLAY_MAX_PROCESSES &&
       running.every(pid => live.has(pid) || nodes.has(pid) || unsaved.has(pid)) &&

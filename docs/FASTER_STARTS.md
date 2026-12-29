@@ -62,8 +62,8 @@ so a device that kept the instances and one that made the steps again count the 
 as long as that takes: 64 fuel for each byte, at least 4,000,000,000, and at most 128 steps. A job of 512 MiB repeats at
 most 34,000,000,000 fuel. The running job keeps its instances however large they are.
 
-**Not done:** a step given an HTTP answer saves (the note does not link its body), so a program that streams answers saves
-at each of them.
+A step given an HTTP answer is noted too: the note links a body that the delivery only names, so a program that streams
+an answer does not save at each part of it.
 
 ## B. Prepare each program once
 
