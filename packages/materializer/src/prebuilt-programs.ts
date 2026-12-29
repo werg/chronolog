@@ -10,6 +10,7 @@ import { PAGE_MARKS_WASM } from './page-marks.js'
 import { SCAN_WASM } from './process-image.js'
 import { provideBuild, wasiProcV3BuildKey, wasiProcV3BuildSource } from './program-builds.js'
 import { wasiProcV3Build } from './wasi-proc-v3.js'
+import { isDynamicMain } from './wasm-dynamic-linking.js'
 import { forkSourceOf, provideForms } from './wasm-fork-build.js'
 import { encodeU32 } from './wasm-instrumentation.js'
 import { WASM_PASSES_WASM } from './wasm-passes-wasm.js'
@@ -47,13 +48,15 @@ export function runtimeModules(): Readonly<Record<string, Uint8Array>> {
 }
 
 /**
- * All that a run of `program` compiles, for the limits it runs under. `hostMemoryBytes`: how much of `maxMemoryBytes` this host
+ * All that a run of `program` compiles, for the limits it runs under; the libraries that it loads are not among it. `hostMemoryBytes`: how much of `maxMemoryBytes` this host
  * has for one instance. A program that asks for more ends as on any device that is out of memory: the run fails here
  * (`HostFaultError`) and learns nothing, where a lower `maxMemoryBytes` would be another answer than other devices give.
  */
 export function prebuildProgram(program: Uint8Array, { maxMemoryBytes, hostMemoryBytes = maxMemoryBytes }: { readonly maxMemoryBytes: number; readonly hostMemoryBytes?: number }): PrebuiltProgram {
-  const build = wasiProcV3Build(program, { maxMemoryBytes, lowering: 'stopping' }), source = forkSourceOf(build)?.source(() => program)
-  const key = wasiProcV3BuildKey(wasiProcV3BuildSource(program, 'stopping'), { maxMemoryBytes, lowering: 'stopping' })
+  // The one that a run takes: a program that loads libraries has a form of its own, and any other may run in the one that stops
+  const lowering = isDynamicMain(program) ? 'main' : 'stopping'
+  const build = wasiProcV3Build(program, { maxMemoryBytes, lowering }), source = forkSourceOf(build)?.source(() => program)
+  const key = wasiProcV3BuildKey(wasiProcV3BuildSource(program, lowering), { maxMemoryBytes, lowering })
   const modules = { [hashOf(build)]: withMemoryOf(build, hostMemoryBytes) }
   if (source === undefined) return { key, build, modules, forms: null }
   const code = openPausing(source), { bytes, callees, exported } = code.resumeModule()

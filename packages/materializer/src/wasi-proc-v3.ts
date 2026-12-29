@@ -1067,8 +1067,13 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
     if (use !== 'child' && taken.stoppable !== undefined || fits(taken)) return taken
   }
   const bytes = program.read()
-  const lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || callsProcesses(bytes) ? 'stopping' : 'static'
-  const brought = own ? undefined : providedBuild(source, { maxMemoryBytes, lowering })
+  let lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || callsProcesses(bytes) ? 'stopping' : 'static'
+  let brought = own ? undefined : providedBuild(source, { maxMemoryBytes, lowering })
+  if (brought === undefined && !own && lowering === 'static') {
+    // A host brings one build of a program: the form that stops, in which any may run
+    brought = providedBuild(source, { maxMemoryBytes, lowering: 'stopping' })
+    if (brought !== undefined) lowering = 'stopping'
+  }
   const build = brought === undefined ? mainBuild(source, bytes, maxMemoryBytes, lowering, own) : keptBuild(brought, () => bytes)
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.

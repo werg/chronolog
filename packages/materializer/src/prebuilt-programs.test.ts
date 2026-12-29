@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PrebuiltProgram } from './prebuilt-programs.js'
 import { fork, LIMITS, program } from './wasi-job-test-fixture.js'
+import { wat } from './wasi-proc-v3-test-fixture.js'
 
 /** Its child writes to a pipe that the parent reads: both stop where they wait, so both go on in their functions' other forms. */
 const FORKS = program(`(drop (call $pipe (i32.const 16) (i32.const 0)))
@@ -15,8 +16,8 @@ const { compile, Module } = WebAssembly
 /** A new copy of the library in this process, as a host starts with. */
 async function fresh() {
   vi.resetModules()
-  const [records, wasi, prebuilt, canonical] = await Promise.all([import('@chronolog/records'), import('./wasi-proc-v3.js'), import('./prebuilt-programs.js'), import('@chronolog/canonical')])
-  return { ...records, ...wasi, ...prebuilt, ...canonical }
+  const [records, wasi, prebuilt, canonical, builds] = await Promise.all([import('@chronolog/records'), import('./wasi-proc-v3.js'), import('./prebuilt-programs.js'), import('@chronolog/canonical'), import('./program-builds.js')])
+  return { ...records, ...wasi, ...prebuilt, ...canonical, ...builds }
 }
 type Library = Awaited<ReturnType<typeof fresh>>
 
@@ -55,6 +56,24 @@ describe('prebuilt programs', () => {
     expect(await run(here, FORKS)).toEqual(there)
     // Each run is a new one: nothing of the first is left
     expect(await run(here, FORKS)).toEqual(there)
+  })
+
+  it('run also as the first of a run, where a program starts none', async () => {
+    const plain = wat(`(module (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1) (data (i32.const 64) "plain\\n")
+      (func (export "_start") (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 6))
+        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
+    const library = await fresh(), { output } = await run(library, plain)
+    expect(output).toMatchObject({ exitCode: 0, stdout: 'plain\n' })
+    expect((await run(await host(library.prebuildProgram(plain, LIMITS)), plain)).output).toMatchObject({ exitCode: 0, stdout: 'plain\n' })
+  })
+
+  it('that load libraries come in the form that a run of them takes', async () => {
+    const loads = wat(`(module (import "env" "dlopen" (func $open (param i32 i32) (result i32))) (memory (export "memory") 1) (table (export "__indirect_function_table") 1 funcref)
+      (global (export "__stack_pointer") (mut i32) (i32.const 1024))
+      (func (export "_start") (drop (call $open (i32.const 0) (i32.const 0)))))`)
+    const { prebuildProgram, wasiProcV3BuildKey, wasiProcV3BuildSource } = await fresh()
+    expect(prebuildProgram(loads, LIMITS).key).toBe(wasiProcV3BuildKey(wasiProcV3BuildSource(loads, 'main'), { ...LIMITS, lowering: 'main' }))
   })
 
   it('leave any other program refused there, and it is the host that fails', async () => {
