@@ -69,8 +69,8 @@ interface Waiting {
   readonly content: { readonly request: PutContentRequest; readonly hashes: readonly string[] } | null
 }
 
-/** Whether the service said no, rather than not being there or having too much to do now. */
-const isAnswer = (err: unknown): boolean => (err as { status?: unknown } | null)?.status !== 429 && !(err instanceof TypeError) && !errorMessage(err).startsWith('LOG_SERVICE_UNREACHABLE')
+/** Whether the service said no, rather than not being there, not being heard in time or having too much to do now. */
+const isAnswer = (err: unknown): boolean => (err as { status?: unknown } | null)?.status !== 429 && !(err instanceof TypeError) && !/^LOG_SERVICE_(?:UNREACHABLE|TIMEOUT|ERROR)\b/u.test(errorMessage(err))
 
 /** What waits here, as one request takes it. Null: some of it has to go by itself, or it is too much for one. */
 async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting | null> {

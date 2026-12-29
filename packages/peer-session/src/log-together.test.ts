@@ -246,27 +246,31 @@ it.each([
 }, 60_000)
 
 /** What the host does with what is handed in: takes it and loses the answer, says no, or takes it as it is. */
-function handing() {
+function handing(lost: Error = new TypeError('fetch failed')) {
   const host = { does: 'takes' as 'takes' | 'loses the answer' | 'refuses' }
   const over = (api: LogServiceApi): Partial<LogServiceApi> => ({
     submitTogether: async (...given) => {
       if (host.does === 'refuses') throw new Error('FORBIDDEN: not all of it at once')
       const out = await api.submitTogether(...given)
-      if (host.does === 'loses the answer') throw new TypeError('fetch failed')
+      if (host.does === 'loses the answer') throw lost
       return out
     },
     submitEntries: async (logId, params) => {
       if (host.does === 'refuses') return params.items.map(() => ({ ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: '', bucket: 0n }))
       const out = await api.submitEntries(logId, params)
-      if (host.does === 'loses the answer') throw new TypeError('fetch failed')
+      if (host.does === 'loses the answer') throw lost
       return out
     },
   })
   return { host, over }
 }
 
-it.each([['with a write, in one request', true], ['by itself', false]])('a change that went %s is taken back only where the host refused it', async (_, joint) => {
-  const { host, over } = handing(), p = await hosted(over), cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
+it.each([
+  ['with a write, in one request', true, new TypeError('fetch failed')],
+  ['with a write, in a request that timed out', true, new Error('LOG_SERVICE_TIMEOUT: submitTogether was silent for over 60000 ms')],
+  ['by itself', false, new TypeError('fetch failed')],
+])('a change that went %s is taken back only where the host refused it', async (_, joint, failure) => {
+  const { host, over } = handing(failure), p = await hosted(over), cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
   await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
   if (joint) await p.app.write('a', 'add', 'two')
   const [refused] = p.changes()
@@ -280,7 +284,7 @@ it.each([['with a write, in one request', true], ['by itself', false]])('a chang
   const [lost] = p.changes()
   host.does = 'loses the answer'
   session.setOnline(true)
-  await expect(joint ? session.publishTogether() : session.publishPending()).rejects.toThrow('fetch failed')
+  await expect(joint ? session.publishTogether() : session.publishPending()).rejects.toThrow(failure.message)
   expect(await session.takeBackChange(lost!)).toBe(false)
   await p.app.close()
   host.does = 'takes'
