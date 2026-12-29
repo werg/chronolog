@@ -6,6 +6,7 @@ import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogSession, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** Called after each run of a program, before its answer is stored. */
 const after = vi.hoisted(() => ({ run: async (): Promise<void> => {} }))
@@ -32,7 +33,7 @@ it('a fold looks once at what was deleted, before its first reducer call', async
   const owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner })
   const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = await setupCas.put(new TextEncoder().encode(COUNTER), [], 'public')
   await setup.publishContent([module])

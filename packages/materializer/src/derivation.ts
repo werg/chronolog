@@ -13,7 +13,7 @@ import {
   type DerivationProfile,
 } from '@chronolog/records'
 import { MissingDependencyError } from './quickjs-sandbox.js'
-import type { ReducerSandbox } from './reducer-host.js'
+import type { ReducerEngine } from './reducer-host.js'
 import { resolveDerivationInputs, type DerivationSaltKeys } from './derivation-salt.js'
 import { STANDARD_MODULE_IMPORTS } from './std-modules.js'
 
@@ -73,7 +73,7 @@ export interface EvaluateDerivationOptions {
   readonly drvRefOrHash: string
   readonly cas: ContentAddressedStore
   /** Required only by the built-in `quickjs-inline` profile. */
-  readonly sandbox?: ReducerSandbox
+  readonly sandbox?: ReducerEngine
   /** The interpreter that runs `quickjs-inline` (default: the one this device was built with). The derivation doesn't name it, so nothing is remembered of a run under a named one. */
   readonly interpreter?: string
   readonly partition?: CasPartition
@@ -101,7 +101,7 @@ export interface DerivationEvalResult {
  * What it returns is always an output. A refused run throws `DerivationRefusedError`.
  * Results are permanently memoizable by drvHash because execution is pure and deterministic.
  */
-type VerifiedOutput = { output: string; sandbox: ReducerSandbox | undefined; runner: DerivationRunner | undefined }
+type VerifiedOutput = { output: string; sandbox: ReducerEngine | undefined; runner: DerivationRunner | undefined }
 const verifiedMemo = new WeakMap<DerivationMemoCache, Map<string, VerifiedOutput>>()
 
 const EVALUATE_DERIVATION_OPTIONS = optionKeys<EvaluateDerivationOptions>()(['drvRefOrHash', 'cas', 'sandbox', 'interpreter', 'partition', 'memo', 'skipMemo', 'runners', 'imports', 'saltKeys'])

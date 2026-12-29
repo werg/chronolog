@@ -11,10 +11,10 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { LogApplicationSession, LogSession, admitPrincipal, committeePolicy, createLog, createLogIdentity, notaryPolicy, sharedPolicy, type LogPrincipalIdentity, type SettlementPolicy } from '@chronolog/peer-session'
 import { connectLogService } from '@chronolog/peer-session/log-service'
 import { loadCommitteeEngine } from '@chronolog/peer-session/native'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const arg = (name: string, or: string): string => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? or : process.argv[i + 1]! }
 const DELAY_MS = Number(arg('delay-ms', '40')), WRITES = Number(arg('writes', '10')), ONLY = arg('only', '')
@@ -57,7 +57,7 @@ async function measure({ name, finality, there = 4, typing }: Case): Promise<voi
   const devices = Array.from({ length: 4 }, () => createLogIdentity()), owner = devices[0]!
   const genesis = await createLog(host, { creator: owner, finality: finality(devices), signers: { roots: { keys: [owner.id], quorum: 'any' } } })
   for (const device of devices.slice(1)) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: device.publicKeyHex, role: 'writer' })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const root = await cas.put(utf8('export default { reduce(s) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'), [], 'public')
   await setup.publishContent([root])

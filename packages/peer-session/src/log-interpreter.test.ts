@@ -1,6 +1,5 @@
 /** A log names the interpreter that runs its reducers, and carries it: a device that wasn't built with that one fetches it. */
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { builtAgain, SAYS_OTHERWISE } from '../../materializer/src/quickjs-builds.fixture.js'
@@ -13,6 +12,7 @@ import { LogService } from './log-service-runtime.js'
 import { programRef } from './program-bodies.js'
 import { QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
 import { createSourceReducerHost } from './test-reducer-host.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const SLACK = 1_000
 const BOARD = `export default {
@@ -56,7 +56,7 @@ async function page(context: TestContext, body: Uint8Array, inline = false) {
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
   const author = await open(), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   context.onTestFinished(() => setup.close())
   await setup.bootFromHost()
   const entry = { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: ref(body), profile: REDUCER_SANDBOX_PROFILE } as const
@@ -204,7 +204,7 @@ describe('a topic bound to an interpreter that this version wasn\'t built with',
 
   it('runs in a worker as in the thread of the session: waits for the body, then gives the same with the same fuel', async context => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), module = `cas:sha256-${await cas.put(utf8(BOARD), [], 'public')}`
-    const host = createSourceReducerHost({ maxWorkers: 1 }), worker = host.sandbox({}), here = new QuickJsSandbox()
+    const host = createSourceReducerHost({ maxWorkers: 1 }), worker = host.sandbox({}), here = createInProcessSandbox()
     context.onTestFinished(() => host.close())
     await vi.waitFor(() => { expect(host.workersReady).toBe(true) }, { timeout: 60_000 })
     const call = { imports: {}, builtins: {}, moduleSpecifier: module, exportName: 'default', interpreter: ref(SAYS_OTHERWISE), logId: 'ab'.repeat(32), method: 'reduce', state: null, payload: { text: 'one' },
@@ -316,7 +316,7 @@ describe('the interpreter that a log\'s genesis names', () => {
     expect(outcome).toBeUndefined()
     // This device has none to give
     expect(app.session.owesInterpreter).toBe(false)
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), giver = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), giver = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     context.onTestFinished(() => giver.close())
     await giver.bootFromHost()
     await giver.publishContent([(await putBlobDag(cas, SAYS_OTHERWISE, 'public')).hash])

@@ -1,6 +1,7 @@
+import { createInProcessSandbox } from '@chronolog/materializer'
 import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { QuickJsSandbox, putWasiProcV3Descriptor, type ReducerInvocationInput } from '@chronolog/materializer'
+import { putWasiProcV3Descriptor, type ReducerInvocationInput } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession } from '../../peer-session/src/log-session.js'
@@ -22,7 +23,7 @@ export default {
 
 describe('Layer 3 — what is claimed of writes, each for itself', () => {
   it('attests the same predecessor state that concurrent writes in one domain commit against', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = createInProcessSandbox()
     try {
       const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
       const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v4', profile: 'wasi-proc-v3',
@@ -61,7 +62,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
   })
 
   it.each([false, true])('keeps an identical public/private program scoped regardless of binding order (private first: %s)', async privateFirst => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = createInProcessSandbox()
     try {
       const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
       const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v4', profile: 'wasi-proc-v3',
@@ -104,7 +105,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
   })
 
   it('keeps canonical inputs and per-domain claims through overlapping authoring folds', async () => {
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     try {
       await fc.assert(fc.asyncProperty(fc.boolean(), fc.integer({ min: 0, max: 1000 }), async (reverse, value) => {
         const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
@@ -122,6 +123,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
         const gated = {
           get sqliteBuiltinId() { return sandbox.sqliteBuiltinId },
           get disposed() { return sandbox.disposed },
+          runJob: sandbox.runJob.bind(sandbox),
           dispose() { sandbox.dispose() },
           async invoke(input: ReducerInvocationInput) {
             if (input.method === 'reduce' && input.tx?.intent === 'run' && !started.has(input.tx.opId)) {

@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   AUTHORITY_DOMAIN,
@@ -13,6 +12,7 @@ import {
 } from './index.js'
 import { KEY_SCHEME } from '@chronolog/canonical'
 import { offerSaid, otherAuthority, saidBy } from './checkpoint-state-fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const COUNTER_SOURCE = `
 export default {
@@ -59,7 +59,7 @@ describe('authority checkpointing', () => {
       identity: owner,
       host,
       genesis,
-      modules: { cas: setupCas, sandbox: new QuickJsSandbox() },
+      modules: { cas: setupCas, sandbox: createInProcessSandbox() },
       now,
     })
     await setup.bootFromHost()

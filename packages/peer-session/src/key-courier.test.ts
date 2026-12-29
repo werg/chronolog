@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogSession } from './log-session.js'
@@ -9,6 +8,7 @@ import { AUTHORITY_DOMAIN, signJoinAttestation } from './datalog-authority.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { notaryPolicy } from './log-anchors.js'
 import { keptLockbox } from './log-testing.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -50,7 +50,7 @@ describe('Milestone 3: narrow courier role', () => {
     })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const modRef = `cas:sha256-${await setupCas.put(utf8(NOTES_MOD), [], 'public')}`
     const setup = new LogSession({
       logId: genesis.logId,
@@ -165,7 +165,7 @@ describe('Milestone 3: narrow courier role', () => {
       settings: { '/': { readers: { group: 'default' } } },
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const modRef = `cas:sha256-${await setupCas.put(utf8(NOTES_MOD), [], 'public')}`
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox } })
     await setup.bootFromHost()

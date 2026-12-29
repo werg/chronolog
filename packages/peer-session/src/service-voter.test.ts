@@ -1,12 +1,12 @@
 /** What a service that votes does once its store, or its word, may have been lost (docs/FINALITY.md "A voter that lost its votes"). */
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy, signHostRequest } from './index.js'
 import { votesDomain } from './entry-log.js'
 import { LOG_SERVICE_METHODS, type LogServiceApi } from './log-session.js'
 import { follows, votesBy } from './votes.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const SLACK = 1_000
 
@@ -19,7 +19,7 @@ async function page(options: { readonly store?: BytesStore; readonly voteStore?:
   const genesis = await createLog(current, {
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.id, { quietMs: SLACK, intervalMs: 0 }), signers: { proofs: { [passkey.id]: 'passkey' } },
   })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: current, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: current, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(utf8('export default { reduce(s) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'), [], 'public')
   await setup.publishContent([root])

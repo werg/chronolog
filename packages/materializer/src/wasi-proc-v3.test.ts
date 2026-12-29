@@ -26,6 +26,7 @@ import { DerivationTable } from './derivation-table.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 // Tiny hand-assembled WASM binary helpers (no external compiler needed for unit tests)
 function uleb(n: number): number[] {
@@ -554,7 +555,7 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       queriesLog: true, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000,
     })
     let runs = 0
-    const table = new DerivationTable({ cas, sandbox: { invoke: () => Promise.reject(new Error('unexpected reducer')) }, allowed: new Set([fn]),
+    const table = new DerivationTable({ cas, sandbox: jobsOnlySandbox('unexpected reducer'), allowed: new Set([fn]),
       policy: { mode: 'execute' }, partition: 'public', logId: 'a'.repeat(64), onRun: () => { runs++ } })
     const view = { topics: { meta: 42 }, imports: {} }
     const ask = async (files: Record<string, string>) => {
@@ -883,7 +884,7 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
     clearPureWasiProcV3Memo()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildHelloWasm('private-pure'), false), 'public')
-    const sandbox = { invoke: () => Promise.reject(new Error('unexpected reducer')) }
+    const sandbox = jobsOnlySandbox('unexpected reducer')
     const table = (logId: string) => new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' },
       partition: 'private', memoScope: 'default', logId })
     const request = { fn, inputs: { args: ['pure'], timeMs: 1, intentId: '3'.repeat(64) }, context: {} }
@@ -907,7 +908,7 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
   })
 
   const privateTable = (cas: ContentAddressedStore, fn: string, privateContent: ConstructorParameters<typeof DerivationTable>[0]['privateContent'], extra: Partial<ConstructorParameters<typeof DerivationTable>[0]> = {}) =>
-    new DerivationTable({ cas, sandbox: { invoke: () => Promise.reject(new Error('unexpected reducer')) }, allowed: new Set([fn]),
+    new DerivationTable({ cas, sandbox: jobsOnlySandbox('unexpected reducer'), allowed: new Set([fn]),
       policy: { mode: 'execute' }, partition: 'private', memoScope: 'default', logId: 'a'.repeat(64), ...(privateContent === undefined ? {} : { privateContent }), ...extra })
 
   it('of a private domain, asks for the sealed copies that counted signers claim, and for no others', async () => {

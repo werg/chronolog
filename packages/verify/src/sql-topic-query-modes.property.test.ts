@@ -3,7 +3,6 @@ import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { createSqliteCasDriver } from 'chronolog-db'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   LogService,
@@ -12,6 +11,7 @@ import {
   createLog,
   createLogIdentity,
 } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * Layer 3: the `chronolog_*` SQL functions answer a read as they answer a write. A program that
@@ -106,7 +106,7 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
     const sqliteDriver = await createSqliteCasDriver()
     const session = await LogSession.open({
       logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new QuickJsSandbox({ sqliteDriver }) },
+      modules: { cas, sandbox: createInProcessSandbox({ sqliteDriver }) },
     })
     await session.bootFromHost()
     for (const [topic, source] of [['counter', COUNTER], ['probe', PROBE]] as const) {
@@ -116,7 +116,7 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
     // A second author: its writes reach the owner's fold through the service
     const other = await LogSession.open({
       logId: genesis.logId, identity: writer, host, genesis,
-      modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox({ sqliteDriver }) },
+      modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: createInProcessSandbox({ sqliteDriver }) },
     })
     await other.bootFromHost()
     await other.syncWithHost()

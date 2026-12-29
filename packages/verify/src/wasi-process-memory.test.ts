@@ -1,3 +1,4 @@
+import { jobsOnlySandbox } from '../../materializer/src/sandbox.fixture.js'
 import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { bytesToBase64 } from '@chronolog/canonical'
@@ -11,7 +12,7 @@ import { buildWasiImportCallWasm, section, sleb } from '../../materializer/src/w
 async function run(bytes: Uint8Array, inputs: JsonValue = {}, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
   const fn = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: casRef((await putBlobDag(cas, bytes, 'public')).hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 })
-  const sandbox = { invoke: async (): Promise<never> => { throw new Error('unexpected sandbox call') } }
+  const sandbox = jobsOnlySandbox('unexpected sandbox call')
   const table = new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' } })
   return (await table.verifyRequest({ fn, inputs, context: null }))?.output
 }

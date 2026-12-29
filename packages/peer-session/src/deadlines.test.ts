@@ -1,10 +1,10 @@
 /** A time limit that a program sets holds on a page where nobody writes any more (docs/FINALITY.md "Deadlines"): the voters close the page past it by themselves. */
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { utf8 } from '@chronolog/canonical'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, notaryPolicy, type LogPrincipalIdentity } from './index.js'
 import { DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, keepDeadlines, type ToldDeadlines } from './vote-due.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const QUIET = 500, INTERVAL = 10_000, DAY = 86_400_000
 const OFFER = `export default {
@@ -31,7 +31,7 @@ async function page({ sealed = false, device = false }: Options = {}) {
     settings: { '/': { ...(sealed ? { readers: { group } } : {}) } }, ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: guest.publicKeyHex, role: 'writer' })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(utf8(OFFER), [], 'public')
   await setup.publishContent([root])

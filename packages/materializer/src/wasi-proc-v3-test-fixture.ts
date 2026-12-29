@@ -8,6 +8,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@ch
 import { DerivationTable, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
 import type { DeriveView } from './derive-bridge.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 export function wat(text: string): Uint8Array {
   const module = binaryen.parseText(text)
@@ -46,7 +47,7 @@ export async function device() {
     const policy: DerivePolicy = mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 }
     const t = new DerivationTable({
       cas, allowed: new Set([fn]), policy, claims: () => claims, onRun: () => { runs++ },
-      sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) },
+      sandbox: jobsOnlySandbox('no reducer runs here'),
     })
     return async (context: JsonValue, view?: DeriveView, env: Readonly<Record<string, string>> = {}) => {
       const request = { fn, inputs: { args: ['a'], ...(Object.keys(env).length > 0 ? { env } : {}) }, context, reads: true }

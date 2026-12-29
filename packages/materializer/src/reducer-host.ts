@@ -23,30 +23,33 @@ import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationRe
 import { MissingContentNodesError, MissingContentTreeError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { ReducerStuckError } from './sandbox-errors.js'
 
-/** One kernel's reducer sandbox (`QuickJsSandbox` in process, or its proxy on a reducer worker). */
-export interface ReducerSandbox {
+/** What runs reducer calls: `QuickJsSandbox` on the thread that holds it, or a host's sandbox. */
+export interface ReducerEngine {
   readonly sqliteBuiltinId: string | null
   readonly disposed: boolean
   invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult>
   /**
    * Its kernel is closing: reject the calls in flight on a reducer worker and every later call, so
    * a close never waits for a long call (or keeps the process alive for one). In process, a call
-   * cannot be interrupted, so a sandbox without workers need not implement it.
+   * cannot be interrupted.
    */
   abort?(): void
-  /**
-   * Run a derivation that is not a reducer call (`derivation-job.ts`: a WASI program) where this
-   * sandbox runs its calls, so a long run never stalls the session thread. Absent: the caller runs
-   * it in process (`runDerivationJob`).
-   */
-  runJob?(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult>
+  dispose(): void
+}
+
+/**
+ * A session's sandbox, from a `ReducerHost`: its reducer calls and its derivation runs take one
+ * path, the host's, on worker threads or, where it has none, on its in-process endpoint.
+ */
+export interface ReducerSandbox extends ReducerEngine {
+  /** Run a derivation that is not a reducer call (`derivation-job.ts`: a WASI program). */
+  runJob(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult>
   /** How many `background` jobs may run at a time: fewer than its workers, and none without them. */
   readonly backgroundRuns?: number
   /** Share a pre-compiled WASI continuation `WebAssembly.Module` across all pool workers. */
   useWasmContinuation?(moduleHash: string, module: WebAssembly.Module): void
   /** Share a verified flat checkpoint `MerklePageFile` memory image across all pool workers. */
   useMerkleMemory?(rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]): void
-  dispose(): void
 }
 
 export interface ReducerHost {
@@ -476,6 +479,8 @@ export interface WorkerReducerHostOptions {
   readonly nestedWorkers?: number
   /** Process workers forwarded to the in-process endpoint when no reducer worker threads are spawned. */
   readonly processWorkers?: ProcessWorkers
+  /** Time limits of every sandbox the host gives (a server bounds a request with them). What a caller of `sandbox()` sets itself wins. */
+  readonly engine?: Pick<QuickJsSandboxOptions, 'watchdogMs' | 'unmeteredWatchdogMs'>
 }
 
 /** Default workers beyond the cap that calls waiting on nested runs may hold (`WorkerReducerHostOptions.nestedWorkers`). */
@@ -1133,7 +1138,7 @@ interface Waiter {
  * computes in process, whichever worker ran it.
  */
 const WORKER_REDUCER_HOST_OPTIONS = optionKeys<WorkerReducerHostOptions>()([
-  'spawn', 'startupTimeoutMs', 'sqliteWasmModule', 'deferStart', 'idleMs', 'spareAfterMs', 'agingMs', 'maxWorkers', 'nestedWorkers', 'processWorkers',
+  'spawn', 'startupTimeoutMs', 'sqliteWasmModule', 'deferStart', 'idleMs', 'spareAfterMs', 'agingMs', 'maxWorkers', 'nestedWorkers', 'processWorkers', 'engine',
 ])
 
 /** The programs a worker host remembers for its next worker: those of one page's view. */
@@ -1661,7 +1666,8 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     else this.#rescueWaiters()
   }
 
-  sandbox(options: QuickJsSandboxOptions): ReducerSandbox {
+  sandbox(given: QuickJsSandboxOptions): ReducerSandbox {
+    const options: QuickJsSandboxOptions = { ...this.#options.engine, ...given }
     const sid = ++this.#nextSid
     this.#sandboxes.add(sid)
     if (options.builtins !== undefined) this.#runtimes.set(sid, options.builtins)

@@ -1,6 +1,7 @@
+import { hostOf } from '../../materializer/src/sandbox.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { QuickJsSandbox, type ReducerInvocationInput, type ReducerSandbox } from '@chronolog/materializer'
+import type { ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   createLog,
@@ -13,6 +14,7 @@ import {
   stateRootOf,
   publicNames,
 } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -83,10 +85,11 @@ function flakyContent(host: LogServiceApi, blocked: ReadonlySet<string>): LogSer
 
 /** A sandbox whose runtime fails (as on a host out of memory) on the writes in `crashing`. */
 function crashingSandbox(crashing: ReadonlySet<number>): ReducerSandbox {
-  const real = new QuickJsSandbox()
+  const real = createInProcessSandbox()
   return {
     get sqliteBuiltinId() { return real.sqliteBuiltinId },
     get disposed() { return real.disposed },
+    runJob: (job, env) => real.runJob(job, env),
     async invoke(input: ReducerInvocationInput) {
       const n = (input.payload as { n?: unknown } | null)?.n
       if (input.method === 'reduce' && typeof n === 'number' && crashing.has(n)) throw new RangeError('INJECTED_HOST_FAULT')
@@ -108,7 +111,7 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
           finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-        const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+        const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: createInProcessSandbox() } })
         await setup.bootFromHost()
         const module = `cas:sha256-${await setupCas.put(utf8(READER), [], 'public')}`
         expect((await setup.bindTopic({ topic: 'doc', module, initialState: null })).ok).toBe(true)
@@ -135,7 +138,7 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
         const crashing = new Set(faults.crashes)
         const faulty = await LogApplicationSession.open({
           genesis, identity: createLogIdentity(), host: flakyContent(host, blocked), store: new MemoryBytesStore(),
-          sandbox: crashingSandbox(crashing), syncIntervalMs: 0,
+          reducerHost: hostOf(crashingSandbox(crashing)), syncIntervalMs: 0,
         })
         const agrees = () => {
           const engine = faulty.session.getEngine()

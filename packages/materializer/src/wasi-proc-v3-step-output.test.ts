@@ -9,6 +9,7 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 interface Output {
   status?: string; rejected?: string; stdout: string; stdoutDelta: string; stderr: string; checkpointRoot?: string
@@ -52,7 +53,7 @@ async function start(d: Device, bytes: Uint8Array, partition: 'public' | 'privat
   const argv = [`run-${++started}`]
   return async (data?: string, drive: JsonValue = context): Promise<Output> => {
     // A new table each step: what goes on is in the checkpoint
-    const table = new DerivationTable({ cas: d.cas, allowed: new Set([fn]), partition, policy: { mode: 'execute' }, sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
+    const table = new DerivationTable({ cas: d.cas, allowed: new Set([fn]), partition, policy: { mode: 'execute' }, sandbox: jobsOnlySandbox('no reducer runs here') })
     const request = { fn, context: drive, inputs: { quantum: { entry: '_start', argv, ...(checkpointRoot !== undefined ? { checkpointRoot } : {}),
       ...(data !== undefined ? { deliveries: [{ kind: 'stdin', data }] } : {}) } } }
     await table.resolve(request)
@@ -189,7 +190,7 @@ it('each member of a private domain runs such a step, comes to the same output a
     const fn = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
       program: await putWasmContinuationProgram(cas, compiled, 'public'), maxFuel: 50_000_000, maxMemoryBytes: 8 << 20 })
     const table = new DerivationTable({ cas, allowed: new Set([fn]), partition: 'private', memoScope: 'team', policy: { mode: 'trust', trustedSigners: '*', threshold: 1 },
-      sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
+      sandbox: jobsOnlySandbox('no reducer runs here') })
     const request = { fn, context: {}, inputs: { quantum: { entry: '_start' } } }
     await table.resolve(request)
     return { cas, answer: table.known(request)! }

@@ -1,3 +1,4 @@
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CanonicalError, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -14,7 +15,7 @@ import { buildInvocationWasiProcWasm } from './wasi-process-test-fixture.js'
 beforeEach(clearPureWasiProcV3Memo)
 
 const signer = '1'.repeat(64)
-const sandbox = { invoke: async (): Promise<never> => { throw new Error('no reducer runs here') } }
+const sandbox = jobsOnlySandbox('no reducer runs here')
 
 async function setup(wasm = buildInvocationWasiProcWasm(7), maxFuel = 1_000_000) {
   const store = new MemoryBytesStore()

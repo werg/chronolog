@@ -1,7 +1,6 @@
 // A device that starts a batch program's domain from a checkpoint needs nothing of what the domain began with (docs/BATCH_PROGRAMS.md); one that folds it from the start does.
 import { readFileSync } from 'node:fs'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, expect, it, onTestFinished } from 'vitest'
 import { config, genesis as rows, pay } from '../../materializer/src/batch-program.test-support.js'
@@ -11,9 +10,10 @@ import { give, said } from './entries.fixture.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { batchConfig, createLog, createLogIdentity, LogService, LogSession, putGenesis } from './index.js'
 import { giveVotes } from './votes.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const TOPICS = ['t0', 't1', 't2'], WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
-const sandbox = new QuickJsSandbox()
+const sandbox = createInProcessSandbox()
 afterAll(() => { sandbox.dispose() })
 const amount = (n: number): Uint8Array => { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n), true); return out }
 const balance = async (s: LogSession, name: string): Promise<number> => {

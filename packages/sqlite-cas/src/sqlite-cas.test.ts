@@ -1,17 +1,19 @@
+import type { ReducerSandbox } from '../../materializer/src/reducer-host.js'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from './driver.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 type Identity = ReturnType<typeof createLogIdentity>
 type SqliteDriver = Awaited<ReturnType<typeof createSqliteCasDriver>>
 
-const sandboxes: QuickJsSandbox[] = []
-const track = (sandbox: QuickJsSandbox): QuickJsSandbox => { sandboxes.push(sandbox); return sandbox }
+const sandboxes: ReducerSandbox[] = []
+const track = (sandbox: ReducerSandbox): ReducerSandbox => { sandboxes.push(sandbox); return sandbox }
 afterEach(() => { for (const sandbox of sandboxes.splice(0)) sandbox.dispose() })
 
 /** A page log whose `app` domain runs `topics`; the owner administers it, `writers` are admitted as writers. */
@@ -25,7 +27,7 @@ async function pageLog(driver: SqliteDriver, topics: Readonly<Record<string, str
   const open = async (identity: Identity, sqliteDriver: SqliteDriver = driver, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) => {
     const session = await LogSession.open({
       logId: genesis.logId, identity, host, genesis,
-      modules: { cas, sandbox: track(new QuickJsSandbox({ sqliteDriver })) },
+      modules: { cas, sandbox: track(createInProcessSandbox({ sqliteDriver })) },
     })
     await session.bootFromHost()
     return session
@@ -290,7 +292,7 @@ describe('sqlite-cas.wasm + RLS', () => {
         },
       };
     `), [], 'private')
-    const run = async (sandbox: QuickJsSandbox, n: number, maxFuel: number) => sandbox.invoke({
+    const run = async (sandbox: ReducerSandbox, n: number, maxFuel: number) => sandbox.invoke({
       imports: { 'app/sql': `cas:sha256-${hash}` },
       builtins: { 'chronolog:sqlite': driver.builtinId },
       moduleSpecifier: 'app/sql',
@@ -307,12 +309,12 @@ describe('sqlite-cas.wasm + RLS', () => {
       maxMemoryBytes: 32 * 1024 * 1024,
       maxFuel,
     })
-    const a = new QuickJsSandbox({ sqliteDriver: driver })
+    const a = createInProcessSandbox({ sqliteDriver: driver })
     expect(await run(a, 100, 1_000)).toEqual({ ok: true, value: { ok: true, state: 100 } })
     // Catching the aborted statement cannot buy more fuel.
     expect(await run(a, 50_000_000, 1_000)).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
     // The exhaustion threshold is a pure function of the SQL and budget.
-    const threshold = async (sandbox: QuickJsSandbox): Promise<number> => {
+    const threshold = async (sandbox: ReducerSandbox): Promise<number> => {
       let lo = 1
       let hi = 1_000
       while (lo < hi) {
@@ -324,7 +326,7 @@ describe('sqlite-cas.wasm + RLS', () => {
     }
     const t1 = await threshold(a)
     expect(t1).toBeGreaterThan(20)
-    expect(await threshold(new QuickJsSandbox({ sqliteDriver: driver }))).toBe(t1)
+    expect(await threshold(createInProcessSandbox({ sqliteDriver: driver }))).toBe(t1)
   })
 
   it('keeps a write atomic: one whose part exhausts its fuel or refuses leaves no state or SQL writes in any part', async () => {

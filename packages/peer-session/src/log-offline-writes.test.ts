@@ -1,5 +1,4 @@
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -9,6 +8,7 @@ import { SIGNED_AHEAD_ENTRIES } from './log-session-wire-limits.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import type { BootResponse, StoredLogEntry } from './log-session-types.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * A device that wrote while it was away, and whose base another checkpoint then replaces, because
@@ -42,7 +42,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   for (const admin of admins) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   if (sealed) setup.setGroupKey(groupId, key, pseudonym.seed)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`

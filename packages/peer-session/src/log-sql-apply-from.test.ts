@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { LogSession, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -25,7 +26,7 @@ describe('chronolog/sql takes what another topic sends', () => {
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const imports = await seedStandardModules(cas)
     const stager = await putPackageDag(cas, { name: 'test/stager', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': STAGER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')

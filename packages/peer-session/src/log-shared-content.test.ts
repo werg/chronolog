@@ -1,5 +1,4 @@
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
@@ -13,6 +12,7 @@ import { encodeLogValue } from './log-wire.js'
 import { publicNames } from './public-name.js'
 import { LogSession, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const PROGRAM = `export default {
   reduce(state, tx) { return { ok: true, state: (state ?? 0) + 1 }; },
@@ -74,7 +74,7 @@ async function page(host: LogService, creator: LogPrincipalIdentity) {
 }
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, seen: Traffic, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, host: watched(host, seen), genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host: watched(host, seen), genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await session.bootFromHost()
   await session.syncWithHost()
   return { session, cas }
@@ -188,7 +188,7 @@ describe('a run of a descriptor that names an image', () => {
           return answer
         }
       } })
-      const opened = await LogSession.open({ logId: genesis.logId, identity: who, host: counted, genesis, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
+      const opened = await LogSession.open({ logId: genesis.logId, identity: who, host: counted, genesis, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: createInProcessSandbox() } })
       await opened.bootFromHost()
       await opened.syncWithHost()
       await opened.publishVotes()
@@ -236,7 +236,7 @@ describe('a run of a descriptor that names an image', () => {
     const seen = traffic()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const session = await LogSession.open({ logId: genesis.logId, identity: owner, host: watched(host, seen), genesis,
-      modules: { cas, sandbox: new QuickJsSandbox(), derive: { policy: { mode: 'execute' } } } })
+      modules: { cas, sandbox: createInProcessSandbox(), derive: { policy: { mode: 'execute' } } } })
     await session.bootFromHost()
     await session.syncWithHost()
     await session.authorCommand({ topic: 'os', command: 'run', input: {} })
@@ -265,7 +265,7 @@ function faulty(host: LogServiceApi, fault: { tamper?: string; down?: boolean })
 
 async function reader(host: LogServiceApi, genesis: DomainLogGenesis, who: LogPrincipalIdentity) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   return { session, cas }
 }
 

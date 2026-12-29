@@ -1,8 +1,9 @@
+import { jobsOnlySandbox } from '../../materializer/src/sandbox.fixture.js'
 import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
-  DerivationTable, QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  DerivationTable, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   clearPureWasiProcV3Memo, evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor,
   type DerivationClaim,
 } from '@chronolog/materializer'
@@ -12,9 +13,10 @@ import { buildInvocationWasiProcWasm, buildWasiImportCallWasm } from '../../mate
 import { createLog, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
 import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { claimsAbout } from '../../peer-session/src/entries.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const signer = '1'.repeat(64)
-const sandbox = { invoke: async (): Promise<never> => { throw new Error('not a machine execution') } }
+const sandbox = jobsOnlySandbox('not a machine execution')
 const ascii = fc.array(fc.integer({ min: 32, max: 126 }), { maxLength: 20 }).map(bytes => String.fromCharCode(...bytes))
 
 describe('Layer 3 — reducer WASI derivations', () => {
@@ -68,7 +70,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
   })
 
   it('reproduces cold authored preflights on a warm independent executor across generated inputs', async () => {
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     try {
       await fc.assert(fc.asyncProperty(ascii, async text => {
         const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

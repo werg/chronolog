@@ -1,3 +1,4 @@
+import { createInProcessSandbox } from '@chronolog/materializer'
 import { handIn, give, given, held, written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -5,7 +6,6 @@ import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
 import { DomainFoldEngine, type DomainProgram } from '@chronolog/kernel'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { committeePolicy, notaryPolicy, type SettlementPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PEER_BODY_TIMEOUT_MS, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
@@ -622,7 +622,7 @@ describe('finality program bodies from peers', () => {
     const clock = { t: 150_000 }
     const owner = createLogIdentity()
     const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, settings: { secret: { readers: 'public' } }, finality: POLICY })
-    const modules = () => ({ cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() })
+    const modules = () => ({ cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: createInProcessSandbox() })
     const o = open(genesis, owner, clock)
     await give(o, 'authority', facts)
     const wasm = new Uint8Array(readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm')))

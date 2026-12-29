@@ -1,7 +1,8 @@
+import { createInProcessSandbox } from '@chronolog/materializer'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcessProof, putWasiProcV3Descriptor, wasiProcessProofBundle,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcessProof, putWasiProcV3Descriptor, wasiProcessProofBundle,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import type * as VerifierWasm from '../../materializer/src/wasm-native-checker-wasm.js'
@@ -44,7 +45,7 @@ describe('verifying a process proof inside a reducer', () => {
   it('gives every replica the same verdict without an option, also one that can\'t load the verifier at first', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     try {
       const zk = await putBlobDag(cas, new Uint8Array(readFileSync(new URL('assets/wasi-process-zk.wasm', materializer))), 'public')
       const descriptor = await putWasiProcV3Descriptor(cas, {

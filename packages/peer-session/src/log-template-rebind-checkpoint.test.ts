@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from './index.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 // Topics made by `tpl/*` go over to its new program together, with their states. A device that starts
 // from a checkpoint must run them like one that kept running.
@@ -36,7 +36,7 @@ describe('topics made by a template, across a rebind and a checkpoint', () => {
     }
 
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     context.onTestFinished(() => setup.close())
     await setup.bootFromHost()
     const bind = async (factor: number) => {

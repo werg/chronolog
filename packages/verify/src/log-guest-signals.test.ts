@@ -1,6 +1,5 @@
 import { expect, it } from 'vitest'
 import { KEY_SCHEME, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   createAuthorityEntry, LogApplicationSession, LogService, LogSession, signLogSignalFrame, type LogPrincipalIdentity,
@@ -9,6 +8,7 @@ import {
   admitPrincipal, connectLogService, createLog, createLogIdentity, createLogServiceHandler, openLogServiceHost, signHostRequest,
 } from '@chronolog/peer-session/log-service'
 import { handIn } from '../../peer-session/src/entries.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 it('public guest signal writes, but not watches, follow policy changes made over HTTP, on the relay and on a cold one, without granting membership; a guest that never signed in stays refused where only signed-in guests write', async () => {
   const options = { origins: ['https://signals.test'], identity: createLogIdentity(), store: new MemoryBytesStore() }
@@ -64,7 +64,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   const genesis = await createLog(host, { creator: owner, grants: [] })
   const logId = genesis.logId
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId, identity: owner, host, now, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId, identity: owner, host, now, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(BOOK), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'book', module, initialState: { n: 0 } })).ok).toBe(true)

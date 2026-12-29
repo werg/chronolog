@@ -1,5 +1,4 @@
 /** A log its service lost comes back from the device that made it, and takes what its owner's devices hold beyond that copy. */
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
@@ -7,6 +6,7 @@ import { LogApplicationSession } from './log-application.js'
 import { AUTHORITY_DOMAIN, signHostRequest } from './datalog-authority.js'
 import { createLog, createLogIdentity, LOG_SERVICE_METHODS, LogSession, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const ADA = 'acct:ada', BO = 'acct:bo', HERE = 'http://service.test'
 const BOOK = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
@@ -29,7 +29,7 @@ async function page() {
     return app
   }
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: agentKey, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: agentKey, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(BOOK), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'book', module, initialState: [] })).ok).toBe(true)

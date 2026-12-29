@@ -1,3 +1,4 @@
+import { createInProcessSandbox } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
 import {
   putWasiProcV3Descriptor, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
@@ -7,7 +8,6 @@ import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process
 import { LogApplicationSession, type LogOperation } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore } from '@chronolog/records'
 import { notaryPolicy } from './log-anchors.js'
 import { connectLogApplication, serveLogApplication, type LogOwnerPort } from './log-owner.js'
@@ -155,7 +155,7 @@ describe('reading the machine at a past moment', () => {
       initialGroups: [groupEpoch(group, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     context.onTestFinished(() => sandbox.dispose())
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
     await setup.bootFromHost()
@@ -214,7 +214,7 @@ describe('reading the machine at a past moment', () => {
       creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(notary.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }),
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     context.onTestFinished(() => sandbox.dispose())
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox }, now })
     await setup.bootFromHost()

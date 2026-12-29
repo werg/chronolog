@@ -1,6 +1,5 @@
 // How soon the first write of a new ordered log is final: the voters of the authority have to close the admissions before any batch may name an entry by them.
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
 import { journalIn } from './committee-network.fixture.js'
@@ -21,7 +20,7 @@ async function first(members: number, busy: boolean): Promise<number> {
   })
   const app = async (identity: LogPrincipalIdentity) => {
     const key = orderingKeyOf(identity)
-    const a = await LogApplicationSession.open({ genesis, identity, store: new MemoryBytesStore(), checkpoints: { publishEvery: 0 }, cas, sandbox: new QuickJsSandbox(), host, ...(identity === orderer ? { orderingKey: key, signing: await journalIn(new MemoryBytesStore(), key.publicKeyHex, true, genesis.logId) } : {}) })
+    const a = await LogApplicationSession.open({ genesis, identity, store: new MemoryBytesStore(), checkpoints: { publishEvery: 0 }, cas, host, ...(identity === orderer ? { orderingKey: key, signing: await journalIn(new MemoryBytesStore(), key.publicKeyHex, true, genesis.logId) } : {}) })
     onTestFinished(() => a.close())
     return a
   }

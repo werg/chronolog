@@ -1,8 +1,9 @@
 import { expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogService, LogSession, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 it('applies signed host path reservations to page-log releases at the first component', async () => {
   for (const reservedPathRoots of [[], ['api', '~*']]) {
@@ -10,7 +11,7 @@ it('applies signed host path reservations to page-log releases at the first comp
     const owner = createLogIdentity()
     const genesis = await createLog(host, { creator: owner })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
     try {
       await session.bootFromHost()

@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { connectLogApplication, serveLogApplication, type LogOwnerPort } from './log-owner.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const COUNTER_MODULE = `
 export default {
@@ -58,7 +58,7 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
 
     const setupStore = new MemoryBytesStore()
     const setupCas = new ContentAddressedStore({ store: setupStore })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const modHash = await setupCas.put(utf8(COUNTER_MODULE), [], 'public')
     const modRef = `cas:sha256-${modHash}`
     const setup = new LogSession({

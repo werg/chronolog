@@ -1,10 +1,10 @@
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 // Topics of one domain that share nothing never wait for each other (docs/PARALLEL_FOLDS.md).
 
@@ -18,7 +18,7 @@ async function page(context: TestContext) {
   const owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 5000, intervalMs: 0 }) }), { logId } = genesis
   const device = async (identity = owner, held = false) => {
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     context.onTestFinished(() => sandbox.dispose())
     const invoke = sandbox.invoke.bind(sandbox)
     let open!: () => void

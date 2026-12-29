@@ -8,11 +8,11 @@ import { handIn, given } from '../../peer-session/src/entries.fixture.js'
 import { expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   LogApplicationSession, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, notaryPolicy, reconcilePeerSessions,
 } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const SLACK = 1_000
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
@@ -48,7 +48,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
   })
   await admitPrincipal(host, genesis.logId, { admitter: people[0], principalHex: people[1].id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: people[0], host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: people[0], host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
   for (const topic of TOPICS) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)

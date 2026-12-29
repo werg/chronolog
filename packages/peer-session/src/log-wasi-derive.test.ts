@@ -1,6 +1,7 @@
+import { createInProcessSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
@@ -31,7 +32,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
   it('resolves reducer-created inputs, claims the real profile, and folds the same state on a cold claims-only peer', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     try {
       const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
       const descriptor = await putWasiProcV3Descriptor(cas, {
@@ -45,9 +46,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity()
       const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner' })
-      // The sandbox is this thread's own, so the run is made here: it asks for helpers then, and goes on where there are none
-      const helpers = vi.fn(async () => undefined)
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } }, processWorkers: helpers } })
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
       await writer.bootFromHost()
       expect((await writer.bindTopic({ topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       await writer.syncWithHost()
@@ -115,7 +114,6 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       await writer.syncWithHost()
       const expected = await writer.query('process', null)
       expect(expected).toMatchObject({ count: 1, text: 'echo\0hello from inside the reducer', out: { exitCode: 0 } })
-      expect(helpers).toHaveBeenCalled()
 
       const coldCas = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
       const reader = new LogSession({

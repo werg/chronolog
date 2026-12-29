@@ -1,5 +1,4 @@
 import { handIn, give, given, written } from './entries.fixture.js'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { createAuthorityEntry } from './datalog-authority.js'
@@ -11,6 +10,7 @@ import { LogSessionStore } from './log-session-store.js'
 import { epochNo, newestNo } from './log-testing.js'
 import { LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * Writes made offline on one topic, hours apart: only the last is still in time when the device is
@@ -48,7 +48,7 @@ async function page({ quietMs = SLACK, intervalMs = 0, module: source = LIST, se
   })
   await admitPrincipal(host, genesis.logId, { admitter: creator, principalHex: second.id, role: writerAway ? 'writer' : 'admin' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: creator, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: creator, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(source), [], 'public')}`
   for (const topic of ['list', 'other']) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)

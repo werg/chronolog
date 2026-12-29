@@ -4,12 +4,12 @@
  */
 import { bytesToHex } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, deviceSubjectOf, sharedPolicy, type LogPrincipalIdentity, type SettlementPolicy } from './index.js'
 import { votesDomain } from './entry-log.js'
 import type { GivenEntry } from './log-session-types.js'
 import { said, signedVote, votesBy } from './votes.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const SLACK = 1_000, T0 = 1_000_000
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'
@@ -22,7 +22,7 @@ async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: strin
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: a, createdAtMs: T0, finality: policy(service.publicKeyHex) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: a, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: a, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])

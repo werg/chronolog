@@ -1,12 +1,12 @@
 /** What a page with one place asks of it, and how much goes over the wire: no more than before a log could name several. */
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { sharedPolicy } from './log-anchors.js'
 import { createLog, createLogIdentity, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5), LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
@@ -43,7 +43,7 @@ it('opening, writing, letting in, joining and removing', async () => {
     return response
   } })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   setup.setGroupKey(GROUP, KEY)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`

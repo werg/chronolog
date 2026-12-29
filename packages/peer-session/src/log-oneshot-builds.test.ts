@@ -7,19 +7,21 @@
 // signers claimed alike, as for every derivation it trusts them with.) A build the program's
 // package pins (`tool.builds`) is vouched for by the pin: an executing device takes it, fetching it
 // only then; one that verifies builds it again and reports a pin that is not the build.
+import type { ReducerSandbox } from '../../materializer/src/reducer-host.js'
 import { handIn, written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { claimNote } from '@chronolog/derivations'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, putWasiProcV3Descriptor,
-  QuickJsSandbox, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build, wasiProcV3BuildKey,
+  WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build, wasiProcV3BuildKey,
 } from '@chronolog/materializer'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it, type TestContext } from 'vitest'
 import type { SessionBranchEngine } from './log-branch.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The C++ program that throws and catches; lowered as `static`. */
 const program = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/cxx-exceptions/main.wasm', import.meta.url)))
@@ -42,12 +44,12 @@ async function page(context: TestContext, pin?: Uint8Array) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner' }), { logId } = genesis
-  const sandboxes: QuickJsSandbox[] = []
+  const sandboxes: ReducerSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device with its own content store and local store (reopened when `stores` are given). */
   const device = async (identity: ReturnType<typeof createLogIdentity>, derive: Derive,
     stores: { readonly bytes: MemoryBytesStore; readonly content: MemoryBytesStore } = { bytes: new MemoryBytesStore(), content: new MemoryBytesStore() }) => {
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     sandboxes.push(sandbox)
     const cas = new ContentAddressedStore({ store: stores.content })
     const session = await LogSession.open({ logId, genesis, identity, host, store: stores.bytes, modules: { cas, sandbox, derive } })

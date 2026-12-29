@@ -13,11 +13,12 @@
  *    request record keeps the first outcome. `tx.operationId` is the same for every write of one command id, `tx.opId` only for
  *    the same push under the same id, and `ctx.effectId` is the one its entry gives, computed here from the entry's id.
  */
+import { createInProcessSandbox } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { effectId } from '@chronolog/kernel'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
 import type { LogPrincipalIdentity } from '@chronolog/peer-session'
@@ -68,7 +69,7 @@ async function pageLog(roles: readonly Role[]) {
   }
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const session = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-    modules: { cas, sandbox: new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() }) } })
+    modules: { cas, sandbox: createInProcessSandbox({ sqliteDriver: await createSqliteCasDriver() }) } })
   await session.bootFromHost()
   const imports = await seedStandardModules(cas)
   expect((await session.bindTopic({ topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)

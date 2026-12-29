@@ -3,7 +3,6 @@
 import { readFileSync } from 'node:fs'
 import { utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -20,11 +19,12 @@ import { joinCommittee } from './sequence-member.js'
 import { LogApplicationSession } from './log-application.js'
 import { batchConfig, bftPolicy, createLog, createLogIdentity, groupEpoch, LogService, LogSession, putGenesis, reconcilePeerSessions, sequencerPolicy, type LogPrincipalIdentity } from './index.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const TIMES = { windowMs: 1_000, intervalMs: 0 }
 const DOMAIN = '/', TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1', PEOPLE = Array.from({ length: 12 }, (_, i) => `p${i}`)
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
-const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
+const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = createInProcessSandbox()
 afterAll(() => { sandbox.dispose() })
 const amount = (n: number): Uint8Array => { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n), true); return out }
 const balance = async (s: LogSession, name: string): Promise<number> => {
@@ -51,7 +51,7 @@ async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }:
   })
   const app = async (identity: LogPrincipalIdentity, service: LogService = host) => {
     const key = orderingKeyOf(identity), own = identity === owner || members.includes(identity) ? { orderingKey: key, signing: await journalIn(new MemoryBytesStore(), key.publicKeyHex, true, genesis.logId) } : {}
-    const a = await LogApplicationSession.open({ genesis, identity, store: identity === owner ? device : new MemoryBytesStore(), checkpoints: { publishEvery: 0 }, cas, sandbox, host: service, now, ...own })
+    const a = await LogApplicationSession.open({ genesis, identity, store: identity === owner ? device : new MemoryBytesStore(), checkpoints: { publishEvery: 0 }, cas, host: service, now, ...own })
     onTestFinished(() => a.close())
     await a.caughtUp()
     return a

@@ -1,6 +1,5 @@
 import { utf8 } from '@chronolog/canonical'
 import { SET_REDUCER } from '@chronolog/kernel'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { admitAs, authorityPrincipals, createAuthorityEntry, introducing, signsAs, type AuthorityAssertion } from './datalog-authority.js'
@@ -14,6 +13,7 @@ import { orderingKeyOf } from './ordering-key.fixture.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
 import { admitPrincipal, buildLogGenesis, createLog, createLogIdentity, LogSession, type DomainLogGenesis, type LogPrincipalIdentity, type SetReducerParams } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** Whoever may write may give a new topic a reducer of its own (docs/TOPIC_TREE.md). */
 const counter = (by: number) => utf8(`export default {
@@ -23,7 +23,7 @@ const counter = (by: number) => utf8(`export default {
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, orderingKey: orderingKeyOf(who), host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, orderingKey: orderingKeyOf(who), host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await session.bootFromHost()
   await session.syncWithHost()
   const module = async (by: number) => `cas:sha256-${await cas.put(counter(by), [], 'public')}`
@@ -97,7 +97,7 @@ describe('a writer gives a new topic a reducer of its own', () => {
 
   it('through an application too, at a name that nothing knows yet; a name that is only misspelt stays unknown', async () => {
     const { host, genesis, ada } = await setup(), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const app = await LogApplicationSession.open({ genesis, identity: ada, orderingKey: orderingKeyOf(ada), host, cas, store: new MemoryBytesStore(), sandbox: new QuickJsSandbox() })
+    const app = await LogApplicationSession.open({ genesis, identity: ada, orderingKey: orderingKeyOf(ada), host, cas, store: new MemoryBytesStore() })
     await app.sync()
     const module = `cas:sha256-${await cas.put(counter(2), [], 'public')}`
     const made = await app.setReducer({ topic: 'arena/one', module, then: [{ topic: 'arena/one', command: 'add', input: {} }] })

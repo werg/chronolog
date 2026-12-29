@@ -19,7 +19,6 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '../../packages/canonical/src/index.js'
-import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { wantedNeighbours } from '../../packages/peer-session/src/log-peer-mesh.js'
@@ -29,6 +28,7 @@ import { LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrinc
 import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Meter } from './page-harness.js'
 import { BUDGET } from './budgets.js'
+import { createInProcessSandbox } from '../../packages/materializer/src/reducer-host-local.js'
 
 const SIZES = (process.env.BENCH_LOAD_SIZES ?? '2,6,12').split(',').map(Number)
 const MINUTES = Number(process.env.BENCH_LOAD_MINUTES ?? 15)
@@ -98,7 +98,7 @@ async function scenario(members: number) {
   const identities = Array.from({ length: members }, () => createLogIdentity())
   const genesis = await createLog(service, { creator: identities[0]! })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)

@@ -1,6 +1,5 @@
 /** Two logs on a service, or on two: people come into the one by their seat in the other, and lose there what they lose here (docs/SHOWN.md §1). */
 import { fromSubject, PAGE } from '@chronolog/authority'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
@@ -8,6 +7,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogEntrance } from './log-entrance.js'
 import { createLogIdentity, LogSession } from './log-session.js'
 import { both, closeAll, grant, log, says, service, SLACK, until } from './seats-between-logs.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 afterEach(closeAll)
 
@@ -75,7 +75,7 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
   await says(page.owner, { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' })
   await page.owner.setSource('home', { logId: home.genesis.logId })
   expect(page.owner.sources()).toMatchObject([{ name: 'home', age: 14 * DAY, heardMs: null }])
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: page.genesis.logId, identity: owner, host, genesis: page.genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: page.genesis.logId, identity: owner, host, genesis: page.genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(`export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text] } } }`), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)

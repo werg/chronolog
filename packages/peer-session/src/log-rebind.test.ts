@@ -1,5 +1,4 @@
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { builtAgain, OWN_BUILD } from '../../materializer/src/quickjs-builds.fixture.js'
@@ -11,10 +10,11 @@ import { sequencerPolicy } from './settled-sequence.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, now?: () => number) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, orderingKey: orderingKeyOf(who), host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, ...(now !== undefined ? { now } : {}) })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, orderingKey: orderingKeyOf(who), host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, ...(now !== undefined ? { now } : {}) })
   await session.bootFromHost()
   await session.syncWithHost()
   return { session, cas }
@@ -254,7 +254,7 @@ describe('bind on a bound topic', () => {
     const pulls = vi.spyOn(host, 'pullAfter')
     const content = vi.spyOn(host, 'getContent')
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const reader = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const reader = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await reader.bootFromHost()
     expect(stateRootOf(reader.getEngine())).toBe(stateRootOf(a.session.getEngine()))
     // Both came with the answer to `boot`

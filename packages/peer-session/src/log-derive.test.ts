@@ -1,7 +1,8 @@
+import { createInProcessSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
 import {
-  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor, QuickJsSandbox,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor,
   type ReducerInvocationInput, type ReducerSandbox,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
@@ -36,7 +37,7 @@ export default {
 `
 
 /** A sandbox that counts the derivation runs (`derive`) made through it. */
-function counting(sandbox: QuickJsSandbox): { readonly sandbox: ReducerSandbox; readonly counter: { runs: number } } {
+function counting(sandbox: ReducerSandbox): { readonly sandbox: ReducerSandbox; readonly counter: { runs: number } } {
   const counter = { runs: 0 }
   const proxy = new Proxy(sandbox, {
     get(target, key) {
@@ -52,7 +53,7 @@ describe('chronolog:derive in a log session', () => {
   it('an attester publishes what it ran for others, so a claims-only replica waits for it and then goes on', async context => {
     context.onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
     const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
-    const quickjs = new QuickJsSandbox()
+    const quickjs = createInProcessSandbox()
     try {
       const pkg = async (name: string, source: string, builtins: readonly ChronologBuiltinName[]) =>
         (await putPackageDag(cas, { name, version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins }, 'public')).ref

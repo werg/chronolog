@@ -16,6 +16,7 @@ import {
   adoptWasiProcessProof, checkProvedPrograms, putWasiProcessProof, runWasiProcessForProof, showWasiProcessRun, verifyWasiProcessProof, wasiProcessOutput, wasiProcessReads,
   type WasiProcessProof, type WasiProcessRun,
 } from './wasi-process-proof.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 /**
  * Differential fixtures shared with `proofs/system` (the reference engine's test of the same name): each case pins the leaves and
@@ -330,7 +331,7 @@ async function certify(st: ScenarioStore, none: Uint8Array, as = (run: WasiProce
 function table(st: ScenarioStore, proofs: readonly WasiProcessProof[], options: Partial<DerivationTableOptions> = {}) {
   const rejected: string[] = []
   const t = new DerivationTable({
-    cas: st.cas, sandbox: { invoke: () => Promise.reject(new Error('no reducer sandbox')) }, allowed: new Set([st.fn]),
+    cas: st.cas, sandbox: jobsOnlySandbox('no reducer sandbox'), allowed: new Set([st.fn]),
     policy: { mode: 'execute' }, proofs: () => proofs, onProofRejected: (_drv, error) => { rejected.push((error as Error).message) },
     ...options,
   })

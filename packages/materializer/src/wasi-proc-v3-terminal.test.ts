@@ -6,6 +6,7 @@ import { DerivationTable } from './derivation-table.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 // A resident process with a terminal writes descriptors 1 and 2 to it, in the order of the writes
 // (CPython's banner, prompts and tracebacks go to stderr). Without one, the streams stay apart.
@@ -122,7 +123,7 @@ async function executions(bytes = PROGRAM) {
   const fn = await putWasiProcV3Descriptor(cas, descriptor, 'public')
   let runs = 0
   const table = () => {
-    const sandbox = { invoke: () => Promise.reject(new Error('unexpected reducer')) }
+    const sandbox = jobsOnlySandbox('unexpected reducer')
     return new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' }, onRun: () => { runs++ } })
   }
   const warm = table()

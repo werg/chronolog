@@ -1,6 +1,5 @@
 import { give } from '../../peer-session/src/entries.fixture.js'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { giveVotes } from '../../peer-session/src/votes.fixture.js'
@@ -8,6 +7,7 @@ import {
   admitAs, buildLogGenesis, createLogIdentity, deviceSubjectOf, LogSession, PAGE, reconcilePeerSessions, sequencerPolicy, stateRootOf,
   type DomainLogGenesis, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 // docs/PARALLEL_FOLDS.md "Final facts": the final fold takes over what the live fold's facts came
 // to. Whatever reached a device, in whatever order, and whatever changed since (an older fact, a
@@ -34,7 +34,7 @@ function mulberry(seed: number) {
   }
 }
 
-const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
+const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = createInProcessSandbox()
 const people = Array.from({ length: 4 }, () => createLogIdentity()) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
 
 const seen = async (s: LogSession) => {

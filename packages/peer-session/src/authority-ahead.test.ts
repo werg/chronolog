@@ -4,8 +4,9 @@
  * domain's facts before that cut by the authority history, never by the base; and no device
  * publishes such a pair, or a state folded without that history.
  */
+import { hostOf } from '../../materializer/src/sandbox.fixture.js'
+import type { ReducerSandbox } from '../../materializer/src/reducer-host.js'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { otherAuthority } from './checkpoint-state-fixture.js'
 import { stateRootOf } from './domain-tree.js'
@@ -16,6 +17,7 @@ import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { handIn } from './entries.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
 const SLACK = 1_000
@@ -29,13 +31,13 @@ async function page() {
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
   for (const topic of ['counter', 'quiet']) expect((await setup.bindTopic({ topic, module, initialState: { n: 0 } })).ok).toBe(true)
   await setup.close()
-  const open = async (identity: LogPrincipalIdentity = createLogIdentity(), checkpoints: Checkpoints = { publishEvery: 0 }, store = new MemoryBytesStore(), on: LogService = host, sandbox?: QuickJsSandbox) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host: on, store, syncIntervalMs: 0, now, checkpoints, ...(sandbox && { sandbox }) })
+  const open = async (identity: LogPrincipalIdentity = createLogIdentity(), checkpoints: Checkpoints = { publishEvery: 0 }, store = new MemoryBytesStore(), on: LogService = host, sandbox?: ReducerSandbox) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host: on, store, syncIntervalMs: 0, now, checkpoints, ...(sandbox && { reducerHost: hostOf(sandbox) }) })
     onTestFinished(() => app.close())
     await app.caughtUp()
     return app
@@ -76,8 +78,8 @@ const bound = <T extends object>(target: T, methods: Partial<T>): T => new Proxy
 /** A sandbox whose calls wait while `hold` has them wait. */
 function slowSandbox() {
   let gate: Promise<void> | null = null, waiting = 0, go = () => {}
-  const quick = new QuickJsSandbox()
-  const sandbox = bound(quick, { invoke: async (...args: Parameters<QuickJsSandbox['invoke']>) => {
+  const quick = createInProcessSandbox()
+  const sandbox = bound(quick, { invoke: async (...args: Parameters<ReducerSandbox['invoke']>) => {
     if (gate !== null) { waiting++; await gate }
     return quick.invoke(...args)
   } })

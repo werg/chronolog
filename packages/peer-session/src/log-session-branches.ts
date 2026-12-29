@@ -93,7 +93,6 @@ export interface LogSessionBranchesAccess {
   trialOf(domain: string, entry: LogEntry): FoldRow
   ensureDerivations(): Promise<void>
   readonly deriveOptions: NonNullable<LogSessionOptions['modules']>['derive']
-  readonly processWorkers: NonNullable<LogSessionOptions['modules']>['processWorkers']
   readonly derivations: DerivationModule | null
   fetchContentInto(cas: ContentAddressedStore, hashes: readonly string[], progress?: {
     readonly onBytes?: (bytes: number) => void
@@ -322,7 +321,6 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
             } : {}),
             sandbox: parent.sandbox, logId: session.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
             ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
-            ...(session.processWorkers === undefined ? {} : { processWorkers: session.processWorkers }),
             // A batch with a signal stops its one-shot runs at the abort, at once on a run lane.
             ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
             abortFor: factId => factId === undefined ? undefined : session.abortable.get(factId),

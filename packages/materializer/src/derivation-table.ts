@@ -10,11 +10,9 @@ import {
   describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
-import type { ProcessWorkers } from './process-workers.js'
-import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult, type FetchMissing } from './derivation-job.js'
-export { runDerivationJob }
+import type { ReducerSandbox } from './reducer-host.js'
+import type { DerivationJob, DerivationJobResult, FetchMissing } from './derivation-job.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
-import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { prefetchStartFiles, prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { BuildsAhead, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
 import type { WasiRunLane } from './wasi-run-lane.js'
@@ -201,22 +199,10 @@ export interface DerivationStep {
 
 export interface DerivationTableOptions {
   readonly cas: ContentAddressedStore
-  /**
-   * Where descriptor hosts and log queries run; with `runJob` (a reducer host's sandbox) WASI runs go
-   * there too, else they run on this thread.
-   */
-  readonly sandbox: {
-    invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult>
-    runJob?(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult>
-    readonly backgroundRuns?: number
-  }
+  /** Where descriptor hosts, log queries and WASI runs go (`ReducerHost.sandbox`). */
+  readonly sandbox: Pick<ReducerSandbox, 'invoke' | 'runJob' | 'backgroundRuns'>
   /** Descriptors (`cas:sha256-`) the binding may ask for. */
   readonly allowed: ReadonlySet<string>
-  /**
-   * Helpers for a WASI run on this thread (a sandbox without `runJob`): they compile the parts of a large program and may take a
-   * run's processes. Asked when such a run starts; none where it gives undefined.
-   */
-  readonly processWorkers?: () => Promise<ProcessWorkers | undefined>
   /**
    * Refuse every request with this code, as an error the guest sees (deterministic): for a binding
    * whose derivations cannot run here on any replica, such as one in a private domain, whose outputs
@@ -1777,33 +1763,22 @@ export class DerivationTable implements DeriveHost {
   #buildAhead(d: WasiProcV3Descriptor, libraries: readonly string[]): void {
     const { sandbox, builds, cas, prefetchRun } = this.#options
     const runs = sandbox.backgroundRuns ?? 0
-    if (builds === undefined || sandbox.runJob === undefined) return
+    if (builds === undefined) return
     for (const file of libraries) {
       this.#ahead.add(`${this.partition}:${d.program}:${file}`, runs, this.#runBuilds(builds), async programBuilds => {
         if (prefetchRun !== undefined) await prefetchRun([parseCasRef(file)])
-        await sandbox.runJob!({ kind: 'side-build', descriptor: d, file, partition: this.partition }, { cas, programBuilds, background: true })
+        await sandbox.runJob({ kind: 'side-build', descriptor: d, file, partition: this.partition }, { cas, programBuilds, background: true })
       })
     }
   }
 
-  /**
-   * A WASI run, where the sandbox's host runs reducer calls (`ReducerSandbox.runJob`: a reducer
-   * worker, so a long run never stalls this thread), else here. `runDerivationJob` runs it either way.
-   */
-  async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
-    const sandbox = this.#options.sandbox
+  /** A WASI run, where the sandbox's host runs it. */
+  #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
     // Builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
       ...(this.#options.builds === undefined ? {} : { programBuilds: this.#ahead.forRun(this.#runBuilds(this.#options.builds)) }),
       ...(this.#options.fetchMissing === undefined ? {} : { fetchMissing: this.#options.fetchMissing }) }
-    if (sandbox.runJob !== undefined) return sandbox.runJob(job, env)
-    const processWorkers = job.kind === 'wasi-proc-v3' ? await this.#options.processWorkers?.() : undefined
-    return runDerivationJob(job, {
-      ...env,
-      ...(processWorkers === undefined ? {} : { processWorkers }),
-      // A lazy resume brings the pages it misses without ending the run (public checkpoints only)
-      ...(this.partition === 'public' && this.#options.fetchClaimNodes !== undefined ? { fetchNodes: this.#options.fetchClaimNodes } : {}),
-    })
+    return this.#options.sandbox.runJob(job, env)
   }
 
   /**

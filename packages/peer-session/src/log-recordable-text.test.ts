@@ -2,12 +2,12 @@
 // emoji) as U+FFFD, in state, results and keys alike, and every other character as it is, U+FEFF at the
 // start too. So its domain folds on, has checkpoints, and a new device starts from them.
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { expect, it, onTestFinished } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const HALF = 0xd83d, OTHER_HALF = 0xde00, BOM = 0xfeff
 /** Texts by their code units (the reducer makes them: a signed input could not carry them), and what is recorded. */
@@ -45,7 +45,7 @@ async function setup() {
     finality: { signers: { roles: ['owner', 'admin'] }, quietMs: 1_000, intervalMs: 0 },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const sandbox = new QuickJsSandbox()
+  const sandbox = createInProcessSandbox()
   onTestFinished(() => { sandbox.dispose() })
   const first = new LogSession({ logId: genesis.logId, identity, host: service, genesis, modules: { cas, sandbox }, now })
   await first.bootFromHost()

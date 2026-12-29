@@ -1,3 +1,5 @@
+import type { ReducerSandbox } from './reducer-host.js'
+import { createInProcessSandbox } from './reducer-host-local.js'
 import { describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -7,7 +9,7 @@ import { DerivationTable, type DerivationClaim, type DerivePolicy } from './deri
 import { MissingDependencyError } from './sandbox-errors.js'
 import { refOf, SAYS_OTHERWISE } from './quickjs-builds.fixture.js'
 import { HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor } from './host-descriptor.js'
-import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
+import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { buildInvocationWasiProcWasm } from './wasi-process-test-fixture.js'
 
@@ -45,10 +47,11 @@ async function setup() {
 type Env = Awaited<ReturnType<typeof setup>>
 
 /** A sandbox that counts runs (`derive`) and validity checks (`query`) made through it. */
-function counting(sandbox: QuickJsSandbox) {
+function counting(sandbox: ReducerSandbox) {
   const counts = { runs: 0, checks: 0 }
   return {
     counts,
+    runJob: sandbox.runJob.bind(sandbox),
     invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
       if (input.method === 'derive') counts.runs++
       if (input.method === 'query') counts.checks++
@@ -57,7 +60,7 @@ function counting(sandbox: QuickJsSandbox) {
   }
 }
 
-function table(env: Env, sandbox: QuickJsSandbox, policy: DerivePolicy, claims: DerivationClaim[] = [], allowed = [env.fn]) {
+function table(env: Env, sandbox: ReducerSandbox, policy: DerivePolicy, claims: DerivationClaim[] = [], allowed = [env.fn]) {
   const s = counting(sandbox)
   const t = new DerivationTable({ cas: env.cas, sandbox: s, allowed: new Set(allowed), policy, claims: () => claims })
   return { t, counts: s.counts }
@@ -102,7 +105,7 @@ const BOB = '2'.repeat(64)
 
 describe('chronolog:derive', () => {
   it('runs a device host under the interpreter its descriptor names, whichever the device was built with and the asking reducer runs under', async () => {
-    const env = await setup(), sandbox = new QuickJsSandbox(), says = `cas:sha256-${await env.cas.put(utf8(`export default { derive() { try { return { output: String(1n / 0n), reads: {} } } catch (e) { return { output: e.message, reads: {} } } }, query() { return true } }`), [], 'public')}`
+    const env = await setup(), sandbox = createInProcessSandbox(), says = `cas:sha256-${await env.cas.put(utf8(`export default { derive() { try { return { output: String(1n / 0n), reads: {} } } catch (e) { return { output: e.message, reads: {} } } }, query() { return true } }`), [], 'public')}`
     const descriptor = async (host: { readonly interpreter?: string }) => putHostDescriptor(env.cas, { format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE, host: { module: says, imports: {}, ...host }, maxFuel: 1_000_000 })
     const own = await descriptor({}), other = await descriptor({ interpreter: refOf(SAYS_OTHERWISE) })
     // Another run by its name: what one gave is never taken for the other
@@ -119,7 +122,7 @@ describe('chronolog:derive', () => {
 
   it('hashes what a call asks for once, however often its keys are needed, and by content', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const inputs = { a: 2, pad: 'x'.repeat(20_000) }, req = { fn: env.fn, inputs, context: { b: 40 } }
     const { t, counts } = table(env, sandbox, { mode: 'execute' })
     const hashed = async (work: () => unknown) => {
@@ -149,7 +152,7 @@ describe('chronolog:derive', () => {
 
   it('runs a derivation once, answers it again from the table, and the pending interrupt is uncatchable', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const { t, counts } = table(env, sandbox, { mode: 'execute' })
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42 } })
@@ -168,7 +171,7 @@ describe('chronolog:derive', () => {
 
   it('takes a trusted claim valid for the context, recomputes a stale one, and ignores untrusted or too few signers', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     const honest = await claim(env, { sum: 42 }, { b: 40 }, ALICE)
     const trust = (threshold: number): DerivePolicy => ({ mode: 'trust', trustedSigners: new Set([ALICE, BOB]), threshold })
@@ -209,7 +212,7 @@ describe('chronolog:derive', () => {
 
   it('drops a signer that claims two outputs for one run, and runs a disputed derivation instead of choosing', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     const trust = (threshold: number): DerivePolicy => ({ mode: 'trust', trustedSigners: new Set([ALICE, BOB]), threshold })
     const right = await claim(env, { sum: 42 }, { b: 40 }, ALICE)
@@ -237,7 +240,7 @@ describe('chronolog:derive', () => {
 
   it('charges the guest the same whether a replica trusted a claim or ran it', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     const honest = await claim(env, { sum: 42 }, { b: 40 }, ALICE)
     const executed = await sandbox.invoke(call(env, table(env, sandbox, { mode: 'execute' }).t, { req }))
@@ -249,7 +252,7 @@ describe('chronolog:derive', () => {
 
   it('claims-only: waits for attestation or on a dispute, never runs, and takes a valid eligible claim', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     const policy: DerivePolicy = { mode: 'claims-only', trustedSigners: new Set([ALICE, BOB]), threshold: 1 }
     const waiting = table(env, sandbox, policy)
@@ -273,9 +276,10 @@ describe('chronolog:derive', () => {
 
   it('a failed run is an output only when its code is deterministic; else the fold waits', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     const failing = {
+      runJob: sandbox.runJob.bind(sandbox),
       invoke: (input: ReducerInvocationInput): Promise<ReducerInvocationResult> => input.method === 'derive'
         ? Promise.resolve({ ok: false, code: 'vm:timeout' } as unknown as ReducerInvocationResult)
         : sandbox.invoke(input),
@@ -291,7 +295,7 @@ describe('chronolog:derive', () => {
 
   it('a refusing table (a private domain) refuses every request as an error the guest sees, and runs nothing', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const s = counting(sandbox)
     const t = new DerivationTable({ cas: env.cas, sandbox: s, allowed: new Set([env.fn]), policy: { mode: 'execute' }, refuse: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: not here' })
     expect(value(await sandbox.invoke(call(env, t, { req: { fn: env.fn, inputs: { a: 1 }, context: { b: 2 } }, swallow: true })))).toEqual({ caught: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: not here' })
@@ -301,7 +305,7 @@ describe('chronolog:derive', () => {
 
   it('a missing descriptor is missing content (fetched, then tried again), never an outcome', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const absent = `cas:sha256-${'e'.repeat(64)}`
     const { t } = table(env, sandbox, { mode: 'execute' }, [], [absent])
     const err = await sandbox.invoke(call(env, t, { req: { fn: absent, inputs: {}, context: null } })).then(() => null, (e: unknown) => e)
@@ -311,7 +315,7 @@ describe('chronolog:derive', () => {
 
   it('verifyClaimed runs what was taken from claims: a match becomes executed, a contradiction is replaced and reported', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     const lie = await claim(env, { sum: 1000 }, { b: 40 }, ALICE)
     const overturns: unknown[] = []
@@ -337,7 +341,7 @@ describe('chronolog:derive', () => {
 
   it('refuses a descriptor the binding was not granted, as an error the guest sees', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const { t, counts } = table(env, sandbox, { mode: 'execute' }, [], [])
     expect(value(await sandbox.invoke(call(env, t, { req: { fn: env.fn, inputs: {}, context: null }, swallow: true })))).toEqual({ caught: 'DERIVE_FN_NOT_GRANTED' })
     expect(counts.runs).toBe(0)
@@ -346,7 +350,7 @@ describe('chronolog:derive', () => {
 
   it('refuses content that is no descriptor in any version, as an error the guest sees', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     for (const content of ['no JSON', 'null', '[{"profile":"machine-v1"}]']) {
       const fn = `cas:sha256-${await env.cas.put(utf8(content), [], 'public')}`
       const { t, counts } = table(env, sandbox, { mode: 'execute' }, [], [fn])
@@ -366,7 +370,7 @@ describe('chronolog:derive', () => {
 
   it('stops at a descriptor a later version may know, whatever the guest catches', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const known = JSON.parse(new TextDecoder().decode((await env.cas.get(env.fn.slice('cas:sha256-'.length), 'public'))!.bytes)) as Record<string, JsonValue>
     for (const later of [{}, { ...known, profile: 'machine-v9' }, { ...known, aLaterField: true }, { ...known, maxFuel: 'unlimited' }]) {
       const fn = await put(env, later)
@@ -378,7 +382,7 @@ describe('chronolog:derive', () => {
 
   it('is only granted by the invocation', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const { derive: _drop, ...without } = call(env, table(env, sandbox, { mode: 'execute' }).t, { req: { fn: env.fn, inputs: {}, context: null } })
     const r = await sandbox.invoke(without)
     expect(r.ok).toBe(false)
@@ -425,7 +429,7 @@ describe('chronolog:derive reading the log', () => {
     const program = `cas:sha256-${await env.cas.put(buildInvocationWasiProcWasm(), [], 'public')}`
     const wasi = await putWasiProcV3Descriptor(env.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
       profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000 })
-    const sandbox = new QuickJsSandbox(), facts: string[] = []
+    const sandbox = createInProcessSandbox(), facts: string[] = []
     const t = new DerivationTable({ cas: env.cas, sandbox, allowed: new Set([wasi]), policy: { mode: 'execute' }, onUse: (_answer, id) => { if (id !== undefined) facts.push(id) } })
     const req = { fn: wasi, context: null, inputs: { args: ['tick'], intentId: 'wasi', timeMs: 1 } }
     try {
@@ -446,24 +450,24 @@ describe('chronolog:derive reading the log', () => {
 
   it('answers with a read set of a thousand files, and still refuses an output over its limit', async () => {
     const env = await setup()
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     // Under 64 KiB as it is stored, and more than that with each file's hash and size
     const entries = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`/src/file-${i}`, { kind: 'file' as const, contentRef: `cas:sha256-${ALICE}`, size: i }]))
     const reads = { entries, pure: false }
     const req = { fn: env.fn, inputs: null, context: null, reads: true }
-    const answering = (output: JsonValue) => sandbox.invoke(call(env, { answer: () => ({ output, reads }) } as unknown as DerivationTable, { req }))
+    const answering = (output: JsonValue) => sandbox.invoke(call(env, { resolve: () => Promise.resolve(), answer: () => ({ output, reads }) } as unknown as DerivationTable, { req }))
     try {
       const { output, reads: got } = value(await answering({ stdout: 'x'.repeat(60_000) })).out as { output: { stdout: string }; reads: typeof reads }
       expect(output.stdout.length).toBe(60_000)
       expect(got).toEqual(reads)
-      const plain = await sandbox.invoke(call(env, { answer: () => ({ output: 'x'.repeat(70_000) }) } as unknown as DerivationTable, { req: { ...req, reads: false } }))
+      const plain = await sandbox.invoke(call(env, { resolve: () => Promise.resolve(), answer: () => ({ output: 'x'.repeat(70_000) }) } as unknown as DerivationTable, { req: { ...req, reads: false } }))
       expect(plain).toMatchObject({ ok: false, detail: expect.stringContaining('JSON payload is too large') as string })
     } finally { sandbox.dispose() }
   })
 
   it('checks a changed query program even when the topics object is unchanged', async () => {
     const { env, at } = await logSetup(true)
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const { t } = table(env, sandbox, { mode: 'execute' })
     const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
     const input = at({ prices: { tea: 3, cake: 8 } }, t, req)
@@ -479,13 +483,13 @@ describe('chronolog:derive reading the log', () => {
 
   it('never attaches a delayed validity check to the replacement answer of a concurrent fold', async () => {
     const { env, at } = await logSetup(true)
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     let pause!: () => void, resume!: () => void
     const paused = new Promise<void>(resolve => { pause = resolve })
     const resumed = new Promise<void>(resolve => { resume = resolve })
     const checking = { prices: { tea: 3 } }
     const t = new DerivationTable({ cas: env.cas, allowed: new Set([env.fn]), policy: { mode: 'execute' },
-      sandbox: { async invoke(input) {
+      sandbox: { runJob: (job, env) => sandbox.runJob(job, env), async invoke(input) {
         if (input.method === 'query' && input.topics === checking) { pause(); await resumed }
         return sandbox.invoke(input)
       } } })
@@ -506,7 +510,7 @@ describe('chronolog:derive reading the log', () => {
 
   it('whoever asks while the program runs joins that run, and runs it again only where the log answers differently', async () => {
     const { env, at } = await logSetup(true)
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
     try {
       for (const [tea, runs] of [[3, 1], [4, 2]] as const) {
@@ -514,7 +518,7 @@ describe('chronolog:derive reading the log', () => {
         let begun!: () => void, go!: () => void
         const running = new Promise<void>(resolve => { begun = resolve }), gate = new Promise<void>(resolve => { go = resolve })
         const t = new DerivationTable({ cas: env.cas, allowed: new Set([env.fn]), policy: { mode: 'execute' },
-          sandbox: { async invoke(input) { if (input.method === 'derive') { begun(); await gate } return s.invoke(input) } } })
+          sandbox: { runJob: (job, env) => s.runJob(job, env), async invoke(input) { if (input.method === 'derive') { begun(); await gate } return s.invoke(input) } } })
         const first = at({ prices: { tea: 3 } }, t, req), second = at({ prices: { tea } }, t, req)
         const one = t.resolve(req, first)
         await running
@@ -527,13 +531,13 @@ describe('chronolog:derive reading the log', () => {
   })
 
   it('one that may be stopped joins a run too, and stopping it leaves the run to the others', async () => {
-    const env = await setup(), sandbox = new QuickJsSandbox(), s = counting(sandbox)
+    const env = await setup(), sandbox = createInProcessSandbox(), s = counting(sandbox)
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     let begun!: () => void, go!: () => void
     const running = new Promise<void>(resolve => { begun = resolve }), gate = new Promise<void>(resolve => { go = resolve })
     const stops = new Map([[ALICE, new AbortController()], [BOB, new AbortController()]])
     const t = new DerivationTable({ cas: env.cas, allowed: new Set([env.fn]), policy: { mode: 'execute' }, abortFor: id => id === undefined ? undefined : stops.get(id)?.signal,
-      sandbox: { async invoke(input) { if (input.method === 'derive') { begun(); await gate } return s.invoke(input) } } })
+      sandbox: { runJob: (job, env) => s.runJob(job, env), async invoke(input) { if (input.method === 'derive') { begun(); await gate } return s.invoke(input) } } })
     try {
       const one = t.resolve(req)
       await running
@@ -548,7 +552,7 @@ describe('chronolog:derive reading the log', () => {
 
   it('never runs, or leaves pending, what a claim answers once the topics it read are finished', async () => {
     const { env, at } = await logSetup(true)
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const claims = [await claim(env, { price: 4 }, { prices: [{ q: { key: 'tea' }, answer: 4 }] }, ALICE)]
     const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
     try {
@@ -573,7 +577,7 @@ describe('chronolog:derive reading the log', () => {
 
   it('checks a displaced provisional result against its original log view before finality', async () => {
     const { env, at } = await logSetup(true)
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const claims = [await claim(env, { price: 99 }, { prices: [{ q: { key: 'tea' }, answer: 3 }] }, ALICE)]
     const overturned: string[] = []
     const t = new DerivationTable({ cas: env.cas, sandbox, allowed: new Set([env.fn]),
@@ -595,7 +599,7 @@ describe('chronolog:derive reading the log', () => {
 
   it("a host that queries the log reads the asking reducer's view, and its answer is used only where those queries answer the same", async () => {
     const { env, at } = await logSetup(true)
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const { t, counts } = table(env, sandbox, { mode: 'execute' })
     const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
     expect(value(await sandbox.invoke(at({ prices: { tea: 3, cake: 5 } }, t, req)))).toEqual({ out: { price: 3 } })
@@ -617,7 +621,7 @@ describe('chronolog:derive reading the log', () => {
 
   it('discards views accepted from incomplete claimed reads when verification replaces them', async () => {
     const { env, at } = await logSetup(true)
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     try {
       const claims = [await claim(env, { price: 9 }, { prices: [] }, ALICE)]
       const { t } = table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims)
@@ -635,7 +639,7 @@ describe('chronolog:derive reading the log', () => {
 
   it('a host that does not declare it sees no topics', async () => {
     const { env, at } = await logSetup(false)
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const { t } = table(env, sandbox, { mode: 'execute' })
     expect(value(await sandbox.invoke(at({ prices: { tea: 3 } }, t, { fn: env.fn, inputs: { k: 'tea' }, context: null })))).toEqual({ out: { price: null } })
     sandbox.dispose()

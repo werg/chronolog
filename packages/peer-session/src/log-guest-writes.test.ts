@@ -2,7 +2,7 @@ import type { WholeKey } from './log-keys.js'
 import { handIn, give, given, said, written } from './entries.fixture.js'
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { perfCounters } from '@chronolog/canonical'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
@@ -16,6 +16,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import type { EntryCommand, EntryDraft, EntryStatement, GuestLimits } from '@chronolog/kernel'
 import { claimNote } from '@chronolog/derivations'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -71,7 +72,7 @@ async function guestbookPage() {
     grants: [],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(GUESTBOOK), [], 'public')}`
   for (const topic of ['book', 'admin']) expect((await setup.bindTopic({ topic, module, initialState: { n: 0 } })).ok).toBe(true)
@@ -114,7 +115,7 @@ describe('guest names', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, grants: [] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NAMEBOOK), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'book', module, initialState: {} })).ok).toBe(true)
@@ -620,7 +621,7 @@ describe('guest limits in the fold', () => {
       grants: [],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, now, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, now, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(SIGNED_BOOK), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'book', module, initialState: [] })).ok).toBe(true)
@@ -1172,7 +1173,7 @@ it('each domain counts its own guests, and one that is behind holds back no othe
     settings: { note: { order: notaryPolicy(notary.publicKeyHex, policy) } },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, now, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, now, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(SIGNED_BOOK), [], 'public')}`
   for (const topic of ['book', 'note']) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)

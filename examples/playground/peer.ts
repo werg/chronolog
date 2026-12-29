@@ -10,7 +10,7 @@ import {
   admitAs,
   type DomainLogGenesis,
 } from '@chronolog/peer-session'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/peer-session/kernel'
+import { provideQuickJsWasm, seedStandardModules } from '@chronolog/peer-session/kernel'
 import { reserveSeat } from '../seat-log.ts'
 import { admissionQuery, initializePolicy, reservationView, start, type PolicyName, type ReservationRequest } from './policies.ts'
 
@@ -43,6 +43,7 @@ let clock = 1_000
 const now = () => clock
 const host = new LogService({ now })
 const wasmModule = await WebAssembly.compile(await (await fetch('quickjs.wasm')).arrayBuffer())
+provideQuickJsWasm(async () => wasmModule)
 const builtins = createBuiltinRuntime({ providers: [sqliteProvider({ url: 'sqlite-cas.wasm' })] })
 const sessions: Partial<Record<PolicyName, LogApplicationSession>> = {}
 const views: Partial<Record<PolicyName, ReservationLiveView>> = {}
@@ -72,14 +73,12 @@ async function ingest(app: LogApplicationSession, domain: string, { entries, key
 }
 
 async function open(genesis: DomainLogGenesis, policy: PolicyName, authority?: PeerFacts): Promise<LogApplicationSession> {
-  const sandbox = new QuickJsSandbox({ wasmModule, builtins })
   const app = await LogApplicationSession.open({
     identity,
     genesis,
     host,
     now,
     store: new MemoryBytesStore(),
-    sandbox,
     builtins,
     syncIntervalMs: 0,
   })

@@ -5,7 +5,6 @@ import { amount as whereAmount, bytesToHex, encodeCanonicalCbor, hexToBytes, KEY
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { judgeMessage } from '../../materializer/src/batch-messages.js'
 import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set, signed } from '../../materializer/src/batch-program.test-support.js'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, sequencerPolicy, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
 } from '@chronolog/peer-session'
@@ -19,10 +18,11 @@ import { topicPathInTree } from '../../peer-session/src/domain-tree.js'
 import { MAX_WAITING, outerEntry } from '../../peer-session/src/entry-log.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const DOMAIN = '/', AUTHORITY = 'authority', SLACK = 200, TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1'
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
-const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
+const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = createInProcessSandbox()
 afterAll(() => { sandbox.dispose() })
 const owner = createLogIdentity(), writer = createLogIdentity(), reader = createLogIdentity(), other = createLogIdentity()
 

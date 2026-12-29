@@ -1,7 +1,6 @@
 import { give, given } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { perfCounters } from '@chronolog/canonical'
 import {
   LogApplicationSession,
@@ -14,6 +13,7 @@ import {
   createTopicGroup,
 } from './index.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const KV_PROGRAM = `export default {
   reduce(state, tx) {
@@ -42,7 +42,7 @@ async function setupKvLog(topics: readonly string[] = ['wm', 'win/a', 'win/b']) 
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({
     logId: genesis.logId, identity: alice, host, genesis,
-    modules: { cas, sandbox: new QuickJsSandbox() },
+    modules: { cas, sandbox: createInProcessSandbox() },
   })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(KV_PROGRAM), [], 'public')}`

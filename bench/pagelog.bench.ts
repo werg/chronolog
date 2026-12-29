@@ -25,7 +25,7 @@ import { Session } from 'node:inspector/promises'
 import { clearMLDSA65Memo, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol/primitives'
 import { generateMlKemKeyPair, mlkemOpenBase, mlkemSealBase } from '@chronolog/crypto'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { seedStandardModules, QuickJsSandbox } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   LOG_STORAGE_SCHEMA_SQL,
@@ -39,6 +39,7 @@ import {
   notaryPolicy,
   openLogServiceHost,
 } from '@chronolog/peer-session/log-service'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 void seedStandardModules
 
@@ -117,7 +118,7 @@ async function pageLog() {
     finality: notaryPolicy((await host.info()).voterId, { quietMs: 120_000, intervalMs: 0 }),
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
   const bound = await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })

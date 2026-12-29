@@ -1,4 +1,6 @@
 export {
+  provideQuickJsWasm,
+  createInProcessSandbox,
   QuickJsSandbox,
   WasmSandbox,
   instrumentWasmModule,

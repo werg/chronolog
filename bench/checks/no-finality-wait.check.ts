@@ -13,7 +13,6 @@
  */
 import { afterAll, describe, expect, it } from 'vitest'
 import { utf8 } from '../../packages/canonical/src/index.js'
-import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
@@ -21,6 +20,7 @@ import { committeePolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
 import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { meteredHost, meteredRtcNetwork, newMeter, pushHub, resetMeter, type Meter } from './page-harness.js'
+import { createInProcessSandbox } from '../../packages/materializer/src/reducer-host-local.js'
 
 const SECRET = 'c3'.repeat(32)
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
@@ -69,7 +69,7 @@ describe('no normal flow waits for finality', () => {
       initialGroups: [groupEpoch(SECRET, secretKey)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     setup.setGroupKey(SECRET, secretKey)
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`

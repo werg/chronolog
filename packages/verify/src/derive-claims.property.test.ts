@@ -23,6 +23,7 @@ function fakeSandbox() {
   const counts = { runs: 0 }
   return {
     counts,
+    runJob: () => Promise.reject(new Error('no derivation run is expected')),
     invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
       const p = input.payload as { inputs: { a: number }; context: { b: number }; reads?: { b: number } }
       if (input.method === 'derive') {

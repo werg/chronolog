@@ -1,10 +1,10 @@
 /** Asking a log's voters to decide an entry that somebody waits for (docs/FINALITY.md "Asking for it"): what it brings, who may, and what it costs at most. */
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { utf8 } from '@chronolog/canonical'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { decodePeerFactMessage, encodePeerFactMessage } from './log-peer-facts.js'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, notaryPolicy, signHostRequest, type LogPrincipalIdentity } from './index.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const QUIET = 500, INTERVAL = 10_000
 
@@ -16,7 +16,7 @@ async function page(grants?: [], device = false) {
     creator: owner, createdAtMs: clock.t, ...(grants === undefined ? {} : { grants }), finality: notaryPolicy(device ? owner.id : service.info().voterId, { quietMs: QUIET, intervalMs: INTERVAL }),
   })
   for (const [who, role] of [[one, 'writer'], [two, 'writer'], [reader, 'reader']] as const) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: who.publicKeyHex, role })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(utf8('export default { reduce(s) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'), [], 'public')
   await setup.publishContent([root])

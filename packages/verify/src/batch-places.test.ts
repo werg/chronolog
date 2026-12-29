@@ -1,7 +1,6 @@
 // docs/FINALITY.md, "Histories by topic", with a batch program: four voters settle the topics that the program names, in the turns it names them.
 import { readFileSync } from 'node:fs'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { admitAs, batchConfig, buildLogGenesis, committeePolicy, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -10,10 +9,11 @@ import { give, held } from '../../peer-session/src/entries.fixture.js'
 import { loadCommitteeEngine } from '../../peer-session/src/native.js'
 import { steppedClock } from '../../peer-session/src/stepped-clock.fixture.js'
 import { giveVotes } from '../../peer-session/src/votes.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const DOMAIN = '/', TOPICS = ['t0', 't1', 't2', 't3', 't4', 't5'], START = 1_766_400_000_000, HOUR = 3_600_000
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
-const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
+const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = createInProcessSandbox()
 afterAll(() => { sandbox.dispose() })
 const PEOPLE = ['ada', 'ben', 'cleo', 'dora', 'emil', 'fay', 'gus', 'hal']
 const amount = (n: number): Uint8Array => { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n), true); return out }

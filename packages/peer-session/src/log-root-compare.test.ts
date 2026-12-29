@@ -2,7 +2,6 @@
 // is said loudly (`status.wrongRoots`), on a page with one signer as with several, and a true one never is.
 import { bytesToHex } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { handedOver, saidBy } from './checkpoint-state-fixture.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -12,6 +11,7 @@ import { admitPrincipal, createLog, createLogIdentity, LogSession, type LogPrinc
 import { LogService } from './log-service-runtime.js'
 import { SLACK, TALLY, tallyPage } from './tally-page.fixture.js'
 import { votesBy } from './votes.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const FALSE = new Uint8Array(32).fill(7)
 const compared = (session: LogSession) => vi.waitFor(() => { expect(session.rootsCompared).toBeGreaterThan(0) }, { timeout: 10_000 })
@@ -86,7 +86,7 @@ it('a voter that checks the state it started from signs nothing for that: its vo
   expect(await a.publishCheckpoint('/')).toHaveLength(1)
   const made = (await a.session.exportCheckpoint('/'))!, checkpoint = await saidBy(ada, made.base)
   // Ben's key hasn't voted yet, and a vote of it is due: whichever session of it votes begins its chain
-  const b = await LogSession.open({ logId: genesis.logId, genesis, identity: ben, host, now, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
+  const b = await LogSession.open({ logId: genesis.logId, genesis, identity: ben, host, now, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: createInProcessSandbox() } })
   onTestFinished(() => b.close())
   await b.bootFromHost({ beforeCatchUp: async () => { expect(await b.installCheckpoints([handedOver(b, checkpoint, made)])).toEqual({ installed: ['/'], refused: [] }) } })
   const bens = async () => { await a.sync(); return [AUTHORITY_DOMAIN, '/'].flatMap(d => votesBy(a.session, d, ben.publicKeyHex)).length }

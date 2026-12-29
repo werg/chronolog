@@ -13,6 +13,7 @@ import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 // A device keeps its own fold of each domain across reopen (log-session-fold-snapshot.ts): a reopen
 // folds only the facts after it, and a kept fold that no longer matches what is held is discarded.
@@ -38,7 +39,7 @@ async function page(sibling = false, program = COUNTER) {
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)

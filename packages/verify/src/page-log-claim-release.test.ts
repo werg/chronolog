@@ -1,11 +1,12 @@
 import { expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
-  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, QuickJsSandbox, putHostDescriptor,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor,
 } from '@chronolog/materializer'
 import { createLog, createLogIdentity, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
 import { rowsIn } from '../../peer-session/src/checkpoint-state-fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The settlement window; the test moves the service's clock past it by hand. */
 const SLACK_MS = 1_000
@@ -15,7 +16,7 @@ const SLACK_MS = 1_000
 // second answer, after the table has already corrected the first.
 it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted claim verification before releasing a %s', async gate => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const writer = new QuickJsSandbox(), verifier = new QuickJsSandbox()
+  const writer = createInProcessSandbox(), verifier = createInProcessSandbox()
   try {
     const descriptor = await putHostDescriptor(cas, {
       format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,

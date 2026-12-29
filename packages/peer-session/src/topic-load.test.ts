@@ -2,7 +2,6 @@
 // program first reads one of its topics: the write waits, the rest of the page works, and the
 // device ends in the state every other one has.
 import { TopicPage } from '@chronolog/kernel'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
@@ -12,6 +11,7 @@ import { LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrinc
 import { LogService } from './log-service-runtime.js'
 import { lawId, signLawClaim } from './laws.js'
 import { createSourceReducerHost } from './test-reducer-host.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** Keeps what it is given; a write that names a topic also counts what that topic holds and may query `ctx.lawShown`. */
 const NOTES = `
@@ -47,7 +47,7 @@ async function page(onTestFinished: (done: () => unknown) => void) {
     creator: owner, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NOTES), [], 'public')}`
   for (const topic of ['notes', 'large', 'small']) expect((await setup.bindTopic({ topic, module, initialState: { items: [] } })).ok).toBe(true)

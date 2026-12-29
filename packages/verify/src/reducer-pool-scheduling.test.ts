@@ -235,7 +235,7 @@ describe('one pool: scheduling', () => {
     const sandbox = await opened(host)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const call = (label: string): Promise<unknown> => started(sandbox.invoke({ cas, topics: {}, state: null, perfLabel: label } as never))
-    const job = (): Promise<unknown> => sandbox.runJob!({ kind: 'wasi-proc-v3', descriptor: {}, inputs: 5, context: null, partition: 'public' } as never, { cas })
+    const job = (): Promise<unknown> => sandbox.runJob({ kind: 'wasi-proc-v3', descriptor: {}, inputs: 5, context: null, partition: 'public' } as never, { cas })
     const jobsRun = (): number[] => workers.map(w => w.started.filter(s => s === 'job:wasi-proc-v3').length)
     const calls = [call('hold')]
     await until(() => workers[0]!.heldInvokes.length === 1)
@@ -261,6 +261,24 @@ describe('one pool: scheduling', () => {
     expect(jobsRun()).toEqual([0, 3, 0])
     workers[2]!.answerHeld()
     await Promise.all(calls)
+  })
+
+  it('opens every sandbox with the time limits the host was made with, unless its caller sets its own', async () => {
+    const opened_: unknown[] = []
+    const worker = new ScriptedWorker(false)
+    const host = createWorkerReducerHost({
+      engine: { watchdogMs: 1234, unmeteredWatchdogMs: 5678 },
+      spawn: () => ({ ...worker.endpoint, postMessage: message => { if ((message as ToWorker).t === 'open') opened_.push((message as Extract<ToWorker, { t: 'open' }>).options); worker.endpoint.postMessage(message) } }),
+    })
+    hosts.push(host)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    for (const options of [{}, { watchdogMs: 9 }]) {
+      const sandbox = host.sandbox(options)
+      sandboxes.push(sandbox)
+      for (let i = 0; i < 20 && !host.workersReady; i++) await tick()
+      await sandbox.invoke({ cas, topics: {}, state: null, perfLabel: 'x' } as never)
+    }
+    expect(opened_).toMatchObject([{ watchdogMs: 1234, unmeteredWatchdogMs: 5678 }, { watchdogMs: 9, unmeteredWatchdogMs: 5678 }])
   })
 
   it('gives a reducer call to a free worker that has run its program', async () => {
@@ -366,11 +384,11 @@ describe('one pool: scheduling', () => {
     await tick()
     // An input the run refuses at once: in process it answers without a descriptor or a program
     const job = { kind: 'wasi-proc-v3', descriptor: {}, inputs: 5, context: null, partition: 'public' } as never
-    const waitedOn = await settles(sandbox.runJob!(job, { cas, priority: 'own', nested: true }))
+    const waitedOn = await settles(sandbox.runJob(job, { cas, priority: 'own', nested: true }))
     expect(waitedOn).toMatchObject({ output: { rejected: 'wasi:invalid_input' } })
     expect(host.poolStats()).toMatchObject({ nestedInProcess: 1, inProcessCalls: 1, waited: 0, byPriority: { own: 1 } })
     // Nobody waits on this one: long work, behind the long call
-    const background = started(sandbox.runJob!(job, { cas }))
+    const background = started(sandbox.runJob(job, { cas }))
     await tick()
     expect(host.poolStats()).toMatchObject({ waited: 1, byPriority: { own: 1 } })
     workers[0]!.release()
@@ -406,7 +424,7 @@ describe('one pool: scheduling', () => {
     const sandbox = await opened(host)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     // The one worker runs a job; the own call starts a second worker and queues for it
-    void sandbox.runJob!({ kind: 'wasi-proc-v3', descriptor: {}, inputs: 'hold', context: null, partition: 'public' } as never, { cas }).catch(() => undefined)
+    void sandbox.runJob({ kind: 'wasi-proc-v3', descriptor: {}, inputs: 'hold', context: null, partition: 'public' } as never, { cas }).catch(() => undefined)
     await tick()
     expect(workers[0]!.started).toEqual(['job:wasi-proc-v3'])
     const own = started(host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' }))

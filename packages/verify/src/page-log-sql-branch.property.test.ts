@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -47,7 +48,7 @@ async function sqlLog() {
   })
   const store = new MemoryBytesStore()
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-    modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
+    modules: { cas: new ContentAddressedStore({ store }), sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const imports = await seedStandardModules(new ContentAddressedStore({ store }))
   expect((await setup.bindTopic({ topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)

@@ -1,6 +1,5 @@
 // Laws of programs (docs/AUTHORITY_MODEL.md#laws-and-letting-in): their form, proofs checked by the law's own checker, claims of enrolled checkers, lemmas, convictions, and what a topic may be bound to.
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -21,9 +20,10 @@ import {
   type Law,
 } from './index.js'
 import { putHashChecker } from './law-checker.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const digest = (label: string): string => bytesToHex(sha256Sync(utf8(label)))
-const sandbox = new QuickJsSandbox()
+const sandbox = createInProcessSandbox()
 afterAll(() => { sandbox.dispose() })
 
 describe('laws of programs', () => {

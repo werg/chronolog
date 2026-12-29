@@ -27,10 +27,11 @@ import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@ch
 
 const signed = <B>(host: { readonly address: string }, signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
   signHostRequest({ to: host.address, action, logId, body, issuedAtMs: clock.ms, signer })
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { computeCasHash, ContentAddressedStore, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
 import { decodeAnyEntry, entryId, entryRoot } from '@chronolog/kernel'
 import { epochKeyCommitment } from '@chronolog/crypto'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
 const clock = { ms: 0, now: (): number => clock.ms, set(ms: number): void { clock.ms = ms } }
@@ -614,7 +615,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       identity: alice,
       host,
       genesis,
-      modules: { cas, sandbox: new QuickJsSandbox() },
+      modules: { cas, sandbox: createInProcessSandbox() },
     })
     await session.bootFromHost()
     // Application fold: the standard program's continuous token bucket (capacity = 2, refill = 1 token/sec),

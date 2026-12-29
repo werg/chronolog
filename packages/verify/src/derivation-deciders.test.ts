@@ -9,11 +9,14 @@
  * - A public demo (`writer` on the page to `@anyone`) lets anonymous guests self-attest and lets
  *   claims-only readers converge without executing code.
  */
+import type { ReducerSandbox } from '@chronolog/materializer'
+import { createInProcessSandbox } from '@chronolog/materializer'
+import { hostOf } from '../../materializer/src/sandbox.fixture.js'
 import { handIn, written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it, type TestContext } from 'vitest'
 import { claimNote } from '@chronolog/derivations'
 import {
-  QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcV3Descriptor,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { LogApplicationSession, notaryPolicy, credentialNote } from '@chronolog/peer-session'
@@ -95,14 +98,14 @@ async function openClaimsReader(
   context: TestContext,
   fixture: Awaited<ReturnType<typeof setup>>,
   store: MemoryBytesStore = new MemoryBytesStore(),
-  sandbox?: QuickJsSandbox,
+  sandbox?: ReducerSandbox,
 ) {
   const reader = await LogApplicationSession.open({
     genesis: fixture.genesis,
     identity: createLogIdentity(),
     host: fixture.host,
     store,
-    ...(sandbox === undefined ? {} : { sandbox }),
+    ...(sandbox === undefined ? {} : { reducerHost: hostOf(sandbox) }),
     syncIntervalMs: 0,
     prefetch: false,
     derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
@@ -226,10 +229,9 @@ describe('who decides derivations (the decide capability), end to end', () => {
     expect(await (await botApp.submit({ updates })).finalized()).toMatchObject({ outcome: 'accepted' })
     await botApp.session.publishAttestations()
     await botApp.sync()
-    // Warm on both reducer paths: the pooled host's derive read resolves before it answers; a bare
-    // sandbox asks the table's answer first, so its own quorum check is all that refuses a stale claim
+    // Warm through the default host and through one in-process sandbox
     const warm = await openClaimsReader(context, fixture)
-    const warmInProcess = await openClaimsReader(context, fixture, new MemoryBytesStore(), new QuickJsSandbox())
+    const warmInProcess = await openClaimsReader(context, fixture, new MemoryBytesStore(), createInProcessSandbox())
     const settled = { count: 1, text: 'echo\0repeatable' }
     for (const app of [warm, warmInProcess]) expect(await app.query('process', null)).toEqual(settled)
     // The owner decides too, and may ban. It claims nothing so soon after a run, and at its close only what nobody claimed: no current decider claims this

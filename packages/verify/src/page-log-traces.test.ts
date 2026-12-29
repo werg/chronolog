@@ -18,7 +18,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import type { DomainProgram } from '@chronolog/kernel'
 import {
-  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, QuickJsSandbox, putHostDescriptor,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
 import { lyingAbout } from '../../peer-session/src/checkpoint-state-fixture.js'
@@ -32,6 +32,7 @@ import { rootSaidBy } from '../../peer-session/src/votes.fixture.js'
 import { runTlaTraceValidation, type TraceRecorder } from './tla.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { newestNo, epochNo, keyNo } from '@chronolog/peer-session/testing'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const spec = (name: string) => readFile(join(REPO_ROOT, `specs/tla/${name}.tla`), 'utf8')
@@ -179,7 +180,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }) })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: { n: ((s && s.n) || 0) + 1 } } }, query(s) { return s } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
@@ -281,7 +282,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
   it('DerivedCommands: a trusting replica\'s dishonest derivation claim is overturned by re-execution before release; an executing replica never takes it', async () => {
     const SLACK_MS = 1_000
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const writerBox = new QuickJsSandbox(), trusterBox = new QuickJsSandbox(), paranoidBox = new QuickJsSandbox()
+    const writerBox = createInProcessSandbox(), trusterBox = createInProcessSandbox(), paranoidBox = createInProcessSandbox()
     closes.push(() => { writerBox.dispose(); trusterBox.dispose(); paranoidBox.dispose() })
     const descriptor = await putHostDescriptor(cas, {
       format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,

@@ -1,4 +1,5 @@
-import { QuickJsSandbox, type ReducerInvocationInput, type ReducerSandbox } from '@chronolog/materializer'
+import { hostOf } from '../../materializer/src/sandbox.fixture.js'
+import type { ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
@@ -7,6 +8,7 @@ import { LogSession, admitPrincipal, createLog, createLogIdentity, type LogServi
 import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 import { publicNames } from './public-name.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -39,7 +41,7 @@ async function page() {
     creator: owner,
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(READER), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'doc', module, initialState: null })).ok).toBe(true)
@@ -174,11 +176,12 @@ describe('a fold interrupted by a fault of this device', () => {
     const root = stateRootOf(writer.session.getEngine())
 
     // A sandbox whose runtime runs out of host memory on the second write
-    let real = new QuickJsSandbox()
+    let real = createInProcessSandbox()
     let failing = true
     const sandbox: ReducerSandbox = {
       get sqliteBuiltinId() { return real.sqliteBuiltinId },
       get disposed() { return real.disposed },
+      runJob: (job, env) => real.runJob(job, env),
       async invoke(input: ReducerInvocationInput) {
         if (failing && (input.payload as { crash?: boolean } | null)?.crash === true) throw new RangeError('WebAssembly.Memory(): could not allocate memory')
         return real.invoke(input)
@@ -187,7 +190,7 @@ describe('a fold interrupted by a fault of this device', () => {
     }
     const store = new MemoryBytesStore()
     const identity = createLogIdentity()
-    const reader = await LogApplicationSession.open({ genesis, identity, host, store, sandbox, syncIntervalMs: 0 })
+    const reader = await LogApplicationSession.open({ genesis, identity, host, store, reducerHost: hostOf(sandbox), syncIntervalMs: 0 })
     await reader.sync()
     expect(reader.session.getEngine().getOutcome(ops[0]!.id, 0)?.status).toBe('accepted')
     expect(reader.session.getEngine().getOutcome(ops[1]!.id, 0)).toBeUndefined()
@@ -204,9 +207,9 @@ describe('a fold interrupted by a fault of this device', () => {
     await reopened.close()
 
     // It need not be reopened, nor sync: the fold tries again by itself. The reader closed its sandbox with it
-    real = new QuickJsSandbox()
+    real = createInProcessSandbox()
     failing = true
-    const staying = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), sandbox, syncIntervalMs: 0 })
+    const staying = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), reducerHost: hostOf(sandbox), syncIntervalMs: 0 })
     await staying.sync()
     expect(staying.status.interruptedFolds).toMatchObject([{ reason: 'host-fault', factId: ops[1]!.id }])
     failing = false
@@ -223,10 +226,11 @@ describe('a fold interrupted by a fault of this device', () => {
     const identity = createLogIdentity()
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
     // A device whose runtime runs out of memory on this command for good
-    const real = new QuickJsSandbox()
+    const real = createInProcessSandbox()
     const sandbox: ReducerSandbox = {
       get sqliteBuiltinId() { return real.sqliteBuiltinId },
       get disposed() { return real.disposed },
+      runJob: (job, env) => real.runJob(job, env),
       async invoke(input: ReducerInvocationInput) {
         if ((input.payload as { crash?: boolean } | null)?.crash === true) throw new RangeError('WebAssembly.Memory(): could not allocate memory')
         return real.invoke(input)
@@ -234,7 +238,7 @@ describe('a fold interrupted by a fault of this device', () => {
       dispose: () => real.dispose(),
     }
     const open = async (options: { readonly checkpoints?: { readonly trust: 'none' } } = {}, store = new MemoryBytesStore()) => {
-      const app = await LogApplicationSession.open({ genesis, identity, host, store, sandbox: { ...sandbox, get disposed() { return false }, get sqliteBuiltinId() { return real.sqliteBuiltinId }, dispose: () => {} }, syncIntervalMs: 0, ...options })
+      const app = await LogApplicationSession.open({ genesis, identity, host, store, reducerHost: hostOf({ ...sandbox, get disposed() { return false }, get sqliteBuiltinId() { return real.sqliteBuiltinId }, dispose: () => {} }), syncIntervalMs: 0, ...options })
       await app.sync()
       return app
     }
@@ -291,11 +295,12 @@ describe('a fold interrupted by a fault of this device', () => {
     await writer.sync()
     await (await writer.write('doc', 'see', { ref: null, crash: true })).finalized()
 
-    const real = new QuickJsSandbox()
+    const real = createInProcessSandbox()
     let failing = true, runs = 0, visible = false
     const sandbox: ReducerSandbox = {
       get sqliteBuiltinId() { return real.sqliteBuiltinId },
       get disposed() { return real.disposed },
+      runJob: (job, env) => real.runJob(job, env),
       async invoke(input: ReducerInvocationInput) {
         if ((input.payload as { crash?: boolean } | null)?.crash === true) {
           runs++
@@ -305,7 +310,7 @@ describe('a fold interrupted by a fault of this device', () => {
       },
       dispose: () => real.dispose(),
     }
-    const page2 = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), sandbox, syncIntervalMs: 0, idlePrefetch: { visible: () => visible } })
+    const page2 = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), reducerHost: hostOf(sandbox), syncIntervalMs: 0, idlePrefetch: { visible: () => visible } })
     await page2.sync()
     expect(runs).toBe(1)
     // Nobody looks: neither time nor a sync runs it again

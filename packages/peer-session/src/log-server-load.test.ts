@@ -13,7 +13,6 @@
  */
 import type { WholeKey } from './log-keys.js'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -24,6 +23,7 @@ import './log-rtc.js'
 import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const SIZES = (process.env.CHRONOLOG_LOAD_SIZES ?? '1,6').split(',').map(Number)
 const MINUTES = Number(process.env.CHRONOLOG_LOAD_MINUTES ?? 10)
@@ -137,7 +137,7 @@ async function scenario(members: number) {
     creator: identities[0]!,
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)

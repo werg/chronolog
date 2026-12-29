@@ -24,7 +24,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol/branch-policy'
 import {
   CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE,
-  putHostDescriptor, QuickJsSandbox, seedStandardModules, type DeriveHost, type DeriveView, type ReducerSandbox,
+  putHostDescriptor, seedStandardModules, type DeriveHost, type DeriveView, type ReducerSandbox,
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
@@ -45,6 +45,7 @@ import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-p
 import { LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
 import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const LOG_ID = 'ab'.repeat(32)
 const hosts: WorkerReducerHost[] = []
@@ -327,7 +328,7 @@ async function foldAlike(s: Setup, c: FoldCase, inProcess: ReducerSandbox, sandb
 describe('page-log programs fold alike in process, on a reducer worker and on a spill worker', () => {
   it('outcome, state and fuel agree for writes, derivations, topics not loaded yet and their refusals', async () => {
     const s = await programSetup()
-    const inProcess = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
+    const inProcess = createInProcessSandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(inProcess)
     // No call counts as long here: with every worker on long work the next runs in process, and on a slow machine each case would be
     const host = await readyWorkerHost(2, 3_600_000)
@@ -381,7 +382,7 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     const host = await readyWorkerHost()
     const onWorker = host.sandbox({})
     sandboxes.push(onWorker)
-    const inProcess = new QuickJsSandbox()
+    const inProcess = createInProcessSandbox()
     sandboxes.push(inProcess)
     const stdinRef = `cas:sha256-${computeCasHash(Uint8Array.of(0xff, 0xfe), [])}`
     const c: FoldCase = { ...CASES['wasi-proc-v3 derivation with an input']!, payload: { which: 1, inputs: { args: ['echo'], stdinRef } } }
@@ -434,7 +435,7 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
       }
       return out
     }
-    const inProcess = new QuickJsSandbox()
+    const inProcess = createInProcessSandbox()
     sandboxes.push(inProcess)
     const reference = await run(inProcess)
     const host = await readyWorkerHost()
@@ -471,7 +472,7 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
     const kv = (await putPackageDag(s.cas, { name: 'test/kv', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': KV }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
     const keep = `export default { reduce(state, tx) { return { ok: true, state: tx.payload }; } };`
     const files = `cas:sha256-${await s.cas.put(utf8(keep), [], 'public')}`
-    const writerSandbox = new QuickJsSandbox()
+    const writerSandbox = createInProcessSandbox()
     sandboxes.push(writerSandbox)
     const writer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas: s.cas, sandbox: writerSandbox, derive: { policy: { mode: 'execute' } } } })
     await writer.bootFromHost()
@@ -587,7 +588,7 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
   async function publications() {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const imports = await seedStandardModules(cas)
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     sandboxes.push(sandbox)
     return async (state: JsonValue, payload: JsonValue, opts: { grants: Record<string, readonly string[]> }) => {
       const res = await sandbox.invoke({
@@ -696,7 +697,7 @@ describe('closed imports: a worker-hosted fold and an in-process fold of the sam
       query(state) { return state; },
     };`), [], 'public')
 
-    const writerSandbox = new QuickJsSandbox()
+    const writerSandbox = createInProcessSandbox()
     sandboxes.push(writerSandbox)
     const writer = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: writerSandbox } })
     await writer.bootFromHost()

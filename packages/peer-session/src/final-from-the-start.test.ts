@@ -1,7 +1,6 @@
 import { give } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { utf8, NO_STEP } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { programsRoot } from './authority-roots.js'
 import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
@@ -12,6 +11,7 @@ import { LogService } from './log-service-runtime.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { bftPolicy, sequenceGenesisHead, sequencerPolicy } from './settled-sequence.js'
 import { giveVotes } from './votes.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * A domain on the `settled-sequence` lane before its first batch (docs/SOVEREIGN_DOMAINS.md §2): the
@@ -33,7 +33,7 @@ async function ordered(committee = false) {
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
   const other = `cas:sha256-${await cas.put(utf8(`${LIST} // 2`), [], 'public')}`
-  const open = (identity = createLogIdentity()) => new LogSession({ logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const open = (identity = createLogIdentity()) => new LogSession({ logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), modules: { cas, sandbox: createInProcessSandbox() }, now })
   const a = open(owner), w = open(writer), q = open(orderer)
   await give(a, AUTHORITY_DOMAIN, facts)
   const gossip = async (...sessions: LogSession[]) => { for (const [i, x] of sessions.entries()) for (const y of sessions.slice(i + 1)) await reconcilePeerSessions(x, y) }
@@ -139,7 +139,7 @@ describe('an ordered domain before its first batch', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: POLICY, settings: { '/': { order: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, TIMING) } } })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
-    const open = () => new LogSession({ logId: genesis.logId, genesis, identity: owner, orderingKey: orderingKeyOf(owner), host, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const open = () => new LogSession({ logId: genesis.logId, genesis, identity: owner, orderingKey: orderingKeyOf(owner), host, modules: { cas, sandbox: createInProcessSandbox() }, now })
     const a = open()
     await a.bootFromHost()
     await a.bindTopic({ topic: 'pay', module, initialState: [] })

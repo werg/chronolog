@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { KEY_SCHEME, authorId, bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { decodeEntry, showPart } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { contentRootOf } from './content-bytes.js'
 import { signHostRequest } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -15,6 +14,7 @@ import { offerSaid, saidBy } from './checkpoint-state-fixture.js'
 import type { LogCheckpoint } from './log-session-types.js'
 import { signVote } from './own-votes.js'
 import { rootNamed, type ShownStep } from './signed-root.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** A page's first answers come with the log's first answer, from whoever publishes its checkpoints. */
 
@@ -41,7 +41,7 @@ async function page({ sealed = false, asked = ASKED }: { readonly sealed?: boole
     ...(sealed ? { initialGroups: [groupEpoch(GROUP, key)] } : {}),
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   expect((await setup.bindTopic({ topic: 'notes', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: null })).ok).toBe(true)
   await setup.close()

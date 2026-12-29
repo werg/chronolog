@@ -5,8 +5,9 @@
 // results by default, a checkpoint does not, and the policy can say otherwise per topic. A public
 // checkpoint carries content by reference, and concurrent reads of one node fetch it once. Every
 // replica, lazy or executing, retained or reopened, ends in the same state.
+import type { ReducerSandbox } from '../../materializer/src/reducer-host.js'
 import { utf8 } from '@chronolog/canonical'
-import { HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, QuickJsSandbox, putHostDescriptor } from '@chronolog/materializer'
+import { HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import type * as ClaimsNeeded from './claims-needed.js'
@@ -15,6 +16,7 @@ import { rowsIn } from './checkpoint-state-fixture.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { sampled } from './log-session-derivations.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const SLACK_MS = 1_000
 
@@ -56,11 +58,11 @@ async function page(context: TestContext, claims = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }) }), { logId } = genesis
-  const sandboxes: QuickJsSandbox[] = [], there = new Set([owner.id])
+  const sandboxes: ReducerSandbox[] = [], there = new Set([owner.id])
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device: its own content store, sandbox (its machine runs counted) and, optionally, local store. */
   const device = async (identity: ReturnType<typeof createLogIdentity>, { waitsMs = 0, ...derive }: Derive, store?: { bytes: BytesStore; cas: ContentAddressedStore }) => {
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     sandboxes.push(sandbox)
     const run = sandbox.invoke.bind(sandbox)
     const runs: string[] = []

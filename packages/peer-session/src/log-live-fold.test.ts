@@ -1,5 +1,4 @@
 import { perfCounters } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
@@ -9,6 +8,7 @@ import { deviceSubjectOf } from './datalog-authority.js'
 import { PAGE } from '@chronolog/authority'
 import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 // The live (provisional) fold goes on from itself (log-session.ts `#appendLive`, `#resumeLive`): a
 // fact after its tip folds onto it, whether this device authored it or it arrived; a fact inside it
@@ -43,7 +43,7 @@ async function page() {
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(LEDGER), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'ledger', module, initialState: { n: 0, h: 0 } })).ok).toBe(true)

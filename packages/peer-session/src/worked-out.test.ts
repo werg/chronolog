@@ -1,4 +1,3 @@
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
@@ -6,6 +5,7 @@ import { notaryPolicy } from './log-anchors.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * The votes decide at once, and the fold works it out later: it may have to fetch content first. Until then nothing
@@ -25,7 +25,7 @@ async function page() {
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const put = async (mark: string) => `cas:sha256-${await cas.put(new TextEncoder().encode(list(mark)), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'list', module: await put(''), initialState: [] })).ok).toBe(true)

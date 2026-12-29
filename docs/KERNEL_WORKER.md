@@ -13,8 +13,13 @@ page Worker the tab owner's pool (`serveTabWorkerOwner`), in Node the pool of
 `createNodeReducerHostAt(...)` when passed as `reducerHost`. Where no worker can run (no `spawn`,
 Cloudflare Workers, a Node process that passed none) the same host runs every call on its
 **in-process endpoint**: the worker protocol served on the calling thread, so messages, host reads,
-proxies and errors take one code path. A caller can pass a bare
-`QuickJsSandbox` as `sandbox` instead.
+proxies and errors take one code path.
+
+That is the only path: a session's sandbox always comes from a host (`ReducerHost.sandbox`), and
+`LogApplicationSession` takes a `reducerHost`, not a sandbox. Code that hands a `LogSession` or a
+`DerivationTable` its modules itself takes one from `createInProcessSandbox()`. `QuickJsSandbox` is
+the engine a host runs, also usable alone to run a program outside a session. A host made with
+`engine` gives every sandbox those time limits.
 
 ## The boundary
 
@@ -208,9 +213,9 @@ in `reducer-worker.ts`):
 `DerivationTable` runs `wasi-proc-v3` and `wasi-process` descriptors itself, not through a reducer
 call. They run as **jobs** (`derivation-job.ts`): `ReducerSandbox.runJob(job, env)` takes a worker
 from the pool as a call does, posts the job (descriptor, inputs, context, partition, `drvHash`,
-the receipt verifier's bytes), and the worker runs `runDerivationJob` on its CAS. A
-sandbox without `runJob` (a bare `QuickJsSandbox`) runs the same function in process, so output,
-reads, fuel and the content written are the same whichever ran it
+the receipt verifier's bytes), and the worker runs `runDerivationJob` on its CAS. The
+in-process endpoint runs the same function on the calling thread, so output, reads, fuel and the
+content written are the same whichever ran it
 (`page-log-host-parity.test.ts`). A long WASI run (a Linux boot) holds one worker; the reduce
 that asked waits on another; writes, ingest and queries take a third
 (`page-log-reducer-pool.test.ts`).
@@ -368,9 +373,6 @@ thread, and everything below waits for it.
 - Node: `createNodeReducerHostAt({ workerUrl })` (`@chronolog/peer-session/native`) runs a
   worker entry that serves `@chronolog/peer-session/reducer-worker` in `worker_threads` (idle
   workers are unref'd).
-- A page log opened with a `sandbox` of the caller's own runs on the owner's thread. Its WASI runs
-  still get up to three process workers of this script from the tab owner, loaded with the first
-  such run: they compile a large program's parts and may take a run's processes.
 - A bundle that serves QuickJS elsewhere than beside the package's code says where with
   `provideQuickJsWasm(load)` (`@chronolog/peer-session/worker`), at the top of its worker script:
   the reducer workers run that script, and without it they look beside the code and fail.

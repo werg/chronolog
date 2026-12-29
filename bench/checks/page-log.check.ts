@@ -21,7 +21,6 @@
  */
 import { perfCounters, utf8 } from '../../packages/canonical/src/index.js'
 import { clearMLDSA65Memo } from '../../packages/protocol/src/primitives.js'
-import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { describe, expect, it } from 'vitest'
 import { notaryPolicy } from '../../packages/peer-session/src/log-anchors.js'
@@ -31,6 +30,7 @@ import { LogSession, admitPrincipal, createLog, createLogIdentity } from '../../
 import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { meteredHost, newMeter, pushHub, meterTotals } from './page-harness.js'
 import { BUDGET } from './budgets.js'
+import { createInProcessSandbox } from '../../packages/materializer/src/reducer-host-local.js'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
 const SIZES = (process.env.BENCH_PAGE_LOG_SIZES ?? '24,48').split(',').map(Number)
@@ -59,7 +59,7 @@ async function makePage(before: number) {
   })
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(COUNTER), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)

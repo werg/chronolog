@@ -1,5 +1,6 @@
 export * from './std-modules.js'
 export * from './quickjs-sandbox.js'
+export { provideQuickJsWasm } from './quickjs-source.js'
 export { programOf, programStart, type ProgramStart } from './program-start.js'
 export * from './builtin-runtime.js'
 export {

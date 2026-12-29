@@ -1,10 +1,10 @@
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi } from 'vitest'
 import * as checkpointInstaller from './log-session-checkpoints.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogSession, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * How much history a log's service keeps (`history_retention`): by default it drops the bodies of
@@ -28,7 +28,7 @@ async function counterPage(clock: { ms: number }) {
     finality: { signers: { roles: ['owner', 'admin'] }, quietMs: SLACK, intervalMs: 0 },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.ms })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now: () => clock.ms })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'count', module, initialState: { n: 0 } })).ok).toBe(true)

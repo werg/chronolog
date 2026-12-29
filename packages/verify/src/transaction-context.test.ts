@@ -1,8 +1,9 @@
+import type { ReducerSandbox } from '../../materializer/src/reducer-host.js'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogService, LogSession, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const source = `
 export const gate = {
@@ -24,12 +25,12 @@ export const apply = {
 interface Update { readonly topic: string; readonly input: unknown }
 
 /** A fresh page log whose `gate` and `result` topics run the two exports of `source`. */
-async function openLog(): Promise<{ readonly session: LogSession; readonly sandbox: QuickJsSandbox }> {
+async function openLog(): Promise<{ readonly session: LogSession; readonly sandbox: ReducerSandbox }> {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const sandbox = new QuickJsSandbox()
+  const sandbox = createInProcessSandbox()
   const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
   await session.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`

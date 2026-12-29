@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { BuiltinRuntime, QuickJsSandbox, seedStandardModules, type BuiltinProvider } from '@chronolog/materializer'
+import { BuiltinRuntime, seedStandardModules, type BuiltinProvider } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { createBuiltinRuntime, SQLITE_PROVIDER_ID } from './builtin-providers.js'
@@ -7,6 +7,7 @@ import { LogApplicationSession } from './log-application.js'
 import { LogSession, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -28,7 +29,7 @@ async function page(module: 'chronolog/sql' | 'chronolog/crdt', service?: Constr
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
   const store = new MemoryBytesStore()
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: new ContentAddressedStore({ store }), sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const imports = await seedStandardModules(new ContentAddressedStore({ store }))
   expect((await setup.bindTopic({ topic: 't', module: imports[module]!, ...(module === 'chronolog/crdt' ? { exportName: 'pnCounter' } : {}), imports })).ok).toBe(true)

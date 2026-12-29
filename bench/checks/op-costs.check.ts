@@ -17,7 +17,6 @@
  * `OP_COSTS` JSON line and a Markdown call-site table per operation (`BENCH_TABLES=1`).
  */
 import { perfCounters, utf8 } from '../../packages/canonical/src/index.js'
-import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '../../packages/records/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
 import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
@@ -30,6 +29,7 @@ import { claimsIn } from '../../packages/derivations/src/derivations.js'
 import { page as programPage, writes } from '../../packages/peer-session/src/runs.fixture.js'
 import { SigTrace, siteTable, type SigSummary } from './sig-trace.js'
 import { BUDGET } from './budgets.js'
+import { createInProcessSandbox } from '../../packages/materializer/src/reducer-host-local.js'
 
 const REPS = Number(process.env.BENCH_OP_REPS ?? 4)
 /** The data channel of a link's fact lane (`linkLanes`). */
@@ -84,7 +84,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
     initialGroups: [groupEpoch(SECRET, secretKey)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   setup.setGroupKey(SECRET, secretKey)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`

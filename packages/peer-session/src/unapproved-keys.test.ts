@@ -1,6 +1,5 @@
 import { give, written, sealed } from './entries.fixture.js'
 import { SIGNED_IN } from '@chronolog/authority'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { guestContentStanding, credentialNote } from './datalog-authority.js'
@@ -9,6 +8,7 @@ import { LogApplicationSession } from './log-application.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { createLog, createLogIdentity, LogSession, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** Counts the writes the program takes and names who made the last one. */
 const BOOK = `export default {
@@ -32,7 +32,7 @@ async function page(options: { readonly private?: boolean; readonly grants?: { s
     settings: { '/': { ...(options.private === true ? { readers: { group: GROUP } } : {}) } },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(BOOK), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'book', module, initialState: { n: 0 } })).ok).toBe(true)

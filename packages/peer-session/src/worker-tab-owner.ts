@@ -1,8 +1,6 @@
-import type { ProcessWorkers } from '@chronolog/materializer/process-workers'
 import type { ReducerHost, WorkerReducerHost } from '@chronolog/materializer/reducer-host'
-import { createBrowserReducerHost, isReducerWorkerScope, REDUCER_WORKER_NAME_PREFIX } from './reducer-host-browser.js'
-import { browserReducerEndpoint } from './reducer-endpoints.js'
-import { setDefaultProcessWorkers, setDefaultReducerHost } from './reducer-host-default.js'
+import { createBrowserReducerHost, isReducerWorkerScope } from './reducer-host-browser.js'
+import { setDefaultReducerHost } from './reducer-host-default.js'
 import type { ReducerWorkerScope } from './reducer-worker-serve.js'
 import type { LogApplicationSession, LogChange } from './log-application.js'
 import { serveLogApplication, type LogOwnerAccess, type LogOwnerExtensions } from './log-owner.js'
@@ -50,26 +48,6 @@ function ownerReducerHost(scope: unknown): WorkerReducerHost | undefined {
   try { return createBrowserReducerHost({ url: href, deferStart: true }) } catch { return undefined }
 }
 
-/**
- * Helpers for the runs a page log makes on the owner's own thread (one opened with a sandbox of its own): nested dedicated
- * Workers of this script, which compile a large program's parts and may take a run's processes. Loaded with the first such run.
- */
-function ownerProcessWorkers(scope: unknown): { readonly load: () => Promise<ProcessWorkers | undefined>; close(): Promise<void> } | undefined {
-  const href = (scope as { readonly location?: { readonly href?: unknown } } | null)?.location?.href
-  if (typeof (globalThis as { readonly Worker?: unknown }).Worker !== 'function' || typeof href !== 'string') return undefined
-  let loading: Promise<ProcessWorkers | undefined> | null = null
-  let closed = false
-  return {
-    load: () => closed ? Promise.resolve(undefined) : loading ??= import('./reducer-worker-serve.js').then(
-      m => m.tabProcessWorkers(lane => browserReducerEndpoint(new Worker(href, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}${lane}` }))),
-      // The run goes on without them, and the next asks again
-      () => { loading = null; return undefined }),
-    async close() {
-      closed = true
-      ;(await loading)?.close()
-    },
-  }
-}
 
 /**
  * Worker-scope services started before the session opens (for example a WebRTC opener that
@@ -173,8 +151,6 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
   // Page logs this Worker opens run their reducer calls on its reducer workers by default
   const reducerHost = ownerReducerHost(scope)
   if (reducerHost !== undefined) setDefaultReducerHost(reducerHost)
-  const helpers = ownerProcessWorkers(scope)
-  if (helpers !== undefined) setDefaultProcessWorkers(helpers.load)
 
   // A change this Worker took from the shared store is already visible to siblings; anything
   // else (local writes, network deliveries) is announced.
@@ -303,10 +279,6 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
       if (reducerHost !== undefined) {
         setDefaultReducerHost(null)
         try { await reducerHost.close() } catch { /* ignore */ }
-      }
-      if (helpers !== undefined) {
-        setDefaultProcessWorkers(null)
-        try { await helpers.close() } catch { /* ignore */ }
       }
       owner = undefined; owned = undefined; syncChannel = undefined; appPort = undefined
     })()

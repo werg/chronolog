@@ -4,10 +4,10 @@
  * program cuts in half, its domain folds on, is checkpointed, and a new device starts from there.
  */
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import * as fc from 'fast-check'
 import { expect, it, onTestFinished } from 'vitest'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy, type LogPrincipalIdentity, stateRootOf } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** Writes come as code units: a signed write can't hold half a character itself. */
 const PROGRAM = `const text = units => String.fromCharCode(...units)
@@ -26,7 +26,7 @@ async function log() {
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(service.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])

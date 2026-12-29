@@ -1,10 +1,11 @@
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -24,7 +25,7 @@ async function notesLog(topics: readonly string[] = ['notes']) {
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NOTES), [], 'public')}`
   for (const topic of topics) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
@@ -219,7 +220,7 @@ async function sqlLog() {
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const store = new MemoryBytesStore()
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-    modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
+    modules: { cas: new ContentAddressedStore({ store }), sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const imports = await seedStandardModules(new ContentAddressedStore({ store }))
   expect((await setup.bindTopic({ topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
@@ -350,7 +351,7 @@ describe('what a program can read of another domain', () => {
       settings: { closed: { readers: { group } } },
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), put = async (source: string) => `cas:sha256-${await cas.put(new TextEncoder().encode(source), [], 'public')}`
-    const session = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const session = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     session.setGroupKey(group, key)
     await session.bootFromHost()
     const look = "const look = (ctx, names) => names.map(name => { const read = f => { try { return f() ?? null } catch (e) { return 'refused' } }; return [read(() => ctx.topic(name)), read(() => ctx.query(name, null)), read(() => ctx.topicLastOpId(name))] });"

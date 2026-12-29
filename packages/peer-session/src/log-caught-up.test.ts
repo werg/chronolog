@@ -2,11 +2,13 @@
  * What a device shows once `caughtUp()` or `sync()` returned: everything it held by then, whoever
  * brought it. A link gives it facts while the service is asked, and folding them takes its time.
  */
+import { hostOf } from '../../materializer/src/sandbox.fixture.js'
+import type { ReducerSandbox } from '../../materializer/src/reducer-host.js'
 import { give, held } from './entries.fixture.js'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy, type AuthoredEntry } from './index.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'
 
@@ -16,23 +18,23 @@ async function page(writes: number, options: { readonly step: () => Promise<void
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(service.publicKeyHex) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])
   await setup.bindTopic({ topic: 't', module: `cas:sha256-${root}`, initialState: [] })
   await setup.close()
-  const quick = new QuickJsSandbox(), holding = { on: false }
+  const quick = createInProcessSandbox(), holding = { on: false }
   const sandbox = new Proxy(quick, { get(_, key) {
-    if (key === 'invoke') return async (...args: Parameters<QuickJsSandbox['invoke']>) => {
+    if (key === 'invoke') return async (...args: Parameters<ReducerSandbox['invoke']>) => {
       if (holding.on && args[0].method === 'reduce') await options.step()
       return quick.invoke(...args)
     }
     const value = Reflect.get(quick, key) as unknown
     return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(quick) : value
   } })
-  const open = async (own?: QuickJsSandbox) => {
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 }, ...(own !== undefined ? { sandbox: own } : {}) })
+  const open = async (own?: ReducerSandbox) => {
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 }, ...(own !== undefined ? { reducerHost: hostOf(own) } : {}) })
     onTestFinished(() => app.close())
     await app.caughtUp()
     return app

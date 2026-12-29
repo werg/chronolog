@@ -8,6 +8,7 @@ import { DerivationTable } from './derivation-table.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 // Two starts of a program differ in their time and id. The second takes the first one's answer unless the
 // program looked at what differs. If the runtime looks in its place while it sets a step up, every result stays
@@ -64,7 +65,7 @@ async function session(body: string) {
     return { drive: { treeRoot: casRef(treeRoot) } }
   }
   let ran = 0
-  const table = () => new DerivationTable({ cas, sandbox: { invoke: () => Promise.reject(new Error('unexpected reducer')) }, allowed: new Set([fn]), policy: { mode: 'execute' }, onRun: () => { ran++ } })
+  const table = () => new DerivationTable({ cas, sandbox: jobsOnlySandbox('unexpected reducer'), allowed: new Set([fn]), policy: { mode: 'execute' }, onRun: () => { ran++ } })
   const one = table(), topics = {}
   const ask = async (t: DerivationTable, id: string, timeMs: number, files: Record<string, string>) => {
     const request = { fn, inputs: { intentId: id.repeat(64), timeMs, quantum: { entry: '_start', tty: {} } }, context: drive(files) }

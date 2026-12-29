@@ -1,15 +1,15 @@
 // docs/BATCH_PROGRAMS.md, "Programs below a program", in a log: a second device has nothing but what the entries declare.
 import { readFileSync } from 'node:fs'
 import { hexToBytes, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, expect, it } from 'vitest'
 import { aboveOf, all, cbor, config, genesis as rows, get, set, type Says } from '../../materializer/src/batch-program.test-support.js'
 import { give } from '../../peer-session/src/entries.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
-const START = 1_766_400_000_000, HOUR = 3_600_000, sandbox = new QuickJsSandbox()
+const START = 1_766_400_000_000, HOUR = 3_600_000, sandbox = createInProcessSandbox()
 afterAll(() => { sandbox.dispose() })
 
 it('a program below another is begun, asked, exchanged as announced, and asked by an app, on a device that fetched all of it', async () => {

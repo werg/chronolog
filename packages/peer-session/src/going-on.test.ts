@@ -4,13 +4,13 @@
  */
 import { wholeKeys } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, type LogPrincipalIdentity } from './index.js'
 import { dice } from '../../authority/src/signers-chains.fixture.js'
 import { give, given, held } from './entries.fixture.js'
 import type { GivenEntry } from './log-session-types.js'
 import { signedVote, votesBy, votesOf } from './votes.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const SLACK = 1_000, T0 = 1_800_000_000_000, ADA = 'acct:ada', DAY = 86_400_000
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: [...(s || []), tx.payload] } }, query(s) { return s } }'
@@ -26,7 +26,7 @@ async function page() {
     grants: [{ subject: `acct:${ADA}`, role: 'owner', target: 'page' }], signers: { proofs: { [passkey.id]: 'passkey', [code.id]: 'code' } },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: laptop, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: laptop, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])
@@ -262,7 +262,7 @@ describe('the only device is lost', () => {
     const right = stands(from)
     expect(right[1]![0]).toHaveLength(3)
     for (let seed = 1; seed <= 12; seed++) {
-      const next = dice(seed), order = items.map(give => [next(), give] as const).sort(([a], [b]) => a - b), s = new LogSession({ logId: p.genesis.logId, genesis: p.genesis, identity: createLogIdentity(), modules: { cas: p.cas, sandbox: new QuickJsSandbox() }, now: p.now })
+      const next = dice(seed), order = items.map(give => [next(), give] as const).sort(([a], [b]) => a - b), s = new LogSession({ logId: p.genesis.logId, genesis: p.genesis, identity: createLogIdentity(), modules: { cas: p.cas, sandbox: createInProcessSandbox() }, now: p.now })
       for (const [, one] of order) await one(s)
       expect([seed, s.authority!.latest().registers.signers.step.number, stands(s)]).toEqual([seed, 1, right])
       await s.close()

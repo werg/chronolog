@@ -1,5 +1,4 @@
 import { bytesToHex, concatBytes, hexToBytes, utf8, type PrincipalId } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
 import { admitAs } from './datalog-authority.js'
@@ -10,6 +9,7 @@ import { LogService } from './log-service-runtime.js'
 import type { RelayedSignal } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
 import { decodeTagMail, encodeTagMail, isTagMail, ONE_TAG, openTagMail, packTagMail, sortTagMail, TagMailer, type TagMail } from './tag-mail.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
@@ -24,7 +24,7 @@ async function log(n: number) {
     finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 500 }),
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   expect((await setup.bindTopic({ topic: 'one', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: [] })).ok).toBe(true)
   await setup.close()

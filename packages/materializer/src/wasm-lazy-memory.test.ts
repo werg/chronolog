@@ -16,6 +16,7 @@ import {
   runWasmContinuationQuantum, WASM_CONTINUATION_SPECULATION_PAGES, WasmContinuationPagesMissingError,
   type ContinuationResidency, type LazyContinuationMemory,
 } from './wasm-continuation-prototype.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 /** A store that remembers which keys a reader loaded from it, and can lose some. */
 class CountingStore extends MemoryBytesStore {
@@ -479,7 +480,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000,
     }, 'public')
     const usage: UsageVector[] = []
-    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')) }
+    const sandbox = jobsOnlySandbox('no reducer sandbox')
     const t = new DerivationTable({
       cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' },
       onUsage: u => { usage.push(u) },
@@ -512,10 +513,10 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
       }
     }
     const usage: UsageVector[] = []
-    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')) }
+    const sandbox = jobsOnlySandbox('no reducer sandbox')
     const t = new DerivationTable({
       cas, sandbox, allowed: new Set([o.fn]), policy, claims,
-      onUsage: u => { usage.push(u) }, fetchClaimNodes: copy, ...hooks,
+      onUsage: u => { usage.push(u) }, fetchClaimNodes: copy, fetchMissing: missing => copy('tree' in missing ? [missing.tree] : missing.nodes), ...hooks,
     })
     const resolve = async (request: ReturnType<Origin['step']>): Promise<DerivationAnswer> => {
       for (let i = 0; i < 256; i++) {

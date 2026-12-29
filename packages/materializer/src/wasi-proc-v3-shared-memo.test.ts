@@ -9,6 +9,7 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 type Output = { status?: string; stdout: string; stdoutRef?: string; checkpointRoot?: string }
 /**
@@ -28,7 +29,7 @@ function log(maxCacheBytes?: number, sameSession = false) {
     // A new session's fold looks once at what was deleted before it
     if (!sameSession) await store.observeSweeps()
     const table = new DerivationTable({ cas: store, allowed: new Set([fn]), partition: 'public', policy: { mode: 'execute' },
-      sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
+      sandbox: jobsOnlySandbox('no reducer runs here') })
     const request = { fn, context: {}, inputs }
     await table.resolve(request)
     const counted = perfCounters()

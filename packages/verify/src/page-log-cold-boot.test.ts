@@ -12,7 +12,6 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 import { perfCounters, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import {
   LogApplicationSession,
@@ -24,6 +23,7 @@ import {
   notaryPolicy,
 } from '@chronolog/peer-session/log-service'
 import { stateRootOf } from '../../peer-session/src/domain-tree.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const SLACK = 1_000
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
@@ -41,7 +41,7 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()
     const step = await cas.put(utf8('export const step = 3'), [], 'public')
     const leaf = await cas.put(new Uint8Array([7]), [], 'public')
@@ -143,7 +143,7 @@ it('a sweep during a tree walk cannot leave a deleted root marked complete', asy
   const store = new MemoryBytesStore(), before = new ContentAddressedStore({ store })
   const leaf = await before.put(utf8('leaf'), [], 'public'), root = await before.put(utf8('root'), [leaf], 'public')
   const cas = new ContentAddressedStore({ store })
-  const session = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const session = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   try {
     await session.bootFromHost()
     const read = cas.getMany.bind(cas)

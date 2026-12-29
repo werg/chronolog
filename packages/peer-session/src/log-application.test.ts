@@ -16,6 +16,7 @@ import { recoveryTopic } from './log-recovery.js'
 import { NumberAttempts, type NumberHistory } from './short-number.js'
 import { epochNo, newestNo, keyNo, keptLockbox } from './log-testing.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * Every session a test opens is closed after it, also when an assertion stopped the test before its
@@ -112,7 +113,7 @@ describe('the application session over a log service', () => {
     // The app's program, bound on-log once by the owner
     const setupStore = new MemoryBytesStore()
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas: new ContentAddressedStore({ store: setupStore }), sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas: new ContentAddressedStore({ store: setupStore }), sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const imports = await seedStandardModules(new ContentAddressedStore({ store: setupStore }))
     expect((await setup.bindTopic({ topic: 'tasks', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
@@ -210,7 +211,7 @@ describe('the application session over a log service', () => {
     const setupStore = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store: setupStore })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
@@ -233,7 +234,7 @@ describe('the application session over a log service', () => {
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
@@ -278,7 +279,7 @@ describe('the application session over a log service', () => {
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
@@ -304,7 +305,7 @@ describe('the application session over a log service', () => {
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
@@ -344,7 +345,7 @@ describe('the application session over a log service', () => {
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: agent.id, role: 'writer', accountId: 'agent:helper' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const program = 'export default { reduce(state, tx, ctx) { if (tx.payload === "decide" && ctx.can("agent", tx.author)) return { ok: false, code: "agent_cannot_decide" }; return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
@@ -368,7 +369,7 @@ describe('the application session over a log service', () => {
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const program = 'export default { reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), ctx.effectId("notify")] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
@@ -438,7 +439,7 @@ describe('final outcomes', () => {
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
@@ -479,7 +480,7 @@ describe('final outcomes', () => {
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
@@ -540,7 +541,7 @@ describe('final outcomes', () => {
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
@@ -584,7 +585,7 @@ describe('final outcomes', () => {
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     const moduleOf = async (tag: string) => `cas:sha256-${await cas.put(new TextEncoder().encode(`export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), '${tag}:' + tx.payload] } }, query(state) { return state ?? [] } }`), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module: await moduleOf('A'), initialState: [] })).ok).toBe(true)
@@ -628,7 +629,7 @@ describe('final outcomes', () => {
     const setupStore = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store: setupStore })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis,
-      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+      modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
     // First claim wins: a later one is rejected, so the outcome depends on the final order
     const program = 'export default { reduce(state, tx) { return state ? { ok: false, code: "taken" } : { ok: true, state: tx.payload } }, query(state) { return state ?? null } }'
@@ -800,7 +801,6 @@ describe('background sync scheduling', () => {
 })
 
 async function pushedNotesLog() {
-  const { QuickJsSandbox } = await import('@chronolog/materializer')
   const { utf8 } = await import('@chronolog/canonical')
   const quietMs = 1_500
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -828,7 +828,7 @@ async function pushedNotesLog() {
   const owner = createLogIdentity()
   const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { quietMs, intervalMs: 0 }), creator: owner })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -881,7 +881,6 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
 
 describe('notices of new facts pushed by the service', () => {
   it.each([500, 1_500])('syncs on the service\'s notice instead of a timer while its pushed stream is open (slack %i ms)', async quietMs => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     // A host that pushes as a page host does: each listener's stream hears what signalListener reports
@@ -911,7 +910,7 @@ describe('notices of new facts pushed by the service', () => {
     const bob = createLogIdentity()
     const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { quietMs, intervalMs: 0 }), creator: owner })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -961,7 +960,6 @@ describe('notices of new facts pushed by the service', () => {
 
 describe('a new member\'s key on pushed notices alone', () => {
   it('a member admitted while both run gets its group key and reads without a timer', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -995,7 +993,7 @@ describe('a new member\'s key on pushed notices alone', () => {
       initialGroups: [groupEpoch(group, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -1019,7 +1017,6 @@ describe('a new member\'s key on pushed notices alone', () => {
 
 describe('a waiting session keeps its timer while pushed', () => {
   it('a write waiting for a key settles on the timer when the key\'s notice is lost, then the session goes quiet', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -1054,7 +1051,7 @@ describe('a waiting session keeps its timer while pushed', () => {
       initialGroups: [groupEpoch(group, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -1085,7 +1082,6 @@ describe('a waiting session keeps its timer while pushed', () => {
 
 describe('keys of earlier epochs', () => {
   it('a member admitted after a key rotation gets every epoch and reads the whole log', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -1094,7 +1090,7 @@ describe('keys of earlier epochs', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, settings: { '/': { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -1368,7 +1364,6 @@ describe('a key epoch this device starts', () => {
 
 describe('missing keys', () => {
   it('names the keys a device lacks: the current epoch of a group it is entitled to, and the epoch its own queued writes wait for', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -1396,7 +1391,7 @@ describe('missing keys', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, settings: { '/': { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -1452,7 +1447,6 @@ describe('missing keys', () => {
 
 describe('keyrings', () => {
   it('a keyring enrolled by an admin opens every epoch for a later device with no member online', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -1462,7 +1456,7 @@ describe('keyrings', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, settings: { '/': { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -1498,7 +1492,6 @@ describe('keyrings', () => {
     await d.close()
   }, 60_000)
   it('a session that acts as a keyring gets the keys it makes itself, so the next one that comes in as it has them', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -1506,7 +1499,7 @@ describe('keyrings', () => {
     const group = 'e'.repeat(64), key = generateEpochKey()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, settings: { '/': { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -1537,7 +1530,6 @@ describe('keyrings', () => {
   // keyring signs nothing but that approval, through its own owner grant (a keyring holds nothing
   // through an account or @signed-in).
   it('brings a new device of the owner into a Home requiring approval with a recovery code, and the device writes', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { hexToBytes } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch, deriveLogPrincipal } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -1549,7 +1541,7 @@ describe('keyrings', () => {
       settings: { '/': { readers: { group } } }, initialGroups: [groupEpoch(group, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -1588,7 +1580,6 @@ describe('keyrings', () => {
 describe('enrolling a keyring again', () => {
   /** A private log with one epoch, an owner device, and a host whose lockbox uploads can fail. */
   async function keyringLog() {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const hostStore = new MemoryBytesStore()
@@ -1598,7 +1589,7 @@ describe('enrolling a keyring again', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, settings: { '/': { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -1742,7 +1733,6 @@ describe('enrolling a keyring again', () => {
 
 describe('guardian recovery', () => {
   it('recovers the account\'s grants and every key onto a fresh device from threshold guardians, with no member online', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -1752,7 +1742,7 @@ describe('guardian recovery', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'acct:owner', settings: { '/': { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -1855,7 +1845,6 @@ describe('guardian recovery', () => {
 
 describe('members and keys over a log service', () => {
   it('seals keys to a member as soon as its admission is seen, and rotates the group when the log refuses the admission as late', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const clock = { t: 1_000_000 }
@@ -1892,7 +1881,7 @@ describe('members and keys over a log service', () => {
       initialGroups: [groupEpoch(group, key)],
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, now, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, now, genesis, modules: { cas: setupCas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const source = `export default { reduce(state, tx) { return { ok: true, state: [...(Array.isArray(state) ? state : []), tx.payload] }; } };`
     const module = `cas:sha256-${await setupCas.put(utf8(source), [], 'public')}`
@@ -1945,7 +1934,6 @@ describe('members and keys over a log service', () => {
   }, 60_000)
 
   it('admits, delivers keys to new members, and locks a removed member out of later writes', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -1961,7 +1949,7 @@ describe('members and keys over a log service', () => {
     })
     const setupStore = new MemoryBytesStore()
     const setupCas = new ContentAddressedStore({ store: setupStore })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const source = `export default { reduce(state, tx) { return { ok: true, state: [...(Array.isArray(state) ? state : []), tx.payload] }; } };`
     const module = `cas:sha256-${await setupCas.put(utf8(source), [], 'public')}`
@@ -2351,14 +2339,13 @@ describe('closing', () => {
 describe('a session served over a message port', () => {
   it('reads, writes, waits for settlement and follows changes from the other side', async () => {
     const { serveLogApplication, connectLogApplication } = await import('./log-owner.js')
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(`export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s, i) { return (s ?? []).length + i.plus } }`), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -2461,14 +2448,13 @@ describe('a session served over a message port', () => {
 
 describe('two sessions over one device store (a profile in two tabs)', () => {
   it('sees a sibling’s offline writes from the store, and each sends only its own', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(`export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text].sort() } } }`), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -2501,7 +2487,6 @@ describe('two sessions over one device store (a profile in two tabs)', () => {
 describe('unsent writes of a closed tab', () => {
   /** A host that counts the entries it was sent, and tabs over one device store. */
   async function profile(privacy?: { readonly group: string; readonly key: Uint8Array }) {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const sent: string[] = []
@@ -2521,7 +2506,7 @@ describe('unsent writes of a closed tab', () => {
       settings: { '/': { ...(privacy ? { readers: { group: privacy.group } } : {}) } } })
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     if (privacy) setup.setGroupKey(privacy.group, privacy.key)
     const module = `cas:sha256-${await cas.put(utf8(`export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text].sort() } } }`), [], 'public')}`
@@ -2694,7 +2679,6 @@ describe('live signals over the log service', () => {
 describe('history on the log', () => {
   it('reads settled commands in order, decrypted for a member, with outcomes, by topic and page by page', async () => {
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
@@ -2707,7 +2691,7 @@ describe('history on the log', () => {
       initialGroups: [groupEpoch(group, key)],
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const source = `export default { reduce(state, tx) {
       if (tx.payload?.text === 'refused') return { ok: false, code: 'refused' };
@@ -2815,7 +2799,6 @@ describe('releases and routes on the log', () => {
 
 describe('who holds a key group: an inheritance cut on keys:<g> and read grants there', () => {
   const setupLog = async (creator: ReturnType<typeof createLogIdentity>, creatorAccountId: string, opts: { keyPersonal: boolean; handOverTo?: string }) => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -2838,7 +2821,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
       initialGroups: [groupEpoch(shared, sharedKey), ...(opts.keyPersonal ? [groupEpoch(personal, personalKey)] : [])],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: creator, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: creator, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     setup.setGroupKey(shared, sharedKey)
     if (opts.keyPersonal) setup.setGroupKey(personal, personalKey)
     await setup.bootFromHost()

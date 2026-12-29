@@ -3,12 +3,12 @@
  * itself, and as it comes back. What it reads may not grow with the number of domains, and nothing may be missed. The clock is simulated.
  */
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
 import { groupEpoch, generateEpochKey, LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, GROUP = 'ab'.repeat(32)
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
@@ -29,7 +29,7 @@ async function page(domains: number | Readonly<Record<string, 'public' | 'privat
   })
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
   const topics = ['list', ...Object.keys(kinds).map(name => `${name}/list`)]

@@ -1,6 +1,5 @@
 /** What a new device asks for, and loads, until it shows a small page: one request, whoever's devices the page has. */
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
@@ -8,6 +7,7 @@ import { LogApplicationSession } from './log-application.js'
 import { encodeLogValue } from './log-wire.js'
 import { admitPrincipal, createLog, createLogIdentity, groupEpoch, LogSession, type LogServiceApi } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const SLACK = 1_000, LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
@@ -43,7 +43,7 @@ it.each([
   const others = Array.from({ length: devices - 1 }, () => createLogIdentity())
   for (const other of others) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: other.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   expect((await setup.bindTopic({ topic: 'notes', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: null })).ok).toBe(true)
   await setup.close()

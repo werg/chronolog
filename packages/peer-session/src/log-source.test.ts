@@ -1,4 +1,4 @@
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { approvedBy } from './approved-by.js'
@@ -7,6 +7,7 @@ import type { Approver } from './log-approver.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
 
@@ -52,7 +53,7 @@ describe('chronolog/source on the page log', () => {
     const setupStore = new MemoryBytesStore()
     const setupCas = new ContentAddressedStore({ store: setupStore })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-      modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+      modules: { cas: setupCas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const imports = await seedStandardModules(new ContentAddressedStore({ store: setupStore }))
     expect((await setup.bindTopic({ topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
@@ -207,7 +208,7 @@ it('a guarded main takes only what was approved, for the revision it was approve
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-    modules: { cas, sandbox: new QuickJsSandbox() } })
+    modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const imports = await seedStandardModules(cas)
   const program = { topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports }

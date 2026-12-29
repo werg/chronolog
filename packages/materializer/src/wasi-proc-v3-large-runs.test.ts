@@ -11,6 +11,7 @@ import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { describeWasiProcV3Reads, putWasiProcV3Descriptor, storedWasiProcV3Reads, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { getCommittedVfsChildren, getCommittedVfsEntry, listingDigest, vfsEntryDigest, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 /** The file names the programs count through: aaa, baa, … */
 const name = (i: number): string => String.fromCharCode(97 + i % 26, 97 + Math.floor(i / 26) % 26, 97 + Math.floor(i / 676))
@@ -148,7 +149,7 @@ it.each([
   const compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: 8 << 20, stackMemoryBytes: 64 * 1024, allowWasi: true })
   const fn = await putWasiProcV3Descriptor(d.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: await putWasmContinuationProgram(d.cas, compiled, 'public'), maxFuel: 50_000_000, maxMemoryBytes: 8 << 20 })
-  const table = new DerivationTable({ cas: d.cas, allowed: new Set([fn]), policy: { mode: 'execute' }, sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
+  const table = new DerivationTable({ cas: d.cas, allowed: new Set([fn]), policy: { mode: 'execute' }, sandbox: jobsOnlySandbox('no reducer runs here') })
   const request = { fn, inputs: { quantum: { entry: '_start' } }, context }
   await table.resolve(request)
   const output = table.known(request)!.output as { rejected?: string; exitCode?: number; status?: string }

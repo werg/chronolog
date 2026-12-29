@@ -1,11 +1,11 @@
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogSession, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 import { ANYONE } from '@chronolog/authority'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -28,7 +28,7 @@ describe('tx.account: the account a write was signed in as', () => {
       trustedIssuers: [host.identity.publicKeyHex],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(LAST_ACCOUNT), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'who', module, initialState: { last: null } })).ok).toBe(true)

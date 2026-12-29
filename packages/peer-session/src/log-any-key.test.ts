@@ -1,6 +1,5 @@
 // Data may have any key, `constructor` and `__proto__` too: a file or a person can be called that. A
 // write that has one reaches the service and every device, and a checkpoint keeps it in the state.
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { expect, it, onTestFinished } from 'vitest'
@@ -8,6 +7,7 @@ import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from './index.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** Keeps the write's input: in a list, and under its own keys in a map it copies as a careful program does. */
 const PROGRAM = `export default {
@@ -44,7 +44,7 @@ async function page() {
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])

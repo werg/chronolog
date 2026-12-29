@@ -5,7 +5,6 @@ import * as fc from 'fast-check'
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { authorHeadKey } from '@chronolog/kernel'
 import { createSqliteCasDriver } from 'chronolog-db'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   createLog,
@@ -23,6 +22,7 @@ import {
   type AuthoredEntry,
   stateRootOf,
 } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -166,7 +166,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
       finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()
     const source = 'export default { reduce(state, tx) { return tx.payload < 0 ? { ok: false, reason: "negative" } : { ok: true, state: state + tx.payload } } }'
     const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
@@ -231,7 +231,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           })
           await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
           const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-          const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox({ sqliteDriver }) } })
+          const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox({ sqliteDriver }) } })
           await setup.bootFromHost()
           for (const [topic, source] of [['counter', COUNTER], ['probe', PROBE]] as const) {
             const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`

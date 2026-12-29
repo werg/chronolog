@@ -1,6 +1,5 @@
 // A page of a vote whose owner alone signs its states: tests of what a device makes of a signed state.
 import { ContentAddressedStore, decodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { expect, onTestFinished } from 'vitest'
 import { lyingAbout } from './checkpoint-state-fixture.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -8,6 +7,7 @@ import { LogApplicationSession, type OpenLogApplicationOptions } from './log-app
 import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 export const TALLY = 'export default { reduce(state, tx) { const s = { ...state }; s[tx.payload] = (s[tx.payload] ?? 0) + 1; return { ok: true, state: s } }, query(state) { return state } }'
 export const SLACK = 1_000, GROUP = 'c4'.repeat(32)
@@ -23,7 +23,7 @@ export async function tallyPage(sealed = false) {
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: voter.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   if (sealed) setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
   expect((await setup.bindTopic({ topic: 'tally', module: `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`, initialState: {} })).ok).toBe(true)

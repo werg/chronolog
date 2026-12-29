@@ -1,7 +1,6 @@
 // A device can vote on a private domain that it can't open (docs/FINALITY.md): it is given the sealed copies, by the service or over links, and
 // lists them by what anybody sees of them. So a quorum that needs it doesn't stand still until it gets the group's key.
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { bytesToHex } from '@chronolog/canonical'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { give, handIn, sealed, written } from './entries.fixture.js'
@@ -12,6 +11,7 @@ import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEp
 import { LogService } from './log-service-runtime.js'
 import { CLOCK_NOISE_MS } from './vote-due.js'
 import { said, votesBy } from './votes.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 closePagesAfterEach()
 const TALLY = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
@@ -29,7 +29,7 @@ async function pair({ hidden = false } = {}) {
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: voter.id, role: 'reader' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   setup.setGroupKey(GROUP, key, ...(hidden ? [pseudonym.seed] : []))
   await setup.bootFromHost()
   expect((await setup.bindTopic({ topic: 'tally', module: `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`, initialState: [] })).ok).toBe(true)

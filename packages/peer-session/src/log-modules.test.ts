@@ -1,5 +1,5 @@
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
@@ -7,10 +7,11 @@ import { stateRootOf } from './domain-tree.js'
 import { deviceSubjectOf } from './datalog-authority.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, store = new MemoryBytesStore()) {
   const cas = new ContentAddressedStore({ store })
-  const sandbox = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
+  const sandbox = createInProcessSandbox({ sqliteDriver: await createSqliteCasDriver() })
   const session = await LogSession.open({
     logId: genesis.logId,
     identity: who,

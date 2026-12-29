@@ -19,6 +19,7 @@ import { checkWasmNative, proveWasmNative, wasmNativeAsk } from './wasm-native-p
 import { ZK_VERIFY_BUDGET, processProofVerifier, type RunBeside } from './process-proof-verifier.js'
 import { followJobSlices, type SlicedJob, slicesHold, type ToldSlice } from './job-slices.js'
 import { type ModuleRoots, parseModuleRoots, type RunModule } from './module-roots.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 /** As `proofs/wasm-native/checker/examples/fixtures.rs` writes them. */
 interface ProvedSlice {
@@ -48,7 +49,7 @@ async function certified(name: string, run: WasiProcessRun, o: { readonly cas?: 
   return { cas, proof }
 }
 const table = (st: Awaited<ReturnType<typeof scenarioStore>>, proof: WasiProcessProof, rejected: unknown[] = []) => new DerivationTable({
-  cas: st.cas, sandbox: { invoke: () => Promise.reject(new Error('no reducer sandbox')) }, allowed: new Set([st.fn]),
+  cas: st.cas, sandbox: jobsOnlySandbox('no reducer sandbox'), allowed: new Set([st.fn]),
   policy: { mode: 'claims-only', trustedSigners: new Set(), threshold: 1 }, proofs: () => [proof], onProofRejected: (_, error) => { rejected.push(error) },
 })
 

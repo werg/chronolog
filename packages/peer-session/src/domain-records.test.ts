@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, NO_STEP, utf8 } from '@chronolog/canonical'
 import { USUAL_WAIT_MS } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   applyAuthorityEntry,
@@ -36,6 +35,7 @@ import { stepFacts, withPasskey } from './ordering-step.fixture.js'
 import { PROGRAM_INLINE_MAX_BYTES, programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { sequencerPolicy } from './settled-sequence.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * What topics set, and the relations that change it (docs/SOVEREIGN_DOMAINS.md §1, §5,
@@ -607,7 +607,7 @@ export default { reduce(state, tx) { return { ok: true, state: invoke(tx.payload
     })
     const device = async () => {
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+      const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
       await session.bootFromHost()
       return { session, cas }
     }

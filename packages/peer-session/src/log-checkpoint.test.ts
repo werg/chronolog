@@ -3,7 +3,7 @@ import { give } from './entries.fixture.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
-import { decodeStateNode, QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { decodeStateNode, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { handedOver, lyingAbout, offerSaid, saidBy } from './checkpoint-state-fixture.js'
@@ -17,6 +17,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
 import { LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
 
@@ -54,7 +55,7 @@ async function publicPage(options: { readonly sql?: boolean; readonly extraDomai
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
@@ -639,7 +640,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const there = await open(owner, { publishEvery: 5 })
     const program = 'export default { reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), ctx.can("administrator", tx.author)] } }, query(state) { return state } }'
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()
     expect((await setup.bindTopic({ topic: 'who', module: `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`, initialState: [] })).ok).toBe(true)
     const endsAtMs = now() + 3_600_000
@@ -792,7 +793,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
     const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { quietMs, intervalMs }) })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
@@ -1055,7 +1056,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       initialGroups: [groupEpoch(groupId, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
@@ -1101,7 +1102,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       initialGroups: [groupEpoch(groupId, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
@@ -1260,7 +1261,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       initialGroups: [groupEpoch(groupId, key, [pseudonym.publicKey])],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     setup.setGroupKey(groupId, key, pseudonym.seed)
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
@@ -1346,7 +1347,7 @@ describe('checkpoints with no service: peers only', () => {
     const owner = createLogIdentity()
     const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
+    const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, modules: { cas, sandbox: createInProcessSandbox() }, now: () => clock.t })
     expect(session.host).toBeNull()
     await give(session, AUTHORITY_DOMAIN, facts)
     clock.t += 10
@@ -1360,7 +1361,7 @@ describe('checkpoints with no service: peers only', () => {
   }
   /** Another device with no host: it took the authority's facts and votes from a peer, and no domain history. */
   async function hostlessPeer(genesis: DomainLogGenesis, identity: LogPrincipalIdentity, from: LogSession, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
-    const session = new LogSession({ logId: genesis.logId, genesis, identity, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
+    const session = new LogSession({ logId: genesis.logId, genesis, identity, modules: { cas, sandbox: createInProcessSandbox() }, now: () => clock.t })
     expect((await give(session, AUTHORITY_DOMAIN, from.heldEntries(AUTHORITY_DOMAIN)!)).rejected).toBe(0)
     expect((await session.ingestPeerVotes(AUTHORITY_DOMAIN, from.peerVotes(AUTHORITY_DOMAIN, from.peerVoteItems(AUTHORITY_DOMAIN).map(item => item.id)))).rejected).toBe(0)
     expect(session.heldEntries('/') ?? []).toHaveLength(0)

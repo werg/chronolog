@@ -1,12 +1,13 @@
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { TopicPage } from '@chronolog/kernel'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const BLOB_TOPIC = `
 export default {
@@ -63,7 +64,7 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
       identity: owner,
       host,
       genesis,
-      modules: { cas: setupCas, sandbox: new QuickJsSandbox() },
+      modules: { cas: setupCas, sandbox: createInProcessSandbox() },
       now,
     })
     await setup.bootFromHost()
@@ -185,7 +186,7 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
       identity: owner,
       host,
       genesis,
-      modules: { cas, sandbox: new QuickJsSandbox() },
+      modules: { cas, sandbox: createInProcessSandbox() },
       now,
     })
     await setup.bootFromHost()

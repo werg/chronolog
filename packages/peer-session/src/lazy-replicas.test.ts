@@ -1,8 +1,11 @@
+import type { ReducerSandbox } from '@chronolog/materializer'
+import { createInProcessSandbox } from '@chronolog/materializer'
+import { hostOf } from '../../materializer/src/sandbox.fixture.js'
 import { written } from './entries.fixture.js'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
-  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, QuickJsSandbox,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE,
   WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putHostDescriptor, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, readBlobDag, type BytesStore } from '@chronolog/records'
@@ -54,12 +57,12 @@ export default {
 `
 
 /** A log with one public domain whose `process` topic runs `reducer`, and an owner writing to it. */
-async function pageLog(context: TestContext, reducer: string, descriptorOf: (app: LogApplicationSession) => Promise<string>, ownerSandbox?: QuickJsSandbox) {
+async function pageLog(context: TestContext, reducer: string, descriptorOf: (app: LogApplicationSession) => Promise<string>, ownerSandbox?: ReducerSandbox) {
   const host = new LogService({ origins: ['https://example.test'], identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner' })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-    derive: EXECUTE, ...(ownerSandbox === undefined ? {} : { sandbox: ownerSandbox }) })
+    derive: EXECUTE, ...(ownerSandbox === undefined ? {} : { reducerHost: hostOf(ownerSandbox) }) })
   context.onTestFinished(() => app.close())
   await app.sync()
   const descriptor = await descriptorOf(app)
@@ -200,7 +203,7 @@ describe('lazy against eager replicas', () => {
   }, 60_000)
 
   it('a lazy replica shows a false claim until forced, then overturns it and reaches the eager state, also after reopening', async context => {
-    const lying = new QuickJsSandbox()
+    const lying = createInProcessSandbox()
     context.onTestFinished(() => lying.dispose?.())
     const honest = lying.invoke.bind(lying)
     let derives = 0
@@ -243,7 +246,7 @@ describe('lazy against eager replicas', () => {
   }, 60_000)
 
   it('a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again', async context => {
-    const lying = new QuickJsSandbox()
+    const lying = createInProcessSandbox()
     context.onTestFinished(() => lying.dispose?.())
     const honest = lying.invoke.bind(lying)
     let derives = 0
@@ -601,7 +604,7 @@ describe('lazy against eager replicas', () => {
   }, 60_000)
 
   it('serves the trust calls through the page client: badges, Verify with its fuel, costs, evidence, previews and leases released with the client', async context => {
-    const lying = new QuickJsSandbox()
+    const lying = createInProcessSandbox()
     context.onTestFinished(() => lying.dispose?.())
     const honest = lying.invoke.bind(lying)
     let derives = 0

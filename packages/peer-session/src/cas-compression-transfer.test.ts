@@ -1,4 +1,3 @@
-import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   ContentAddressedStore,
   encodeCasBody,
@@ -23,6 +22,7 @@ import {
 import { fetchBoundedContent } from './content-fetch.js'
 import { createLog, createLogIdentity, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** A 4 KiB guest RAM page: zero but for a few words. */
 function page(seed: number): Uint8Array {
@@ -133,7 +133,7 @@ describe('compressed content on the log service', () => {
     })
     const { cas, root, leaves } = await source()
     const session = (store: ContentAddressedStore) => new LogSession({
-      logId: genesis.logId, identity, host, genesis, modules: { cas: store, sandbox: new QuickJsSandbox() },
+      logId: genesis.logId, identity, host, genesis, modules: { cas: store, sandbox: createInProcessSandbox() },
     })
     const publisher = session(cas)
     await publisher.bootFromHost()

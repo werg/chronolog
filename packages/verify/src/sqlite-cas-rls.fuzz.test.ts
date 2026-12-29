@@ -1,8 +1,10 @@
+import type { ReducerSandbox } from '../../materializer/src/reducer-host.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from 'chronolog-db'
 
@@ -122,8 +124,8 @@ type Step =
   | { readonly kind: 'replaceBypass'; readonly who: 'alice' | 'bob'; readonly id: string }
   | { readonly kind: 'illegalSql'; readonly who: 'alice' | 'bob'; readonly sqlKind: 'dropTrigger' | 'pragma' | 'random' | 'dropNotes' }
 
-const sandboxes: QuickJsSandbox[] = []
-const track = (sandbox: QuickJsSandbox): QuickJsSandbox => { sandboxes.push(sandbox); return sandbox }
+const sandboxes: ReducerSandbox[] = []
+const track = (sandbox: ReducerSandbox): ReducerSandbox => { sandboxes.push(sandbox); return sandbox }
 afterEach(() => { for (const sandbox of sandboxes.splice(0)) sandbox.dispose() })
 
 /** A page log whose `sql` topic runs `RLS_SQL_MODULE`: the owner administers it, `writers` write. */
@@ -133,7 +135,7 @@ async function rlsLog(driver: SqliteDriver, writers: readonly Identity[]) {
   const genesis = await createLog(host, { creator: owner })
   for (const w of writers) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: w.id, role: 'writer' })
   const open = async (identity: Identity, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) => {
-    const session = await LogSession.open({ logId: genesis.logId, identity, host, genesis, modules: { cas, sandbox: track(new QuickJsSandbox({ sqliteDriver: driver })) } })
+    const session = await LogSession.open({ logId: genesis.logId, identity, host, genesis, modules: { cas, sandbox: track(createInProcessSandbox({ sqliteDriver: driver })) } })
     await session.bootFromHost()
     return session
   }

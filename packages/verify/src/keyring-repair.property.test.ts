@@ -13,7 +13,6 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   createLog,
@@ -28,6 +27,7 @@ import {
   type LogServiceApi,
 } from '@chronolog/peer-session'
 import { newestNo, keyNo, keptLockbox } from '@chronolog/peer-session/testing'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const GROUP = 'e'.repeat(64)
 
@@ -62,7 +62,7 @@ async function keyringLog() {
     initialGroups: [groupEpoch(GROUP, key)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)

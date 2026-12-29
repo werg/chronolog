@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import {
-  DerivationTable, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor, QuickJsSandbox,
+  DerivationTable, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor,
   type DerivationClaim, type ReducerInvocationInput,
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -12,6 +12,7 @@ import { casRef, ContentAddressedStore, contentResourceHashes, MemoryBytesStore 
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, type LogServiceApi, stateRootOf } from '@chronolog/peer-session'
 import { claimNote } from '@chronolog/derivations'
 import { contentInStore, signHostRequest } from '@chronolog/peer-session/log-service'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -100,7 +101,7 @@ describe('page-log content reads: declared, held before settlement, never waited
           ...(visibility === 'private' ? { initialGroups: [groupEpoch(group, key)] } : {}),
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-        const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+        const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: createInProcessSandbox() } })
         await setup.bootFromHost()
         const module = `cas:sha256-${await setupCas.put(utf8(READER), [], 'public')}`
         expect((await setup.bindTopic({ topic: 'doc', module, initialState: null })).ok).toBe(true)
@@ -282,7 +283,7 @@ export default {
     const reducer = ref(await put(REDUCER))
     const content = await put('drive page')
     const checkpoint = await put('checkpoint')
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const SIGNER = '1'.repeat(64)
 
     type Mode = 'declared' | 'undeclared-in-run' | 'forged-by-reducer' | 'none'

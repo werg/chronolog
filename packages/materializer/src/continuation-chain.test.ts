@@ -1,3 +1,4 @@
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
@@ -165,7 +166,7 @@ describe('finite continuation prefixes through the existing derivation table', (
     const env = await continuationFixture()
     try {
       let consulted = 0
-      const sandbox = { invoke: async () => { throw new Error('must not execute') } }
+      const sandbox = jobsOnlySandbox('must not execute')
       const configuration = { cas: env.cas, sandbox, allowed: new Set([env.definition.fn]),
         policy: { mode: 'execute' as const }, partition: 'public' as const }
       const publicTable = new DerivationTable(configuration)

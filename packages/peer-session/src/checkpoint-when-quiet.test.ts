@@ -1,5 +1,4 @@
 import { perfCounters, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -8,6 +7,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { CHECKPOINT_RENEW_MS, DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** A page has something small to start from as soon as it is quiet, however little is on it. */
 
@@ -22,7 +22,7 @@ async function page(programs: Readonly<Record<string, string>> = { notes: LIST }
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.publicKeyHex, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   for (const [topic, source] of Object.entries(programs)) expect((await setup.bindTopic({ topic, module: `cas:sha256-${await cas.put(utf8(source), [], 'public')}`, initialState: null })).ok).toBe(true)
   // Behind the bindings, which come one after another

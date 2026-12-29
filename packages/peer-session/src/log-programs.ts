@@ -7,7 +7,7 @@
  */
 import { bytesToHex } from '@chronolog/canonical'
 import { APPLY, DEADLINES_PER_COMMAND, PHASES, type Phase, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
-import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
+import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerEngine, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
 import { contentResourceHashes, parseCasRef, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
@@ -68,7 +68,7 @@ export interface ModuleProgramOptions {
   readonly bindingOf?: (programHash: string, domain: string) => BindRegister | undefined
   readonly logId: string
   readonly cas: ContentAddressedStore
-  readonly sandbox: ReducerSandbox
+  readonly sandbox: ReducerEngine
   readonly maxMemoryBytes?: number
   /** Fuel for reads (`query`); defaults to the fold's per-fact ceiling. */
   readonly queryFuel?: number
@@ -244,7 +244,7 @@ export type NamedProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports
  * given, stopping at `signal` (the log answered with other programs); one that does not start here
  * is left to its first call.
  */
-export async function startPrograms(programs: readonly NamedProgram[], options: { readonly cas: ContentAddressedStore; readonly sandbox: ReducerSandbox; readonly label?: string; readonly signal?: AbortSignal }): Promise<void> {
+export async function startPrograms(programs: readonly NamedProgram[], options: { readonly cas: ContentAddressedStore; readonly sandbox: ReducerEngine; readonly label?: string; readonly signal?: AbortSignal }): Promise<void> {
   for (const program of programs) {
     if (options.signal?.aborted === true || options.sandbox.disposed) return
     const start = bindingStart(program, options.label ?? 'public', { cas: options.cas, derives: bindingDerivations(program) !== null })
@@ -499,10 +499,13 @@ export class BatchSource {
  * Programs by binding, built once each. A binding's module and imports must be in the CAS (pulled
  * with the log's content); `missing` names what is not, so a session fetches it and asks again.
  */
+/** A session's programs: their derivations run too, so their sandbox is a host's. */
+export type SessionProgramOptions = ModuleProgramOptions & { readonly sandbox: ReducerSandbox }
+
 export class ModulePrograms {
   readonly #programs = new Map<string, LogProgram>()
-  readonly options: ModuleProgramOptions
-  constructor(options: ModuleProgramOptions) {
+  readonly options: SessionProgramOptions
+  constructor(options: SessionProgramOptions) {
     this.options = { ...options, bindingOf: (hash, domain) => { const program = this.get(hash, domain); return program === undefined || isBatch(program) ? undefined : this.#runs(program.binding) } }
   }
 

@@ -7,7 +7,6 @@
  */
 import type { WholeKey } from './log-keys.js'
 import { assertKnownOptions, optionKeys, utf8, type PrincipalId } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect } from 'vitest'
 import { loadCommitteeEngine } from './native.js'
@@ -18,6 +17,7 @@ import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogId
 import { LogService } from './log-service-runtime.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
 import { serveWorkerWebRtcConnections, type WorkerWebRtcServer } from './worker-transport.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 export type Identity = ReturnType<typeof createLogIdentity>
 
@@ -207,7 +207,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     initialGroups: [groupEpoch(SECRET, secretKey)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   setup.setGroupKey(SECRET, secretKey)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`

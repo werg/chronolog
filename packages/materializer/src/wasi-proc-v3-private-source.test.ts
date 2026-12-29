@@ -1,5 +1,7 @@
 // `/src` from sealed content (a private domain) and from blobs (a public one): content that is not
 // here yet stops a run until it comes, content that is here and contradicts itself is an answer.
+import type { DerivationJob, DerivationJobEnv } from './derivation-job.js'
+import { createInProcessSandbox } from './reducer-host-local.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
@@ -75,13 +77,14 @@ async function page(program: Uint8Array, given: Tree | ((log: ReturnType<typeof 
   const answers = (query: JsonValue): JsonValue => (query as { kind?: string }).kind === 'summary' ? { defaultBranch: 'main', head: HEAD }
     : { commits: [{ sha: HEAD, treeRef: root, files: count(files), bytes: 0 }] }
   const view = { topics: { source: {} }, imports: {}, topicBindings: { source: { module: 'source' } } } as unknown as DeriveView
+  const runs = createInProcessSandbox()
   /** A run on this device, which gets content with `get`. */
   const run = async (get: (id: string) => Uint8Array | null | Promise<Uint8Array | null> = id => log.held.get(id) ?? null, { withoutNode }: { readonly withoutNode?: string } = {}) => {
     for (const [hash, node] of log.nodes) if (hash !== withoutNode) await d.cas.put(node.bytes, node.links, 'public')
     if (way.public === true) for (const [id, bytes] of log.held) if (await get(id) !== null) await putBlobDag(d.cas, bytes, 'public')
     const table = new DerivationTable({
       cas: d.cas, allowed: new Set([fn]), policy: { mode: 'execute' }, partition, memoScope: 'default', logId: 'a'.repeat(64),
-      sandbox: { invoke: ({ payload }: { payload: JsonValue }) => Promise.resolve({ ok: true, value: answers(payload) }) } as never,
+      sandbox: { invoke: ({ payload }: { payload: JsonValue }) => Promise.resolve({ ok: true, value: answers(payload) }), runJob: (job: DerivationJob, env: DerivationJobEnv) => runs.runJob(job, env) } as never,
       ...(way.public === true ? {} : { privateContent: { get: async (ref: JsonValue) => get(idOf(ref as unknown as Ref)) } }),
     })
     const request = { fn, inputs: way.resident === true ? { quantum: { entry: '_start', topicWrites: ['source'], ...way.accounts } } : { intentId: '4'.repeat(64), writes: ['source'] }, context: {} }

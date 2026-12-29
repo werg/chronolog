@@ -1,7 +1,6 @@
 import os from 'node:os'
 import { syncBuiltinESMExports } from 'node:module'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { createNativePeerConnection } from '@chronolog/transport-webrtc/native'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
@@ -12,6 +11,7 @@ import {
 } from './log-rtc-manual.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const loopback = () => createNativePeerConnection({}, { iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceUseIpv6: false, iceUseTcp: false })
 
@@ -47,7 +47,7 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
       identity: owner,
       host: bootstrapHost,
       genesis,
-      modules: { cas: setupCas, sandbox: new QuickJsSandbox() },
+      modules: { cas: setupCas, sandbox: createInProcessSandbox() },
     })
     await setup.bootFromHost()
     const modRef = `cas:sha256-${await setupCas.put(new TextEncoder().encode(NOTES_PROGRAM), [], 'public')}`

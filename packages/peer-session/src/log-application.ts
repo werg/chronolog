@@ -16,7 +16,7 @@ import { observeOperation } from './operation-observer.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { createWorkerReducerHost, type ReducerHost } from '@chronolog/materializer/reducer-host'
 import type { ProcessWorkers } from '@chronolog/materializer/process-workers'
-import { defaultProcessWorkers, defaultReducerHost } from './reducer-host-default.js'
+import { defaultReducerHost } from './reducer-host-default.js'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime } from './builtin-providers.js'
 import type { LogBuiltinHints } from './log-builtin-hints.js'
@@ -1095,7 +1095,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'processWorkers', 'finalityJets', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'reducerHost', 'processWorkers', 'finalityJets', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferSync', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
@@ -1137,28 +1137,23 @@ export interface OpenLogApplicationOptions {
   /** Content store (defaults to one over `store`). */
   readonly cas?: ContentAddressedStore
   /**
-   * Reducer sandbox (default: one from `reducerHost`). A sandbox given here loads heavy builtins
-   * through the runtime it was made with (`new QuickJsSandbox({ builtins })`).
-   */
-  readonly sandbox?: ReducerSandbox
-  /**
-   * Where reducer calls run when no `sandbox` is given (docs/KERNEL_WORKER.md). Default:
+   * Where reducer calls and derivation runs go (docs/KERNEL_WORKER.md). Default:
    * `defaultReducerHost()`, the tab owner's reducer worker pool in a browser page Worker
    * (`serveTabWorkerOwner`), else the same host on its in-process endpoint. Pass
    * `createNodeReducerHostAt(...)` for worker threads in Node.
    */
   readonly reducerHost?: ReducerHost
   /**
-   * Process workers for off-thread CAS hashing/compression, module emission, and parallel WASI processes. Without it, the runs
-   * of a `sandbox` of the caller's own still take the tab owner's helpers, in a browser page Worker.
+   * Process workers for off-thread CAS hashing/compression, module emission, and parallel WASI processes. A reducer
+   * worker starts its own; these serve a `reducerHost` default without worker threads (Node).
    */
   readonly processWorkers?: ProcessWorkers
   /** The registry finality verifier jets are asked from first (`LogSessionOptions.finalityJets`). */
   readonly finalityJets?: LogSessionOptions['finalityJets']
   /**
    * The device's heavy builtins (`chronolog:sqlite`), loaded when a program
-   * first needs one or a hint asks (docs/PERFORMANCE.md, "Lazy builtins"). Default: the given
-   * sandbox's runtime, else `createBuiltinRuntime()`.
+   * first needs one or a hint asks (docs/PERFORMANCE.md, "Lazy builtins"). Default:
+   * `createBuiltinRuntime()`.
    * One runtime may serve every session of a page's worker.
    */
   readonly builtins?: BuiltinRuntime
@@ -1917,8 +1912,7 @@ export class LogApplicationSession {
       Promise.all([preloadMLDSA65(), preloadStateTree(), preloadRights()]),
       import('./log-builtin-hints.js'),
     ])
-    const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
-      createBuiltinRuntime()
+    const builtins = options.builtins ?? createBuiltinRuntime()
     // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
     if (options.processWorkers !== undefined) cas.setOffload(options.processWorkers.casOffload())
     const reducerHost = options.reducerHost ?? (options.processWorkers !== undefined
@@ -1926,11 +1920,7 @@ export class LogApplicationSession {
       : defaultReducerHost())
     // The one worker pool also runs compute tasks (signature checks of a catch-up) where it has workers
     const computePool = isComputeRunner(reducerHost) && reducerHost.cap > 0 ? reducerHost : null
-    const sandbox = options.sandbox ?? reducerHost.sandbox({
-      builtins,
-    })
-    // For the runs this thread makes itself: a pooled host's workers have their own
-    const given = options.processWorkers, runHelpers = given !== undefined ? async () => given : defaultProcessWorkers()
+    const sandbox = reducerHost.sandbox({ builtins })
     let hints: LogBuiltinHints | null = null
     const prefetchReporter: { report?: (error: unknown) => void } = {}
     const idle = options.idlePrefetch
@@ -1955,7 +1945,7 @@ export class LogApplicationSession {
       ...(options.tagsFrom !== undefined ? { tagsFrom: options.tagsFrom } : {}),
       ...(options.engine !== undefined ? { engine: options.engine } : {}),
       ...(options.host !== undefined ? { host: options.host } : {}),
-      modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}), ...(runHelpers === undefined ? {} : { processWorkers: runHelpers }) },
+      modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
       ...(options.signing !== undefined ? { signing: options.signing } : {}),
       // Working sets can be enabled independently of speculative builtin downloads.
@@ -7668,7 +7658,7 @@ export class LogApplicationSession {
   }
 
   #sharedBranchParent(): SharedBranchParent {
-    const { sandbox: _parentSandbox, ...options } = this.#openOptions
+    const options = this.#openOptions
     return {
       app: this, closed: () => this.#closed,
       open: genesis => LogApplicationSession.open({ ...options, genesis, store: new MemoryBytesStore(), cas: this.cas, builtins: this.builtins, syncIntervalMs: options.syncIntervalMs ?? 0 }),

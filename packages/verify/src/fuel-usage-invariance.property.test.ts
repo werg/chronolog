@@ -9,13 +9,13 @@
  * Random reducer programs (phase-1 work, nested queries, crypto host calls, rejections, throws)
  * and random budgets around the exhaustion boundaries, replayed through every mix of those paths.
  */
+import { createInProcessSandbox } from '../../materializer/src/reducer-host-local.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter, type CostSchedule } from '@chronolog/kernel'
 import {
   createWorkerReducerHost,
-  QuickJsSandbox,
   serveReducerWorker,
   type ReducerInvocationInput,
   type ReducerInvocationResult,
@@ -137,7 +137,7 @@ type Replica = { readonly kind: 'cold' } | { readonly kind: 'one'; readonly sand
 async function withSandbox<T>(replica: Replica, via: number, run: (sandbox: ReducerSandbox) => Promise<T>): Promise<T> {
   if (replica.kind === 'one') return run(replica.sandbox)
   if (replica.kind === 'mixed' && via < replica.sandboxes.length) return run(replica.sandboxes[via]!)
-  const cold = new QuickJsSandbox({ vmImages: false, nestedQueryMemo: false })
+  const cold = createInProcessSandbox({ vmImages: false, nestedQueryMemo: false })
   try { return await run(cold) } finally { cold.dispose() }
 }
 
@@ -152,10 +152,10 @@ function replicas(): { readonly all: readonly Replica[]; dispose(): Promise<void
   const own = <S extends ReducerSandbox>(s: S): S => { owned.push(s); return s }
   const all: Replica[] = [
     { kind: 'cold' },
-    { kind: 'one', sandbox: own(new QuickJsSandbox()) },
-    { kind: 'one', sandbox: own(new QuickJsSandbox({ vmImages: false })) },
-    { kind: 'one', sandbox: own(new QuickJsSandbox({ nestedQueryMemo: false })) },
-    { kind: 'mixed', sandboxes: [own(new QuickJsSandbox()), own(host.sandbox({})), own(new QuickJsSandbox({ vmImages: false }))] },
+    { kind: 'one', sandbox: own(createInProcessSandbox()) },
+    { kind: 'one', sandbox: own(createInProcessSandbox({ vmImages: false })) },
+    { kind: 'one', sandbox: own(createInProcessSandbox({ nestedQueryMemo: false })) },
+    { kind: 'mixed', sandboxes: [own(createInProcessSandbox()), own(host.sandbox({})), own(createInProcessSandbox({ vmImages: false }))] },
   ]
   return {
     all,

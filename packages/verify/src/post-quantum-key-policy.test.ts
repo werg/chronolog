@@ -3,11 +3,11 @@ import * as fc from 'fast-check'
 import type { KeyHex, PrincipalId } from '@chronolog/canonical'
 import { epochKeyCommitment, KEY_BOX_SUITE_MLKEM } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   LogService, LogSession, buildLogGenesis, createLog, createLogIdentity, genesisLogId, openGroupLockbox, sealGroupLockbox,
   type GroupLockbox,
 } from '@chronolog/peer-session'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** What opening a lockbox gave: its epoch key, or the code or message it was refused with. */
 const outcome = (opening: Promise<{ readonly epochKey: Uint8Array }>) => opening.then(
@@ -67,7 +67,7 @@ describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () =
     await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_INVALID')
     // The nearest accepted case: a post-quantum creator creates and boots its log
     const genesis = await createLog(host, { creator: real })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = createInProcessSandbox()
     const session = await LogSession.open({ logId: genesis.logId, identity: real, host, genesis, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox } })
     try {
       await session.bootFromHost()

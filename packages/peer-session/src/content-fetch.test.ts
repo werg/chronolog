@@ -1,5 +1,4 @@
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import * as contentMirror from './content-mirror.js'
@@ -7,6 +6,7 @@ import { LogApplicationSession } from './log-application.js'
 import { CONTENT_FETCH_PARALLEL, CONTENT_FETCH_PART_NODES, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import { createLog, createLogIdentity, LOG_SERVICE_CONTENT_BATCH_BYTES, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const fresh = () => new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheBytes: 1 })
 const limits = (overrides: Partial<ContentFetchLimits> = {}): ContentFetchLimits => ({
@@ -74,7 +74,7 @@ describe('bounded public content retrieval', () => {
     const source = await graph()
     const publisher = new LogSession({
       logId: genesis.logId, identity, host, genesis,
-      modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
+      modules: { cas: source.cas, sandbox: createInProcessSandbox() },
     })
     await publisher.bootFromHost()
     await publisher.publishContent([source.root])
@@ -82,7 +82,7 @@ describe('bounded public content retrieval', () => {
     await cas.putRaw(source.root, source.encoded.get(source.root)!, 'public')
     const reader = new LogSession({
       logId: genesis.logId, identity, host, genesis,
-      modules: { cas, sandbox: new QuickJsSandbox() },
+      modules: { cas, sandbox: createInProcessSandbox() },
     })
     expect(await reader.fetchContent([source.root], undefined, { links: false })).toBe(0)
     expect(await cas.get(source.left, 'public')).toBeNull()
@@ -103,7 +103,7 @@ describe('bounded public content retrieval', () => {
     const source = await graph()
     const publisher = new LogSession({
       logId: genesis.logId, identity, host, genesis,
-      modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
+      modules: { cas: source.cas, sandbox: createInProcessSandbox() },
     })
     await publisher.bootFromHost()
     expect(await publisher.publishContent([source.root])).toBe(3)
@@ -116,7 +116,7 @@ describe('bounded public content retrieval', () => {
     const readerCas = fresh()
     const reader = new LogSession({
       logId: genesis.logId, identity, host, genesis,
-      modules: { cas: readerCas, sandbox: new QuickJsSandbox() },
+      modules: { cas: readerCas, sandbox: createInProcessSandbox() },
     })
     await reader.bootFromHost()
     await reader.fetchContent([next])
@@ -126,7 +126,7 @@ describe('bounded public content retrieval', () => {
     const lazyCas = fresh()
     const lazyReader = new LogSession({
       logId: genesis.logId, identity, host, genesis,
-      modules: { cas: lazyCas, sandbox: new QuickJsSandbox() },
+      modules: { cas: lazyCas, sandbox: createInProcessSandbox() },
     })
     await lazyReader.bootFromHost()
     await lazyReader.fetchContent([next], undefined, { links: false })

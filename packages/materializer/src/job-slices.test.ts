@@ -97,7 +97,7 @@ async function openChain(cas: ContentAddressedStore, job: SlicedJob, at: { reado
     inputs: inputs ?? [{ name: 'job', ref: await putSlicedJob(cas, job) }], quantumWork, clock: { epochNanoseconds: '0', nanosecondsPerWorkUnit: '1' },
   } as const
   const seedRef = await putContinuationSeed(cas, { format: CONTINUATION_SEED_FORMAT, definition: await putContinuationDefinition(cas, definition), ...at, status: 'runnable', authorityRef: await node('[]') })
-  const table = new DerivationTable({ cas, allowed: new Set([job.module]), policy: { mode: 'execute' }, claims: () => [], sandbox: { invoke: () => { throw new Error('it ran something') } } })
+  const table = new DerivationTable({ cas, allowed: new Set([job.module]), policy: { mode: 'execute' }, claims: () => [], sandbox: { invoke: () => { throw new Error('it ran something') }, runJob: () => { throw new Error('it ran something') } } })
   return ContinuationChain.open({ cas, table, definition, seedRef, acceptSeed: () => Promise.resolve(true) })
 }
 

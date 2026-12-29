@@ -3,7 +3,7 @@ import type { WorkingSet } from './hot-pages.js'
  * Derivation runs that are not reducer invocations (docs/KERNEL_WORKER.md): a `wasi-proc-v3`
  * descriptor's program, run for `DerivationTable`. A reducer host runs them where it
  * runs reducer calls (`ReducerSandbox.runJob`: on a reducer worker, so a long run never stalls the
- * session thread); a sandbox without `runJob` runs them in process. Either way `runDerivationJob`
+ * session thread, or on the host's in-process endpoint). Either way `runDerivationJob`
  * is the only executor, so output, reads, fuel and the content written are the same.
  */
 import type { ComputePriority } from '@chronolog/kernel'
@@ -53,8 +53,6 @@ export interface DerivationJobEnv {
   readonly programBuilds?: WasiProgramBuilds
   /** Where the processes of a run may compute while others do: the worker's that has the run. */
   readonly processWorkers?: ProcessWorkers
-  /** On this thread only: fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
-  readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
   /** Fetch from the log what this device's store lacks for a run, which waits for it (a host read on a reducer worker). */
   readonly fetchMissing?: FetchMissing
 }
@@ -90,7 +88,6 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(env.queryTopic === undefined ? {} : { queryTopic: env.queryTopic }),
       ...(env.programBuilds === undefined ? {} : { programBuilds: env.programBuilds }),
       ...(env.processWorkers === undefined ? {} : { workers: env.processWorkers }),
-      ...(env.fetchNodes === undefined ? {} : { fetchNodes: env.fetchNodes }),
       ...(env.fetchMissing === undefined ? {} : { fetchMissing: env.fetchMissing }),
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),
       ...(job.memoScope === undefined ? {} : { memoScope: job.memoScope }),

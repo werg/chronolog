@@ -5,7 +5,7 @@
  */
 import { admitAs, committeePolicy, createLogIdentity, type TopicOptions } from '@chronolog/peer-session'
 import { compileWasm } from '@chronolog/peer-session/canonical'
-import { MemoryBytesStore, QuickJsSandbox } from '@chronolog/peer-session/kernel'
+import { MemoryBytesStore, provideQuickJsWasm } from '@chronolog/peer-session/kernel'
 import { createLog, LogApplicationSession, LogService } from '@chronolog/peer-session/log-service'
 import type { AppModule } from './app.js'
 import { bindRules } from './bind.js'
@@ -33,11 +33,13 @@ export async function tryApp({ lean, code }: { readonly lean: AppModule; readonl
   const asked: Ask[] = []
   let answer = (ask: Ask): void => { asked.push(ask) }
   self.onmessage = (event: MessageEvent<Ask>) => answer(event.data)
-  const wasmModule = await compileWasm(quickJs, 'ui-try'), people = [createLogIdentity(), createLogIdentity()] as const, host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const wasmModule = await compileWasm(quickJs, 'ui-try')
+  provideQuickJsWasm(async () => wasmModule)
+  const people = [createLogIdentity(), createLogIdentity()] as const, host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const order = committeePolicy([people[0].publicKeyHex], 1, { quietMs: 0, intervalMs: 0 })
   const genesis = await createLog(host, { creator: people[0], finality: order, initialAuthority: admitAs(people[1].id, 'writer'), settings: over.settings?.(order) ?? {} })
   const apps = await Promise.all(people.map(async identity => LogApplicationSession.open({
-    genesis, host, identity, store: new MemoryBytesStore(), sandbox: new QuickJsSandbox({ wasmModule }), syncIntervalMs: 200, checkpoints: { trust: 'none', publishEvery: 0 },
+    genesis, host, identity, store: new MemoryBytesStore(), syncIntervalMs: 200, checkpoints: { trust: 'none', publishEvery: 0 },
   })))
   await apps[0]!.sync()
   const world = await over.setUp(apps[0]!, people)

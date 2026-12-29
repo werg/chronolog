@@ -1,7 +1,6 @@
 // Programs below a batch program as a log has them: how they begin with it, what is asked and shown of each by its topic alone, and what evidence of them costs.
 import { readFileSync } from 'node:fs'
 import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { check } from '@chronolog/state-tree'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
@@ -9,11 +8,12 @@ import {
   aboveOf, all, cbor, fact, get, key, load, MODULE, NOW, PUBLIC, set, settle, Store, topicOf,
 } from '../../materializer/src/batch-program.test-support.js'
 import { admitAs, batchConfig, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, putGenesis } from './index.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
 const ABOVE_WASM = aboveOf(WASM)
 const ABOVE = 'b1'.repeat(32), PLAIN = MODULE
-const sandbox = new QuickJsSandbox()
+const sandbox = createInProcessSandbox()
 afterAll(() => { sandbox.dispose() })
 
 describe('programs below a batch program, in a log', () => {

@@ -1,7 +1,6 @@
 import { give } from './entries.fixture.js'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { decodeAnyEntry, SIGNATURE_RECEIPTS_TASK, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -13,6 +12,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * A signed root is a candidate, not verified state (docs/CRDT_CONTRACT.md section 4): a domain's
@@ -48,7 +48,7 @@ async function publicPage() {
   const genesis = await createLog(host, { creator: owner, finality: settlement })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
@@ -193,7 +193,7 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
     await settle(app)
     const { pool, sent } = recordingPool()
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now,
-      sandbox: new QuickJsSandbox(), reducerHost: pool as unknown as ReducerHost })
+      reducerHost: { ...pool, sandbox: () => createInProcessSandbox() } as unknown as ReducerHost })
     await reader.caughtUp()
     const floor = reader.session.checkpointBaseOf('/')?.throughMs
     expect(reader.session.checkpointBaseOf('/')?.entryCount).toBe(40)
@@ -244,7 +244,7 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
     const key = generateEpochKey()
     const genesis = await createLog(host, { creator: owner, finality: settlement, settings: { '/': { readers: { group: groupId } } }, initialGroups: [groupEpoch(groupId, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)

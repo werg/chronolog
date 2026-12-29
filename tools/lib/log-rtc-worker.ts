@@ -5,7 +5,7 @@ import {
   IndexedDbBytesStore,
   LogApplicationSession,
 } from '../../packages/peer-session/src/log-service.ts'
-import { QuickJsSandbox } from '../../packages/materializer/src/quickjs-sandbox.ts'
+import { provideQuickJsWasm } from '../../packages/materializer/src/quickjs-source.ts'
 
 type PeerEndpoint = NonNullable<NonNullable<Parameters<typeof LogApplicationSession.open>[0]['peers']>['endpoint']>
 
@@ -38,6 +38,7 @@ let wasmModule: WebAssembly.Module
 try {
   identity = createLogIdentity()
   wasmModule = await globalThis.WebAssembly.compileStreaming(globalThis.fetch('/quickjs.wasm'))
+  provideQuickJsWasm(async () => wasmModule)
 } catch (error) {
   const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
   workerScope.postMessage({ workerFailure: detail })
@@ -78,7 +79,6 @@ async function open(mesh: boolean): Promise<void> {
     host,
     store,
     syncIntervalMs: 0,
-    sandbox: new QuickJsSandbox({ wasmModule }),
     ...(mesh ? { peers: { ice: { iceServers: [] }, endpoint: globalThis as unknown as PeerEndpoint } } : {}),
   })
   if (!mesh) app.setOnline(false)

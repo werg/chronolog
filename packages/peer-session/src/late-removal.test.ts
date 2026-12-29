@@ -3,7 +3,6 @@
  * later, final by votes. Where it comes too late it is never undone silently: the device writes it again, with a new key.
  */
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { beforeEach, describe, expect, it, onTestFinished } from 'vitest'
 import { assertionOf, createAuthorityEntry, AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -13,6 +12,7 @@ import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEp
 import { LogService } from './log-service-runtime.js'
 import { give, handIn } from './entries.fixture.js'
 import { stateRootOf } from './domain-tree.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const GROUP = 'd4'.repeat(32), LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 const SLACK = 1_000, MINUTE = 60_000, HOUR = 60 * MINUTE
@@ -32,7 +32,7 @@ async function page() {
     initialGroups: [groupEpoch(GROUP, key)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: who.ann, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: who.ann, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`

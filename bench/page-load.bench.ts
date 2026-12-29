@@ -25,10 +25,11 @@ import { ownedTempDir } from '../tools/lib/owned-temp.ts'
 import { join } from 'node:path'
 import { serialize } from 'node:v8'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { seedStandardModules, QuickJsSandbox } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession, LogSession, connectLogService, createLog, createLogIdentity } from '@chronolog/peer-session/log-service'
 import { notaryPolicy } from '../packages/peer-session/src/log-anchors.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const arg = (name: string): string | undefined => {
   const i = process.argv.indexOf(`--${name}`)
@@ -96,7 +97,7 @@ async function main() {
       settings: { chat: { readers: 'public' }, team: { readers: { group: 'default' } } },
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: wire(), genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: wire(), genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const imports = await seedStandardModules(cas)
     const ring = `cas:sha256-${await cas.put(utf8(RING), [], 'public')}`

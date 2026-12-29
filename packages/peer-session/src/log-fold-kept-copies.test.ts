@@ -1,4 +1,3 @@
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { DomainFoldEngine } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
@@ -6,6 +5,7 @@ import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogSession, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const COUNTER = `
 export default {
@@ -30,7 +30,7 @@ describe('kept live-fold copies on a refold from the start', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, { creator: owner })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()
     const ref = `cas:sha256-${await setupCas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     await setup.publishContent([ref.slice('cas:sha256-'.length)])

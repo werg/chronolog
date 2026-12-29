@@ -1,6 +1,6 @@
 /** Content of a private domain that a device lacks, and doesn't know where it lies: it asks the service for nothing whose name the service doesn't know already. */
+import { createInProcessSandbox } from '@chronolog/materializer'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
@@ -137,7 +137,7 @@ it('is not asked for in the clear by a query that is told its name', async () =>
 
 it('is asked of linked devices that read the domain, and of nobody else', async () => {
   const p = await notes(), { hash } = await putBlobDag(p.a.cas, utf8('nobody named this'), 'private')
-  const session = new LogSession({ logId: p.genesis.logId, identity: p.member, host: p.own, genesis: p.genesis, now: () => p.clock.t, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
+  const session = new LogSession({ logId: p.genesis.logId, identity: p.member, host: p.own, genesis: p.genesis, now: () => p.clock.t, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: createInProcessSandbox() } })
   onTestFinished(() => session.close())
   session.setGroupKey(GROUP, KEYS[0]!)
   await session.bootFromHost()

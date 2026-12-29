@@ -10,6 +10,7 @@ import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-
 import { LogService } from './log-service-runtime.js'
 import { EFFECTS_PROGRAM_REF, isVerifiedEffectRelease } from './effect-release.js'
 import { notaryPolicy } from './log-anchors.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -138,9 +139,8 @@ describe('effects on the page log', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await cas.put(utf8(PAYMENTS), [], 'public')
     await seedStandardModules(cas, ['chronolog/effects'])
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { createBuiltinRuntime, sqliteProvider } = await import('./index.js')
-    const sandbox = new QuickJsSandbox({ builtins: createBuiltinRuntime({ providers: [sqliteProvider()] }) })
+    const sandbox = createInProcessSandbox({ builtins: createBuiltinRuntime({ providers: [sqliteProvider()] }) })
     const replica = new LogSession({ logId: genesis.logId, genesis, identity: createLogIdentity(), modules: { cas, sandbox } })
     const releases = readSessionEffects(replica)
     await app.write('payments', 'pay', { amount: 5, to: 'bob' }, { operationId: 'pay-1' })

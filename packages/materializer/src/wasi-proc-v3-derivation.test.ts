@@ -7,6 +7,7 @@ import { DerivationTable } from './derivation-table.js'
 import { putWasiProcV3Derivation } from './wasi-proc-v3-derivation.js'
 import { wasiProcV3Stdin, wasiProcV3Stdout } from './wasi-proc-v3.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 /** Copies its input to its output, then does `end`. */
 const echo = (end = '') => wat(`(module
@@ -43,7 +44,7 @@ const outputOf = async (cas: ContentAddressedStore, ref: string) => JSON.parse(n
 
 /** What a log records for the request: the reference in its execution claim. */
 async function recorded(cas: ContentAddressedStore, fn: string, inputs: JsonValue, context: JsonValue): Promise<string> {
-  const table = new DerivationTable({ cas, allowed: new Set([fn]), policy: { mode: 'execute' }, sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
+  const table = new DerivationTable({ cas, allowed: new Set([fn]), policy: { mode: 'execute' }, sandbox: jobsOnlySandbox('no reducer runs here') })
   await table.resolve({ fn, inputs, context })
   return table.known({ fn, inputs, context })!.outputRoot
 }

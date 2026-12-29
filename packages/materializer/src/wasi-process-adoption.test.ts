@@ -11,6 +11,7 @@ import { DerivationTable, type DerivationTableOptions } from './derivation-table
 import { resolveExecutableIdentity } from './wasi-proc-v3.js'
 import { adoptWasiProcessProof, putWasiProcessProof, runWasiProcessForProof, type WasiProcessProof } from './wasi-process-proof.js'
 import { type Case, CASES, type Scenario, scenarioStore, type ScenarioStore } from './wasi-process-proof-fixture.js'
+import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 vi.mock('./process-proof-verifier.js', async real => (await import('../../peer-session/src/sealed-stand-in.js')).standInVerifier(await real()))
 
@@ -22,7 +23,7 @@ async function certified(st: ScenarioStore): Promise<WasiProcessProof> {
 function table(st: ScenarioStore, proofs: readonly WasiProcessProof[], options: Partial<DerivationTableOptions> = {}) {
   const rejected: string[] = []
   const t = new DerivationTable({
-    cas: st.cas, sandbox: { invoke: () => Promise.reject(new Error('no reducer sandbox')) }, allowed: new Set([st.fn]),
+    cas: st.cas, sandbox: jobsOnlySandbox('no reducer sandbox'), allowed: new Set([st.fn]),
     policy: { mode: 'execute' }, proofs: () => proofs, onProofRejected: (_drv, error) => { rejected.push((error as Error).message) },
     ...options,
   })

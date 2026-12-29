@@ -316,7 +316,7 @@ The main entry also reads content lists and blobs (`contentListNodes`, `contentR
 | `/proofs` | A run that somebody hands you: `verifyWasiProcessProof` with `wasiProcessOutput` and `wasiProcessFuel`, and `installProcessProofVerifier` for a Worker |
 | `/committee` | A committee member's seat (`joinCommittee`, `createCommitteeEngine`) and the journal of what a key signed (`ProtocolStepJournal`) |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |
-| `/sandbox` | `QuickJsSandbox`, for a page that makes its own sandbox. It comes without what runs processes, which `/kernel` loads too |
+| `/sandbox` | `QuickJsSandbox`, the reducer engine on the calling thread, to run a program outside a session. It comes without what runs processes, which `/kernel` loads too |
 | `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
 | `/webrtc`, `/webrtc-native` | Browser and Node transports |

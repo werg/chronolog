@@ -659,7 +659,7 @@ type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
   'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'genesis', 'begins', 'programs', 'initialBindings', 'now', 'after', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch',
 ])
-const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive', 'processWorkers'])
+const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 
 /** Idle prefetch of recent content: the latest entries of a fold batch, the references of each, those kept per topic, and the topics. */
 const IDLE_RECENT_FACTS = 8
@@ -1746,7 +1746,6 @@ export class LogSession {
   #authorityView: LogAuthorityView | null = null
   readonly #modulePrograms: ModulePrograms | null
   readonly #deriveOptions: NonNullable<LogSessionOptions['modules']>['derive']
-  readonly #processWorkers: NonNullable<LogSessionOptions['modules']>['processWorkers']
   readonly #residentTopics?: ReadonlySet<string>
   readonly interests: TopicAffinityController
   readonly #deferredFoldDomains = new Set<string>()
@@ -1863,7 +1862,6 @@ export class LogSession {
     this.#ensureAuthorityView()
     const modules = options.modules === undefined ? undefined : { ...options.modules }
     const derive = this.#deriveOptions = captureLogDeriveOptions(modules?.derive)
-    this.#processWorkers = modules?.processWorkers
     if (modules !== undefined) this.#claimBacklog = []
     // Two small reads, of which nobody waits here: the first content asked for is then not looked for in vain
     modules?.cas.loadWhole()?.catch(() => {})
@@ -1918,7 +1916,6 @@ export class LogSession {
           // private execution claims inside encrypted entries and falls back to local execution otherwise).
           policy: derive?.policy ?? { mode: 'execute' },
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
-          ...(modules.processWorkers === undefined ? {} : { processWorkers: modules.processWorkers }),
           proofs: drvHash => claims.proofs(drvHash, label),
           claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
           // Another device's step stays unexecuted for a while where its author may spare this device the run
@@ -14361,7 +14358,6 @@ export class LogSession {
       trialOf: (...args) => this.#trialOf(...args),
       ensureDerivations: (...args) => this.#ensureDerivations(...args),
       deriveOptions: this.#deriveOptions,
-      processWorkers: this.#processWorkers,
       get derivations() { return session.#derivations },
       fetchContentInto: (...args) => this.#fetchContentInto(...args),
       fetchForRun: (...asked) => this.#fetchForRun(...asked),

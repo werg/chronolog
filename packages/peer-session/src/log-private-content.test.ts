@@ -1,4 +1,4 @@
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { seedStandardModules } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
@@ -6,6 +6,7 @@ import { LogApplicationSession } from './log-application.js'
 import { LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -33,7 +34,7 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
     initialGroups: [groupEpoch(group, key)],
   })
   const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   await bind(setup, setupCas)
   const open = async () => {

@@ -1,7 +1,6 @@
 import { bytesToHex, hexToBytes, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { decodeEntry, draftParts, encodeEntry, encodeKernelCbor, sealHolds } from '@chronolog/kernel'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, putTreeDag, sha1Hex } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { NO_SEED, type ApprovalObject } from './approval.js'
@@ -18,6 +17,7 @@ import { LogSession, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 import { handIn } from './entries.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const ORIGIN = 'https://home.example', LOG = 'a'.repeat(64), CREATOR = 'c'.repeat(64)
 const text = (bytes: Uint8Array | null) => (bytes === null ? null : new TextDecoder().decode(bytes))
@@ -108,7 +108,7 @@ it('a page on a log gets a release, a program, a route and a change of who signs
   const genesis = await createLog(host, { creator: owner, signers: { proofs: { [passkey.id]: 'passkey' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), programs = ['1', '2'].map(n => `export default { reduce: (state, tx) => ({ ok: true, state: ${n} }), query: s => s }`)
   const modules = await Promise.all(programs.map(async source => `cas:sha256-${await cas.put(utf8(source), [], 'public')}`))
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   expect((await setup.bindTopic({ topic: 'notes', module: modules[0]!, exportName: 'default' })).ok).toBe(true)
   await setup.publishContent(modules.map(m => m.slice('cas:sha256-'.length)))

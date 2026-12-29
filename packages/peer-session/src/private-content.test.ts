@@ -1,6 +1,6 @@
 /** What programs write in a private domain, on its way to the others who read the domain: when it is sent, how often, and what the service learns of it. */
 import { hexToBytes, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
-import { clearPureWasiProcV3Memo, QuickJsSandbox } from '@chronolog/materializer'
+import { clearPureWasiProcV3Memo } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { createBuiltinRuntime } from './builtin-providers.js'
@@ -9,6 +9,7 @@ import { LogApplicationSession } from './log-application.js'
 import { LogSession } from './log-session.js'
 import type { PutContentRequest } from './log-session-types.js'
 import { caught, copies, fills, GROUP, KEYS, page, push, watched, writes } from './runs.fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 } } as const
 /** A device that runs nothing: it waits for claims, whatever their size. */
@@ -221,7 +222,7 @@ it('a bare LogSession without a private content bridge reports host-fault instea
   expect((await push(p.a, 'secret.txt', 'sealed bytes', null)).outcome).toBe('accepted')
   await p.settle(p.a)
   clearPureWasiProcV3Memo()
-  const store = new MemoryBytesStore(), sandbox = new QuickJsSandbox({ builtins: createBuiltinRuntime() })
+  const store = new MemoryBytesStore(), sandbox = createInProcessSandbox({ builtins: createBuiltinRuntime() })
   const bare = await LogSession.open({
     logId: p.genesis.logId, genesis: p.genesis, identity: p.member, host: p.host, store,
     modules: { cas: new ContentAddressedStore({ store }), sandbox, derive: EXECUTE },

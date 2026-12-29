@@ -1,7 +1,6 @@
 /** Bindings that follow a release line: whoever may write puts in what is out, and nothing but that (docs/SHOWN.md §3). */
 import { PAGE } from '@chronolog/authority'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { casRef, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import {
   buildLogGenesis, createLog, createLogIdentity, genesisLogId, LogApplicationSession, LogService, notaryPolicy, type AuthorityAssertion, type LogPrincipalIdentity,
@@ -41,7 +40,7 @@ async function syncing<T>(app: LogApplicationSession, what: Promise<T>): Promise
 async function world(signers?: Parameters<typeof createLog>[1]['signers'], interpreter?: Uint8Array) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const session = async (genesis: Parameters<typeof LogApplicationSession.open>[0]['genesis'], identity: LogPrincipalIdentity, kept = new MemoryBytesStore()) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host, store: kept, syncIntervalMs: 0, sandbox: new QuickJsSandbox() })
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: kept, syncIntervalMs: 0 })
     open.push(app)
     await app.sync()
     return app

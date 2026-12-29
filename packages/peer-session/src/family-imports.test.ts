@@ -4,7 +4,6 @@
 import { openRules } from '../../kernel/src/log-rules.fixture.js'
 import { give, written, said } from './entries.fixture.js'
 import { utf8, bytesToHex } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { DomainFoldEngine, type LogRules, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -15,6 +14,7 @@ import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { ANYONE } from '@chronolog/authority'
 import type { AuthoredEntry } from './datalog-authority.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const BOARD = `export default {
   reduce(state, tx) {
@@ -50,7 +50,7 @@ const copyOf = (parent: DomainLogGenesis) => ({
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, now?: () => number) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, ...(now ? { now } : {}) })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, ...(now ? { now } : {}) })
   await session.bootFromHost()
   return { session, cas }
 }
@@ -277,7 +277,7 @@ describe('a copy and the base facts its genesis names', () => {
     const dated = { ...body, logId: genesisLogId(body) }
     await expect(host.openLog({ genesis: dated })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    await expect(LogSession.open({ logId: dated.logId, genesis: dated, identity: owner, host, modules: { cas, sandbox: new QuickJsSandbox() } })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')
+    await expect(LogSession.open({ logId: dated.logId, genesis: dated, identity: owner, host, modules: { cas, sandbox: createInProcessSandbox() } })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')
     const baseState = forked.engine.getTopicState('board')
     const by = owner.id.slice(0, 8)
     expect(baseState).toEqual([{ by, text: 'in the base' }])
@@ -308,7 +308,7 @@ describe('a copy and the base facts its genesis names', () => {
     expect(cold.session.heldEntries('/')).toEqual([])
     const store = new MemoryBytesStore()
     const reopen = async () => {
-      const session = await LogSession.open({ logId: childGenesis.logId, identity: owner, host, store, genesis: childGenesis, modules: { cas: child.cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
+      const session = await LogSession.open({ logId: childGenesis.logId, identity: owner, host, store, genesis: childGenesis, modules: { cas: child.cas, sandbox: createInProcessSandbox() }, now: () => clock.t })
       await session.bootFromHost()
       return session
     }

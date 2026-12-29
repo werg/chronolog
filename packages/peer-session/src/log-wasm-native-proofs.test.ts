@@ -1,7 +1,8 @@
 /** A log's answers from our own proofs (docs/WASM_NATIVE_PROOFS.md): a device with nothing in its store and no option about proofs takes them, and takes no false one. */
+import { createInProcessSandbox } from '@chronolog/materializer'
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
-import { putWasiProcessProof, QuickJsSandbox, wasiProcessProofClaimNote } from '@chronolog/materializer'
+import { putWasiProcessProof, wasiProcessProofClaimNote } from '@chronolog/materializer'
 import { DeriveKeyMemo } from '../../materializer/src/derive-bridge.js'
 import { type Case, FIXTURES, runScenario, scenarioStore } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag } from '@chronolog/records'
@@ -24,7 +25,7 @@ export default {
 `
 
 it('a new device takes the answers of private-balance and private-notes from a log by their proofs, and none by a changed one', async () => {
-  const sandbox = new QuickJsSandbox()
+  const sandbox = createInProcessSandbox()
   try {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
     const reducer = await putPackageDag(cas, { name: 'test/wasm-native', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')

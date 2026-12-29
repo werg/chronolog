@@ -9,7 +9,6 @@
  */
 import type { WholeKey } from './log-keys.js'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
@@ -17,6 +16,7 @@ import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogId
 import { LogService } from './log-service-runtime.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
 import { LOG_CHANGED_SIGNAL, noticeTag } from './log-session-wire-limits.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const MEMBERS = 3
 const IDLE_MINUTES = 10
@@ -87,7 +87,7 @@ describe('an idle page', () => {
     const identities = Array.from({ length: MEMBERS }, () => createLogIdentity())
     const genesis = await createLog(service, { creator: identities[0]! })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)
@@ -174,7 +174,7 @@ describe('an idle page', () => {
     const owner = createLogIdentity(), member = createLogIdentity()
     const genesis = await createLog(service, { creator: owner })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)

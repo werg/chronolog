@@ -1,6 +1,5 @@
 /** A page and the hosts that keep it, each at an address of its own, over the real HTTP handler and client. */
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { onTestFinished } from 'vitest'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
@@ -8,6 +7,7 @@ import type { ContentHost } from './content-host.js'
 import type { LogHost } from './log-hosts.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { createLog, createLogIdentity, groupEpoch, LogSession, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 export const GROUP = 'c5'.repeat(32), LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 const KEY = new Uint8Array(32).fill(5)
@@ -78,7 +78,7 @@ export async function pageWithHosts(names: readonly string[] = ['one', 'two'], c
     creator: owner, createdAtMs: clock.t, ...rules(owner), initialGroups: [groupEpoch(GROUP, KEY)],
     settings: { b: { readers: { group: GROUP } } },
   })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: hosts[0]!.service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: hosts[0]!.service, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   setup.setGroupKey(GROUP, KEY)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`

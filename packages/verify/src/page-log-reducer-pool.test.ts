@@ -11,7 +11,7 @@
 import { give, held } from '../../peer-session/src/entries.fixture.js'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
-  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor, QuickJsSandbox, type ReducerSandbox,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor, type ReducerSandbox,
 } from '@chronolog/materializer'
 import { createWorkerReducerHost, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter } from '@chronolog/kernel'
@@ -28,6 +28,7 @@ import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
 import { wasiSpinWasm } from './wasi-spin-fixture.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const COUNTER = `export default {
   reduce(state, tx) { return { ok: true, state: { n: ((state && state.n) || 0) + Number(tx.payload.by) } }; },
@@ -86,7 +87,7 @@ async function logSetup() {
     format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
     host: { module: await pkg('test/spin-host', HOST, []), imports: {} }, maxFuel: 4_000_000_000,
   })
-  const setupSandbox = new QuickJsSandbox()
+  const setupSandbox = createInProcessSandbox()
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: setupSandbox } })
   await setup.bootFromHost()
   expect((await setup.bindTopic({ topic: 'counter', module: await pkg('test/counter', COUNTER, []), imports: {}, initialState: { n: 0 } })).ok).toBe(true)
@@ -298,7 +299,7 @@ describe('reducer pool overhead and workers on demand', () => {
       return { state, fuel }
     }
     const N = 300
-    const inProcess = new QuickJsSandbox()
+    const inProcess = createInProcessSandbox()
     const pool = createSourceReducerHost({ maxWorkers: 2 })
     hosts.push(pool)
     const onWorker = pool.sandbox({})

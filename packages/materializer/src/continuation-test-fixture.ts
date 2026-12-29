@@ -1,8 +1,9 @@
+import type { ReducerSandbox } from './reducer-host.js'
+import { createInProcessSandbox } from './reducer-host-local.js'
 import { readFileSync } from 'node:fs'
 import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, contentResourceHashes } from '@chronolog/records'
-import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { DerivationTable, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
 import { putHostDescriptor, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE } from './host-descriptor.js'
 import { ContinuationChain, CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT,
@@ -25,12 +26,12 @@ export async function continuationFixture(options: { stopAt?: number; finish?: '
   const seed: ContinuationSeed = { format: CONTINUATION_SEED_FORMAT, definition: definitionRef, sequence: options.sequence ?? 0,
     stateRef, status: 'runnable' as const, authorityRef }
   const seedRef = await putContinuationSeed(cas, seed)
-  const sandboxes: QuickJsSandbox[] = []
+  const sandboxes: ReducerSandbox[] = []
   const createTable = (policy: DerivePolicy = { mode: 'execute' }, claims: (key: string) => readonly DerivationClaim[] = () => [], replicaCas = cas) => {
-    const sandbox = new QuickJsSandbox(); sandboxes.push(sandbox)
+    const sandbox = createInProcessSandbox(); sandboxes.push(sandbox)
     const counts = { runs: 0 }
     const table = new DerivationTable({ cas: replicaCas, allowed: new Set([fn]), policy, claims,
-      sandbox: { invoke: input => { if (input.method === 'derive') counts.runs++; return sandbox.invoke(input) } } })
+      sandbox: { runJob: (job, env) => sandbox.runJob(job, env), invoke: input => { if (input.method === 'derive') counts.runs++; return sandbox.invoke(input) } } })
     return { table, counts }
   }
   const open = async (table = createTable().table, suppliedDefinition = definition, suppliedSeed = seedRef) =>

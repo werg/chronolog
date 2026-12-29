@@ -5,8 +5,8 @@
  *
  * The counters are gated (`BUDGET.savedLog`); CPU time is printed only. Prints one `SAVED_LOG` JSON line.
  */
+import { hostOf } from '../../packages/materializer/src/sandbox.fixture.js'
 import { perfCounters, utf8 } from '../../packages/canonical/src/index.js'
-import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { clearMLDSA65Memo } from '../../packages/protocol/src/primitives.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { expect, it } from 'vitest'
@@ -16,6 +16,7 @@ import { LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch 
 import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { CountingBytesStore } from './page-harness.js'
 import { BUDGET } from './budgets.js'
+import { createInProcessSandbox } from '../../packages/materializer/src/reducer-host-local.js'
 
 const LENGTHS = (process.env.BENCH_SAVED_LENGTHS ?? '20,200,800').split(',').map(Number)
 const OPENS = Number(process.env.BENCH_SAVED_OPENS ?? 6)
@@ -33,14 +34,14 @@ async function saved(length: number) {
     settings: { '/': { readers: { group: GROUP } } },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
   expect((await setup.bindTopic({ topic: 'notes', module: `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`, initialState: [] })).ok).toBe(true)
   await setup.close()
-  const store = new CountingBytesStore(), sandbox = new QuickJsSandbox(), dispose = sandbox.dispose.bind(sandbox)
+  const store = new CountingBytesStore(), sandbox = createInProcessSandbox(), dispose = sandbox.dispose.bind(sandbox)
   sandbox.dispose = () => {}
-  const open = () => LogApplicationSession.open({ genesis, identity, host: service, store, sandbox, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+  const open = () => LogApplicationSession.open({ genesis, identity, host: service, store, reducerHost: hostOf(sandbox), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
   const app = await open()
   app.session.setGroupKey(GROUP, key)
   await app.sync()

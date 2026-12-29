@@ -3,13 +3,15 @@
  * needs, and while a fold cannot go on: requests and stream attempts in an hour of simulated time, in a visible and a
  * hidden tab. Waiting backs off; a log that is gone is not asked for again until someone asks.
  */
+import { hostOf } from '../../materializer/src/sandbox.fixture.js'
 import { utf8 } from '@chronolog/canonical'
-import { HostFaultError, QuickJsSandbox } from '@chronolog/materializer'
+import { HostFaultError } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LOG_SERVICE_METHODS, LogSession, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { createInProcessSandbox } from '@chronolog/materializer'
 
 const HOUR = 3_600_000
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
@@ -23,7 +25,7 @@ async function openPage(first: Mode, visibilityState: 'visible' | 'hidden' = 'vi
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => Date.now() }), owner = createLogIdentity()
   const genesis = await createLog(service, { finality: 'none', creator: owner })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)
@@ -52,13 +54,13 @@ async function openPage(first: Mode, visibilityState: 'visible' | 'hidden' = 'vi
   const doc = Object.assign(new EventTarget(), { visibilityState: visibilityState })
   vi.stubGlobal('document', doc)
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
-  const quickjs = new QuickJsSandbox()
+  const quickjs = createInProcessSandbox()
   const sandbox = new Proxy(quickjs, { get(target, key) {
     if (key === 'invoke' && mode === 'stopped') return async () => { throw new HostFaultError('no memory') }
     const value = Reflect.get(target, key, target) as unknown
     return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
   } })
-  const app = await LogApplicationSession.open({ genesis, identity: owner, host, sandbox, store: new MemoryBytesStore(), prefetch: false })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, reducerHost: hostOf(sandbox), store: new MemoryBytesStore(), prefetch: false })
   const pulls = (from: number, to = Date.now()) => asked.filter(a => a.what !== 'watchSignals' && a.at >= from && a.at <= to)
   const show = (state: 'visible' | 'hidden') => { doc.visibilityState = state; doc.dispatchEvent(new Event('visibilitychange')) }
   return { app, asked, pulls, show, set: (next: Mode) => { mode = next }, close: async () => { const closing = app.close(); await vi.advanceTimersByTimeAsync(1_000); await closing } }
