@@ -1,7 +1,7 @@
 /** What a device wrote without a host goes to it in one request (`publishTogether`), whole or not at all. */
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { GROUP, LIST, PATIENCE_MS, pageWithHosts } from './hosts.fixture.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { buildLogGenesis, createLogIdentity, groupEpoch, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
@@ -120,4 +120,17 @@ it('changes whose time others may have closed do not go together', async () => {
   expect(p.sent()).toEqual([])
   p.app.setOnline(true)
   await expect.poll(async () => { await p.app.sync(); return [p.app.session.pendingCount, p.app.topic('c')] }, SOON).toEqual([0, ['late']])
+}, 60_000)
+
+it('a sync counts the writes that opened the log, once', async () => {
+  const p = await begun(), ben = createLogIdentity()
+  await p.make(ben)
+  const { session } = p.app, syncs = vi.spyOn(session, 'syncWithHost')
+  p.app.setOnline(true)
+  await p.app.sync()
+  await p.app.sync()
+  // Beside it only a change that the page makes once it is there
+  expect(p.sent().filter(call => call !== 'submitEntries')).toEqual(['openLog'])
+  const counts = await Promise.all(syncs.mock.results.map(async ({ value }) => ((await value) as { readonly pushedCount: number }).pushedCount))
+  expect([counts.reduce((sum, n) => sum + n, 0), session.pendingCount]).toEqual([2, 0])
 }, 60_000)
