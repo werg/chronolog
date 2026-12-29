@@ -40,6 +40,7 @@ export { assertImageable } from './wasm-image.js'
 export { WASM_OUT_OF_FRAMES_EXPORT, validateWasmModule } from './wasm-instrumentation.js'
 export * from './wasm-rules.js'
 export * from './program-builds.js'
+export * from './prebuilt-programs.js'
 export {
   WASM_CONTINUATION_COMPILER, emitWasmContinuationModule,
   type ContinuationProfile, type WasmContinuationProgram, type EmittedModuleBuilds, type EmittedModuleVariant,

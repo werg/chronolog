@@ -18,7 +18,7 @@ type Entry = (...args: (number | bigint)[]) => CallResults
 type Enter = (entry: Entry) => (...args: (number | bigint)[]) => CallResults | Promise<CallResults>
 
 /** `holds`: the functions whose forms the module has; it puts them into the table itself, but for those that `exported` names. */
-interface ResumeForm { readonly module: WebAssembly.Module; readonly holds: readonly number[]; readonly callees: readonly number[]; readonly exported: readonly number[] }
+export interface ResumeForm { readonly module: WebAssembly.Module; readonly holds: readonly number[]; readonly callees: readonly number[]; readonly exported: readonly number[] }
 
 /**
  * The most functions that one module of resumed forms holds. A deep stack needs hundreds at once, and one module for each takes
@@ -31,7 +31,8 @@ export class StoppableProgram {
   /** Of a function, the module that has its form: with those of the functions that were needed with it. */
   readonly #forms = new Map<number, ResumeForm>()
   readonly #compiling = new Map<number, Promise<ResumeForm>>()
-  constructor(readonly code: PausingCode) {}
+  /** `whole`: one module with the forms of all functions, from a host that compiles nothing (`providePrebuiltPrograms`). */
+  constructor(readonly code: PausingCode, readonly whole?: ResumeForm) {}
   /** The module of each group of them, one after the other: the bytes of one are good until the next is made. */
   *#make(numbers: readonly number[]): Generator<{ readonly some: readonly number[]; readonly module: ReturnType<PausingCode['resumeModule']> }> {
     for (let i = 0; i < numbers.length; i += FORMS_TOGETHER) {
@@ -40,6 +41,7 @@ export class StoppableProgram {
     }
   }
   async forms(numbers: readonly number[]): Promise<readonly ResumeForm[]> {
+    if (this.whole !== undefined) return [this.whole]
     for (const { some, module: { bytes, callees, exported } } of this.#make(numbers.filter(n => !this.#forms.has(n) && !this.#compiling.has(n)))) {
       const made = compileWasm(bytes, 'wasm-continuation-resumed').then(module => {
         const form = { module, holds: some, callees, exported }
@@ -52,6 +54,7 @@ export class StoppableProgram {
   }
   /** The same without a wait. */
   formsNow(numbers: readonly number[]): readonly ResumeForm[] {
+    if (this.whole !== undefined) return [this.whole]
     for (const { some, module: { bytes, callees, exported } } of this.#make(numbers.filter(n => !this.#forms.has(n)))) {
       const form = { module: compileWasmSync(bytes, 'wasm-continuation-resumed'), holds: some, callees, exported }
       for (const n of some) this.#forms.set(n, form)

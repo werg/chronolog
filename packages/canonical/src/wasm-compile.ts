@@ -155,6 +155,21 @@ export function compileAsyncFirst(bytes: Uint8Array): boolean {
   return !syncOnly && bytes.byteLength > WASM_SYNC_COMPILE_LIMIT
 }
 
+/** Modules that the host brings compiled, by the hex SHA-256 of the bytes each stands for. */
+const provided = new Map<string, WebAssembly.Module>()
+
+/**
+ * Where a host may compile nothing at run time (a Cloudflare Worker, whose modules are part of its deployment),
+ * it gives here what it brings: whoever then asks for one of these bytes to be compiled gets the module. The host answers
+ * for what it gives (`prebuildProgram` makes the pairs).
+ */
+export function provideWasmModules(modules: Readonly<Record<string, WebAssembly.Module>>): void {
+  for (const [hash, module] of Object.entries(modules)) provided.set(hash, module)
+}
+/** Nothing is hashed on a host that brings nothing. */
+const providedFor = (bytes: Uint8Array): WebAssembly.Module | undefined =>
+  provided.size === 0 ? undefined : provided.get(bytesToHex(sha256Sync(bytes)))
+
 type WasmBytes = Uint8Array<ArrayBuffer>
 
 const own = (bytes: Uint8Array): WasmBytes =>
@@ -173,6 +188,8 @@ export async function compileWasm(
   site: string,
   options?: { readonly cacheCode?: boolean },
 ): Promise<WebAssembly.Module> {
+  const brought = providedFor(bytes)
+  if (brought !== undefined) return brought
   if (syncOnly) return compileWasmSync(bytes, site)
   wasmCompileCounters.async++
   perfCount('wasm.compile.async')
@@ -215,6 +232,8 @@ export async function compileWasmStreaming(response: Response, site: string): Pr
  * `WASM_SYNC_COMPILE_LIMIT` also as `wasm.compile.sync-large` (and `:<site>`).
  */
 export function compileWasmSync(bytes: Uint8Array, site: string): WebAssembly.Module {
+  const brought = providedFor(bytes)
+  if (brought !== undefined) return brought
   wasmCompileCounters.sync++
   perfCount('wasm.compile.sync')
   if (bytes.byteLength > WASM_SYNC_COMPILE_LIMIT) {
