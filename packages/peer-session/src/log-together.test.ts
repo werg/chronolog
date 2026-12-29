@@ -328,3 +328,24 @@ it('a change taken back while an earlier one goes out is not sent after it', asy
   expect(p.app.members().map(member => member.principalHex)).toContain(cat.id)
   expect(p.app.members().map(member => member.principalHex)).not.toContain(dee.id)
 }, 60_000)
+
+it.each(['takes', 'refuses'])('a time asked to be closed while a write waits is asked for once the host has it: it %s the joint request', async does => {
+  let taken = false
+  const asked: { domain: string; after: boolean }[] = []
+  const p = await hosted(api => ({
+    submitTogether: async (...given) => { if (does === 'refuses') throw new Error('FORBIDDEN: not all of it at once'); const out = await api.submitTogether(...given); taken = true; return out },
+    submitEntries: async (...given) => { const out = await api.submitEntries(...given); if (given[1].domain === '/') taken = true; return out },
+    askClosing: async (logId, request) => { asked.push({ domain: request.body.domain, after: taken }); return api.askClosing(logId, request) },
+  })), { session } = p.app
+  await p.bindNew('c')
+  await p.app.write('a', 'add', 'two')
+  const two = await written(p.app, 'a', 'two')
+  session.askClosing('a', two)
+  expect(asked).toEqual([])
+  session.setOnline(true)
+  await session.publishTogether()
+  // Not before the write is there: a time closed without it would shut it out
+  expect(asked.length).toBe(does === 'takes' ? 1 : 0)
+  await session.publishPending()
+  expect(asked).toEqual([{ domain: session.domainOf('a'), after: true }])
+}, 60_000)

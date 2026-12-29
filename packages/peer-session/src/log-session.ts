@@ -5943,7 +5943,7 @@ export class LogSession {
       withoutKnown: entry => this.#withoutKnown(entry),
       ask: call => this.#withHostClock(call),
       begun: () => { this.#begun() },
-      there: ({ domain, ...given }, { copy }) => { this.#handIn(domain, copy, given.entry); this.#noteThere(given) },
+      there: ({ domain, ...given }, { copy }) => { this.#handIn(domain, copy, given.entry); this.#noteThere(given); this.#askNowThere(domain, copy) },
       given: rows => {
         for (const row of rows) this.#noteGiven(row)
         this.#settleChanges()
@@ -8183,13 +8183,18 @@ export class LogSession {
     for (const [i, res] of results.entries()) if (res.ok) {
       this.#handIn(domain, res.entry.copy, items[i]!.entry)
       if (res.entry.wants !== undefined) wants.push(...res.entry.wants)
-      const asked = this.#asksWaiting.get(res.entry.copy), at = asked === undefined ? undefined : this.#entries.known.get(domain)?.get(asked)?.head.at
-      if (this.#asksWaiting.delete(res.entry.copy) && at != null) this.#askThrough(domain, asked!, at)
+      this.#askNowThere(domain, res.entry.copy)
       this.noteSent([res.entry.copy], sentMs)
       if (res.clock !== undefined) this.noteVoterClock(res.clock.by ?? null, res.entry.copy, res.clock.at)
     }
     if (wants.length > 0) await this.#giveWanted(votedOn(domain)!, wants)
     return results
+  }
+
+  /** The service has an entry now: where somebody waits for its time to be closed, it is asked (`askClosing`). */
+  #askNowThere(domain: string, copy: string): void {
+    const asked = this.#asksWaiting.get(copy), at = asked === undefined ? undefined : this.#entries.known.get(domain)?.get(asked)?.head.at
+    if (this.#asksWaiting.delete(copy) && at != null) this.#askThrough(domain, asked!, at)
   }
 
   /** One page of `domain` from the service, after these cursors. What this device handed in itself comes back as a row alone, and gets its bytes here. */
