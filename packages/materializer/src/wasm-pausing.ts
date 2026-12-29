@@ -252,7 +252,8 @@ export async function compilePausingElsewhere(bytes: Uint8Array, options: Pausin
     }))
     parts = await elsewhere(works)
   }
-  const { meta, bytes: made, source } = rustPausingCompile(bytes, options, parts ?? undefined, reject)
+  // Parts that came were made of what the split checked. Without them the module is checked and rewritten here, in one
+  const { meta, bytes: made, source } = rustPausingCompile(bytes, options, parts ?? undefined, reject, parts === null ? undefined : prepared?.heights)
   assertWasmCompilable(made)
   const code = wrapPausingCode(source, meta, options.pages, options.exactTrap === true, false)
   return { ...code, ...framesIn([{ base: 0, code }]), bytes: made, pages: options.pages, source }

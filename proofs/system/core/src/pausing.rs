@@ -3825,6 +3825,7 @@ pub fn compile_pausing_with_parts(
     bytes: &[u8],
     options: &PausingOptions,
     parts: Vec<PausingPart>,
+    prepared: Option<Vec<u32>>,
 ) -> Result<CompiledPausing, Rejected> {
     let meter_opts = MeterOptions {
         allow_wasi_imports: options.allow_wasi_imports,
@@ -3835,10 +3836,17 @@ pub fn compile_pausing_with_parts(
         validate_only: true,
         ..Default::default()
     };
-    meter_options(bytes, &meter_opts)?;
+    // Who has the heights has them from `prepare_pausing_works` of these bytes and options, which checked the module
+    if prepared.is_none() {
+        meter_options(bytes, &meter_opts)?;
+    }
     let pages = (options.memory_max_bytes / 65_536) as u32;
     let src = read_source(bytes, pages, options.linking, options.forks)?;
-    let heights = find_heights(&src)?;
+    let heights = match prepared {
+        Some(heights) if heights.len() == src.defined => heights,
+        Some(_) => return rej("prepared_of_another_module"),
+        None => find_heights(&src)?,
+    };
     let deepest = options.max_depth.unwrap_or(WASM_MAX_CALL_DEPTH_U32);
     if deepest < WASM_MAX_CALL_DEPTH_U32 || deepest >= (1 << 30) {
         return rej("max_depth");
@@ -3870,7 +3878,7 @@ pub fn compile_pausing_with_parts(
 }
 
 pub fn compile_pausing(bytes: &[u8], options: &PausingOptions) -> Result<CompiledPausing, Rejected> {
-    compile_pausing_with_parts(bytes, options, Vec::new())
+    compile_pausing_with_parts(bytes, options, Vec::new(), None)
 }
 
 pub fn emit_pausing_part(

@@ -32,6 +32,7 @@ struct State {
     schedules: ScheduleStore,
     pausing: PausingStore,
     parts: Vec<PausingPart>,
+    heights: Vec<u32>,
 }
 
 static mut STATE: Option<State> = None;
@@ -44,6 +45,7 @@ fn state() -> &'static mut State {
             schedules: ScheduleStore::new(),
             pausing: PausingStore::new(),
             parts: Vec::new(),
+            heights: Vec::new(),
         })
     }
 }
@@ -316,13 +318,20 @@ pub extern "C" fn pausing_compile(
     max_depth: u32,
     stack_bytes: u64,
 ) -> i32 {
-    let State { input, output, pausing, parts, .. } = state();
-    let parts = std::mem::take(parts);
+    let State { input, output, pausing, parts, heights, .. } = state();
+    let (parts, heights) = (std::mem::take(parts), std::mem::take(heights));
     let Some(mode) = linking_mode(linking) else {
         return set_error(output, "invalid_linking_mode");
     };
     let parts = if flags & 128 != 0 { parts } else { Vec::new() };
-    pausing_ffi::compile(pausing, &input[..size], flags, mode, pages, memory_max_pages, max_depth, stack_bytes, parts, output)
+    let prepared = (flags & 256 != 0).then_some(heights);
+    pausing_ffi::compile(pausing, &input[..size], flags, mode, pages, memory_max_pages, max_depth, stack_bytes, parts, prepared, output)
+}
+
+#[no_mangle]
+pub extern "C" fn pausing_heights(size: usize) {
+    let State { input, heights, .. } = state();
+    pausing_ffi::set_heights(heights, &input[..size]);
 }
 
 #[no_mangle]

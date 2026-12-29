@@ -42,6 +42,7 @@ interface PassExports {
   pausing_active_data(key: bigint): number
   pausing_cache_count(): number
   pausing_part(size: number, first: number): number
+  pausing_heights(size: number): void
 }
 
 let compiled: WebAssembly.Module | undefined
@@ -518,6 +519,8 @@ export function rustPausingCompile(
   options: RustPausingOptions,
   parts: readonly RustPausingPartData[] | undefined,
   onReject: (reason: string) => never,
+  /** What `rustPausingWorks` of the same bytes and options found, which checked them: they are not checked again. */
+  heights?: Int32Array,
 ): { readonly meta: RustPausingMeta; readonly bytes: Uint8Array<ArrayBuffer>; readonly source: Uint8Array<ArrayBuffer> } {
   return withPassInstance(p => {
     const hasParts = parts !== undefined && parts.length > 0
@@ -527,9 +530,13 @@ export function rustPausingCompile(
       writeInput(p, encoded)
       if (p.pausing_part(encoded.byteLength, i === 0 ? 1 : 0) < 0) onReject(readError(p))
     }
+    if (heights !== undefined) {
+      writeInput(p, new Uint8Array(heights.buffer, heights.byteOffset, heights.byteLength))
+      p.pausing_heights(heights.byteLength)
+    }
     writeInput(p, bytes)
     const a = encodePausingArgs(options, hasParts)
-    const rc = p.pausing_compile(bytes.byteLength, a.flags, a.linking, a.pages, a.maxPages, a.maxDepth, a.stackBytes)
+    const rc = p.pausing_compile(bytes.byteLength, a.flags | (heights === undefined ? 0 : 256), a.linking, a.pages, a.maxPages, a.maxDepth, a.stackBytes)
     if (rc < 0) onReject(readError(p))
     const r = new BinReader(viewOutput(p))
     const meta = readPausingMeta(r)

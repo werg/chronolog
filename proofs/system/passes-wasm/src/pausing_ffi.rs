@@ -184,6 +184,12 @@ fn write_meta(out: &mut Vec<u8>, key: u64, code: &PausingCode) {
     }
 }
 
+/// The heights that `prepare` gave, for the `compile` that joins the parts.
+pub fn set_heights(heights: &mut Vec<u32>, input: &[u8]) {
+    heights.clear();
+    heights.extend(input.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+}
+
 /// One part that was made elsewhere, for the `compile` that joins them. `first` begins the parts of another program.
 pub fn add_part(parts: &mut Vec<PausingPart>, input: &[u8], first: bool, output: &mut Vec<u8>) -> i32 {
     output.clear();
@@ -261,6 +267,7 @@ pub fn compile(
     max_depth: u32,
     stack_bytes: u64,
     parts: Vec<PausingPart>,
+    prepared: Option<Vec<u32>>,
     output: &mut Vec<u8>,
 ) -> i32 {
     output.clear();
@@ -279,7 +286,7 @@ pub fn compile(
         stack_bytes: if flags & 64 != 0 { Some(stack_bytes) } else { None },
         linking,
     };
-    match compile_pausing_with_parts(input, &opts, parts) {
+    match compile_pausing_with_parts(input, &opts, parts, prepared) {
         Ok(compiled) => {
             let mut meta_buf = Vec::new();
             let key = store.insert(compiled.code);
