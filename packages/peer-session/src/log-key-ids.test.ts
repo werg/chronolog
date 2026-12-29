@@ -25,7 +25,7 @@ function receiver(listed: Map<unknown, Uint8Array>, now: () => number = () => Da
   const lifetime = new AbortController()
   const host: LogSignalsHost = {
     logId: LOG_ID, id: me.id, signingSeed: me.signingSeed, lifetime: lifetime.signal, now,
-    mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: keyId => listed.get(keyId) ?? null,
+    mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, passKey: () => undefined, keyOf: keyId => listed.get(keyId) ?? null,
     seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
     relay: async () => undefined, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
   }
@@ -42,7 +42,7 @@ describe('signal frames by key id', () => {
     const me = createLogIdentity(), relayed: Uint8Array[] = [], lifetime = new AbortController()
     const signals = new LogSignals({
       logId: LOG_ID, id: me.id, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: () => null,
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, passKey: () => undefined, keyOf: () => null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async frame => { relayed.push(frame) }, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
     })

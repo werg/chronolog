@@ -32,7 +32,7 @@ function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes
     const other = name === 'a' ? 'b' : 'a'
     const host: LogSignalsHost = {
       logId: LOG_ID, id: ids[name].id, signingSeed: ids[name].signingSeed, lifetime: lifetime.signal, now: () => Date.now() + skew[name],
-      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: keyId => keys.get(keyId) ?? null,
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, passKey: () => undefined, keyOf: keyId => keys.get(keyId) ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async bytes => {
         relayed[name].push(bytes)
@@ -141,7 +141,7 @@ describe('presence hash chains', () => {
     const keys = new Map<unknown, Uint8Array>([p.ids.a, p.ids.b, c].map(id => [id.id, id.publicKey]))
     const third = new LogSignals({
       logId: LOG_ID, id: c.id, signingSeed: c.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: keyId => keys.get(keyId) ?? null,
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, passKey: () => undefined, keyOf: keyId => keys.get(keyId) ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async () => undefined, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
     }, { presenceTtlMs: 1_500 })

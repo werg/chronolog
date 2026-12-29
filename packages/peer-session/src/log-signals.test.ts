@@ -7,6 +7,7 @@ import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fi
 import { notaryPolicy } from './log-anchors.js'
 import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { ANYONE } from '@chronolog/authority'
 import { signHostRequest } from './datalog-authority.js'
 import { rightsWork } from '@chronolog/authority/rights'
 import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, signalClockOffset, verifyLogSignalFrame } from './log-signal-frame.js'
@@ -399,6 +400,32 @@ describe('signals on the mesh and the relay', () => {
       await vi.waitFor(() => expect(streams).toBe(2), { timeout: 5_000 })
       await vi.waitFor(() => expect(relayed).toBe(2), { timeout: 5_000 })
     } finally { await app.close() }
+  }, 30_000)
+
+  it('two guests that have signed nothing see each other where the service that relays is not the one asked for keys', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const host = {
+      address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      // The relay holds a guest's key in its own memory; whoever answers `keys` here has nothing by it
+      keys: async () => [],
+      relaySignalFrame: service.relaySignalFrame.bind(service),
+      watchSignals: service.watchSignals.bind(service),
+    } as unknown as LogServiceApi
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, initialAuthority: [{ relation: 'grant', subject: ANYONE, role: 'writer', target: 'topic:feed' }] })
+    const open = () => LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, presence: { ttlMs: 1_500 } })
+    const first = await open(), second = await open()
+    try {
+      await first.sync()
+      await second.sync()
+      await first.presence.set({ name: 'first' })
+      await second.presence.set({ name: 'second' })
+      await vi.waitFor(() => expect(second.presence.get(first.id)?.state).toEqual({ name: 'first' }), { timeout: 10_000 })
+      await vi.waitFor(() => expect(first.presence.get(second.id)?.state).toEqual({ name: 'second' }), { timeout: 10_000 })
+    } finally {
+      await first.close()
+      await second.close()
+    }
   }, 30_000)
 
   it('a visitor on a page it only reads hears signals and sends none: no frame, no refusal', async () => {

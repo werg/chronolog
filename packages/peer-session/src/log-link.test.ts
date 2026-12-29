@@ -288,7 +288,7 @@ describe('links between members', () => {
     const lifetime = new AbortController()
     const signals = new LogSignals({
       logId, id: member.id, signingSeed: member.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: id => [author, third].find(k => k.id === id)?.publicKey ?? null,
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, passKey: () => undefined, keyOf: id => [author, third].find(k => k.id === id)?.publicKey ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async () => undefined, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
     })
@@ -346,7 +346,7 @@ describe('link frames and sibling tabs', () => {
     const lifetime = new AbortController()
     const tab = (siblings: LogSignalSiblingsFactory) => new LogSignals({
       logId, id: device.id, signingSeed: device.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: id => [device, peer].find(k => k.id === id)?.publicKey ?? null,
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, passKey: () => undefined, keyOf: id => [device, peer].find(k => k.id === id)?.publicKey ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async () => undefined, wakeRelay: () => undefined, claimsAsked: () => undefined, drafted: () => undefined,
     }, { presenceTtlMs: 30_000, siblings })

@@ -185,6 +185,8 @@ export interface LogSignalsHost {
   readonly keyOf: KeyOf
   /** A frame waits for the key of `id`: get it from whoever has it, then call `authorityChanged`. */
   missesKey(id: PrincipalId): void
+  /** A key that came beside a relayed frame: kept in passing under the id it hashes to. */
+  passKey(key: Uint8Array): void
   /** Whether `device` reads the log (the mesh links readers). */
   isReader(device: PrincipalId): boolean
   /** `group`: for its readers alone (null: in clear). Undefined: as the log's signals are. */
@@ -722,9 +724,13 @@ export class LogSignals {
     return this.#admit(atReceiverClock(frame, offset), { link: signalMember(peer, session) }, frame.issuedAtMs)
   }
 
-  /** A signal the service relayed: its payload must carry a frame; who relayed it is ignored. */
+  /**
+   * A signal the service relayed: its payload must carry a frame, and may carry its author's key
+   * where the log does not store it; who relayed it is ignored.
+   */
   receiveRelayed(payload: unknown): Promise<boolean> {
-    const bytes = (payload as { f?: unknown } | null)?.f
+    const { f: bytes, k } = (payload ?? {}) as { f?: unknown; k?: unknown }
+    if (k instanceof Uint8Array) this.#host.passKey(k)
     if (!(bytes instanceof Uint8Array)) { this.#diag.dropped.invalid += 1; return Promise.resolve(false) }
     return this.#receive(bytes, 'relay')
   }

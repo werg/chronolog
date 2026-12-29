@@ -4870,7 +4870,7 @@ export class LogService {
    */
   async relaySignalFrame(logId: string, frame: Uint8Array, to: string | null = null, keys: readonly WholeKey[] = []): Promise<{ readonly ring: string; readonly seq: number }> {
     if (isTagMail(frame)) return this.#relayTagMail(logId, frame, to)
-    const { author, topic, ring } = await this.#run(async () => {
+    const { author, topic, ring, beside } = await this.#run(async (): Promise<{ author: PrincipalId; topic: string; ring: SignalRing; beside?: Uint8Array | undefined }> => {
       const log = await this.#getLog(logId)
       if (isPresenceTick(frame)) return this.#checkPresenceTick(log, frame, to)
       // On a private log no answer tells a stranger which it was, a frame under a wrong name or one that names nobody here
@@ -4907,11 +4907,14 @@ export class LogService {
         const local = atReceiverClock(f, offset)
         ring.chains.set(key, { author: f.author, issuedAtMs: local.issuedAtMs, expiresAtMs: local.expiresAtMs, steps: f.chain.steps, stepMs: f.chain.stepMs, step: 0, value: hexToBytes(f.chain.head) })
       }
-      return { author: f.author, topic: f.topic, ring }
+      // Held here alone (a guest that only sends live signals): a host may answer `keys` with another
+      // service than the one that relays, so the listeners get the key with the frame
+      const held = this.#knownKeys.get(place)
+      return { author: f.author, topic: f.topic, ring, beside: held?.stored === false ? held.key : undefined }
     })
     ring.seq += 1
     // The frame names its author, and nobody trusts these fields
-    ring.items.push({ seq: ring.seq, from: author, to, topic, payload: { f: frame }, sentAtMs: this.#now() })
+    ring.items.push({ seq: ring.seq, from: author, to, topic, payload: { f: frame, ...(beside === undefined ? {} : { k: beside }) }, sentAtMs: this.#now() })
     if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
     this.#emitSignal(logId, ring.items[ring.items.length - 1]!)
     return { ring: ring.id, seq: ring.seq }
