@@ -145,8 +145,21 @@ CPython in the image, warm, runs about 11,000,000,000 fuel a second on this serv
 in 0.45 s, 2026-12-29), so a quantum chain of four such billions is under half a second of it. A phone is several times
 slower. Claude Code's memory is over the noting bound, so none of its steps are made again.
 
-A second device that opens the OS while Claude Code waits at its prompt, in the same harness, shows the screen after about
-25 s and then answers a key in 0.2 to 0.6 s. Of 25 s the second device's one thread was busy 23.
+A second device that opens the OS while Claude Code waits at its prompt, in the same harness, shows the screen after 21 to
+32 s (six runs at 8f6d45e3a) and then answers a key in 0.2 to 0.7 s; its one thread is busy for nearly all of the start.
+Until then about half of such runs had not finished after ten minutes. A device that had not made the program's memory
+again itself got the pages it lacked one at a time, and the step started over after each: a private topic had no way to ask
+for many at once, and neither had the read of a whole image. Measure a second device several times, since which of the two
+it does varies from run to run.
+
+## Not done: saved memory is never deleted
+
+About 40 s of Claude Code leaves 824 MB of content in a store: 524 MB of memory pages (23 images of about 148 MB, which
+share pages), 268 MB of pieces of 64 KiB and more (204 MB of them the program) and 32 MB of the rest. Every step's output
+names its checkpoint, and the log's fold keeps every step's output, so every saved image stays reachable. Log sessions also
+name no owners to the store's collector, which would delete content in use if it ran. Deleting older images means that a
+device can no longer open old checkpoints from its own store. That needs a rule for which outputs are kept and which only
+named, and owners for what is kept.
 
 ## Order
 
