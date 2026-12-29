@@ -47,7 +47,6 @@ fn module(body: &str) -> Vec<u8> {
 fn asked() -> Invocation {
     Invocation {
         args: vec!["prog".into()],
-        cwd: "/".into(),
         max_fuel: 1 << 20,
         max_memory_bytes: 1 << 20,
         ..Default::default()
@@ -76,7 +75,7 @@ fn left(program: &Program, run: &Run) -> Vec<u64> {
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let left = leftovers(&used, &program.boundary(&run.shown));
+    let left = leftovers(&used, &program.boundary(run, &run.shown));
     let mut about: Vec<u64> = left.iter().map(|(tag, ..)| *tag).collect();
     about.sort_unstable();
     about.dedup();

@@ -382,9 +382,9 @@ impl Layer {
         Ok((numbers.collect(), self.fold.prove(tape, rng)?))
     }
 }
-/// The circuits that were made, since a part's check doesn't depend on how many there are in all, nor that of a shard on the run's modules: by the class of the shards and how many one of its proofs is about, or by the
-/// number of places in the proof of the modules, with no shard.
-type Layers = HashMap<(What, usize, usize), Arc<Layer>>;
+/// The circuits that were made, since a part's check doesn't depend on how many there are in all, nor that of a shard on the run's modules: by the places of the run's modules, the class of the shards and how many one
+/// of its proofs is about. With no shard it is that of the proof of the modules. A circuit of one set of places isn't another's: a shard's root names them all.
+type Layers = HashMap<(What, &'static [[usize; 2]], usize, usize), Arc<Layer>>;
 
 impl Shards {
     /// `known`: those of its layers that aren't there yet are added.
@@ -396,12 +396,12 @@ impl Shards {
             What::Translation => Of::One(Class::new(stated::translation(), class, shards, INNER)?),
             What::Process | What::Slice => {
                 let of = Apart::new_beside(what.beside(), class, shards, modules, INNER)?;
-                let layer = match known.get(&(what, modules.len(), 0)) {
+                let layer = match known.get(&(what, modules, 0, 0)) {
                     Some(layer) => layer.clone(),
                     None => {
                         let zeros = vec![B128::new(0); of.pair.modules.n_in_common() + 2 * (modules.len() + 1)];
                         let layer = Layer::new(part_of_modules(&of, &zeros, None)?, 1);
-                        known.insert((what, modules.len(), 0), layer.clone());
+                        known.insert((what, modules, 0, 0), layer.clone());
                         layer
                     }
                 };
@@ -419,12 +419,12 @@ impl Shards {
         while this.n_shards() / this.below(this.layers.len()) > left || is_apart && this.layers.is_empty() {
             let at = this.layers.len();
             let shards = this.below(at) * this.at_once(at);
-            let layer = match known.get(&(what, class, shards)) {
+            let layer = match known.get(&(what, modules, class, shards)) {
                 Some(layer) => layer.clone(),
                 None => {
                     let zeros = vec![B128::new(0); this.system().n_in_common()];
                     let layer = Layer::new(this.part(at, &zeros, 0, None)?, shards);
-                    known.insert((what, class, shards), layer.clone());
+                    known.insert((what, modules, class, shards), layer.clone());
                     layer
                 }
             };
@@ -716,6 +716,17 @@ mod tests {
                 wrong.push(size);
             }
         }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A prover makes the circuits of one size by itself, and the list of pins is made with layers kept from size to size. Both have to come to the same, also
+    /// for the sizes of the later sets of places, which large programs take. Needs the artifacts that the pins were made with.
+    #[test]
+    fn every_set_of_places_is_set_up_as_pinned() {
+        let wrong: Vec<_> = (0..SETS.len())
+            .map(|set| set * LONG.len() + 7)
+            .filter_map(|size| SetUp::new(What::Slice, size).err().map(|why| (size, why.to_string())))
+            .collect();
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 

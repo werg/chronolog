@@ -101,15 +101,17 @@ impl<'a> Opened<'a> {
         let wanted = wanted(head, total, used);
         let chunks = content::check(hash, total, &wanted, &mut rest)?;
         *supplied = rest;
-        if chunks.len() != head + used.len() {
+        let (first, chunks) = chunks.split_at_checked(head).ok_or(Why::Refused)?;
+        let read = Head::read(&first.concat())?;
+        // The hash doesn't bind the count where the end of the file isn't asked for, and the head, which it does, says it. A wrong one is the supplier's and says nothing of the list
+        if read.total() != total as u64 {
+            return Err(Why::Missing);
+        }
+        if chunks.len() != used.len() {
             // The list names the head, or what there isn't
             return Err(Why::Refused);
         }
-        let (first, chunks) = chunks.split_at(head);
-        let head = Head::read(&first.concat())?;
-        if head.total() != total as u64 {
-            return Err(Why::Refused);
-        }
+        let head = read;
         Ok(Self {
             head,
             chunks: chunks.iter().copied().zip(used).collect(),
