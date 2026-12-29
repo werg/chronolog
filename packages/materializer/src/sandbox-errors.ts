@@ -10,6 +10,13 @@ const UNSUPPORTED_SCOPE_BRAND = Symbol.for('chronolog.UnsupportedInterpretationS
 
 /** Errors a reducer invocation ends with, shared by the sandbox and the reducer host (reducer-host.ts). */
 
+/**
+ * An error that a run is kept waiting with, such as one that ends a step so it can start over, lets go of its stack here:
+ * until a stack is read, an engine keeps the functions on it with all that they see, a program's instance and memory among
+ * them.
+ */
+const releaseStack = (error: Error): void => { void error.stack }
+
 /** Uncatchable host-level signal that a required CAS chunk/module is missing locally. */
 export class MissingDependencyError extends Error {
   readonly code = 'MISSING_DEPENDENCY' as const
@@ -18,6 +25,7 @@ export class MissingDependencyError extends Error {
   constructor(readonly hash: string, readonly kind: 'cas' | 'module' | 'sqlite' | 'op' = 'cas', readonly parent?: string, readonly source?: string) {
     super(`MISSING_DEPENDENCY:${kind}/${hash}`)
     this.name = 'MissingDependencyError'
+    releaseStack(this)
   }
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (MISSING_DEP_BRAND in value || Object.prototype.isPrototypeOf.call(MissingDependencyError.prototype, value))
@@ -36,6 +44,7 @@ export class PendingWasmCompileError extends Error {
   constructor(readonly compile: () => Promise<void>, readonly compileSync: () => void) {
     super('PENDING_WASM_COMPILE')
     this.name = 'PendingWasmCompileError'
+    releaseStack(this)
   }
 }
 
