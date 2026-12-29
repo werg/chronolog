@@ -1,5 +1,7 @@
 # Wasm-native proofs of long jobs
 
+No step of a Chronolog OS job is proved yet; [JOB_ENGINE.md](JOB_ENGINE.md) has the plan for that.
+
 Status: slices of a job of one process, with a mounted drive or without one, are proved, by the native prover, and a device goes on by them without running anything (`packages/materializer/src/job-slices.ts`), step by step or by one proof of the chain. No session makes or uses such proofs yet. [What is built](#what-is-built) has the figures and the limits. The rest of the page is the design. Where a number is measured, it says by what.
 
 A long job runs in slices. Each goes on from the state that the last one saved. This page says how a slice gets a proof, so that a replica can take the state after it without running anything, and how a run of any length is cut into proofs.
