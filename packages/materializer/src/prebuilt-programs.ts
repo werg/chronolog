@@ -8,7 +8,7 @@ import { FILE_VIEW_WASM } from './file-view-wasm.js'
 import { KERNEL_PARTS_WASM } from './kernel-parts-wasm.js'
 import { PAGE_MARKS_WASM } from './page-marks.js'
 import { SCAN_WASM } from './process-image.js'
-import { wasiProcV3BuildKey, wasiProcV3BuildSource } from './program-builds.js'
+import { provideBuild, wasiProcV3BuildKey, wasiProcV3BuildSource } from './program-builds.js'
 import { wasiProcV3Build } from './wasi-proc-v3.js'
 import { forkSourceOf, provideForms } from './wasm-fork-build.js'
 import { encodeU32 } from './wasm-instrumentation.js'
@@ -30,9 +30,9 @@ export interface PrebuiltForms {
 }
 
 export interface PrebuiltProgram {
-  /** The key of its build (`wasiProcV3BuildKey`), which `tool.builds` pins it by and a run asks `builds` for. */
+  /** The key of its build (`wasiProcV3BuildKey`). */
   readonly key: string
-  /** The build: a run reads it too. */
+  /** The build: a run reads it too, and does not make it again. */
   readonly build: Uint8Array
   /** To compile into the host, each by the hash of the bytes that a run would have compiled. */
   readonly modules: Readonly<Record<string, Uint8Array>>
@@ -60,13 +60,16 @@ export function prebuildProgram(program: Uint8Array, { maxMemoryBytes, hostMemor
   return { key, build, modules, forms: { source: hashOf(source), functions: code.functions, callees: [...callees], exported: [...exported], module: bytes.slice() } }
 }
 
-/** What a host brings: `modules` and each program's forms, compiled. */
-export function providePrebuiltPrograms({ modules, forms = [] }: {
+/** What a host brings: each module compiled, and of each program the rest as `prebuildProgram` gave it. */
+export function providePrebuiltPrograms({ modules, programs }: {
   readonly modules: Readonly<Record<string, WebAssembly.Module>>
-  readonly forms?: readonly (PrebuiltForms & { readonly module: WebAssembly.Module })[]
+  readonly programs: readonly (Pick<PrebuiltProgram, 'key' | 'build'> & { readonly forms: (PrebuiltForms & { readonly module: WebAssembly.Module }) | null })[]
 }): void {
   provideWasmModules(modules)
-  for (const { source, functions, callees, exported, module } of forms) {
+  for (const { key, build, forms } of programs) {
+    provideBuild(key, build)
+    if (forms === null) continue
+    const { source, functions, callees, exported, module } = forms
     provideForms(source, { module, holds: Array.from({ length: functions }, (_, n) => n), callees, exported })
   }
 }

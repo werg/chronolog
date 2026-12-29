@@ -53,6 +53,7 @@ export * from './reducer-host.js'
 export * from './reducer-host-local.js'
 export * from './reducer-worker.js'
 export * from './wasi-run-lane.js'
+export { serveWasiRunWorker } from './wasi-run-serve.js'
 
 
 export * from './wasm-native-checker-artifact.js'

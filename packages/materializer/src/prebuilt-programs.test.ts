@@ -33,7 +33,8 @@ async function host(...programs: readonly PrebuiltProgram[]): Promise<Library> {
   const all = Object.assign({}, library.runtimeModules(), ...programs.map(p => p.modules)) as Record<string, Uint8Array>
   library.providePrebuiltPrograms({
     modules: Object.fromEntries(Object.entries(all).map(([hash, bytes]) => [hash, made(bytes)])),
-    forms: programs.flatMap(({ forms }) => forms === null ? [] : [{ ...JSON.parse(JSON.stringify({ ...forms, module: null })) as typeof forms, module: made(forms.module) }]),
+    // What isn't a module goes there as data
+    programs: programs.map(({ key, build, forms }) => ({ key, build, forms: forms && { ...JSON.parse(JSON.stringify({ ...forms, module: null })) as typeof forms, module: made(forms.module) } })),
   })
   const refuse = (): never => { throw new WebAssembly.CompileError('Wasm code generation disallowed by embedder') }
   WebAssembly.compile = refuse
