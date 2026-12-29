@@ -760,8 +760,8 @@ pub(crate) mod runtime {
     }
 
     impl<C: AsContextMut> HostInstance for MemFuel<'_, C> {
-        fn memory(&mut self) -> &mut [u8] {
-            self.memory.data_mut(&mut *self.ctx)
+        fn memory(&mut self) -> crate::memory::Mem<'_> {
+            crate::memory::Mem::Here(self.memory.data_mut(&mut *self.ctx))
         }
         fn fuel(&mut self) -> i64 {
             match self.fuel.get(&*self.ctx) {

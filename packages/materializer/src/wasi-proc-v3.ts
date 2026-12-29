@@ -63,7 +63,7 @@ import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
 import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
-import { COPY_PAGE, copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
+import { copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
 import { AwayLostError, changedIn, comesHomeAt, madeAtHome, type AwayMessage, type AwayProcess, type ProcessWorkers } from './process-workers.js'
 import { compileForkBuild, exactForkBuild, forkSourceOf, stoppableProgram, type ForkBuild } from './wasm-fork-build.js'
 import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, positionErrno, randomBlocks, randomBytes, readDevice, STDIO_DEVICE_FDS } from './wasi-devices.js'
@@ -3995,8 +3995,8 @@ function* runJob(
   const fork = (proc: JobProcess): void => {
     const { host, state, turn } = proc, { pidOut } = turn.fork!, memory = host.runtime.memory!, bytes = new Uint8Array(memory.buffer), pages = writtenPages(memory, bytes.length)
     host.started()
-    // A copy writes the pages that hold something: an instruction's time a byte, 64 to look at one
-    host.chargeOps(pages.length * COPY_PAGE + bytes.length / 64)
+    // A copy costs an instruction's time for each byte of the memory, whatever it holds: which pages hold something a proof would have to count
+    host.chargeOps(bytes.length)
     const pid = schedule.start(proc.pid, { fork: true })
     if (typeof pid === 'string') { turn.fork = { pidOut, pid: 0, errno: pid === 'EAGAIN' ? ERRNO_AGAIN : ERRNO_NOMEM }; return }
     const table = state.table.forked(pid, proc.tid)

@@ -18,7 +18,7 @@ use chronolog_wasi_proof_core::{fit, End};
 use chronolog_wasm_lower::program::{Border, Ended, Space, ENTRY_MODULE, FRAME, GUEST_STACK, MODULES, PLACE};
 use runtime::{give, must, no, number, refuse, see, share, shared};
 
-use super::{CoreHost, Digest, Facts, Instance, LiveInstance, Why, SEEN, WINDOW};
+use super::{CoreHost, Digest, Facts, LiveInstance, Why, SEEN, WINDOW};
 
 /// Whether a file is a library, and why not.
 pub enum File {
@@ -827,7 +827,12 @@ impl LiveInstance {
     /// Captures the dynamic linker's canonical `LinkState` (including every library's live own mutable globals) at a slice boundary.
     pub fn snapshot_link_state(&mut self, first_frame: u64) -> Option<chronolog_wasi_proof_core::state_format::LinkState> {
         use chronolog_wasi_proof_core::state_format::{LinkState, LinkedModuleState};
-        let n_mods = self.linker.as_ref()?.modules.len();
+        // A program that can load libraries has a linker from its first instruction on (`wasm-dynamic-linking.ts`): one that has loaded nothing knows of its own table only
+        let Some(linker) = self.linker.as_ref() else {
+            let table_size = self.module.header.linker_table?;
+            return Some(LinkState { table_size, error_buffer: 0, last_error: None, modules: Vec::new(), slots: Vec::new() });
+        };
+        let n_mods = linker.modules.len();
         let mut globals_list: Vec<Vec<u8>> = Vec::with_capacity(n_mods);
         for i in 0..n_mods {
             let (num, save_line, nbytes) = {

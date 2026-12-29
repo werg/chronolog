@@ -8,12 +8,21 @@
 //!    limits, traps, and rejections) must give the run the same name.
 //! 3. `fork()` must clone live instance state directly without replaying prior host calls.
 
+use chronolog_wasi_proof_core::memory::Mem;
 use chronolog_wasi_proof_core::cas::hex;
 use chronolog_wasi_proof_core::request;
 use chronolog_wasi_proof_core::statement::{Invocation, Outcome};
 use chronolog_wasm_compiler::{compile_module, exec, TargetArch};
 use std::path::Path;
 use std::time::Instant;
+
+/// These programs run here, in the test's own memory.
+fn memory(inst: &mut dyn chronolog_wasi_proof_core::host::Instance) -> &mut [u8] {
+    match inst.memory() {
+        Mem::Here(bytes) => bytes,
+        Mem::Far(_) => unreachable!("a memory elsewhere"),
+    }
+}
 
 #[test]
 fn compiler_matches_rules_corpus_exact() {
@@ -128,8 +137,8 @@ fn fork_clones_coroutine_directly_without_replay() {
                 ("wasi_ext", "pipe") => {
                     self.pipe_calls += 1;
                     let fds_ptr = args[0] as usize;
-                    inst.memory()[fds_ptr..fds_ptr + 4].copy_from_slice(&3u32.to_le_bytes());
-                    inst.memory()[fds_ptr + 4..fds_ptr + 8].copy_from_slice(&4u32.to_le_bytes());
+                    memory(inst)[fds_ptr..fds_ptr + 4].copy_from_slice(&3u32.to_le_bytes());
+                    memory(inst)[fds_ptr + 4..fds_ptr + 8].copy_from_slice(&4u32.to_le_bytes());
                     Ok(0)
                 }
                 ("wasi_ext", "fork") => {
@@ -143,9 +152,9 @@ fn fork_clones_coroutine_directly_without_replay() {
                     let nwritten = args[3] as usize;
                     let mut total = 0u32;
                     for i in 0..iovs_len {
-                        let ptr = u32::from_le_bytes(inst.memory()[iovs + i * 8..iovs + i * 8 + 4].try_into().unwrap()) as usize;
-                        let len = u32::from_le_bytes(inst.memory()[iovs + i * 8 + 4..iovs + i * 8 + 8].try_into().unwrap()) as usize;
-                        let bytes = inst.memory()[ptr..ptr + len].to_vec();
+                        let ptr = u32::from_le_bytes(memory(inst)[iovs + i * 8..iovs + i * 8 + 4].try_into().unwrap()) as usize;
+                        let len = u32::from_le_bytes(memory(inst)[iovs + i * 8 + 4..iovs + i * 8 + 8].try_into().unwrap()) as usize;
+                        let bytes = memory(inst)[ptr..ptr + len].to_vec();
                         if fd == 4 {
                             self.pipe_buf.extend_from_slice(&bytes);
                         } else if fd == 1 {
@@ -153,7 +162,7 @@ fn fork_clones_coroutine_directly_without_replay() {
                         }
                         total += len as u32;
                     }
-                    inst.memory()[nwritten..nwritten + 4].copy_from_slice(&total.to_le_bytes());
+                    memory(inst)[nwritten..nwritten + 4].copy_from_slice(&total.to_le_bytes());
                     Ok(0)
                 }
                 ("wasi_snapshot_preview1", "fd_read") => {
@@ -163,12 +172,12 @@ fn fork_clones_coroutine_directly_without_replay() {
                         self.sched.pass(self.cur_pid);
                         return Err(Stop::Turn(Box::new(Turn::Again)));
                     }
-                    let ptr = u32::from_le_bytes(inst.memory()[iovs..iovs + 4].try_into().unwrap()) as usize;
-                    let len = u32::from_le_bytes(inst.memory()[iovs + 4..iovs + 8].try_into().unwrap()) as usize;
+                    let ptr = u32::from_le_bytes(memory(inst)[iovs..iovs + 4].try_into().unwrap()) as usize;
+                    let len = u32::from_le_bytes(memory(inst)[iovs + 4..iovs + 8].try_into().unwrap()) as usize;
                     let n = len.min(self.pipe_buf.len());
-                    inst.memory()[ptr..ptr + n].copy_from_slice(&self.pipe_buf[..n]);
+                    memory(inst)[ptr..ptr + n].copy_from_slice(&self.pipe_buf[..n]);
                     self.pipe_buf.drain(..n);
-                    inst.memory()[nread..nread + 4].copy_from_slice(&(n as u32).to_le_bytes());
+                    memory(inst)[nread..nread + 4].copy_from_slice(&(n as u32).to_le_bytes());
                     Ok(0)
                 }
                 ("wasi_snapshot_preview1", "fd_close") => {
@@ -184,7 +193,7 @@ fn fork_clones_coroutine_directly_without_replay() {
                         return Err(Stop::Turn(Box::new(Turn::Again)));
                     }
                     let status_ptr = args[1] as usize;
-                    inst.memory()[status_ptr..status_ptr + 4].copy_from_slice(&0u32.to_le_bytes());
+                    memory(inst)[status_ptr..status_ptr + 4].copy_from_slice(&0u32.to_le_bytes());
                     Ok(0)
                 }
                 ("wasi_snapshot_preview1", "proc_exit") => Err(Stop::Exit(args[0] as i32)),

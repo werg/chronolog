@@ -498,7 +498,7 @@ and files with modes and times.
   whole or waits; a longer one goes in as room comes and answers with all of it, or with `O_NONBLOCK` with what fitted.
 - **Bounds.** Nothing counts the processes a run starts, nor how deep. Each start (`posix_spawn`, `spawn`, `fork`)
   charges 1,000,000 fuel (`WASI_PROC_V3_PROCESS_START_FUEL`) as `wasmOps`, so `maxFuel` ends a program that never stops
-  starting them. A `fork` also charges one per byte of the memory pages that hold something. A start takes up to 2 MiB of
+  starting them. A `fork` also charges one per byte of the program's memory. A start takes up to 2 MiB of
   arguments (65,536) and 2 MiB of environment. `chronolog_proc.spawn`, which answers with all that its program wrote, runs a
   job inside the call: 64 levels of these, 16 and 128 in all without the field.
 - **What a run holds at one time.** The host's memory is bounded by the run's own state, so every replica does the same:

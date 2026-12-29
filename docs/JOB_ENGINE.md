@@ -10,9 +10,9 @@ There are two engines. Devices run steps with TypeScript (`wasi-proc-v3-quantum.
 
 ## The engine
 
-- `proofs/system/core` and the job loop of `proofs/system/compiler/src/exec.rs` are built to WebAssembly and are what a device steps a job with. Programs still run natively in the device's engine, in their pausable form (`wasm-pausing`), which is already one Rust pass.
+- `proofs/system/core`, with its job loop (`job.rs`), is built to WebAssembly and is what a device steps a job with. Programs still run natively in the device's engine, in their pausable form (`wasm-pausing`), which is already one Rust pass.
 - The loop reaches a program through an interface and never by borrowing its memory: read, write, run until it stops, fork, save, restore. The prover's machine, the reference interpreter and a device each implement it.
-- The loop is a state machine that holds nothing while a program runs. It says who runs; each host call of that program is given to it; then it is told how the program stopped. So a device runs the program as it runs any other module, and no call goes back into the engine while the engine is inside of another. Today's loop (`exec.rs`, from which the proof system's guest is generated) calls the program from within, and its turn is what gets cut in two.
+- The loop is a state machine that holds nothing while a program runs. It says who runs; each host call of that program is given to it; then it is told how the program stopped. So a device runs the program as it runs any other module, and no call goes back into the engine while the engine is inside of another. The loop is built so: `Job::next`, then the program, whose calls go to `Job::host`, then `Job::leave`. The reference's compiler and the proof system's guest, which run programs themselves, go through `run_job`.
 - Where content is missing, the engine stops and names the hash. The device fetches it and makes the step again, as it does today.
 - The engine's instance stays between steps, so warm steps cost what they cost today.
 - A device's checkpoint is the state that a proof names, in one binary form. It names files by the root of their content and does not repeat their bytes.
@@ -25,7 +25,7 @@ All of these are cheap now and can't be changed once others hold logs.
 | Rule today | Becomes | Why |
 | --- | --- | --- |
 | A step's time and id are part of what all steps of a job have in common | they are input of the step | sessions' jobs can't be proved otherwise |
-| A fork is charged by the pages that aren't zero | by the size of the memory | counting them is about 450,000 proved steps for each 64 KiB |
+| A fork is charged by the pages that aren't zero (changed, 2026-12-29) | by the size of the memory | counting them is about 450,000 proved steps for each 64 KiB |
 | A proof's `grants` lists every package as JSON | one root of the set | parsed, sorted and hashed in every step |
 | Which steps are noted and not saved depends on reads, sizes, memory and the number of processes | a step that asked nothing of the log or of accounts, within step and fuel bounds | each condition is a rule to prove |
 | A step that writes under another account is made again with the process held | the call waits, as any blocked call | a restart inside of a step |
@@ -41,7 +41,7 @@ A proof has room for 2^29 steps of the machine, and a unit of fuel is about half
 ## Stages
 
 1. **Time and id per step.** The statement, the chain, the prover and the reader.
-2. **The loop behind the interface**, with a device's implementation: one shell pipeline run by the Rust engine on native instances, compared with today's engine, and the cost of a call measured.
+2. **The loop behind the interface**, with a device's implementation: one shell pipeline run by the Rust engine on native instances, compared with today's engine, and the cost of a call measured. Built so far: the host reaches a program's memory through an interface (`proofs/system/core/src/memory.rs`), so it need not be in the engine's own; and the loop is in the core, cut into the calls above.
 3. **One state form** for jobs of several processes, and devices save it.
 4. **Proofs of steps with several processes.**
 5. **The rest of what the OS uses**, in Rust: log writes, chronolog files, terminals and job control, watches, exchanges, `/proc` and views.

@@ -310,7 +310,7 @@ pub fn main() {
     }
     // SAFETY: there is one thread
     unsafe { LAST = last as u32 };
-    let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default(), counters: Default::default() });
+    let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default() });
     let size = number(Space::Request, 8);
     let (mut inv, module) = Invocation::decode(&bytes(Space::Request, 16, size)).unwrap_or_else(|| no());
     let mut brought = Brought(16 + (size as u32).next_multiple_of(8));

@@ -1,6 +1,6 @@
 //! The system of a run whose programs are proved as WebAssembly: this module comes first, starts the program, answers its calls, and says the run's name (docs/RUN_STATEMENT.md).
 //!
-//! What calls do is the reference's own code (`proofs/system/core`), and so is the loop over processes, turns and ends, which `build.rs` takes from the reference's executor. Here is what an instance of a program is:
+//! What calls do is the reference's own code (`proofs/system/core`), and so is the loop over processes, turns and ends (`job`). Here is what an instance of a program is:
 //! its lines run in the same machine, and it comes back for a call or at its end. What it cost is in the machine's time, and its memory lies in the upper half of this module's addresses.
 //!
 //! The verifier says in `Space::Facts` which programs there are and what the rules say of each. The prover brings the invocation, with the hash of each module in its place.
@@ -16,29 +16,28 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGCHLD, SIGXCPU};
+use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Stop, Turn, SIGXCPU};
+use chronolog_wasi_proof_core::job::{self, run_job, run_nested, Engine, HostDispatch, Running, Steps};
+use chronolog_wasi_proof_core::memory::Mem;
 use chronolog_wasi_proof_core::meter::{DL_FUNCTIONS, WASM_MAX_CALL_DEPTH};
-use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
+use chronolog_wasi_proof_core::schedule::ProcessEnd;
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
-use chronolog_wasi_proof_core::{classify, conclude, fit, root_process, setup_by, End};
+#[cfg(feature = "slices")]
+use chronolog_wasi_proof_core::classify;
+use chronolog_wasi_proof_core::{conclude, fit, root_process, setup_by, End};
 use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINE_MASK, LINKER, MEMORY, MEMORY_MASK, MODULES, MOST_ARGUMENTS, NAMED, OWNER, OWNER_MASK};
 use linker::{File, Linkable, Linker};
 use runtime::{bear, bytes, claim, enter, give, must, no, number, refuse, room, say, see};
 
 const PAGE_SIZE: u64 = 65_536;
-const COPY_PAGE: usize = 4096;
-const ERRNO_AGAIN: u32 = 6;
-const ERRNO_NOMEM: u32 = 48;
-const SIGKILL: i32 = 9;
 /// The memory of the program lies from here on, as this module sees it.
 const WINDOW: usize = 1 << 31;
 
+/// What a program's calls go to.
+type CoreHost<'a> = job::CoreHost<'a, CoreCtx>;
+
 type Digest = [u8; 32];
 
-#[derive(Clone, Default)]
-struct ExecCounters {
-    forks: u64,
-}
 
 /// A call that a program can make.
 struct Import {
@@ -149,7 +148,6 @@ struct CoreCtx {
     /// What was asked for, by its place in the verifier's list. Nothing else of the list is read but hashes.
     known: RefCell<BTreeMap<u32, Rc<Known>>>,
     programs: RefCell<BTreeMap<usize, Result<Rc<CompiledModule>, Stop>>>,
-    counters: RefCell<ExecCounters>,
 }
 impl CoreCtx {
     /// What the verifier says of the module with this hash. One that nobody says anything about has no proof.
@@ -213,10 +211,38 @@ impl CoreCtx {
     }
 }
 
-trait HostDispatch {
-    fn call(&mut self, inst: &mut dyn Instance, module: &str, field: &str, args: &[u64]) -> Result<u32, Stop>;
-    /// The program has used its turn, at a place where it can stop. Whether it does.
-    fn turn_over(&mut self, inst: &mut dyn Instance) -> bool;
+impl Running for LiveInstance {
+    fn answer_pending(&mut self, value: u32, writes: &[(usize, &[u8])]) {
+        LiveInstance::answer_pending(self, value, writes);
+    }
+}
+
+impl Engine for CoreCtx {
+    type Program = Rc<CompiledModule>;
+    type Live = LiveInstance;
+    const CUTS: bool = LiveInstance::CUTS;
+    fn child(&self, sh: &Shared, exe: usize) -> Result<Rc<CompiledModule>, Stop> {
+        CoreCtx::child(self, sh, exe)
+    }
+    fn facts(program: &Rc<CompiledModule>) -> job::Facts {
+        let header = &program.header;
+        job::Facts { whole: header.whole, segments_fit: header.segments_fit, begins: header.start_func.is_some(), linker_table: header.linker_table }
+    }
+    fn instantiate(&self, program: Rc<CompiledModule>) -> Result<LiveInstance, Stop> {
+        LiveInstance::instantiate(program)
+    }
+    fn copy(&self, live: &LiveInstance) -> LiveInstance {
+        live.clone()
+    }
+    fn spawn(this: &Rc<Self>, sh: &mut Shared, exe: usize, child: Process, caller: Option<usize>) -> Result<ProcessEnd, Stop> {
+        run_nested(this, sh, exe, child, caller)
+    }
+}
+
+impl Steps for CoreCtx {
+    fn step(&self, live: &mut LiveInstance, host: &mut CoreHost<'_>) -> Result<Option<Turn>, End> {
+        live.step(host)
+    }
 }
 
 /// A call that has to wait for others, and its answer once there is one.
@@ -308,14 +334,20 @@ impl Clone for LiveInstance {
         Self { module: self.module.clone(), number, len, fuel, turn_end, thread, tid: None, threads: BTreeMap::new(), linker: None }
     }
 }
-impl Instance for LiveInstance {
-    fn memory(&mut self) -> &mut [u8] {
+impl LiveInstance {
+    pub fn memory(&mut self) -> &mut [u8] {
         if !self.module.header.has_memory_export || self.len == 0 {
             return &mut [];
         }
         self.look();
         // SAFETY: nothing of this module lies there, and while it runs the program doesn't
         unsafe { core::slice::from_raw_parts_mut(WINDOW as *mut u8, self.len) }
+    }
+}
+
+impl Instance for LiveInstance {
+    fn memory(&mut self) -> Mem<'_> {
+        Mem::Here(self.memory())
     }
     fn fuel(&mut self) -> i64 {
         self.fuel
@@ -419,7 +451,7 @@ impl LiveInstance {
     }
 
     /// The reference's `step`: on until the program ends, or until it has to let others run.
-    fn step(&mut self, host: &mut CoreHost<'_>, _: &mut ExecCounters) -> Result<Option<Turn>, End> {
+    fn step(&mut self, host: &mut CoreHost<'_>) -> Result<Option<Turn>, End> {
         self.turn_to(host.sh.schedule.thread().unwrap_or_else(|| no()));
         let how = self.go_on(host)?;
         if how == Some(Turn::Ended) {
@@ -559,8 +591,6 @@ enum Why {
     Saved,
 }
 
-include!(concat!(env!("OUT_DIR"), "/job.rs"));
-
 #[cfg(feature = "slices")]
 mod slices;
 /// The run has a proof of another one, if that is folded into its own. A run says so by its name, and nothing else counts as one here.
@@ -586,7 +616,7 @@ fn whole() {
     }
     // SAFETY: there is one thread
     unsafe { LAST = last as u32 };
-    let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default(), counters: Default::default() });
+    let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default() });
     let asked = bytes(Space::Request, 8, number(Space::Request, 0));
     let (mut inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());
     inv.proven = Some(proven);

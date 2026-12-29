@@ -9,6 +9,7 @@
 //! The threads of a process (docs/THREADS.md) are stopped calls in one instance. Each has the globals of its own, which
 //! take their place there while it runs. A forked process repeats their turns too, as they came.
 
+use crate::memory::Mem;
 use crate::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGCHLD, SIGXCPU};
 use crate::admission::{constant, sections};
 use crate::meter::{encode_u32, Rejected, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH, WASM_TURN_END_GLOBAL_EXPORT, WASM_TURN_TABLE_EXPORT};
@@ -338,12 +339,18 @@ fn share_globals(metered: &[u8]) -> Result<(Vec<u8>, Vec<String>), Rejected> {
 /// The program's memory and fuel, from within a call or from outside.
 struct Within<'a, C>(&'a mut C);
 
-impl<C: AsContextMut<Data = Data>> Instance for Within<'_, C> {
+impl<C: AsContextMut<Data = Data>> Within<'_, C> {
     fn memory(&mut self) -> &mut [u8] {
         match self.0.as_context().data().memory {
             Some(m) => m.data_mut(&mut *self.0),
             None => &mut [],
         }
+    }
+}
+
+impl<C: AsContextMut<Data = Data>> Instance for Within<'_, C> {
+    fn memory(&mut self) -> Mem<'_> {
+        Mem::Here(self.memory())
     }
     fn fuel(&mut self) -> i64 {
         match self.0.as_context().data().fuel.map(|g| g.get(&*self.0)) {
@@ -1360,11 +1367,11 @@ impl Job {
     /// Copies the process that stopped at its `fork`. The copy runs first.
     fn fork(&mut self, pid: u32, by: u32, live: &mut Live, program: &Rc<Program>, budget: Option<usize>, pid_out: usize) -> Result<(), Stop> {
         let memory = live.memory_bytes();
-        let pages = live.inst().memory().chunks(COPY_PAGE).filter(|page| page.iter().any(|&b| b != 0)).count();
         if self.sh.posix_processes {
             self.sh.charge_work(1_000_000)?;
         }
-        self.sh.charge_work((pages * COPY_PAGE) as u64 + memory / 64)?;
+        // One per byte of its memory: what of it a copy has to hold is not counted, which a proof would have to do
+        self.sh.charge_work(memory)?;
         let child = match self.sh.schedule.start(pid, None) {
             Ok(child) => child,
             Err(refused) => {

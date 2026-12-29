@@ -14,7 +14,7 @@ Before it was built, records of programs' calls were run through the reference's
 
 - Every run pays about 50,000 steps before its first call and after its last: reading what it is asked, the question's leaves, the first process and its end, the answer's leaves.
 - A call takes 4,000 to 20,000 steps, most of them for text: paths, JSON, UTF-8.
-- A fork takes about 450,000 steps for each 64 KiB of memory, and nearly all of that counts the pages that aren't zero, for which the reference charges.
+- A fork is charged one unit of fuel for each byte of the memory, so it counts nothing. (It counted the pages that aren't zero until 2026-12-29, about 450,000 steps for each 64 KiB.)
 
 | Case | What it does | Steps | Proof, 8 cores of the ARM machine |
 | --- | --- | --- | --- |
@@ -31,11 +31,11 @@ A shard has 1.2 to 1.4 MB and is checked in about 0.3 s. The system has 305,000 
 
 So there are two profiles. A run of one program that uses only arguments, input, outputs and `proc_exit` keeps the closing module of today (`seal.wasm`), which costs less. Everything else has the system (`system.wasm`). Which of the two it was shows.
 
-The verifier has the system's lines, because they belong to what a proof is checked against, public or hidden. `system.wasm` is built from `proofs/system/core` and the loop in `proofs/system/compiler/src/exec.rs`, which `seal/system/build.rs` takes over word for word. The build gives the same bytes in any folder, and `seal/build.sh --check` fails when the reference has changed and the module hasn't.
+The verifier has the system's lines, because they belong to what a proof is checked against, public or hidden. `system.wasm` is built from `proofs/system/core`, the loop over processes included (`job.rs`). The build gives the same bytes in any folder, and `seal/build.sh --check` fails when the reference has changed and the module hasn't.
 
 ## One machine, many programs
 
-**The system runs from the first line to the last.** It reads what the run is asked, starts the first process, answers calls, and says the name at the end. Its loop over processes is that of `exec.rs`. Only what an instance is differs: instead of an interpreter's state it is a number.
+**The system runs from the first line to the last.** It reads what the run is asked, starts the first process, answers calls, and says the name at the end. Its loop over processes is the reference's (`proofs/system/core/src/job.rs`). Only what an instance is differs: instead of an interpreter's state it is a number.
 
 **A process is two numbers in the frame word.** The word that says where a frame lies has 64 bits, and slots need 30 of them. The next 14 say whose slots and globals (*S*), and the 14 above whose memory (*M*). A slot's cell, a process's own global and a byte of its memory then have these numbers in their addresses. A program's lines can't name another process: they only add a fixed amount to the lowest 30 bits, and every other change of the word is a line of the system. Two threads are two *S* with one *M*.
 

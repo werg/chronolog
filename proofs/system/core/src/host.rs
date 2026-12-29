@@ -15,12 +15,14 @@
 
 use crate::content::{Content, Hash, Stored};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
+use crate::memory::Mem;
 use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
 use crate::script::{program_of, starts_another, Holds, Not, ProgramFiles, SCRIPT_HEAD};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
 use crate::signals::{Begins, Signals};
 use crate::sockets::{self, Passed, Endpoint, EndpointKind, Net};
 use crate::vfs::{self, NodeKind, Stat, Vfs};
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -42,7 +44,7 @@ const ERRNO_SUCCESS: u32 = 0;
 const ERRNO_ACCES: u32 = 2;
 const ERRNO_ADDRINUSE: u32 = 3;
 const ERRNO_AFNOSUPPORT: u32 = 5;
-const ERRNO_AGAIN: u32 = 6;
+pub(crate) const ERRNO_AGAIN: u32 = 6;
 const ERRNO_BADF: u32 = 8;
 const ERRNO_CHILD: u32 = 12;
 const ERRNO_CONNREFUSED: u32 = 14;
@@ -59,7 +61,7 @@ const ERRNO_MFILE: u32 = 33;
 const ERRNO_MSGSIZE: u32 = 35;
 const ERRNO_NOEXEC: u32 = 45;
 const ERRNO_NOENT: u32 = 44;
-const ERRNO_NOMEM: u32 = 48;
+pub(crate) const ERRNO_NOMEM: u32 = 48;
 const ERRNO_NOSPC: u32 = 51;
 const ERRNO_NOSYS: u32 = 52;
 const ERRNO_NOTCONN: u32 = 53;
@@ -74,6 +76,7 @@ const ERRNO_PIPE: u32 = 64;
 const ERRNO_ROFS: u32 = 69;
 const ERRNO_RANGE: u32 = 68;
 pub const SIGCHLD: i32 = 17;
+pub(crate) const SIGKILL: i32 = 9;
 const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 const FILETYPE_DIRECTORY: u8 = 3;
 const FILETYPE_REGULAR_FILE: u8 = 4;
@@ -81,7 +84,7 @@ const FILETYPE_SYMBOLIC_LINK: u8 = 7;
 
 /// The engine side of a running instance: linear memory and the injected fuel global.
 pub trait Instance {
-    fn memory(&mut self) -> &mut [u8];
+    fn memory(&mut self) -> Mem<'_>;
     fn fuel(&mut self) -> i64;
     fn set_fuel(&mut self, value: i64);
     /// The program asks whether its turn is over (`Shared::turn_over`) at the next place for it once no more fuel than this is left.
@@ -693,9 +696,9 @@ impl Shared {
         let there = table.saturating_sub(from);
         let length = count.min(there);
         self.charge_host(inst, u64::from(length))?;
-        let to = out as usize..out as usize + length as usize;
-        let Some(counts) = inst.memory().get_mut(to) else { return Ok(0) };
-        counts.fill(255);
+        if inst.memory().change(out as usize, length as usize, |counts| counts.fill(255)).is_none() {
+            return Ok(0);
+        }
         Ok(there)
     }
 
@@ -1093,12 +1096,12 @@ impl Shared {
             let len = crate::fit(to - from);
             let there = self.target_has(target, from, to - from);
             let slice = if there > 0 { self.target_part(target, from, there)? } else { Vec::new() };
-            let mem = inst.memory();
+            let mem = &mut inst.memory();
             if there > 0 {
-                mem[at..at + there].copy_from_slice(&slice);
+                assert!(mem.put(at, &slice[..there]));
             }
             if there < len {
-                mem[at + there..at + len].fill(0);
+                assert!(mem.zero(at + there, len - there));
             }
             taken.push(at..at + len);
         }
@@ -1133,12 +1136,12 @@ impl Shared {
         self.charge_host(inst, scan_bytes)?;
         let mut changes: Vec<(SharedMap, usize, usize, Vec<u8>)> = Vec::new();
         {
-            let mem = inst.memory();
+            let mem = &mut inst.memory();
             for (m, shown) in &written {
                 let start = m.addr as usize;
-                let slice = &mem[start..start + *shown];
+                let slice = mem.bytes(start, *shown).expect("inside");
                 let content = self.target_part(m.target, m.offset, *shown)?;
-                for (from, to) in shared_maps::diff_blocks(&content, slice) {
+                for (from, to) in shared_maps::diff_blocks(&content, &slice) {
                     changes.push((m.clone(), from, to, slice[from..to].to_vec()));
                 }
             }
@@ -1406,7 +1409,7 @@ fn pieces(sh: &mut Shared, inst: &mut dyn Instance, ptr: u32, count: u32, most: 
         return outside();
     }
     sh.pay(inst, list_fuel(u64::from(count)))?;
-    let mem = inst.memory();
+    let mem = &mut inst.memory();
     let (mut parts, mut total) = (Vec::new(), 0);
     for at in list.step_by(8) {
         let (base, len) = (u64::from(get_u32(mem, at)?), u64::from(get_u32(mem, at + 4)?));
@@ -1424,58 +1427,58 @@ fn pieces(sh: &mut Shared, inst: &mut dyn Instance, ptr: u32, count: u32, most: 
 }
 
 // `GuestView` and `GuestBytes`: a place past the end of the memory is refused.
-fn set_u8(mem: &mut [u8], ptr: u64, v: u8) -> Result<(), Stop> {
+fn set_u8(mem: &mut Mem, ptr: u64, v: u8) -> Result<(), Stop> {
     set_bytes(mem, &[v], ptr)
 }
-fn set_u16(mem: &mut [u8], ptr: u64, v: u16) -> Result<(), Stop> {
+fn set_u16(mem: &mut Mem, ptr: u64, v: u16) -> Result<(), Stop> {
     set_bytes(mem, &v.to_le_bytes(), ptr)
 }
-fn set_u32(mem: &mut [u8], ptr: u64, v: u32) -> Result<(), Stop> {
+fn set_u32(mem: &mut Mem, ptr: u64, v: u32) -> Result<(), Stop> {
     set_bytes(mem, &v.to_le_bytes(), ptr)
 }
-fn set_u64(mem: &mut [u8], ptr: u64, v: u64) -> Result<(), Stop> {
+fn set_u64(mem: &mut Mem, ptr: u64, v: u64) -> Result<(), Stop> {
     set_bytes(mem, &v.to_le_bytes(), ptr)
 }
-fn get_u32(mem: &[u8], ptr: u64) -> Result<u32, Stop> {
+fn get_u32(mem: &Mem, ptr: u64) -> Result<u32, Stop> {
     if ptr + 4 > mem.len() as u64 {
         return outside();
     }
     let mut b = [0u8; 4];
-    b.copy_from_slice(&mem[crate::fit(ptr)..crate::fit(ptr) + 4]);
+    b.copy_from_slice(&mem.bytes(crate::fit(ptr), 4).expect("inside"));
     Ok(u32::from_le_bytes(b))
 }
-fn get_i32(mem: &[u8], ptr: u64) -> Result<i32, Stop> {
+fn get_i32(mem: &Mem, ptr: u64) -> Result<i32, Stop> {
     get_u32(mem, ptr).map(|v| v as i32)
 }
-fn set_bytes(mem: &mut [u8], src: &[u8], ptr: u64) -> Result<(), Stop> {
+fn set_bytes(mem: &mut Mem, src: &[u8], ptr: u64) -> Result<(), Stop> {
     if src.len() as u64 + ptr > mem.len() as u64 {
         return outside();
     }
-    mem[crate::fit(ptr)..crate::fit(ptr) + src.len()].copy_from_slice(src);
+    mem.put(crate::fit(ptr), src);
     Ok(())
 }
 /// `GuestMemory.range(ptr, len)`.
-fn read_mem(mem: &[u8], ptr: u32, len: u32) -> Result<&[u8], Stop> {
+fn read_mem<'a>(mem: &'a Mem, ptr: u32, len: u32) -> Result<Cow<'a, [u8]>, Stop> {
     if u64::from(ptr) + u64::from(len) > mem.len() as u64 {
         return outside();
     }
-    Ok(&mem[ptr as usize..ptr as usize + len as usize])
+    Ok(mem.bytes(ptr as usize, len as usize).expect("inside"))
 }
 /// `GuestMemory.text(ptr, len)`.
-fn read_str(mem: &[u8], ptr: u32, len: u32) -> Result<String, Stop> {
+fn read_str(mem: &Mem, ptr: u32, len: u32) -> Result<String, Stop> {
     let bytes = read_mem(mem, ptr, len)?;
     if bytes.len() > 1 << 27 {
         return unsupported("text of more than 128 MiB");
     }
-    decode_utf8(bytes).map(String::from).ok_or(Stop::Refused { errno: ERRNO_ILSEQ, read: u64::from(len) })
+    decode_utf8(&bytes).map(String::from).ok_or(Stop::Refused { errno: ERRNO_ILSEQ, read: u64::from(len) })
 }
 /// `WasiExt.valid(ptr, length)`.
-fn valid(mem: &[u8], ptr: i32, length: i64) -> bool {
+fn valid(mem: &Mem, ptr: i32, length: i64) -> bool {
     length >= 0 && u64::from(ptr as u32) + length as u64 <= mem.len() as u64
 }
 /// `WasiExt.text(ptr, len)`, of a place the caller found `valid`: undefined for invalid UTF-8.
-fn ext_text(mem: &[u8], ptr: i32, len: i32) -> Option<String> {
-    decode_utf8(read_mem(mem, ptr as u32, len as u32).ok()?).map(String::from)
+fn ext_text(mem: &Mem, ptr: i32, len: i32) -> Option<String> {
+    decode_utf8(&read_mem(mem, ptr as u32, len as u32).ok()?).map(String::from)
 }
 
 /// `randomBytes` of the intent, from its block `counter` on.
@@ -1506,7 +1509,7 @@ fn filetype(kind: NodeKind, fifo: bool) -> u8 {
     }
 }
 
-fn write_filestat(mem: &mut [u8], ptr: u64, st: &Stat) -> Result<(), Stop> {
+fn write_filestat(mem: &mut Mem, ptr: u64, st: &Stat) -> Result<(), Stop> {
     // The runtime clears all 64 bytes, also those between the fields
     set_bytes(mem, &[0; 64], ptr)?;
     set_u64(mem, ptr, 1)?;
@@ -1570,12 +1573,12 @@ fn resolve_path(sh: &mut Shared, path: &str, follow: bool) -> Result<Result<Stri
 const PAGE: u64 = 65536;
 
 /// `length` bytes of the vectors in a row, from the one at `from`.
-fn gather(mem: &[u8], vectors: &[(u64, u64)], from: u64, length: u64) -> Vec<u8> {
+fn gather(mem: &Mem, vectors: &[(u64, u64)], from: u64, length: u64) -> Vec<u8> {
     let (mut skip, mut bytes) = (from, Vec::with_capacity(crate::fit(length)));
     for &(base, len) in vectors {
         let part = len.saturating_sub(skip).min(length - bytes.len() as u64);
         let at = base + skip.min(len);
-        bytes.extend_from_slice(&mem[crate::fit(at)..crate::fit(at + part)]);
+        bytes.extend_from_slice(&mem.bytes(crate::fit(at), crate::fit(part)).expect("the vectors are inside"));
         skip = skip.saturating_sub(len);
     }
     bytes
@@ -2655,14 +2658,14 @@ impl Process {
         let n = self.last_out.len();
         let copy = n.min(out_cap as usize);
         if copy > 0 {
-            set_bytes(inst.memory(), &self.last_out[..copy], u64::from(out_ptr))?;
+            set_bytes(&mut inst.memory(), &self.last_out[..copy], u64::from(out_ptr))?;
         }
         Ok(n as u32)
     }
 
     /// `resolveRel`: the path a call names and whether it is written as a directory's, or the errno.
     #[allow(clippy::too_many_arguments)]
-    fn resolve_rel(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32, follow: bool, follow_slash: bool) -> Result<Result<(String, bool), u32>, Stop> {
+    fn resolve_rel(&self, sh: &mut Shared, mem: &Mem, dir_fd: i32, ptr: u32, len: u32, follow: bool, follow_slash: bool) -> Result<Result<(String, bool), u32>, Stop> {
         let base = match self.entry(sh, dir_fd) {
             _ if dir_fd == AT_FDCWD => Some(self.table.cwd),
             _ if self.is_root(sh, dir_fd) => None,
@@ -2696,7 +2699,7 @@ impl Process {
 
     /// `resolveRel` for a call that looks at what is there: a directory's name names no file.
     #[allow(clippy::too_many_arguments)]
-    fn resolve_there(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32, follow: bool, follow_slash: bool) -> Result<Result<String, u32>, Stop> {
+    fn resolve_there(&self, sh: &mut Shared, mem: &Mem, dir_fd: i32, ptr: u32, len: u32, follow: bool, follow_slash: bool) -> Result<Result<String, u32>, Stop> {
         let found = self.resolve_rel(sh, mem, dir_fd, ptr, len, follow, follow_slash)?;
         Self::there(sh, found)
     }
@@ -2845,7 +2848,7 @@ impl Process {
     /// before anything is changed. The first change of a drive file pays for what stays of it too. The
     /// runtime counts what a run writes, with holes for free. The guest holds a file whole, so it proves
     /// files whose size is within the run's memory limit: they fit there too, whatever of them is written.
-    fn change_file(sh: &mut Shared, inst: &mut dyn Instance, index: usize, size: u64, bytes: u64, change: impl FnOnce(&[u8], &mut Vec<u8>)) -> HostResult {
+    fn change_file(sh: &mut Shared, inst: &mut dyn Instance, index: usize, size: u64, bytes: u64, change: impl FnOnce(&Mem, &mut Vec<u8>)) -> HostResult {
         if size > sh.max_memory_bytes.min(vfs::PROVEN_FILE_BYTES) {
             return unsupported("large_file (a changed file past the memory limit or 16 MiB)");
         }
@@ -2856,7 +2859,7 @@ impl Process {
         sh.charge_host(inst, bytes + stays)?;
         sh.vfs.held += stays + if size < sh.descs[index].size() { PAGE } else { 0 };
         if changed {
-            Self::mutate_file(sh, index, size, |data| change(inst.memory(), data))?;
+            Self::mutate_file(sh, index, size, |data| change(&inst.memory(), data))?;
         }
         sh.sync_vfs_clock();
         let OpenFd { path, data, base, detached, .. } = &sh.descs[index];
@@ -2909,7 +2912,7 @@ impl Process {
                 let list = if field == "args_sizes_get" { &self.args } else { &self.env_bytes };
                 let count = list.len() as u32;
                 let size: u64 = list.iter().map(|b| b.len() as u64 + 1).sum();
-                let mem = inst.memory();
+                let mem = &mut inst.memory();
                 set_u32(mem, u64::from(u(0)), count)?;
                 set_u32(mem, u64::from(u(1)), size as u32)?;
                 Ok(ERRNO_SUCCESS)
@@ -2917,14 +2920,14 @@ impl Process {
             ("wasi_snapshot_preview1", "args_get") | ("wasi_snapshot_preview1", "environ_get") => {
                 sh.charge_host(inst, 0)?;
                 let list = if field == "args_get" { &self.args } else { &self.env_bytes };
-                let mem = inst.memory();
+                let mem = &mut inst.memory();
                 let mut ptr = u64::from(u(1));
                 for (i, item) in list.iter().enumerate() {
                     set_u32(mem, u64::from(u(0)) + i as u64 * 4, ptr as u32)?;
                     set_bytes(mem, item, ptr)?;
                     let nul = ptr + item.len() as u64;
                     if nul < mem.len() as u64 {
-                        mem[crate::fit(nul)] = 0;
+                        assert!(mem.put(crate::fit(nul), &[0]));
                     }
                     ptr += item.len() as u64 + 1;
                 }
@@ -2932,21 +2935,21 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "clock_res_get") => {
                 sh.charge_host(inst, 0)?;
-                set_u64(inst.memory(), u64::from(u(1)), 1_000_000)?;
+                set_u64(&mut inst.memory(), u64::from(u(1)), 1_000_000)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "clock_time_get") => {
                 sh.charge_host(inst, 0)?;
                 let ns = sh.clock(u(0));
-                set_u64(inst.memory(), u64::from(u(2)), ns)?;
+                set_u64(&mut inst.memory(), u64::from(u(2)), ns)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "random_get") => {
                 let n = u(1);
-                read_mem(inst.memory(), u(0), n)?;
+                read_mem(&inst.memory(), u(0), n)?;
                 sh.charge_call(inst, u64::from(n), u64::from(n).div_ceil(32))?;
                 let bytes = self.random(sh, n as usize);
-                set_bytes(inst.memory(), &bytes, u64::from(u(0)))?;
+                set_bytes(&mut inst.memory(), &bytes, u64::from(u(0)))?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_prestat_get") => {
@@ -2954,7 +2957,7 @@ impl Process {
                 if !self.is_root(sh, s(0)) {
                     return Ok(ERRNO_BADF);
                 }
-                let mem = inst.memory();
+                let mem = &mut inst.memory();
                 set_u8(mem, u64::from(u(1)), 0)?;
                 set_u32(mem, u64::from(u(1)) + 4, 1)?;
                 Ok(ERRNO_SUCCESS)
@@ -2965,7 +2968,7 @@ impl Process {
                     return Ok(ERRNO_BADF);
                 }
                 let n = (u(2) as usize).min(1);
-                set_bytes(inst.memory(), &b"/"[..n], u64::from(u(1)))?;
+                set_bytes(&mut inst.memory(), &b"/"[..n], u64::from(u(1)))?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_fdstat_get") => {
@@ -2985,7 +2988,7 @@ impl Process {
                 if e.kind == FdKind::File && e.write_only { rights &= !RIGHT_FD_READ; }
                 let root = self.is_root(sh, s(0));
                 let p = u64::from(u(1));
-                let mem = inst.memory();
+                let mem = &mut inst.memory();
                 set_u8(mem, p, ft)?;
                 set_u16(mem, p + 2, append)?;
                 set_u64(mem, p + 8, rights)?;
@@ -3042,13 +3045,13 @@ impl Process {
                         committed: false,
                     });
                     let size = sh.descs[i].size();
-                    let mem = inst.memory();
+                    let mem = &mut inst.memory();
                     write_filestat(mem, p, &st)?;
                     set_u64(mem, p + 32, size)?;
                     return Ok(ERRNO_SUCCESS);
                 }
                 let Some(st) = Self::stat_open(sh, i)? else { return Ok(vfs::ERRNO_NOENT) };
-                write_filestat(inst.memory(), p, &st)?;
+                write_filestat(&mut inst.memory(), p, &st)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_filestat_set_size") => {
@@ -3099,7 +3102,7 @@ impl Process {
                 sh.charge_host(inst, 0)?;
                 let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
                 if sh.descs[i].kind == FdKind::Device {
-                    set_u64(inst.memory(), u64::from(u(3)), 0)?;
+                    set_u64(&mut inst.memory(), u64::from(u(3)), 0)?;
                     return Ok(ERRNO_SUCCESS);
                 }
                 if sh.descs[i].kind != FdKind::File {
@@ -3117,7 +3120,7 @@ impl Process {
                     return Ok(ERRNO_INVAL);
                 }
                 sh.descs[i].offset = next as i64;
-                set_u64(inst.memory(), u64::from(u(3)), next as u64)?;
+                set_u64(&mut inst.memory(), u64::from(u(3)), next as u64)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_tell") => {
@@ -3127,7 +3130,7 @@ impl Process {
                     return Ok(ERRNO_BADF);
                 }
                 let offset = sh.descs[i].offset as u64;
-                set_u64(inst.memory(), u64::from(u(1)), offset)?;
+                set_u64(&mut inst.memory(), u64::from(u(1)), offset)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_readdir") => self.fd_readdir(sh, inst, s(0), u(1), u(2), big(3), u(4)),
@@ -3152,7 +3155,7 @@ impl Process {
                     return Ok(ERRNO_SUCCESS);
                 }
                 sh.charge_host(inst, u64::from(u(3)))?;
-                let full = match self.resolve_there(sh, inst.memory(), s(0), u(2), u(3), (s(1) & 1) != 0, true)? {
+                let full = match self.resolve_there(sh, &inst.memory(), s(0), u(2), u(3), (s(1) & 1) != 0, true)? {
                     Ok(full) => full,
                     Err(errno) => return Ok(errno),
                 };
@@ -3183,14 +3186,14 @@ impl Process {
                 if !sh.posix_processes {
                     return Ok(ERRNO_NOSYS);
                 }
-                let target = read_str(inst.memory(), u(0), u(1))?;
+                let target = read_str(&inst.memory(), u(0), u(1))?;
                 if target.is_empty() {
                     return Ok(ERRNO_NOENT);
                 }
                 if target.encode_utf16().count() > 4095 {
                     return Ok(vfs::ERRNO_NAMETOOLONG);
                 }
-                let full = match self.resolve_rel(sh, inst.memory(), s(2), u(3), u(4), false, false)? {
+                let full = match self.resolve_rel(sh, &inst.memory(), s(2), u(3), u(4), false, false)? {
                     Ok((full, true)) => return Ok(if sh.vfs.stat(&full)?.is_none() { ERRNO_NOENT } else { ERRNO_EXIST }),
                     Ok((full, false)) => full,
                     Err(errno) => return Ok(errno),
@@ -3208,7 +3211,7 @@ impl Process {
             ("wasi_snapshot_preview1", "path_open") => self.path_open(sh, inst, s(0), s(1), u(2), u(3), s(4), big(5) as u64, s(7), u(8)),
             ("wasi_snapshot_preview1", "path_filestat_get") => {
                 sh.charge_host(inst, u64::from(u(3)))?;
-                let full = match self.resolve_there(sh, inst.memory(), s(0), u(2), u(3), (s(1) & 1) != 0, true)? {
+                let full = match self.resolve_there(sh, &inst.memory(), s(0), u(2), u(3), (s(1) & 1) != 0, true)? {
                     Ok(full) => full,
                     Err(errno) => return Ok(errno),
                 };
@@ -3235,19 +3238,19 @@ impl Process {
                                 committed: false,
                             });
                             let size = sh.descs[i].size();
-                            let mem = inst.memory();
+                            let mem = &mut inst.memory();
                             write_filestat(mem, p, &st)?;
                             set_u64(mem, p + 32, size)?;
                             return Ok(ERRNO_SUCCESS);
                         }
                         let Some(st) = Self::stat_open(sh, i)? else { return Ok(vfs::ERRNO_NOENT) };
-                        write_filestat(inst.memory(), p, &st)?;
+                        write_filestat(&mut inst.memory(), p, &st)?;
                         return Ok(ERRNO_SUCCESS);
                     }
                     return Ok(ERRNO_NOENT);
                 }
                 let Some(st) = sh.vfs.shown(&full)? else { return Ok(ERRNO_NOENT) };
-                write_filestat(inst.memory(), u64::from(u(4)), &st)?;
+                write_filestat(&mut inst.memory(), u64::from(u(4)), &st)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "path_create_directory")
@@ -3256,9 +3259,9 @@ impl Process {
                 sh.charge_host(inst, u64::from(u(2)))?;
                 // A file written as a directory is not unlinked; the others take the name as it is
                 let found = if field == "path_unlink_file" {
-                    self.resolve_there(sh, inst.memory(), s(0), u(1), u(2), false, false)?
+                    self.resolve_there(sh, &inst.memory(), s(0), u(1), u(2), false, false)?
                 } else {
-                    self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2), false, false)?.map(|(full, _)| full)
+                    self.resolve_rel(sh, &inst.memory(), s(0), u(1), u(2), false, false)?.map(|(full, _)| full)
                 };
                 let full = match found {
                     Ok(full) => full,
@@ -3293,8 +3296,8 @@ impl Process {
                 } else {
                     sh.charge_host(inst, u64::from(u(2)) + u64::from(u(5)))?;
                 }
-                let from = self.resolve_there(sh, inst.memory(), s(0), u(1), u(2), false, false)?;
-                let to = match self.resolve_rel(sh, inst.memory(), s(3), u(4), u(5), false, false)? {
+                let from = self.resolve_there(sh, &inst.memory(), s(0), u(1), u(2), false, false)?;
+                let to = match self.resolve_rel(sh, &inst.memory(), s(3), u(4), u(5), false, false)? {
                     // Only a directory goes to a directory's name
                     Ok((to, true)) => match &from {
                         Err(errno) => Err(*errno),
@@ -3341,7 +3344,7 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "path_readlink") => {
                 sh.charge_host(inst, u64::from(u(2)))?;
-                let full = match self.resolve_there(sh, inst.memory(), s(0), u(1), u(2), false, true)? {
+                let full = match self.resolve_there(sh, &inst.memory(), s(0), u(1), u(2), false, true)? {
                     Ok(full) => full,
                     Err(errno) => return Ok(errno),
                 };
@@ -3349,7 +3352,7 @@ impl Process {
                 let (NodeKind::Symlink, Some(target)) = (st.kind, st.target) else { return Ok(ERRNO_INVAL) };
                 let tb = target.into_bytes();
                 let n = tb.len().min(u(4) as usize);
-                let mem = inst.memory();
+                let mem = &mut inst.memory();
                 set_bytes(mem, &tb[..n], u64::from(u(3)))?;
                 set_u32(mem, u64::from(u(5)), n as u32)?;
                 Ok(ERRNO_SUCCESS)
@@ -3367,11 +3370,11 @@ impl Process {
                 Err(Stop::Exit(s(0)))
             }
             ("chronolog_proc", "sha256") | ("chronolog_proc", "sha1") => {
-                let data = read_mem(inst.memory(), u(0), u(1))?.to_vec();
+                let data = read_mem(&inst.memory(), u(0), u(1))?.to_vec();
                 sh.charge_host(inst, data.len() as u64)?;
                 let hex = if field == "sha256" { crate::cas::hex(&sha2::Sha256::digest(&data)) } else { crate::cas::hex(&sha1::Sha1::digest(&data)) };
                 let n = hex.len() as u32;
-                set_bytes(inst.memory(), hex.as_bytes(), u64::from(u(2)))?;
+                set_bytes(&mut inst.memory(), hex.as_bytes(), u64::from(u(2)))?;
                 Ok(n)
             }
             ("chronolog_proc", "last_out_len") => Ok(self.last_out.len() as u32),
@@ -3380,7 +3383,7 @@ impl Process {
                 sh.charge_host(inst, n as u64)?;
                 if n > 0 {
                     let out = self.last_out[..n].to_vec();
-                    set_bytes(inst.memory(), &out, u64::from(u(0)))?;
+                    set_bytes(&mut inst.memory(), &out, u64::from(u(0)))?;
                 }
                 Ok(n as u32)
             }
@@ -3391,7 +3394,7 @@ impl Process {
                 }
                 sh.charge_host(inst, u64::from(n))?;
                 let key = if n > 0 {
-                    alloc::format!("user:name:{}", read_str(inst.memory(), u(0), n)?)
+                    alloc::format!("user:name:{}", read_str(&inst.memory(), u(0), n)?)
                 } else if s(2) < 0 {
                     String::from("user:*")
                 } else {
@@ -3414,11 +3417,11 @@ impl Process {
                     return Ok(-2i32 as u32);
                 }
                 sh.charge_host(inst, (tl + rl) as u64)?;
-                let topic = read_str(inst.memory(), u(0), u(1))?;
+                let topic = read_str(&inst.memory(), u(0), u(1))?;
                 if !sh.vfs.log.may_write(&topic) {
                     return Ok(-3i32 as u32);
                 }
-                let Ok(text) = read_str(inst.memory(), u(2), u(3)) else { return Ok(-2i32 as u32) };
+                let Ok(text) = read_str(&inst.memory(), u(2), u(3)) else { return Ok(-2i32 as u32) };
                 let req = match crate::json::parse(&text) {
                     Ok(v) => v,
                     Err(ParseError::Syntax) => return Ok(-2i32 as u32),
@@ -3436,21 +3439,21 @@ impl Process {
                 Ok(0)
             }
             ("chronolog_proc", "log_query") => {
-                let topic = read_str(inst.memory(), u(0), u(1))?;
-                let query = if s(3) > 0 { parse_json(&read_str(inst.memory(), u(2), u(3))?)? } else { Json::Null };
+                let topic = read_str(&inst.memory(), u(0), u(1))?;
+                let query = if s(3) > 0 { parse_json(&read_str(&inst.memory(), u(2), u(3))?)? } else { Json::Null };
                 sh.charge_host(inst, u64::from(u(1)) + u64::from(u(3)))?;
                 let ans = sh.ask_topic(&topic, query)?;
                 self.write_out(inst, answer_bytes(&ans), u(4), u(5))
             }
             ("chronolog_proc", "sql_query") | ("chronolog_proc", "source_query") => {
                 let sql = field == "sql_query";
-                let raw = read_str(inst.memory(), u(0), u(1))?;
+                let raw = read_str(&inst.memory(), u(0), u(1))?;
                 let topic = if raw.is_empty() { String::from(if sql { "db" } else { "source" }) } else { raw };
                 if !topic_ok(&topic, if sql { "db" } else { "source" }) {
                     let code = if sql { "db:invalid_topic" } else { "source:invalid_topic" };
                     return self.write_out(inst, alloc::format!("{{\"ok\":false,\"code\":\"{code}\"}}").into_bytes(), u(4), u(5));
                 }
-                let text = read_str(inst.memory(), u(2), u(3))?;
+                let text = read_str(&inst.memory(), u(2), u(3))?;
                 let req = if sql { parse_object(&text)? } else { parse_json(&text)? };
                 sh.charge_host(inst, u64::from(u(1)) + u64::from(u(3)))?;
                 let query = if sql { sql_topic_query(&req)? } else { req };
@@ -3459,7 +3462,7 @@ impl Process {
             }
             ("chronolog_proc", "sql_exec") | ("chronolog_proc", "source_push") => {
                 let sql = field == "sql_exec";
-                let raw = read_str(inst.memory(), u(0), u(1))?;
+                let raw = read_str(&inst.memory(), u(0), u(1))?;
                 let topic = if raw.is_empty() { String::from(if sql { "db" } else { "source" }) } else { raw };
                 if !topic_ok(&topic, if sql { "db" } else { "source" }) {
                     return Ok(-2i32 as u32);
@@ -3467,7 +3470,7 @@ impl Process {
                 if !sh.vfs.log.may_write(&topic) {
                     return Ok(-3i32 as u32);
                 }
-                let req = parse_object(&read_str(inst.memory(), u(2), u(3))?)?;
+                let req = parse_object(&read_str(&inst.memory(), u(2), u(3))?)?;
                 sh.charge_host(inst, u64::from(u(1)) + u64::from(u(3)))?;
                 if sql {
                     sh.stage(&topic, write_entry("exec", req));
@@ -3488,15 +3491,15 @@ impl Process {
             ("chronolog_proc", "zk_verify") => {
                 let unsupported = || Err(Stop::Unsupported(String::from("chronolog_proc.zk_verify")));
                 let (rl, jl) = (u(1) as usize, u(3) as usize);
-                let mem = inst.memory();
+                let mem = &mut inst.memory();
                 // Our own proofs may be larger, and are for another checker
-                if valid(mem, s(0), rl as i64) && mem[u(0) as usize..][..rl].starts_with(b"wasm-native/") {
+                if valid(mem, s(0), rl as i64) && mem.bytes(u(0) as usize, rl).expect("inside").starts_with(b"wasm-native/") {
                     return unsupported();
                 }
                 if rl == 0 || rl > 1024 * 1024 || jl > 32 * 1024 || !valid(mem, s(0), rl as i64) || !valid(mem, s(2), jl as i64) || (s(4) != 0 && !valid(mem, s(4), 32)) {
                     return Ok(-2i32 as u32);
                 }
-                let sp1 = rl >= 8 && mem[u(0) as usize..].starts_with(b"CGZ1");
+                let sp1 = rl >= 8 && mem.bytes(u(0) as usize, 4).expect("inside").starts_with(b"CGZ1");
                 if sp1 && s(4) == 0 {
                     return Ok(-2i32 as u32);
                 }
@@ -3504,9 +3507,10 @@ impl Process {
                 sh.pay(inst, ZK_VERIFY_FUEL)?;
                 // Up to here, also where the fuel is out, what the program is told rests on no image
                 let Some((proven, by)) = sh.proven else { return unsupported() };
-                let mem = inst.memory();
-                let (receipt, journal) = (&mem[u(0) as usize..][..rl], &mem[u(2) as usize..][..jl]);
-                let image: [u8; 32] = if s(4) == 0 { by } else { mem[u(4) as usize..][..32].try_into().unwrap() };
+                let mem = &mut inst.memory();
+                let (receipt, journal) = (mem.bytes(u(0) as usize, rl).expect("inside"), mem.bytes(u(2) as usize, jl).expect("inside"));
+                let (receipt, journal) = (&receipt[..], &journal[..]);
+                let image: [u8; 32] = if s(4) == 0 { by } else { (*mem.bytes(u(4) as usize, 32).expect("inside")).try_into().unwrap() };
                 if sp1 || image == [0; 32] || !chronolog_run_statement::stands_by(journal, &by) || !proven(receipt, journal, &image) {
                     return unsupported();
                 }
@@ -3514,7 +3518,7 @@ impl Process {
                 Ok(1)
             }
             ("chronolog_proc", "cas_get") => {
-                let name = read_str(inst.memory(), u(0), u(1))?;
+                let name = read_str(&inst.memory(), u(0), u(1))?;
                 let Some(hash) = vfs::parse_cas_ref(&name).or_else(|| vfs::parse_hex32(&name)) else { return Ok(-2i32 as u32) };
                 if !sh.vfs.log.heard.contains(&hash) {
                     return Ok(-3i32 as u32);
@@ -3526,8 +3530,8 @@ impl Process {
                 self.write_out(inst, node.bytes.clone(), u(2), u(3))
             }
             ("chronolog_proc", "cas_put") => {
-                let bytes = read_mem(inst.memory(), u(0), u(1))?.to_vec();
-                let links = if s(3) > 0 { parse_json(&read_str(inst.memory(), u(2), u(3))?)? } else { Json::Array(Vec::new()) };
+                let bytes = read_mem(&inst.memory(), u(0), u(1))?.to_vec();
+                let links = if s(3) > 0 { parse_json(&read_str(&inst.memory(), u(2), u(3))?)? } else { Json::Array(Vec::new()) };
                 let links = match &links {
                     Json::Array(links) => links.iter().map(|link| link.as_str().and_then(vfs::parse_hex32)).collect::<Option<Vec<Hash>>>(),
                     _ => None,
@@ -3544,7 +3548,7 @@ impl Process {
                 links.dedup();
                 let hash = crate::cas::cas_node_hash(&bytes, &links);
                 sh.vfs.log.heard.insert(hash);
-                set_bytes(inst.memory(), crate::cas::hex(&hash).as_bytes(), u64::from(u(4)))?;
+                set_bytes(&mut inst.memory(), crate::cas::hex(&hash).as_bytes(), u64::from(u(4)))?;
                 Ok(64)
             }
             ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") => {
@@ -3555,7 +3559,7 @@ impl Process {
                 if s(1) & !CLOEXEC != 0 {
                     return Ok(ERRNO_INVAL);
                 }
-                if !valid(inst.memory(), s(0), 8) {
+                if !valid(&inst.memory(), s(0), 8) {
                     return Ok(ERRNO_FAULT);
                 }
                 let r = self.table.free(self.table.first);
@@ -3571,7 +3575,7 @@ impl Process {
                 sh.hold(&mut self.table, w, writer);
                 self.made(r, s(1));
                 self.made(w, s(1));
-                let mem = inst.memory();
+                let mem = &mut inst.memory();
                 set_u32(mem, u64::from(u(0)), r as u32)?;
                 set_u32(mem, u64::from(u(0)) + 4, w as u32)?;
                 Ok(ERRNO_SUCCESS)
@@ -3605,7 +3609,7 @@ impl Process {
                 }
                 // Any child (-1) answers with its status and then its PID
                 let (me, any) = (self.table.pid as u32, s(0) == -1);
-                if !valid(inst.memory(), s(1), if any { 8 } else { 4 }) {
+                if !valid(&inst.memory(), s(1), if any { 8 } else { 4 }) {
                     return Ok(ERRNO_FAULT);
                 }
                 if (s(2) & 1) == 0 && sh.schedule.interrupted(me) {
@@ -3621,9 +3625,9 @@ impl Process {
                     Some(None) => Ok(ERRNO_AGAIN),
                     Some(Some(end)) => {
                         let status = end.signal.map_or((end.exit_code & 255) << 8, |signal| signal & 0x7f);
-                        set_u32(inst.memory(), u64::from(u(1)), status as u32)?;
+                        set_u32(&mut inst.memory(), u64::from(u(1)), status as u32)?;
                         if any {
-                            set_u32(inst.memory(), u64::from(u(1)) + 4, child)?;
+                            set_u32(&mut inst.memory(), u64::from(u(1)) + 4, child)?;
                         }
                         Ok(ERRNO_SUCCESS)
                     }
@@ -3631,7 +3635,7 @@ impl Process {
             }
             ("wasi_ext", "fork") => {
                 sh.charge_host(inst, 0)?;
-                if !valid(inst.memory(), s(1), 4) {
+                if !valid(&inst.memory(), s(1), 4) {
                     return Ok(ERRNO_INVAL);
                 }
                 turn(Turn::Fork { pid_out: u(1) })
@@ -3737,11 +3741,11 @@ impl Process {
                 if !(0..=2).contains(&s(0)) {
                     return Ok(ERRNO_INVAL);
                 }
-                if !valid(inst.memory(), s(3), 8) {
+                if !valid(&inst.memory(), s(3), 8) {
                     return Ok(ERRNO_FAULT);
                 }
                 let (before, ends) = sh.mask(self.table.pid, s(0), halves(u(1), u(2)));
-                set_u64(inst.memory(), u64::from(u(3)), before)?;
+                set_u64(&mut inst.memory(), u64::from(u(3)), before)?;
                 Self::unless(sh, inst, ends)
             }
             ("wasi_ext", "sig_state") => {
@@ -3749,12 +3753,12 @@ impl Process {
                 if !sh.posix_processes {
                     return Ok(ERRNO_NOSYS);
                 }
-                if !valid(inst.memory(), s(0), 16) {
+                if !valid(&inst.memory(), s(0), 16) {
                     return Ok(ERRNO_FAULT);
                 }
                 let (waiting, ignored) = sh.signals.get(&self.table.pid).map_or((0, 0), Signals::state);
-                set_u64(inst.memory(), u64::from(u(0)), waiting)?;
-                set_u64(inst.memory(), u64::from(u(0)) + 8, ignored)?;
+                set_u64(&mut inst.memory(), u64::from(u(0)), waiting)?;
+                set_u64(&mut inst.memory(), u64::from(u(0)) + 8, ignored)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_ext", "proc_chdir") => {
@@ -3765,7 +3769,7 @@ impl Process {
                     if sh.vfs.in_slices && (fd == AT_FDCWD || self.is_root(sh, fd) || self.entry(sh, fd).is_some_and(|dir| dir.kind == FdKind::Dir)) {
                         sh.charge_host(inst, u64::from(u(2)))?;
                     }
-                    let found = self.resolve_there(sh, inst.memory(), fd, u(1), u(2), true, true)?;
+                    let found = self.resolve_there(sh, &inst.memory(), fd, u(1), u(2), true, true)?;
                     return sh.enters(&mut self.table, found);
                 }
                 if self.is_root(sh, fd) {
@@ -3785,13 +3789,13 @@ impl Process {
                 let path = self.cwd(sh).map(|path| path.as_bytes().to_vec());
                 let fits = path.as_ref().filter(|path| path.len() as u64 <= u64::from(u(1)));
                 sh.charge_host(inst, fits.map_or(0, |path| path.len() as u64))?;
-                if !valid(inst.memory(), s(0), i64::from(u(1))) || !valid(inst.memory(), s(2), 4) {
+                if !valid(&inst.memory(), s(0), i64::from(u(1))) || !valid(&inst.memory(), s(2), 4) {
                     return Ok(ERRNO_FAULT);
                 }
                 let Some(bytes) = &path else { return Ok(ERRNO_NOENT) };
-                set_u32(inst.memory(), u64::from(u(2)), bytes.len() as u32)?;
+                set_u32(&mut inst.memory(), u64::from(u(2)), bytes.len() as u32)?;
                 let Some(path) = fits else { return Ok(ERRNO_RANGE) };
-                set_bytes(inst.memory(), path, u64::from(u(0)))?;
+                set_bytes(&mut inst.memory(), path, u64::from(u(0)))?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_ext", "proc_umask") => {
@@ -3802,10 +3806,10 @@ impl Process {
                 if s(0) != -1 && s(0) & !0o777 != 0 {
                     return Ok(ERRNO_INVAL);
                 }
-                if !valid(inst.memory(), s(1), 4) {
+                if !valid(&inst.memory(), s(1), 4) {
                     return Ok(ERRNO_FAULT);
                 }
-                set_u32(inst.memory(), u64::from(u(1)), self.table.umask as u32)?;
+                set_u32(&mut inst.memory(), u64::from(u(1)), self.table.umask as u32)?;
                 if s(0) != -1 {
                     self.table.umask = s(0);
                 }
@@ -3820,10 +3824,10 @@ impl Process {
                 if !(-1..=1).contains(&flags) {
                     return Ok(ERRNO_INVAL);
                 }
-                if !valid(inst.memory(), s(2), 4) {
+                if !valid(&inst.memory(), s(2), 4) {
                     return Ok(ERRNO_FAULT);
                 }
-                set_u32(inst.memory(), u64::from(u(2)), u32::from(self.table.cloexec.contains(&fd)))?;
+                set_u32(&mut inst.memory(), u64::from(u(2)), u32::from(self.table.cloexec.contains(&fd)))?;
                 match flags {
                     0 => self.table.cloexec.remove(&fd),
                     1 => self.table.cloexec.insert(fd),
@@ -3844,24 +3848,24 @@ impl Process {
             }
             ("wasi_ext", "setsid") => {
                 sh.charge_host(inst, 0)?;
-                if !valid(inst.memory(), s(0), 4) {
+                if !valid(&inst.memory(), s(0), 4) {
                     return Ok(ERRNO_FAULT);
                 }
                 if !sh.schedule.setsid(self.table.pid as u32) {
                     return Ok(ERRNO_PERM);
                 }
-                set_u32(inst.memory(), u64::from(u(0)), self.table.pid as u32)?;
+                set_u32(&mut inst.memory(), u64::from(u(0)), self.table.pid as u32)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_ext", "proc_group") => {
                 sh.charge_host(inst, 0)?;
-                if !valid(inst.memory(), s(1), 8) {
+                if !valid(&inst.memory(), s(1), 8) {
                     return Ok(ERRNO_FAULT);
                 }
                 let pid = if u(0) == 0 { self.table.pid as u32 } else { u(0) };
                 let Some((session, group)) = sh.schedule.place_of(pid) else { return Ok(ERRNO_SRCH) };
-                set_u32(inst.memory(), u64::from(u(1)), group)?;
-                set_u32(inst.memory(), u64::from(u(1)) + 4, session)?;
+                set_u32(&mut inst.memory(), u64::from(u(1)), group)?;
+                set_u32(&mut inst.memory(), u64::from(u(1)) + 4, session)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_ext", "setpgid") => {
@@ -3895,13 +3899,13 @@ impl Process {
             ("wasi_ext", "sock_send_fds") => self.ext_sock_send(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), s(6), s(7), s(8)),
             ("wasi_ext", "sock_recv_fds") => self.ext_sock_recv(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), s(6), s(7), s(8), true),
             ("wasi_ext", "fd_stat") => {
-                if !valid(inst.memory(), s(1), 68) {
+                if !valid(&inst.memory(), s(1), 68) {
                     return Ok(ERRNO_FAULT);
                 }
                 self.ext_fd_stat(sh, inst, s(0), u(1))
             }
             ("wasi_ext", "path_stat") => {
-                if !valid(inst.memory(), s(4), 68) || !valid(inst.memory(), s(2), i64::from(u(3))) {
+                if !valid(&inst.memory(), s(4), 68) || !valid(&inst.memory(), s(2), i64::from(u(3))) {
                     return Ok(ERRNO_FAULT);
                 }
                 if s(1) & !1 != 0 {
@@ -3920,7 +3924,7 @@ impl Process {
                 if u(3) > 0o777 {
                     return Ok(ERRNO_INVAL);
                 }
-                let full = match self.resolve_there(sh, inst.memory(), s(0), u(1), u(2), true, true)? {
+                let full = match self.resolve_there(sh, &inst.memory(), s(0), u(1), u(2), true, true)? {
                     Ok(full) => full,
                     Err(errno) => return Ok(errno),
                 };
@@ -3934,7 +3938,7 @@ impl Process {
                 if u(3) > 0o777 {
                     return Ok(ERRNO_INVAL);
                 }
-                let full = match self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2), false, false)? {
+                let full = match self.resolve_rel(sh, &inst.memory(), s(0), u(1), u(2), false, false)? {
                     // Written as a directory's name, it cannot be made
                     Ok((full, true)) => return Ok(if sh.vfs.stat(&full)?.is_none() { ERRNO_NOENT } else { ERRNO_EXIST }),
                     Ok((full, false)) => full,
@@ -3975,7 +3979,7 @@ impl Process {
             ("wasi_ext", "proc_ids") | ("wasi_ext", "sig_next") => {
                 sh.charge_host(inst, 0)?;
                 let len = if field == "proc_ids" { 8 } else { 4 };
-                if !valid(inst.memory(), s(0), len) {
+                if !valid(&inst.memory(), s(0), len) {
                     return Ok(ERRNO_FAULT);
                 }
                 let sig = if field == "sig_next" {
@@ -3983,7 +3987,7 @@ impl Process {
                 } else {
                     0
                 };
-                let mem = inst.memory();
+                let mem = &mut inst.memory();
                 if field == "proc_ids" {
                     set_u32(mem, u64::from(u(0)), self.table.pid as u32)?;
                     set_u32(mem, u64::from(u(0)) + 4, self.table.ppid as u32)?;
@@ -4055,14 +4059,14 @@ impl Process {
                 let (parts, total) = pieces(sh, inst, iovs, iovs_len, if none { 0 } else { u64::MAX })?;
                 sh.charge_call(inst, total, if draws { total.div_ceil(32) } else { 0 })?;
                 let bytes = if draws { self.random(sh, crate::fit(total)) } else { Vec::new() };
-                let (mem, mut at) = (inst.memory(), 0);
+                let (mem, mut at) = (&mut inst.memory(), 0);
                 for part in parts {
+                    let len = part.len();
                     if draws {
-                        let len = part.len();
-                        mem[part].copy_from_slice(&bytes[at..at + len]);
+                        assert!(mem.put(part.start, &bytes[at..at + len]));
                         at += len;
                     } else {
-                        mem[part].fill(0);
+                        assert!(mem.zero(part.start, len));
                     }
                 }
                 set_u32(mem, u64::from(nread), total as u32)?;
@@ -4078,11 +4082,11 @@ impl Process {
             let most = (d.size() as i64).saturating_sub(d.offset).max(0) as u64;
             let (parts, total) = pieces(sh, inst, iovs, iovs_len, most)?;
             sh.charge_host(inst, total)?;
-            let mem = inst.memory();
+            let mem = &mut inst.memory();
             for part in parts {
                 let d = &mut sh.descs[i];
                 let (from, len) = (d.offset as u64, part.len());
-                d.data.read(from, &mut mem[part])?;
+                mem.change(part.start, len, |into| d.data.read(from, into)).expect("inside")?;
                 d.offset += len as i64;
             }
             set_u32(mem, u64::from(nread), total as u32)?;
@@ -4120,7 +4124,7 @@ impl Process {
                     data.resize(crate::fit(old.max(end)), 0);
                     let mut at = crate::fit(start);
                     for part in parts {
-                        data[at..at + part.len()].copy_from_slice(&mem[part.clone()]);
+                        data[at..at + part.len()].copy_from_slice(&mem.bytes(part.start, part.len()).expect("inside"));
                         at += part.len();
                     }
                 })?;
@@ -4137,14 +4141,14 @@ impl Process {
                 }
                 for part in parts {
                     if matches!(kind, FdKind::Stdout | FdKind::Stderr) {
-                        sh.output(self.sink, kind == FdKind::Stdout, &inst.memory()[part]);
+                        sh.output(self.sink, kind == FdKind::Stdout, &inst.memory().bytes(part.start, part.len()).expect("inside"));
                     } else if kind == FdKind::Chronolog {
-                        let chunk = inst.memory()[part].to_vec();
+                        let chunk = inst.memory().bytes(part.start, part.len()).expect("inside").into_owned();
                         crate::device::write(sh, inst, i, &chunk)?;
                     }
                 }
             }
-            set_u32(inst.memory(), u64::from(nwritten), total as u32)?;
+            set_u32(&mut inst.memory(), u64::from(nwritten), total as u32)?;
             Ok(ERRNO_SUCCESS)
         })();
         if at.is_some() {
@@ -4179,7 +4183,7 @@ impl Process {
         let cap = buf_len as u64;
         let mut off: u64 = 0;
         {
-            let mem = inst.memory();
+            let mem = &mut inst.memory();
             let mut k = cookie as u64;
             while k < items.len() as u64 && off < cap {
                 let it = &items[crate::fit(k)];
@@ -4207,26 +4211,26 @@ impl Process {
             }
         }
         sh.charge_host(inst, off)?;
-        set_u32(inst.memory(), u64::from(used), off as u32)?;
+        set_u32(&mut inst.memory(), u64::from(used), off as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn path_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, dir_fd: i32, lookup: i32, path_ptr: u32, path_len: u32, oflags: i32, rights: u64, fdflags: i32, out_fd: u32) -> HostResult {
         sh.charge_host(inst, u64::from(path_len))?;
-        let rc = self.opens(sh, inst.memory(), dir_fd, lookup, path_ptr, path_len, oflags, rights, fdflags)?;
+        let rc = self.opens(sh, &inst.memory(), dir_fd, lookup, path_ptr, path_len, oflags, rights, fdflags)?;
         if rc != ERRNO_SUCCESS {
             return Ok(rc);
         }
         let fd = self.next_fd - 1;
         self.made(fd, fdflags);
-        set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
+        set_u32(&mut inst.memory(), u64::from(out_fd), fd as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
     /// Opens what a path leads to as the descriptor before `next_fd`: an errno.
     #[allow(clippy::too_many_arguments)]
-    fn opens(&mut self, sh: &mut Shared, mem: &[u8], dir_fd: i32, lookup: i32, path_ptr: u32, path_len: u32, oflags: i32, rights: u64, fdflags: i32) -> HostResult {
+    fn opens(&mut self, sh: &mut Shared, mem: &Mem, dir_fd: i32, lookup: i32, path_ptr: u32, path_len: u32, oflags: i32, rights: u64, fdflags: i32) -> HostResult {
         let exclusive = (oflags & 5) == 5;
         let follow = (lookup & 1) != 0 && !exclusive;
         // `O_CREAT` of a directory's name makes nothing
@@ -4393,12 +4397,12 @@ impl Process {
     fn ext_fdstat(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, ptr: i32) -> HostResult {
         let Some(ep) = sh.endpoint(&self.table, fd) else { return Ok(ERRNO_BADF) };
         let (kind, sock_type) = (ep.kind, ep.sock_type);
-        if !valid(inst.memory(), ptr, 24) {
+        if !valid(&inst.memory(), ptr, 24) {
             return Ok(ERRNO_FAULT);
         }
         let p = u64::from(ptr as u32);
-        let mem = inst.memory();
-        mem[crate::fit(p)..crate::fit(p) + 24].fill(0);
+        let mem = &mut inst.memory();
+        assert!(mem.zero(crate::fit(p), 24));
         let ft = if kind != EndpointKind::Socket {
             sockets::FILETYPE_UNKNOWN
         } else if sock_type == sockets::DGRAM {
@@ -4431,18 +4435,18 @@ impl Process {
         if let Some(path) = self.fifo_path(sh, fd) {
             if let Some(st) = sh.vfs.shown(&path)? {
                 if extended {
-                    Self::write_posix_mode(inst.memory(), u64::from(ptr as u32), &st)?;
+                    Self::write_posix_mode(&mut inst.memory(), u64::from(ptr as u32), &st)?;
                 }
-                write_filestat(inst.memory(), u64::from(ptr as u32), &st)?;
+                write_filestat(&mut inst.memory(), u64::from(ptr as u32), &st)?;
                 return Ok(ERRNO_SUCCESS);
             }
         }
-        if !valid(inst.memory(), ptr, if extended { 68 } else { 64 }) {
+        if !valid(&inst.memory(), ptr, if extended { 68 } else { 64 }) {
             return Ok(ERRNO_FAULT);
         }
         let p = u64::from(ptr as u32);
-        let mem = inst.memory();
-        mem[crate::fit(p)..crate::fit(p) + 64].fill(0);
+        let mem = &mut inst.memory();
+        assert!(mem.zero(crate::fit(p), 64));
         set_u64(mem, p + 8, u64::from(id))?;
         let ft = if kind != EndpointKind::Socket {
             sockets::FILETYPE_UNKNOWN
@@ -4460,7 +4464,7 @@ impl Process {
         Ok(ERRNO_SUCCESS)
     }
 
-    fn write_posix_mode(mem: &mut [u8], out: u64, st: &Stat) -> Result<(), Stop> {
+    fn write_posix_mode(mem: &mut Mem, out: u64, st: &Stat) -> Result<(), Stop> {
         let mask = if st.read_only { 0o555 } else { 0o777 };
         set_u32(mem, out + 64, (st.mode as u32) & mask)
     }
@@ -4487,14 +4491,14 @@ impl Process {
                 committed: false,
             });
             let size = sh.descs[i].size();
-            let mem = inst.memory();
+            let mem = &mut inst.memory();
             Self::write_posix_mode(mem, p, &st)?;
             write_filestat(mem, p, &st)?;
             set_u64(mem, p + 32, size)?;
             return Ok(ERRNO_SUCCESS);
         }
         let Some(st) = Self::stat_open(sh, i)? else { return Ok(vfs::ERRNO_NOENT) };
-        let mem = inst.memory();
+        let mem = &mut inst.memory();
         Self::write_posix_mode(mem, p, &st)?;
         write_filestat(mem, p, &st)?;
         Ok(ERRNO_SUCCESS)
@@ -4503,7 +4507,7 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn ext_path_stat(&mut self, sh: &mut Shared, inst: &mut dyn Instance, dir_fd: i32, flags: i32, path_ptr: u32, path_len: u32, out_ptr: u32) -> HostResult {
         sh.charge_host(inst, u64::from(path_len))?;
-        let full = match self.resolve_there(sh, inst.memory(), dir_fd, path_ptr, path_len, (flags & 1) != 0, true)? {
+        let full = match self.resolve_there(sh, &inst.memory(), dir_fd, path_ptr, path_len, (flags & 1) != 0, true)? {
             Ok(full) => full,
             Err(errno) => return Ok(errno),
         };
@@ -4514,7 +4518,7 @@ impl Process {
             return Ok(ERRNO_NOENT);
         }
         let Some(st) = sh.vfs.shown(&full)? else { return Ok(ERRNO_NOENT) };
-        let mem = inst.memory();
+        let mem = &mut inst.memory();
         Self::write_posix_mode(mem, u64::from(out_ptr), &st)?;
         write_filestat(mem, u64::from(out_ptr), &st)?;
         Ok(ERRNO_SUCCESS)
@@ -4613,7 +4617,7 @@ impl Process {
         if count <= 0 || count > MAX_FDS {
             return Ok(Polled::Answers(ERRNO_INVAL));
         }
-        let mem = inst.memory();
+        let mem = &mut inst.memory();
         if !valid(mem, subscriptions, i64::from(count) * 48) || !valid(mem, out, i64::from(count) * 32) || !valid(mem, events_out, 4) {
             return Ok(Polled::Answers(ERRNO_FAULT));
         }
@@ -4626,7 +4630,7 @@ impl Process {
         let (mut events, mut expired, mut ends, mut left) = (Vec::new(), Vec::new(), Vec::new(), None);
         for k in 0..count as usize {
             let at = subscriptions as u32 as usize + k * 48;
-            let asks: [u8; 48] = inst.memory()[at..at + 48].try_into().expect("48 bytes");
+            let asks: [u8; 48] = (*inst.memory().bytes(at, 48).expect("inside")).try_into().expect("48 bytes");
             let long = |from: usize| u64::from_le_bytes(asks[from..from + 8].try_into().expect("8 bytes"));
             let word = |from: usize| u32::from_le_bytes(asks[from..from + 4].try_into().expect("4 bytes"));
             let event = |error: u32, nbytes: u64, hangup: bool| Event { userdata: long(0), error, kind: asks[8], nbytes, hangup };
@@ -4717,7 +4721,7 @@ impl Process {
             return turn(Turn::Again);
         }
         sh.schedule.awake(pid);
-        let mem = inst.memory();
+        let mem = &mut inst.memory();
         for (k, event) in events.iter().enumerate() {
             let mut bytes = [0u8; 32];
             bytes[..8].copy_from_slice(&event.userdata.to_le_bytes());
@@ -4746,7 +4750,7 @@ impl Process {
         if !(0..=1024).contains(&count) {
             return Ok(ERRNO_INVAL);
         }
-        let mem = inst.memory();
+        let mem = &mut inst.memory();
         if !valid(mem, ptr, i64::from(count) * 8) || !valid(mem, out, 4) {
             return Ok(ERRNO_FAULT);
         }
@@ -4765,7 +4769,7 @@ impl Process {
         if kind == EndpointKind::Socket && sock_type == sockets::DGRAM {
             if write {
                 // A longer one than a pipe holds is refused, however long it is
-                let bytes = gather(inst.memory(), &vectors, 0, total.min(PROCESS_PIPE_CAPACITY as u64 + 1));
+                let bytes = gather(&inst.memory(), &vectors, 0, total.min(PROCESS_PIPE_CAPACITY as u64 + 1));
                 return self.send_dgram(sh, inst, id, fd, &bytes, out, None, 0, &[]);
             }
             return self.recv_dgram(sh, inst, id, fd, &vectors, out, 0, None, None);
@@ -4866,7 +4870,7 @@ impl Process {
                     return Ok(rc);
                 }
             } else if nonblock {
-                set_u32(inst.memory(), u64::from(out as u32), 0)?;
+                set_u32(&mut inst.memory(), u64::from(out as u32), 0)?;
                 return Ok(ERRNO_SUCCESS);
             }
         }
@@ -4891,7 +4895,7 @@ impl Process {
             if let Some(p) = pipe {
                 if !sh.schedule.state(p).2 {
                     sh.nets[net].endpoints.get_mut(&ep_id).expect("ep").lost = true;
-                    set_u32(inst.memory(), u64::from(out as u32), total as u32)?;
+                    set_u32(&mut inst.memory(), u64::from(out as u32), total as u32)?;
                     return Ok(ERRNO_SUCCESS);
                 }
             }
@@ -4900,7 +4904,7 @@ impl Process {
             if write {
                 return Ok(ERRNO_PIPE);
             }
-            set_u32(inst.memory(), u64::from(out as u32), 0)?;
+            set_u32(&mut inst.memory(), u64::from(out as u32), 0)?;
             return Ok(ERRNO_SUCCESS);
         };
         let wait = (flags & sockets::DONT_WAIT) == 0 && !self.table.nonblock.contains(&fd);
@@ -4909,7 +4913,7 @@ impl Process {
         let peer = peer.filter(|id| sh.nets[net].endpoints.contains_key(id));
         let rc = self.pipe_transfer(sh, inst, pipe, vectors, total, out, write, wait, keep, peer.map(|id| (id, fds)))?;
         if rc == ERRNO_SUCCESS && !write && !sh.nets[net].endpoints[&ep_id].passed.is_empty() {
-            let size = get_u32(inst.memory(), u64::from(out as u32))? as usize;
+            let size = get_u32(&inst.memory(), u64::from(out as u32))? as usize;
             self.arrive(sh, inst, ep_id, size, keep, room)?;
         }
         Ok(rc)
@@ -4960,7 +4964,7 @@ impl Process {
                 }
             }
             self.made(slot, room.flags);
-            set_u32(inst.memory(), u64::from(room.ptr as u32) + u64::from(room.received) * 4, slot as u32)?;
+            set_u32(&mut inst.memory(), u64::from(room.ptr as u32) + u64::from(room.received) * 4, slot as u32)?;
             room.received += 1;
         }
         room.lost = (room.received as usize) < fds.len();
@@ -4979,7 +4983,7 @@ impl Process {
             }
             self.sent.remove(&thread);
             sh.charge_host(inst, size + vectors.len() as u64 * 8)?;
-            set_u32(inst.memory(), u64::from(out as u32), size as u32)?;
+            set_u32(&mut inst.memory(), u64::from(out as u32), size as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         let waits = wait && !sh.signalled(self.table.pid);
@@ -5006,7 +5010,7 @@ impl Process {
                 if let (0, 1.., Some((to, fds))) = (size, room, passes) {
                     sh.pass(self.table.net, to, fds, crate::fit(room));
                 }
-                sh.schedule.put(pipe, &gather(inst.memory(), vectors, size, room));
+                sh.schedule.put(pipe, &gather(&inst.memory(), vectors, size, room));
                 size += room;
                 if !wait || size == total {
                     break;
@@ -5016,15 +5020,15 @@ impl Process {
             let Some(bytes) = sh.schedule.read_ext(pid, pipe, total, waits, keep) else {
                 return if waits { turn(Turn::Again) } else { Ok(ERRNO_AGAIN) };
             };
-            let mem = inst.memory();
+            let mem = &mut inst.memory();
             for &(base, len) in vectors {
                 let part = len.min(bytes.len() as u64 - size);
-                mem[crate::fit(base)..crate::fit(base + part)].copy_from_slice(&bytes[crate::fit(size)..crate::fit(size + part)]);
+                assert!(mem.put(crate::fit(base), &bytes[crate::fit(size)..crate::fit(size + part)]));
                 size += part;
             }
         }
         sh.charge_host(inst, size + vectors.len() as u64 * 8)?;
-        set_u32(inst.memory(), u64::from(out as u32), size as u32)?;
+        set_u32(&mut inst.memory(), u64::from(out as u32), size as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
@@ -5079,7 +5083,7 @@ impl Process {
         frame.extend_from_slice(bytes);
         sh.pass(net_idx, target_id, fds, frame.len());
         sh.schedule.put(target_reads, &frame);
-        set_u32(inst.memory(), u64::from(out as u32), bytes.len() as u32)?;
+        set_u32(&mut inst.memory(), u64::from(out as u32), bytes.len() as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
@@ -5087,10 +5091,10 @@ impl Process {
     fn recv_dgram(&mut self, sh: &mut Shared, inst: &mut dyn Instance, ep_id: u32, fd: i32, vectors: &[(u64, u64)], out: i32, flags: i32, addr_out: Option<(i32, i32)>, room: Option<&mut Room>) -> HostResult {
         let wait = (flags & sockets::DONT_WAIT) == 0 && !self.table.nonblock.contains(&fd);
         let Some(reads) = sh.nets[self.table.net].endpoints[&ep_id].reads else {
-            set_u32(inst.memory(), u64::from(out as u32), 0)?;
+            set_u32(&mut inst.memory(), u64::from(out as u32), 0)?;
             if addr_out.is_some() {
-                set_u32(inst.memory(), u64::from(out as u32) + 4, 0)?;
-                set_u32(inst.memory(), u64::from(out as u32) + 8, 0)?;
+                set_u32(&mut inst.memory(), u64::from(out as u32) + 4, 0)?;
+                set_u32(&mut inst.memory(), u64::from(out as u32) + 8, 0)?;
             }
             return Ok(ERRNO_SUCCESS);
         };
@@ -5107,17 +5111,17 @@ impl Process {
         let keep = (flags & sockets::RECV_PEEK) != 0;
         let frame = sh.schedule.read_ext(pid, reads, (8 + addr_len + length) as u64, false, keep).expect("frame");
         sh.charge_host(inst, frame.len() as u64)?;
-        let mem = inst.memory();
+        let mem = &mut inst.memory();
         let mut size = 0usize;
         for &(base, len) in vectors {
             let take = crate::fit(len.min(length.saturating_sub(size) as u64));
             let src_start = 8 + addr_len + size;
-            mem[crate::fit(base)..crate::fit(base) + take].copy_from_slice(&frame[src_start..src_start + take]);
+            assert!(mem.put(crate::fit(base), &frame[src_start..src_start + take]));
             size += take;
         }
         set_u32(mem, u64::from(out as u32), size as u32)?;
         self.arrive(sh, inst, ep_id, frame.len(), keep, room)?;
-        let mem = inst.memory();
+        let mem = &mut inst.memory();
         if let Some((addr_ptr, cap)) = addr_out {
             let from = &frame[8..8 + addr_len];
             let copy = from.len().min(cap.max(0) as usize);
@@ -5140,7 +5144,7 @@ impl Process {
         Err(if self.table.files.contains_key(&fd) { ERRNO_NOTSOCK } else { ERRNO_BADF })
     }
 
-    fn read_sock_addr(&self, mem: &[u8], domain: i32, ptr: i32, len: i32) -> Result<String, u32> {
+    fn read_sock_addr(&self, mem: &Mem, domain: i32, ptr: i32, len: i32) -> Result<String, u32> {
         if len <= 0 || len as usize > sockets::MAX_ADDRESS {
             return Err(ERRNO_INVAL);
         }
@@ -5177,7 +5181,7 @@ impl Process {
         if sock_type != sockets::STREAM && sock_type != sockets::DGRAM {
             return Ok(ERRNO_INVAL);
         }
-        if !valid(inst.memory(), out, 4) {
+        if !valid(&inst.memory(), out, 4) {
             return Ok(ERRNO_FAULT);
         }
         let fd = self.table.free(self.table.first);
@@ -5189,7 +5193,7 @@ impl Process {
         let id = sh.nets[net].create_socket(domain, sock_type, reads, None);
         sh.hold(&mut self.table, fd, id);
         self.made(fd, kind);
-        set_u32(inst.memory(), u64::from(out as u32), fd as u32)?;
+        set_u32(&mut inst.memory(), u64::from(out as u32), fd as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
@@ -5199,7 +5203,7 @@ impl Process {
         if sock_type != sockets::STREAM && sock_type != sockets::DGRAM {
             return Ok(ERRNO_INVAL);
         }
-        if !valid(inst.memory(), out, 8) {
+        if !valid(&inst.memory(), out, 8) {
             return Ok(ERRNO_FAULT);
         }
         let Some((fa, fb)) = self.two_free(sh) else { return Ok(ERRNO_MFILE) };
@@ -5223,7 +5227,7 @@ impl Process {
         }
         sh.hold(&mut self.table, fa, a_id);
         sh.hold(&mut self.table, fb, b_id);
-        let mem = inst.memory();
+        let mem = &mut inst.memory();
         set_u32(mem, u64::from(out as u32), fa as u32)?;
         set_u32(mem, u64::from(out as u32) + 4, fb as u32)?;
         Ok(ERRNO_SUCCESS)
@@ -5239,7 +5243,7 @@ impl Process {
             let ep = &sh.nets[self.table.net].endpoints[&ep_id];
             (ep.domain, ep.bound, ep.peer_address.is_some())
         };
-        let address = match self.read_sock_addr(inst.memory(), domain, ptr, len) {
+        let address = match self.read_sock_addr(&inst.memory(), domain, ptr, len) {
             Ok(a) => a,
             Err(e) => return Ok(e),
         };
@@ -5260,7 +5264,7 @@ impl Process {
             let ep = &sh.nets[net_idx].endpoints[&ep_id];
             (ep.domain, ep.sock_type, ep.peer_address.is_some(), ep.backlog.is_some())
         };
-        let address = match self.read_sock_addr(inst.memory(), domain, ptr, len) {
+        let address = match self.read_sock_addr(&inst.memory(), domain, ptr, len) {
             Ok(a) => a,
             Err(e) => return Ok(e),
         };
@@ -5391,7 +5395,7 @@ impl Process {
         if !listening || flags & !CLOEXEC != 0 {
             return Ok(ERRNO_INVAL);
         }
-        if !valid(inst.memory(), out, 4) {
+        if !valid(&inst.memory(), out, 4) {
             return Ok(ERRNO_FAULT);
         }
         let accepted = self.table.free(self.table.first);
@@ -5415,7 +5419,7 @@ impl Process {
             sh.schedule.open(pid, end);
             sh.schedule.leave(end);
         }
-        set_u32(inst.memory(), u64::from(out as u32), accepted as u32)?;
+        set_u32(&mut inst.memory(), u64::from(out as u32), accepted as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
@@ -5458,7 +5462,7 @@ impl Process {
             Ok(id) => id,
             Err(e) => return Ok(e),
         };
-        if !valid(inst.memory(), ptr, i64::from(cap)) || !valid(inst.memory(), out, 8) {
+        if !valid(&inst.memory(), ptr, i64::from(cap)) || !valid(&inst.memory(), out, 8) {
             return Ok(ERRNO_FAULT);
         }
         let ep = &sh.nets[self.table.net].endpoints[&ep_id];
@@ -5469,7 +5473,7 @@ impl Process {
         let domain = ep.domain as u32;
         let bytes = name.as_bytes();
         let copy = bytes.len().min(cap.max(0) as usize);
-        let mem = inst.memory();
+        let mem = &mut inst.memory();
         if copy > 0 {
             set_bytes(mem, &bytes[..copy], u64::from(ptr as u32))?;
         }
@@ -5489,7 +5493,7 @@ impl Process {
         if (flags & !sockets::DONT_WAIT) != 0 || fds_count < 0 || fds_count as usize > sockets::MAX_SCM_RIGHTS {
             return Ok(ERRNO_INVAL);
         }
-        if !valid(inst.memory(), ptr, i64::from(len)) || !valid(inst.memory(), fds_ptr, i64::from(fds_count) * 4) || !valid(inst.memory(), out, 4) {
+        if !valid(&inst.memory(), ptr, i64::from(len)) || !valid(&inst.memory(), fds_ptr, i64::from(fds_count) * 4) || !valid(&inst.memory(), out, 4) {
             return Ok(ERRNO_FAULT);
         }
         let (domain, sock_type) = {
@@ -5501,7 +5505,7 @@ impl Process {
         }
         let mut fds = Vec::with_capacity(fds_count as usize);
         for k in 0..fds_count as u64 {
-            let sent = get_i32(inst.memory(), u64::from(fds_ptr as u32) + k * 4)?;
+            let sent = get_i32(&inst.memory(), u64::from(fds_ptr as u32) + k * 4)?;
             fds.push(match (self.table.handles.get(&sent), self.table.files.get(&sent)) {
                 (Some(&id), _) => Passed::Handle(id),
                 (None, Some(&desc)) => Passed::File(desc),
@@ -5524,12 +5528,12 @@ impl Process {
         let to = if addr_len == 0 {
             None
         } else {
-            match self.read_sock_addr(inst.memory(), domain, addr_ptr, addr_len) {
+            match self.read_sock_addr(&inst.memory(), domain, addr_ptr, addr_len) {
                 Ok(a) => Some(a),
                 Err(e) => return Ok(e),
             }
         };
-        let bytes = inst.memory()[ptr as u32 as usize..ptr as u32 as usize + len as usize].to_vec();
+        let bytes = inst.memory().bytes(ptr as u32 as usize, len as usize).expect("inside").into_owned();
         self.send_dgram(sh, inst, ep_id, fd, &bytes, out, to.as_deref(), flags, &fds)
     }
 
@@ -5544,8 +5548,8 @@ impl Process {
         if (flags & !(sockets::RECV_PEEK | sockets::DONT_WAIT | if counts { CLOEXEC } else { 0 })) != 0 || fds_cap < 0 || fds_cap as usize > sockets::MAX_SCM_RIGHTS {
             return Ok(ERRNO_INVAL);
         }
-        if !valid(inst.memory(), ptr, i64::from(len)) || !valid(inst.memory(), addr_ptr, i64::from(cap))
-            || !valid(inst.memory(), fds_ptr, i64::from(fds_cap) * 4) || !valid(inst.memory(), out, if counts { 16 } else { 12 }) {
+        if !valid(&inst.memory(), ptr, i64::from(len)) || !valid(&inst.memory(), addr_ptr, i64::from(cap))
+            || !valid(&inst.memory(), fds_ptr, i64::from(fds_cap) * 4) || !valid(&inst.memory(), out, if counts { 16 } else { 12 }) {
             return Ok(ERRNO_FAULT);
         }
         let sock_type = sh.nets[self.table.net].endpoints[&ep_id].sock_type;
@@ -5561,13 +5565,13 @@ impl Process {
             if rc != ERRNO_SUCCESS {
                 return Ok(rc);
             }
-            let got = get_u32(inst.memory(), u64::from(out as u32))?;
-            let mem = inst.memory();
+            let got = get_u32(&inst.memory(), u64::from(out as u32))?;
+            let mem = &mut inst.memory();
             set_u32(mem, u64::from(out as u32) + 4, 0)?;
             set_u32(mem, u64::from(out as u32) + 8, got)?;
         }
         if counts {
-            set_u32(inst.memory(), u64::from(out as u32) + 12, room.received | u32::from(room.lost) << 31)?;
+            set_u32(&mut inst.memory(), u64::from(out as u32) + 12, room.received | u32::from(room.lost) << 31)?;
         }
         Ok(ERRNO_SUCCESS)
     }
@@ -5611,7 +5615,7 @@ impl Process {
                 return Ok(e);
             }
             if let Some(existing_addr) = pm.find_existing(target, off, size, prot) {
-                set_u32(inst.memory(), u64::from(addr), existing_addr)?;
+                set_u32(&mut inst.memory(), u64::from(addr), existing_addr)?;
                 return Ok(ProcessMaps::err_exist());
             }
         } else if refused {
@@ -5784,7 +5788,7 @@ impl Process {
             return Ok(ERRNO_INVAL);
         }
         {
-            let mem = inst.memory();
+            let mem = &mut inst.memory();
             if !valid(mem, path_ptr, i64::from(path_len)) || !valid(mem, argv, i64::from(len)) || !valid(mem, actions, i64::from(count) * 12) || out.is_some_and(|out| !valid(mem, out, 4)) {
                 return Ok(ERRNO_FAULT);
             }
@@ -5793,11 +5797,11 @@ impl Process {
             return Ok(ERRNO_AGAIN);
         }
         sh.charge_host(inst, (path_len + len + count * 12) as u64)?;
-        let Some(path) = ext_text(inst.memory(), path_ptr, path_len) else { return Ok(ERRNO_INVAL) };
+        let Some(path) = ext_text(&inst.memory(), path_ptr, path_len) else { return Ok(ERRNO_INVAL) };
         if path.contains('\0') {
             return Ok(ERRNO_NOENT);
         }
-        let Some(arg_text) = ext_text(inst.memory(), argv, len) else { return Ok(ERRNO_INVAL) };
+        let Some(arg_text) = ext_text(&inst.memory(), argv, len) else { return Ok(ERRNO_INVAL) };
         let mut args: Vec<String> = if len > 0 { arg_text.split('\0').map(String::from).collect() } else { alloc::vec![path.clone()] };
         if args.last().is_some_and(|a| a.is_empty()) {
             args.pop();
@@ -5818,7 +5822,7 @@ impl Process {
             for k in 0..count as u64 {
                 let at = u64::from(actions as u32) + k * 12;
                 let (op, from, to) = {
-                    let mem = inst.memory();
+                    let mem = &mut inst.memory();
                     (get_i32(mem, at)?, get_i32(mem, at + 4)?, get_i32(mem, at + 8)?)
                 };
                 let signals = halves(from as u32, to as u32);
@@ -5891,7 +5895,7 @@ impl Process {
         if self.depth >= MAX_SPAWN_DEPTH || sh.spawn_count >= MAX_SPAWN_COUNT {
             return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:spawn_limit\"}".to_vec(), out_ptr, out_cap);
         }
-        let text = read_str(inst.memory(), req_ptr, req_len)?;
+        let text = read_str(&inst.memory(), req_ptr, req_len)?;
         let req = parse_object(&text)?;
         // `guestFuelLimit`: anything but a positive safe integer makes the request malformed.
         let max_fuel = match req.get("maxFuel") {
@@ -5972,11 +5976,11 @@ fn action_text(sh: &mut Shared, inst: &mut dyn Instance, ptr: i32, len: i32, bou
     if !bounds.contains(&len) {
         return Ok(Err(ERRNO_INVAL));
     }
-    if !valid(inst.memory(), ptr, i64::from(len)) {
+    if !valid(&inst.memory(), ptr, i64::from(len)) {
         return Ok(Err(ERRNO_FAULT));
     }
     sh.charge_host(inst, len as u64)?;
-    Ok(ext_text(inst.memory(), ptr, len).ok_or(ERRNO_INVAL))
+    Ok(ext_text(&inst.memory(), ptr, len).ok_or(ERRNO_INVAL))
 }
 
 /// `WasiExt.startsAt`: the child starts in another directory (4), which counts from the one that it would have.
