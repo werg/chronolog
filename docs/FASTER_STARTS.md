@@ -52,19 +52,18 @@ another form.
 ## A. Save memory when there is a reason to
 
 **Implemented** ([what a step saves](WASI_PROCESSES.md)). A step that ends only because its fuel is used is noted instead of
-saved, up to 32 steps and 4,000,000,000 fuel since the last save. That holds for a job of several processes too (a shell while
-its command runs, a program after `proc_exec`), while at most 8 of them have run since the save, with at most 128 MiB of
-memory between them. It may read the drive, give commands and write `/tmp`; the note fixes what each step was given and a hash
-of what it gave. A job saves when it waits for something from outside (after noted steps), exits, or `quantum.save` asks. The
-pages that the save writes are counted for each process against an image that follows from the saved checkpoint and the noted
-steps, so a device that kept the instances and one that made the steps again count the same.
+saved, whether the job has one process or several, with one thread or many, while at most 8 processes have run since the
+save. It may read the drive, give commands and write `/tmp`; the note fixes what each step was given and a hash of what it
+gave. A job saves when it waits for something from outside after such steps, exits, or `quantum.save` asks. The pages that
+the save writes are counted for each process against an image that follows from the saved checkpoint and the noted steps,
+so a device that kept the instances and one that made the steps again count the same.
 
-**Not done:** a job in which a process with more than one thread has run since the last save is saved at every step.
+**The bound** is what saving would have spared. A device that comes anew fetches the whole memory, so it may repeat about
+as long as that takes: 64 fuel for each byte, at least 4,000,000,000, and at most 128 steps. A job of 512 MiB repeats at
+most 34,000,000,000 fuel. The running job keeps its instances however large they are.
 
-**To do:** choose the fuel bound from a measurement of replay. A device without the instance repeats the chain in one turn
-that nothing interrupts.
-
-**It changes recorded outputs**: which steps save is part of a step's output.
+**Not done:** a step given an HTTP answer saves (the note does not link its body), so a program that streams answers saves
+at each of them.
 
 ## B. Prepare each program once
 
@@ -121,7 +120,7 @@ harness whose stores are in memory. Three runs of each on a device that has conv
 
 Making noted steps again, for a loop of arithmetic with loads and stores (same server, a load of 15): three steps of
 1,000,000,000 fuel and one more took 0.5 s with 64 KiB of memory touched and 1.4 s with 64 MiB, where one step takes 0.2 and
-0.5 s. `REPLAY_MAX_QUANTUM_FUEL` stays at four such steps. Programs that call more are slower than this loop, and so is a phone.
+0.5 s. Programs that call more are slower than this loop, and so is a phone.
 
 Still to do: the start on a cold second device, and a replay of a real program.
 

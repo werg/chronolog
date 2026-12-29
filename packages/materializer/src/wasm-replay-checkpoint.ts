@@ -13,21 +13,23 @@ export const WASM_REPLAY_CHECKPOINT_FORMAT = 'chronolog-wasm-replay-checkpoint/v
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
 /**
- * The most a device repeats to go on from one: fuel for small waiting steps, fuel for quantum chains, and max steps.
- * A device without the instance repeats a chain in one turn that nothing interrupts: the quantum bound is four OS
- * slices, about a second of arithmetic on a server (docs/FASTER_STARTS.md, "Measurements").
+ * The most a device repeats to go on from one. A small waiting step leaves a job that may rest there for long, so whoever
+ * opens it repeats little (`REPLAY_MAX_FUEL`). While a job runs, the bound is what saving would have spared: a device that
+ * comes anew fetches the whole memory, so it may repeat for about as long as that takes (`replayQuantumFuel`). Every part
+ * of this follows from the step, never from the device (docs/FASTER_STARTS.md, "Measurements").
  */
-export const REPLAY_MAX_FUEL = 500_000_000, REPLAY_MAX_QUANTUM_FUEL = 4_000_000_000, REPLAY_MAX_STEPS = 32
-/**
- * The most linear memory with which a step is noted, of all the processes of a job that it keeps. Below the least a device keeps of its programs
- * (`keptProgramBytes`: 160 MiB), so each can keep the instance. A protocol limit, never read from the device:
- * what a step saves is part of its output.
- */
-export const REPLAY_MAX_MEMORY_BYTES = 128 * 1024 * 1024
+export const REPLAY_MAX_FUEL = 500_000_000, REPLAY_MAX_QUANTUM_FUEL = 4_000_000_000, REPLAY_MAX_STEPS = 128
+/** Fuel for each byte of memory: at about 1 fuel a nanosecond, what fetching that byte takes at 15 MB/s. */
+export const REPLAY_FUEL_PER_BYTE = 64
+/** The most fuel that is repeated at all: what a job with this much memory, or more, repeats. */
+export const REPLAY_MOST_QUANTUM_FUEL = 1024 * 1024 * 1024 * REPLAY_FUEL_PER_BYTE
+/** The most fuel a job with `memoryBytes` of memory repeats. */
+export const replayQuantumFuel = (memoryBytes: number): number =>
+  Math.max(REPLAY_MAX_QUANTUM_FUEL, Math.min(memoryBytes * REPLAY_FUEL_PER_BYTE, REPLAY_MOST_QUANTUM_FUEL))
 /**
  * The most processes of a job with which a step is noted: those that have run since the saved checkpoint, each of
- * which every device keeps in an instance of its own, together at most `REPLAY_MAX_MEMORY_BYTES`. Below the most
- * instances that are kept (16).
+ * which every device keeps in an instance of its own while the job goes on, however much memory they have. Below the
+ * most instances that are kept (16).
  */
 export const REPLAY_MAX_PROCESSES = 8
 const LIMITS = { maxBytes: 64 * 1024, maxNodes: 8192, maxDepth: 24 }
@@ -118,7 +120,7 @@ export function replayLinks(note: ReplayCheckpoint): string[] {
 }
 
 /** `note` after one more step; undefined where that is more than one may hold. The step can change afterwards. */
-export function addReplayStep(note: ReplayNote, step: ReplayStep, maxFuel: number = REPLAY_MAX_QUANTUM_FUEL): ReplayNote | undefined {
+export function addReplayStep(note: ReplayNote, step: ReplayStep, maxFuel: number = REPLAY_MOST_QUANTUM_FUEL): ReplayNote | undefined {
   const fuel = note.fuel + step.used, before = note.steps.at(-1) ?? NOTHING
   if (note.steps.length >= REPLAY_MAX_STEPS || fuel > maxFuel) return undefined
   if (step.effectsHash !== undefined && !HEX64.test(step.effectsHash)) return undefined
@@ -197,7 +199,7 @@ export function readReplayCheckpoint(node: { readonly bytes: Uint8Array; readonl
       if (!isFields(set) || !Array.isArray(gone)) return undefined
       step[part] = Object.fromEntries(Object.entries({ ...before[part], ...set }).filter(([name]) => !gone.includes(name)))
     }
-    const maxFuel = row.q === true ? REPLAY_MAX_QUANTUM_FUEL : REPLAY_MAX_FUEL
+    const maxFuel = row.q === true ? REPLAY_MOST_QUANTUM_FUEL : REPLAY_MAX_FUEL
     const next = addReplayStep(note, step as unknown as ReplayStep, maxFuel)
     if (next === undefined) return undefined
     note = next

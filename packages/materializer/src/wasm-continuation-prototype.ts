@@ -702,9 +702,10 @@ export function setWarmContinuationIdle(ms: number): void {
   warmEvictTimer = null
   evictIdleWarm()
 }
-/** Let go of the oldest kept instances until they hold at most `bytes`. */
+/** Let go of the oldest kept instances until they hold at most `bytes`, also those whose memory is nowhere else. */
 export function freeWarmContinuations(bytes: number): void {
   const before = warmInstances.size
+  stepping = undefined
   shrinkWarmInstances(MAX_WARM_INSTANCES, bytes)
   if (warmInstances.size !== before) warmChanged()
 }
@@ -939,9 +940,15 @@ function takeWarmInstance(
 }
 
 /** Let go of the oldest kept instances until no more than `limit` instances and `bytes` are left. */
+/**
+ * The state of the noted step that was kept last (`sole`): its instances alone have the memory, and a step that
+ * finds one gone repeats all since the saved checkpoint. So the job that is going on keeps them beyond the budget.
+ */
+let stepping: unknown
 function shrinkWarmInstances(limit: number, bytes: number): void {
   for (const [key, entry] of warmInstances) {
     if (warmInstances.size <= limit && warmInstanceBytes <= bytes) return
+    if (stepping !== undefined && entry.state === stepping) continue
     warmInstances.delete(key)
     warmInstanceBytes -= entry.accountingBytes
   }
@@ -956,8 +963,10 @@ function parkWarmInstanceEntry(parked: WarmContinuationInstance): void {
   // The snapshot only saves the next step the work of finding what changed: a large program goes without it
   const { snapshotMemory: _, ...bare } = parked
   const entry = parked.accountingBytes > warmBytes() ? { ...bare, accountingBytes: parked.imageBytes } : parked
+  const sole = (entry.state as { readonly sole?: boolean } | undefined)?.sole === true
   // A program is taken out for its step, which the listener has not heard of yet
-  if (entry.accountingBytes > warmBytes()) { warmChanged(); return }
+  if (entry.accountingBytes > warmBytes() && !sole) { warmChanged(); return }
+  if (sole) stepping = entry.state
   const existing = warmInstances.get(entry.key)
   if (existing !== undefined) {
     warmInstances.delete(entry.key)

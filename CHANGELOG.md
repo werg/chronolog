@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Running a large or threaded program saves its memory far less often: threads no longer force a save at every step, and
+  how much may be repeated instead grows with the memory that a save would write (docs/WASI_PROCESSES.md, "What a step
+  saves"). The 128 MiB limit on noted steps is gone.
 - **Jobs that use a mounted drive have proofs of their steps** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)). A device goes on by a step's proof with `followJobSlices`, `followJobSliceChain` or `advanceFromSlices`, which now take a `SliceDrive`: it checks what the step read and gets what it wrote. The prover takes what each step saw of the drive (`jobContent(cas).drive`). New proofs: the system's modules changed.
 
 - **Breaking: which steps of a job save memory changes** ([FASTER_STARTS.md](docs/FASTER_STARTS.md)). A step of a job, of one process or several, that ends only because its fuel ran out is noted instead of saved: its checkpoint names the last saved one and what each step since was given, and another device makes those steps again. A step's output, and so its recorded result, differs from before.
