@@ -1375,7 +1375,7 @@ seconds while the page is hidden, and on a phone as soon as it is hidden.
 ### What a step saves
 
 Saving a step's memory costs more than most steps: each page it changed is compared, compressed and hashed. So a step that
-ends only because its fuel ran out (`waitReason: 'quantum'`), and a small waiting step, is noted instead.
+ends only because its fuel ran out (`waitReason: 'quantum'`), and a small waiting step of one process, is noted instead.
 Its checkpoint (`chronolog-wasm-replay-checkpoint/v1`,
 [`wasm-replay-checkpoint.ts`](../packages/materializer/src/wasm-replay-checkpoint.ts)) names the last checkpoint that was
 saved (`base`, or `null` when the job began fresh), and what each step since then was given, with a hash of the drive
@@ -1399,21 +1399,21 @@ saved from its instance, and counted too.
 A step is noted only if all of this holds. It depends on the step alone, never on what a device has or can hold, so each
 device gives the same checkpoint:
 
-- every program that runs loads its pages one by one (`residency`). A process with several threads is noted like any
-  other: its kept instance holds where each thread stopped;
-- at most 8 processes have run since `base` and are alive (`REPLAY_MAX_PROCESSES`). Those that have had no turn since
-  `base` are not counted: they stay where they are saved. A device keeps the instances of the job it is stepping even
-  beyond what it keeps of other programs, since their memory is nowhere else;
-- it read nothing of the log or the accounts, made no source fork, asks for no HTTP approval, holds no process back for another account's step, and `quantum.save` is not set;
+- every program that runs loads its pages one by one (`residency`), and each process that has run since `base` has one
+  thread (a job with more saves, until only processes with one thread run);
+- at most 8 processes have run since `base` and are alive (`REPLAY_MAX_PROCESSES`), with at most 128 MiB of memory
+  between them (`REPLAY_MAX_MEMORY_BYTES`), which every device can keep. Those that have had no turn since `base` are not
+  counted: they stay where they are saved;
+- it read nothing of the log or the accounts, was given no answer over HTTP (whose body its note would not name), made no
+  source fork, asks for no HTTP exchange, holds no process back for another account's step, and `quantum.save` is not set;
 - where it leaves one process by itself (with no pipes, its usual descriptors and no `proc_exec` behind it), it went on
   from such a one or from nothing, ran it alone and started none: the step after which a job is such a process again saves;
-- **ran out of fuel:** the steps since `base`, with it, are at most 128, the note is at most 64 KiB, and they used at most
-  as much fuel as a device that comes anew would take to fetch what saving writes: 64 for each byte of memory, at least
-  4,000,000,000 (`replayQuantumFuel`);
-- **waits:** nothing since `base` ran out of fuel, so whoever opens a job that rests here repeats little: the steps since
-  `base`, with it, are at most 128 and used at most 500,000,000 fuel. A process by itself moreover went on from a saved
-  checkpoint, read nothing of the drive, gave no commands and wrote no topic, and its `/tmp`, libraries and the contents
-  of its open files are those of the saved checkpoint.
+- **ran out of fuel:** the steps since `base`, with it, are at most 32 and used at most 4,000,000,000 fuel, and the note is at
+  most 64 KiB;
+- **waits:** the job is one process by itself, which ran alone and started none, and was none other at `base`. It goes on
+  from a saved checkpoint with no step that ran out of fuel since, read nothing of the drive, gave no commands and wrote
+  no topic, its `/tmp`, libraries and the contents of its open files are those of the saved checkpoint, and the steps
+  since `base`, with it, are at most 32 and used at most 500,000,000 fuel.
 
 Any other step saves. `quantum.save: true` asks for it, for a checkpoint that others are to start from, such as a
 template.

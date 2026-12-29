@@ -114,7 +114,7 @@ import {
   type WasmContinuationTransform,
 } from './wasm-continuation-prototype.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
-import { addReplayStep, readReplayCheckpoint, REPLAY_MAX_FUEL, REPLAY_MAX_PROCESSES, REPLAY_MOST_QUANTUM_FUEL, replayBytes, replayLinks, replayNote, replayQuantumFuel, type ReplayCheckpoint, type ReplayNote, type ReplayStep } from './wasm-replay-checkpoint.js'
+import { addReplayStep, readReplayCheckpoint, REPLAY_MAX_FUEL, REPLAY_MAX_MEMORY_BYTES, REPLAY_MAX_PROCESSES, REPLAY_MAX_QUANTUM_FUEL, replayBytes, replayLinks, replayNote, type ReplayCheckpoint, type ReplayNote, type ReplayStep } from './wasm-replay-checkpoint.js'
 import { jsonSize, jsonTextBytes, jsonTextBytesOf, settleJson, withinJson } from './settled-json.js'
 import { DynamicLinkError, isModuleRefusal, MAX_CACHED_LIBRARIES, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
 import { CALL_STOPS, ELSEWHERE_BYTES } from './wasm-pausing.js'
@@ -5363,8 +5363,6 @@ export interface KeptState extends Standing {
   readonly image: KeptImage
   readonly frames: Uint8Array
   /** Where the checkpoint saved no memory (`ReplayNote`): `image.memoryRoot` is the image that pages the program has not touched since are read from (empty when `saved` is undefined). */
-  /** The instance alone has the memory: it is kept while the job goes on. */
-  readonly sole?: true
   readonly noted?: {
     readonly note: ReplayNote
     readonly saved: SavedCheckpoint | undefined
@@ -5404,13 +5402,9 @@ interface ParkedProcess {
   readonly image: KeptImage
   readonly backingBytes?: number
   readonly frames: Uint8Array
-  /** Where its other threads stopped, of one with several: `image` and `frames` are those of the first. */
-  readonly threads?: ReadonlyMap<number, StoppedThread>
 }
 /** What the instances of a job's processes keep beside them after a noted step (`UnsavedProcess`). */
 interface KeptJob {
-  /** Its instances alone have the memory (`KeptState.sole`). */
-  readonly sole: true
   /** The noted checkpoint, with its partition. */
   readonly job: string
   readonly note: ReplayNote
@@ -5594,7 +5588,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       const prefixNotes: { readonly note: ReplayNote; readonly ref: string }[] = []
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i]!
-        const nextNote = addReplayStep(runningNote, step, step.quantumStep === true ? REPLAY_MOST_QUANTUM_FUEL : REPLAY_MAX_FUEL)
+        const nextNote = addReplayStep(runningNote, step, step.quantumStep === true ? REPLAY_MAX_QUANTUM_FUEL : REPLAY_MAX_FUEL)
         if (nextNote === undefined) return null
         runningNote = nextNote
         const prefixRef = i === steps.length - 1 ? ref : casRef(computeCasHash(replayBytes(runningNote), replayLinks(runningNote)))
@@ -5745,8 +5739,6 @@ type ProcessFrom =
 interface NotedImage {
   readonly saved: SavedImage | undefined
   readonly touched: Uint8Array | undefined
-  /** `ParkedProcess.threads`, of an instance that is gone on in. */
-  readonly threads?: ReadonlyMap<number, StoppedThread>
   /** Kept with the instance (`KeptState`), or made again (`RepeatedState`). */
   readonly kept?: { readonly state: KeptState | KeptJob; readonly snapshot: Uint8Array | undefined; readonly hashes: Uint8Array | undefined; readonly backingBytes?: number }
 }
@@ -5807,7 +5799,6 @@ interface StepProcess {
   readonly lend: () => Lent
   readonly saveMemory: () => Promise<SavedMemory>
   readonly stopped: () => Promise<{ readonly row: readonly CborValue[]; readonly linkHash: string | undefined }>
-  readonly otherThreads: () => ReadonlyMap<number, StoppedThread>
   readonly imageOf: (row: readonly CborValue[], linkHash: string | undefined, memoryRoot: string, stackRoot: string) => KeptImage
   readonly save: () => Promise<SavedMemory & { readonly image: KeptImage; readonly links: readonly string[] }>
   readonly park: (key: string, memory: Partial<SavedMemory>, state?: KeptState | KeptJob) => void
@@ -5968,10 +5959,9 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
       current = ids[0]!
       for (const { tid, argsBase64, stackRoot, globalsBase64 } of image.threads) threads.set(tid, { entry: THREAD_START, args: base64ToBytes(argsBase64), frames: await framesAt(stackRoot), globals: base64ToBytes(globalsBase64) })
     } else if (host !== null) {
-      const ids = host.schedule.threadsOf(pid), others = noted?.threads
-      if (ids.length !== 1 + (others?.size ?? 0) || ids.slice(1).some(tid => others?.has(tid) !== true)) invalid()
+      const ids = host.schedule.threadsOf(pid)
+      if (ids.length !== 1) invalid()
       current = ids[0]!
-      for (const [tid, thread] of others ?? []) threads.set(tid, thread)
     }
     used = BigInt(image.cumulativeFuelUsed)
     if (image.linkRoot !== undefined) {
@@ -6246,15 +6236,15 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     memoryRoot, memoryBytes: res!.memory.byteLength, stackRoot, globals: row[11] as Uint8Array,
     ...(linkHash !== undefined ? { linkRoot: casRef(linkHash) } : {}),
   })
-  /** Where its threads but the first stopped. */
-  const otherThreads = (): ReadonlyMap<number, StoppedThread> => {
-    const all = new Map([...threads, ...(current === 0 ? [] : [[current, stoppedAt((res as Extract<TurnResult, { status: 'suspended' }>).row)] as const])])
-    return new Map([...all].sort(([a], [b]) => a - b).slice(1))
-  }
   /** Saved whole: what a checkpoint has of it, with what that links. */
   const save = async (): Promise<SavedMemory & { readonly image: KeptImage; readonly links: readonly string[] }> => {
     const { row, linkHash } = await stopped(), memory = await saveMemory()
-    const { others, stacks } = await putThreads(cas, partition, otherThreads())
+    const all = new Map([...threads, ...(current === 0 ? [] : [[current, stoppedAt((res as Extract<TurnResult, { status: 'suspended' }>).row)] as const])]), others: NonNullable<StoredImage['threads']>[number][] = [], stacks: string[] = []
+    for (const tid of [...all.keys()].sort((a, b) => a - b).slice(1)) {
+      const thread = all.get(tid)!, { hash } = await putBlobDag(cas, thread.frames, partition)
+      others.push({ tid, argsBase64: bytesToBase64(thread.args), stackRoot: casRef(hash), globalsBase64: bytesToBase64(thread.globals) })
+      stacks.push(hash)
+    }
     const { hash: stackHash } = await putBlobDag(cas, row[10] as Uint8Array, partition)
     return { ...memory, image: { ...imageOf(row, linkHash, memory.memoryRoot, casRef(stackHash)), ...(others.length > 0 ? { threads: others } : {}) }, links: [...new Set([parseCasRef(memory.memoryRoot), stackHash, ...stacks, ...(linkHash !== undefined ? [linkHash] : [])])] }
   }
@@ -6293,7 +6283,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     }
   }
   return {
-    pid, start, resident, run, lend, saveMemory, stopped, otherThreads, imageOf, save, park, fill, touchedNow, keptImage, keptHashes,
+    pid, start, resident, run, lend, saveMemory, stopped, imageOf, save, park, fill, touchedNow, keptImage, keptHashes,
     get threadEnded() { return threadEnded }, get entered() { return enteredBy(res?.status === 'suspended' ? res.row : row) }, get used() { return used }, get result() { return res }, get resumedBytes() { return resumedBytes }, get workingSet() { return workingSet },
     get lazy() { return lazyMemory !== undefined }, prevLink, get savedImage() { return saved }, get backingImage() { return backing },
     close: (): void => {
@@ -6305,16 +6295,6 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
 }
 
 const THREAD_START = 'wasi_thread_start'
-/** The stacks of the threads but the first, saved, and what a checkpoint says of each. */
-async function putThreads(cas: ContentAddressedStore, partition: CasPartition, threads: ReadonlyMap<number, StoppedThread>): Promise<{ readonly others: NonNullable<StoredImage['threads']>[number][]; readonly stacks: string[] }> {
-  const others: NonNullable<StoredImage['threads']>[number][] = [], stacks: string[] = []
-  for (const [tid, thread] of threads) {
-    const { hash } = await putBlobDag(cas, thread.frames, partition)
-    others.push({ tid, argsBase64: bytesToBase64(thread.args), stackRoot: casRef(hash), globalsBase64: bytesToBase64(thread.globals) })
-    stacks.push(hash)
-  }
-  return { others, stacks }
-}
 const stoppedAt = (row: readonly CborValue[]): StoppedThread => ({ entry: row[2] as string, args: row[3] as Uint8Array, frames: row[10] as Uint8Array, globals: row[11] as Uint8Array })
 const turnedTo = (row: readonly CborValue[], { entry, args, frames, globals }: StoppedThread): CborValue[] => [...row.slice(0, 2), entry, args, ...row.slice(4, 10), frames, globals, ...row.slice(12)]
 
@@ -6791,12 +6771,12 @@ async function runStep(
       return open(pid, start, null)
     }
     if (rest !== undefined && 'key' in rest.at) {
-      const { key, stored, linked, image, frames, backingBytes, threads } = rest.at, kept = peekWarmContinuation(image.commitment, key, job)
+      const { key, stored, linked, image, frames, backingBytes } = rest.at, kept = peekWarmContinuation(image.commitment, key, job)
       if (kept === undefined) throw new WasmContinuationKeptLostError()
       unsaved.delete(pid)
       return openStored(pid, stored, linked, image.entry, {
         kind: 'image', image, links: [], key, frames,
-        noted: { saved: rest.saved, touched: rest.touched, ...(threads === undefined ? {} : { threads }), kept: { state: job!, snapshot: kept.snapshot, hashes: kept.snapshotHashes, ...(backingBytes === undefined ? {} : { backingBytes }) } },
+        noted: { saved: rest.saved, touched: rest.touched, kept: { state: job!, snapshot: kept.snapshot, hashes: kept.snapshotHashes, ...(backingBytes === undefined ? {} : { backingBytes }) } },
       })
     }
     if (node === undefined) {
@@ -6852,7 +6832,7 @@ async function runStep(
     return memory.dirtyPages
   }
   /** Save one that has had no turn in this step, from its instance: the node that the step of its last turn would have written. Its written pages. */
-  const saveResting = async (pid: number, { saved, touched, used }: UnsavedProcess, { key, stored, linked, image, frames, backingBytes, threads }: ParkedProcess): Promise<number> => {
+  const saveResting = async (pid: number, { saved, touched, used }: UnsavedProcess, { key, stored, linked, image, frames, backingBytes }: ParkedProcess): Promise<number> => {
     const kept = takeWarmContinuationMemory(image.commitment, key, job)
     if (kept === undefined) throw new WasmContinuationKeptLostError()
     let { memory } = kept
@@ -6871,9 +6851,8 @@ async function runStep(
       unchanged: (offset, page) => { const index = offset / CHECKPOINT_PAGE_SIZE; return (touched !== undefined && touched[index] !== 1) || against.matches(index, page) },
     }, memory, partition)
     const { hash: stackHash } = await putBlobDag(cas, frames, partition)
-    const { others, stacks } = await putThreads(cas, partition, threads ?? new Map())
-    const ref = await putProcess(stored, { ...image, memoryRoot, stackRoot: casRef(stackHash), ...(others.length > 0 ? { threads: others } : {}) },
-      [...new Set([parseCasRef(memoryRoot), stackHash, ...stacks, ...(image.linkRoot === undefined ? [] : [parseCasRef(image.linkRoot)])])], linked)
+    const ref = await putProcess(stored, { ...image, memoryRoot, stackRoot: casRef(stackHash) },
+      [...new Set([parseCasRef(memoryRoot), stackHash, ...(image.linkRoot === undefined ? [] : [parseCasRef(image.linkRoot)])])], linked)
     nodes.set(pid, { ref, used })
     kept.park(`${partition}:${ref}`)
     return dirty.length
@@ -7192,9 +7171,11 @@ async function runStep(
     }
   }
   const noLogOrUserReads = reads.log.length === 0 && (reads.users === undefined || Object.keys(reads.users).length === 0)
+  // An answer over HTTP may name its body in its text, where a note's links do not find it: the step that takes one saves
+  const answered = Array.isArray(quantum.deliveries) && (quantum.deliveries as ProcInboxDelivery[]).some(({ kind }) => kind === 'http')
   const canNoteQuantumBase = waiting.waitReason === 'quantum' && quantum.save !== true && host !== null && noLogOrUserReads &&
-    !effectsTooLarge && quantum.forks === undefined && waiting.httpRequest === undefined
-  const buildNote = (isQuantum: boolean, memoryBytes: number): ReplayNote | undefined => {
+    !effectsTooLarge && quantum.forks === undefined && waiting.httpRequest === undefined && !answered
+  const buildNote = (isQuantum: boolean): ReplayNote | undefined => {
     const { checkpointRoot: _, ...given } = quantum
     const baseRef = note !== undefined ? note.base : (saved?.ref ?? null)
     const step: ReplayStep = {
@@ -7203,7 +7184,7 @@ async function runStep(
       ...(effectRefs === undefined ? {} : { effectRefs }),
       ...(isQuantum ? { quantumStep: true as const } : {}),
     }
-    return addReplayStep(note ?? replayNote(baseRef), step, isQuantum ? replayQuantumFuel(memoryBytes) : REPLAY_MAX_FUEL)
+    return addReplayStep(note ?? replayNote(baseRef), step, isQuantum ? REPLAY_MAX_QUANTUM_FUEL : REPLAY_MAX_FUEL)
   }
 
   if (plain) {
@@ -7218,29 +7199,28 @@ async function runStep(
     // alone, never what this device holds: every device gives the same checkpoint. Only one process that starts
     // none, in memory that every device can keep: whoever goes on has that one instance, or makes the steps again
     const nothingRead = Object.keys(reads.entries).length === 0 && Object.keys(reads.dirs).length === 0 && reads.trees === undefined && reads.log.length === 0
-    const oneKept = wasPlain && opened === 1 && proc.resident && host !== null && host.schedule.nextPid === (state?.nextPid ?? 2)
+    const oneKept = wasPlain && opened === 1 && proc.resident && host !== null && host.schedule.nextPid === (state?.nextPid ?? 2) && proc.bytes <= REPLAY_MAX_MEMORY_BYTES
     const canNoteQuantum = canNoteQuantumBase && oneKept
     const canNoteSmallWait = waiting.waitReason !== 'quantum' && oneKept && saved !== undefined &&
       (note === undefined || !note.steps.some(s => s.quantumStep === true)) &&
       nothingRead && commands.length === 0 && Object.keys(host!.writes).length === 0 &&
-      quantum.save !== true && quantum.forks === undefined && waiting.httpRequest === undefined &&
+      quantum.save !== true && quantum.forks === undefined && waiting.httpRequest === undefined && !answered &&
       equalBytes(row[12] instanceof Uint8Array ? row[12] : NOTHING, proc.prevLink ?? NOTHING) && tmpRoot === saved.tmpRoot &&
       content!.blobs.length === 0 && [...content!.links].every(link => saved.links.has(link))
-    const next = canNoteQuantum ? buildNote(true, proc.bytes) : canNoteSmallWait ? buildNote(false, proc.bytes) : undefined
+    const next = canNoteQuantum ? buildNote(true) : canNoteSmallWait ? buildNote(false) : undefined
     if (next !== undefined && effectRefs !== undefined && staged !== undefined) {
       for (const blob of staged.blobs) await putStagedContent(cas, blob, partition)
     }
     const noteHash = next === undefined ? undefined : await cas.put(replayBytes(next), replayLinks(next), partition, { brief: true })
     if (options.expect !== undefined && (noteHash === undefined || casRef(noteHash) !== options.expect)) return invalid()
-    const canParkNoted = options.memory !== 'eager' && proc.resident && (proc.lazy || proc.savedImage === undefined) && proc.result?.status === 'suspended' && proc.result.parkWarmInstance !== undefined
-    if (noteHash !== undefined && (options.expect === undefined || (options.skipSave === true && canParkNoted && proc.bytes <= warmContinuationLimit()))) {
+    const canParkNoted = options.memory !== 'eager' && proc.resident && (proc.lazy || proc.savedImage === undefined) && proc.result?.status === 'suspended' && proc.result.parkWarmInstance !== undefined && proc.bytes <= warmContinuationLimit()
+    if (noteHash !== undefined && (options.expect === undefined || (options.skipSave === true && canParkNoted))) {
       checkpointRoot = casRef(noteHash)
       if (content !== undefined) for (const blob of content.blobs) await putStagedContent(cas, blob, partition)
       const touched = proc.touchedNow(), savedImg = proc.savedImage, absent = proc.result!.absent, backingBytes = proc.backingImage?.memoryBytes
       assertStorable(snapshot!.state)
       const backingRoot = proc.backingImage?.memoryRoot ?? ''
       const kept: KeptState = {
-        sole: true,
         ...standing(proc.imageOf(row, linkHash, backingRoot, savedImg?.memoryRoot ?? ''), [...new Set([...(saved?.links ?? []), ...content!.links, ...(linkHash === undefined ? [] : [linkHash])])]),
         noted: { note: next!, saved, image: savedImg, ...(touched === undefined ? {} : { touched }), ...(backingBytes === undefined ? {} : { backingBytes }) },
       }
@@ -7280,21 +7260,18 @@ async function runStep(
     const running = schedule.living()
     const since = running.flatMap(pid => { const bytes = live.get(pid)?.bytes ?? unsaved.get(pid)?.bytes; return bytes === undefined ? [] : [{ pid, bytes }] })
     const sinceBytes = since.reduce((sum, { bytes }) => sum + bytes, 0)
-    // It may wait too, where nothing quantum has run since the saved checkpoint: then whoever opens it repeats little
-    const canNoteWait = waiting.waitReason !== 'quantum' && quantum.save !== true && noLogOrUserReads && !effectsTooLarge && quantum.forks === undefined &&
-      waiting.httpRequest === undefined && note?.steps.some(s => s.quantumStep === true) !== true
-    const noting = (canNoteQuantumBase || canNoteWait) && live.size > 0 && !savedMidStep && dirtyPages === 0 && starts.size === 0 && host!.heldThreads().size === 0 &&
-      since.length <= REPLAY_MAX_PROCESSES &&
-      running.every(pid => live.has(pid) || nodes.has(pid) || unsaved.has(pid)) &&
+    const noting = canNoteQuantumBase && live.size > 0 && !savedMidStep && dirtyPages === 0 && starts.size === 0 && host!.heldThreads().size === 0 &&
+      since.length <= REPLAY_MAX_PROCESSES && sinceBytes <= REPLAY_MAX_MEMORY_BYTES &&
+      running.every(pid => live.has(pid) || nodes.has(pid) || unsaved.has(pid)) && since.every(({ pid }) => schedule.threadsOf(pid).length === 1) &&
       [...live.values()].every(proc => proc.resident && proc.result?.status === 'suspended')
-    const next = noting ? buildNote(canNoteQuantumBase, sinceBytes) : undefined
+    const next = noting ? buildNote(true) : undefined
     if (next !== undefined && effectRefs !== undefined && staged !== undefined) {
       for (const blob of staged.blobs) await putStagedContent(cas, blob, partition)
     }
     const noteHash = next === undefined ? undefined : await cas.put(replayBytes(next), replayLinks(next), partition, { brief: true })
     if (options.expect !== undefined && (noteHash === undefined || casRef(noteHash) !== options.expect)) return invalid()
     // Of the image they are compared with a second copy is kept only where all fit twice
-    const twice = 2 * sinceBytes <= snapshotMemoryCapBytes()
+    const twice = 2 * sinceBytes <= REPLAY_MAX_MEMORY_BYTES
     /** Its instance can be gone on in without saving its memory. */
     const keepable = (proc: StepProcess): boolean => options.memory !== 'eager' && (proc.lazy || proc.savedImage === undefined) && proc.result?.status === 'suspended' && proc.result.parkWarmInstance !== undefined
     // Making steps again, the step is saved where its instances would not all be kept: making the next one would not find them
@@ -7304,7 +7281,7 @@ async function runStep(
       assertStorable(snapshot.state)
       const key = `${partition}:${checkpointRoot}`, after = new Map(unsaved), parks: (() => void)[] = []
       const keep: KeptJob = {
-        sole: true, job: key, note: next!, schedule: keptSchedule({ ...queue, pipes }), unsaved: after,
+        job: key, note: next!, schedule: keptSchedule({ ...queue, pipes }), unsaved: after,
         at: {
           index: stepIndex + 1, used: used - childFuel, childFuel, links: [], ...(tmpRoot === undefined ? {} : { tmpRoot }),
           state: { ...snapshot.state, job: storedJob([]) },
@@ -7313,12 +7290,12 @@ async function runStep(
       for (const proc of live.values()) {
         const { pid } = proc, { row, linkHash } = await proc.stopped(), at = `${partition}:${pid}:${checkpointRoot}`
         await proc.fill()
-        const backing = proc.backingImage, threads = proc.otherThreads()
+        const backing = proc.backingImage
         after.set(pid, {
           saved: proc.savedImage, touched: proc.touchedNow(), bytes: proc.bytes, used: proc.used.toString(),
           at: {
             key: at, stored: storedAbout(proc), linked: proc.start.source.linked, image: proc.imageOf(row, linkHash, backing?.memoryRoot ?? '', ''), frames: row[10] as Uint8Array,
-            ...(backing === undefined ? {} : { backingBytes: backing.memoryBytes }), ...(threads.size === 0 ? {} : { threads }),
+            ...(backing === undefined ? {} : { backingBytes: backing.memoryBytes }),
           },
         })
         const snapshotImage = twice ? proc.keptImage() : undefined, snapshotHashes = proc.keptHashes()

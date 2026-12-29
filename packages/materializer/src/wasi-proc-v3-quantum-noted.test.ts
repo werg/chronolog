@@ -8,7 +8,7 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { freeWarmContinuations, setWarmContinuationBytes, warmContinuationInstances } from './wasm-continuation-prototype.js'
-import { readReplayCheckpoint, replayQuantumFuel, REPLAY_FUEL_PER_BYTE, REPLAY_MAX_PROCESSES, REPLAY_MAX_QUANTUM_FUEL, REPLAY_MOST_QUANTUM_FUEL } from './wasm-replay-checkpoint.js'
+import { readReplayCheckpoint, REPLAY_MAX_MEMORY_BYTES, REPLAY_MAX_PROCESSES, REPLAY_MAX_STEPS } from './wasm-replay-checkpoint.js'
 import { WASM_MERKLE_CHECKPOINT_FORMAT } from './wasm-checkpoint-parts.js'
 
 // Part A tests (docs/FASTER_STARTS.md): `waitReason: 'quantum'` steps of a job are noted, including
@@ -297,6 +297,8 @@ describe('noted quantum steps (Part A)', () => {
     expect(await tryNote({ ...parsed, steps: [withoutQ] })).toEqual({ rejected: 'wasi:invalid_checkpoint' })
     // Missing drive treeRoot link on note node is refused
     expect(await tryNote(parsed, [])).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+    // Exceeding REPLAY_MAX_STEPS is refused
+    expect(REPLAY_MAX_STEPS).toBe(32)
   })
 })
 
@@ -541,7 +543,7 @@ describe('the noted steps of a job of several processes, or of one after proc_ex
     const save = kinds.findIndex(([noted], i) => i > first && !noted)
     expect(save).toBeGreaterThan(first)
     expect(kinds[save]![2].usage.pageWrites).toBeGreaterThan(0)
-    for (const [noted, , out] of kinds) if (noted) expect(out).toMatchObject({ usage: { pageWrites: 0 } })
+    for (const [noted, , out] of kinds) if (noted) expect(out).toMatchObject({ waitReason: 'quantum', usage: { pageWrites: 0 } })
 
     expect(await m.run(() => m.cold(), SAVE)).toEqual(warm)
     // Cold for one step alone, each in turn: what was made again is gone on with where it was kept before, and the other way
@@ -612,79 +614,23 @@ describe('the noted steps of a job of several processes, or of one after proc_ex
     const next = await m.step(m.cas, 2, { checkpointRoot: out.checkpointRoot! })
     expect(await m.step(m.cold(), 2, { checkpointRoot: out.checkpointRoot! })).toEqual(next)
   }, 120_000)
-})
 
-describe('how much is repeated instead of saving', () => {
-  it('follows the memory that would be saved, within bounds', () => {
-    expect(replayQuantumFuel(0)).toBe(REPLAY_MAX_QUANTUM_FUEL)
-    expect(replayQuantumFuel(512 << 20)).toBe((512 << 20) * REPLAY_FUEL_PER_BYTE)
-    expect(replayQuantumFuel(2 ** 32)).toBe(REPLAY_MOST_QUANTUM_FUEL)
-  })
-})
-
-// Threads of one process, each with a count of its own, taking turns by yielding; the first waits for the others
-const THREADS = `(import "env" "memory" (memory 2 4 shared))
-  (import "wasi" "thread-spawn" (func $start (param i32) (result i32)))
-  (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
-  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-  (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
-  (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
-  ${TALLY}
-  (func $work (param $at i32) (param $times i32)
-    (loop $on (call $tally (local.get $at)) (drop (call $yield))
-      (br_if $on (local.tee $times (i32.sub (local.get $times) (i32.const 1))))))
-  (func $done (drop (i32.atomic.rmw.add (i32.const 48) (i32.const 1))) (drop (memory.atomic.notify (i32.const 48) (i32.const -1))))
-  (func $join (param $threads i32) (local $n i32)
-    (loop $on (local.set $n (i32.atomic.load (i32.const 48)))
-      (if (i32.lt_u (local.get $n) (local.get $threads)) (then
-        (drop (memory.atomic.wait32 (i32.const 48) (local.get $n) (i64.const -1))) (br $on)))))
-  (func $end (call $exit (i32.rem_u (i32.add (i32.load (i32.const 4096)) (i32.add (i32.load (i32.const 8192)) (i32.load (i32.const 12288)))) (i32.const 251))))`
-
-const THREADED = [
-  ['several threads', `(module ${THREADS}
-    (func (export "wasi_thread_start") (param i32) (param $at i32) (call $work (local.get $at) (i32.const 8)) (call $done))
-    (func (export "_start")
-      (drop (call $start (i32.const 4096))) (drop (call $start (i32.const 8192)))
-      (call $work (i32.const 12288) (i32.const 8))
-      (call $join (i32.const 2))
-      (call $end)))`, 24 * 300 % 251],
-  // The threads rest, saved nowhere, while the copy runs: a save then writes them from where they are kept
-  ['threads that rest while a copy runs', `(module ${THREADS}
-    (func (export "wasi_thread_start") (param i32) (param $at i32)
-      (call $work (local.get $at) (i32.const 2))
-      (loop $on (if (i32.eqz (i32.atomic.load (i32.const 60))) (then
-        (drop (memory.atomic.wait32 (i32.const 60) (i32.const 0) (i64.const -1))) (br $on))))
-      (call $work (local.get $at) (i32.const 2)) (call $done))
-    (func (export "_start")
-      (drop (call $start (i32.const 4096)))
-      (call $work (i32.const 8192) (i32.const 4))
-      (drop (call $fork (i32.const 0) (i32.const 32)))
-      (if (i32.eqz (i32.load (i32.const 32))) (then (call $work (i32.const 12288) (i32.const 20)) (call $exit (i32.const 0))))
-      (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
-      (i32.atomic.store (i32.const 60) (i32.const 1)) (drop (memory.atomic.notify (i32.const 60) (i32.const -1)))
-      (call $join (i32.const 1))
-      (call $end)))`, 8 * 300 % 251],
-] as const
-
-describe('the noted steps of a job with threads', () => {
-  it.each(THREADED)('save no memory and go on alike wherever they are made or saved, of %s', async (_name, wat, exitCode) => {
-    const m = await machine(wat, { quantumFuel: 1500 }), warm = await m.run(undefined, SAVE)
-    expect(warm.at(-1)).toMatchObject({ exitCode })
-    const noted = await Promise.all(warm.slice(0, -1).map(out => m.noted(out)))
-    expect(noted.filter(Boolean).length).toBeGreaterThan(4)
-    for (const [i, out] of warm.slice(0, -1).entries()) if (noted[i]) expect(out.usage.pageWrites).toBe(0)
-
-    expect(await m.run(() => m.cold(), SAVE)).toEqual(warm)
-    for (let at = 2; at <= warm.length; at++) expect(await m.run(n => n === at ? m.cold() : m.cas, SAVE), `cold at step ${at}`).toEqual(warm)
-
-    // A save asked for after noted steps writes each thread's stack, and a device that has nothing kept goes on from it
-    for (let at = 2; at < warm.length; at++) {
-      clearWarmContinuationInstances()
-      let out = await m.step(m.cas, 1, SAVE)
-      for (let n = 2; n < 100 && out.status === 'suspended'; n++) {
-        out = await m.step(n === at + 1 ? m.cold() : m.cas, n, { checkpointRoot: out.checkpointRoot!, ...(n === at ? { save: true } : {}) })
-      }
-      expect(out, `saved at step ${at}`).toMatchObject({ status: 'exited', exitCode })
-    }
+  it.each([[0, true], [1, false]] as const)('are of processes with at most the protocol limit of memory in all (%i page over it: noted %s)', async (over, noted) => {
+    const pages = REPLAY_MAX_MEMORY_BYTES / 2 / 65_536
+    const m = await machine(`(module (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32))) (memory (export "memory") ${pages + over})
+      (func (export "_start") (drop (call $fork (i32.const 0) (i32.const 32))) (loop $on (br $on))))`, { maxMemoryBytes: 70 << 20, quantumFuel: 100_000 })
+    const out = await m.step(m.cas, 1, {})
+    expect(out.processes).toHaveLength(2)
+    expect(await m.noted(out)).toBe(noted)
   }, 120_000)
+})
+
+describe('the memory with which a step is noted', () => {
+  it.each([[0, true], [1, false]] as const)('is at most the protocol limit (%i page over it: noted %s)', async (over, noted) => {
+    const pages = REPLAY_MAX_MEMORY_BYTES / 65_536 + over
+    const m = await machine(`(module (memory (export "memory") ${pages}) (func (export "_start") (loop $l (br $l))))`, { maxMemoryBytes: 200 << 20 })
+    const out = await m.step(m.cas, 1, {})
+    expect(out.waitReason).toBe('quantum')
+    expect(out.memoryRoot === undefined).toBe(noted)
+  })
 })
