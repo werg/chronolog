@@ -2,6 +2,7 @@ import { perfCounters, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { CHECKPOINT_RENEW_MS, DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
@@ -178,4 +179,46 @@ it('publishing loads no topic that nobody looked at, and whoever starts from it 
   expect(await n.query('big', null)).toEqual(await a.query('big', null))
   expect(stateRootOf(n.session.getEngine())).toBe(stateRootOf(a.session.getEngine()))
   for (const app of [a, b, n]) await app.close()
+}, 120_000)
+
+/** Each entry holds a list, so it lies in a part of its own, which a device need not have. */
+const PARTS = "export default { reduce(state, tx) { return { ok: true, state: Object.fromEntries(Array.from({ length: 400 }, (_, i) => ['row ' + i, { text: String(i).repeat(600), tags: [tx.payload] }])) } }, query(state) { return state } }"
+
+it('a page served by a worker reads a device that does not have every topic yet', async context => {
+  const { open, owner, second, settle } = await page({ notes: LIST, big: PARTS })
+  const a = await open(owner)
+  await a.write('big', 'fill', 'first')
+  await a.write('notes', 'add', 'x')
+  await settle(a)
+  await a.publishCheckpoint('/')
+  const b = await open(second)
+  context.onTestFinished(async () => { for (const app of [a, b]) await app.close() })
+  await b.caughtUp()
+  expect(b.session.getEngine().rows().states.raw('big')).toMatchObject({ resident: false })
+
+  const channel = new MessageChannel(), stop = serveLogApplication(b, channel.port1)
+  const remote = await connectLogApplication(channel.port2)
+  context.onTestFinished(() => { remote.close(); stop(); channel.port1.close(); channel.port2.close() })
+  expect(remote.topic('notes')).toEqual(['x'])
+  expect(() => remote.topic('big')).toThrow('TOPIC_NOT_RESIDENT:big')
+
+  const view = await remote.readView()
+  expect(view.topic('notes')).toEqual(['x'])
+  expect(() => view.topic('big')).toThrow('TOPIC_NOT_RESIDENT:big')
+  const branch = await remote.branch(), branched = await branch.readView()
+  expect(branched.topic('notes')).toEqual(['x'])
+  expect(() => branched.topic('big')).toThrow('TOPIC_NOT_RESIDENT:big')
+  await branch.close()
+  // A query loads it
+  expect(await view.query('big', null)).toEqual(await a.query('big', null))
+
+  await (await remote.write('big', 'fill', 'second')).materialized()
+  await expect.poll(() => (remote.topic('big') as Record<string, { tags: string[] }>)['row 0']!.tags).toEqual(['second'])
+
+  // What a change leaves out, the page forgets: it does not go on showing what was there before
+  const engine = b.session.getEngine('big'), read = engine.getTopicState.bind(engine)
+  const away = vi.spyOn(engine, 'getTopicState').mockImplementation(name => { if (name === 'big') throw new Error('TOPIC_NOT_RESIDENT:big'); return read(name) })
+  context.onTestFinished(() => away.mockRestore())
+  await (await remote.write('big', 'fill', 'third')).materialized()
+  await expect.poll(() => { try { remote.topic('big'); return 'shows a value' } catch (error) { return (error as Error).message } }).toBe('TOPIC_NOT_RESIDENT:big')
 }, 120_000)

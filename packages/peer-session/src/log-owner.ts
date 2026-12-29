@@ -317,7 +317,18 @@ export function serveLogApplication(
   /** Topic affinity leases this attachment joined (released when it detaches). */
   const interestJoins = new Map<string, number>()
   // postMessage copies these immutable values once across the port.
-  const topicValues = (names: readonly string[]) => Object.fromEntries(names.filter(name => session.session.mirrorsTopic(name)).map(name => [name, session.session.getEngine(name).getTopicState(name) ?? null]))
+  /** Put the state that `read` gives of the topic `name` in the client's mirror. False: it isn't on this device yet, so the client goes without, as with a topic that isn't mirrored. */
+  const mirror = (into: Record<string, unknown>, name: string, read: () => unknown): boolean => {
+    try { setOwn(into, name, read() ?? null); return true } catch (error) {
+      if (!(error instanceof Error) || error.message !== `TOPIC_NOT_RESIDENT:${name}`) throw error
+      return false
+    }
+  }
+  const topicValues = (names: readonly string[]) => {
+    const values: Record<string, unknown> = {}
+    for (const name of names) if (session.session.mirrorsTopic(name)) mirror(values, name, () => session.session.getEngine(name).getTopicState(name))
+    return values
+  }
   const openViews = new Map<number, LogPlaceView & Partial<Pick<LogReadView, 'readEvents' | 'evidenceForDomain'>>>()
   /** By branch, the last view of it that this client has, with the root of each topic there: the next one brings the others. */
   const shownOf = new Map<number, { readonly view: number; readonly roots: ReadonlyMap<string, string | null> }>()
@@ -451,11 +462,11 @@ export function serveLogApplication(
       // reads still receive their own state, independent of later events.
       const reuse = of === undefined && target === undefined && mirrorRoot === view.stateRoot
       const before = of === undefined ? undefined : shownOf.get(of.branch), held = before !== undefined && before.view === of?.since ? before.roots : undefined
-      const roots = new Map<string, string | null>()
+      const roots = new Map<string, string | null>(), absent: string[] = []
       for (const t of view.topics) {
         const source = view.topicSource(t), root = source?.stateRoot ?? null
-        roots.set(t, root)
-        if (!reuse && session.session.mirrorsTopic(t) && (root === null || held?.get(t) !== root)) setOwn(states, t, view.topic(t) ?? null)
+        if (!reuse && session.session.mirrorsTopic(t) && (root === null || held?.get(t) !== root) && !mirror(states, t, () => view.topic(t))) absent.push(t)
+        else roots.set(t, root)
         if (source !== null) setOwn(sources, t, source)
       }
       if (of !== undefined && logBranches.has(of.branch)) shownOf.set(of.branch, { view: id, roots })
@@ -477,6 +488,7 @@ export function serveLogApplication(
         states,
         reuse,
         since: held !== undefined,
+        absent,
         // A past view's capability checks answer as of its moment
         grants: view.grants ?? grantsOf(session),
         ...(view.at !== undefined ? { at: view.at, cost: view.cost } : {}),
@@ -1104,15 +1116,14 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         let nextTopics = hasTopicUpdates ? { ...topics, ...m.topics } : topics
         let nextLastOps = hasLastOpUpdates ? { ...lastOps, ...m.lastOps } : lastOps
         for (const name of m.change.changedTopics) {
-          if (!Object.hasOwn(m.lastOps, name)) {
-            if (Object.hasOwn(nextTopics, name)) {
-              if (nextTopics === topics) nextTopics = { ...topics }
-              delete nextTopics[name]
-            }
-            if (Object.hasOwn(nextLastOps, name)) {
-              if (nextLastOps === lastOps) nextLastOps = { ...lastOps }
-              delete nextLastOps[name]
-            }
+          // Gone, or changed and not on the owner's device: the old value no longer holds
+          if (!Object.hasOwn(m.topics, name) && Object.hasOwn(nextTopics, name)) {
+            if (nextTopics === topics) nextTopics = { ...topics }
+            delete nextTopics[name]
+          }
+          if (!Object.hasOwn(m.lastOps, name) && Object.hasOwn(nextLastOps, name)) {
+            if (nextLastOps === lastOps) nextLastOps = { ...lastOps }
+            delete nextLastOps[name]
           }
         }
         topics = nextTopics
@@ -1400,6 +1411,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly reuse: boolean
       /** Its states are the changes since the view that this client named. */
       readonly since: boolean
+      /** Topics that changed and aren't on the owner's device: what that view had of them no longer holds. */
+      readonly absent: readonly string[]
       readonly id: number
       readonly applicationId: string
       readonly sources: Readonly<Record<string, ReadTopicSource>>
@@ -1417,7 +1430,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly cost?: LogMomentView['cost']
     }>('readView.open', target, revision.stateRoot, of === undefined ? undefined : { branch: of.id, since: of.last?.id ?? null }, options)
     let released = false
-    const states = opened.reuse ? mirror : opened.since ? { ...of?.last?.states, ...opened.states } : opened.states
+    const carried = (last: Readonly<Record<string, unknown>> = {}) => Object.fromEntries(Object.entries(last).filter(([name]) => !opened.absent.includes(name)))
+    const states = opened.reuse ? mirror : opened.since ? { ...carried(of?.last?.states), ...opened.states } : opened.states
     of?.now({ id: opened.id, states })
     const capturedTopics = Object.freeze([...opened.topics])
     return {

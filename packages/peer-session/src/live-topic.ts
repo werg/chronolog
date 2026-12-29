@@ -75,7 +75,7 @@ export interface LiveTopic<P = unknown> extends Omit<LiveView, 'counts'> {
    * tells the others. Null: nothing was due, or nothing changed.
    */
   step(input: unknown): Promise<LiveOutput<P> | null>
-  /** Put in the log what there is so far, without waiting for the end of the segment. */
+  /** Put in the log what there is so far, without waiting for the end of the segment. It returns though the run goes on meanwhile. */
   seal(): Promise<void>
   /** Stop. What isn't in the log is gone here unless `seal` came first. */
   close(): void
@@ -224,10 +224,13 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
 
   let sealing: Promise<void> | null = null, refusals = 0, notBefore = 0
   const seal = async (all: boolean): Promise<void> => {
+    // With `all`: what there was when this began. While somebody else plays there is always more, so it can't go on until there is none
+    let asked: number | undefined
     for (;;) {
       const part = await run.sealing(all, most()), before = view.sealed
       if (part === null || stop.signal.aborted) return
-      const { kept, ...input } = part
+      const { kept, until, ...input } = part
+      asked ??= until
       session.keepLive(topic, kept)
       const { outcome, rejectionCode } = await (await app.write(topic, command, named === true ? { command, arguments: input } : input)).materialized({ signal: stop.signal })
       if (outcome === 'accepted') { counts.commands += 1; refusals = 0 }
@@ -239,7 +242,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
       }
       follow()
       await following
-      if (outcome !== 'accepted' || view.sealed <= before) return
+      if (outcome !== 'accepted' || view.sealed <= before || all && view.sealed >= asked) return
     }
   }
   const sealOnce = (all: boolean): Promise<void> => {

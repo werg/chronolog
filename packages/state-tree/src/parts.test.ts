@@ -133,6 +133,35 @@ describe.each([['public', undefined], ['private', { all: new Map([[1, secret(1)]
     one.release(first); one.release(next); other.release(opened); other.release(step)
   })
 
+  it('writes a value again whose node a sweep took, though it was only loaded, and names a state of its own as before', () => {
+    const before = { topic: { a: { rows: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`k${i}`, `value ${i} `.repeat(4)])) }, b: { n: 1 } } }
+    const without = { topic: { b: { n: 1 } } }
+    const writer = shelf(keys), store = new Shelf(), tree = writer.of(before), top = store.put(new Map(), made(writer.write(tree)))!
+    const reader = shelf(keys), opened = reader.open(tree.root), known = new Map([[hex(tree.root), top]])
+    expect(read(reader, opened, [], store, known).value).toEqual(before)
+    const next = made(reader.with(opened, changes(before, without)))
+    const nextTop = store.put(known, made(reader.write(next)))!
+    reader.release(opened)
+    reader.keep([next.root])
+    const stays = new Set<string>()
+    for (const names = [nextTop]; names.length > 0;) { const name = names.pop()!; stays.add(name); names.push(...store.parts.get(name)!.links) }
+    for (const name of store.parts.keys()) if (!stays.has(name)) store.parts.delete(name)
+    const back = made(reader.with(next, changes(without, before))), parts = made(reader.write(back))
+    expect(parts.flatMap(part => part.links.filter(link => 'own' in link))).toEqual([])
+    const cold = shelf(keys), theirs = new Map([[hex(back.root), store.put(known, parts)!]])
+    expect(read(cold, cold.open(back.root), [], store, theirs).value).toEqual(before)
+    // A state that stands here by its root alone is nobody's to write here: it stays named as that
+    const other = Tree.of({ rows: before.topic.a.rows, apart: true }, keys && [secret(1), secret(2)])
+    const with_ = made(reader.with(back, [{ path: ['topic', 'c'], known: other.root, private: keys !== undefined }]))
+    for (let turn = 0; turn < 2; turn++) {
+      const written = made(reader.write(with_)), own = written.flatMap(part => part.links.filter(link => 'own' in link).map(link => hex(link.digest)))
+      expect(own).toEqual([hex(other.root)])
+      expect(written.map(part => hex(part.digest))).not.toContain(hex(other.root))
+      reader.keep([])
+    }
+    writer.release(tree); reader.release(next); reader.release(back); reader.release(with_); other.release()
+  })
+
   it('refuses the bytes of another part, and goes on with the right ones', () => {
     const value = state(200), one = shelf(keys), store = new Shelf(), tree = one.of(value)
     const parts = made(one.write(tree)), top = store.put(new Map(), parts)!

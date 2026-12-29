@@ -192,6 +192,31 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     expect(back.states.get('big-1')).toEqual(topics['big-1'])
   })
 
+  it('writes a topic again that a sweep took and that comes back as it was, though this device only loaded it', async () => {
+    let last = Promise.resolve()
+    const bytes = new MemoryBytesStore(), parts = new KeptParts(bytes, id(1), 'app', { write: op => { last = last.then(op) }, written: () => last })
+    const read = async (hashes: readonly string[]) => (await parts.read(hashes)).map(node => { if (node === null) throw new Error('gone'); return node })
+    const from = { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }
+    const topics = topicsOf(3), maker = new DomainTree(key), first = maker.save(rowsOf(topics))
+    parts.put(first.nodes)
+    // A page that opens what is there, as after a reload: it reads the topics and makes none of their parts
+    const tree = new DomainTree(key, from), opened = (await tree.open(first.ref)).rows
+    for (const topic of opened.states.keys()) await (opened.states.raw(topic) as TopicPage).hydrate()
+    const gone = { ...opened, states: opened.states.snapshot() }
+    gone.states.set('big-1', { n: 1 })
+    const without = tree.save(gone)
+    parts.put(without.nodes)
+    parts.keep([without.ref.hash], async () => [], tree.onlyKept([without.ref.hash]))
+    const back = { ...gone, states: gone.states.snapshot() }
+    back.states.set('big-1', structuredClone(topics['big-1']))
+    const saved = tree.save(back)
+    parts.put(saved.nodes)
+    const cold = (await new DomainTree(key, from).open(saved.ref)).rows
+    await (cold.states.raw('big-1') as TopicPage).hydrate()
+    expect(cold.states.get('big-1')).toEqual(topics['big-1'])
+    maker.close(); tree.close()
+  })
+
   it.each(['made here', 'opened from the store'])('goes on over many sweeps with saves before they are done, and the store has all of it: %s', async how => {
     for (let seed = 1; seed <= 6; seed++) {
       let last = Promise.resolve(), n = seed
