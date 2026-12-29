@@ -22,6 +22,7 @@ import { type ModuleRoots, parseModuleRoots, type RunModule } from './module-roo
 
 /** As `proofs/wasm-native/checker/examples/fixtures.rs` writes them. */
 interface ProvedSlice {
+  readonly at: ToldSlice['at']
   readonly run: string; readonly outcome: string; readonly fuel: number; readonly instructions: number; readonly stdout: string; readonly stderr: string
   readonly state: { readonly bytes: number; readonly root: string; readonly frames: string; readonly globals: string; readonly unread: number } | null
 }
@@ -143,8 +144,8 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     const job: SlicedJob = { module: run.module, commitment: '', of: run.invocation }, name = 'private-balance-job'
     const { quantum, slices } = JSON.parse(readFileSync(at(name, 'slices.json'), 'utf8')) as { readonly quantum: number; readonly slices: readonly ProvedSlice[] }
     const proofs = slices.map((_, i) => new Uint8Array(readFileSync(at(name, `proof-${i}.bin`))))
-    const told = slices.map(({ outcome, fuel, instructions, stdout, stderr, reads, effects, state }: ProvedSlice & { readonly reads?: string; readonly effects?: string; readonly state: (ProvedSlice['state'] & { readonly host?: string }) | null }): ToldSlice => ({
-      quantumFuel: quantum, fuel, instructions, stdout: hexToBytes(stdout), stderr: hexToBytes(stderr),
+    const told = slices.map(({ at: when, outcome, fuel, instructions, stdout, stderr, reads, effects, state }: ProvedSlice & { readonly reads?: string; readonly effects?: string; readonly state: (ProvedSlice['state'] & { readonly host?: string }) | null }): ToldSlice => ({
+      quantumFuel: quantum, at: when, fuel, instructions, stdout: hexToBytes(stdout), stderr: hexToBytes(stderr),
       ...(reads === undefined ? {} : { reads: hexToBytes(reads) }),
       ...(effects === undefined ? {} : { effects: hexToBytes(effects) }),
       ...(state === null ? { end: 'exit', code: Number.parseInt(outcome.slice(2, 4), 16) } : {

@@ -9,7 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use chronolog_wasi_proof_core::host::{HostRestoreData, Process};
-use chronolog_wasi_proof_core::slices::{conclude, shows, Asked, How, NOTHING};
+use chronolog_wasi_proof_core::slices::{common, conclude, shows, Asked, At, How, NOTHING};
 use chronolog_wasi_proof_core::state_format::{HostProcessState, ProcessState};
 use chronolog_wasi_proof_core::statement::sha256;
 use chronolog_wasm_lower::program::NOWHERE;
@@ -312,24 +312,28 @@ pub fn main() {
     unsafe { LAST = last as u32 };
     let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default(), counters: Default::default() });
     let size = number(Space::Request, 8);
-    let (inv, module) = Invocation::decode(&bytes(Space::Request, 16, size)).unwrap_or_else(|| no());
+    let (mut inv, module) = Invocation::decode(&bytes(Space::Request, 16, size)).unwrap_or_else(|| no());
     let mut brought = Brought(16 + (size as u32).next_multiple_of(8));
     let quantum = brought.word();
     must(quantum > 0 && quantum <= FULL);
     let next_salt = brought.digest();
+    let at = At { time_ms: brought.word(), elapsed_ms: brought.word(), intent_id: String::from_utf8(brought.sized()).unwrap_or_else(|_| no()) };
+    must(at.time_ms <= i64::MAX as u64 && !at.intent_id.contains('\0'));
     let begins = brought.word() == 0;
     let arrived_extra = if begins { Vec::new() } else { brought.sized() };
 
     let root = |hash: &[u8]| Digest::try_from(hash).unwrap_or_else(|_| no());
     let id = ModuleIdentity { module: root(&module) };
     let most_memory = inv.program_memory();
-    let mut asked = Asked { from: NOTHING, quantum, arrived: vec![] };
+    let mut asked = Asked { from: NOTHING, quantum, at: at.clone(), arrived: vec![] };
     if begins {
         asked.arrived = inv.stdin.clone();
     } else {
         asked.arrived = arrived_extra;
     }
+    common(&mut inv);
     let (header, mut sh, mut launch, stdin) = setup_by(inv, &root).unwrap_or_else(|why| refuse(&why));
+    sh.step_at(&at);
     // With POSIX processes a program's signals arrive between instructions, which no slice does. Without them nothing
     // queues one, so what the runtime runs to raise them does nothing
     if sh.posix_processes {

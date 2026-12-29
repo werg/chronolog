@@ -40,6 +40,7 @@ fn main() {
         let slice = Slice {
             from: from.as_ref(),
             quantum,
+            at: &Default::default(),
             salt: [n as u8; 32],
         };
         let start = Instant::now();

@@ -18,7 +18,7 @@ use chronolog_wasm_native::{
     folded::{self, SetUp, What},
     machine::Program,
     slice_chain::{self, SliceChain, Step},
-    slices::{self, Came, Job, Kept, Slice, Told},
+    slices::{self, At, Came, Job, Kept, Slice, Told},
     stated,
 };
 
@@ -39,6 +39,9 @@ fn asked(stdin: &[u8]) -> Invocation {
 /// Loops, calls in each other, a call of itself, calls through a table whose functions have frames of two sizes, globals of each type, a memory that grows, input and output.
 const JOB: &str = include_str!("slices.wat");
 
+/// The time and id of the steps of a job that reads neither.
+static AT: At = At { time_ms: 0, elapsed_ms: 0, intent_id: String::new() };
+
 /// All slices of a job.
 struct Slices {
     names: Vec<[u8; 32]>,
@@ -58,6 +61,7 @@ impl Slices {
             let slice = Slice {
                 from: from.as_ref(),
                 quantum,
+                at: &AT,
                 salt,
             };
             let (_, name, came, kept) = slices::run(program, module, asked(stdin), &slice, MOST)
@@ -77,7 +81,7 @@ impl Slices {
         slices::follow(
             module,
             &asked(stdin),
-            told.iter().map(|(q, c)| (*q, c)),
+            told.iter().map(|(q, c)| (*q, &AT, c)),
             has_a_proof,
         )
     }
@@ -117,9 +121,16 @@ fn as_the_runtime(job: &str) -> Result<usize, String> {
         // What a job on a mounted drive has beside that, by name
         let (tagged, is): (Vec<&str>, Vec<&str>) = line.split(' ').partition(|part| part.contains(':') && !part.starts_with("wasi:") && !part.starts_with("suspended:"));
         let of_drive = |name: &str| tagged.iter().find_map(|part| part.strip_prefix(name)).map(base64);
+        let at = tagged.iter().find_map(|part| part.strip_prefix("at:")).map(|at| {
+            let mut of = at.split(',');
+            let mut number = || of.next().and_then(|n| n.parse().ok()).expect("a time");
+            let (time_ms, elapsed_ms) = (number(), number());
+            At { time_ms, elapsed_ms, intent_id: of.next().expect("an id").into() }
+        });
         let slice = Slice {
             from: from.as_ref(),
             quantum,
+            at: &at.expect("a time and id of the step"),
             salt: [0; 32],
         };
         let mut of = asked(&stdin);
@@ -141,7 +152,8 @@ fn as_the_runtime(job: &str) -> Result<usize, String> {
             return Ok(n + 1);
         }
         same("the fuel", came.fuel.to_string(), is[1].into())?;
-        if !tagged.is_empty() {
+        // Only a job with a mounted drive says what a step read and wrote
+        if tagged.iter().any(|part| part.starts_with("reads:")) {
             let text = |bytes: Option<Vec<u8>>| String::from_utf8(bytes.unwrap_or_default()).expect("text");
             same("the reads", text(came.reads.clone()), text(of_drive("reads:")))?;
             same("the writes", text(came.effects.clone()), text(of_drive("effects:")))?;
@@ -369,6 +381,7 @@ fn a_changed_state_has_another_name() {
         let slice = Slice {
             from: Some(state),
             quantum,
+            at: &AT,
             salt: [5; 32],
         };
         slices::run(&program, &module, asked(INPUT), &slice, MOST)
@@ -382,6 +395,7 @@ fn a_changed_state_has_another_name() {
     let salt = |s: &[u8; 32]| Slice {
         from: Some(&was),
         quantum: 1000,
+        at: &AT,
         salt: *s,
     };
     let again = slices::run(&program, &module, asked(INPUT), &salt(&[4; 32]), MOST).unwrap();
@@ -434,6 +448,7 @@ fn what_is_no_state_has_no_slice() {
         let slice = Slice {
             from: Some(&state),
             quantum: 1000,
+            at: &AT,
             salt: [5; 32],
         };
         if slices::run(&program, &module, asked(INPUT), &slice, MOST).is_ok() {
@@ -443,6 +458,7 @@ fn what_is_no_state_has_no_slice() {
     let honest = Slice {
         from: Some(&was),
         quantum: 1000,
+        at: &AT,
         salt: [5; 32],
     };
     assert!(slices::run(&program, &module, asked(INPUT), &honest, MOST).is_ok());
@@ -508,6 +524,7 @@ fn a_job_is_proved_slice_by_slice() {
     let slice = |from, salt| Slice {
         from,
         quantum: 5000,
+        at: &AT,
         salt: [salt; 32],
     };
     let (first, kept) = prove(&program, &module, of(), &slice(None, 1));
@@ -549,7 +566,7 @@ fn a_job_is_proved_slice_by_slice() {
     more.came.fuel += 1;
     refused("more fuel", &[first.clone(), more.clone()]);
     // As if somebody had named it so as well
-    more.proof.run = slices::name(&module, &of(), kept.name(), 5000, &more.came).unwrap();
+    more.proof.run = slices::name(&module, &of(), kept.name(), 5000, &AT, &more.came).unwrap();
     refused("more fuel, by its name", &[first.clone(), more]);
 
     // Everybody can prove a last slice from a memory of their own making. It goes on from no slice of the job
@@ -557,7 +574,7 @@ fn a_job_is_proved_slice_by_slice() {
     invented.memory.get_mut(&17).unwrap()[70000 % 4096] ^= 1;
     let (forged, _) = prove(&program, &module, of(), &slice(Some(&invented), 2));
     let checked = stated::checked(&program).unwrap();
-    let shown = slices::shows(&module, &of(), invented.name(), 5000, None, &forged.came).unwrap();
+    let shown = slices::shows(&module, &of(), invented.name(), 5000, &AT, None, &forged.came).unwrap();
     assert_eq!(shown[..32], forged.proof.run);
     stated::verify_slice_by(&checked, &shown, &forged.proof.shards).unwrap();
     refused(
@@ -586,6 +603,7 @@ fn a_hidden_slice_is_proved() {
     let slice = Slice {
         from: None,
         quantum: 1000,
+        at: &AT,
         salt: [1; 32],
     };
     let (told, kept) = prove(&program, &module, of(), &slice);
@@ -603,7 +621,7 @@ fn a_slice_shows_which_pages_it_leaves_alone() {
     let mut seen = std::collections::BTreeSet::new();
     for (n, from) in all.from.iter().enumerate() {
         let of = || asked(from.as_ref().map_or(INPUT, |was| &was.unread));
-        let slice = Slice { from: from.as_ref(), quantum: 1000, salt: [n as u8; 32] };
+        let slice = Slice { from: from.as_ref(), quantum: 1000, at: &AT, salt: [n as u8; 32] };
         let looked = slices::looks(&program, &module, &of(), &slice, MOST).unwrap();
         let run = |looked: &std::collections::BTreeSet<u32>| slices::run_looking(&program, &module, of(), &slice, looked, MOST);
         let (mut rows, name, came, kept) = run(&looked).unwrap();
@@ -648,7 +666,7 @@ fn a_first_slice_looks_at_what_the_program_begins_with() {
     )
     .unwrap();
     let program = slices::program(&module).unwrap();
-    let mut slice = Slice { from: None, quantum: 1000, salt: [1; 32] };
+    let mut slice = Slice { from: None, quantum: 1000, at: &AT, salt: [1; 32] };
     let looked = slices::looks(&program, &module, &asked(b""), &slice, MOST).unwrap();
     assert_eq!(looked.iter().copied().collect::<Vec<_>>(), [0, 1, 2]);
     let run = |slice: &Slice, looked: &[u32]| {
@@ -692,7 +710,7 @@ fn a_first_slice_takes_the_lowest_free_descriptor() {
     let whole = exec::run(asked(b""), &module).unwrap().result;
     assert_eq!(whole.outcome, chronolog_wasi_proof_core::statement::Outcome::Exit(2));
     let program = slices::program(&module).unwrap();
-    let slice = Slice { from: None, quantum: 1 << 20, salt: [1; 32] };
+    let slice = Slice { from: None, quantum: 1 << 20, at: &AT, salt: [1; 32] };
     let (_, _, came, _) = slices::run(&program, &module, asked(b""), &slice, MOST).unwrap();
     assert_eq!(hex(&came.outcome), hex(&slice_outcome(SliceEnd::Ended(End::Exit), 0, 0)));
 }
@@ -821,7 +839,7 @@ fn a_slice_with_files_tmp_and_library_globals_is_proved() {
     let mut kepts = Vec::new();
     let mut cur: Option<Kept> = None;
     for i in 0..8 {
-        let slice = Slice { from: cur.as_ref(), quantum, salt: [i as u8 + 1; 32] };
+        let slice = Slice { from: cur.as_ref(), quantum, at: &AT, salt: [i as u8 + 1; 32] };
         let (t, k) = prove(&program, &main, make_inv(), &slice);
         told.push(t);
         if let Some(next) = k {
@@ -863,7 +881,7 @@ fn a_slice_with_files_tmp_and_library_globals_is_proved() {
 
         // 2. Prover actually executes and proves slice 1 from the forged state -> real verifier MUST reject
         // the spliced chain because slice 0's committed `to_state` != slice 1's committed `from_state`!
-        let slice = Slice { from: Some(&forged_state), quantum, salt: [99; 32] };
+        let slice = Slice { from: Some(&forged_state), quantum, at: &AT, salt: [99; 32] };
         if expect_executable {
             let (forged_told, _) = slices::prove(&program, &main, make_inv(), &slice, MOST, WORDS, rand::rng())
                 .unwrap_or_else(|e| panic!("{label}: expected forged slice 1 to be provable, got: {e}"));
@@ -903,12 +921,12 @@ fn slice_chain_proves_and_defeats_all_cheating_prover_attacks() {
         let mut steps_data: Vec<([u8; slices::SHOWS], folded::Folded)> = Vec::new();
         let mut chain_size: Option<usize> = None;
         for i in 0..16 {
-            let slice = Slice { from: cur.as_ref(), quantum, salt: [i as u8 + 10; 32] };
+            let slice = Slice { from: cur.as_ref(), quantum, at: &AT, salt: [i as u8 + 10; 32] };
             let (run, run_name, came, kept) = slices::run(&program, &module, of(), &slice, MOST).unwrap();
             let shown = slices::shown(&run).unwrap();
             // Whoever checks makes the same bytes from what they are told, without the run
             let from = cur.as_ref().map_or(slices::NOTHING, Kept::name);
-            assert_eq!(shown, slices::shows(&module, &of(), from, quantum, None, &came).unwrap(), "slice {i}");
+            assert_eq!(shown, slices::shows(&module, &of(), from, quantum, &AT, None, &came).unwrap(), "slice {i}");
             assert_eq!(shown[..32], run_name);
             let size = What::Slice.size_for(&program, &run).unwrap();
             chain_size.get_or_insert(size);

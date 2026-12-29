@@ -25,7 +25,7 @@ use crate::{
     stated::{self, Proof},
 };
 
-pub use chronolog_wasi_proof_core::slices::{Asked, Came, NOTHING, RULES, SHOWS};
+pub use chronolog_wasi_proof_core::slices::{Asked, At, Came, NOTHING, RULES, SHOWS};
 pub use chronolog_wasi_proof_core::state_format::ended_state as slice_ended_state;
 pub use chronolog_wasm_lower::slices::FULL;
 
@@ -117,6 +117,7 @@ impl Kept {
 pub struct Slice<'a> {
     pub from: Option<&'a Kept>,
     pub quantum: u64,
+    pub at: &'a At,
     /// For the state after it.
     pub salt: Digest,
 }
@@ -161,6 +162,9 @@ fn asked(of: &[u8], slice: &Slice, arrived: &[u8], looked: &BTreeSet<u32>) -> Re
     sized(&mut out, of);
     out.extend(slice.quantum.to_le_bytes());
     out.extend(slice.salt);
+    out.extend(slice.at.time_ms.to_le_bytes());
+    out.extend(slice.at.elapsed_ms.to_le_bytes());
+    sized(&mut out, slice.at.intent_id.as_bytes());
     let Some(was) = slice.from else {
         out.extend(0u64.to_le_bytes());
         out.extend((looked.len() as u64).to_le_bytes());
@@ -382,6 +386,7 @@ fn left(run: &Run, who: u64, slice: &Slice, looked: &BTreeSet<u32>) -> Result<Op
 #[derive(Clone, Debug)]
 pub struct Told {
     pub quantum: u64,
+    pub at: At,
     pub came: Came,
     pub proof: Proof,
 }
@@ -404,10 +409,11 @@ pub fn prove(
         program: None,
         shards,
     };
-    let quantum = slice.quantum;
+    let (quantum, at) = (slice.quantum, slice.at.clone());
     Ok((
         Told {
             quantum,
+            at,
             came,
             proof,
         },
@@ -416,7 +422,7 @@ pub fn prove(
 }
 
 /// The statement of a slice of the job `of`, made from what somebody tells of it. `arrived`: input that came with it, if not that which the job begins with.
-fn told(module: &[u8], of: &Invocation, from: Digest, quantum: u64, arrived: Option<&[u8]>, came: &Came) -> Result<(Stated, Asked), Error> {
+fn told(module: &[u8], of: &Invocation, from: Digest, quantum: u64, at: &At, arrived: Option<&[u8]>, came: &Came) -> Result<(Stated, Asked), Error> {
     let by = |bytes: &[u8]| blob_dag_hash(bytes);
     let id = ModuleIdentity { module: by(module) };
     let arrived = match arrived {
@@ -427,9 +433,10 @@ fn told(module: &[u8], of: &Invocation, from: Digest, quantum: u64, arrived: Opt
     let asked = Asked {
         from,
         quantum,
+        at: at.clone(),
         arrived,
     };
-    Ok((state_slice(&of.header_by(&by)?, &id, &asked, came), asked))
+    Ok((state_slice(&of.job_header_by(&by)?, &id, &asked, came), asked))
 }
 
 /// The name of a slice of the job `of` that goes on from the state `from`, or [`NOTHING`].
@@ -438,9 +445,10 @@ pub fn name(
     of: &Invocation,
     from: Digest,
     quantum: u64,
+    at: &At,
     came: &Came,
 ) -> Result<Digest, Error> {
-    name_with_arrived(module, of, from, quantum, None, came)
+    name_with_arrived(module, of, from, quantum, at, None, came)
 }
 
 /// The same with explicit `arrived` stdin bytes for resumed slices.
@@ -449,10 +457,11 @@ pub fn name_with_arrived(
     of: &Invocation,
     from: Digest,
     quantum: u64,
+    at: &At,
     arrived: Option<&[u8]>,
     came: &Came,
 ) -> Result<Digest, Error> {
-    Ok(told(module, of, from, quantum, arrived, came)?.0.names.run)
+    Ok(told(module, of, from, quantum, at, arrived, came)?.0.names.run)
 }
 
 /// What a proof of that slice has to show ([`shown`]).
@@ -461,10 +470,11 @@ pub fn shows(
     of: &Invocation,
     from: Digest,
     quantum: u64,
+    at: &At,
     arrived: Option<&[u8]>,
     came: &Came,
 ) -> Result<[u8; SHOWS], Error> {
-    let (stated, asked) = told(module, of, from, quantum, arrived, came)?;
+    let (stated, asked) = told(module, of, from, quantum, at, arrived, came)?;
     Ok(slices::shows(&stated, &asked, came.state.as_ref()))
 }
 
@@ -483,7 +493,7 @@ pub struct Job {
 pub fn follow<'a>(
     module: &[u8],
     of: &Invocation,
-    slices: impl IntoIterator<Item = (u64, &'a Came)>,
+    slices: impl IntoIterator<Item = (u64, &'a At, &'a Came)>,
     mut holds: impl FnMut(&[u8; SHOWS], usize) -> Result<(), Error>,
 ) -> Result<Job, Error> {
     let mut job = Job {
@@ -493,13 +503,13 @@ pub fn follow<'a>(
         stdout: vec![],
         stderr: vec![],
     };
-    for (i, (quantum, came)) in slices.into_iter().enumerate() {
+    for (i, (quantum, at, came)) in slices.into_iter().enumerate() {
         let from = job.now.map_err(|_| "a slice after the end")?;
         let suspended = came.outcome == slice_outcome(SliceEnd::Suspended, 0, 0);
         if suspended != came.state.is_some() || came.state == Some(NOTHING) {
             return Err("a slice that ends and goes on".into());
         }
-        holds(&shows(module, of, from, quantum, None, came)?, i)?;
+        holds(&shows(module, of, from, quantum, at, None, came)?, i)?;
         job.now = came.state.ok_or(came.outcome);
         job.slices += 1;
         job.fuel += came.fuel;
@@ -517,7 +527,7 @@ pub fn verify(
     slices: &[Told],
 ) -> Result<Job, Error> {
     let checked = stated::checked(program)?;
-    let all = slices.iter().map(|t| (t.quantum, &t.came));
+    let all = slices.iter().map(|t| (t.quantum, &t.at, &t.came));
     follow(module, of, all, |shown, i| {
         let proof = &slices[i].proof;
         if proof.run[..] != shown[..32] {

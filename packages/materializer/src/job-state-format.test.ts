@@ -211,7 +211,7 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
       commitment: cp.commitment!,
       program,
       of: {
-        args: cp.wasiState!.args, env: cp.wasiState!.env, stdin: utf8('abXtsq'), timeMs: 0, intentId: 'dl-rt',
+        args: cp.wasiState!.args, env: cp.wasiState!.env, stdin: utf8('abXtsq'),
         maxFuel: cp.maxFuel!, maxMemoryBytes: 4 * 1024 * 1024, salt: new Uint8Array(32),
         packageInodes: false, queriesLog: false, packages: { lib: libPkg }, executables: [], writes: [],
       },
@@ -320,6 +320,7 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
     expect(() =>
       jobSlice(job, null, {
         quantumFuel: cp.quantumFuel!,
+        at: { timeMs: 0, elapsedMs: 0, intentId: 'dl-rt' },
         fuel: readBack!.fuel,
         instructions: 1,
         stdout: utf8('different-stdout'),

@@ -14,7 +14,7 @@ use chronolog_wasm_native::{
     machine::{Program, Run},
     modules,
     slice_chain::{self, SliceChain, Step},
-    slices::{self, FULL, Kept, Slice},
+    slices::{self, At, FULL, Kept, Slice},
     stated::{self, Question},
 };
 use chronolog_wasm_native_checker::{
@@ -268,6 +268,10 @@ fn many_modules(asked: impl Fn() -> Invocation, module: &[u8], n: usize, out: &P
     assert!(holds(&bytes, &name, By::Roots(&roots)));
 }
 
+/// The time and id of the slice `n` of a job.
+fn step_at(n: usize) -> At {
+    At { time_ms: 1_700_000_000_000 + n as u64 * 1000, elapsed_ms: n as u64 * 1000, intent_id: format!("step-{n}") }
+}
 /// What each slice of the job may use, so that there are three.
 const QUANTUM: u64 = 10_000;
 /// A whole job, slice by slice: `slices.json` has what somebody tells of each (`ToldSlice` in packages/materializer/src/job-slices.ts), and `proof-<n>.bin` its proof.
@@ -279,7 +283,7 @@ fn job(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     loop {
         let start = std::time::Instant::now();
         let from_state = from.as_ref().map_or(slices::NOTHING, Kept::name);
-        let slice = Slice { from: from.as_ref(), quantum: QUANTUM, salt: [0; 32] };
+        let slice = Slice { from: from.as_ref(), quantum: QUANTUM, at: &step_at(told.len()), salt: [0; 32] };
         let (run, name, came, next) = slices::run(&program, module, asked(), &slice, MOST_STEPS).expect("a slice");
         let shown = slices::shown(&run).expect("what it shows");
         let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
@@ -288,6 +292,7 @@ fn job(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
         std::fs::write(dir.join(format!("proof-{}.bin", told.len())), &bytes).expect("written");
         println!("private-balance slice {}: {} steps, {} bytes, {:?}", told.len(), run.steps, bytes.len(), start.elapsed());
         told.push(json!({
+            "at": { "timeMs": slice.at.time_ms, "elapsedMs": slice.at.elapsed_ms, "intentId": slice.at.intent_id },
             "run": hex(&name), "from": hex(&from_state), "to": hex(&shown[64..96]), "job": hex(&shown[96..128]), "gave": hex(&shown[128..]), "statement": hex(&shown),
             "outcome": hex(&came.outcome), "fuel": came.fuel, "instructions": came.instructions, "stdout": hex(&came.stdout), "stderr": hex(&came.stderr),
             "reads": came.reads.as_ref().map(|b| hex(b)), "effects": came.effects.as_ref().map(|b| hex(b)),
@@ -319,7 +324,7 @@ fn slice_chain_fixture(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path
     let mut steps_data = vec![];
     let mut size_used = None;
     loop {
-        let slice = Slice { from: from.as_ref(), quantum: QUANTUM, salt: [0; 32] };
+        let slice = Slice { from: from.as_ref(), quantum: QUANTUM, at: &step_at(steps_data.len()), salt: [0; 32] };
         let (run, _, _, next) = slices::run(&program, module, asked(), &slice, MOST_STEPS).expect("a slice");
         let shown = slices::shown(&run).expect("what it shows");
         let size = What::Slice.size_for(&program, &run).expect("a slice size");
@@ -371,6 +376,7 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
         let slice = Slice {
             from,
             quantum,
+            at: &At::default(),
             salt: [3; 32],
         };
         let (_, _, came, next) = slices::run(&program, module, asked(), &slice, 1 << 21).ok()?;
@@ -403,6 +409,7 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     let slice = Slice {
         from: Some(&from),
         quantum: FULL,
+        at: &At::default(),
         salt: [3; 32],
     };
     let (run, name, came, next) =
@@ -415,7 +422,7 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
         program: None,
         shards,
     };
-    let shown_bytes = slices::shows(module, &asked(), from.name(), slice.quantum, None, &came).expect("what it shows");
+    let shown_bytes = slices::shows(module, &asked(), from.name(), slice.quantum, &slice.at, None, &came).expect("what it shows");
     let checked = stated::checked(&program).expect("checked");
     stated::verify_slice_by(&checked, &shown_bytes, &proof.shards).expect("as a slice it holds");
     let bytes = wire::hand_out(With::Names, &proof.shards).expect("a proof that a device takes");

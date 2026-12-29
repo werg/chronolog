@@ -383,6 +383,8 @@ pub struct Shared {
     pub(crate) exhausted: bool,
     pub wasm_ops: u64,
     pub time_ms: i64,
+    /// How long a job in slices has run when this step begins.
+    pub elapsed_ms: u64,
     pub intent_id: String,
     pub max_memory_bytes: u64,
     pub(crate) budgets: Vec<Budget>,
@@ -508,6 +510,9 @@ impl Shared {
     fn clock(&mut self, id: u32) -> u64 {
         let nanoseconds = |work: u64| (u128::from(work) * 1_000_000_000 / WORK_PER_SECOND) as u64;
         match id {
+            // A step of a job in slices: the time is the step's own, or that of the last change to a file, if later
+            0 if self.vfs.in_slices => self.vfs.step_ns(),
+            1 if self.vfs.in_slices => (u128::from(self.elapsed_ms) * 1_000_000 + u128::from(nanoseconds(self.used()))) as u64,
             0 if self.posix_processes => {
                 self.vfs.passed_ns = nanoseconds(self.now());
                 self.vfs.now_ns()
@@ -521,6 +526,18 @@ impl Shared {
     fn sync_vfs_clock(&mut self) {
         if self.posix_processes {
             self.vfs.passed_ns = (u128::from(self.now()) * 1_000_000_000 / WORK_PER_SECOND) as u64;
+        }
+    }
+    /// What was written through this open file goes out, at its close or sync (`wasi-proc-v3-quantum.ts` `flush`). `/tmp` is written through, and the drive sees it there too.
+    fn flush(&mut self, desc: usize) {
+        let d = &mut self.descs[desc];
+        if d.dirty && !d.detached && d.kind == FdKind::File {
+            if let Some((false, sub)) = overlay_slot(&d.path) {
+                if !self.vfs.drive.mounted {
+                    self.vfs.flushed_paths.insert(sub);
+                }
+            }
+            d.dirty = false;
         }
     }
     pub fn remaining(&self) -> u64 {
@@ -837,15 +854,7 @@ impl Shared {
             }
             None => {
                 if let Some(desc) = table.files.remove(&fd) {
-                    let d = &mut self.descs[desc];
-                    if d.dirty && !d.detached && d.kind == FdKind::File {
-                        if let Some((false, sub)) = overlay_slot(&d.path) {
-                            if !self.vfs.drive.mounted {
-                                self.vfs.flushed_paths.insert(sub);
-                            }
-                        }
-                        d.dirty = false;
-                    }
+                    self.flush(desc);
                     self.let_go(table.net, Passed::File(desc), false);
                     ERRNO_SUCCESS
                 } else {
@@ -2789,17 +2798,19 @@ impl Process {
             }
         }
         let is_mnt = matches!(overlay_slot(&path), Some((false, _)));
+        // A job in slices keeps of every file, `/tmp` too, that it was written and not closed or synced since (`wasi-proc-v3-quantum.ts`)
+        let marked = is_mnt || sh.vfs.in_slices;
         let d = &mut sh.descs[index];
         f(d.data.to_change(keep)?);
         d.base = false;
-        if is_mnt {
+        if marked {
             d.dirty = true;
         }
         let data = d.data.clone();
         for i in sharers {
             sh.descs[i].data = data.clone();
             sh.descs[i].base = false;
-            if is_mnt {
+            if marked {
                 sh.descs[i].dirty = true;
             }
         }
@@ -3125,6 +3136,14 @@ impl Process {
                 Ok(sh.close(&mut self.table, s(0)))
             }
             ("wasi_snapshot_preview1", "fd_sync" | "fd_datasync") => {
+                // In a job in slices the file goes out, whichever descriptor wrote to it
+                if let Some(&desc) = self.table.files.get(&s(0)).filter(|_| sh.vfs.in_slices) {
+                    let path = sh.descs[desc].path.clone();
+                    let of_it: Vec<usize> = self.table.files.values().copied().filter(|&i| sh.descs[i].path == path && !sh.descs[i].detached).collect();
+                    for i in of_it {
+                        sh.flush(i);
+                    }
+                }
                 Ok(if self.table.files.contains_key(&s(0)) || self.table.handles.contains_key(&s(0)) { ERRNO_SUCCESS } else { ERRNO_BADF })
             }
             ("wasi_snapshot_preview1", "fd_advise") => Ok(ERRNO_SUCCESS),

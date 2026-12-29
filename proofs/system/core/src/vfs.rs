@@ -565,6 +565,11 @@ impl Vfs {
         ino
     }
 
+    /// The clock of a step of a job in slices (`wasi-proc-v3-quantum.ts` `realtimeNs`). Looking at it is no change.
+    pub(crate) fn step_ns(&self) -> u64 {
+        ((i128::from(self.time_ms) * 1_000_000) as u64).max(self.shown_ns)
+    }
+
     fn changed_ns(&mut self) -> u64 {
         self.changed = true;
         if self.tmp_next_ino.is_some() {

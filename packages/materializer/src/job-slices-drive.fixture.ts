@@ -33,3 +33,7 @@ export async function driveOf(cas: ContentAddressedStore, files: Readonly<Record
 }
 /** What the drive of `tests/mounted.wat` has when the job begins. */
 export const MOUNTED_FILES: Readonly<Record<string, string>> = { '/in': 'from the drive\n', '/log': 'first\n', '/old': 'renamed\n' }
+
+/** The time and id of the step `n` of a recorded job. The clock goes back now and then, as a device's may. */
+export const stepAt = (n: number): { readonly timeMs: number; readonly elapsedMs: number; readonly intentId: string } =>
+  ({ timeMs: 1_700_000_000_000 + (n * 7 % 11) * 1000, elapsedMs: n * 1000, intentId: (n + 1).toString(16).padStart(64, '0') })

@@ -680,6 +680,15 @@ impl Invocation {
 
     /// The same for a guest that holds its programs in another form: `root` says the blob DAG root of what stands for one.
     pub fn header_by(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result<Header, String> {
+        self.header_stating(self.time_ms, &self.intent_id, root)
+    }
+
+    /// What all steps of a job in slices are stated with: no time and no id, which each step has of its own (`slices::common`).
+    pub fn job_header_by(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result<Header, String> {
+        self.header_stating(0, "", root)
+    }
+
+    fn header_stating(&self, time_ms: i64, intent_id: &str, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result<Header, String> {
         let env = self.env_list();
         // The first `=` ends a name
         let variables: Vec<(&str, &str)> = env.iter().filter_map(|v| v.split_once('=')).collect();
@@ -687,8 +696,8 @@ impl Invocation {
             if self.env.iter().any(|(name, _)| name.contains('=')) {
                 return None;
             }
-            let time = u64::try_from(self.time_ms).ok()?;
-            Some((run::args(self.args.iter().map(|a| a.as_bytes()))?, run::environment(time, &self.intent_id, &variables)?))
+            let time = u64::try_from(time_ms).ok()?;
+            Some((run::args(self.args.iter().map(|a| a.as_bytes()))?, run::environment(time, intent_id, &variables)?))
         };
         let (args, environment) = stated().ok_or_else(|| String::from(UNSTATED))?;
         let limits = run::limits(self.max_fuel, self.max_memory_bytes);

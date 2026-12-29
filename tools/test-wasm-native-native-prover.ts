@@ -15,8 +15,8 @@ import process from 'node:process'
 import { CASES, scenarioStore, type Case } from '../packages/materializer/src/wasi-process-proof-fixture.js'
 import { adoptWasiProcessProof, jobContent, putWasiProcessProof, runWasiProcessForProof, type WasiProcessProof } from '../packages/materializer/src/wasi-process-proof.js'
 import { checkJobSlicesWith, checkWasmNativeWith, proveJobSlicesWith, proveWasmNativeWith } from '../packages/materializer/src/native-process-prover.js'
-import { followJobSliceChain, followJobSlices, type JobState, openFiles, putJobState, readJobState, type SlicedJob, slicesHold } from '../packages/materializer/src/job-slices.js'
-import { driveOf, MOUNTED_FILES } from '../packages/materializer/src/job-slices-drive.fixture.js'
+import { followJobSliceChain, followJobSlices, type JobState, type StepAt, openFiles, putJobState, readJobState, type SlicedJob, slicesHold } from '../packages/materializer/src/job-slices.js'
+import { driveOf, MOUNTED_FILES, stepAt } from '../packages/materializer/src/job-slices-drive.fixture.js'
 import { compileWasmContinuation } from '../packages/materializer/src/wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from '../packages/materializer/src/wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../packages/materializer/src/wasi-proc-v3.js'
@@ -81,15 +81,15 @@ async function recordedJob(name: string, { files, mounted }: { readonly files?: 
   const compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: MEMORY, allowWasi: true, polls: 'io+fuel', residency: true })
   const packages: Record<string, string> = files === undefined ? {} : { data: (await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { ...files } })).ref }
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: MAX_FUEL, program: await putWasmContinuationProgram(cas, compiled, 'public'), packages }
-  const checkpoints: string[] = [], steps: { quantumFuel: number; drive?: ReturnType<typeof content.drive> }[] = [], roots: string[] = []
-  const of = { args: ['job'], env: {}, stdin: utf8(''), timeMs: 0, intentId: '', maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages, executables: [], writes: [] }
+  const checkpoints: string[] = [], steps: { quantumFuel: number; at: StepAt; drive?: ReturnType<typeof content.drive> }[] = [], roots: string[] = []
+  const of = { args: ['job'], env: {}, stdin: utf8(''), maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages, executables: [], writes: [] }
   let job: SlicedJob | undefined, open: string[] = []
   for (let at: string | undefined; ;) {
     const quantum = { entry: '_start', quantumFuel: QUANTUM, save: true, ...(at === undefined ? { argv: ['job'], stdin: '' } : { checkpointRoot: at }) }
-    const context = drive?.context() ?? {}
-    const step = await executeWasiProcV3({ cas: content.cas, descriptor, partition: 'public', context, inputs: { quantum, intentId: '' } })
+    const context = drive?.context() ?? {}, now = stepAt(steps.length)
+    const step = await executeWasiProcV3({ cas: content.cas, descriptor, partition: 'public', context, inputs: { quantum, ...now } })
     const { checkpointRoot, commands = [] } = step.output as { checkpointRoot?: string; commands?: readonly JsonValue[] }
-    steps.push({ quantumFuel: QUANTUM, ...(drive === undefined ? {} : { drive: content.drive(context, step.reads, packages, open) }) })
+    steps.push({ quantumFuel: QUANTUM, at: now, ...(drive === undefined ? {} : { drive: content.drive(context, step.reads, packages, open) }) })
     await drive?.wrote(commands)
     roots.push(drive?.root() ?? '')
     at = checkpointRoot
@@ -143,7 +143,7 @@ await assert.rejects(followJobSlices(job, null, lie, slicesHold(cas, job, proved
 await assert.rejects(followJobSliceChain(cas, job, null, lie, proved.chain, proved.size), /WASI_PROCESS_PROOF_INVALID/u)
 await assert.rejects(followJobSliceChain(cas, job, null, proved.slices.slice(0, -1), proved.chain, proved.size), /WASI_PROCESS_PROOF_INVALID/u)
 await assert.rejects(followJobSliceChain(cas, { ...job, of: { ...job.of, args: ['job', 'other'] } }, null, proved.slices, proved.chain, proved.size), /WASI_PROCESS_PROOF_INVALID/u)
-await assert.rejects(proveJobSlicesWith(prover, job, [...steps, { quantumFuel: QUANTUM }], cas, work), /WASM_NATIVE_NO_PROOF: the job ended in step/u)
+await assert.rejects(proveJobSlicesWith(prover, job, [...steps, { quantumFuel: QUANTUM, at: stepAt(steps.length) }], cas, work), /WASM_NATIVE_NO_PROOF: the job ended in step/u)
 
 const note = utf8('a file of the package that is longer than what one step of this job reads of it, which is eight bytes\n')
 const packaged = await provedJob('packaged', { files: { note } })

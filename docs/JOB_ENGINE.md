@@ -1,6 +1,6 @@
 # One job engine, for running and for proofs
 
-Status: the plan, decided 2026-12-29. Nothing of the stages below is built yet.
+Status: the plan, decided 2026-12-29. Stage 1 is built.
 
 ## Why
 
@@ -12,6 +12,7 @@ There are two engines. Devices run steps with TypeScript (`wasi-proc-v3-quantum.
 
 - `proofs/system/core` and the job loop of `proofs/system/compiler/src/exec.rs` are built to WebAssembly and are what a device steps a job with. Programs still run natively in the device's engine, in their pausable form (`wasm-pausing`), which is already one Rust pass.
 - The loop reaches a program through an interface and never by borrowing its memory: read, write, run until it stops, fork, save, restore. The prover's machine, the reference interpreter and a device each implement it.
+- The loop is a state machine that holds nothing while a program runs. It says who runs; each host call of that program is given to it; then it is told how the program stopped. So a device runs the program as it runs any other module, and no call goes back into the engine while the engine is inside of another. Today's loop (`exec.rs`, from which the proof system's guest is generated) calls the program from within, and its turn is what gets cut in two.
 - Where content is missing, the engine stops and names the hash. The device fetches it and makes the step again, as it does today.
 - The engine's instance stays between steps, so warm steps cost what they cost today.
 - A device's checkpoint is the state that a proof names, in one binary form. It names files by the root of their content and does not repeat their bytes.

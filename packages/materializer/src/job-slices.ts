@@ -61,8 +61,8 @@ export interface SlicedJob {
   readonly compile?: { readonly stackMemoryBytes?: number; readonly polls?: 'io' | 'io+fuel'; readonly residency?: boolean }
   /** Optional full module list (main program first, followed by loaded libraries) for multi-module slice proofs. */
   readonly modules?: readonly RunModule[]
-  /** With all of its input. */
-  readonly of: WasiProcessInvocation
+  /** With all of its input. Time and id are each step's own (`ToldSlice.at`). */
+  readonly of: Omit<WasiProcessInvocation, 'timeMs' | 'intentId'>
   readonly place?: Uint8Array
 }
 /** An output: its last part, and how many bytes came before. */
@@ -96,9 +96,19 @@ export async function putJobEnd(cas: ContentAddressedStore, job: string, { end, 
   return casRef(await cas.put(utf8(stableJson({ format: 'chronolog-job-end/v1', job, end, code, slices, fuel, stdout: text(stdout), stderr: text(stderr) })), [], partition))
 }
 
+/** When a step is made, and the id that its random numbers come from. No part of what the job is. */
+export interface StepAt {
+  /** What the step's clock shows. */
+  readonly timeMs: number
+  /** How long before that the job began. */
+  readonly elapsedMs: number
+  readonly intentId: string
+}
+
 /** A slice as somebody tells of it. All of it is in the name that they proved. */
 export interface ToldSlice {
   readonly quantumFuel: number
+  readonly at: StepAt
   readonly end: (typeof SLICE_ENDS)[number]
   readonly code?: number
   readonly fuel: number
@@ -157,7 +167,9 @@ export function jobStateName(s: JobState): Uint8Array {
 }
 
 /** The fields of a run that are the same in all slices of a job. */
-const asked = (job: SlicedJob) => ({ ...wasiProcessQuestion(job.module, job.of, job.place ?? NONE), rules: utf8(SLICE_RULES) })
+const asked = (job: SlicedJob) => ({ ...wasiProcessQuestion(job.module, { ...job.of, timeMs: 0, intentId: '' }, job.place ?? NONE), rules: utf8(SLICE_RULES) })
+/** A step's id as it is hashed and stated: a zero ends it. */
+const idOf = ({ intentId }: StepAt): Uint8Array => intentId.includes('\0') ? no('ID') : utf8(intentId)
 /** The fields by which a slice answers. */
 const answered = (told: ToldSlice) => ({
   outcome: sliceOutcome(told.end, told.code), stdout: told.stdout, stderr: told.stderr,
@@ -170,10 +182,10 @@ export function jobDigest(job: SlicedJob): Uint8Array {
   const { leaves } = stateRun(job.of.salt, asked(job))
   return sha256Sync(concatBytes(JOB_DOMAIN, ...(['program', 'rules', 'args', 'environment', 'grants', 'limits', 'place'] as const).map(name => leaves[RUN_FIELDS.indexOf(name)]!)))
 }
-/** What one slice was given and gave, without the states that it went between (`core::slices::gave_digest`). `arrived`: the input that came with it. */
+/** What one slice was given and gave, with its time and id, without the states that it went between (`core::slices::gave_digest`). `arrived`: the input that came with it. */
 function gaveDigest(job: SlicedJob, told: ToldSlice, arrived: Uint8Array): Uint8Array {
   const { leaves } = stateRun(job.of.salt, answered(told))
-  return sha256Sync(concatBytes(GAVE_DOMAIN, u64(told.quantumFuel), sha256Sync(arrived),
+  return sha256Sync(concatBytes(GAVE_DOMAIN, u64(told.quantumFuel, told.at.timeMs, told.at.elapsedMs), sha256Sync(idOf(told.at)), sha256Sync(arrived),
     ...(['outcome', 'stdout', 'stderr', 'effects', 'reads', 'fuel', 'given'] as const).map(name => leaves[RUN_FIELDS.indexOf(name)]!)))
 }
 
@@ -202,7 +214,7 @@ export function jobSlice(job: SlicedJob, from: JobState | null, told: ToldSlice)
   const before = from ?? beginning(job), arrived = arrivedWith(job, from === null, told), done = after(before, told)
   const state = told.state === undefined ? null : stoppedAt(done, from === null ? before.unread : concatBytes(before.unread, arrived), told.state)
   const fromState = from === null ? NOTHING : jobStateName(from), toState = state === null ? null : jobStateName(state), digest = jobDigest(job)
-  const run = stateRun(job.of.salt, { ...asked(job), ...answered(told), input: concatBytes(fromState, u64(told.quantumFuel), arrived), state: toState ?? NONE })
+  const run = stateRun(job.of.salt, { ...asked(job), ...answered(told), input: concatBytes(fromState, u64(told.quantumFuel, told.at.timeMs, told.at.elapsedMs), idOf(told.at), new Uint8Array(1), arrived), state: toState ?? NONE })
   return { run, done, state, shows: concatBytes(run.run, fromState, toState ?? endedState(digest), digest, gaveDigest(job, told, arrived)) }
 }
 

@@ -12,7 +12,7 @@ import { CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, ContinuationC
 import { DerivationTable } from './derivation-table.js'
 import { decodeHostProcessState } from './job-state-format.js'
 import { MissingDependencyError } from './sandbox-errors.js'
-import { driveOf, MOUNTED_FILES } from './job-slices-drive.fixture.js'
+import { driveOf, MOUNTED_FILES, stepAt } from './job-slices-drive.fixture.js'
 import { stableJson } from './wasi-process-statement.js'
 import { jobContent } from './wasi-process-run.js'
 import { followJobSlices, jobSlice, type JobState, jobStateName, putJobState, putSlicedJob, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
@@ -59,7 +59,8 @@ async function ran(times: number, stdin: string, bytes = program(times), on?: Aw
   const told: ToldSlice[] = [], checkpoints: string[] = [], roots: string[] = []
   for (let at: string | undefined; ;) {
     const quantum = { entry: '_start', quantumFuel: QUANTUM, save: true, ...(at === undefined ? { argv: ['job', 'x'], stdin } : { checkpointRoot: at }) }
-    const step = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: on?.context() ?? {}, inputs: { quantum } })
+    const now = stepAt(told.length)
+    const step = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: on?.context() ?? {}, inputs: { quantum, ...now } })
     const out = step.output as unknown as Output
     // What a proof states of a step on a mounted drive: what it read there, and what it wrote
     const { pure: _pure, ...read } = step.reads, said = on === undefined ? {} : {
@@ -71,7 +72,7 @@ async function ran(times: number, stdin: string, bytes = program(times), on?: Aw
     at = out.checkpointRoot
     job ??= {
       module: casRef((await putBlobDag(cas, bytes, 'public')).hash), commitment: (await json(at ?? '')).commitment,
-      of: { args: ['job', 'x'], env: {}, stdin: utf8(stdin), timeMs: 0, intentId: 'x', maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
+      of: { args: ['job', 'x'], env: {}, stdin: utf8(stdin), maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
     }
     const after: JobState | null = at === undefined ? null : await readJobState(cas, job, at)
     const wrote = (name: 'stdout' | 'stderr'): Uint8Array => {
@@ -79,7 +80,7 @@ async function ran(times: number, stdin: string, bytes = program(times), on?: Aw
       return all.bytes.slice(had - all.dropped)
     }
     told.push({
-      ...said, quantumFuel: QUANTUM, end: after === null ? 'exit' : 'suspended', ...(after === null ? { code: out.exitCode! } : {}), fuel: out.quantumFuelUsed, instructions: out.quantumFuelUsed, stdout: wrote('stdout'), stderr: wrote('stderr'),
+      ...said, quantumFuel: QUANTUM, at: now, end: after === null ? 'exit' : 'suspended', ...(after === null ? { code: out.exitCode! } : {}), fuel: out.quantumFuelUsed, instructions: out.quantumFuelUsed, stdout: wrote('stdout'), stderr: wrote('stderr'),
       ...(after === null ? {} : { state: { memory: after.memory, frames: after.frames, globals: after.globals, unread: after.unread.length, ...(after.hostState === undefined ? {} : { hostState: after.hostState }) } }),
     })
     if (at === undefined || after === null) { expect(at, 'a state that is read is one that is written').toBeUndefined(); return { cas, descriptor, job, told, checkpoints, roots, out } }
@@ -282,11 +283,11 @@ async function secondDevice(from: ContentAddressedStore, times: number, bytes = 
     }
   }
   /** One step on the runtime, from a checkpoint that this device has. */
-  const step = async (checkpointRoot: string, fetches = true): Promise<Output> => {
+  const step = async (checkpointRoot: string, n: number, fetches = true): Promise<Output> => {
     for (;;) {
       try {
         return (await executeWasiProcV3({
-          cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', quantumFuel: QUANTUM, save: true, checkpointRoot } },
+          cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', quantumFuel: QUANTUM, save: true, checkpointRoot }, ...stepAt(n) },
           ...(fetches ? { fetchNodes: fetch, fetchMissing: missing => fetch('nodes' in missing ? missing.nodes : [missing.tree]) } : {}),
         })).output as unknown as Output
       } catch (error) {
@@ -312,12 +313,12 @@ it('a second device with nothing of the first\'s goes on from a proved state to 
     const [pages] = (await other.cas.get(parseCasRef((JSON.parse(decodeUtf8((await other.cas.get(parseCasRef(at), 'public'))!.bytes)) as { memoryRoot: string }).memoryRoot), 'public'))!.links
     expect(await other.cas.get(pages!, 'public'), 'of its memory it has only the name').toBeNull()
     // The first program reads its memory in its next step, and so doesn't go on without it. The other only counts there
-    if (times === 200) await expect(other.step(at, false), 'its pages are not here').rejects.toThrow('MISSING_DEPENDENCY')
+    if (times === 200) await expect(other.step(at, 2, false), 'its pages are not here').rejects.toThrow('MISSING_DEPENDENCY')
     // From there it runs: each step leaves what the first device's did
-    let last = await other.step(at), n = 2
+    let last = await other.step(at, 2), n = 2
     for (; last.checkpointRoot !== undefined; n++) {
       expect(last.checkpointRoot, `step ${n}`).toBe(checkpoints[n])
-      last = await other.step(last.checkpointRoot)
+      last = await other.step(last.checkpointRoot, n + 1)
     }
     expect(n).toBe(checkpoints.length)
     expect(other.fetched, 'the pages were fetched').toContain(pages)

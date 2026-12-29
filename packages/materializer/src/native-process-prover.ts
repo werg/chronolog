@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { bytesToBase64, bytesToHex, hexToBytes, readOutcome, utf8 } from '@chronolog/canonical'
 import { type ContentAddressedStore, MERKLE_FANOUT, MERKLE_PAGE_SIZE, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
-import type { SlicedJob, ToldSlice } from './job-slices.js'
+import type { SlicedJob, StepAt, ToldSlice } from './job-slices.js'
 import type { RunModule } from './module-roots.js'
 import { WASI_PROCESS_INPUT_FORMAT, type WasiProcessProofInput, type WasiProcessRun } from './wasi-process-run.js'
 
@@ -90,9 +90,10 @@ export function proveWasmNativeWith(prover: string, recorded: Recorded, cas: Con
   })
 }
 
-/** One step of a recorded job: the fuel that it was given, and input that came with it. */
+/** One step of a recorded job: the fuel that it was given, its time and id, and input that came with it. */
 export interface RecordedStep {
   readonly quantumFuel: number
+  readonly at: StepAt
   readonly arrived?: Uint8Array
   /** What the step saw of a mounted drive (`jobContent(...).drive`). A job that had one has this in every step. */
   readonly drive?: WasiProcessProofInput['drive']
@@ -136,12 +137,12 @@ function memoryManifest(byteLength: number, root: string): Uint8Array {
   return utf8(JSON.stringify({ v: 1, pageSize: MERKLE_PAGE_SIZE, byteLength, depth, treeRoot: /^0+$/u.test(root) ? null : root }))
 }
 
-function toldSlice(said: SaidSlice, begins: boolean): ToldSlice {
+function toldSlice(said: SaidSlice, begins: boolean, at: StepAt): ToldSlice {
   const outcome = readOutcome(hexToBytes(said.outcome))
   if (outcome === null || !outcome.slice || outcome.signal !== 0) throw new Error(`WASM_NATIVE_PROVER_FAILED: a slice ended as ${said.outcome}`)
   const { state } = said
   return {
-    quantumFuel: said.quantum, end: outcome.end, ...(outcome.end === 'suspended' ? {} : { code: outcome.code }), fuel: said.fuel, instructions: said.instructions,
+    quantumFuel: said.quantum, at, end: outcome.end, ...(outcome.end === 'suspended' ? {} : { code: outcome.code }), fuel: said.fuel, instructions: said.instructions,
     stdout: hexToBytes(said.stdout), stderr: hexToBytes(said.stderr), reads: hexToBytes(said.reads), effects: hexToBytes(said.effects),
     // A job's first step has the job's own input, which nobody has to say
     ...(begins ? {} : { arrived: hexToBytes(said.arrived) }),
@@ -158,11 +159,11 @@ async function ofJob(job: SlicedJob, steps: readonly RecordedStep[], cas: Conten
   const module = await readBlobDag(cas, parseCasRef(job.module), 'public')
   if (module === null) throw new Error('JOB_SLICE_MAIN_MISSING')
   const { of } = job
-  const request: WasiProcessProofInput & { readonly quanta: readonly number[]; readonly arrived: readonly (string | null)[]; drives?: readonly WasiProcessProofInput['drive'][] } = {
-    format: WASI_PROCESS_INPUT_FORMAT, module: `base64:${bytesToBase64(module)}`, args: of.args, env: of.env, stdinBase64: bytesToBase64(of.stdin), timeMs: of.timeMs, intentId: of.intentId,
+  const request: WasiProcessProofInput & { readonly quanta: readonly number[]; readonly at: readonly StepAt[]; readonly arrived: readonly (string | null)[]; drives?: readonly WasiProcessProofInput['drive'][] } = {
+    format: WASI_PROCESS_INPUT_FORMAT, module: `base64:${bytesToBase64(module)}`, args: of.args, env: of.env, stdinBase64: bytesToBase64(of.stdin), timeMs: 0, intentId: '',
     maxFuel: of.maxFuel, maxMemoryBytes: of.maxMemoryBytes, saltHex: bytesToHex(of.salt), placeHex: bytesToHex(job.place ?? new Uint8Array()), packageInodes: of.packageInodes, queriesLog: of.queriesLog,
     packages: of.packages, executables: [], writes: of.writes, drive: { mounted: false, entries: {}, dirs: {}, nodes: options.content?.nodes(of.packages) ?? [] }, answers: [], users: [],
-    quanta: steps.map(s => s.quantumFuel), arrived: steps.map(s => (s.arrived === undefined ? null : bytesToBase64(s.arrived))),
+    quanta: steps.map(s => s.quantumFuel), at: steps.map(s => s.at), arrived: steps.map(s => (s.arrived === undefined ? null : bytesToBase64(s.arrived))),
   }
   if (steps.some(s => s.drive !== undefined)) request.drives = steps.map(s => s.drive ?? no('STEP_WITHOUT_DRIVE'))
   return request
@@ -186,7 +187,7 @@ export async function proveJobSlicesWith(prover: string, job: SlicedJob, steps: 
     await keepModules(cas, out)
     const told = JSON.parse(await readFile(join(out, 'slices.json'), 'utf8')) as { readonly slices: readonly SaidSlice[] }
     return {
-      slices: told.slices.map((slice, i) => toldSlice(slice, i === 0)),
+      slices: told.slices.map((slice, i) => toldSlice(slice, i === 0, steps[i]!.at)),
       proofs: await Promise.all(told.slices.map((_, i) => bytesOf(join(out, `proof-${i}.bin`)))),
       chain: await bytesOf(join(out, 'chain.bin')),
       size: said.size,

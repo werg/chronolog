@@ -33,6 +33,7 @@ import { processProofVerifier } from './process-proof-verifier.js'
 import { type Case, FIXTURES, runScenario, type Scenario } from './wasi-process-proof-fixture.js'
 
 interface ProvedSlice {
+  readonly at: ToldSlice['at']
   readonly run: string
   readonly outcome: string
   readonly fuel: number
@@ -85,8 +86,9 @@ async function loadRealSliceFixtures() {
     readonly slices: readonly ProvedSlice[]
   }
   const sliceProofs = slices.map((_, i) => new Uint8Array(readFileSync(fixtureAt('private-balance-job', `proof-${i}.bin`))))
-  const told: ToldSlice[] = slices.map(({ outcome, fuel, instructions, stdout, stderr, reads, effects, state }) => ({
+  const told: ToldSlice[] = slices.map(({ at, outcome, fuel, instructions, stdout, stderr, reads, effects, state }) => ({
     quantumFuel: quantum,
+    at,
     fuel,
     instructions,
     stdout: hexToBytes(stdout),

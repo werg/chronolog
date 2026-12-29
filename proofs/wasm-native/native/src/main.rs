@@ -12,8 +12,8 @@
 //! `{"run":"<hex>","steps":n,"size":n,"modules":[{"module":"cas:sha256-<hex>","exceptions":true}]}`, the modules as the certificate names them: all but the program, in the order of their places.
 //! `prove` writes that line to `<out-dir>/proof.json`, the proof to `<out-dir>/proof.bin`, and every module of the run, the program too, to `<out-dir>/modules/<hex>`: a checker reads them by these names.
 //!
-//! `slices` proves the steps of a job that was recorded, and folds them into one chain (docs/WASM_NATIVE_JOBS.md). `job.json` is such a request of the whole job, with `quanta`, the fuel of each step in turn, and
-//! optionally `arrived`, one entry for each step: null, or the input that came with it in base64. It writes to `<out-dir>`: what a checker is told of each step (`slices.json`), a proof of each
+//! `slices` proves the steps of a job that was recorded, and folds them into one chain (docs/WASM_NATIVE_JOBS.md). `job.json` is such a request of the whole job, with `quanta`, the fuel of each step in turn,
+//! `at`, each step's `{"timeMs":n,"elapsedMs":n,"intentId":"…"}`, and optionally `arrived`, one entry for each step: null, or the input that came with it in base64. It writes to `<out-dir>`: what a checker is told of each step (`slices.json`), a proof of each
 //! (`proof-<i>.bin`), the chain's proof (`chain.bin`) and the modules. All steps are proved by circuits of one size, the largest that one of them takes.
 //!
 //! A run without a proof ends with 1, and the last line of the errors is `WASM_NATIVE_NO_PROOF: <why>` or `WASM_NATIVE_TOO_LARGE: <why>`. Wrong arguments end with 2.
@@ -30,7 +30,7 @@ use chronolog_wasm_native::{
     folded::{self, SetUp, What},
     machine::{Program, Run},
     slice_chain::{self, SliceChain},
-    slices::{self, Came, Kept, Slice},
+    slices::{self, At, Came, Kept, Slice},
     stated,
 };
 use chronolog_wasm_native_checker::wire;
@@ -152,7 +152,7 @@ struct Job {
     program: Program,
     modules: Vec<(Vec<u8>, bool)>,
     /// The fuel of each step, and the input that came with it.
-    steps: Vec<(u64, Vec<u8>)>,
+    steps: Vec<(u64, At, Vec<u8>)>,
     /// Where the job has a drive mounted, what each step has of it.
     drives: Option<Vec<Json>>,
 }
@@ -191,6 +191,10 @@ impl Job {
             Some(Json::Array(all)) if all.len() == quanta.len() => Some(all),
             Some(_) => return Err(no("job.arrived has one entry for each step")),
         };
+        let at = match said.get("at") {
+            Some(Json::Array(all)) if all.len() == quanta.len() => all,
+            _ => return Err(no("job.at has one entry for each step")),
+        };
         let steps = quanta
             .iter()
             .enumerate()
@@ -200,7 +204,10 @@ impl Job {
                     None | Some(Json::Null) => Vec::new(),
                     Some(bytes) => bytes.as_str().and_then(base64_decode).ok_or_else(|| no("job.arrived"))?,
                 };
-                Ok((quantum, arrived))
+                let at = at.get(i).ok_or_else(|| no("job.at has one entry for each step"))?;
+                let time = |name| at.get(name).and_then(Json::as_int).and_then(|t| u64::try_from(t).ok()).ok_or_else(|| no("job.at"));
+                let at = At { time_ms: time("timeMs")?, elapsed_ms: time("elapsedMs")?, intent_id: at.get("intentId").and_then(Json::as_str).ok_or_else(|| no("job.at"))?.into() };
+                Ok((quantum, at, arrived))
             })
             .collect::<Result<Vec<_>, Refusal>>()?;
         if steps.is_empty() {
@@ -220,9 +227,9 @@ impl Job {
         if let Some(drives) = &self.drives {
             of.drive = request::drive(&drives[i]).map_err(no)?;
         }
-        let (quantum, arrived) = &self.steps[i];
+        let (quantum, at, arrived) = &self.steps[i];
         // A step's state is the runtime's, which has no salt
-        let slice = Slice { from, quantum: *quantum, salt: [0; 32] };
+        let slice = Slice { from, quantum: *quantum, at, salt: [0; 32] };
         let ran = slices::run_with_arrived(&self.program, &self.module, of, &slice, arrived, MOST_STEPS);
         let (run, _, came, kept) = ran.map_err(|e| no(format!("step {i}: {e}")))?;
         if kept.is_none() && i + 1 < self.steps.len() {
@@ -233,7 +240,7 @@ impl Job {
 
     /// What a checker is told of a step: not its name, which it makes itself.
     fn told(&self, i: usize, step: &Step, shown: &[u8]) -> String {
-        let (quantum, arrived) = &self.steps[i];
+        let (quantum, _, arrived) = &self.steps[i];
         let came = &step.came;
         let state = step.kept.as_ref().map_or_else(
             || String::from("null"),

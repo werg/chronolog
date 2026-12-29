@@ -1,7 +1,7 @@
 /**
  * Runs jobs in slices on the runtime and writes what it saves after each, for `proofs/wasm-native/tests/slices.rs` to compare with.
  *   npx tsx bench/pausing/slices.ts <random programs> [first seed] > proofs/wasm-native/tests/slices.txt
- * First the job of `tests/slices.wat`, then that of `tests/driven.wat`, which looks at the inodes of files that it makes on the drive, then that of `tests/begins.wat`, which begins as a C program of the OS does,
+ * First the job of `tests/slices.wat`, then that of `tests/driven.wat`, which looks at the inodes of files that it makes on the drive, then that of `tests/stepped.wat`, which reads clocks and draws numbers, then that of `tests/begins.wat`, which begins as a C program of the OS does,
  * then random programs. A line `= name module input quantum`, then one for each slice: how it ended, its fuel, and in base64 what it wrote, the frames and the globals,
  * then the memory's bytes, the hash of its tree, and the state's name as a device makes it (`job-slices.ts`). Of a job of more than 50 slices the first 50.
  */
@@ -11,7 +11,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { jobStateName, openFiles, readJobState } from '../../packages/materializer/src/job-slices.js'
-import { driveOf, MOUNTED_FILES } from '../../packages/materializer/src/job-slices-drive.fixture.js'
+import { driveOf, MOUNTED_FILES, stepAt } from '../../packages/materializer/src/job-slices-drive.fixture.js'
 import { jobContent } from '../../packages/materializer/src/wasi-process-run.js'
 import { stableJson } from '../../packages/materializer/src/wasi-process-statement.js'
 import { compileWasmContinuation } from '../../packages/materializer/src/wasm-continuation-compiler.js'
@@ -32,8 +32,8 @@ async function job(name: string, module: Uint8Array, stdin: string, quantumFuel:
   const lines = [`= ${name} ${base64(module)} ${base64(Buffer.from(stdin))} ${quantumFuel}`]
   for (let at: string | undefined, n = 0; n === 0 || at !== undefined && n < 50; n++) {
     const quantum: Record<string, JsonValue> = { entry: '_start', quantumFuel, save: true, ...(at === undefined ? { argv: ['job'], stdin } : { checkpointRoot: at }) }
-    const context = on?.context() ?? {}
-    const step = await executeWasiProcV3({ cas, descriptor, partition: 'public', context, inputs: { quantum, intentId: '' } })
+    const context = on?.context() ?? {}, now = stepAt(n)
+    const step = await executeWasiProcV3({ cas, descriptor, partition: 'public', context, inputs: { quantum, ...now } })
     const out = step.output as Output
     // Of a mounted drive: what the prover has to have of it for this step, and what a proof states of what the step read and wrote there
     const onDrive: string[] = []
@@ -43,13 +43,14 @@ async function job(name: string, module: Uint8Array, stdin: string, quantumFuel:
       onDrive.push(`drive:${said(content.drive(context, step.reads, {}, open))}`, `reads:${said({ ...seen, mountedDrive: true })}`, `effects:${commands.length === 0 ? '-' : said({ commands })}`)
       await on.wrote(commands)
     }
+    onDrive.push(`at:${now.timeMs},${now.elapsedMs},${now.intentId}`)
     const head = [out.rejected ?? `${out.status}${out.waitReason === undefined ? '' : `:${out.waitReason}`}`, out.quantumFuelUsed ?? 0, base64(Buffer.from(out.stdout ?? ''))]
     at = out.status === 'suspended' ? out.checkpointRoot : undefined
     if (at === undefined) { lines.push([...head, ...onDrive].join(' ')); break }
     const header = JSON.parse(new TextDecoder().decode(await read(at))) as { commitment: string; memoryRoot: string; memoryBytes: number; stackRoot: string; globalsBase64: string }
     const state = await readJobState(cas, {
       module: descriptor.program, commitment: header.commitment,
-      of: { args: ['job'], env: {}, stdin: utf8(stdin), timeMs: 0, intentId: '', maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
+      of: { args: ['job'], env: {}, stdin: utf8(stdin), maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
     }, at)
     if (state === null) throw new Error('a checkpoint that is no state of such a job')
     open = openFiles(state)
@@ -64,6 +65,8 @@ for (const quantum of [3000, 700]) await job('driven', driven.emitBinary(), '', 
 const begun = binaryen.parseText(readFileSync(new URL('../../proofs/wasm-native/tests/begins.wat', import.meta.url), 'utf8'))
 begun.setFeatures(binaryen.Features.BulkMemory)
 for (const quantum of [3000, 40]) await job('begins', begun.emitBinary(), '', quantum)
+const stepped = binaryen.parseText(readFileSync(new URL('../../proofs/wasm-native/tests/stepped.wat', import.meta.url), 'utf8'))
+for (const quantum of [3000, 500]) await job('stepped', stepped.emitBinary(), '', quantum)
 const moved = binaryen.parseText(readFileSync(new URL('../../proofs/wasm-native/tests/moved.wat', import.meta.url), 'utf8'))
 await job('moved', moved.emitBinary(), '', 3000)
 

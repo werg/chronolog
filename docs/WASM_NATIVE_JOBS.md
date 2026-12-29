@@ -101,8 +101,8 @@ A slice is a run, with a name of 16 fields like any other ([RUN_STATEMENT.md](RU
 | --- | --- |
 | `rules` | `wasi-proc-v3.2 quantum chronolog-wasm-rules/v3`: those of a run, with `quantum` between |
 | `program`, `args`, `limits`, `place` | the same in all slices of a job |
-| `environment` | time and id of this step; folder and variables as in all others |
-| `input` | the state that it went on from (32 bytes, zero for the first slice), `quantumFuel` (8), and what arrived |
+| `environment` | folder and variables, the same in all slices of a job; time 0 and no id |
+| `input` | the state that it went on from (32 bytes, zero for the first slice), `quantumFuel` (8), the step's time (8), how long before it the job began (8), its id and a zero, and what arrived |
 | `outcome` | an end that no whole run has: 0x80 is added to the number of the end. One more end is **`suspended`**, whose code says what the job waits for |
 | `stdout`, `stderr` | what this slice wrote, as bytes: it may end inside of a character |
 | `reads`, `effects` | what this slice read of a mounted drive, and what it wrote there, as of a whole run |
@@ -204,7 +204,7 @@ It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about 
 - A slice is one proof. How many steps that can have is in [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 - A program's step form is about twice its form for one run, mostly the lines that write and read the frame at each stop and the table of where they are. CPython's takes the largest place that a folded proof has.
 - One process. It may read its input, write its outputs, use files of its own, of its packages and of a mounted drive.
-- Every step of a job has the job's one time and id in its name. A session of Chronolog OS gives each step its own, and runs its jobs with POSIX processes, so the jobs of a session aren't proved yet.
+- A session of Chronolog OS runs its jobs with POSIX processes, so the jobs of a session aren't proved yet ([JOB_ENGINE.md](JOB_ENGINE.md)).
 - Refused by name: jobs with POSIX processes, programs that drop a data segment, those with a vector in a global or in a frame at a stop, and writes to the log, a directory renamed on the drive, and states that the checkpoint's binary form doesn't hold: a changed file larger than a blob held open over a step, locks, a terminal. A program that exports `raise`, as C programs with signals do, is proved: without processes nothing queues a signal.
 
 ## The order
@@ -220,6 +220,6 @@ It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about 
 | the job | what all slices have in common: SHA-256 over `chronolog-wasm-job/v1\0` and the run statement's leaves of `program`, `rules`, `args`, `environment`, `grants`, `limits` and `place` |
 | the state before | zero for a job's beginning |
 | the state after | or, for a job that ended, SHA-256 over `chronolog-wasm-ended/v3\0` and the job |
-| what they were given and gave | the root (BLAKE3) of the list, in order, of each slice's SHA-256 over `chronolog-wasm-gave/v1\0`, `quantumFuel`, the hash of the input that arrived, and the leaves of `outcome`, `stdout`, `stderr`, `effects`, `reads`, `fuel` and `given` |
+| what they were given and gave | the root (BLAKE3) of the list, in order, of each slice's SHA-256 over `chronolog-wasm-gave/v1\0`, `quantumFuel`, the step's two times, the hashes of its id and of the input that arrived, and the leaves of `outcome`, `stdout`, `stderr`, `effects`, `reads`, `fuel` and `given` |
 
    The trusted system says the job and the last digest of its own slice beside the run's name and the two states (`slices::shows`, 160 bytes), so a chain's circuit only compares them, and slices of two jobs can't be joined even where they go through the same states. Whoever checks makes the job's digest and the list from what they are told, and needs no state between the first and the last.

@@ -9,11 +9,27 @@ use chronolog_run_statement::{self as run, Field, SliceEnd};
 
 use crate::host::{Process, Shared, Stop};
 use crate::state_format::ended_state;
-use crate::statement::{sha256, Header, ModuleIdentity, Outcome, RunResult, Stated};
+use crate::statement::{sha256, Header, Invocation, ModuleIdentity, Outcome, RunResult, Stated};
 
 pub use run::SLICE_RULES as RULES;
 /// The state before the first slice.
 pub const NOTHING: [u8; 32] = [0; 32];
+
+/// When a step is made, and the id that its random numbers come from. Each step has its own, so they are no part of what the job is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct At {
+    /// What the step's clock shows.
+    pub time_ms: u64,
+    /// How long before that the job began.
+    pub elapsed_ms: u64,
+    pub intent_id: String,
+}
+
+/// Takes from an invocation what is a step's own: what is left is the same in all steps of a job, and is what the job is stated with.
+pub fn common(of: &mut Invocation) {
+    of.time_ms = 0;
+    of.intent_id.clear();
+}
 
 /// What a slice is asked beside what its job is.
 #[derive(Clone, Debug)]
@@ -22,13 +38,15 @@ pub struct Asked {
     pub from: [u8; 32],
     /// It ends at the first stop at which it has used so much fuel.
     pub quantum: u64,
+    pub at: At,
     /// Input that came since the slice before.
     pub arrived: Vec<u8>,
 }
 impl Asked {
     /// The field `input`.
     pub fn encode(&self) -> Vec<u8> {
-        [&self.from[..], &self.quantum.to_le_bytes(), &self.arrived].concat()
+        let At { time_ms, elapsed_ms, intent_id } = &self.at;
+        [&self.from[..], &self.quantum.to_le_bytes(), &time_ms.to_le_bytes(), &elapsed_ms.to_le_bytes(), intent_id.as_bytes(), &[0], &self.arrived].concat()
     }
 }
 
@@ -44,19 +62,19 @@ pub fn job_digest(leaves: &[[u8; 32]; 16]) -> [u8; 32] {
     sha256(&[JOB_DOMAIN, program, rules, args, environment, grants, limits, place])
 }
 
-/// What one slice was given and gave, without the states that it went between: its quantum and what arrived, how it ended, both outputs, its effects and reads, its fuel and the proofs that it took.
+/// What one slice was given and gave, without the states that it went between: its quantum, its time and id and what arrived, how it ended, both outputs, its effects and reads, its fuel and the proofs that it took.
 /// With the job and the states at both ends of a chain this is all that whoever checks one has to be told.
-pub fn gave_digest(quantum: u64, arrived: &[u8], leaves: &[[u8; 32]; 16]) -> [u8; 32] {
+pub fn gave_digest(quantum: u64, at: &At, arrived: &[u8], leaves: &[[u8; 32]; 16]) -> [u8; 32] {
     use Field::*;
     let [outcome, stdout, stderr, effects, reads, fuel, given] = [Outcome, Stdout, Stderr, Effects, Reads, Fuel, Given].map(|f| &leaves[f as usize][..]);
-    sha256(&[GAVE_DOMAIN, &quantum.to_le_bytes(), &sha256(&[arrived]), outcome, stdout, stderr, effects, reads, fuel, given])
+    sha256(&[GAVE_DOMAIN, &quantum.to_le_bytes(), &at.time_ms.to_le_bytes(), &at.elapsed_ms.to_le_bytes(), &sha256(&[at.intent_id.as_bytes()]), &sha256(&[arrived]), outcome, stdout, stderr, effects, reads, fuel, given])
 }
 
 /// What a proof of this slice shows. The system says these bytes, and whoever checks makes them from what they were told.
 pub fn shows(stated: &Stated, asked: &Asked, state: Option<&[u8; 32]>) -> [u8; SHOWS] {
     let job = job_digest(&stated.leaves);
     let to = state.copied().unwrap_or_else(|| ended_state(&job));
-    let gave = gave_digest(asked.quantum, &asked.arrived, &stated.leaves);
+    let gave = gave_digest(asked.quantum, &asked.at, &asked.arrived, &stated.leaves);
     let mut out = [0; SHOWS];
     for (place, part) in out.as_chunks_mut::<32>().0.iter_mut().zip([stated.names.run, asked.from, to, job, gave]) {
         *place = part;
@@ -65,6 +83,15 @@ pub fn shows(stated: &Stated, asked: &Asked, state: Option<&[u8; 32]>) -> [u8; S
 }
 
 impl Shared {
+    /// Gives a step its time and id, after the setup by what is common to the job.
+    pub fn step_at(&mut self, at: &At) {
+        self.time_ms = at.time_ms as i64;
+        self.vfs.time_ms = self.time_ms;
+        self.elapsed_ms = at.elapsed_ms;
+        self.intent_id = at.intent_id.clone();
+        self.vfs.intent_id = at.intent_id.clone();
+    }
+
     /// What the slices before took of the run's fuel.
     pub fn went_before(&mut self, fuel: u64) -> Result<(), String> {
         let limit = self.limit;

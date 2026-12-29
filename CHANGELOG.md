@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: a step of a job is stated with its own time and id** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)), as a session gives them, instead of the job's. `ToldSlice.at` and the prover's `RecordedStep.at` carry them (`timeMs`, `elapsedMs`, `intentId`), and `SlicedJob.of` has neither. A step's clocks in a proof are now those of the runtime: before, a step that read a clock had a proof only where the two happened to agree. New proofs: the system's modules changed.
+- **Step proofs of large programs such as CPython can be checked.** The list of circuits had a wrong entry for the largest circuit of a step, so no proof of that size was taken. A check of a file that was opened by its chunks now says `Missing`, not `Refused`, where whoever supplies them says a wrong number of them.
 - **Jobs that use a mounted drive have proofs of their steps** ([WASM_NATIVE_JOBS.md](docs/WASM_NATIVE_JOBS.md)). A device goes on by a step's proof with `followJobSlices`, `followJobSliceChain` or `advanceFromSlices`, which now take a `SliceDrive`: it checks what the step read and gets what it wrote. The prover takes what each step saw of the drive (`jobContent(cas).drive`). New proofs: the system's modules changed.
 
 - **Breaking: which steps of a job save memory changes** ([FASTER_STARTS.md](docs/FASTER_STARTS.md)). A step of a job, of one process or several, that ends only because its fuel ran out is noted instead of saved: its checkpoint names the last saved one and what each step since was given, and another device makes those steps again. A step's output, and so its recorded result, differs from before.
