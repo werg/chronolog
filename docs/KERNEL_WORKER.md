@@ -43,7 +43,10 @@ it holds caches only.
 
 A worker runs one call at a time, so the host keeps a small **pool** (`WorkerReducerHost`):
 
-- A call goes to a worker with nothing in flight, the oldest first (warm caches).
+- A call goes to a worker with nothing in flight, chosen by what it already holds: what a worker has
+  run it has compiled and cached, and elsewhere the same call starts cold. A derivation job takes the
+  worker that keeps its program standing, else the one that last ran a job of its kind. Another call
+  leaves the workers that ran jobs free while another is, and takes one that has run its module.
 - When every worker is busy, the call waits for the first to free up or for a fresh worker, and one
   more worker starts for each call waiting. So a long call (a 58 s Linux boot run as a
   `chronolog:derive` derivation, a heavy metered reduce, a long query) never delays the next

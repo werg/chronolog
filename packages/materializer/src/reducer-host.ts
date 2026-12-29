@@ -582,6 +582,13 @@ async function serveHostRead(pending: Pending | undefined, read: HostRead): Prom
   }
 }
 
+/** What a call would find ready on a worker: the program standing at `checkpoint`, a job of its kind (`job`), its reducer `module`. */
+interface CallNeeds {
+  readonly checkpoint?: string | undefined
+  readonly job?: string | undefined
+  readonly module?: string | undefined
+}
+
 /** One endpoint of the pool: a worker thread, or the host's in-process endpoint (`loopback`). */
 class PoolWorker {
   readonly #host: WorkerReducerHost
@@ -604,6 +611,9 @@ class PoolWorker {
   /** The programs it keeps between their steps, by the checkpoint each stands at (its hash). */
   kept: ReadonlySet<string> = new Set()
   keptBytes = 0
+  /** The reducer modules it has run, and when it last ran a job of each kind: what it has compiled and still holds (`WorkerReducerHost.#free`). */
+  readonly modules = new Set<string>()
+  readonly jobs = new Map<string, number>()
   /** Calls handed to this worker that have not finished (`WorkerReducerHost.acquire`). */
   inFlight = 0
   /** Host reads being served that run nested work on the pool (`NESTING_READS`): the worker waits, it does not compute. */
@@ -949,7 +959,7 @@ class WorkerSandbox implements ReducerSandbox {
     for (;;) {
       if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
       if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
-      const worker = await this.#host.acquire(invocationPriority(input), { inProcess: domainsHere, nested: input.nested === true })
+      const worker = await this.#host.acquire(invocationPriority(input), { inProcess: domainsHere, nested: input.nested === true, module: input.moduleSpecifier })
       try {
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
@@ -968,6 +978,7 @@ class WorkerSandbox implements ReducerSandbox {
     const id = this.#host.nextId()
     const cid = this.#host.casId(input.cas)
     this.#host.countCall(worker)
+    worker.modules.add(input.moduleSpecifier)
     // Encoding updates this sandbox's topic mirror on that worker, so it is posted in the same
     // synchronous step and mirror updates arrive in order. Execution views are structured-cloneable data.
     const mirror = worker.open(this.#sid, this.#options), source = topicSource(input.topics)
@@ -996,8 +1007,8 @@ class WorkerSandbox implements ReducerSandbox {
       // A derivation job is long work from its start: by default it waits behind everything else;
       // one a call waits on takes that call's priority and never queues (`DeriveScheduling`)
       if (env.background === true && !this.#host.parallel) throw new ComputeSkippedError(job.kind)
-      const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true, checkpoint: resumesAt(job), job: true })
-      this.#host.markJob(worker)
+      const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true, checkpoint: resumesAt(job), job: job.kind })
+      this.#host.markJob(worker, job.kind)
       try {
         if (env.background === true && worker.loopback) throw new ComputeSkippedError(job.kind)
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
@@ -1432,10 +1443,20 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     }
   }
 
-  /** A worker with nothing to run: the one that keeps the program standing at `checkpoint`, if it is free. */
-  #free(checkpoint?: string): PoolWorker | undefined {
-    const free = (w: PoolWorker): boolean => w.ready && !w.busy
-    return (checkpoint === undefined ? undefined : this.#workers.find(w => free(w) && w.kept.has(checkpoint))) ?? this.#workers.find(free)
+  /**
+   * A worker with nothing to run, chosen by what it already holds: elsewhere the same call starts
+   * cold (for a job that runs a program, hundreds of milliseconds and tens of megabytes read again).
+   * A job takes the one that keeps the program standing at `checkpoint`, else the one that last ran
+   * a job of its kind. Another call leaves the workers that ran jobs free while another is, and
+   * takes one that has run its module.
+   */
+  #free(want: CallNeeds = {}): PoolWorker | undefined {
+    const score = (w: PoolWorker): number => want.job !== undefined
+      ? want.checkpoint !== undefined && w.kept.has(want.checkpoint) ? Infinity : w.jobs.get(want.job) ?? 0
+      : (w.jobs.size === 0 ? 2 : 0) + (want.module !== undefined && w.modules.has(want.module) ? 1 : 0)
+    let best: PoolWorker | undefined
+    for (const worker of this.#workers) if (worker.ready && !worker.busy && (best === undefined || score(worker) > score(best))) best = worker
+    return best
   }
 
   /**
@@ -1477,11 +1498,11 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
    * (`#armLongFallback`). An `opportunistic` task takes a free worker or is skipped. Where a call
    * runs never changes its result.
    */
-  async acquire(priority: ComputePriority = 'ingest', options: { readonly inProcess?: boolean; readonly nested?: boolean; readonly opportunistic?: string; readonly checkpoint?: string | undefined; readonly job?: boolean } = {}): Promise<PoolWorker> {
+  async acquire(priority: ComputePriority = 'ingest', options: CallNeeds & { readonly inProcess?: boolean; readonly nested?: boolean; readonly opportunistic?: string } = {}): Promise<PoolWorker> {
     if (this.#closed) throw new Error('REDUCER_HOST_CLOSED')
     // `inProcess`: the in-process endpoint (a call that must run on this thread)
     if (options.inProcess === true || this.#options.spawn === undefined || this.#degraded || !this.#started) return this.#take(this.#loopbackWorker(), priority)
-    const free = this.#free(options.checkpoint)
+    const free = this.#free(options)
     if (free !== undefined) {
       this.#take(free, priority)
       this.#armSpare()
@@ -1491,7 +1512,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     if (options.opportunistic !== undefined) throw new ComputeSkippedError(options.opportunistic)
     if (!this.#workers.some(w => w.ready)) {
       if (!this.#workers.some(w => w.starting)) this.#spawnWorker()
-      if (options.job !== true || this.#degraded || !this.#workers.some(w => w.starting)) return this.#take(this.#loopbackWorker(), priority)
+      if (options.job === undefined || this.#degraded || !this.#workers.some(w => w.starting)) return this.#take(this.#loopbackWorker(), priority)
     }
     if (options.nested === true) return this.#nestedCall(priority)
     const starting = this.#workers.filter(w => w.starting).length
@@ -1539,8 +1560,9 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   }
 
   /** `worker` runs a derivation job: long work from its start, so queued own and ingest work may now run in process (`#longFallback`). */
-  markJob(worker: PoolWorker): void {
+  markJob(worker: PoolWorker, kind: string): void {
     worker.job = true
+    worker.jobs.set(kind, performance.now())
     if (!worker.loopback) this.#longFallback()
   }
 
