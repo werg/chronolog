@@ -19,7 +19,8 @@ export interface LogSessionTogetherAccess {
   readonly host: LogServiceApi
   readonly genesis: DomainLogGenesis
   /** The first facts of a log that no host has yet; null: the host has it. */
-  readonly begins: readonly JointEntry[] | null
+  readonly begins: readonly GivenEntry[] | null
+  readonly requests: JointRequests
   /** What is known of the host: the content it has, and whether it answered last. */
   readonly sentAt: { readonly holds: Set<string>; answers: boolean }
   /** The changes of the authority that wait here, the oldest first. */
@@ -45,14 +46,22 @@ export interface LogSessionTogetherAccess {
   take(domain: string, items: readonly PendingOutboxItem[]): Promise<void>
 }
 
-/** How much of it the host took. */
-export interface TakenTogether { readonly changes: number; readonly writes: number }
-const NOTHING: TakenTogether = { changes: 0, writes: 0 }
+/** The requests of a session with all that waited. */
+export interface JointRequests {
+  /** The last one. The next looks at what is left once this is answered. */
+  last: Promise<unknown> | null
+  /** How many entries went so. */
+  gone: number
+  /** How many of them are writes that no caller has been told of. */
+  writes: number
+  /** Content that goes with the next one (`publishTogether`). */
+  readonly along: Set<string>
+}
 
 interface Waiting {
   readonly changes: readonly KeptEntry[]
+  /** As they are sent: an item that is sealed anew meanwhile has another copy. */
   readonly items: readonly PendingOutboxItem[]
-  readonly byDomain: ReadonlyMap<string, readonly PendingOutboxItem[]>
   /** The changes, then the items. */
   readonly entries: readonly JointEntry[]
   readonly content: { readonly request: PutContentRequest; readonly hashes: readonly string[] } | null
@@ -61,8 +70,8 @@ interface Waiting {
 /** Whether the service said no, rather than not being there or having too much to do now. */
 const isAnswer = (err: unknown): boolean => (err as { status?: unknown } | null)?.status !== 429 && !(err instanceof TypeError) && !errorMessage(err).startsWith('LOG_SERVICE_UNREACHABLE')
 
-/** What waits here, as one request takes it. Null: some of it has to go by itself, or it is too much for one. `more`: content that goes along. */
-async function waitingHere(session: LogSessionTogetherAccess, more: readonly string[]): Promise<Waiting | null> {
+/** What waits here, as one request takes it. Null: some of it has to go by itself, or it is too much for one. */
+async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting | null> {
   const { authoring, sentAt: { holds } } = session, changes = session.changes(), items = authoring.pendingOutbox.slice(), registers = authoring.authorityView?.latest().registers
   if (registers === undefined || changes.length + items.length > SUBMIT_BATCH_ENTRIES / 2 || changes.some(row => session.goesAlone(row))) return null
   const now = authoring.now(), byDomain = new Map<string, PendingOutboxItem[]>()
@@ -73,13 +82,13 @@ async function waitingHere(session: LogSessionTogetherAccess, more: readonly str
   }
   if (items.length > 0) await sealForNow(authoring, items)
   if (items.some(item => item.row.entry === undefined)) return null
-  const given = (entry: Uint8Array): GivenEntry => ({ entry, keys: signerKeys([entry], authoring.keyOf) })
+  const sent = items.map(item => ({ ...item })), given = (entry: Uint8Array): GivenEntry => ({ entry, keys: signerKeys([entry], authoring.keyOf) })
   const entries: JointEntry[] = [
     ...changes.map(row => ({ domain: AUTHORITY_DOMAIN, ...given(row.entry!), ...(row.mine?.boxes === undefined ? {} : { lockboxes: row.mine.boxes }) })),
-    ...items.map(({ domain, row }) => ({ domain, ...given(row.entry!) })),
+    ...sent.map(({ domain, row }) => ({ domain, ...given(row.entry!) })),
   ]
   if (entries.reduce((sum, { entry }) => sum + entry.length, 0) > LOG_BATCH_BYTES / 2 || lockboxChunks(changes.flatMap(row => row.mine?.boxes ?? []), LOG_BATCH_BYTES / 2).length > 1) return null
-  const cas = authoring.modulePrograms?.options.cas, roots = new Set([...more, ...changes.flatMap(row => contentOf(row))].filter(hash => !holds.has(hash)))
+  const cas = authoring.modulePrograms?.options.cas, roots = new Set([...session.requests.along, ...changes.flatMap(row => contentOf(row))].filter(hash => !holds.has(hash)))
   for (const [domain, some] of byDomain) for (const root of await unpublishedDeclaredRoots(authoring, domain, some.map(item => item.entry))) roots.add(root)
   let content: Waiting['content'] = null
   if (roots.size > 0) {
@@ -91,28 +100,29 @@ async function waitingHere(session: LogSessionTogetherAccess, more: readonly str
   }
   // Written again by a sibling tab meanwhile
   for (const [domain, some] of byDomain) if ((await session.handOut(domain, some.map(item => item.factId))).size > 0) return null
-  return session.changes().length === changes.length ? { changes, items, byDomain, entries, content } : null
+  return session.changes().length === changes.length ? { changes, items: sent, entries, content } : null
 }
 
+const refused = (): void => { perfCount('session.together.refused') }
+
 /** Give the host what waits here. It takes all of it or nothing. */
-export async function giveTogether(session: LogSessionTogetherAccess, more: readonly string[]): Promise<TakenTogether> {
+export async function giveTogether(session: LogSessionTogetherAccess): Promise<void> {
   const { host, begins, genesis, authoring } = session
-  if (begins === null && typeof host.submitTogether !== 'function') return NOTHING
-  const waiting = await waitingHere(session, more), sentMs = authoring.now()
-  if (waiting === null || waiting.entries.length === 0) return NOTHING
+  if (begins === null && typeof host.submitTogether !== 'function') return
+  const waiting = await waitingHere(session), sentMs = authoring.now()
+  if (waiting === null || waiting.entries.length === 0) return
   const content = waiting.content === null ? {} : { content: waiting.content.request }
   try {
     const taken = await session.ask<{ readonly ok?: boolean }>(async () => begins === null
       ? host.submitTogether(authoring.logId, { entries: waiting.entries.map(entry => session.withoutKnown(entry)), ...content })
-      : { ok: true, log: await host.openLog({ genesis, entries: [...begins, ...waiting.entries], ...content }) })
-    if (taken.ok === true) return await took(session, waiting, sentMs)
-  } catch (err) { if (session.session.closed || !isAnswer(err)) throw err }
-  perfCount('session.together.refused')
-  return NOTHING
+      : { ok: true, log: await host.openLog({ genesis, entries: [...begins.map(given => ({ domain: AUTHORITY_DOMAIN, ...given })), ...waiting.entries], ...content }) })
+    if (taken.ok !== true) return refused()
+  } catch (err) { if (session.session.closed || !isAnswer(err)) throw err; return refused() }
+  return took(session, waiting, sentMs)
 }
 
 /** The host has all of it. */
-async function took(session: LogSessionTogetherAccess, { changes, items, byDomain, entries, content }: Waiting, sentMs: number): Promise<TakenTogether> {
+async function took(session: LogSessionTogetherAccess, { changes, items, entries, content }: Waiting, sentMs: number): Promise<void> {
   const { pendingOutbox, store } = session.authoring
   for (const hash of content?.hashes ?? []) session.sentAt.holds.add(hash)
   session.begun()
@@ -120,13 +130,14 @@ async function took(session: LogSessionTogetherAccess, { changes, items, byDomai
   for (const [i, row] of rows.entries()) session.there(entries[i]!, row)
   session.session.noteSent(rows.map(({ copy }) => copy), sentMs)
   session.given(changes)
-  for (const [domain, some] of byDomain) await session.take(domain, some)
-  const gone = new Set(items)
+  for (const domain of new Set(items.map(item => item.domain))) await session.take(domain, items.filter(item => item.domain === domain))
+  const gone = new Set(items.map(item => item.factId))
   let keep = 0
-  for (const item of pendingOutbox) if (!gone.has(item)) pendingOutbox[keep++] = item
+  for (const item of pendingOutbox) if (!gone.has(item.factId)) pendingOutbox[keep++] = item
   pendingOutbox.length = keep
   for (const item of items) store?.deleteOutbox(item.factId)
   await store?.flush()
   session.sentAt.answers = true
-  return { changes: changes.length, writes: items.length }
+  session.requests.gone += changes.length + items.length
+  session.requests.writes += items.length
 }
