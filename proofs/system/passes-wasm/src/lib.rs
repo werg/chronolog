@@ -7,7 +7,11 @@
 #![allow(static_mut_refs)]
 
 mod pausing_ffi;
+mod pool;
 mod schedule_ffi;
+
+#[global_allocator]
+static ALLOCATOR: pool::Pool = pool::Pool;
 
 use std::borrow::Cow;
 
@@ -18,6 +22,7 @@ use chronolog_wasi_proof_core::{
     side_atomics::{has_wasm_threads as core_has_threads, lower_threads as core_lower_threads},
     state_format::ProcessState,
 };
+use chronolog_wasi_proof_core::pausing::PausingPart;
 use pausing_ffi::PausingStore;
 use schedule_ffi::ScheduleStore;
 
@@ -26,6 +31,7 @@ struct State {
     output: Vec<u8>,
     schedules: ScheduleStore,
     pausing: PausingStore,
+    parts: Vec<PausingPart>,
 }
 
 static mut STATE: Option<State> = None;
@@ -37,6 +43,7 @@ fn state() -> &'static mut State {
             output: Vec::new(),
             schedules: ScheduleStore::new(),
             pausing: PausingStore::new(),
+            parts: Vec::new(),
         })
     }
 }
@@ -309,11 +316,19 @@ pub extern "C" fn pausing_compile(
     max_depth: u32,
     stack_bytes: u64,
 ) -> i32 {
-    let State { input, output, pausing, .. } = state();
+    let State { input, output, pausing, parts, .. } = state();
+    let parts = std::mem::take(parts);
     let Some(mode) = linking_mode(linking) else {
         return set_error(output, "invalid_linking_mode");
     };
-    pausing_ffi::compile(pausing, &input[..size], flags, mode, pages, memory_max_pages, max_depth, stack_bytes, output)
+    let parts = if flags & 128 != 0 { parts } else { Vec::new() };
+    pausing_ffi::compile(pausing, &input[..size], flags, mode, pages, memory_max_pages, max_depth, stack_bytes, parts, output)
+}
+
+#[no_mangle]
+pub extern "C" fn pausing_part(size: usize, first: u32) -> i32 {
+    let State { input, output, parts, .. } = state();
+    pausing_ffi::add_part(parts, &input[..size], first != 0, output)
 }
 
 #[no_mangle]

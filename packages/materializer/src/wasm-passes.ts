@@ -41,10 +41,13 @@ interface PassExports {
   pausing_resume_module(key: bigint, size: number): number
   pausing_active_data(key: bigint): number
   pausing_cache_count(): number
+  pausing_part(size: number, first: number): number
 }
 
 let compiled: WebAssembly.Module | undefined
 let passInstance: PassExports | undefined
+/** Which instance `passInstance` is: each numbers what it keeps from the same start. */
+let passEpoch = 0n
 let schedInstance: PassExports | undefined
 let schedEpoch = 1
 
@@ -66,9 +69,16 @@ function moduleOf(): WebAssembly.Module {
 }
 
 function withPassInstance<T>(fn: (p: PassExports) => T): T {
-  const p = passInstance ??= instantiateShipped(moduleOf(), 'wasm-passes').exports as unknown as PassExports
+  if (passInstance === undefined) {
+    passInstance = instantiateShipped(moduleOf(), 'wasm-passes').exports as unknown as PassExports
+    passEpoch++
+  }
+  const p = passInstance
   try {
-    return fn(p)
+    const made = fn(p)
+    // Wasm memory does not shrink: an instance that a large program made large is let go of, and what it had is read again when asked for
+    if (passInstance === p && p.memory.buffer.byteLength > PASS_MEMORY_KEPT) releaseRustPasses()
+    return made
   } catch (err) {
     if (err instanceof WebAssembly.RuntimeError) {
       passInstance = undefined
@@ -76,6 +86,18 @@ function withPassInstance<T>(fn: (p: PassExports) => T): T {
     throw err
   }
 }
+
+const PASS_MEMORY_KEPT = 768 * 1024 * 1024
+
+/** Lets go of the passes' instance and all it keeps. A program it had is read again when it is asked for. */
+export function releaseRustPasses(): void {
+  passInstance = undefined
+}
+
+/** A key of the current instance, as its caller holds it. */
+const heldKey = (key: bigint): bigint => passEpoch << 64n | key
+/** The key within the current instance, or null where another one made it. */
+const keyHere = (held: bigint): bigint | null => held >> 64n === passEpoch ? BigInt.asUintN(64, held) : null
 
 function getSchedInstance(): { readonly p: PassExports; readonly epoch: number } {
   const p = schedInstance ??= instantiateShipped(moduleOf(), 'wasm-passes').exports as unknown as PassExports
@@ -425,7 +447,7 @@ function encodePausingArgs(options: RustPausingOptions, hasParts: boolean) {
 }
 
 function readPausingMeta(r: BinReader): RustPausingMeta {
-  const key = r.u64()
+  const key = heldKey(r.u64())
   const functions = r.u32()
   const maxDepth = r.u32()
   const framePages = r.u32()
@@ -499,21 +521,15 @@ export function rustPausingCompile(
 ): { readonly meta: RustPausingMeta; readonly bytes: Uint8Array<ArrayBuffer>; readonly source: Uint8Array<ArrayBuffer> } {
   return withPassInstance(p => {
     const hasParts = parts !== undefined && parts.length > 0
-    let payloadLen = bytes.byteLength
-    if (!hasParts) {
-      writeInput(p, bytes)
-    } else {
-      const encodedParts = encodePartsBytes(parts)
-      payloadLen = 4 + bytes.byteLength + encodedParts.byteLength
-      const ptr = p.input(payloadLen) >>> 0
-      if (ptr === 0) throw new Error('WASM_PASSES_OOM')
-      new DataView(p.memory.buffer, ptr, 4).setUint32(0, bytes.byteLength, true)
-      const dst = new Uint8Array(p.memory.buffer, ptr + 4, payloadLen - 4)
-      dst.set(bytes, 0)
-      dst.set(encodedParts, bytes.byteLength)
+    // One part at a time: all of them together are twice the size of the program
+    for (let i = 0; hasParts && i < parts.length; i++) {
+      const encoded = encodePartsBytes([parts[i]!])
+      writeInput(p, encoded)
+      if (p.pausing_part(encoded.byteLength, i === 0 ? 1 : 0) < 0) onReject(readError(p))
     }
+    writeInput(p, bytes)
     const a = encodePausingArgs(options, hasParts)
-    const rc = p.pausing_compile(payloadLen, a.flags, a.linking, a.pages, a.maxPages, a.maxDepth, a.stackBytes)
+    const rc = p.pausing_compile(bytes.byteLength, a.flags, a.linking, a.pages, a.maxPages, a.maxDepth, a.stackBytes)
     if (rc < 0) onReject(readError(p))
     const r = new BinReader(viewOutput(p))
     const meta = readPausingMeta(r)
@@ -625,6 +641,8 @@ export function rustPausingEmit(
   onReject: (reason: string) => never,
 ): Uint8Array<ArrayBuffer> | null {
   return withPassInstance(p => {
+    const here = keyHere(key)
+    if (here === null) return null
     const hasParts = parts !== undefined && parts.length > 0
     let len = 0
     if (hasParts) {
@@ -632,7 +650,7 @@ export function rustPausingEmit(
       writeInput(p, enc)
       len = enc.byteLength
     }
-    const rc = p.pausing_emit(key, len, hasParts ? 1 : 0)
+    const rc = p.pausing_emit(here, len, hasParts ? 1 : 0)
     if (rc === -2) return null
     if (rc < 0) onReject(readError(p))
     return readOutput(p) as Uint8Array<ArrayBuffer>
@@ -664,7 +682,9 @@ function readFrameValues(r: BinReader): RustFrameValue[] {
 
 export function rustPausingFramesOf(key: bigint, number: number, onReject: (reason: string) => never): RustFunctionFrames | null {
   return withPassInstance(p => {
-    const rc = p.pausing_frames_of(key, number >>> 0)
+    const here = keyHere(key)
+    if (here === null) return null
+    const rc = p.pausing_frames_of(here, number >>> 0)
     if (rc === -2) return null
     if (rc < 0) onReject(readError(p))
     const r = new BinReader(viewOutput(p))
@@ -693,6 +713,8 @@ export function rustPausingResumeModule(
   onReject: (reason: string) => never,
 ): { readonly bytes: Uint8Array<ArrayBuffer>; readonly callees: readonly number[]; readonly exported: readonly number[] } | null {
   return withPassInstance(p => {
+    const here = keyHere(key)
+    if (here === null) return null
     let len = 0
     if (wanted !== undefined) {
       const buf = new Uint8Array(4 + wanted.length * 4)
@@ -702,7 +724,7 @@ export function rustPausingResumeModule(
       writeInput(p, buf)
       len = buf.byteLength
     }
-    const rc = p.pausing_resume_module(key, len)
+    const rc = p.pausing_resume_module(here, len)
     if (rc === -2) return null
     if (rc < 0) onReject(readError(p))
     const r = new BinReader(viewOutput(p))
@@ -717,7 +739,9 @@ export function rustPausingResumeModule(
 
 export function rustPausingActiveData(key: bigint, onReject: (reason: string) => never): readonly { readonly offset: number; readonly bytes: Uint8Array }[] | null {
   return withPassInstance(p => {
-    const rc = p.pausing_active_data(key)
+    const here = keyHere(key)
+    if (here === null) return null
+    const rc = p.pausing_active_data(here)
     if (rc === -2) return null
     if (rc < 0) onReject(readError(p))
     const r = new BinReader(viewOutput(p))

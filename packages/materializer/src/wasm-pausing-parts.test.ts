@@ -1,6 +1,7 @@
 /** A large program whose functions are emitted in parts, elsewhere, is the one that is emitted in one go. */
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
+import { releaseRustPasses } from './wasm-passes.js'
 import { compilePausing, compilePausingElsewhere, emitPausingPart, type EmitElsewhere, type PausingOptions } from './wasm-pausing.js'
 
 const TYPES = ['i32', 'i64', 'f32', 'f64']
@@ -63,6 +64,26 @@ describe('a program emitted in parts', () => {
     const there: EmitElsewhere = async works => { for (const work of works) { try { emitPausingPart(work); parts++ } catch { return null } } return expect.unreachable() }
     await expect(compilePausingElsewhere(refused, OPTIONS, there)).rejects.toThrow(reason!.message)
     expect(parts).toBeGreaterThan(0)
+  }, 60_000)
+})
+
+describe('a program whose passes were let go of', () => {
+  /** `_start` keeps a local of type `kept` across a call that may pause. */
+  const keeping = (kept: 'i32' | 'i64'): Uint8Array => {
+    const module = binaryen.parseText(`(module (memory (export "memory") 1 4) (func $spin (loop $l (br_if $l (i32.load (i32.const 0)))))
+      (func (export "_start") (local $v ${kept}) (local.set $v (${kept}.const 7)) (call $spin) (${kept}.store (i32.const 8) (local.get $v))))`)
+    try { return module.emitBinary() } finally { module.dispose() }
+  }
+
+  it('reads its own frames again, not those of the program that took its number', () => {
+    const wanted = compilePausing(keeping('i32'), OPTIONS).framesOf(1)
+    releaseRustPasses()
+    const first = compilePausing(keeping('i32'), OPTIONS)
+    releaseRustPasses()
+    // Each new instance numbers from the same start: this one has the number that `first` had
+    const other = compilePausing(keeping('i64'), OPTIONS)
+    expect(other.framesOf(1)).not.toEqual(wanted)
+    expect(first.framesOf(1)).toEqual(wanted)
   }, 60_000)
 })
 

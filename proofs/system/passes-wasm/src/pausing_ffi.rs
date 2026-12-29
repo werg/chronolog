@@ -184,6 +184,19 @@ fn write_meta(out: &mut Vec<u8>, key: u64, code: &PausingCode) {
     }
 }
 
+/// One part that was made elsewhere, for the `compile` that joins them. `first` begins the parts of another program.
+pub fn add_part(parts: &mut Vec<PausingPart>, input: &[u8], first: bool, output: &mut Vec<u8>) -> i32 {
+    output.clear();
+    if first {
+        parts.clear();
+    }
+    let Some(decoded) = decode_parts(&mut SliceReader::new(input)) else {
+        return set_err(output, "invalid_parts");
+    };
+    parts.extend(decoded);
+    1
+}
+
 fn decode_parts(r: &mut SliceReader<'_>) -> Option<Vec<PausingPart>> {
     let n = r.u32()? as usize;
     let mut parts = Vec::with_capacity(n);
@@ -247,19 +260,12 @@ pub fn compile(
     memory_max_pages: u32,
     max_depth: u32,
     stack_bytes: u64,
+    parts: Vec<PausingPart>,
     output: &mut Vec<u8>,
 ) -> i32 {
     output.clear();
     let Some(pages) = pages_mode(pages_code) else {
         return set_err(output, "invalid_pages_mode");
-    };
-    let (wasm_bytes, parts) = if flags & 128 != 0 {
-        let mut r = SliceReader::new(input);
-        let Some(wasm) = r.bytes() else { return set_err(output, "invalid_parts"); };
-        let Some(parts) = decode_parts(&mut r) else { return set_err(output, "invalid_parts"); };
-        (wasm, parts)
-    } else {
-        (input, Vec::new())
     };
     let opts = PausingOptions {
         allow_wasi_imports: flags & 1 != 0,
@@ -273,7 +279,7 @@ pub fn compile(
         stack_bytes: if flags & 64 != 0 { Some(stack_bytes) } else { None },
         linking,
     };
-    match compile_pausing_with_parts(wasm_bytes, &opts, &parts) {
+    match compile_pausing_with_parts(input, &opts, parts) {
         Ok(compiled) => {
             let mut meta_buf = Vec::new();
             let key = store.insert(compiled.code);
@@ -286,6 +292,8 @@ pub fn compile(
                     Err(e) => return set_err(output, &e.0),
                 }
             }
+            // The module and its source are most of what there is: room for them at once, and not twice over
+            output.reserve_exact(meta_buf.len() + compiled.bytes.len() + compiled.source.len() + 8);
             output.extend_from_slice(&meta_buf);
             push_bytes(output, &compiled.bytes);
             push_bytes(output, &compiled.source);
@@ -451,7 +459,7 @@ pub fn emit_cached(store: &mut PausingStore, key: u64, input: &[u8], has_parts: 
     let Some(code) = store.get_mut(key) else {
         return -2;
     };
-    match code.emit(&parts, None) {
+    match code.emit(parts, None) {
         Ok(bytes) => {
             *output = bytes;
             1

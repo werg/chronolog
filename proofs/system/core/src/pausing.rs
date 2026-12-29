@@ -868,9 +868,11 @@ impl Types {
 }
 
 fn with_types(types: &Types, sections: &[u8]) -> Vec<u8> {
-    let mut out = ByteWriter::new(sections.len() + 1024);
+    let section = types.section();
+    // A program's types may take more than any margin, and a buffer that grows has the whole module twice
+    let mut out = ByteWriter::new(8 + 6 + section.len() + sections.len());
     out.ops(&[0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
-    emit_section(&mut out, 1, &types.section());
+    emit_section(&mut out, 1, &section);
     out.ops(sections);
     out.bytes
 }
@@ -2177,12 +2179,12 @@ fn emit_vec(out: &mut ByteWriter, id: u8, items: &[Vec<u8>]) {
         return;
     }
     let total: usize = items.iter().map(Vec::len).sum();
-    let mut body = ByteWriter::new(total + 8);
-    body.u32(items.len() as u32);
+    let mut count = ByteWriter::new(5);
+    count.u32(items.len() as u32);
+    out.op(id).u32((count.bytes.len() + total) as u32).ops(&count.bytes);
     for it in items {
-        body.ops(it);
+        out.ops(it);
     }
-    emit_section(out, id, &body.bytes);
 }
 
 #[derive(Clone, Debug)]
@@ -2820,7 +2822,7 @@ impl PausingCode {
 
     pub fn emit(
         &mut self,
-        parts: &[PausingPart],
+        parts: Vec<PausingPart>,
         measure: Option<&dyn Fn(u32, f64) -> Whole>,
     ) -> Result<Vec<u8>, Rejected> {
         let mut types = Types::new(&self.source.types);
@@ -2846,7 +2848,7 @@ impl PausingCode {
         let mut heaviest = 0u32;
 
         for part in parts {
-            join_part(part, self.source.types.len() as u32, &mut types, &mut function_types, &mut code);
+            join_part(&part, self.source.types.len() as u32, &mut types, &mut function_types, &mut code);
             widest = widest.max(part.widest);
             widest_own = widest_own.max(part.widest_own);
             heaviest = heaviest.max(part.heaviest);
@@ -3487,15 +3489,16 @@ impl PausingCode {
         }
 
         // Section 10: Code
-        let code_items: Vec<Vec<u8>> = code
-            .into_iter()
-            .map(|c| {
-                let mut w = ByteWriter::new(c.len() + 5);
-                w.u32(c.len() as u32).ops(&c);
-                w.bytes
-            })
-            .collect();
-        emit_vec(&mut out, 10, &code_items);
+        // Written where it goes, one function after another: each is let go of once it is there
+        if !code.is_empty() {
+            let leb = |n: usize| (usize::BITS - (n | 1).leading_zeros()).div_ceil(7) as usize;
+            let size = leb(code.len()) + code.iter().map(|c| leb(c.len()) + c.len()).sum::<usize>();
+            out.bytes.reserve_exact(1 + leb(size) + size + data_owned.as_ref().map_or(0, |d| d.len() + 6));
+            out.op(10).u32(size as u32).u32(code.len() as u32);
+            for c in code {
+                out.u32(c.len() as u32).ops(&c);
+            }
+        }
 
         // Section 11: Data
         if let Some(d) = data_owned {
@@ -3821,7 +3824,7 @@ pub struct CompiledPausing {
 pub fn compile_pausing_with_parts(
     bytes: &[u8],
     options: &PausingOptions,
-    parts: &[PausingPart],
+    parts: Vec<PausingPart>,
 ) -> Result<CompiledPausing, Rejected> {
     let meter_opts = MeterOptions {
         allow_wasi_imports: options.allow_wasi_imports,
@@ -3867,7 +3870,7 @@ pub fn compile_pausing_with_parts(
 }
 
 pub fn compile_pausing(bytes: &[u8], options: &PausingOptions) -> Result<CompiledPausing, Rejected> {
-    compile_pausing_with_parts(bytes, options, &[])
+    compile_pausing_with_parts(bytes, options, Vec::new())
 }
 
 pub fn emit_pausing_part(
