@@ -313,7 +313,7 @@ describe('a device joins and writes with no other device online', () => {
     expect([waiting.isWriter(), waiting.status.awaitingKeys]).toEqual([true, true])
 
     const { calls, open, how, fails, identity } = ownersDevice(page, { delayMs: 100 })
-    for (const name of closes ? [] : ['submitEntries', 'lockboxPresence', 'storeLockboxes']) fails.add(name)
+    for (const name of closes ? [] : ['submitEntries', 'submitTogether', 'lockboxPresence', 'storeLockboxes']) fails.add(name)
     let device = await open({ syncIntervalMs: 0 })
     // Its place among the signers: those who are there say yes to it, or its days pass
     const asks = () => [...device.session.authority!.latest().registers.signersAsks.values()].some(ask => ask.author === identity.id)

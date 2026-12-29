@@ -56,7 +56,8 @@ const app = await LogApplicationSession.open({ genesis, begins: entries, identit
 ```
 
 It works at once: bind programs, write, let people in. The device keeps `begins` until the service answers. Then it opens the log
-there and sends the rest. Nobody else can find the page before that. A page that the service had once and has lost is never begun
+there with all of it in one request, or, where that is over 2 MiB or the service refuses it so, with `begins`, and sends the rest
+after. `app.session.publishTogether()` does this at once and says how many entries went. Nobody else can find the page before that. A page that the service had once and has lost is never begun
 again this way (`status.hostMissing`). `app.addHost()` without an address gives it back.
 
 **A page can be kept at more than one service.** Whoever governs it lists them, and the first is the one that everybody uses:

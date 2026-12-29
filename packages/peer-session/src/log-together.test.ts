@@ -1,0 +1,123 @@
+/** What a device wrote without a host goes to it in one request (`publishTogether`), whole or not at all. */
+import { utf8 } from '@chronolog/canonical'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { expect, it, onTestFinished } from 'vitest'
+import { GROUP, LIST, PATIENCE_MS, pageWithHosts } from './hosts.fixture.js'
+import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
+import { buildLogGenesis, createLogIdentity, groupEpoch, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+
+const SOON = { timeout: 20_000, interval: 25 }, WRITES = new Set(['openLog', 'submitEntries', 'submitTogether', 'putContent', 'storeLockboxes'])
+
+/** A page that no host has yet, held open by Ann. `over`: what her host's calls do instead. */
+async function begun(over: (api: LogServiceApi) => Partial<LogServiceApi> = () => ({})) {
+  const p = await pageWithHosts(['one']), one = p.hosts[0]!, { clock, now } = p
+  const { voterId, issuerPublicKeyHex } = one.service.service.info(), key = new Uint8Array(32).fill(9), ann = createLogIdentity()
+  const { genesis, entries } = buildLogGenesis({
+    creator: ann, createdAtMs: clock.t, initialGroups: [groupEpoch(GROUP, key)], settings: { b: { readers: { group: GROUP } } },
+  }, { voterId, issuerPublicKeyHex })
+  const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore(), options: Partial<OpenLogApplicationOptions> = {}) => {
+    const api = p.reach(one.listed.address), host = identity === ann ? Object.assign(api, over({ ...api })) : api
+    const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, now, hosts: { patienceMs: PATIENCE_MS }, ...options })
+    onTestFinished(() => app.close())
+    return app
+  }
+  const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
+  const app = await open(ann, store, { begins: entries, deferSync: true })
+  app.setOnline(false)
+  app.session.setGroupKey(GROUP, key)
+  /** Two topics with a program, a write to each, and a member. */
+  const make = async (member: LogPrincipalIdentity) => {
+    for (const topic of ['a', 'b']) expect(await app.session.bindTopic({ topic, module, initialState: [] })).toMatchObject({ ok: true })
+    await app.write('a', 'add', 'one'); await app.write('b', 'add', 'secret')
+    await app.admitMember({ principalHex: member.id, role: 'writer' })
+    one.calls.length = 0
+  }
+  const sent = () => one.calls.filter(call => WRITES.has(call))
+  const reads = async (identity: LogPrincipalIdentity) => { const reader = await open(identity); await reader.sync(); return [reader.topic('a'), reader.topic('b')] }
+  return { one, clock, ann, app, store, open, make, sent, reads, module, key }
+}
+
+it('a new log is opened with all that was written to it, in one request', async () => {
+  const p = await begun(), ben = createLogIdentity()
+  await p.make(ben)
+  const more = await p.app.cas.put(utf8('named by nobody yet'), [], 'public')
+  p.app.session.setOnline(true)
+  expect(await p.app.session.publishTogether({ content: [more] })).toBeGreaterThan(4)
+  expect(p.sent()).toEqual(['openLog'])
+  expect([p.app.session.pendingCount, p.app.topic('a'), p.app.topic('b')]).toEqual([0, ['one'], ['secret']])
+  expect((await p.one.service.service.holdsContent(p.app.session.logId, [more])).held).toEqual([more])
+  // The log goes on from there, for her and for others
+  p.app.setOnline(true)
+  await p.app.write('a', 'add', 'two')
+  await p.app.sync()
+  expect(p.one.calls.filter(call => call === 'openLog')).toHaveLength(1)
+  await expect.poll(() => p.reads(ben), SOON).toEqual([['one', 'two'], ['secret']])
+}, 60_000)
+
+it('a log that a host has gets what was written without it in one request', async () => {
+  const p = await begun(), ben = createLogIdentity(), cat = createLogIdentity()
+  await p.make(ben)
+  p.app.setOnline(true)
+  await p.app.sync()
+  p.app.setOnline(false)
+  expect(await p.app.session.bindTopic({ topic: 'c', module: p.module, initialState: [] })).toMatchObject({ ok: true })
+  await p.app.write('c', 'add', 'new'); await p.app.write('a', 'add', 'two')
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  p.one.calls.length = 0
+  p.app.session.setOnline(true)
+  expect(await p.app.session.publishTogether()).toBeGreaterThan(2)
+  expect(p.sent().filter(call => call !== 'storeLockboxes')).toEqual(['submitTogether'])
+  expect(p.app.session.pendingCount).toBe(0)
+  const cats = await p.open(cat)
+  await expect.poll(async () => { await cats.sync(); return [cats.topic('a'), cats.topic('c')] }, SOON).toEqual([['one', 'two'], ['new']])
+}, 60_000)
+
+it('what the host refuses together goes by itself, and nothing is lost', async () => {
+  let refused = 0
+  const refuse = (): never => { refused++; throw new Error('FORBIDDEN: not all of it at once') }
+  const p = await begun(api => ({
+    openLog: async params => (params.entries?.length ?? 0) > 1 ? refuse() : api.openLog(params),
+    submitTogether: async () => refuse(),
+  })), ben = createLogIdentity()
+  await p.make(ben)
+  p.app.session.setOnline(true)
+  expect(await p.app.session.publishTogether()).toBe(0)
+  expect(p.app.session.pendingCount).toBeGreaterThan(0)
+  expect(refused).toBe(1)
+  p.app.setOnline(true)
+  await expect.poll(async () => { await p.app.sync(); return p.app.session.pendingCount }, SOON).toBe(0)
+  await expect.poll(() => p.reads(ben), SOON).toEqual([['one'], ['secret']])
+}, 60_000)
+
+it('a log whose opening was taken but not answered goes on after a reload, with each write there once', async () => {
+  let lose = true
+  const p = await begun(api => ({ openLog: async params => { const out = await api.openLog(params); if (lose) throw new TypeError('fetch failed'); return out } })), ben = createLogIdentity()
+  await p.make(ben)
+  p.app.session.setOnline(true)
+  await expect(p.app.session.publishTogether()).rejects.toThrow('fetch failed')
+  expect(p.app.session.pendingCount).toBeGreaterThan(0)
+  await p.app.close()
+  lose = false
+  const again = await p.open(p.ann, p.store)
+  await expect.poll(async () => { await again.sync().catch(() => undefined); return again.session.pendingCount }, SOON).toBe(0)
+  expect([again.topic('a'), again.topic('b')]).toEqual([['one'], ['secret']])
+  await expect.poll(() => p.reads(ben), SOON).toEqual([['one'], ['secret']])
+  expect(p.one.calls.filter(call => call === 'openLog').length).toBeLessThanOrEqual(2)
+}, 60_000)
+
+it('changes whose time others may have closed do not go together', async () => {
+  const p = await begun(), ben = createLogIdentity()
+  await p.make(ben)
+  p.app.setOnline(true)
+  await p.app.sync()
+  p.app.setOnline(false)
+  expect(await p.app.session.bindTopic({ topic: 'c', module: p.module, initialState: [] })).toMatchObject({ ok: true })
+  await p.app.write('c', 'add', 'late')
+  p.clock.t += 10 * 60_000
+  p.one.calls.length = 0
+  p.app.session.setOnline(true)
+  expect(await p.app.session.publishTogether()).toBe(0)
+  expect(p.sent()).toEqual([])
+  p.app.setOnline(true)
+  await expect.poll(async () => { await p.app.sync(); return [p.app.session.pendingCount, p.app.topic('c')] }, SOON).toEqual([0, ['late']])
+}, 60_000)
