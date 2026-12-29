@@ -206,7 +206,8 @@ import type { NamedContent } from './named-content.js'
 import type { BlobAsked, ProcessPrefetch } from './process-prefetch.js'
 import { publicNames, type PublicName } from './public-name.js'
 import type * as LogContentProbe from './log-content-probe.js'
-import type { ContentToSend, walkContent as WalkContentFn } from './log-content-probe.js'
+import type { ContentToSend } from './log-content-probe.js'
+import type { TakenTogether } from './log-session-together.js'
 import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, type ContentFetchLimits } from './content-limits.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
 import type { DomainWithDrafts, DraftSays } from './log-drafts.js'
@@ -760,20 +761,8 @@ const LINKS_WAIT_MS = 1_000
 const doneWith = ({ mine: _, unsent: __, ...kept }: KeptEntry): KeptEntry => kept
 const receiptOf = ({ id, copy, at }: StoredLogEntry): EntryReceipt => ({ id, copy, at })
 
-/** What one request gives the service of what waits here (`LogSession.publishTogether`). */
-interface WaitingTogether {
-  readonly changes: readonly KeptEntry[]
-  readonly items: readonly PendingOutboxItem[]
-  readonly byDomain: ReadonlyMap<string, readonly PendingOutboxItem[]>
-  /** The changes, then the items. */
-  readonly entries: readonly JointEntry[]
-  readonly content: { readonly request: PutContentRequest; readonly hashes: readonly string[] } | null
-}
-interface TakenTogether { readonly changes: number; readonly writes: number }
 const NOTHING_TOGETHER: TakenTogether = { changes: 0, writes: 0 }
 const firstEntries = (begins: readonly GivenEntry[]): JointEntry[] => begins.map(given => ({ domain: AUTHORITY_DOMAIN, ...given }))
-/** Whether the service said no, rather than not being there or having too much to do now. */
-const isAnswer = (err: unknown): boolean => (err as { status?: unknown } | null)?.status !== 429 && !(err instanceof TypeError) && !errorMessage(err).startsWith('LOG_SERVICE_UNREACHABLE')
 
 export interface SubmitAuthorityOptions {
   readonly lockboxes?: readonly GroupLockbox[]
@@ -5205,28 +5194,10 @@ export class LogSession {
 
   async #inlineContent(cas: ContentToSend, roots: readonly string[], results: NonNullable<PutContentBody['results']>, most = results.length > 0 ? 64 * 1024 : 512 * 1024):
     Promise<{ readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }> {
-    const { walkContent, MAX_INLINE_NODES, PUBLICATION_READS } = await contentProbe()
-    let walked: Awaited<ReturnType<typeof WalkContentFn>>
-    try { walked = await walkContent(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#at.holds, MAX_INLINE_NODES) } catch { return { kind: 'separate' } }
-    if (walked.capped) return { kind: 'separate' }
+    const walked = await (await contentProbe()).contentToInline(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#at.holds, most)
+    if (walked === null) return { kind: 'separate' }
+    const { nodes } = walked
     this.#programsName(walked.named)
-    const order = walked.here
-    const nodes: TransferredCasNode[] = []
-    let bytes = 0
-    let plainBytes = 0
-    for (let at = 0; at < order.length; at += PUBLICATION_READS) {
-      const slice = order.slice(at, at + PUBLICATION_READS)
-      const bodies = await cas.getTransferBodies(slice, 'deflate-raw', { unread: true })
-      for (let i = 0; i < slice.length; i++) {
-        const outcome = bodies[i]!
-        if (!outcome.ok || outcome.value === null) return { kind: 'separate' }
-        const got = outcome.value
-        bytes += got.body.byteLength
-        plainBytes += got.plainByteLength
-        if (bytes > most || plainBytes > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES) return { kind: 'separate' }
-        nodes.push({ hash: slice[i]!, encoded: got.body, partition: 'public' })
-      }
-    }
     const guestCred = !this.#mayWriteIn() && this.#guestCredential !== null
       ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
       : undefined
@@ -5236,7 +5207,7 @@ export class LogSession {
       ...(results.length > 0 ? { results } : {}),
       ...(guestCred !== undefined ? { credential: guestCred } : {}),
     })
-    return { kind: 'inline', request, hashes: [...order, ...walked.elsewhere], results: true }
+    return { kind: 'inline', request, hashes: walked.hashes, results: true }
   }
 
   /**
@@ -5907,103 +5878,61 @@ export class LogSession {
    * A device that made several changes without a connection then waits for one answer instead of one for each, and a sync does this by itself. A log
    * that was begun here (`begins`) is opened with all of it, so that nobody can have closed the time of its first writes. `content`: more that goes along.
    */
-  publishTogether({ content = [] }: { readonly content?: readonly string[] } = {}): Promise<number> {
+  async publishTogether({ content = [] }: { readonly content?: readonly string[] } = {}): Promise<number> {
     this.#assertOpen()
-    return this.#requested(async () => {
-      await this.#sealing
-      const { changes, writes } = this.#begins === null ? await this.#sendTogether(content) : await this.#openTogether(content)
-      return changes + writes
+    const before = this.#goneTogether
+    for (const root of content) this.#goesAlong.add(root)
+    try { await this.#requested(async () => { await this.#sealing; await this.#sendTogether() }) } finally { for (const root of content) this.#goesAlong.delete(root) }
+    // A sync that was first took it along
+    return this.#goneTogether - before
+  }
+
+  /** The last request with all that waited. The next one looks at what is left once this is answered. */
+  #together: Promise<unknown> = Promise.resolve()
+  /** How many entries went so. */
+  #goneTogether = 0
+  /** Content that goes with the next one (`publishTogether`). */
+  readonly #goesAlong = new Set<string>()
+
+  /** Send what waits together, or open the log begun here with it. */
+  #sendTogether(): Promise<TakenTogether> {
+    const taken = this.#together.then(async () => {
+      const gone = await this.#giveTogether()
+      this.#goneTogether += gone.changes + gone.writes
+      return gone
     })
+    this.#together = taken.catch(() => undefined)
+    return taken
   }
 
-  /** What waits here, as one request takes it. Null: some of it has to go by itself, or it is too much for one. */
-  async #waitingTogether(more: readonly string[]): Promise<WaitingTogether | null> {
-    const changes = this.#changesToSend(), items = this.#pendingOutbox.slice(), registers = this.#authorityView?.latest().registers, opens = this.#begins !== null
-    if (registers === undefined || changes.length + items.length > SUBMIT_BATCH_ENTRIES / 2) return null
-    // What may be late, waits for somebody or is under way already goes by itself. The times of a log that no service has are open
-    if (changes.some(row => this.#underway.has(row.id) || (!opens && this.#isPast(row)))) return null
-    const now = this.#now(), byDomain = new Map<string, PendingOutboxItem[]>()
-    for (const item of items) byDomain.set(item.domain, [...byDomain.get(item.domain) ?? [], item])
-    for (const [domain, some] of byDomain) {
-      const heldBack = this.#heldBackWrites(domain)
-      if (registers.began.get(domain) === undefined || some.some(item => heldBack.has(item.factId) || (!opens && this.#agedAt(item, now)) || this.#trialsHere?.withVoters(domain, item.factId) === true)) return null
-    }
-    if (items.length > 0) await (await authoring()).sealForNow(this.#authoringAccess, items)
-    if (items.some(item => item.row.entry === undefined)) return null
-    const given = (entry: Uint8Array): GivenEntry => ({ entry, keys: signerKeys([entry], this.keyOf) })
-    const entries: JointEntry[] = [
-      ...changes.map(row => ({ domain: AUTHORITY_DOMAIN, ...given(row.entry!), ...(row.mine?.boxes === undefined ? {} : { lockboxes: row.mine.boxes }) })),
-      ...items.map(({ domain, row }) => ({ domain, ...given(row.entry!) })),
-    ]
-    if (entries.reduce((sum, { entry }) => sum + entry.length, 0) > LOG_BATCH_BYTES / 2 || lockboxChunks(changes.flatMap(row => row.mine?.boxes ?? []), LOG_BATCH_BYTES / 2).length > 1) return null
-    const cas = this.#modulePrograms?.options.cas, roots = new Set([...more, ...changes.flatMap(row => contentOf(row))].filter(hash => !this.#at.holds.has(hash)))
-    for (const [domain, some] of byDomain) for (const root of await (await authoring()).unpublishedDeclaredRoots(this.#authoringAccess, domain, some.map(item => item.entry))) roots.add(root)
-    let content: WaitingTogether['content'] = null
-    if (roots.size > 0) {
-      if (cas === undefined) return null
-      const inline = await this.#inlineContent(cas, [...roots], [], LOG_BATCH_BYTES)
-      if (inline.kind === 'inline') content = inline
-      else if (opens) return null
-      else await this.publishContent([...roots])
-    }
-    // Written again by a sibling tab meanwhile
-    for (const [domain, some] of byDomain) if ((await this.#handOut(domain, some.map(item => item.factId))).size > 0) return null
-    return this.#changesToSend().length === changes.length ? { changes, items, byDomain, entries, content } : null
-  }
-
-  async #sendTogether(more: readonly string[] = []): Promise<TakenTogether> {
-    const { host } = this
-    if (host === null || !this.#online || typeof host.submitTogether !== 'function') return NOTHING_TOGETHER
+  async #giveTogether(): Promise<TakenTogether> {
+    const { host } = this, begins = this.#begins
+    if (host === null || !this.#online) return NOTHING_TOGETHER
     // One change by itself says more where it is refused, and writes alone go in a request for each domain already
-    if (this.#changesToSend().length === 0 || this.pendingCount < 2) return NOTHING_TOGETHER
-    const sentMs = this.#now()
-    try {
-      const waiting = await this.#waitingTogether(more)
-      if (waiting === null) return NOTHING_TOGETHER
-      const { entries, content } = waiting
-      const taken = await this.#withHostClock(() => host.submitTogether(this.logId, { entries: entries.map(e => this.#withoutKnown(e)), ...(content === null ? {} : { content: content.request }) }))
-      if (taken.ok) return await this.#tookTogether(waiting, sentMs)
-    } catch (err) { if (this.closed || !isAnswer(err)) throw err }
-    perfCount('session.together.refused')
-    return NOTHING_TOGETHER
-  }
-
-  /** Open the log that was begun here at the host in use, with all that was made since. */
-  async #openTogether(more: readonly string[] = []): Promise<TakenTogether> {
-    const begins = this.#begins, { host } = this
-    if (begins === null || host === null || !this.#online) return NOTHING_TOGETHER
-    const waiting = await this.#waitingTogether(more), sentMs = this.#now()
-    if (waiting === null || waiting.entries.length === 0) return NOTHING_TOGETHER
-    try {
-      await this.#withHostClock(() => host.openLog({ genesis: this.#genesis, entries: [...firstEntries(begins), ...waiting.entries], ...(waiting.content === null ? {} : { content: waiting.content.request }) }))
-      return await this.#tookTogether(waiting, sentMs)
-    } catch (err) { if (this.closed || !isAnswer(err)) throw err }
-    perfCount('session.together.refused')
-    return NOTHING_TOGETHER
-  }
-
-  /** The service has all of it. */
-  async #tookTogether({ changes, items, byDomain, entries, content }: WaitingTogether, sentMs: number): Promise<TakenTogether> {
-    if (content !== null) for (const hash of content.hashes) this.#at.holds.add(hash)
-    this.#begun()
-    const copies = [...changes, ...items.map(({ row }) => row)].map(({ copy }) => copy)
-    for (const [i, copy] of copies.entries()) { this.#handIn(entries[i]!.domain, copy, entries[i]!.entry); this.#noteThere(entries[i]!) }
-    this.noteSent(copies, sentMs)
-    for (const row of changes) this.#noteGiven(row)
-    this.#settleChanges()
-    for (const row of changes) this.#tellSent(row.id, true)
-    for (const [domain, some] of byDomain) {
-      await this.#takeEntries(domain, some.map(item => item.row), 'service', { keys: [] })
-      this.#publishResults(domain, some.map(item => item.entry))
-    }
-    const gone = new Set(items)
-    let keep = 0
-    for (const item of this.#pendingOutbox) if (!gone.has(item)) this.#pendingOutbox[keep++] = item
-    this.#pendingOutbox.length = keep
-    for (const item of items) this.#store?.deleteOutbox(item.factId)
-    await this.#store?.flush()
-    this.#at.answers = true
-    return { changes: changes.length, writes: items.length }
+    if (begins === null && (this.pendingCount < 2 || this.#changesToSend().length === 0)) return NOTHING_TOGETHER
+    const code = await import('./log-session-together.js').catch(() => null)
+    return code === null ? NOTHING_TOGETHER : code.giveTogether({
+      session: this, host, begins: begins && firstEntries(begins), genesis: this.#genesis, authoring: this.#authoringAccess, sentAt: this.#at,
+      changes: () => this.#changesToSend(),
+      goesAlone: row => this.#underway.has(row.id) || (begins === null && this.#isPast(row)),
+      heldBack: domain => this.#heldBackWrites(domain),
+      waits: (domain, item, now) => (begins === null && this.#agedAt(item, now)) || this.#trialsHere?.withVoters(domain, item.factId) === true,
+      inline: (cas, roots) => this.#inlineContent(cas, roots, [], LOG_BATCH_BYTES),
+      handOut: (domain, ids) => this.#handOut(domain, ids),
+      withoutKnown: entry => this.#withoutKnown(entry),
+      ask: call => this.#withHostClock(call),
+      begun: () => { this.#begun() },
+      there: ({ domain, ...given }, { copy }) => { this.#handIn(domain, copy, given.entry); this.#noteThere(given) },
+      given: rows => {
+        for (const row of rows) this.#noteGiven(row)
+        this.#settleChanges()
+        for (const row of rows) this.#tellSent(row.id, true)
+      },
+      take: async (domain, items) => {
+        await this.#takeEntries(domain, items.map(item => item.row), 'service', { keys: [] })
+        this.#publishResults(domain, items.map(item => item.entry))
+      },
+    }, [...this.#goesAlong])
   }
 
   /** The service has a change made here, with its lockboxes. */
@@ -6731,7 +6660,7 @@ export class LogSession {
   async #beginAtHost(): Promise<boolean> {
     const begins = this.#begins
     if (begins === null) return false
-    if ((await this.#openTogether()).changes > 0 || this.#begins === null) return true
+    if ((await this.#sendTogether()).changes > 0 || this.#begins === null) return true
     try { await this.host!.openLog({ genesis: this.#genesis, entries: firstEntries(begins) }) } catch (err) {
       // Another tab was first
       if (!errorMessage(err).startsWith('LOG_EXISTS')) throw err
