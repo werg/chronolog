@@ -1,5 +1,6 @@
+import { crc32 as zlibCrc32 } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { decodeRecordValue, encodeRecordValue, MAX_RECORD_ENVELOPE_BYTES } from './record-envelope.js'
+import { crc32, decodeRecordValue, encodeRecordValue, MAX_RECORD_ENVELOPE_BYTES } from './record-envelope.js'
 
 describe('shared durable record envelope', () => {
   it('rejects key, version, checksum and truncation corruption', async () => {
@@ -20,5 +21,19 @@ describe('shared durable record envelope', () => {
     await expect(decodeRecordValue('key', new Uint8Array(MAX_RECORD_ENVELOPE_BYTES + 1), 'RECORD_CORRUPT')).rejects.toThrow('RECORD_CORRUPT')
     await expect(encodeRecordValue('', data)).rejects.toThrow('RECORD_KEY_INVALID')
     await expect(encodeRecordValue('a'.repeat(4097), data)).rejects.toThrow('RECORD_KEY_INVALID')
+  })
+})
+
+describe('crc32', () => {
+  it('gives the standard CRC-32 of any length, at any offset into its buffer', () => {
+    const data = new Uint8Array(4096)
+    for (let i = 0; i < data.length; i++) data[i] = (i * 2654435761) >>> 24
+    for (let from = 0; from < 9; from++) {
+      for (const length of [0, 1, 7, 8, 9, 15, 16, 17, 255, 1024, 4000]) {
+        const part = data.subarray(from, from + length)
+        expect(crc32(part)).toBe(zlibCrc32(part))
+      }
+    }
+    expect(crc32(new TextEncoder().encode('123456789'))).toBe(0xcbf43926)
   })
 })

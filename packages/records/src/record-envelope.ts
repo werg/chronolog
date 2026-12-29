@@ -10,19 +10,30 @@ export function assertRecordKey(key: string): void {
 const RECORD_FORMAT = 2
 let crcTable: Uint32Array | undefined
 
-/** CRC-32 (IEEE) — integrity check against storage corruption (not an adversarial MAC). */
+/**
+ * CRC-32 (IEEE), eight bytes a step: every value a browser store writes or reads goes through it, so
+ * a byte at a time showed on a load. Integrity check against storage corruption (not an adversarial MAC).
+ */
 export function crc32(bytes: Uint8Array): number {
-  const table = crcTable ??= (() => {
-    const t = new Uint32Array(256)
+  const t = crcTable ??= (() => {
+    // Eight tables of 256: the k-th gives a byte's effect with k more bytes following it
+    const t = new Uint32Array(8 * 256)
     for (let n = 0; n < 256; n++) {
       let c = n
       for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
       t[n] = c >>> 0
     }
+    for (let i = 256; i < t.length; i++) t[i] = (t[i - 256]! >>> 8) ^ t[t[i - 256]! & 0xff]!
     return t
   })()
   let crc = 0xffffffff
-  for (let i = 0; i < bytes.length; i++) crc = table[(crc ^ bytes[i]!) & 0xff]! ^ (crc >>> 8)
+  let i = 0
+  for (const end = bytes.length - 7; i < end; i += 8) {
+    crc ^= bytes[i]! | (bytes[i + 1]! << 8) | (bytes[i + 2]! << 16) | (bytes[i + 3]! << 24)
+    crc = t[1792 + (crc & 0xff)]! ^ t[1536 + ((crc >>> 8) & 0xff)]! ^ t[1280 + ((crc >>> 16) & 0xff)]! ^ t[1024 + (crc >>> 24)]!
+      ^ t[768 + bytes[i + 4]!]! ^ t[512 + bytes[i + 5]!]! ^ t[256 + bytes[i + 6]!]! ^ t[bytes[i + 7]!]!
+  }
+  for (; i < bytes.length; i++) crc = t[(crc ^ bytes[i]!) & 0xff]! ^ (crc >>> 8)
   return (crc ^ 0xffffffff) >>> 0
 }
 
