@@ -5,6 +5,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { GROUP, LIST, PATIENCE_MS, pageWithHosts } from './hosts.fixture.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { buildLogGenesis, createLogIdentity, groupEpoch, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+import { connectLogService } from './log-service.js'
 
 const SOON = { timeout: 20_000, interval: 25 }, WRITES = new Set(['openLog', 'submitEntries', 'submitTogether', 'putContent', 'storeLockboxes'])
 
@@ -153,4 +154,266 @@ it('a change can be taken back until the request is on its way, and not from the
   expect(await session.publishTogether()).toBeGreaterThan(1)
   expect(back).toEqual([false])
   expect(session.authority!.latest().registers.bindings.has('d')).toBe(true)
+}, 60_000)
+
+/** The id of the write of `topic` that carried `input`. */
+const written = async (app: LogApplicationSession, topic: string, input: string): Promise<string> =>
+  (await app.history({ topics: [topic], limit: 32 })).commands.find(one => one.parts.some(part => part.input === input))!.factId
+
+/** `length` bytes that don't compress. */
+function noise(length: number, seed: number): Uint8Array {
+  let x = seed + 1
+  return Uint8Array.from({ length }, () => { x = (Math.imul(x, 1664525) + 1013904223) >>> 0; return x >>> 24 })
+}
+
+/** A page that its host has, with `over` of Ann's calls, and no connection from here on. */
+async function hosted(over: Parameters<typeof begun>[0] = () => ({})) {
+  const p = await begun(over), ben = createLogIdentity()
+  await p.make(ben)
+  p.app.setOnline(true)
+  await p.app.sync()
+  p.app.setOnline(false)
+  /** A change that names content the host lacks. */
+  const bindNew = async (topic: string) => {
+    const module = `cas:sha256-${await p.app.cas.put(utf8(`${LIST}\n// ${topic}`), [], 'public')}`
+    expect(await p.app.session.bindTopic({ topic, module, initialState: [] })).toMatchObject({ ok: true })
+  }
+  const changes = () => p.app.session.ownChanges().filter(change => change.state === 'here').map(({ id }) => id)
+  /** Content of a write of `a` that is too large to go inside a request, so that it is uploaded by itself. */
+  const writeLarge = async (input: string): Promise<string> => {
+    const leaves: string[] = []
+    for (let i = 0; i < 12; i++) leaves.push(await p.app.cas.put(noise(256 * 1024, i), [], 'public'))
+    const content = await p.app.cas.put(utf8(input), leaves, 'public')
+    await p.app.submit({ updates: [{ topic: 'a', command: 'add', input }], content: [content] })
+    return content
+  }
+  return { ...p, ben, bindNew, changes, writeLarge }
+}
+
+it('a write taken back while the content goes out is not sent with the rest', async () => {
+  let onItsWay = async (): Promise<void> => undefined
+  const p = await hosted(api => ({ submitTogether: async (...given) => { await onItsWay(); return api.submitTogether(...given) } }))
+  await p.bindNew('c')
+  await p.app.write('a', 'add', 'gone'); await p.writeLarge('kept')
+  const gone = await written(p.app, 'a', 'gone'), kept = await written(p.app, 'a', 'kept'), { session } = p.app
+  const publish = session.publishContent.bind(session), back: boolean[] = []
+  vi.spyOn(session, 'publishContent').mockImplementation(async roots => { if (back.length === 0) back.push(await session.takeBack(gone)); return publish(roots) })
+  // Once the request is on its way somebody may have it
+  onItsWay = async () => { back.push(await session.takeBack(kept)) }
+  session.setOnline(true)
+  await session.publishTogether()
+  p.app.setOnline(true)
+  await p.app.sync()
+  expect([back[0], back.slice(1).every(one => !one), session.pendingCount]).toEqual([true, true, 0])
+  await expect.poll(() => p.reads(p.ben), SOON).toEqual([['one', 'kept'], ['secret']])
+}, 60_000)
+
+it('a write taken back while an earlier domain goes out is not sent after it', async () => {
+  let meanwhile = async (): Promise<void> => undefined
+  const p = await hosted(api => ({ submitEntries: async (...given) => { await meanwhile(); return api.submitEntries(...given) } }))
+  await p.app.write('a', 'add', 'two'); await p.app.write('b', 'add', 'gone')
+  const two = await written(p.app, 'a', 'two'), gone = await written(p.app, 'b', 'gone'), { session } = p.app, back: boolean[] = []
+  meanwhile = async () => { meanwhile = async () => undefined; back.push(await session.takeBack(gone), await session.takeBack(two)) }
+  session.setOnline(true)
+  await session.publishPending()
+  expect([back, session.pendingCount]).toEqual([[true, false], 0])
+  await expect.poll(() => p.reads(p.ben), SOON).toEqual([['one', 'two'], ['secret']])
+}, 60_000)
+
+it.each([
+  ['refused', new Error('CONTENT_UNAUTHORIZED: not this one')],
+  ['not answered', new TypeError('fetch failed')],
+])('content whose upload is %s does not keep the rest from going', async (how, failure) => {
+  const p = await hosted(), cat = createLogIdentity(), { session } = p.app
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.write('b', 'add', 'more')
+  const content = await p.writeLarge('named')
+  const publish = session.publishContent.bind(session)
+  const upload = vi.spyOn(session, 'publishContent').mockImplementation(async roots => { if (roots.includes(content)) throw failure; return publish(roots) })
+  session.setOnline(true)
+  p.app.setOnline(true)
+  if (how === 'refused') {
+    expect(await session.publishTogether()).toBe(0)
+    await p.app.sync()
+    await expect.poll(() => p.reads(p.ben), SOON).toEqual([['one', 'named'], ['secret', 'more']])
+    expect(p.app.members().map(member => member.principalHex)).toContain(cat.id)
+  } else {
+    // It may be there the next time: nothing goes before that
+    await expect(session.publishTogether()).rejects.toThrow('fetch failed')
+    upload.mockRestore()
+    await expect.poll(async () => { await p.app.sync(); return session.pendingCount }, SOON).toBe(0)
+    await expect.poll(() => p.reads(p.ben), SOON).toEqual([['one', 'named'], ['secret', 'more']])
+  }
+}, 60_000)
+
+/** What the host does with what is handed in: takes it and loses the answer, says no, or takes it as it is. */
+function handing(lost: Error = new TypeError('fetch failed')) {
+  const host = { does: 'takes' as 'takes' | 'loses the answer' | 'refuses' }
+  const over = (api: LogServiceApi): Partial<LogServiceApi> => ({
+    submitTogether: async (...given) => {
+      if (host.does === 'refuses') throw new Error('FORBIDDEN: not all of it at once')
+      const out = await api.submitTogether(...given)
+      if (host.does === 'loses the answer') throw lost
+      return out
+    },
+    submitEntries: async (logId, params) => {
+      if (host.does === 'refuses') return params.items.map(() => ({ ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: '', bucket: 0n }))
+      const out = await api.submitEntries(logId, params)
+      if (host.does === 'loses the answer') throw lost
+      return out
+    },
+  })
+  return { host, over }
+}
+
+it.each([
+  ['with a write, in one request', true, new TypeError('fetch failed')],
+  ['with a write, in a request that timed out', true, new Error('LOG_SERVICE_TIMEOUT: submitTogether was silent for over 60000 ms')],
+  ['by itself', false, new TypeError('fetch failed')],
+])('a change that went %s is taken back only where the host refused it', async (_, joint, failure) => {
+  const { host, over } = handing(failure), p = await hosted(over), cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  if (joint) await p.app.write('a', 'add', 'two')
+  const [refused] = p.changes()
+  host.does = 'refuses'
+  session.setOnline(true)
+  await (joint ? session.publishTogether() : session.publishPending())
+  expect(await session.takeBackChange(refused!)).toBe(true)
+  session.setOnline(false)
+  await p.app.admitMember({ principalHex: dee.id, role: 'writer' })
+  if (joint) await p.app.write('a', 'add', 'three')
+  const [lost] = p.changes()
+  host.does = 'loses the answer'
+  session.setOnline(true)
+  await expect(joint ? session.publishTogether() : session.publishPending()).rejects.toThrow(failure.message)
+  expect(await session.takeBackChange(lost!)).toBe(false)
+  await p.app.close()
+  host.does = 'takes'
+  const again = await p.open(p.ann, p.store)
+  expect(await again.session.takeBackChange(lost!)).toBe(false)
+  await expect.poll(async () => { await again.sync(); return again.session.pendingCount }, SOON).toBe(0)
+  expect(again.members().map(member => member.principalHex)).toContain(dee.id)
+  expect(again.members().map(member => member.principalHex)).not.toContain(cat.id)
+}, 60_000)
+
+it('a change made while the host is known not to answer can still be taken back', async () => {
+  let away = false
+  const fail = async <T>(call: () => Promise<T>): Promise<T> => { if (away) throw new TypeError('fetch failed'); return call() }
+  const p = await hosted(api => ({ submitTogether: (...given) => fail(() => api.submitTogether(...given)), submitEntries: (...given) => fail(() => api.submitEntries(...given)), pullAfter: (...given) => fail(() => api.pullAfter(...given)) }))
+  const cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
+  away = true
+  p.app.setOnline(true)
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  const [first] = p.changes()
+  await p.app.admitMember({ principalHex: dee.id, role: 'writer' })
+  const [, second] = p.changes()
+  // Nor do they go together while it doesn't
+  await p.app.write('a', 'add', 'two')
+  const two = await written(p.app, 'a', 'two')
+  await expect(session.publishTogether()).rejects.toThrow('fetch failed')
+  // The first was on its way when nobody knew
+  expect([await session.takeBack(two), await session.takeBackChange(second!), await session.takeBackChange(first!)]).toEqual([true, true, false])
+}, 60_000)
+
+it('a change taken back while an earlier one goes out is not sent after it', async () => {
+  let meanwhile = async (): Promise<void> => undefined
+  const p = await hosted(api => ({
+    submitTogether: async () => { throw new Error('FORBIDDEN: not all of it at once') },
+    submitEntries: async (...given) => { await meanwhile(); return api.submitEntries(...given) },
+  })), cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.admitMember({ principalHex: dee.id, role: 'writer' })
+  const [, second] = p.changes(), back: boolean[] = []
+  meanwhile = async () => { meanwhile = async () => undefined; back.push(await session.takeBackChange(second!)) }
+  session.setOnline(true)
+  expect((await session.publishPending()).rejected).toEqual([])
+  p.app.setOnline(true)
+  await p.app.sync()
+  expect([back, session.pendingCount]).toEqual([[true], 0])
+  expect(p.app.members().map(member => member.principalHex)).toContain(cat.id)
+  expect(p.app.members().map(member => member.principalHex)).not.toContain(dee.id)
+}, 60_000)
+
+it.each(['takes', 'refuses'])('a time asked to be closed while a write waits is asked for once the host has it: it %s the joint request', async does => {
+  let taken = false
+  const asked: { domain: string; after: boolean }[] = []
+  const p = await hosted(api => ({
+    submitTogether: async (...given) => { if (does === 'refuses') throw new Error('FORBIDDEN: not all of it at once'); const out = await api.submitTogether(...given); taken = true; return out },
+    submitEntries: async (...given) => { const out = await api.submitEntries(...given); if (given[1].domain === '/') taken = true; return out },
+    askClosing: async (logId, request) => { asked.push({ domain: request.body.domain, after: taken }); return api.askClosing(logId, request) },
+  })), { session } = p.app
+  await p.bindNew('c')
+  await p.app.write('a', 'add', 'two')
+  const two = await written(p.app, 'a', 'two')
+  session.askClosing('a', two)
+  expect(asked).toEqual([])
+  session.setOnline(true)
+  await session.publishTogether()
+  // Not before the write is there: a time closed without it would shut it out
+  expect(asked.length).toBe(does === 'takes' ? 1 : 0)
+  await session.publishPending()
+  expect(asked).toEqual([{ domain: session.domainOf('a'), after: true }])
+}, 60_000)
+
+it.each([
+  ['refuses', new Error('CONTENT_UNAUTHORIZED: not from this device')],
+  ['does not answer', new TypeError('fetch failed')],
+  ['is too busy for', Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429 })],
+  ['is not heard about from a proxy, which answers for', Object.assign(new Error('CONTENT_UNAUTHORIZED: upstream'), { status: 502 })],
+])('a change whose content the host %s does not hold back what a later sync could give', async (how, failure) => {
+  let failing = false
+  const fail = async <T>(call: () => Promise<T>): Promise<T> => { if (failing) throw failure; return call() }
+  // Not all of it in one request, so that the change goes by itself
+  const p = await hosted(api => ({
+    submitTogether: async () => { throw new Error('FORBIDDEN: not all of it at once') },
+    putContent: (...given) => fail(() => api.putContent(...given)),
+  })), cat = createLogIdentity(), { session } = p.app
+  const bens = await p.open(p.ben)
+  await bens.sync()
+  await bens.write('a', 'add', 'bens')
+  await bens.sync()
+  await p.bindNew('c')
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.write('a', 'add', 'two')
+  const [bind] = p.changes()
+  failing = true
+  session.setOnline(true)
+  p.app.setOnline(true)
+  if (how === 'refuses') {
+    expect((await session.publishPending()).rejected).toMatchObject([{ factId: bind, code: 'CONTENT_UNAUTHORIZED' }])
+    await p.app.sync()
+    expect([p.changes(), p.app.topic('a')]).toEqual([[bind], expect.arrayContaining(['one', 'bens', 'two'])])
+    await expect.poll(async () => { await bens.sync(); return [bens.topic('a'), bens.members().some(member => member.principalHex === cat.id)] }, SOON)
+      .toEqual([expect.arrayContaining(['one', 'bens', 'two']), true])
+  } else {
+    await expect(session.publishPending()).rejects.toThrow(failure.message)
+    expect(p.changes()).toHaveLength(2)
+  }
+  failing = false
+  await expect.poll(async () => { await p.app.sync(); return session.pendingCount }, SOON).toBe(0)
+  expect(session.authority!.latest().registers.bindings.has('c')).toBe(true)
+}, 60_000)
+
+/** The error a client has for an answer of `status` with `body` as JSON, as something in front of a service gives it. */
+async function answered(status: number, body: unknown): Promise<Error> {
+  const client = connectLogService('https://proxy.test/log', { signals: false, fetch: async () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }) })
+  return client.holdsContent('a'.repeat(64), []).then(() => { throw new Error('answered') }, (err: Error) => err)
+}
+
+it.each([
+  [502, { error: 'upstream timed out' }, 'the service may have'],
+  [504, { error: { code: 'GATEWAY_TIMEOUT', message: 'the origin did not answer' } }, 'the service may have'],
+  [503, {}, 'the service may have'],
+  [408, { error: 'the request took too long' }, 'the service may have'],
+  [400, { error: 'FORBIDDEN: not all of it at once' }, 'nobody has'],
+])('a joint request answered %i %o leaves a change that %s', async (status, body, who) => {
+  const failure = await answered(status, body), refused = who === 'nobody has'
+  const p = await hosted(api => ({ submitTogether: async (...given) => { if (!refused) await api.submitTogether(...given); throw failure } })), cat = createLogIdentity(), { session } = p.app
+  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.write('a', 'add', 'two')
+  const [change] = p.changes()
+  session.setOnline(true)
+  if (refused) expect(await session.publishTogether()).toBe(0)
+  else await expect(session.publishTogether()).rejects.toThrow(failure.message)
+  expect(await session.takeBackChange(change!)).toBe(refused)
 }, 60_000)

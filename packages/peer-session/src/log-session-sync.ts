@@ -162,8 +162,10 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           await session.sealForNow(batch)
           // Without a key it goes nowhere yet, and can still be moved
           const sendable = batch.filter(item => item.row.entry !== undefined)
-          const moved = await session.handOut(domain, sendable.map(item => item.factId)), chunk = sendable.filter(item => !moved.has(item.factId))
-          for (const item of batch) if (item.row.entry === undefined) rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${domainLabel(spec)}, or no pseudonym in it` })
+          const moved = await session.handOut(domain, sendable.map(item => item.factId))
+          // Taken back while the batches before it went out, or just now: it isn't queued any more
+          const chunk = sendable.filter(item => !moved.has(item.factId) && session.pendingOutbox.includes(item))
+          for (const item of batch) if (item.row.entry === undefined && session.pendingOutbox.includes(item)) rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${domainLabel(spec)}, or no pseudonym in it` })
           if (chunk.length === 0) { if (agedMeanwhile) break; continue }
           const said = chunk.map(item => item.entry), submitItems = given(session, chunk)
           const prepared = await session.prepareInlineDeclaredContent(domain, said)

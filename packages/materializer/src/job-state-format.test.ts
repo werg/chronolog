@@ -5,8 +5,9 @@
  *   terminal state, and dynamically linked libraries).
  * - Verifies that every unsupported or unknown checkpoint field is refused by exact field name.
  */
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { promisify } from 'node:util'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
@@ -19,6 +20,8 @@ import { encodeLinkRow } from './wasm-continuation-prototype.js'
 import { putWasmContinuationProgram, type StoredMerkleCheckpoint } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
+/** For what takes long: whoever waits for a child without giving way for a minute can't answer the test runner, which then calls the whole run failed. */
+const execFileAsync = promisify(execFile)
 const LOOP_WITH_RNG_WAT = `(module
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "random_get" (func $rng (param i32 i32) (result i32)))
@@ -341,7 +344,7 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
   // The release's Windows runners have no Rust; the Linux ones compare the two
   it.skipIf(process.platform === 'win32')('produces byte-for-byte identical HostProcessState and tmpRoot across TS executeWasiProcV3 and Rust reference::run_slices', async () => {
     // Always run incremental `cargo build` so the test never runs against a stale binary. The build is most of the time limit.
-    execFileSync('cargo', ['build', '--quiet', '--manifest-path', 'proofs/system/Cargo.toml', '-p', 'chronolog-wasi-proof-core', '--features', 'reference', '--example', 'slice_state_dump'], {
+    await execFileAsync('cargo', ['build', '--quiet', '--manifest-path', 'proofs/system/Cargo.toml', '-p', 'chronolog-wasi-proof-core', '--features', 'reference', '--example', 'slice_state_dump'], {
       cwd: new URL('../../..', import.meta.url).pathname,
     })
     const dumpBin = new URL('../../../proofs/system/target/debug/examples/slice_state_dump', import.meta.url).pathname
@@ -432,7 +435,7 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
 
   // The release's Windows runners have no Rust; the Linux ones compare the two
   it.skipIf(process.platform === 'win32')('produces byte-for-byte identical HostProcessState across TS and Rust with mmap, signals, chmod, symlink, unlink, umask, and dynamic libraries', async () => {
-    execFileSync('cargo', ['build', '--quiet', '--manifest-path', 'proofs/system/Cargo.toml', '-p', 'chronolog-wasi-proof-core', '--features', 'reference', '--example', 'slice_state_dump'], {
+    await execFileAsync('cargo', ['build', '--quiet', '--manifest-path', 'proofs/system/Cargo.toml', '-p', 'chronolog-wasi-proof-core', '--features', 'reference', '--example', 'slice_state_dump'], {
       cwd: new URL('../../..', import.meta.url).pathname,
     })
     const dumpBin = new URL('../../../proofs/system/target/debug/examples/slice_state_dump', import.meta.url).pathname

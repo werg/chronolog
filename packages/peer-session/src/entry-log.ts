@@ -265,6 +265,8 @@ export interface MadeHere {
   readonly boxes?: readonly GroupLockbox[]
   /** Somebody was given it: its date can't move any more. */
   readonly given?: true
+  /** It went to a service that hasn't refused it, also where the answer was lost: it may have it. */
+  readonly sending?: true
   /** Its date was asked for: it isn't written again with another one. */
   readonly dated?: true
   /** It has no effect and isn't written again. Its person hasn't heard so yet. */

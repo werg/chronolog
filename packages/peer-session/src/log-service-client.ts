@@ -59,12 +59,14 @@ const CONNECT_LOG_SERVICE_OPTIONS = optionKeys<ConnectLogServiceOptions>()(['fet
 /**
  * What a service's `error` says. The log service answers a string (`CODE: words`); a host in front of
  * it may answer `{ code, message }` (a page it disabled, say), whose `code` stays readable on the error.
+ * The answer's HTTP `status` stays on it too: it tells what the service refused from what was answered for it (`isRefusal`).
  */
 function serviceError(error: unknown, status?: number): Error {
-  if (typeof error === 'string') return new Error(error)
+  const answered = status === undefined ? {} : { status }
+  if (typeof error === 'string') return Object.assign(new Error(error), answered)
   const { code, message } = (error ?? {}) as { readonly code?: unknown; readonly message?: unknown }
   const words = [...new Set([code, message].filter((part): part is string => typeof part === 'string' && part !== ''))].join(': ')
-  return Object.assign(new Error(words || `LOG_SERVICE_ERROR: ${status ?? 'unreadable answer'}`), typeof code === 'string' ? { code } : {})
+  return Object.assign(new Error(words || `LOG_SERVICE_ERROR: ${status ?? 'unreadable answer'}`), typeof code === 'string' ? { code } : {}, answered)
 }
 
 /** What an answer says. A host in front of the service may answer JSON (a page it disabled, say); anything else never came from it. */

@@ -11,7 +11,7 @@ import type { LogServiceApi } from './log-service-runtime.js'
 import { sealForNow, unpublishedDeclaredRoots, type LogSessionAuthoringAccess } from './log-session-authoring.js'
 import type { DomainLogGenesis, GivenEntry, JointEntry, PendingOutboxItem, PutContentRequest, StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
-import { errorMessage, LOG_BATCH_BYTES, lockboxChunks, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
+import { isRefusal, LOG_BATCH_BYTES, lockboxChunks, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 
 export interface LogSessionTogetherAccess {
   readonly session: Pick<LogSession, 'closed' | 'noteSent'>
@@ -34,6 +34,8 @@ export interface LogSessionTogetherAccess {
   inline(cas: ContentToSend, roots: readonly string[]): Promise<{ readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }>
   /** Mark writes as going out. Answers which of them another tab has written again. */
   handOut(domain: string, ids: readonly string[]): Promise<ReadonlySet<string>>
+  /** Mark changes as going out. Answers what to call where they are refused, or null where one of them was taken back. */
+  sending(rows: readonly KeptEntry[]): Promise<(() => void) | null>
   withoutKnown(entry: JointEntry): JointEntry
   ask<T>(call: () => Promise<T>): Promise<T>
   /** A host has the log. */
@@ -56,8 +58,6 @@ export interface JointRequests {
   writes: number
   /** Content that goes with the next one (`publishTogether`). */
   readonly along: Set<string>
-  /** The changes in the one that is on its way: whoever takes one back is told that somebody may have it. */
-  readonly out: Set<string>
 }
 
 interface Waiting {
@@ -68,9 +68,6 @@ interface Waiting {
   readonly entries: readonly JointEntry[]
   readonly content: { readonly request: PutContentRequest; readonly hashes: readonly string[] } | null
 }
-
-/** Whether the service said no, rather than not being there or having too much to do now. */
-const isAnswer = (err: unknown): boolean => (err as { status?: unknown } | null)?.status !== 429 && !(err instanceof TypeError) && !errorMessage(err).startsWith('LOG_SERVICE_UNREACHABLE')
 
 /** What waits here, as one request takes it. Null: some of it has to go by itself, or it is too much for one. */
 async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting | null> {
@@ -95,19 +92,23 @@ async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting |
   let content: Waiting['content'] = null
   if (roots.size > 0) {
     if (cas === undefined) return null
-    const inline = await session.inline(cas, [...roots])
-    if (inline.kind === 'inline') content = inline
-    else if (session.begins !== null) return null
-    else await authoring.publishContent([...roots])
+    try {
+      const inline = await session.inline(cas, [...roots])
+      if (inline.kind === 'inline') content = inline
+      else if (session.begins !== null) return null
+      else await authoring.publishContent([...roots])
+    } catch (err) {
+      // What is refused for good stops only the entry that names it, once each goes by itself
+      if (!isRefusal(err)) throw err
+      return null
+    }
   }
   // Written again by a sibling tab meanwhile
   for (const [domain, some] of byDomain) if ((await session.handOut(domain, some.map(item => item.factId))).size > 0) return null
-  // Others were made or taken back meanwhile
-  const left = session.changes()
-  return left.length === changes.length && left.every(({ id }, i) => id === changes[i]!.id) ? { changes, items: sent, entries, content } : null
+  // Others were made or taken back meanwhile, or one of the writes was taken back
+  const left = session.changes(), queued = new Set(authoring.pendingOutbox)
+  return left.length === changes.length && left.every(({ id }, i) => id === changes[i]!.id) && items.every(item => queued.has(item)) ? { changes, items: sent, entries, content } : null
 }
-
-const refused = (): void => { perfCount('session.together.refused') }
 
 /** Give the host what waits here. It takes all of it or nothing. */
 export async function giveTogether(session: LogSessionTogetherAccess): Promise<void> {
@@ -116,8 +117,9 @@ export async function giveTogether(session: LogSessionTogetherAccess): Promise<v
   const waiting = await waitingHere(session), sentMs = authoring.now()
   if (waiting === null || waiting.entries.length === 0 || session.session.closed) return
   const content = waiting.content === null ? {} : { content: waiting.content.request }
-  const { out } = session.requests
-  for (const { id } of waiting.changes) out.add(id)
+  const unsend = await session.sending(waiting.changes)
+  if (unsend === null) return
+  const refused = (): void => { unsend(); perfCount('session.together.refused') }
   let accepted = false
   try {
     const taken = await session.ask<{ readonly ok?: boolean }>(async () => begins === null
@@ -126,7 +128,7 @@ export async function giveTogether(session: LogSessionTogetherAccess): Promise<v
     if (taken.ok !== true) return refused()
     accepted = true
     await took(session, waiting, sentMs)
-  } catch (err) { if (accepted || session.session.closed || !isAnswer(err)) throw err; refused() } finally { out.clear() }
+  } catch (err) { if (accepted || session.session.closed || !isRefusal(err)) throw err; refused() }
 }
 
 /** The host has all of it. */
