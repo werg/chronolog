@@ -189,6 +189,8 @@ const CAS_GET_MANY_CHUNK = 128
 export const CAS_NODES_AT_ONCE = CAS_READS_AT_ONCE * CAS_GET_MANY_CHUNK
 /** Most bytes of nodes from elsewhere that are read from memory while the store takes them in (`putManyVerified` with `soon`): from there on whoever brings more waits. */
 export const CAS_ARRIVED_BYTES = 32 * 1024 * 1024
+/** Past this much of what this device made and hasn't stored yet, whoever writes more waits for the store (`put` with `soon`). */
+export const CAS_LOOSE_BYTES = 128 * 1024 * 1024
 
 /** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. `own`: as `hashAgainstExpected`'s. */
 async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[], own = false, offload?: CasOffload): Promise<void> {
@@ -579,6 +581,8 @@ export class ContentAddressedStore {
   /** Those of them that came from elsewhere, a node before what it names (`putManyVerified` with `soon`), and their bytes. */
   readonly #arrived = new Set<string>()
   #arrivedBytes = 0
+  /** Of all that waits in `#loose` to be stored. */
+  #looseBytes = 0
   /** Ends when those written now are stored. */
   #looseRound: Promise<void> = Promise.resolve()
   #looseWrite: Promise<void> | null = null
@@ -1470,7 +1474,11 @@ export class ContentAddressedStore {
     for (const hashes of this.#writeRecords) hashes.add(hash)
     let adopted = false
     for (const batch of this.#batches.values()) if (!batch.flushing) { put(batch.items); adopted = true }
-    if (!adopted) { put(this.#loose); this.#persistLoose() }
+    if (!adopted) {
+      if (!this.#loose.has(hash)) this.#looseBytes += encoded.byteLength
+      put(this.#loose)
+      this.#persistLoose()
+    }
   }
 
   /**
@@ -1493,8 +1501,9 @@ export class ContentAddressedStore {
     if (this.#scope !== null && partition === 'private' && !this.retention.supported) throw new Error('CAS_SCOPE_REQUIRES_ATOMIC_STORE')
     for (const items of [this.#staged, this.#loose]) {
       const existing = items.get(hash)
-      if (existing === undefined) items.set(hash, { encoded, node, partitions: new Set([partition]), ...(body === undefined ? {} : { body }) })
-      else existing.partitions.add(partition)
+      if (existing !== undefined) { existing.partitions.add(partition); continue }
+      items.set(hash, { encoded, node, partitions: new Set([partition]), ...(body === undefined ? {} : { body }) })
+      if (items === this.#loose) this.#looseBytes += encoded.byteLength
     }
     for (const hashes of this.#writeRecords) hashes.add(hash)
     if (partition === 'public' && node.links.length > 0) this.#lookWhole(hash, node)
@@ -1564,6 +1573,7 @@ export class ContentAddressedStore {
         for (const [hash, item] of taken) {
           if (this.#loose.get(hash) === item) {
             this.#loose.delete(hash)
+            this.#looseBytes -= item.encoded.byteLength
             if (this.#arrived.delete(hash)) this.#arrivedBytes -= item.encoded.byteLength
           }
           for (const partition of item.partitions) this.#touchCache(hash, item.encoded, partition, true)
@@ -1610,8 +1620,10 @@ export class ContentAddressedStore {
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const { hash, node, encoded } = freshCasNode(bytes, links)
     if (options.soon === true && publication === undefined) {
-      this.#stageLoose(hash, node, encoded, partition)
+      this.#stageLoose(hash, node, encoded, partition, options.brief === true ? encoded : undefined)
       this.#persistLoose()
+      // A store that falls far behind slows down who writes, or memory would hold all that it hasn't taken
+      while (this.#looseBytes > CAS_LOOSE_BYTES && this.#looseWrite !== null) await Promise.race([this.#looseWrite, this.#looseRound])
       return hash
     }
     if (this.#loose.size > 0) await this.#linksStored([{ hash, node }])

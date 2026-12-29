@@ -1986,7 +1986,7 @@ async function writeProcTmp(cas: ContentAddressedStore, tmp: ProcTmp, partition:
     if ((error as { code?: string }).code === 'SCHEMA_INVALID') return null
     throw error
   }
-  return casRef(await cas.put(bytes, [...links], partition))
+  return casRef(await asMade(cas).put(bytes, [...links], partition))
 }
 /** The root directory, the one path outside the drive and the packages. */
 const ROOT_DIR: VfsEntry = { kind: 'dir', path: '/', ino: 1 }
@@ -2220,7 +2220,7 @@ async function fitStepOutput(
     return true
   }
   const recorded = async (value: WasiProcV3QuantumOutput, blobs: readonly StagedContent[]): Promise<JsonValue> => {
-    for (const blob of blobs) await putStagedContent(cas, blob, partition)
+    for (const blob of blobs) await putStagedContent(asMade(cas), blob, partition)
     return whole(value)
   }
   if (fits(output)) return recorded(output, staged?.blobs ?? [])
@@ -5487,6 +5487,13 @@ const STEPS_REMEMBERED = 16
 const openingNodes = new Map<string, Set<string>>()
 const OPENING_NODES = 4096
 
+/**
+ * For what a step made: it is read here at once and stored right after, so neither the step nor whoever is shown what it
+ * did waits for this device's store. What names it to anybody else does (`assertStored`).
+ */
+const asMade = (cas: ContentAddressedStore): Pick<ContentAddressedStore, 'put'> =>
+  ({ put: (bytes, links, partition, options) => cas.put(bytes, links, partition, { ...options, soon: true }) })
+
 /** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
 interface QuantumAttempts {
   lazyRestarts: number
@@ -6227,7 +6234,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     const first = Math.min(...threads.keys(), current === 0 ? Infinity : current), { row } = first === current ? res : { row: turnedTo(res.row, threads.get(first)!) }
     if (!(res.row[12] instanceof Uint8Array)) return { row, linkHash: undefined }
     const libraries = await Promise.all((res.libraries ?? []).map(side => putWasmContinuationProgram(cas, side, partition)))
-    return { row, linkHash: await cas.put(encodeCanonicalCbor([res.row[12], libraries]), libraries.map(parseCasRef), partition) }
+    return { row, linkHash: await asMade(cas).put(encodeCanonicalCbor([res.row[12], libraries]), libraries.map(parseCasRef), partition) }
   }
   // A step counts as one, however many turns it has
   const imageOf = (row: readonly CborValue[], linkHash: string | undefined, memoryRoot: string, stackRoot: string): KeptImage => ({
@@ -6241,11 +6248,11 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     const { row, linkHash } = await stopped(), memory = await saveMemory()
     const all = new Map([...threads, ...(current === 0 ? [] : [[current, stoppedAt((res as Extract<TurnResult, { status: 'suspended' }>).row)] as const])]), others: NonNullable<StoredImage['threads']>[number][] = [], stacks: string[] = []
     for (const tid of [...all.keys()].sort((a, b) => a - b).slice(1)) {
-      const thread = all.get(tid)!, { hash } = await putBlobDag(cas, thread.frames, partition)
+      const thread = all.get(tid)!, { hash } = await putBlobDag(asMade(cas), thread.frames, partition)
       others.push({ tid, argsBase64: bytesToBase64(thread.args), stackRoot: casRef(hash), globalsBase64: bytesToBase64(thread.globals) })
       stacks.push(hash)
     }
-    const { hash: stackHash } = await putBlobDag(cas, row[10] as Uint8Array, partition)
+    const { hash: stackHash } = await putBlobDag(asMade(cas), row[10] as Uint8Array, partition)
     return { ...memory, image: { ...imageOf(row, linkHash, memory.memoryRoot, casRef(stackHash)), ...(others.length > 0 ? { threads: others } : {}) }, links: [...new Set([parseCasRef(memory.memoryRoot), stackHash, ...stacks, ...(linkHash !== undefined ? [linkHash] : [])])] }
   }
   /** Put in by `fill`. */
@@ -6819,7 +6826,7 @@ async function runStep(
   }
   const putProcess = async (stored: StoredAbout, image: KeptImage, links: readonly string[], linked: boolean): Promise<string> => {
     const node: StoredProcess = { ...stored, ...storeImage(image) }
-    return casRef(await cas.put(utf8(canonicalJson(node as unknown as JsonValue)), [...links, ...(linked ? [parseCasRef(stored.program)] : [])], partition))
+    return casRef(await asMade(cas).put(utf8(canonicalJson(node as unknown as JsonValue)), [...links, ...(linked ? [parseCasRef(stored.program)] : [])], partition))
   }
   /** Save a process that waits. `keep`: its instance stays on this device for its next turn. */
   const store = async (proc: StepProcess): Promise<number> => {
@@ -6850,7 +6857,7 @@ async function runStep(
       byteLength: saved!.memoryBytes,
       unchanged: (offset, page) => { const index = offset / CHECKPOINT_PAGE_SIZE; return (touched !== undefined && touched[index] !== 1) || against.matches(index, page) },
     }, memory, partition)
-    const { hash: stackHash } = await putBlobDag(cas, frames, partition)
+    const { hash: stackHash } = await putBlobDag(asMade(cas), frames, partition)
     const ref = await putProcess(stored, { ...image, memoryRoot, stackRoot: casRef(stackHash) },
       [...new Set([parseCasRef(memoryRoot), stackHash, ...(image.linkRoot === undefined ? [] : [parseCasRef(image.linkRoot)])])], linked)
     nodes.set(pid, { ref, used })
@@ -7025,7 +7032,7 @@ async function runStep(
       if (image === undefined || !CAS_REF_RE.test(image.memoryRoot)) return { output: { rejected: 'wasi:another_writer' }, reads }
       const parts = [image.memoryRoot, image.stackRoot, ...(image.linkRoot === undefined ? [] : [image.linkRoot]), ...(image.threads ?? []).map(t => t.stackRoot)]
       const node: StoredProcess = { format: WASM_PROCESS_FORMAT, program: programRef, args: [], env: {}, ...storeImage(image) }
-      nodes.set(1, { ref: casRef(await cas.put(utf8(canonicalJson(node as unknown as JsonValue)), [...new Set(parts.map(parseCasRef))], partition)), used: at!.used.toString() })
+      nodes.set(1, { ref: casRef(await asMade(cas).put(utf8(canonicalJson(node as unknown as JsonValue)), [...new Set(parts.map(parseCasRef))], partition)), used: at!.used.toString() })
     }
     // What a signal that has come has ended
     reap()
@@ -7104,7 +7111,7 @@ async function runStep(
     if (snapshot.processes !== undefined) refuse('processes')
     assertStorable(snapshot.state)
     // Its next step reads there what it has written to open files
-    for (const blob of content.blobs) await putStagedContent(cas, blob, partition)
+    for (const blob of content.blobs) await putStagedContent(asMade(cas), blob, partition)
     const image = proc!.imageOf(res.row, undefined, '', '')
     slot.stopped({
       at: {
@@ -7209,14 +7216,14 @@ async function runStep(
       content!.blobs.length === 0 && [...content!.links].every(link => saved.links.has(link))
     const next = canNoteQuantum ? buildNote(true) : canNoteSmallWait ? buildNote(false) : undefined
     if (next !== undefined && effectRefs !== undefined && staged !== undefined) {
-      for (const blob of staged.blobs) await putStagedContent(cas, blob, partition)
+      for (const blob of staged.blobs) await putStagedContent(asMade(cas), blob, partition)
     }
-    const noteHash = next === undefined ? undefined : await cas.put(replayBytes(next), replayLinks(next), partition, { brief: true })
+    const noteHash = next === undefined ? undefined : await asMade(cas).put(replayBytes(next), replayLinks(next), partition, { brief: true })
     if (options.expect !== undefined && (noteHash === undefined || casRef(noteHash) !== options.expect)) return invalid()
     const canParkNoted = options.memory !== 'eager' && proc.resident && (proc.lazy || proc.savedImage === undefined) && proc.result?.status === 'suspended' && proc.result.parkWarmInstance !== undefined && proc.bytes <= warmContinuationLimit()
     if (noteHash !== undefined && (options.expect === undefined || (options.skipSave === true && canParkNoted))) {
       checkpointRoot = casRef(noteHash)
-      if (content !== undefined) for (const blob of content.blobs) await putStagedContent(cas, blob, partition)
+      if (content !== undefined) for (const blob of content.blobs) await putStagedContent(asMade(cas), blob, partition)
       const touched = proc.touchedNow(), savedImg = proc.savedImage, absent = proc.result!.absent, backingBytes = proc.backingImage?.memoryBytes
       assertStorable(snapshot!.state)
       const backingRoot = proc.backingImage?.memoryRoot ?? ''
@@ -7266,9 +7273,9 @@ async function runStep(
       [...live.values()].every(proc => proc.resident && proc.result?.status === 'suspended')
     const next = noting ? buildNote(true) : undefined
     if (next !== undefined && effectRefs !== undefined && staged !== undefined) {
-      for (const blob of staged.blobs) await putStagedContent(cas, blob, partition)
+      for (const blob of staged.blobs) await putStagedContent(asMade(cas), blob, partition)
     }
-    const noteHash = next === undefined ? undefined : await cas.put(replayBytes(next), replayLinks(next), partition, { brief: true })
+    const noteHash = next === undefined ? undefined : await asMade(cas).put(replayBytes(next), replayLinks(next), partition, { brief: true })
     if (options.expect !== undefined && (noteHash === undefined || casRef(noteHash) !== options.expect)) return invalid()
     // Of the image they are compared with a second copy is kept only where all fit twice
     const twice = 2 * sinceBytes <= REPLAY_MAX_MEMORY_BYTES
@@ -7277,7 +7284,7 @@ async function runStep(
     // Making steps again, the step is saved where its instances would not all be kept: making the next one would not find them
     if (noteHash !== undefined && (options.expect === undefined || (options.skipSave === true && (twice ? 2 : 1) * sinceBytes <= warmContinuationLimit() && [...live.values()].every(keepable)))) {
       checkpointRoot = casRef(noteHash)
-      for (const blob of content!.blobs) await putStagedContent(cas, blob, partition)
+      for (const blob of content!.blobs) await putStagedContent(asMade(cas), blob, partition)
       assertStorable(snapshot.state)
       const key = `${partition}:${checkpointRoot}`, after = new Map(unsaved), parks: (() => void)[] = []
       const keep: KeptJob = {
@@ -7328,7 +7335,7 @@ async function runStep(
         if (of === undefined) savedAgain.set(cas, of = new Map<string, ReadonlyMap<number, UnsavedProcess>>())
         of.set(`${partition}:${options.expect}`, counted)
       }
-      const put = async (bytes: Uint8Array): Promise<string> => casRef(await cas.put(bytes, [], partition))
+      const put = async (bytes: Uint8Array): Promise<string> => casRef(await asMade(cas).put(bytes, [], partition))
       const pipeData = await Promise.all(pipes.map(async ({ bytes = NOTHING, parts, ...pipe }): Promise<StoredPipe> => parts !== undefined
         ? { ...pipe, parts: await Promise.all(parts.map(async part => part instanceof BlobBytes ? { blob: part.ref, of: part.of, from: part.from, size: part.byteLength } : await put(part as Uint8Array))) }
         : bytes.byteLength === 0 ? pipe : { ...pipe, data: await put(bytes) }))
@@ -7412,19 +7419,19 @@ export async function putLiveCheckpoint(
 ): Promise<{ readonly ref: string; readonly memoryRoot: string }> {
   const { rootRef: memoryRoot } = await writeDirtyMerkleMemory(cas, before?.root ?? null,
     before === null ? null : { byteLength: before.bytes, unchanged: offset => before.unchanged(offset / CHECKPOINT_PAGE_SIZE) }, memory, partition)
-  const { hash } = await putBlobDag(cas, at.frames, partition), image = { ...at.image, memoryRoot, stackRoot: casRef(hash) }
+  const { hash } = await putBlobDag(asMade(cas), at.frames, partition), image = { ...at.image, memoryRoot, stackRoot: casRef(hash) }
   return { ref: (await putPlainCheckpoint(cas, partition, { ...at, image, links: [...new Set([parseCasRef(memoryRoot), hash])] }, contentLinks, [])).ref, memoryRoot }
 }
 
 export async function putCheckpoint(cas: ContentAddressedStore, partition: CasPartition, header: StoredMerkleCheckpoint, links: string[], blobs: readonly StagedContent[]): Promise<string> {
-  for (const blob of blobs) await putStagedContent(cas, blob, partition)
+  for (const blob of blobs) await putStagedContent(asMade(cas), blob, partition)
   let encoded = utf8(stoppedText(header))
   if (encoded.byteLength > 65_536) {
     const { wasiState: large, ...rest } = header
     if (large === undefined) throw new Error('WASI_CHECKPOINT_HEADER_TOO_LARGE')
-    const { hash } = await putBlobDag(cas, utf8(canonicalJson(large as unknown as JsonValue, HOST_STATE_LIMITS)), partition)
+    const { hash } = await putBlobDag(asMade(cas), utf8(canonicalJson(large as unknown as JsonValue, HOST_STATE_LIMITS)), partition)
     links.push(hash)
     encoded = utf8(canonicalJson({ ...rest, wasiStateRoot: casRef(hash) }))
   }
-  return casRef(await cas.put(encoded, links, partition))
+  return casRef(await asMade(cas).put(encoded, links, partition))
 }

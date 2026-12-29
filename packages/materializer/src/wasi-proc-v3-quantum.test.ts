@@ -584,6 +584,7 @@ it('resumes a process with a 30 MiB memory image from a cold store', async () =>
   expect(first.status).toBe('suspended')
   // Another process resumes it: no instance parked here, and a cold store, which holds the image
   // but has none of its 7,680 pages in memory.
+  await cas.stored()
   clearWarmContinuationInstances()
   const cold = new ContentAddressedStore({ store })
   // A failed resume is an outcome the assertion sees, not an error that ends the test.

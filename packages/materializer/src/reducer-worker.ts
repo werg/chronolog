@@ -402,6 +402,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       // Keep what the call wrote cached for the next one (the store itself persists nothing). A job's goes with its
       // durable writes, compressed here and not on the session's thread
       await cas.flushBatch(batch).catch(() => cas.rollbackBatch(batch))
+      // What the call wrote to be stored right after (a step's results) goes with its reply too: `durable` takes no more
+      await cas.stored()
       cas.backing.durable = null
     }
     const perf = perfCounters()

@@ -2,7 +2,7 @@ import binaryen from 'binaryen'
 import { afterEach, describe, expect, it } from 'vitest'
 import { decodeUtf8, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readCasClosure } from '@chronolog/records'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
@@ -394,6 +394,34 @@ async function machine(wat: string, { maxMemoryBytes = 4 * 65_536, packages = {}
   const noted = async (out: WasiProcV3QuantumOutput) => readReplayCheckpoint((await cas.get(parseCasRef(out.checkpointRoot!), 'public'))!) !== null
   return { cas, fresh, cold, step, run, noted }
 }
+
+describe('a step on a device whose store is slow', () => {
+  it('ends, and can be read, before what it saved is stored', async () => {
+    let open = (): void => {}, gate: Promise<void> | null = null
+    class Held extends MemoryBytesStore {
+      override async put(key: string, value: Uint8Array) { await gate; return super.put(key, value) }
+      override async putMany(entries: Parameters<MemoryBytesStore['putMany']>[0]) { await gate; return super.putMany(entries) }
+      override async conditionalBatch(...args: Parameters<MemoryBytesStore['conditionalBatch']>) { await gate; return super.conditionalBatch(...args) }
+    }
+    const store = new Held(), cas = new ContentAddressedStore({ store })
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 4 * 65_536, maxFuel: 100_000_000,
+      program: await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(COUNTER_WAT), { allowWasi: true, maxMemoryBytes: 4 * 65_536, residency: true }), 'public'),
+    } as const
+    gate = new Promise(resolve => { open = resolve })
+    const { output } = await executeWasiProcV3({
+      cas, descriptor, partition: 'public', context: {},
+      inputs: { timeMs: 1000, elapsedMs: 0, intentId: '1'.padStart(64, '0'), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, save: true } },
+    })
+    const { checkpointRoot } = output as unknown as WasiProcV3QuantumOutput
+    expect(await cas.get(parseCasRef(checkpointRoot!), 'public')).not.toBeNull()
+    expect(cas.storing).toBe(true)
+    open()
+    expect(await cas.stored()).toBe(true)
+    // What another reader of the store finds is whole
+    expect((await readCasClosure(new ContentAddressedStore({ store }), [parseCasRef(checkpointRoot!)])).nodes.length).toBeGreaterThan(1)
+  }, 30_000)
+})
 
 describe('a noted step whose kept instance is gone', () => {
   it.each([

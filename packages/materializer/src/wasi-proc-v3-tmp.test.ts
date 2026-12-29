@@ -221,8 +221,14 @@ async function setup(wasm = PROGRAM) {
   const step = (on: ContentAddressedStore) => async (quantum: Record<string, JsonValue> = {}) => (await executeWasiProcV3({
     cas: on, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', ...quantum } },
   })).output as Output
-  /** A restored replica: the same store through a new handle, with nothing remembered. */
-  const cold = () => { clearPureWasiProcV3Memo(); return step(new ContentAddressedStore({ store })) }
+  /** A restored replica: the same store through a new handle, with nothing remembered, once what was made is stored. */
+  const cold = () => async (...args: Parameters<ReturnType<typeof step>>) => {
+    await cas.stored()
+    clearPureWasiProcV3Memo()
+    const on = new ContentAddressedStore({ store }), out = await step(on)(...args)
+    await on.stored()
+    return out
+  }
   return { cas, run: step(cas), cold }
 }
 const GO = [{ kind: 'message', data: 'go' }]

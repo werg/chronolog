@@ -1,7 +1,7 @@
 /** Nodes from elsewhere can be read as soon as they are checked, and are stored right after. */
 import { utf8 } from '@chronolog/canonical'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { CAS_ARRIVED_BYTES, ContentAddressedStore, encodeCasNode } from './cas.js'
+import { CAS_ARRIVED_BYTES, CAS_LOOSE_BYTES, ContentAddressedStore, encodeCasNode } from './cas.js'
 import { MemoryBytesStore } from './bytes-store.js'
 
 /** A store whose writes wait until they are let go, or fail. */
@@ -86,4 +86,19 @@ it('waits for the store once much is on its way, and says so where the store tak
   at.state.fails = false
   await cas.assertStored([root!.hash])
   expect(said).toHaveBeenCalledTimes(1)
+})
+
+it('what this device made is here at once, up to a limit of what is not stored yet; past it, whoever writes waits', async () => {
+  const at = slow(), cas = new ContentAddressedStore({ store: at.store }), size = 4 * 1024 * 1024 - 1024
+  const bytes = new Uint8Array(size)
+  for (let from = 0; from < size; from += 65_536) crypto.getRandomValues(bytes.subarray(from, from + 65_536))
+  const put = (i: number) => { new DataView(bytes.buffer).setUint32(0, i); return cas.put(bytes.slice(), [], 'public', { soon: true }) }
+  const under = Math.floor(CAS_LOOSE_BYTES / (size + 64))
+  for (let i = 0; i < under; i++) await put(i)
+  const done = vi.fn(), over = put(under).then(done)
+  await new Promise(go => setTimeout(go, 20))
+  expect(done).not.toHaveBeenCalled()
+  at.open()
+  await over
+  expect(await cas.stored()).toBe(true)
 })

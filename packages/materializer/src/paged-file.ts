@@ -32,7 +32,7 @@ export function walkStaged(content: StagedContent, visit: HeldVisitor): void {
   }
 }
 
-export async function putStagedContent(cas: ContentAddressedStore, content: StagedContent, partition: CasPartition): Promise<void> {
+export async function putStagedContent(cas: Pick<ContentAddressedStore, 'put'>, content: StagedContent, partition: CasPartition): Promise<void> {
   if (content instanceof Uint8Array) await putBlobDag(cas, content, partition)
   else for (const node of content) await cas.put(node.bytes, node.links, partition)
 }
