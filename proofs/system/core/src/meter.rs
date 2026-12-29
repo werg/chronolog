@@ -614,6 +614,57 @@ struct FunctionMetering<'a> {
 }
 
 #[allow(unused_assignments)]
+/// One run of a body's locals. `count`: all of them so far, the parameters among them.
+fn read_locals_group(r: &mut Reader, count: &mut u64, forbid_floats: bool) -> R<(u32, u8)> {
+    let n = r.u32()?;
+    let t = read_val_type(r)?;
+    if forbid_floats && (t == 0x7d || t == 0x7c) {
+        return rej("float_forbidden");
+    }
+    *count += u64::from(n);
+    if *count > 50_000 {
+        return rej("too_many_locals");
+    }
+    Ok((n, t))
+}
+
+/// The next instruction of a body: its opcode, and the second one of a prefixed instruction (`-1` without).
+fn read_instruction(r: &mut Reader, forbid_floats: bool, fixed_memories: bool, restarts: bool) -> R<(u8, i64)> {
+    let op = r.byte()?;
+    if forbid_floats && is_float_op(op) {
+        return rej("float_forbidden");
+    }
+    let sub = skip_immediates_opts(r, op, forbid_floats, fixed_memories, restarts)?;
+    if forbid_floats && (op == 0xfc && sub <= 7 || op == 0xfd && is_simd_float(sub as u32)) {
+        return rej("float_forbidden");
+    }
+    Ok((op, sub))
+}
+
+/// What `instrument_function_body` would refuse `body` for, without writing the metered one.
+fn check_function_body(body: &[u8], type_param_count: u32, forbid_floats: bool, fixed_memories: bool, restarts: bool) -> R<()> {
+    let mut r = Reader::new(body);
+    let mut locals: u64 = u64::from(type_param_count);
+    for _ in 0..r.u32()? {
+        read_locals_group(&mut r, &mut locals, forbid_floats)?;
+    }
+    let mut depth: u64 = 1;
+    while !r.done() {
+        if depth == 0 {
+            return rej("code_after_function_end");
+        }
+        match read_instruction(&mut r, forbid_floats, fixed_memories, restarts)?.0 {
+            0x02 | 0x03 | 0x04 => depth += 1,
+            0x0b => depth -= 1,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return rej("function_body_unterminated");
+    }
+    Ok(())
+}
+
 fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMetering) -> R<Vec<u8>> {
     let mut r = Reader::new(body);
     let local_groups = r.u32()?;
@@ -621,16 +672,8 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
     let mut local_count: u64 = u64::from(type_param_count);
     let mut local_weight: u64 = m.parameter_weight;
     for _ in 0..local_groups {
-        let n = r.u32()?;
-        let t = read_val_type(&mut r)?;
-        if m.forbid_floats && (t == 0x7d || t == 0x7c) {
-            return rej("float_forbidden");
-        }
-        local_count += u64::from(n);
+        let (n, t) = read_locals_group(&mut r, &mut local_count, m.forbid_floats)?;
         local_weight += u64::from(n) * if t == 0x7b { 4 } else { 1 };
-        if local_count > 50_000 {
-            return rej("too_many_locals");
-        }
         encode_u32(&mut locals, n);
         locals.push(t);
     }
@@ -714,18 +757,8 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
             return rej("code_after_function_end");
         }
         let start = r.pos;
-        let op = r.byte()?;
-        if m.forbid_floats && is_float_op(op) {
-            return rej("float_forbidden");
-        }
-        let sub = skip_immediates_opts(&mut r, op, m.forbid_floats, m.fixed_memories, m.restarts)?;
-        if m.forbid_floats && op == 0xfc && sub <= 7 {
-            return rej("float_forbidden");
-        }
+        let (op, sub) = read_instruction(&mut r, m.forbid_floats, m.fixed_memories, m.restarts)?;
         let simd_entry = if op == 0xfd { SIMD_TABLE[crate::fit(sub as u64)] } else { 0 };
-        if m.forbid_floats && op == 0xfd && is_simd_float(sub as u32) {
-            return rej("float_forbidden");
-        }
         cost += if simd_entry != 0 { 1 + i64::from((simd_entry >> 4) & 3) } else { op_fuel(op) };
         if op == 0xfc && (sub == 8 || sub == 10 || sub == 11) {
             bulk_charge_sequence(&mut segment, m.fuel_global, scratch_i32);
@@ -1568,6 +1601,15 @@ fn rewrite_opts(
         }
         if id == 10 {
             if let Some(bodies) = &code_bodies {
+                // Whoever asks only whether the module passes has no use for the metered one
+                if opts.validate_only {
+                    for (i, fn_body) in bodies.iter().enumerate() {
+                        let ty = func_types[imported_funcs as usize + i] as usize;
+                        let Some(&params) = type_param_counts.get(ty) else { return rej("type_index") };
+                        check_function_body(fn_body, params, opts.forbid_floats, fixed_memories, restarts)?;
+                    }
+                    continue;
+                }
                 let walk_types: Vec<crate::body_walk::FuncSig> = if opts.tight {
                     type_param_bytes.iter().zip(&type_results).map(|(p, r)| crate::body_walk::FuncSig {
                         params: p.to_vec(),
@@ -1652,4 +1694,68 @@ pub fn validate(bytes: &[u8]) -> bool {
 pub fn validate_any(bytes: &[u8]) -> bool {
     use wasmparser::{Validator, WasmFeatures};
     Validator::new_with_features(WasmFeatures::all()).validate_all(bytes).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bodies made at random from bytes that are mostly instructions: the check alone and the rewrite must say the same.
+    #[test]
+    fn a_body_is_refused_alike_when_only_checked() {
+        const BYTES: &[u8] = &[
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0b, 0x0b, 0x0b, 0x0c, 0x0d, 0x0f, 0x10, 0x1a, 0x1c, 0x20, 0x23, 0x24, 0x26,
+            0x28, 0x2a, 0x36, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x6a, 0x92, 0xd0, 0xd1, 0x70, 0x7f, 0x7d, 0x7b, 0xfc, 0xfd,
+            0xfe, 0x12, 0x06, 0xff, 0x80, 0x08, 0x09,
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut passed, mut refused) = (0u32, 0u32);
+        for case in 0..200_000u32 {
+            let (forbid_floats, fixed_memories, restarts) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+            let mut body = Vec::new();
+            match next() % 3 {
+                0 => body.push(0),
+                1 => body.extend_from_slice(&[1, (next() % 4) as u8, BYTES[(next() as usize) % BYTES.len()]]),
+                // More locals than a function may have
+                _ => body.extend_from_slice(&[1, 0xd0, 0x86, 0x03, 0x7f]),
+            }
+            for _ in 0..next() % 10 {
+                body.push(BYTES[(next() as usize) % BYTES.len()]);
+            }
+            if next() % 2 == 0 {
+                body.push(0x0b);
+            }
+            let metering = FunctionMetering {
+                fuel_global: 0,
+                depth_global: 1,
+                grow_global: 2,
+                memory_max_pages: 16,
+                max_call_depth: WASM_MAX_CALL_DEPTH,
+                forbid_floats,
+                fixed_memories,
+                restarts,
+                result_block_type: &[0x40],
+                parameter_weight: 1,
+                global_shift_from: None,
+                asks: Asks::default(),
+                ask: &[],
+                analysis: None,
+            };
+            let rewritten = instrument_function_body(&body, 1, &metering).map(|_| ()).map_err(|e| e.0);
+            let checked = check_function_body(&body, 1, forbid_floats, fixed_memories, restarts).map_err(|e| e.0);
+            assert_eq!(checked, rewritten, "body {body:?}, floats {forbid_floats}, memories {fixed_memories}, restarts {restarts}");
+            if checked.is_ok() {
+                passed += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(passed > 1000 && refused > 1000, "{passed} passed, {refused} refused");
+    }
 }

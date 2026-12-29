@@ -104,11 +104,16 @@ function writeInput(p: PassExports, bytes: Uint8Array): void {
   if (bytes.byteLength > 0) new Uint8Array(p.memory.buffer, ptr, bytes.byteLength).set(bytes)
 }
 
-function readOutput(p: PassExports): Uint8Array {
+/** The output where it lies in the passes' memory: for a reader that copies out what it keeps, before anything else is called there. */
+function viewOutput(p: PassExports): Uint8Array {
   const size = p.output_size() >>> 0
   if (size === 0) return new Uint8Array(0)
   const ptr = p.output() >>> 0
-  return new Uint8Array(p.memory.buffer, ptr, size).slice()
+  return new Uint8Array(p.memory.buffer, ptr, size)
+}
+
+function readOutput(p: PassExports): Uint8Array {
+  return viewOutput(p).slice()
 }
 
 function readError(p: PassExports): string {
@@ -254,7 +259,7 @@ export function rustMeterWasmModule(
     const maxCallDepth = options.maxCallDepth ?? 1024
     const rc = p.meter_module(payloadLen, flags, linking, maxPages, maxCallDepth)
     if (rc < 0) onReject(readError(p))
-    const out = readOutput(p)
+    const out = viewOutput(p)
     const maxMemoryBytes = Number(new DataView(out.buffer, out.byteOffset, 8).getBigUint64(0, true))
     const metered = out.slice(8)
     return { bytes: metered, maxMemoryBytes }
@@ -510,7 +515,7 @@ export function rustPausingCompile(
     const a = encodePausingArgs(options, hasParts)
     const rc = p.pausing_compile(payloadLen, a.flags, a.linking, a.pages, a.maxPages, a.maxDepth, a.stackBytes)
     if (rc < 0) onReject(readError(p))
-    const r = new BinReader(readOutput(p))
+    const r = new BinReader(viewOutput(p))
     const meta = readPausingMeta(r)
     const outBytes = r.sliceBytes()
     const source = r.sliceBytes()
@@ -529,7 +534,7 @@ export function rustPausingWorks(
     const rc = p.pausing_works(bytes.byteLength, a.flags, a.linking, a.pages, a.maxPages, a.maxDepth, a.stackBytes)
     if (rc < 0) onReject(readError(p))
     if (rc === 0) return null
-    const r = new BinReader(readOutput(p))
+    const r = new BinReader(viewOutput(p))
     const nHeights = r.u32()
     const heights = new Int32Array(nHeights)
     for (let i = 0; i < nHeights; i++) heights[i] = r.u32()
@@ -578,7 +583,7 @@ export function rustPausingEmitPart(
     const checkCode = checks === 'checked' ? 1 : checks === 'proved' ? 2 : 0
     const rc = p.pausing_emit_part(payloadLen, linkCode, forks ? 1 : 0, pages >>> 0, checkCode, exactTrap ? 1 : 0)
     if (rc < 0) onReject(readError(p))
-    const r = new BinReader(readOutput(p))
+    const r = new BinReader(viewOutput(p))
     const widest = r.f64()
     const widestOwn = r.f64()
     const heaviest = r.u32()
@@ -610,7 +615,7 @@ export function rustPausingOpen(
     const pagesCode = pages === 'checked' ? 1 : pages === 'proved' ? 2 : 0
     const rc = p.pausing_open(source.byteLength, pagesCode, exactTrap ? 1 : 0, importMemory ? 1 : 0)
     if (rc < 0) onReject(readError(p))
-    return readPausingMeta(new BinReader(readOutput(p)))
+    return readPausingMeta(new BinReader(viewOutput(p)))
   })
 }
 
@@ -662,7 +667,7 @@ export function rustPausingFramesOf(key: bigint, number: number, onReject: (reas
     const rc = p.pausing_frames_of(key, number >>> 0)
     if (rc === -2) return null
     if (rc < 0) onReject(readError(p))
-    const r = new BinReader(readOutput(p))
+    const r = new BinReader(viewOutput(p))
     const layoutSize = r.u32()
     const layoutValues = readFrameValues(r)
     const weight = r.u32()
@@ -700,7 +705,7 @@ export function rustPausingResumeModule(
     const rc = p.pausing_resume_module(key, len)
     if (rc === -2) return null
     if (rc < 0) onReject(readError(p))
-    const r = new BinReader(readOutput(p))
+    const r = new BinReader(viewOutput(p))
     const bytes = r.sliceBytes()
     const callees: number[] = []
     for (let n = r.u32(); n > 0; n--) callees.push(r.u32())
@@ -715,7 +720,7 @@ export function rustPausingActiveData(key: bigint, onReject: (reason: string) =>
     const rc = p.pausing_active_data(key)
     if (rc === -2) return null
     if (rc < 0) onReject(readError(p))
-    const r = new BinReader(readOutput(p))
+    const r = new BinReader(viewOutput(p))
     const segs: { readonly offset: number; readonly bytes: Uint8Array }[] = []
     for (let n = r.u32(); n > 0; n--) segs.push({ offset: r.u32(), bytes: r.sliceBytes() })
     return segs
