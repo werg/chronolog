@@ -14,6 +14,7 @@ use chronolog_wasi_proof_core::state_format::{HostProcessState, ProcessState};
 use chronolog_wasi_proof_core::statement::sha256;
 use chronolog_wasm_lower::program::NOWHERE;
 use chronolog_wasm_lower::slices::{at_border, sites, FULL};
+use chronolog_wasi_proof_core::job::HostDispatch;
 use runtime::{refuse, rest, Message};
 use state::{follow, is_zero, put_page, Children, Digest, Nodes, Page, Pages, HOLE, PAGE, PAGE_AT, PAGE_END, PAGE_HEAD, PAGE_WORDS};
 
@@ -399,16 +400,22 @@ pub fn main() {
         looked.put(it.live.memory());
     }
 
+    // The step is over once so much more is used, and the program's turns go on across steps: as on a device (`Shared::turn_over`)
+    sh.quantum_floor = Some(sh.remaining().saturating_sub(quantum) as i64);
     sh.sync_to(&mut it.live);
-    // What is left of the time until it is full is this slice's
-    pay(FULL - quantum);
+    sh.begin_turn(&mut it.live);
     let mut frames: Vec<u8> = Vec::with_capacity(MOST_FRAME);
     put_border(at_border::TO, frames.as_mut_ptr() as u64);
     let how = loop {
         let end = match it.live.go() {
             _ if it.live.fuel < 0 => End::Trap { depth: 0, grow_refused: false },
             Why::Returned => End::Returned,
-            Why::Asked => continue,
+            // At a place where it can stop: the answer says whether to write its frame down there
+            Why::Asked => {
+                let mut host = CoreHost { sh: &mut sh, proc: &mut process, ctx: ctx.clone(), linker: (None, &mut false) };
+                it.live.thread.answer = u32::from(host.turn_over(&mut it.live));
+                continue;
+            }
             Why::Saved => {
                 must(sh.sync_from(&mut it.live).is_ok());
                 let Some([_, frame]) = it.live.thread.at else { no() };
@@ -451,15 +458,12 @@ pub fn main() {
                 break How::Suspended(name);
             }
             Why::Call(import, args) => {
-                let had = it.live.fuel;
                 let imports = it.live.module.clone();
                 let Import { module, field, .. } = &imports.imports[import];
                 let mut host = CoreHost { sh: &mut sh, proc: &mut process, ctx: ctx.clone(), linker: (None, &mut false) };
                 match host.call(&mut it.live, module, field, &args) {
                     Ok(value) => {
                         it.live.thread.answer = value;
-                        // It counts for the slice like what the program itself does
-                        pay((had - it.live.fuel) as u64);
                         continue;
                     }
                     Err(Stop::Turn(_)) => refuse("a slice of one process cannot wait for another process or thread"),
@@ -467,12 +471,10 @@ pub fn main() {
                 }
             }
             Why::Link(which, args) => {
-                let had = it.live.fuel;
                 let mut host = CoreHost { sh: &mut sh, proc: &mut process, ctx: ctx.clone(), linker: (None, &mut false) };
                 match it.live.link(&mut host, which, &args) {
                     Ok(value) => {
                         it.live.thread.answer = value;
-                        pay((had - it.live.fuel) as u64);
                         continue;
                     }
                     Err(end) => end,
@@ -521,10 +523,4 @@ pub fn main() {
     runtime::give_at(at_border::CAME, &words);
     core::mem::forget((came.stdout, came.stderr, reads_bytes, effects_bytes));
     close_slice(&shows(&stated, &asked, to_suspended.as_ref()));
-}
-
-fn pay(fuel: u64) {
-    runtime::pay(fuel);
-    // SAFETY: there is one thread
-    unsafe { USED += fuel };
 }

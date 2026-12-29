@@ -43,7 +43,7 @@ A proof has room for 2^29 steps of the machine, and a unit of fuel is about half
 1. **Time and id per step.** The statement, the chain, the prover and the reader.
 2. **The loop behind the interface**, with a device's implementation: one shell pipeline run by the Rust engine on native instances, compared with today's engine, and the cost of a call measured. Built ([below](#on-a-device)).
 3. **One state form** for jobs of several processes, and devices save it. The form is built (`proofs/system/core/src/saved.rs`); no device keeps one yet.
-4. **Proofs of steps with several processes.**
+4. **Proofs of steps with several processes.** Begun: the guest ends a step by the engine's rule (`Shared::turn_over`), as a device does.
 5. **The rest of what the OS uses**, in Rust: log writes, chronolog files, terminals and job control, watches, exchanges, `/proc` and views.
 6. **The TypeScript engine goes.**
 7. **Large steps cut by the prover**, and what measuring says about the layout of content.
@@ -54,8 +54,9 @@ A proof has room for 2^29 steps of the machine, and a unit of fuel is about half
 
 Measured on 2026-12-29:
 
-- 212 of the 249 cases that have a run name it as the runtime does. The other 37 need what isn't built: loading libraries (14), threads (12) and `chronolog_proc.spawn` (11).
-- Twelve commands of the Chronolog OS image's shell and tools name the same run, among them a shell pipeline, a `for` loop, a script that starts another shell, `python3`, `node`, `git`, `make`, `tar`, `jq`, `awk` and `find` with `xargs`. Python and Node are programs that can load libraries: a device runs them, and stops where one loads.
+- 238 of the 249 cases that have a run name it as the runtime does, also those that load libraries or have threads. The other 11 need `chronolog_proc.spawn`, which isn't built; in a job the OS's shell starts programs with `posix_spawn`.
+- Twenty commands of the Chronolog OS image's shell and tools name the same run, among them a shell pipeline, a `for` loop, a script that starts another shell, `python3` (also with threads), `node`, `git`, `make`, `tar`, `jq`, `awk` and `find` with `xargs` (also in parallel), signals and job control.
+- The same twenty, run in one piece, are right in the proof system's guest. The largest, `node`, takes 226 million steps of the machine, of the 536 million that a proof has room for.
 - The pipeline's programs ran for 8 ms in the engine, and the whole command for 19 ms in the runtime. Handing the engine the job as one request, as a prover is handed it, took another 280 ms: an engine that stays between steps doesn't pay that.
 
 ## The saved state
@@ -63,6 +64,8 @@ Measured on 2026-12-29:
 Between two turns the whole job is one byte string: every field of the host's state, the processes and the schedule between them, and what each step's invocation doesn't say again. Content that a program has changed is named by its hash and kept beside it. Programs are not in it: the engine that runs them says how to keep one, a device by its memory, globals and frames.
 
 The types write themselves (`saved!`), and each macro takes a value apart field by field, so a new field doesn't compile until it says whether it is saved.
+
+A device keeps the runtime's linker for a program that can load libraries: what it reads and costs goes through the engine (`link_read`, `link_charge`), and the libraries are saved with the process.
 
 A step's end changes nothing about the job. A process that the step's fuel stops inside of its turn goes on with that turn in the next step: without this a shared mapping was written back where a whole run doesn't, and a turn got longer. What the run pays for once, it has paid in the state (the source directories of `/src`).
 

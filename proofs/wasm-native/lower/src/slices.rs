@@ -1,14 +1,13 @@
-//! A program whose runs can be cut into slices (docs/WASM_NATIVE_JOBS.md): at each place where the runtime can stop it, it asks whether the slice's fuel is used, and has lines that write its frame in
+//! A program whose runs can be cut into slices (docs/WASM_NATIVE_JOBS.md): at each place where the runtime can stop it, it asks the system once its turn or the step is over, and has lines that write its frame in
 //! the runtime's form and lines that read it.
 //!
-//! The system begins a slice with as much fuel in the time as leaves the slice's own below [`FULL`], so what a program compares with is the same for every slice. It walks the calls under way itself:
-//! which lines belong to a call is said by a table among the program's cells ([`sites`]), which is as fixed as its lines are.
+//! The system walks the calls under way itself: which lines belong to a call is said by a table among the program's cells ([`sites`]), which is as fixed as its lines are.
 
 use super::*;
 use crate::stops::{Callee, Kind, Site, Stops, size_of};
 use wasmparser::ValType;
 
-/// When there is so much fuel in the time, a slice is over.
+/// The most that a slice may be said to take: no run comes to it.
 pub const FULL: u64 = 1 << (63 - FUEL_BIT);
 /// [`Border::Why`] of a program that stands at one of its stops, with its innermost frame written down.
 pub const SAVED: u64 = 6;
@@ -209,16 +208,19 @@ impl Fun {
         self.at = open;
         save
     }
-    /// A place between two instructions, which cost `fuel` up to the next one: they are paid, and if the slice was over before they would be done, the program stops.
+    /// A place between two instructions, which cost `fuel` up to the next one: they are paid, and if the program's turn or the
+    /// step is over by then, it asks the system, which answers whether to write its frame down here.
     pub(super) fn between(&mut self, f: &CompiledFunc, number: u32, site: &Site, fuel: u64) {
-        let time = self.reg();
-        self.i(I::Time(time));
         self.i(I::Fuel(fuel));
         let on = self.block();
         let save = self.frame_of(f, number, site, on, None);
-        // No stretch costs as much as a slice may
-        let full = (FULL - fuel) << FUEL_BIT;
-        self.end(End::Br(Cc::Ge, true, R(time), K(full), save, on));
+        let (stop, answered) = (self.block(), self.reg());
+        self.end(End::Due(stop, on));
+        self.at = stop;
+        self.set_global(ENDED, K(ASKED));
+        self.i(I::Settle);
+        self.i(I::Get(answered, Far::Cell(Border::Answer.cell())));
+        self.end(End::Br(Cc::Eq, true, R(answered), K(0), on, save));
         self.at = on;
     }
     /// Right after a call of a function whose frame is `step` further.

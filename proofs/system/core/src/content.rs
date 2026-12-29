@@ -362,7 +362,6 @@ impl Content {
 
 impl crate::saved::Saved for Content {
     fn save(&self, w: &mut crate::saved::Writer) {
-        use crate::saved::Saved;
         match self {
             Content::Held(bytes) => {
                 let hash = crate::statement::sha256(&[bytes]);

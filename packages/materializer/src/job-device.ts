@@ -2,16 +2,23 @@
  * The device's side of the job engine (docs/JOB_ENGINE.md, proofs/system/device): the engine decides everything, and this runs
  * each program as a module of its own, in the form that stops (docs/OWN_PAUSING.md), and hands the engine its calls.
  *
- * Under way: no threads, no loading of libraries, and the job is given whole, as a prover is given it.
+ * A program that can load libraries has the runtime's linker (docs/WASI_DYNAMIC_LINKING.md): what the linker reads and costs
+ * goes through the engine, and the libraries go with the process.
+ *
+ * The threads of a process share its instance: each has globals and frames of its own, which take the others' place at its turn.
+ *
+ * Under way: the job is given whole, as a prover is given it.
  */
 import { base64ToBytes, bytesToBase64, bytesToHex, compileWasmSync, instantiateWasm, sha256Sync } from '@chronolog/canonical'
 import { segmentsFit, sharedTableLength } from './wasm-segments.js'
-import { isDynamicMain } from './wasm-dynamic-linking.js'
+import { deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, isDynamicMain } from './wasm-dynamic-linking.js'
+import { exportsToLibraries, librariesOf, linkStoppable, restoreLibraries, type OpenLibrary } from './process-libraries.js'
+import type { ProcessImage } from './process-image.js'
 import { compileForkBuild, stoppableProgram } from './wasm-fork-build.js'
 import { outOfFrames, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { CALL_STOPS, compilePausing, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
 import { readGlobals, StoppableCalls, StoppableInstances, StoppableProgram, writeGlobals } from './wasm-stoppable-calls.js'
-import { assertCallable, wasiProcV3Build } from './wasi-proc-v3.js'
+import { assertCallable, exactLibrary, openLibrary, wasiProcV3Build } from './wasi-proc-v3.js'
 import type { WasiProcessProofInput } from './wasi-process-run.js'
 
 /** How deep a program's calls nest (`WASM_MAX_CALL_DEPTH` of the core). */
@@ -35,6 +42,11 @@ interface Engine {
   load(at: number, length: number, from: number, fromLength: number): number
   call(module: number, moduleLength: number, field: number, fieldLength: number, args: number, count: number): number
   turn_over(): number
+  link_charge(bytes: bigint): number
+  link_read(at: number, length: number): number
+  link_cwd(): number
+  link_path(): void
+  thread(): number
   stopped(how: number, depth: number, growRefused: number): number
   finish(): number
 }
@@ -51,10 +63,10 @@ export interface Built {
   readonly table: number | null
 }
 
-interface Running {
-  readonly exe: number
-  readonly exports: WebAssembly.Exports
-  readonly stops: { readonly instances: StoppableInstances; readonly calls: StoppableCalls } | null
+/** What one thread of a process has of its own. */
+interface Thread {
+  /** What `wasi_thread_start` is called with; null for the first one, which begins at `_start`. */
+  readonly entry: readonly [number, number] | null
   /** Where it goes on from: its entry, or the frames of its last stop. */
   from: Uint8Array | null
   /** How its last stop came about, for the engine. */
@@ -63,18 +75,37 @@ interface Running {
   answer: number | undefined
 }
 
+const FIRST_THREAD: Thread = { entry: null, from: null, how: 0, answer: undefined }
+
+/** A thread that does not run, with its globals. */
+type Aside = Thread & { readonly globals: ReturnType<typeof readGlobals> }
+
+interface Running extends Thread {
+  readonly exe: number
+  readonly exports: WebAssembly.Exports
+  readonly stops: { readonly instances: StoppableInstances; readonly calls: StoppableCalls } | null
+  entry: Thread['entry']
+  /** The thread that runs, or did last: null before its first turn, 0 once it has ended. */
+  tid: number | null
+  /** The others. */
+  readonly others: Map<number, Aside>
+  /** How deep the linker's calls into the program are: nothing else runs meanwhile. */
+  inside: number
+  /** For a program that can load libraries: its linker, and what it has loaded by the hash of each. */
+  readonly linked: { readonly linker: DynamicLinker; readonly known: Map<string, OpenLibrary> } | null
+}
+
 /** The programs built so far, by their memory limit and the name the request gives them. */
 export type KeptPrograms = Map<string, Built | null>
 
 /** What a device keeps of a program that has begun, beside the engine's state. */
-interface Image {
+interface Image extends Aside {
   readonly exe: number
   readonly memory: Uint8Array
-  readonly globals: ReturnType<typeof readGlobals>
   readonly counters: readonly (bigint | number)[]
-  readonly from: Uint8Array | null
-  readonly how: number
-  readonly answer: number | undefined
+  readonly tid: number | null
+  readonly others: ReadonlyMap<number, Aside>
+  readonly linked: { readonly libraries: NonNullable<ProcessImage['libraries']>; readonly known: ReadonlyMap<string, OpenLibrary> } | null
 }
 
 /** Unwinds a program whose call ended it. */
@@ -158,12 +189,13 @@ export async function runJobOnDevice(
     // One that runs whole has ended with its first turn, so it is never kept half done
     const globals = of.stops === null ? [] : readGlobals(of.stops.instances.main.code, of.exports)
     const counters = COUNTERS.map(name => (of.exports[name] as WebAssembly.Global | undefined)?.value as bigint | number)
-    return { exe: of.exe, memory: memoryOf(live).slice(), globals, counters, from: of.from, how: of.how, answer: of.answer }
+    const linked = of.linked === null ? null : { libraries: librariesOf(of.linked.linker, of.linked.known), known: of.linked.known }
+    return { exe: of.exe, memory: memoryOf(live).slice(), globals, counters, entry: of.entry, from: of.from, how: of.how, answer: of.answer, tid: of.tid, others: new Map(of.others), linked }
   }
 
   /** An instance that is as `of` was. */
   const revive = (of: Image): number => {
-    const id = instance(of.exe), to = running[id]!
+    const id = instance(of.exe, of.linked ?? undefined), to = running[id]!
     const own = to.exports.memory as WebAssembly.Memory | undefined
     if (own !== undefined) {
       const grow = (of.memory.length - own.buffer.byteLength) / 65_536
@@ -172,26 +204,93 @@ export async function runJobOnDevice(
     }
     if (to.stops !== null) writeGlobals(to.stops.instances.main.code, to.exports, of.globals)
     COUNTERS.forEach((name, i) => { if (to.exports[name] !== undefined) global(to, name).value = of.counters[i]! })
-    Object.assign(to, { from: of.from, how: of.how, answer: of.answer })
+    Object.assign(to, { entry: of.entry, from: of.from, how: of.how, answer: of.answer, tid: of.tid })
+    for (const [tid, thread] of of.others) to.others.set(tid, { ...thread })
+    // The libraries are loaded again only once the memory is as it was
+    if (of.linked !== null) restoreLibraries(to.linked!.linker, to.linked!.known, of.linked.libraries)
     return id
   }
 
-  /** A new instance of `exe`, without anything of the program's run. */
-  const instance = (exe: number): number => {
+  /** What the linker of the instance `live` asks of its process, which is the one whose turn it is. */
+  const linkerOf = (live: number, instances: StoppableInstances, exports: WebAssembly.Exports, known: Map<string, OpenLibrary>, state?: ProcessImage['libraries']): DynamicLinker => {
+    const exe = running[live]?.exe
+    /** The engine ended the program in a call of the linker's. */
+    const over = (): never => {
+      running[live]!.how = 2
+      throw new Unwind()
+    }
+    return new DynamicLinker({
+      readFile: path => {
+        const at = given(utf8.encode(path)), found = engine.link_read(...at)
+        engine.free(...at)
+        if (found === 0) return bytes(engine.said(), engine.said_length()).slice()
+        if (found === 1) return null
+        if (found === 2) throw new DynamicLinkError(said())
+        return over()
+      },
+      cwd: () => engine.link_cwd() === 0 ? said() : null,
+      libraryPath: () => { engine.link_path(); return said().split(':').filter(dir => dir !== '') },
+      charge: length => { if (engine.link_charge(BigInt(length)) !== 0) over() },
+      compile: side => {
+        // A library shares the process's memory, so it counts toward the process's maximum
+        const library = exactLibrary(openLibrary(side, most(exe === undefined || exe < 0 ? request.programLimits : request.executables[exe]!.limits)))
+        known.set(side.hash, library)
+        return library.module
+      },
+      ...linkStoppable(instances, known),
+      // Code of the program's that runs within a call, where it can't stop
+      callGuest: call => {
+        const slice = exports[PAUSE_SLICE] as WebAssembly.Global, mark = slice.value as bigint
+        slice.value = -1n
+        running[live]!.inside++
+        try {
+          return running[live]!.stops!.calls.within(call, () => { throw new WebAssembly.RuntimeError('call stack of a constructor') })
+        } finally {
+          slice.value = mark
+          running[live]!.inside--
+        }
+      },
+    }, { exports: exportsToLibraries(instances.main.code, exports) }, state?.state)
+  }
+
+  /** A new instance of `exe`, without anything of the program's run. `had`: it is to have these libraries. */
+  const instance = (exe: number, had?: NonNullable<Image['linked']>): number => {
     const of = program(exe)!, id = running.length
-    const imports: WebAssembly.Imports = { [PAUSE_MODULE]: { poll: () => poll(id), signal: () => 0 } }
+    const dl = of.table === null ? null : deferredDynamicLinkImports()
+    const imports: WebAssembly.Imports = { [PAUSE_MODULE]: { poll: () => poll(id), signal: () => 0 }, ...dl === null ? {} : { env: dl.env } }
     for (const { module, name, kind } of WebAssembly.Module.imports(of.module)) {
-      if (kind !== 'function' || module === PAUSE_MODULE) continue
+      if (kind !== 'function' || module === PAUSE_MODULE || dl !== null && module === 'env') continue
       ;(imports[module] ??= {})[name] = (...args: (number | bigint)[]) => hostCall(id, module, name, args)
     }
     const { exports } = instantiateWasm(of.module, imports)
-    let stops: Running['stops'] = null
+    let stops: Running['stops'] = null, linked: Running['linked'] = null
     if (of.stops !== null) {
       const instances = new StoppableInstances(of.stops, exports, imports, of.table !== null)
       stops = { instances, calls: new StoppableCalls(instances) }
+      if (dl !== null) {
+        const known = new Map(had?.known)
+        linked = { linker: linkerOf(id, instances, exports, known, had?.libraries), known }
+        dl.bind(linked.linker)
+      }
     }
-    running.push({ exe, exports, stops, from: null, how: 0, answer: undefined })
+    running.push({ exe, exports, stops, linked, ...FIRST_THREAD, tid: null, others: new Map(), inside: 0 })
     return id
+  }
+
+  /** Has the thread `tid` run next: its globals and frames take the place of those of the one that did. */
+  const turnTo = (of: Running, tid: number): void => {
+    const was = of.tid
+    of.tid = tid
+    if (was === null || was === tid) return
+    const next = of.others.get(tid), { code } = of.stops!.instances.main
+    if (next === undefined) throw new Error(`job-device: no thread ${tid}`)
+    if (was !== 0) of.others.set(was, { entry: of.entry, from: of.from, how: of.how, answer: of.answer, globals: readGlobals(code, of.exports) })
+    of.others.delete(tid)
+    // The fuel and the mark of the turn are the process's, and the engine has just set them
+    const kept = COUNTERS.map(name => (of.exports[name] as WebAssembly.Global | undefined)?.value as bigint | number | undefined)
+    writeGlobals(code, of.exports, next.globals)
+    COUNTERS.forEach((name, i) => { if (kept[i] !== undefined) global(of, name).value = kept[i] })
+    Object.assign(of, { entry: next.entry, from: next.from, how: next.how, answer: next.answer })
   }
 
   const stops = (of: Running, how: number): number => {
@@ -227,7 +326,8 @@ export async function runJobOnDevice(
       if (said === AFTER) of.answer = 0
       return stops(of, 2)
     }
-    // Over, or stopped in a call that is never made again (`exit`, a signal to itself)
+    // Over, or stopped in a call that is never made again (`exit`, `thread_exit`, a signal to itself)
+    if (field === 'thread_exit') of.tid = 0
     of.how = 2
     throw new Unwind()
   }
@@ -255,8 +355,19 @@ export async function runJobOnDevice(
         throw error
       }
     },
-    // Both stopped in their `fork`, whose answer the engine now says to each
-    copy: (live: number): number => revive(image(live)),
+    // Both stopped in their `fork`, whose answer the engine now says to each. A copy has one thread, the one that forked
+    copy: (live: number): number => revive({ ...image(live), tid: null, others: new Map() }),
+    threads: (live: number): number => {
+      const of = running[live]!
+      if (typeof of.exports.wasi_thread_start !== 'function') return 0
+      if (of.stops === null) return -1
+      // A constructor of a library has nobody else run before it is through
+      return of.inside > 0 ? 0 : 1
+    },
+    begin_thread: (live: number, tid: number, arg: number): void => {
+      const of = running[live]!
+      of.others.set(tid >>> 0, { entry: [tid | 0, arg | 0], from: null, how: 0, answer: undefined, globals: readGlobals(of.stops!.instances.main.code, of.exports) })
+    },
     restore: (place: number): number => revive(saved[place]!),
     mem_len: (live: number): number => memoryOf(live).length,
     mem_read: (live: number, at: number, to: number, length: number): void => { bytes(to, length).set(memoryOf(live).subarray(at >>> 0, (at >>> 0) + (length >>> 0))) },
@@ -301,22 +412,24 @@ export async function runJobOnDevice(
       if (!stepOver()) return failed()
       continue
     }
-    const of = running[live]!, start = of.exports._start as (() => undefined) | undefined
-    if (typeof start !== 'function') {
+    const of = running[live]!
+    turnTo(of, engine.thread() >>> 0)
+    const name = of.entry === null ? '_start' : 'wasi_thread_start', entry = of.exports[name] as ((...args: (number | bigint)[]) => undefined) | undefined
+    if (typeof entry !== 'function') {
       engine.stopped(4, 0, 0)
       continue
     }
     let how: number
     try {
       let frames: Uint8Array | null = null
-      if (of.stops === null) start()
+      if (of.stops === null) entry()
       else {
-        const ended = await of.stops.calls.run(of.from === null ? { entry: start, args: [] } : of.stops.instances.frames.unpackFrames(of.from, '_start')!.bytes, entry => entry)
+        const ended = await of.stops.calls.run(of.from === null ? { entry, args: [...of.entry ?? []] } : of.stops.instances.frames.unpackFrames(of.from, name)!.bytes, begun => begun)
         if ('frames' in ended) frames = ended.frames
       }
       if (frames === null) {
         // A program that used more than it had and then returned ran out of it
-        how = (global(of, WASM_FUEL_GLOBAL_EXPORT).value as bigint) < 0n ? 1 : 0
+        how = (global(of, WASM_FUEL_GLOBAL_EXPORT).value as bigint) < 0n ? 1 : of.entry !== null && of.others.size > 0 ? 5 : 0
       } else {
         of.from = frames
         how = of.how
@@ -327,6 +440,8 @@ export async function runJobOnDevice(
       else if (error instanceof WebAssembly.RuntimeError || error instanceof RangeError) how = 1
       else throw error
     }
+    // A thread that ended leaves nothing behind
+    if (how === 5) of.tid = 0
     engine.stopped(how, how !== 1 ? 0 : outOfFrames(of.exports) ? MOST_DEPTH + 1 : global(of, WASM_DEPTH_GLOBAL_EXPORT).value as number, how === 1 ? global(of, WASM_GROW_REFUSED_GLOBAL_EXPORT).value as number : 0)
   }
   if (engine.finish() !== 0) return failed()

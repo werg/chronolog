@@ -4,6 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use chronolog_wasi_proof_core::cas::{blob_dag_hash, hex};
+use chronolog_wasi_proof_core::dylink::MAX_MODULE_SIZE;
 use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Stop, Turn, SIGXCPU};
 use chronolog_wasi_proof_core::job::{CoreHost, Engine, Facts, HostDispatch, Job, Next, Running, Turning};
 use chronolog_wasi_proof_core::json::Json;
@@ -32,6 +33,10 @@ extern "C" {
     fn answer(live: i32, value: u32);
     /// The instance that the saved state has at this place among its programs, made again from what the device kept of it.
     fn restore(place: u32, exe: i32) -> i32;
+    /// Whether the instance can have another thread now. 1: it can. 0: not now. Negative: its program cannot stop.
+    fn threads(live: i32) -> i32;
+    /// Another thread of the instance, `tid`: it begins at `wasi_thread_start(tid, arg)`, with the globals as they are now.
+    fn begin_thread(live: i32, tid: u32, arg: u32);
 }
 
 /// A program that the device runs.
@@ -72,6 +77,17 @@ impl Instance for Live {
     }
     fn stays(&mut self) -> bool {
         false
+    }
+    fn has_threads(&mut self) -> Result<bool, Stop> {
+        // SAFETY: the device's own function
+        match unsafe { threads(self.handle) } {
+            said @ 0.. => Ok(said != 0),
+            _ => Err(Stop::Unsupported(String::from("wasi_ext.thread_start of a program that cannot stop"))),
+        }
+    }
+    fn start_thread(&mut self, tid: u32, arg: u32) {
+        // SAFETY: the device's own function
+        unsafe { begin_thread(self.handle, tid, arg) }
     }
 }
 
@@ -361,6 +377,12 @@ pub extern "C" fn next() -> i32 {
     })
 }
 
+/// The thread of the process whose turn it is, which the device runs: each has globals and frames of its own.
+#[no_mangle]
+pub extern "C" fn thread() -> u32 {
+    state(|s| s.under.as_ref().expect("a job").job.sh.schedule.thread().unwrap_or(0))
+}
+
 /// What `call` came to: the program goes on with `value`, ...
 const ANSWERED: i32 = 0;
 /// ... stops and makes the call again when it goes on, ...
@@ -409,6 +431,85 @@ pub unsafe extern "C" fn call(module: *const u8, module_length: usize, field: *c
     })
 }
 
+// What a device's linker asks of the job, while the program whose turn it is waits in one of the linker's calls. The device
+// keeps the linker and its libraries: what they read and cost goes through here, in the order of the reference.
+
+/// Has the running program's host: the program has asked the linker for something.
+fn linking<R>(with: impl FnOnce(&mut CoreHost<'_, Device>, &mut Live) -> R) -> R {
+    state(|s| {
+        let under = s.under.as_mut().expect("a job");
+        let turning = under.turning.as_mut().expect("a turn");
+        let (mut host, live) = under.job.host(turning);
+        *host.linker.1 = true;
+        with(&mut host, live)
+    })
+}
+
+/// Keeps what ends the program, for `stopped`.
+fn over(stop: Stop) -> i32 {
+    state(|s| s.under.as_mut().expect("a job").stop = Some(stop));
+    OVER
+}
+
+fn say(bytes: Vec<u8>) {
+    state(|s| s.said = bytes);
+}
+
+/// A call of the linker that moves `bytes`. 0, or `OVER`.
+#[no_mangle]
+pub extern "C" fn link_charge(bytes: u64) -> i32 {
+    match linking(|host, live| host.sh.charge_host(live, bytes)) {
+        Ok(()) => 0,
+        Err(stop) => over(stop),
+    }
+}
+
+/// The library at a path, which the run is then said to have read. 0: `said` is it. 1: nothing is there. 2: `said` is why it
+/// cannot be taken. Or `OVER`.
+///
+/// # Safety
+/// The path was given by `alloc` and filled.
+#[no_mangle]
+pub unsafe extern "C" fn link_read(at: *const u8, length: usize) -> i32 {
+    let path = text(at, length);
+    let file = linking(|host, live| Ok(match host.sh.read_dl_file(live, path, MAX_MODULE_SIZE)? {
+        Ok(Some(file)) => Ok(Some(file.whole()?)),
+        Ok(None) => Ok(None),
+        Err(why) => Err(why),
+    }));
+    match file {
+        Ok(Ok(Some(bytes))) => {
+            say(bytes);
+            0
+        }
+        Ok(Ok(None)) => 1,
+        Ok(Err(why)) => {
+            say(why.into_bytes());
+            2
+        }
+        Err(stop) => over(stop),
+    }
+}
+
+/// The working directory. 0: `said` is it. 1: it was removed.
+#[no_mangle]
+pub extern "C" fn link_cwd() -> i32 {
+    match linking(|host, _| host.proc.cwd(host.sh).map(String::from)) {
+        Some(path) => {
+            say(path.into_bytes());
+            0
+        }
+        None => 1,
+    }
+}
+
+/// The directories of `LD_LIBRARY_PATH`, as the variable has them. `said` is it.
+#[no_mangle]
+pub extern "C" fn link_path() {
+    let paths = linking(|host, _| String::from(host.proc.env_var("LD_LIBRARY_PATH").unwrap_or_default()));
+    say(paths.into_bytes());
+}
+
 /// Whether the turn of the program is over, at a place where it can stop.
 #[no_mangle]
 pub extern "C" fn turn_over() -> i32 {
@@ -420,7 +521,8 @@ pub extern "C" fn turn_over() -> i32 {
     })
 }
 
-/// The program has stopped: `how` it did, 0 it returned, 1 it trapped, 2 by its last call, 3 its turn was over, 4 it has nothing to begin with. 1: its turn goes on.
+/// The program has stopped: `how` it did, 0 it returned, 1 it trapped, 2 by its last call, 3 its turn was over, 4 it has nothing to begin with, 5 one of
+/// several threads returned from its function. 1: its turn goes on.
 #[no_mangle]
 pub extern "C" fn stopped(how: i32, depth: u32, grow_refused: i32) -> i32 {
     state(|s| {
@@ -434,6 +536,7 @@ pub extern "C" fn stopped(how: i32, depth: u32, grow_refused: i32) -> i32 {
                 stop => Err(End::Stopped(stop)),
             },
             3 => Ok(Some(Turn::After)),
+            5 => Ok(Some(Turn::Ended)),
             _ => Err(End::Rejected),
         };
         if under.job.goes_on(&mut turning, &ran) {

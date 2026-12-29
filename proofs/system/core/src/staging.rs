@@ -278,7 +278,6 @@ saved_enum!(Sealed { 0 => Phase(phase), 1 => Move(command) });
 /// Its name is computed again where it is asked for.
 impl crate::saved::Saved for Written {
     fn save(&self, w: &mut crate::saved::Writer) {
-        use crate::saved::Saved;
         let Self { path, node, ino, named: _ } = self;
         path.save(w);
         node.save(w);

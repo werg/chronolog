@@ -686,7 +686,7 @@ function cacheSet<V>(cache: Map<string, V>, key: string, value: V, limit = MAX_C
  * memory cap. With a run's `builds`, a kept build is taken instead of lowering and metering it
  * again (the `dlopen` stops the run until `find` answers), and one made here is kept.
  */
-function openLibrary(side: SideModule, maxMemoryBytes: number, builds?: RunBuilds): OpenLibrary {
+export function openLibrary(side: SideModule, maxMemoryBytes: number, builds?: RunBuilds): OpenLibrary {
   const key = `${side.hash}:${maxMemoryBytes}`
   const hit = compiledSideCache.get(key)
   if (hit !== undefined) return hit
@@ -1098,7 +1098,7 @@ function exactForm(mod: CompiledV3Module): CompiledV3Module {
   return mod.exact ??= openBuild(mod.key, { bytes: exactForkBuild(source), source, exactTraps: true }, mod.dynamic ? 'main' : 'stopping')
 }
 /** `library`, for a program with exact traps. */
-function exactLibrary(library: OpenLibrary): OpenLibrary {
+export function exactLibrary(library: OpenLibrary): OpenLibrary {
   const { key, source } = library
   return library.exact ??= { key: `${key}:exact`, source, exactTraps: true, program: stoppableProgram(source, true), module: compileWasmSync(exactForkBuild(source), 'wasi-proc-v3.side') }
 }

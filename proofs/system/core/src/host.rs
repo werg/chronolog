@@ -663,11 +663,16 @@ impl Shared {
     }
     /// Has `inst` ask at the end of its turn, or of the step if that is sooner.
     pub(crate) fn mark_turn(&mut self, inst: &mut dyn Instance) {
-        inst.set_turn_end(self.quantum_floor.map_or(self.turn_end, |step| self.turn_end.max(step)));
+        inst.set_turn_end(self.step_end().map_or(self.turn_end, |step| self.turn_end.max(step)));
+    }
+    /// Where the step ends, as the running program's counter says it. The step is of the job's fuel, and a program with a
+    /// budget of its own counts what is left of that, which is less.
+    fn step_end(&self) -> Option<i64> {
+        self.quantum_floor.map(|left| left - self.floor as i64)
     }
     /// `poll`: `pid`, which is at a place where it may stop, has used its turn. Whether it stops, since others wait for theirs.
     pub fn turn_over(&mut self, pid: u32, inst: &mut dyn Instance) -> bool {
-        let step = self.quantum_floor.is_some_and(|floor| inst.fuel() <= floor);
+        let step = self.step_end().is_some_and(|end| inst.fuel() <= end);
         if step {
             self.sync_from(inst).expect("no more used than was there");
             self.slice_stopped = true;
