@@ -79,8 +79,8 @@ where most saved runs compressed 600 MB; why is not known. The copy is also the 
 which a keystroke in a large program would pay. Skipping saves does not make a start faster while its time is in running
 the program.
 
-**To do:** choose the fuel bound from a measurement of replay. A device without the instance repeats the chain in one turn
-that nothing interrupts.
+**The fuel bound stays** ([measurements](#measurements)). A device without the instance repeats the chain in one turn that
+nothing interrupts.
 
 **It changes recorded outputs**: which steps save is part of a step's output.
 
@@ -141,7 +141,12 @@ Making noted steps again, for a loop of arithmetic with loads and stores (same s
 1,000,000,000 fuel and one more took 0.5 s with 64 KiB of memory touched and 1.4 s with 64 MiB, where one step takes 0.2 and
 0.5 s. `REPLAY_MAX_QUANTUM_FUEL` stays at four such steps. Programs that call more are slower than this loop, and so is a phone.
 
-Still to do: the start on a cold second device, and a replay of a real program.
+CPython in the image, warm, runs about 11,000,000,000 fuel a second on this server (600,000 dictionary entries: 5.1e9 fuel
+in 0.45 s, 2026-12-29), so a quantum chain of four such billions is under half a second of it. A phone is several times
+slower. Claude Code's memory is over the noting bound, so none of its steps are made again.
+
+A second device that opens the OS while Claude Code waits at its prompt, in the same harness, shows the screen after about
+25 s and then answers a key in 0.2 to 0.6 s. Of 25 s the second device's one thread was busy 23.
 
 ## Order
 

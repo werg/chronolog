@@ -5515,7 +5515,11 @@ interface QuantumAttempts {
   readonly repeated: (ref: string, checkpoint: ReplayCheckpoint) => Promise<RepeatedState | null>
 }
 
-export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
+export async function executeWasiProcV3Quantum(given: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
+  // A resume asks for all the pages it lacks at once. Without a way of its own for that (claim providers, for a public
+  // step) it asks as for any content: else each page is asked for by itself, and the step starts over after each.
+  const { fetchMissing } = given
+  const options = given.fetchNodes !== undefined || fetchMissing === undefined ? given : { ...given, fetchNodes: (nodes: readonly string[]) => fetchMissing({ nodes }) }
   const { cas, partition } = options
   const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const treeRoot = wasiDriveRoot(options.context)

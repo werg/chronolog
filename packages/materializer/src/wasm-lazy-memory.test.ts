@@ -234,6 +234,45 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     expect(output).toEqual(eager.output)
   })
 
+  it('a device that holds none of the image asks for the pages it missed together, through the fetcher of any content', async () => {
+    const s = await setup('io')
+    const cold = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const give = async (hash: string) => {
+      const node = (await s.cas.get(hash, 'any'))!
+      await cold.put(node.bytes, node.links, 'public')
+      return node
+    }
+    const copy = async (hash: string): Promise<void> => {
+      if (await cold.get(hash, 'public') === null) for (const link of (await give(hash)).links) await copy(link)
+    }
+    const program = await putWasmContinuationProgram(s.cas, s.compiled, 'public')
+    await copy(program.slice('cas:sha256-'.length))
+    const checkpoint = await give(s.checkpoint.slice('cas:sha256-'.length))
+    const { memoryRoot, stackRoot } = JSON.parse(new TextDecoder().decode(checkpoint.bytes)) as { memoryRoot: string; stackRoot: string }
+    await copy(stackRoot.slice('cas:sha256-'.length))
+    await give(memoryRoot.slice('cas:sha256-'.length))
+
+    // No `fetchNodes`: only the fetcher that a step asks for any content it lacks
+    const asked: number[] = []
+    clearWarmContinuationInstances()
+    const { output } = await executeWasiProcV3({
+      cas: cold, partition: 'public', context: {},
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000 },
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] } },
+      fetchMissing: async missing => {
+        const nodes = 'nodes' in missing ? missing.nodes : [missing.tree]
+        asked.push(nodes.length)
+        for (const hash of nodes) await give(hash)
+      },
+    })
+    clearWarmContinuationInstances()
+    expect(output).toEqual((await resume(s, s.cas, 'eager')).second.output)
+    // The step reads a dozen pages of 16 blocks each: a few requests bring them, not one for each
+    expect(Math.max(...asked)).toBeGreaterThan(16)
+    expect(asked.length).toBeLessThan(20)
+    clearWarmContinuationInstances()
+  })
+
   it('a page no device can supply stops the step as a missing node, never as an outcome', async () => {
     const s = await setup('io+fuel')
     // A cold store that lost page 77's leaf
