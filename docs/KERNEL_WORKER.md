@@ -296,7 +296,8 @@ a few named fixtures and prototypes excepted):
 A Cloudflare Worker compiles nothing at run time: its modules are part of its deployment. Such a host runs the
 one-shot programs that it was built with. `prebuildProgram(program, { maxMemoryBytes, hostMemoryBytes })` gives, where the
 host is built, the bytes of each module that a run of the program compiles, and `runtimeModules()` those that every run
-needs. The host gives them back compiled with `providePrebuiltPrograms({ modules, programs })`, before its first run.
+needs. The host gives them back compiled with `providePrebuiltPrograms({ modules, programs })`, before its first run
+(a `build` may be a function, for a host that keeps them packed until a run needs one).
 `compileWasm` then answers from these by the hash of the bytes. The functions of a program that go on after a stop are
 one module (`forms`) there; a device that can compile makes them when they are first needed. A run answers what it
 answers elsewhere. Another program, and a trap that needs the exact form of its program, fail as the host's

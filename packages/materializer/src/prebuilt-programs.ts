@@ -63,14 +63,17 @@ export function prebuildProgram(program: Uint8Array, { maxMemoryBytes, hostMemor
   return { key, build, modules, forms: { source: hashOf(source), functions: code.functions, callees: [...callees], exported: [...exported], module: bytes.slice() } }
 }
 
-/** What a host brings: each module compiled, and of each program the rest as `prebuildProgram` gave it. */
+/**
+ * What a host brings: each module compiled, and of each program the rest as `prebuildProgram` gave it. `build` may be a
+ * function, called when a run first needs it, so that a host with many programs need not hold them all in memory.
+ */
 export function providePrebuiltPrograms({ modules, programs }: {
   readonly modules: Readonly<Record<string, WebAssembly.Module>>
-  readonly programs: readonly (Pick<PrebuiltProgram, 'key' | 'build'> & { readonly forms: (PrebuiltForms & { readonly module: WebAssembly.Module }) | null })[]
+  readonly programs: readonly (Pick<PrebuiltProgram, 'key'> & { readonly build: Uint8Array | (() => Uint8Array); readonly forms: (PrebuiltForms & { readonly module: WebAssembly.Module }) | null })[]
 }): void {
   provideWasmModules(modules)
   for (const { key, build, forms } of programs) {
-    provideBuild(key, build)
+    provideBuild(key, typeof build === 'function' ? build : () => build)
     if (forms === null) continue
     const { source, functions, callees, exported, module } = forms
     provideForms(source, { module, holds: Array.from({ length: functions }, (_, n) => n), callees, exported })
