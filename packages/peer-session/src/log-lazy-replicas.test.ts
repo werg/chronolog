@@ -444,9 +444,9 @@ describe('lazy replicas', () => {
     expect(b.session.pendingDerivations()).toHaveLength(2)
     lease.release()
     expect(b.session.demand.held()).toEqual([])
-    // Acting through `demand.act` on the domain answers what waits there
+    // Acting through `demand.act` on the domain answers what waits there, topic by topic, the one that ran first here first
     const domainLease = await b.session.demand.act({ domain: '/' })
-    expect(inputs(b.runs)).toEqual([run(5, 0), run(6, 5), run(1, 0), run(7, 0)])
+    expect(inputs(b.runs)).toEqual([run(5, 0), run(6, 5), run(7, 0), run(1, 0)])
     expect(await states(b.session)).toEqual(await states(a.session))
     domainLease.release()
   }, 60_000)
