@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A bundled browser host can use the reducer workers.** `provideQuickJsWasm(load)` (`@chronolog/peer-session/worker`) says where the host serves QuickJS. Without it a reducer worker of a bundle that keeps the WebAssembly elsewhere failed with a 404.
 - **A large program's first start rewrites it with less work.** Checking that a module passes no longer writes the rewritten copy only to drop it, and the passes' output is no longer copied twice on its way out. For Clang (88 MB) on a server, preparing the split among workers takes 1.7 s instead of 2.2 s, rewriting the parts 6.1 s of processor time instead of 9.7 s, and joining them, without checking again what the split has checked, 1.4 to 2.1 s instead of 3.7 s. The join needs 1.5 GB of memory instead of 2.2 GB, and that memory is given back afterwards. The result has the same bytes.
 - **A browser stores large content faster.** A write of 32 KiB or more hashes its node with WebCrypto where the page has no native SHA-256, not with the JavaScript hasher.
 - **A second device no longer starts a large program's step over for each page of memory it lacks.** Missing pages were asked for together only by a step of a public topic that resumed page by page. In a private topic, and where a step read its memory whole, they came one at a time, 4 KiB each, and the step started over after each, so a device that joined a running program could be busy for many minutes before it showed anything.
