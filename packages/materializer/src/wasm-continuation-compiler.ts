@@ -3,7 +3,7 @@
  * proc-tree process runs in quanta and stops between them (docs/WASM_CONTINUATIONS.md). The work is
  * `compilePausing`'s; this names the program, its limits and what a checkpoint keeps of it.
  */
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, sha256, sha256Sync } from '@chronolog/canonical'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { VAL_F32 as F32, VAL_F64 as F64, VAL_I32 as I32, VAL_I64 as I64, VAL_V128 as V128, type NumericType } from './wasm-rules.js'
@@ -47,6 +47,12 @@ export interface WasmContinuationCompileOptions {
 const PAGE = 65_536
 const DEFAULT_STACK_BYTES = 256 * PAGE
 const hash = (bytes: Uint8Array): string => bytesToHex(sha256Sync(bytes))
+/**
+ * The same, by WebCrypto. A browser has no native hash it can call at once, and the portable one
+ * takes seconds for a large program's three: its source, the module and the prepared data.
+ */
+const hashAsync = async (bytes: Uint8Array): Promise<string> => bytesToHex(await sha256(bytes))
+type ProgramHashes = readonly [source: string, module: string, prepared: string]
 
 /** Compile options with every default filled in: two option sets that resolve alike build the same program. */
 export type ResolvedContinuationCompileOptions = Required<WasmContinuationCompileOptions>
@@ -85,17 +91,19 @@ const NAMES: Readonly<Record<NumericType, ContinuationNumericType>> = { [I32]: '
  * the side modules it loads.
  */
 export function compileWasmContinuationSync(source: Uint8Array, options: WasmContinuationCompileOptions): WasmContinuationProgram {
-  const { lowered, pausing, made } = begin(source, options)
-  return made(compilePausing(lowered, pausing))
+  const { raw, lowered, pausing, made } = begin(source, options)
+  const program = compilePausing(lowered, pausing)
+  return made(program, [hash(raw), hash(program.bytes), hash(program.source)])
 }
 
 /** The same program. `elsewhere`: who emits most of a large one. */
 export async function compileWasmContinuation(source: Uint8Array, options: WasmContinuationCompileOptions, elsewhere?: EmitElsewhere): Promise<WasmContinuationProgram> {
-  const { lowered, pausing, made } = begin(source, options)
-  return made(elsewhere === undefined ? compilePausing(lowered, pausing) : await compilePausingElsewhere(lowered, pausing, elsewhere))
+  const { raw, lowered, pausing, made } = begin(source, options)
+  const program = elsewhere === undefined ? compilePausing(lowered, pausing) : await compilePausingElsewhere(lowered, pausing, elsewhere)
+  return made(program, await Promise.all([hashAsync(raw), hashAsync(program.bytes), hashAsync(program.source)]))
 }
 
-function begin(source: Uint8Array, options: WasmContinuationCompileOptions): { readonly lowered: Uint8Array; readonly pausing: PausingOptions; readonly made: (program: PausingProgram) => WasmContinuationProgram } {
+function begin(source: Uint8Array, options: WasmContinuationCompileOptions): { readonly lowered: Uint8Array; readonly pausing: PausingOptions; readonly raw: Uint8Array; readonly made: (program: PausingProgram, hashes: ProgramHashes) => WasmContinuationProgram } {
   const raw = new Uint8Array(source)
   const { maxMemoryBytes, stackMemoryBytes, maxCounterBytes, allowWasi, side, polls, residency } = resolveContinuationCompileOptions(options)
   if (!Number.isSafeInteger(maxMemoryBytes) || maxMemoryBytes < PAGE || maxMemoryBytes % PAGE !== 0 ||
@@ -115,9 +123,9 @@ function begin(source: Uint8Array, options: WasmContinuationCompileOptions): { r
     ...(linking === undefined ? {} : { linking }),
     ...(residency ? { pages: 'checked' as const } : {}),
   }
-  return { lowered, pausing, made: program => ({
+  return { raw, lowered, pausing, made: (program, [sourceHash, moduleHash, preparedHash]) => ({
     format: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM,
-    sourceHash: hash(raw), moduleHash: hash(program.bytes), bytes: program.bytes, preparedHash: hash(program.source), prepared: program.source,
+    sourceHash, moduleHash, bytes: program.bytes, preparedHash, prepared: program.source,
     maxMemoryBytes, stackMemoryBytes, maxCounterBytes,
     globals: program.globals.map(({ index, type }) => {
       const bits = pauseGlobalBits(index)

@@ -1,9 +1,9 @@
-import { hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { compileWasmContinuation, compileWasmContinuationSync } from './wasm-continuation-compiler.js'
 import { WasmReader } from './wasm-instrumentation.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -137,6 +137,15 @@ describe('resumable compiler', () => {
       expect(maxLocals(await compileWasmContinuation(many, { ...limits, polls }))).toBeLessThanOrEqual(16)
     }
   }, 120_000)
+
+  it('names the same hashes whether it hashes at once or by WebCrypto', async () => {
+    const options = { ...limits, polls: 'io' as const }
+    const atOnce = compileWasmContinuationSync(ECHO, options), waited = await compileWasmContinuation(ECHO, options)
+    expect(waited).toEqual(atOnce)
+    expect(waited.sourceHash).toBe(bytesToHex(sha256Sync(ECHO)))
+    expect(waited.moduleHash).toBe(bytesToHex(sha256Sync(waited.bytes)))
+    expect(waited.preparedHash).toBe(bytesToHex(sha256Sync(waited.prepared)))
+  })
 
   it('builds the same program for the same options', async () => {
     for (const polls of ['io', 'io+fuel'] as const) {
