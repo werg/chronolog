@@ -129,3 +129,5 @@ pub(crate) fn content_hash(value: &Json) -> Option<Hash> {
 pub(crate) fn unusual(what: &str, hash: &Hash) -> Stop {
     Stop::Unsupported(alloc::format!("the log as files ({what} {} in another form than today's)", hex(hash)))
 }
+
+saved_in_place!(Log { staged, reads, seen, counted, repeated, heard } inner { files } kept { asks, writes_allowed, answers });

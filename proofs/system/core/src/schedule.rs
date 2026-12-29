@@ -1767,6 +1767,21 @@ impl ProcessSchedule {
     }
 }
 
+saved!(ProcessEnd { exit_code, signal });
+saved_enum!(End { 0 => Read, 1 => Write });
+saved_enum!(FutexWord { 0 => Local(at), 1 => Shared(region, at) });
+saved!(OutsideWait { stdin, until, http, event, fed, news });
+saved_enum!(Wait { 0 => Child { pid, group, news }, 1 => Pipe { ends, room, outside }, 2 => Futex { at, outside } });
+saved_enum!(State { 0 => Ready, 1 => Running, 2 => Waiting(wait) });
+saved!(Timer { due, elapsed });
+saved!(Thread { of, state, timer, interrupted });
+saved!(Scheduled { parent, session, group, end, stopped, ending, news, threads, memory, ended_at, ends });
+saved!(Pipe { bytes, extra_len, fed, readers, writers, kept_read, kept_write });
+saved!(ProcessSchedule {
+    next_pid, next_pipe, cut, running, memory, ready, waiting, threads, procs, pipes, limit_memory, limit_processes, crowded, ends, halted,
+    released,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -86,6 +86,42 @@ export function segmentsFit(bytes: Uint8Array, host: SegmentHost = {}): boolean 
   return fit
 }
 
+/** How long the table is, as a program begins, that it exports for its libraries to share; null where it exports none. */
+export function sharedTableLength(bytes: Uint8Array): number | null {
+  const r = new WasmReader(bytes), tables: number[] = []
+  const table = (): void => {
+    skipValType(r)
+    const flags = r.byte()
+    tables.push(r.u32())
+    if ((flags & 1) !== 0) r.u32()
+  }
+  r.pos = 8
+  while (!r.done) {
+    const id = r.byte(), size = r.u32(), end = r.pos + size
+    if (id === 2) {
+      for (let n = r.u32(); n > 0; n--) {
+        r.name()
+        r.name()
+        const kind = r.byte()
+        if (kind === 1) table()
+        else if (kind === 0) r.u32()
+        else if (kind === 2) { const flags = r.byte(); r.u32(); if ((flags & 1) !== 0) r.u32() }
+        else if (kind === 3) { skipValType(r); r.byte() }
+        else { r.byte(); r.u32() }
+      }
+    } else if (id === 4) {
+      for (let n = r.u32(); n > 0; n--) table()
+    } else if (id === 7) {
+      for (let n = r.u32(); n > 0; n--) {
+        const name = r.name(), kind = r.byte(), index = r.u32()
+        if (kind === 1 && name === '__indirect_function_table') return tables[index] ?? null
+      }
+    }
+    r.pos = end
+  }
+  return null
+}
+
 /** The i32 value of a constant expression, or undefined when it gives a value of another type. */
 function constant(r: WasmReader, globals: readonly (number | undefined)[]): number | undefined {
   const stack: (number | undefined)[] = []

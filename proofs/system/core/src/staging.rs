@@ -271,3 +271,20 @@ fn list_node(text: Option<&Hash>, names: &[Hash], digit: usize) -> Hash {
     links.dedup();
     cas_node_hash(doc.as_bytes(), &links)
 }
+
+saved!(Phase { deleted, written, times });
+saved!(Deleted { path, anew });
+saved_enum!(Sealed { 0 => Phase(phase), 1 => Move(command) });
+/// Its name is computed again where it is asked for.
+impl crate::saved::Saved for Written {
+    fn save(&self, w: &mut crate::saved::Writer) {
+        use crate::saved::Saved;
+        let Self { path, node, ino, named: _ } = self;
+        path.save(w);
+        node.save(w);
+        ino.save(w);
+    }
+    fn read(r: &mut crate::saved::Reader) -> Option<Self> {
+        Some(Self { path: crate::saved::Saved::read(r)?, node: crate::saved::Saved::read(r)?, ino: crate::saved::Saved::read(r)?, named: Default::default() })
+    }
+}

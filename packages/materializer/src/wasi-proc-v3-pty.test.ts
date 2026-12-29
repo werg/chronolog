@@ -214,9 +214,10 @@ describe('the terminal that a long-running job is at', () => {
 
 describe('a proof', () => {
   it('is refused for what the proof guest does not have, and made for the rest of the same calls', async () => {
-    expect((await proves(`${num($('kill', 1, 0))} ${num($('kill', 1, 18))} ${num($('waitpid', -1, 36, 1))}`)).output).toMatchObject({ exitCode: 0, stdout: '0 0 12 ' })
+    // No child is there: the caller's group and `WUNTRACED` answer as any child does
+    const waits = `${num($('waitpid', -1, 36, 1))} ${num($('waitpid', 0, 36, 1))} ${num($('waitpid', -1, 36, 2))}`
+    expect((await proves(`${num($('kill', 1, 0))} ${num($('kill', 1, 18))} ${waits}`)).output).toMatchObject({ exitCode: 0, stdout: '0 0 12 12 12 ' })
     await expect(proves(PTMX)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:/dev/ptmx')
     await expect(proves(drop($('kill', 1, 19)))).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:a stopped process')
-    await expect(proves(num($('waitpid', -1, 36, 2)))).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:waitpid')
   })
 })

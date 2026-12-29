@@ -200,3 +200,6 @@ impl Shared {
         self.look(pid)
     }
 }
+
+saved!(Signals { caught, ignored, blocked, pending });
+saved!(Begins { blocked, ignored });

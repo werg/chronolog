@@ -6,6 +6,7 @@
 //! method of this module runs a program, so none is entered while another of it runs.
 
 use alloc::collections::BTreeMap;
+use crate::saved::{Reader, Saved, Writer};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -101,6 +102,8 @@ impl<E: Engine> HostDispatch for CoreHost<'_, E> {
 
 pub struct JobProcess<E: Engine> {
     pub program: E::Program,
+    /// Which of the executables that is. None: the program that the job was given.
+    exe: Option<usize>,
     pub budget: Option<usize>,
     pub process: Process,
     pub live: Option<E::Live>,
@@ -108,8 +111,8 @@ pub struct JobProcess<E: Engine> {
 }
 
 impl<E: Engine> JobProcess<E> {
-    fn new(program: E::Program, budget: Option<usize>, process: Process) -> Self {
-        Self { program, budget, process, live: None, asked_linker: false }
+    fn new(exe: Option<usize>, program: E::Program, budget: Option<usize>, process: Process) -> Self {
+        Self { program, exe, budget, process, live: None, asked_linker: false }
     }
 }
 
@@ -139,6 +142,8 @@ pub struct Job<E: Engine> {
     pub sh: Shared,
     procs: BTreeMap<u32, JobProcess<E>>,
     caller: Option<usize>,
+    /// The process whose turn a step ended inside of, and the fuel there was when that turn began.
+    cut: Option<(u32, u64)>,
 }
 
 fn errno(refused: Refused) -> u32 {
@@ -156,11 +161,69 @@ impl<E: Engine> Job<E> {
     /// A job of one process, which runs `program`. `caller`: the budget of the process that asked for the job.
     pub fn new(engine: Rc<E>, mut sh: Shared, program: E::Program, first: Process, caller: Option<usize>) -> Self {
         sh.schedule = ProcessSchedule::default();
-        let first = JobProcess::new(program, sh.budget, first);
-        Job { engine, sh, procs: BTreeMap::from([(1, first)]), caller }
+        let first = JobProcess::new(None, program, sh.budget, first);
+        Job { engine, sh, procs: BTreeMap::from([(1, first)]), caller, cut: None }
+    }
+
+    /// The job as it is between two turns, for [`Job::load`]. `image` writes a program that has begun: its memory, globals and
+    /// frames are the engine's to say how.
+    pub fn save(&self, w: &mut Writer, image: &mut dyn FnMut(&E::Live, &mut Writer)) {
+        self.sh.save_state(w);
+        self.caller.save(w);
+        self.cut.save(w);
+        self.procs.len().save(w);
+        for (pid, proc) in &self.procs {
+            let JobProcess { program: _, exe, budget, process, live, asked_linker } = proc;
+            pid.save(w);
+            exe.save(w);
+            budget.save(w);
+            process.save(w);
+            asked_linker.save(w);
+            live.is_some().save(w);
+            if let Some(live) = live {
+                image(live, w);
+            }
+        }
+    }
+
+    /// The job that [`Job::save`] wrote. `sh` is set up as for the job's first step, `first` is the program that the job was
+    /// given, and `image` reads a program back.
+    pub fn load(
+        engine: Rc<E>,
+        mut sh: Shared,
+        first: E::Program,
+        r: &mut Reader,
+        image: &mut dyn FnMut(Option<usize>, &E::Program, &mut Reader) -> Option<E::Live>,
+    ) -> Option<Self> {
+        sh.load_state(r)?;
+        let caller = Saved::read(r)?;
+        let cut = Saved::read(r)?;
+        let mut procs = BTreeMap::new();
+        for _ in 0..usize::read(r)? {
+            let pid = u32::read(r)?;
+            let exe = Option::<usize>::read(r)?;
+            let program = match exe {
+                None => first.clone(),
+                Some(exe) if exe < sh.executables.len() => engine.child(&sh, exe).ok()?,
+                Some(_) => return None,
+            };
+            let mut proc = JobProcess::new(exe, program, Saved::read(r)?, Saved::read(r)?);
+            proc.asked_linker = Saved::read(r)?;
+            if bool::read(r)? {
+                proc.live = Some(image(exe, &proc.program, r)?);
+            }
+            procs.insert(pid, proc);
+        }
+        Some(Job { engine, sh, procs, caller, cut })
     }
 
     pub fn next(&mut self) -> Result<Next<E>, Stop> {
+        // Nothing has happened since the step ended, so it goes on as it was
+        if let Some((pid, from)) = self.cut.take() {
+            let mut turning = Turning { pid, proc: self.procs.remove(&pid).expect("a process that runs"), from };
+            self.sh.mark_turn(turning.live());
+            return Ok(Next::Run(turning));
+        }
         loop {
             match self.sh.next() {
                 Pick::Done(end) => return Ok(Next::Done(end)),
@@ -221,6 +284,11 @@ impl<E: Engine> Job<E> {
 
     /// The turn is over, and the program stopped this way. None: it went back to who asked for it, with more to do.
     pub fn leave(&mut self, mut turning: Turning<E>, ran: Result<Option<Turn>, End>) -> Result<(), Stop> {
+        if core::mem::take(&mut self.sh.mid_turn) && matches!(ran, Ok(Some(Turn::After))) {
+            self.cut = Some((turning.pid, turning.from));
+            self.procs.insert(turning.pid, turning.proc);
+            return Ok(());
+        }
         let result = self.stopped(&mut turning, ran);
         self.turn_ends(turning, result)
     }
@@ -373,7 +441,7 @@ impl<E: Engine> Job<E> {
                         self.sh.start_signals(child as i32, table.begins());
                         let budget = self.budget(proc.budget, exe, max_fuel);
                         let (sink, depth) = (proc.process.sink, proc.process.depth());
-                        self.procs.insert(child, JobProcess::new(program, budget, Process::build(launch, table, sink, depth)));
+                        self.procs.insert(child, JobProcess::new(Some(exe), program, budget, Process::build(launch, table, sink, depth)));
                         live.answer_pending(0, &[(pid_out as usize, &child.to_le_bytes())]);
                     }
                 }
@@ -432,7 +500,7 @@ impl<E: Engine> Job<E> {
         table.pid = pid as i32;
         let budget = self.budget(proc.budget, exe, max_fuel);
         let (sink, depth) = (proc.process.sink, proc.process.depth());
-        let new = JobProcess::new(program, budget, Process::build(launch, table, sink, depth));
+        let new = JobProcess::new(Some(exe), program, budget, Process::build(launch, table, sink, depth));
         let mut was = core::mem::replace(proc, new).process;
         self.sh.close_handles(was.table_mut());
         proc.process.keep(&was);
@@ -460,7 +528,7 @@ impl<E: Engine> Job<E> {
         let process = parent.process.fork_clone(&mut self.sh, child as i32);
         self.sh.fork_maps(pid as i32, child as i32);
         self.sh.fork_signals(pid as i32, pid, child as i32);
-        self.procs.insert(child, JobProcess { program: parent.program.clone(), budget: parent.budget, process, live: Some(copy), asked_linker: false });
+        self.procs.insert(child, JobProcess { program: parent.program.clone(), exe: parent.exe, budget: parent.budget, process, live: Some(copy), asked_linker: false });
         live.answer_pending(0, &[(pid_out, &child.to_le_bytes())]);
         Ok(())
     }

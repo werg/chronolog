@@ -231,7 +231,7 @@ Such a run is refused by name, and never proved differently. What the prover its
 - **Jobs whose order isn't known.** One in which a program starts another or waits that the runtime may be unable to stop
   there (`may_run_whole` in `admission.rs`): with passive segments, reference values, several tables or very large functions.
 - **Terminals and stopped processes.** A run that opens a terminal (`/dev/ptmx`), in which a
-  signal stops a process or drops one that is queued, or that calls `waitpid` with 2, 8 or a process group.
+  signal stops a process or drops one that is queued.
 - **Exchanges with the outside.** A run that opens `/dev/http`. One that only looks at it or at a terminal's device, or lists `/dev`, has a proof.
 - **Watching files, waiting for many descriptors, and holding a place.** A run that calls `watch_open`, `event_open`, `sig_open`, `epoll_open` or `path_hold`.
 - **With `processes`:** `chronolog_proc.spawn`, a start

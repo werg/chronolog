@@ -767,7 +767,7 @@ function v3Module(mod: CompiledV3Module, { awaited, inPlace }: RunPrograms): Web
  * does not have or has with another type, or with a start function no host can call. Answers whether
  * it has a start function.
  */
-function assertCallable(program: Uint8Array, dynamic: boolean): boolean {
+export function assertCallable(program: Uint8Array, dynamic: boolean): boolean {
   const calls = declaredCalls(program, '_start')
   if (calls.start !== undefined && !startFits(calls.start)) throw new WasmModuleRejectedError('start_type')
   assertCallsOffered(calls, 'one-shot', dynamic)

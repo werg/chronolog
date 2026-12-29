@@ -206,3 +206,7 @@ impl ProcessMaps {
 pub fn anon_buffer(size: usize) -> Vec<u8> {
     vec![0u8; size]
 }
+
+saved_enum!(SharedTarget { 0 => File { desc, file_id }, 1 => Anon(id) });
+saved!(SharedMap { addr, len, prot, offset, target, writable, region, behind });
+saved!(ProcessMaps { maps });

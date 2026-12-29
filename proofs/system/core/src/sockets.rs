@@ -342,3 +342,12 @@ impl Net {
         (ends, files)
     }
 }
+
+saved_enum!(EndpointKind { 0 => Read, 1 => Write, 2 => Both, 3 => Socket });
+saved_enum!(Passed { 0 => Handle(handle), 1 => File(file) });
+saved!(PassedWith { at, end, fds });
+saved!(Endpoint {
+    id, kind, domain, sock_type, refs, reads, writes, address, bound, peer_address, lost, breaks, broken, peer, backlog, pending, passed, taken,
+    fifo, alone, holders,
+});
+saved!(Net { endpoints, next_id, next_port, bound, under_way, locks });

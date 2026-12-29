@@ -1840,7 +1840,6 @@ export class WasiExt<F extends FileDescription> {
       const any = pid <= 0
       if (!this.valid(out, any ? 8 : 4)) return FAULT
       const { scheduler } = this.host, { schedule } = scheduler, me = this.table.pid, news = options & (NEWS_STOPPED | NEWS_CONTINUED)
-      if (news !== 0 || any && pid !== -1) scheduler.halts?.('waitpid')
       if (!(options & 1) && schedule.interrupted(me)) return AGAIN
       const about = { ...(any && pid !== -1 ? { group: pid === 0 ? schedule.placeOf(me)!.group : -pid } : {}), ...(news === 0 ? {} : { news }) }
       const wait = !(options & 1) && !this.signalled(), child = any ? schedule.firstToTell(me, about) : pid

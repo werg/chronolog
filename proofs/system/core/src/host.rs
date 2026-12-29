@@ -16,7 +16,7 @@
 use crate::content::{Content, Hash, Stored};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
 use crate::memory::Mem;
-use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
+use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, ReapOutcome, NEWS_CONTINUED, NEWS_STOPPED, PROCESS_TURN_FUEL};
 use crate::script::{program_of, starts_another, Holds, Not, ProgramFiles, SCRIPT_HEAD};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
 use crate::signals::{Begins, Signals};
@@ -432,6 +432,10 @@ pub struct Shared {
     pub quantum_floor: Option<i64>,
     /// Set to `true` by `turn_over` when the slice reached `quantum_floor`.
     pub slice_stopped: bool,
+    /// The fuel at which the turn that is under way ends.
+    pub(crate) turn_end: i64,
+    /// `turn_over` stopped a program only since the step is over: its turn goes on in the next one.
+    pub(crate) mid_turn: bool,
 }
 
 impl Shared {
@@ -654,22 +658,29 @@ impl Shared {
     /// `beginTurn`: a process has a whole turn from here on, once it has paid for what it takes (`take_shared`).
     pub fn begin_turn(&mut self, inst: &mut dyn Instance) {
         let left = inst.fuel();
-        let regular = if left > PROCESS_TURN_FUEL as i64 { left - PROCESS_TURN_FUEL as i64 } else { -1 };
-        let floor = self.quantum_floor.map_or(regular, |q| regular.max(q));
-        inst.set_turn_end(floor);
+        self.turn_end = if left > PROCESS_TURN_FUEL as i64 { left - PROCESS_TURN_FUEL as i64 } else { -1 };
+        self.mark_turn(inst);
+    }
+    /// Has `inst` ask at the end of its turn, or of the step if that is sooner.
+    pub(crate) fn mark_turn(&mut self, inst: &mut dyn Instance) {
+        inst.set_turn_end(self.quantum_floor.map_or(self.turn_end, |step| self.turn_end.max(step)));
     }
     /// `poll`: `pid`, which is at a place where it may stop, has used its turn. Whether it stops, since others wait for theirs.
     pub fn turn_over(&mut self, pid: u32, inst: &mut dyn Instance) -> bool {
-        if let Some(q) = self.quantum_floor {
-            if inst.fuel() <= q {
-                self.sync_from(inst).expect("no more used than was there");
-                self.slice_stopped = true;
+        let step = self.quantum_floor.is_some_and(|floor| inst.fuel() <= floor);
+        if step {
+            self.sync_from(inst).expect("no more used than was there");
+            self.slice_stopped = true;
+            // A step that ends inside of a turn changes nothing about it. Where the turn is over too, it ends as it would have
+            if inst.fuel() > self.turn_end {
+                self.mid_turn = true;
                 return true;
             }
         }
         if !self.schedule.contended() {
             self.begin_turn(inst);
-            return false;
+            self.mid_turn = step;
+            return step;
         }
         self.sync_from(inst).expect("no more used than was there");
         self.schedule.pass(pid);
@@ -3600,31 +3611,37 @@ impl Process {
                     return unsupported("wait of a program that cannot stop");
                 }
                 sh.charge_host(inst, 0)?;
-                if s(2) & !11 != 0 {
+                if s(2) & !(1 | NEWS_STOPPED as i32 | NEWS_CONTINUED as i32) != 0 {
                     return Ok(ERRNO_INVAL);
                 }
-                // Who was stopped or goes on, and the children of a process group
-                if s(2) & !1 != 0 || s(0) == 0 || s(0) < -1 {
-                    return unsupported("waitpid of process groups, or with WUNTRACED or WCONTINUED");
-                }
-                // Any child (-1) answers with its status and then its PID
-                let (me, any) = (self.table.pid as u32, s(0) == -1);
+                // Any child (-1) and any of a process group (0: the caller's; -group) answer with the status and then the PID
+                let (me, any) = (self.table.pid as u32, s(0) <= 0);
                 if !valid(&inst.memory(), s(1), if any { 8 } else { 4 }) {
                     return Ok(ERRNO_FAULT);
                 }
                 if (s(2) & 1) == 0 && sh.schedule.interrupted(me) {
                     return Ok(ERRNO_AGAIN);
                 }
+                let group = match s(0) {
+                    0 => sh.schedule.place_of(me).map(|(_, group)| group),
+                    pid if pid < -1 => Some(pid.unsigned_abs()),
+                    _ => None,
+                };
+                let news = u(2) & (NEWS_STOPPED | NEWS_CONTINUED);
                 let wait = (s(2) & 1) == 0 && !sh.signalled(self.table.pid);
-                let Some(child) = (if any { sh.schedule.first_ended(me) } else { Some(s(0) as u32) }) else {
+                let Some(child) = (if any { sh.schedule.first_to_tell(me, group, news) } else { Some(s(0) as u32) }) else {
                     return Ok(ERRNO_CHILD);
                 };
-                match sh.schedule.reap(me, child, wait) {
+                match sh.schedule.reap_ext(me, child, wait, group, news).map_err(Stop::Fault)? {
                     None => Ok(ERRNO_CHILD),
                     Some(None) if wait => turn(Turn::Again),
                     Some(None) => Ok(ERRNO_AGAIN),
-                    Some(Some(end)) => {
-                        let status = end.signal.map_or((end.exit_code & 255) << 8, |signal| signal & 0x7f);
+                    Some(Some(told)) => {
+                        let status = match told {
+                            ReapOutcome::Stopped(signal) => signal << 8 | 0x7f,
+                            ReapOutcome::Continued => 0xffff,
+                            ReapOutcome::End(end) => end.signal.map_or((end.exit_code & 255) << 8, |signal| signal & 0x7f),
+                        };
                         set_u32(&mut inst.memory(), u64::from(u(1)), status as u32)?;
                         if any {
                             set_u32(&mut inst.memory(), u64::from(u(1)) + 4, child)?;
@@ -6204,3 +6221,17 @@ fn overlay_slot(path: &str) -> Option<(bool, String)> {
 
 #[allow(dead_code)]
 const _UNUSED: [u32; 3] = [ERRNO_EXIST, ERRNO_NOTDIR, ERRNO_ROFS];
+
+saved!(Budget { left, above });
+saved_enum!(FdKind { 0 => Stdin, 1 => Stdout, 2 => Stderr, 3 => Preopen, 4 => File, 5 => Dir, 6 => Device, 7 => Chronolog });
+saved!(OpenFd { refs, kind, path, writable, write_only, append, offset, data, base, dirty, package_dir, file, detached, request });
+saved!(Sink { stdout, stdout_total, stderr, stderr_total });
+saved!(Table { files, handles, nonblock, cloexec, cwd, umask, begins, net, pid, ppid, first });
+saved!(Process { args, env_bytes, env, rng_counter, last_out, table, next_fd, sink, depth, sent });
+saved_in_place!(Shared {
+    remaining, slept, exhausted, wasm_ops, budgets, budget, budget_from, floor, descs, nets, sinks, spawn_count, superuser, anon_buffers,
+    all_maps, signals, last, killed_pids, root_signal, user_reads, schedule, given, turn_end, mid_turn,
+} inner { vfs } kept {
+    limit, time_ms, elapsed_ms, intent_id, max_memory_bytes, packages, executables, posix_processes, proven, quantum_floor, slice_stopped,
+    users,
+});

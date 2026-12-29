@@ -1,0 +1,12 @@
+[package]
+name = "chronolog-job-device"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The job engine as a device runs it: the core compiled to WebAssembly, programs beside it (docs/JOB_ENGINE.md)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../core" }

@@ -18,6 +18,8 @@ extern crate alloc;
 #[cfg(not(target_os = "zkvm"))]
 extern crate std;
 
+#[macro_use]
+pub mod saved;
 pub mod admission;
 pub mod body_walk;
 pub mod calls;

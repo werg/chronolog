@@ -1607,6 +1607,15 @@ pub fn parse_cas_ref(s: &str) -> Option<[u8; 32]> {
     parse_hex32(s.strip_prefix("cas:sha256-")?)
 }
 
+saved_enum!(NodeKind { 0 => File, 1 => Dir, 2 => Symlink, 3 => Device });
+saved!(OverlayNode { kind, ino, mode, bytes, base, target, updated_at_ms, mtime_ns, unset, program, phase });
+saved!(DirItem { name, kind, ino, fifo });
+saved_in_place!(Vfs {
+    passed_ns, shown_ns, changed, mnt_overlay, mnt_deleted, flushed_paths, in_slices, tmp_nodes, nix_nodes, read_entries, read_dirs,
+    read_mounted, read_mnt, times, left_open, arrived, to_tell, modes, next_ino, inodes, inodes_chosen, tmp_next_ino, moves, phase,
+    phase_deleted, sealed, sealed_present, sealed_gone, held,
+} inner { log } kept { drive, packages, posix, time_ms, intent_id });
+
 #[cfg(test)]
 mod tests {
     use super::*;

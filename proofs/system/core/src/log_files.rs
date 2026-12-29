@@ -20,6 +20,9 @@ pub const ROOTS: [&str; 4] = ["db", "src", "sys", "www"];
 #[derive(Default)]
 pub(crate) struct Known {
     pub owed: Vec<u64>,
+    /// The source directories that have been paid for. The run keeps them read, and a step that goes on from a saved state
+    /// reads them again for nothing.
+    paid: BTreeSet<Hash>,
     topics: Option<Rc<Vec<String>>>,
     source: Option<Option<String>>,
     base: Option<Base>,
@@ -341,6 +344,7 @@ impl Tree<'_> {
             return Ok(tree.clone());
         }
         let bad = || unusual("the source directory", &root);
+        let owed_before = self.log.files.owed.len();
         let (value, links) = self.list_node(&root)?;
         let named = value.get("text").ok_or_else(bad)?;
         if text(named, "profile") == Some("authored-content-v1") {
@@ -376,6 +380,9 @@ impl Tree<'_> {
             }
         }
         let entries = Rc::new(entries);
+        if !self.log.files.paid.insert(root) {
+            self.log.files.owed.truncate(owed_before);
+        }
         self.log.files.trees.insert(root, entries.clone());
         Ok(entries)
     }
@@ -891,3 +898,6 @@ fn source_entry(entry: &Json) -> Option<(String, Entry)> {
     };
     Some((name.clone(), Entry { mode: mode.clone(), content: Some(content) }))
 }
+
+saved!(Base { topic, tree });
+saved_in_place!(Known { owed, paid, topics, source, base, databases, schemas } kept { trees, sites });

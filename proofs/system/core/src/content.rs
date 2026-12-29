@@ -359,3 +359,36 @@ impl Content {
         }
     }
 }
+
+impl crate::saved::Saved for Content {
+    fn save(&self, w: &mut crate::saved::Writer) {
+        use crate::saved::Saved;
+        match self {
+            Content::Held(bytes) => {
+                let hash = crate::statement::sha256(&[bytes]);
+                0u8.save(w);
+                hash.save(w);
+                w.blobs.entry(hash).or_insert_with(|| bytes.clone());
+            }
+            Content::Stored(file) => match file.shape {
+                Shape::Blob { root, height } => (1u8, (file.len, (root, height))).save(w),
+                Shape::Pages { manifest, root, depth, page } => (2u8, (file.len, (manifest, (root, (depth, page))))).save(w),
+            },
+        }
+    }
+    fn read(r: &mut crate::saved::Reader) -> Option<Self> {
+        use crate::saved::Saved;
+        let kind = u8::read(r)?;
+        if kind == 0 {
+            let hash = <Hash>::read(r)?;
+            return Some(Content::Held(r.blobs.get(&hash)?.clone()));
+        }
+        let len = u64::read(r)?;
+        let shape = match kind {
+            1 => Shape::Blob { root: Saved::read(r)?, height: Saved::read(r)? },
+            2 => Shape::Pages { manifest: Saved::read(r)?, root: Saved::read(r)?, depth: Saved::read(r)?, page: Saved::read(r)? },
+            _ => return None,
+        };
+        Some(Content::Stored(Rc::new(Stored { nodes: r.nodes.clone(), len, shape })))
+    }
+}
