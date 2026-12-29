@@ -12,6 +12,7 @@ import {
   type WasmEmittedVariant, type WasiProgramBuilds,
 } from './program-builds.js'
 import { clearSideBuilds, createEmittedModuleBuilds, putEmittedWasmBuild, readEmittedWasmBuild } from './wasi-proc-v3-quantum.js'
+import { BuildsAhead } from './program-builds.js'
 import { assemble } from './wasm-deep-calls-test-programs.js'
 
 /** A small resident-eligible Wasm module that loops, reads/writes memory, and returns a sum. */
@@ -228,6 +229,20 @@ describe('emitted module builds (Part B)', () => {
     await later.keep!()
     expect([...kept.keys()]).toEqual([emittedBuildKey(program.preparedHash, UNGUARDED)])
     expect(await later.find(program.preparedHash, UNGUARDED)).toEqual(bytes)
+  })
+
+  it('are kept and taken by a run whose builds go through those made ahead', async () => {
+    const program = await compileWasmContinuation(makeLoopModule(11), { maxMemoryBytes: 4 * 65_536, residency: true, polls: 'io+fuel' })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const kept = new Map<string, string>()
+    const builds = new BuildsAhead().forRun({ find: () => undefined, built: () => {}, own: k => kept.get(k), keep: (k, r) => { kept.set(k, r) } })
+    const bytes = emitWasmContinuationModule(program, UNGUARDED)
+    const run = createEmittedModuleBuilds({ cas, partition: 'public', builds })
+    run.saw!(program.preparedHash)
+    run.made!(program.preparedHash, UNGUARDED, bytes)
+    await run.keep!()
+    expect([...kept.keys()]).toEqual([emittedBuildKey(program.preparedHash, UNGUARDED)])
+    expect(await createEmittedModuleBuilds({ cas, partition: 'public', builds }).find(program.preparedHash, UNGUARDED)).toEqual(bytes)
   })
 
   // A stored program's `prepared` data is taken on its sender's word, as its `bytes` are: what one run is

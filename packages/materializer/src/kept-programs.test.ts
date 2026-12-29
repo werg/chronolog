@@ -40,7 +40,7 @@ async function two(idleMs = 5) {
   const host = new WorkerReducerHost({ spawn: () => { const w = new FakeWorker(); workers.push(w); return w }, maxWorkers: 2, spareAfterMs: 1, idleMs })
   open.push(host)
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = host.sandbox({})
-  const run = (job: DerivationJob) => sandbox.runJob!(job, { cas })
+  const run = (job: DerivationJob) => sandbox.runJob(job, { cas })
   await settled()
   const both = [run(step()), run(step())]
   await vi.waitFor(() => { expect(workers.map(w => w.jobs.length)).toEqual([1, 1]) })
@@ -127,7 +127,7 @@ describe('what a step stored', () => {
     })
     let write!: () => void
     store.gate = new Promise(resolve => { write = resolve })
-    const ran = sandbox.runJob!(step(), { cas })
+    const ran = sandbox.runJob(step(), { cas })
     await vi.waitFor(() => { expect(worker.jobs).toHaveLength(1) })
     resetPerfCounters()
     worker.finish(durable)
@@ -187,7 +187,7 @@ it('a job waits for the worker that is starting, and runs here where none can st
   for (const starts of [true, false]) {
     const worker = new FakeWorker(true), host = new WorkerReducerHost({ spawn: () => worker, maxWorkers: 1 })
     open.push(host)
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), ran = host.sandbox({}).runJob!(step(), { cas }).then(() => 'answered', () => 'refused')
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), ran = host.sandbox({}).runJob(step(), { cas }).then(() => 'answered', () => 'refused')
     await settled()
     expect([worker.jobs.length, host.poolStats().inProcessCalls]).toEqual([0, 0])
     if (starts) {

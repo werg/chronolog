@@ -221,7 +221,7 @@ describe('a noted step', () => {
       } }), sandbox = host.sandbox({})
       try {
         for (let i = start; i < texts.length; i++) {
-          const { output } = await sandbox.runJob!({
+          const { output } = await sandbox.runJob({
             kind: 'wasi-proc-v3', descriptor: s.descriptor, context: s.context, partition: 'public',
             inputs: { timeMs: i + 2, intentId: String(i + 2).padStart(64, '0'), quantum: {
               entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 1_000_000_000,

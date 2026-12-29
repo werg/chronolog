@@ -93,7 +93,7 @@ function relay(actions: readonly Action[], mallory: Identity) {
         logId: LOG_ID, id: identity.id, signingSeed: identity.signingSeed, lifetime,
         now: () => Date.now(),
         mayUseSignals: key => readers.has(key),
-        keyOf, missesKey: () => undefined,
+        keyOf, missesKey: () => undefined, passKey: () => undefined,
         isReader: key => readers.has(key),
         seal: (_topic, text) => Promise.resolve({ kind: 'clear', text }),
         open: (_topic, body) => Promise.resolve(body.kind === 'clear' ? body.text : null),

@@ -7171,6 +7171,7 @@ export class LogApplicationSession {
       keyOf: app.session.keyOf,
       // Whoever relays signals answers, whatever else of the service is out: a new device finds the others by it
       missesKey: id => { void app.session.wantKeys([id], true) },
+      passKey: key => { app.session.keys.pass(key) },
       isReader: device => app.canPeerLink(device),
       seal: (topic, text, group) => app.#sealSignal(topic, text, group),
       open: (topic, body) => app.#openSignal(topic, body),

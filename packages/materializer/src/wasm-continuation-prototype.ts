@@ -190,6 +190,8 @@ export interface EmittedModuleBuilds {
   made?(preparedHash: string, variant: EmittedModuleVariant, bytes: Uint8Array<ArrayBuffer>): void
   /** Store what was emitted here for the programs this run used, at its end. */
   keep?(): Promise<void>
+  /** The programs this run used that `keep` has something to store for. */
+  unkept?(): readonly string[]
   /** Optional off-thread emitter (worker pool) used when `find` misses. */
   emit?(prepared: Uint8Array, variant: EmittedModuleVariant): Promise<Uint8Array<ArrayBuffer> | null>
 }

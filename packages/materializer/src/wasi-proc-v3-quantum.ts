@@ -1354,6 +1354,7 @@ export function createEmittedModuleBuilds(options: {
     made: (preparedHash, variant, bytes) => {
       if (builds?.keep !== undefined) unkeptEmitted.set(emittedBuildKey(preparedHash, variant), { preparedHash, variant, bytes })
     },
+    unkept: () => builds?.keep === undefined ? [] : [...new Set([...unkeptEmitted.values()].flatMap(made => used.has(made.preparedHash) ? [made.preparedHash] : []))],
     keep: async () => {
       for (const [key, { preparedHash, variant, bytes }] of unkeptEmitted) {
         // Only into a run of the same program: its bytes go nowhere the program is not
@@ -5240,6 +5241,12 @@ function buildQuantumWasiHost(init: {
   }
 }
 
+/** Storing the modules emitted meanwhile is for later runs: a step's answer says which programs have some, and does not wait. */
+const unkeptOf = (emitted: EmittedModuleBuilds | undefined): { readonly unkept?: readonly string[] } => {
+  const unkept = emitted?.unkept?.() ?? []
+  return unkept.length > 0 ? { unkept } : {}
+}
+
 const librariesOf = (host: { readonly libraries: () => string[] } | null): { readonly libraries?: readonly string[] } => {
   const libraries = host?.libraries() ?? []
   return libraries.length > 0 ? { libraries } : {}
@@ -5457,6 +5464,8 @@ interface QuantumResult {
   readonly workingSet?: WorkingSet
   /** The libraries it put on the drive (`BuildsAhead`). */
   readonly libraries?: readonly string[]
+  /** The programs it ran that have emitted modules to store (`EmittedModuleBuilds.keep`). */
+  readonly unkept?: readonly string[]
 }
 
 /**
@@ -7084,7 +7093,6 @@ async function runStep(
     }
   }
   await attempts.sides.keep()
-  await attempts.emitted?.keep?.()
   const jobGoesOn = host === null ? leader === undefined : host.schedule.living().length > 0 && !(leader !== undefined && isOver(host.schedule))
   const used = usedBefore + BigInt(stepUsed)
   const usageOf = (): UsageVector => ({
@@ -7159,7 +7167,7 @@ async function runStep(
       usage: usageOf(),
     }
     options.onQuantumObservations?.(observed)
-    return { output: await fitStepOutput(cas, partition, output, staged, host?.streams(true)), reads, ...(workingSet !== undefined ? { workingSet } : {}), ...librariesOf(host) }
+    return { output: await fitStepOutput(cas, partition, output, staged, host?.streams(true)), reads, ...(workingSet !== undefined ? { workingSet } : {}), ...librariesOf(host), ...unkeptOf(attempts.emitted) }
   }
 
   // --- Its checkpoint ---
@@ -7387,7 +7395,7 @@ async function runStep(
   }
   options.onQuantumObservations?.(observed)
   park()
-  return { output: await fitStepOutput(cas, partition, output, staged, host?.streams(false)), reads, ...(workingSet !== undefined ? { workingSet } : {}), ...librariesOf(host) }
+  return { output: await fitStepOutput(cas, partition, output, staged, host?.streams(false)), reads, ...(workingSet !== undefined ? { workingSet } : {}), ...librariesOf(host), ...unkeptOf(attempts.emitted) }
 }
 
 /** Nobody of the job goes on, whatever happens. */

@@ -4422,6 +4422,8 @@ type WasiProcV3RunResult = {
   readonly workingSet?: WorkingSet
   /** For a quantum: the libraries it put on its drive (advice, never in the output). */
   readonly libraries?: readonly string[]
+  /** For a quantum: the programs it ran that have emitted modules to store (never in the output). */
+  readonly unkept?: readonly string[]
 }
 
 async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined, writes: RunWrites | undefined): Promise<WasiProcV3RunResult> {
@@ -4506,7 +4508,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       ...(options.programBuilds !== undefined ? { builds: options.programBuilds } : {}),
       ...(builds !== undefined ? { pinnedBuilds: builds.pinned } : {}),
     })
-    if (memoKey !== undefined && qRes.reads.pure && partition === 'public') await storePureWasiProcV3Memo(memoKey, qRes, cas, partition, writes)
+    const { unkept: _, ...answered } = qRes
+    if (memoKey !== undefined && qRes.reads.pure && partition === 'public') await storePureWasiProcV3Memo(memoKey, answered, cas, partition, writes)
     return qRes
   }
   const asked = Array.isArray(inputs.args) ? inputs.args.map(String) : []

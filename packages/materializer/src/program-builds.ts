@@ -222,6 +222,7 @@ export class BuildsAhead {
    */
   forRun(builds: WasiProgramBuilds): WasiProgramBuilds {
     return {
+      ...builds,
       find: async (key, pinned) => {
         const root = await builds.find(key, pinned)
         if (root !== undefined) return root

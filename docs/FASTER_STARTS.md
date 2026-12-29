@@ -89,7 +89,8 @@ nothing interrupts.
 **Implemented for one device's own work.** The module that runs is emitted from a program's `prepared` data: the form without
 page checks and the one with exact fuel. A device keeps what it emitted (`createEmittedModuleBuilds`), under the hash of the
 prepared data, the variant and the compiler's version, and takes it instead of emitting again, after a reload too. It stores a
-module at the end of a step that ran the program, since emitting often outlasts the step that asked.
+module for a step that ran the program, since emitting often outlasts the step that asked. The step's answer does not wait
+for that (tens of MB for CPython): the thread that ran the step stores them next, in a job of its own (`keep-builds`).
 
 **No package pins and no claims name an emitted module.** Its bytes are code that decides a run's results, and nothing short of
 emitting it again could tell whether it is what its key says. So an image ships none, and a device's first start emits them
