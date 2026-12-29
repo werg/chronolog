@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A browser stores large content faster.** A write of 32 KiB or more hashes its node with WebCrypto where the page has no native SHA-256, not with the JavaScript hasher.
 - **A second device no longer starts a large program's step over for each page of memory it lacks.** Missing pages were asked for together only by a step of a public topic that resumed page by page. In a private topic, and where a step read its memory whole, they came one at a time, 4 KiB each, and the step started over after each, so a device that joined a running program could be busy for many minutes before it showed anything.
 - **A device no longer keeps a program's whole instance for every time a step started over.** The error that ends such a step kept its unread stack trace, and with it the functions on the stack and what they saw, the program's memory among them. A device that made a large program's steps again ran out of memory.
 - **A program that goes on from a deep stack is compiled in groups of 64 functions.** A device that loaded a large program's checkpoint made and compiled one module for each function on its stack, 501 of them for Claude Code, and grew the program's table by one for each, which copies it.

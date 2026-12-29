@@ -526,11 +526,31 @@ export function computeCasHash(bytes: Uint8Array, links: readonly string[] = [])
   return hashFreshCasNode(encodeCasNode(bytes, links))
 }
 
-/** The node of `bytes`, copied once: its encoding, which the node's own bytes are a part of, and its hash. */
-function freshCasNode(bytes: Uint8Array, links: readonly string[]): { readonly hash: string; readonly node: CasNode; readonly encoded: Uint8Array } {
+type FreshCasNode = { readonly hash: string; readonly node: CasNode; readonly encoded: Uint8Array }
+
+/** The node of `bytes`, copied once: its encoding, which the node's own bytes are a part of, and the node, without its hash. */
+function encodeFreshCasNode(bytes: Uint8Array, links: readonly string[]): Omit<FreshCasNode, 'hash'> {
   const unique = links.length <= 1 ? (links.length === 1 ? [links[0]!] : []) : [...new Set(links)].sort()
   const encoded = encodeSortedCasNode(bytes, unique), at = 1 + headBytes(bytes.byteLength)
-  return { hash: hashFreshCasNode(encoded), node: { bytes: encoded.subarray(at, at + bytes.byteLength), links: unique }, encoded }
+  return { node: { bytes: encoded.subarray(at, at + bytes.byteLength), links: unique }, encoded }
+}
+
+function freshCasNode(bytes: Uint8Array, links: readonly string[]): FreshCasNode {
+  const fresh = encodeFreshCasNode(bytes, links)
+  return { hash: hashFreshCasNode(fresh.encoded), ...fresh }
+}
+
+/** From this size a write that is awaited anyway has its node hashed by `hashDomainMany`. */
+const HASH_BESIDE_BYTES = 32 * 1024
+
+/**
+ * `freshCasNode`, of the bytes as they are now, with the hash that a browser's WebCrypto takes where it has no native
+ * hasher to call at once: its JavaScript one is several times slower on large nodes.
+ */
+async function freshCasNodeBeside(bytes: Uint8Array, links: readonly string[]): Promise<FreshCasNode> {
+  const fresh = encodeFreshCasNode(bytes, links)
+  const [hash] = await hashEncodings([fresh.encoded], true)
+  return { hash: hash!, ...fresh }
 }
 
 /** Copy mutable inputs once so callers can safely reuse the same canonical node across writes. */
@@ -1618,8 +1638,11 @@ export class ContentAddressedStore {
       return this.putSync(bytes, links, partition)
     }
     if (bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
-    const { hash, node, encoded } = freshCasNode(bytes, links)
-    if (options.soon === true && publication === undefined) {
+    const soon = options.soon === true && publication === undefined
+    // A `soon` write is readable as soon as it is called, so it cannot wait for its hash
+    const { hash, node, encoded } = soon || publication !== undefined || bytes.byteLength < HASH_BESIDE_BYTES
+      ? freshCasNode(bytes, links) : await freshCasNodeBeside(bytes, links)
+    if (soon) {
       this.#stageLoose(hash, node, encoded, partition, options.brief === true ? encoded : undefined)
       this.#persistLoose()
       // A store that falls far behind slows down who writes, or memory would hold all that it hasn't taken

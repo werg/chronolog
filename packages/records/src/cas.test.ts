@@ -99,6 +99,15 @@ describe('ContentAddressedStore', () => {
     expect(cas.cacheBytes).toBeLessThanOrEqual(200_000)
   })
 
+  it('stores what a large write was given when it was called, whatever the caller writes into its buffer after', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const buffer = new Uint8Array(200_000).fill(7), expected = computeCasHash(buffer.slice())
+    const written = cas.put(buffer, [], 'private')
+    buffer.fill(9)
+    expect(await written).toBe(expected)
+    expect((await cas.get(expected, 'private'))?.bytes).toEqual(new Uint8Array(200_000).fill(7))
+  })
+
   it('counts bytes written; spareRecent GC keeps nodes written since the previous collection for one more round', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     cas.trackRecentWrites()
