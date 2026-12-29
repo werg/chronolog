@@ -1880,8 +1880,10 @@ export class LogApplicationSession {
     // A wrong root shows in the status at once, not at the next sync
     const stopChecked = session.onWrongRoot(() => { if (!this.#closed) this.#emitStatus() })
     const stopUnsaved = session.onUnsavedFold(() => { if (!this.#closed) this.#emitStatus() })
+    // A fold that stops may be all that happens: no sync follows it on a page that is offline or quiet
+    const stopInterrupted = session.onInterrupted(() => { if (!this.#closed) this.#emitStatus() })
     const stopChanges = this.#unsubscribe
-    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopGivenUp(); stopChecked(); stopUnsaved() }
+    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopGivenUp(); stopChecked(); stopUnsaved(); stopInterrupted() }
   }
 
   #contentStore(): Promise<ApplicationContent> {

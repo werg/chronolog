@@ -6203,7 +6203,11 @@ export class LogSession {
     if (steps.length > 0) this.#pendingSteps.set(domain, steps)
     else this.#pendingSteps.delete(domain)
     this.#retries.ended(domain, err)
-    if (err === null) return this.#interrupted.delete(domain)
+    if (err === null) {
+      const went = this.#interrupted.delete(domain)
+      if (went) this.#tellInterrupted()
+      return went
+    }
     const before = this.#interrupted.get(domain), now: FoldInterruption = {
       reason: err.reason,
       missing: err.missing,
@@ -6215,7 +6219,26 @@ export class LogSession {
         ? err.detail + ' ' + err.message : err.message,
     }
     this.#interrupted.set(domain, now)
-    return JSON.stringify(now) !== JSON.stringify(before)
+    const moved = JSON.stringify(now) !== JSON.stringify(before)
+    if (moved) this.#tellInterrupted()
+    return moved
+  }
+
+  readonly #interruptionListeners = new Set<() => void>()
+
+  /** `interruptedFolds` says another thing than before. */
+  onInterrupted(listener: () => void): () => void {
+    this.#interruptionListeners.add(listener)
+    return () => { this.#interruptionListeners.delete(listener) }
+  }
+
+  /** After the step that noted it, so a listener finds the fold and what it stopped at together. */
+  #tellInterrupted(): void {
+    queueMicrotask(() => {
+      for (const listener of [...this.#interruptionListeners]) {
+        try { listener() } catch { /* A listener's failure is its own */ }
+      }
+    })
   }
 
   /** When the folds that stopped are tried again (`FoldRetries`). */
@@ -6242,6 +6265,7 @@ export class LogSession {
     if (at?.resting === true) {
       const { resting: _, ...again } = at
       this.#interrupted.set(domain, again)
+      this.#tellInterrupted()
     }
     if (this.#interrupted.has(domain)) await this.#whileRunning(() => this.#refold([domain]))
   }

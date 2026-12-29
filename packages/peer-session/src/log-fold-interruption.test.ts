@@ -6,6 +6,7 @@ import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { notaryPolicy } from './log-anchors.js'
 import { publicNames } from './public-name.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
@@ -340,5 +341,44 @@ describe('a fold interrupted by a fault of this device', () => {
     await listening
     await page2.close()
     await writer.close()
+  }, 120_000)
+
+  it('a tab hears that the fold stopped, that it rests and that it went on, though nothing else happens', async context => {
+    const { host, owner, genesis } = await page()
+    let failing = true
+    const real = createInProcessSandbox()
+    const sandbox: ReducerSandbox = {
+      get sqliteBuiltinId() { return real.sqliteBuiltinId },
+      get disposed() { return real.disposed },
+      runJob: (job, env) => real.runJob(job, env),
+      async invoke(input: ReducerInvocationInput) {
+        if (failing && (input.payload as { crash?: boolean } | null)?.crash === true) throw new RangeError('WebAssembly.Memory(): could not allocate memory')
+        return real.invoke(input)
+      },
+      dispose: () => real.dispose(),
+    }
+    let visible = false
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), reducerHost: hostOf(sandbox), syncIntervalMs: 0, idlePrefetch: { visible: () => visible } })
+    await app.sync()
+    // Nothing syncs from here on: what the tab learns, the fold tells it
+    app.setOnline(false)
+    const channel = new MessageChannel(), stop = serveLogApplication(app, channel.port1)
+    const tab = await connectLogApplication(channel.port2)
+    context.onTestFinished(async () => { tab.close(); stop(); channel.port1.close(); channel.port2.close(); await app.close() })
+
+    // A write that folds says nothing of a stop
+    await (await tab.write('doc', 'see', { ref: null })).materialized()
+    expect(tab.status.interruptedFolds).toEqual([])
+    const op = await tab.write('doc', 'see', { ref: null, crash: true })
+    await vi.waitFor(() => { expect(tab.status.interruptedFolds).toMatchObject([{ domain: '/', reason: 'host-fault' }]) })
+    expect(tab.status.interruptedFolds[0]).not.toHaveProperty('resting')
+    // Whoever waits on the write reads why in the status at the moment it is told
+    const waited = op.materialized().catch((error: { code?: string }) => [error.code, tab.status.interruptedFolds[0]?.resting])
+    visible = true
+    await vi.waitFor(() => { expect(tab.status.interruptedFolds).toMatchObject([{ reason: 'host-fault', resting: true }]) }, { timeout: 30_000 })
+    expect(await waited).toEqual(['FOLD_INTERRUPTED', true])
+    failing = false
+    await tab.operations.retry(op.operationId)
+    await vi.waitFor(() => { expect(tab.status.interruptedFolds).toEqual([]) })
   }, 120_000)
 })
