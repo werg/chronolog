@@ -9,6 +9,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - **Breaking: a page log no longer takes a `sandbox`; every reducer call and derivation run goes through a reducer host.** A sandbox of the caller's own ran everything on the session's thread, so a long run held up writes and queries, and it took its own code path. Leave `sandbox` out, or pass `reducerHost`. Where a caller hands a `LogSession` or a `DerivationTable` a sandbox, it takes one from a host (`createInProcessSandbox()`, `host.sandbox()`), which has `runJob`. A bundle that serves QuickJS elsewhere says where with `provideQuickJsWasm(load)`, and a host made with `engine` sets the time limits (`watchdogMs`).
+- **A build before 0.16 can open the browser's store again after this one.** 0.16.0 raised the version of the IndexedDB database, to store content bodies in packs. From then on a page that went back to a release built with 0.15 or before did not open in that browser, and an open one stopped once a preview built with 0.16.0 had opened. A database now keeps the version it has, and a new one gets version 1, without packs ([browser-storage.md](docs/browser-storage.md)). So a browser stores what a large program's steps save as slowly as with 0.15 again. A database that 0.16.0 has opened keeps its packs, and older builds still can't open that one.
 
 ### On-log modules
 

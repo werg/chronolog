@@ -46,6 +46,35 @@ async function exercise(store: BytesStore): Promise<void> {
   await fails(store.put('', Uint8Array.of(1)), 'RECORD_KEY_INVALID')
   await fails(store.get('x'.repeat(4097)), 'RECORD_KEY_INVALID')
 }
+/** What a build before 0.16 does with the store this one wrote: it opens version 1, and reads each value under its own key. */
+async function idbOlderBuild(name: string): Promise<void> {
+  const opened = (): Promise<IDBDatabase> => new Promise((resolve, reject) => {
+    const request = indexedDB.open('chronolog-data:' + name, 1)
+    request.onupgradeneeded = () => { for (const store of ['values', 'checkpoint-staging', 'changelog-meta']) request.result.createObjectStore(store) }
+    request.onsuccess = () => { resolve(request.result) }
+    request.onerror = () => { reject(request.error) }
+  })
+  const values = (database: IDBDatabase): Promise<number> => new Promise((resolve, reject) => {
+    const request = database.transaction('values', 'readonly').objectStore('values').count()
+    request.onsuccess = () => { resolve(request.result) }
+    request.onerror = () => { reject(request.error) }
+  })
+  const bodies = (from: number) => Array.from({ length: 100 }, (_, i) => ({ key: 'cas/pub/' + String(from + i).padStart(64, '0'), value: Uint8Array.of(i) }))
+  // A release that is open, and a preview of a later one beside it
+  const release = await opened()
+  let closed = false
+  release.onversionchange = () => { closed = true }
+  const preview = await IndexedDbBytesStore.open(name)
+  await preview.conditionalBatch(null, bodies(0))
+  check(!closed && await values(release) === 100, 'an older build open beside this one goes on and sees its values')
+  release.close()
+  await preview.putMany(bodies(100))
+  await preview.close()
+  // Back at the older one
+  const back = await opened()
+  check(await values(back) === 200, 'an older build opens what this one wrote')
+  back.close()
+}
 async function idbCompareAndSwap(name: string): Promise<void> {
   let a = await IndexedDbBytesStore.open(name), b = await IndexedDbBytesStore.open(name)
   try {
@@ -223,6 +252,7 @@ async function run(name: string): Promise<{ backend: string }> {
   await store.close()
 
   await idbConformance(name + '-conformance')
+  await idbOlderBuild(name + '-older')
   await idbCompareAndSwap(name + '-cas')
   await idbConditionalBatch(name + '-batch')
   await idbPrivateScopes(name + '-private-scopes')

@@ -6,12 +6,14 @@ A browser profile keeps its records in one IndexedDB database, and the pictures 
 
 | Database | Contents | Opened by |
 | --- | --- | --- |
-| `chronolog-data:<name>` | `IndexedDbBytesStore`: values; content bodies written many at a time, joined in packs of 16 with an index; how many writes touched content bodies (it empties the read caches of other tabs) | `IndexedDbBytesStore.open(name)` |
+| `chronolog-data:<name>` | `IndexedDbBytesStore`: values, content bodies among them; how many writes touched content bodies (it empties the read caches of other tabs) | `IndexedDbBytesStore.open(name)` |
 | `chronolog-views:<name>` | Per log and account, answers to the queries the page asked first ([Pictures](ARCHITECTURE.md#pictures)) | `openPictures({ profileId, logId, account })` |
 
 `wipeBrowserProfile(name)` deletes both, with or without a session open. Open Chronolog connections close themselves on the deletion.
 
 A name matches `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`.
+
+Builds of different age open the same database: a page that goes back to its last release, or a release beside a preview of the next. A browser lets a build open no database of a later version than the build asks for. So `chronolog-data:<name>` is created as version 1, which every build opens, and one that is there keeps its version. Only 0.16.0 made version 2, where content bodies written many at a time lie joined in packs of 16 with an index. Later builds read and write such a database as it is; 0.15 and before can't open it. A change to what the databases hold has to be one that the builds still in use can open, or wait until they are gone.
 
 Every value is wrapped in a bounded, checksummed record envelope. Writes default to `durability: 'relaxed'`; key material and other writes that must survive a crash pass `durability: 'strict'`.
 

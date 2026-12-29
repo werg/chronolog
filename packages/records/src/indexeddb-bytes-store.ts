@@ -23,7 +23,6 @@ const PACKS = 'packs'
 const PACK_INDEX = 'pack-index'
 /** Under it in `META`: how many writes took keys out of packs, which tells a tab to read the whole index again. */
 const REMOVALS_KEY = 'pack-removals'
-const EVERY = [TABLE, PACKS, PACK_INDEX, META]
 /** Fewer bodies than this in one write, or one that is larger, is a record of its own. */
 const PACK_MIN_ENTRIES = 8
 const PACKED_VALUE_MAX_BYTES = 128 * 1024
@@ -33,7 +32,13 @@ const PACK_MAX_BYTES = 1024 * 1024
 const PACK_CACHE_BYTES = 8 * 1024 * 1024
 /** Under it in `META`: how many writes touched content bodies, which tells a tab that its read cache may be behind. */
 const GENERATION_KEY = 'cas-generation'
-const VERSION = 2
+/**
+ * From this version on a database has packs; 0.16.0 made such ones. One is created as version 1, without them, and one
+ * that is there keeps its version, because a build can't open a database of a later version than it knows, and older
+ * builds open the same one after this: a page that goes back to its last release, a release beside its preview. Packs
+ * can come back for new databases once no page runs a build that knows only version 1 (0.15 and before).
+ */
+const PACKED = 2
 const DEFAULT_READ_CACHE_BYTES = 32 * 1024 * 1024
 /**
  * The read cache holds content-addressed bodies only: the content store checks each body against
@@ -54,7 +59,8 @@ interface Prepared {
   readonly packs: readonly { readonly entry: PackEntry; readonly data: Uint8Array }[]
 }
 
-function prepare(changes: readonly BytesStoreMutation[]): Prepared {
+/** `joins`: whether the database has a place for packs. */
+function prepare(changes: readonly BytesStoreMutation[], joins: boolean): Prepared {
   const keys: string[] = [], seen = new Set<string>(), own: Prepared['own'][number][] = [], joinable: BytesStoreEntry[] = []
   for (const { key, value } of changes) {
     assertRecordKey(key)
@@ -62,7 +68,7 @@ function prepare(changes: readonly BytesStoreMutation[]): Prepared {
     if (seen.has(key)) throw new Error('BYTES_STORE_DUPLICATE_KEY')
     seen.add(key)
     keys.push(key)
-    if (value !== null && value.length <= PACKED_VALUE_MAX_BYTES && CAS_BODY_KEY.test(key)) joinable.push({ key, value })
+    if (joins && value !== null && value.length <= PACKED_VALUE_MAX_BYTES && CAS_BODY_KEY.test(key)) joinable.push({ key, value })
     else own.push({ key, raw: value === null ? null : encodeRecordValueSync(key, value) })
   }
   const packs: Prepared['packs'][number][] = []
@@ -113,8 +119,10 @@ export interface IndexedDbBytesStoreOpenOptions {
  */
 export class IndexedDbBytesStore implements BytesStore {
   readonly conditionalBatchLimit = 2048
-  readonly packsValues = true
+  readonly packsValues: boolean
   readonly #database: IDBDatabase
+  /** What a transaction over the values takes: with the packs, where this database has them. */
+  readonly #every: readonly string[]
   readonly #locks = globalThis.navigator?.locks
   readonly #lockName: string
   readonly #readCacheBytes: number
@@ -135,6 +143,8 @@ export class IndexedDbBytesStore implements BytesStore {
 
   private constructor(database: IDBDatabase, name: string, readCacheBytes: number) {
     this.#database = database
+    this.packsValues = database.version >= PACKED
+    this.#every = this.packsValues ? [TABLE, META, PACKS, PACK_INDEX] : [TABLE, META]
     this.#lockName = 'chronolog-data:' + name
     this.#readCacheBytes = readCacheBytes
     database.onversionchange = () => {
@@ -151,7 +161,8 @@ export class IndexedDbBytesStore implements BytesStore {
       return Promise.reject(new Error('INDEXEDDB_STORE_OPTIONS_INVALID'))
     return new Promise((resolve, reject) => {
       let blocked = false, missing = false
-      const request = indexedDB.open('chronolog-data:' + name, VERSION)
+      // Without a version: the one it has, or 1 where there is none
+      const request = indexedDB.open('chronolog-data:' + name)
       request.onupgradeneeded = event => {
         if (blocked) { request.transaction?.abort(); return }
         if (!create && event.oldVersion === 0) {
@@ -159,9 +170,7 @@ export class IndexedDbBytesStore implements BytesStore {
           request.transaction?.abort()
           return
         }
-        for (const name of [TABLE, STAGING, META, PACKS, PACK_INDEX]) {
-          if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name, name === PACKS ? { autoIncrement: true } : undefined)
-        }
+        for (const name of [TABLE, STAGING, META]) request.result.createObjectStore(name)
       }
       request.onerror = () => {
         reject(missing ? new Error('APPLICATION_DATA_STORAGE_MISSING') : request.error ?? new Error('INDEXEDDB_STORE_OPEN_FAILED'))
@@ -169,7 +178,11 @@ export class IndexedDbBytesStore implements BytesStore {
       request.onblocked = () => { blocked = true; reject(new Error('INDEXEDDB_STORE_BLOCKED')) }
       request.onsuccess = () => {
         if (blocked) request.result.close()
-        else resolve(new IndexedDbBytesStore(request.result, name, readCacheBytes))
+        else if (request.result.version > PACKED) {
+          // A later build's: what it holds, and how, is not known here
+          request.result.close()
+          reject(new DOMException('INDEXEDDB_STORE_LATER_VERSION', 'VersionError'))
+        } else resolve(new IndexedDbBytesStore(request.result, name, readCacheBytes))
       }
     })
   }
@@ -198,6 +211,7 @@ export class IndexedDbBytesStore implements BytesStore {
 
   /** Read what the index has that this handle doesn't, then `then`, in the same transaction: what it asks for is as the index says. */
   #sync(tx: IDBTransaction, then: () => void): void {
+    if (!this.packsValues) { then(); return }
     const removals = tx.objectStore(META).get(REMOVALS_KEY)
     removals.onsuccess = () => {
       const count = generationOf(removals.result), again = count > this.#removals
@@ -265,7 +279,7 @@ export class IndexedDbBytesStore implements BytesStore {
 
   /** The values of `keys`, and how often content bodies had been written when they were read. */
   #readKeys(keys: readonly string[]): Promise<{ casGen: number; values: (Uint8Array | null)[] }> {
-    return this.#readTx(EVERY, tx => {
+    return this.#readTx(this.#every, tx => {
       const generation = tx.objectStore(META).get(GENERATION_KEY)
       let values: () => (Uint8Array | null)[]
       this.#sync(tx, () => { values = this.#lookup(tx, keys) })
@@ -365,8 +379,8 @@ export class IndexedDbBytesStore implements BytesStore {
     const touchesCas = prepared.keys.some(key => CAS_BODY_KEY.test(key))
     let failure: unknown, applied = false, removals = -1
     const added: { pack: number; entry: PackEntry }[] = [], removed: string[] = []
-    return this.#writeTx(EVERY, durability, tx => {
-      const table = tx.objectStore(TABLE), packs = tx.objectStore(PACKS), index = tx.objectStore(PACK_INDEX), meta = tx.objectStore(META)
+    return this.#writeTx(this.#every, durability, tx => {
+      const table = tx.objectStore(TABLE), meta = tx.objectStore(META)
       const apply = (): void => {
         applied = true
         const out = new Map<number, Set<string>>()
@@ -379,7 +393,7 @@ export class IndexedDbBytesStore implements BytesStore {
           removed.push(key)
         }
         for (const [pack, gone] of out) {
-          const request = index.get(pack)
+          const packs = tx.objectStore(PACKS), index = tx.objectStore(PACK_INDEX), request = index.get(pack)
           request.onsuccess = () => {
             const { keys, at } = request.result as PackEntry, kept = keys.flatMap((key, i) => gone.has(key) ? [] : [i])
             if (kept.length === 0) { index.delete(pack); packs.delete(pack); return }
@@ -395,10 +409,10 @@ export class IndexedDbBytesStore implements BytesStore {
           else table.put(raw, key)
         }
         for (const { entry, data } of prepared.packs) {
-          const request = packs.put(data)
+          const request = tx.objectStore(PACKS).put(data)
           request.onsuccess = () => {
             added.push({ pack: request.result as number, entry })
-            index.put(entry, request.result)
+            tx.objectStore(PACK_INDEX).put(entry, request.result)
           }
         }
         if (touchesCas) bumpCasGen(tx)
@@ -431,7 +445,7 @@ export class IndexedDbBytesStore implements BytesStore {
   }
 
   async put(key: string, input: Uint8Array, options?: BytesStoreWriteOptions): Promise<void> {
-    const prepared = prepare([{ key, value: input }])
+    const prepared = prepare([{ key, value: input }], this.packsValues)
     return this.#enqueue(async () => { await this.#write(prepared, options?.durability ?? 'relaxed') })
   }
 
@@ -445,7 +459,7 @@ export class IndexedDbBytesStore implements BytesStore {
     if (key !== undefined) assertRecordKey(key)
     if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
     if (condition !== null && changes.length > this.conditionalBatchLimit) throw new Error('BYTES_STORE_BATCH_LIMIT')
-    const prepared = prepare(changes), before = condition === null ? undefined : { key: condition.key, expected }
+    const prepared = prepare(changes, this.packsValues), before = condition === null ? undefined : { key: condition.key, expected }
     return this.#enqueue(() => this.#write(prepared, options?.durability ?? 'relaxed', before))
   }
 
@@ -453,12 +467,12 @@ export class IndexedDbBytesStore implements BytesStore {
     if (entries.length === 0) return
     if (entries.length > 128) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
     // The last value given for a key is the one that is stored
-    const prepared = prepare([...new Map(entries.map(entry => [entry.key, entry])).values()])
+    const prepared = prepare([...new Map(entries.map(entry => [entry.key, entry])).values()], this.packsValues)
     return this.#enqueue(async () => { await this.#write(prepared, options?.durability ?? 'relaxed') })
   }
 
   async delete(key: string, options?: BytesStoreWriteOptions): Promise<void> {
-    const prepared = prepare([{ key, value: null }])
+    const prepared = prepare([{ key, value: null }], this.packsValues)
     return this.#enqueue(async () => { await this.#write(prepared, options?.durability ?? 'relaxed') })
   }
 
@@ -468,8 +482,14 @@ export class IndexedDbBytesStore implements BytesStore {
     for (const key of unique) assertRecordKey(key)
     const durability = options?.durability ?? 'relaxed'
     return this.#enqueue(async () => {
-      for (let i = 0; i < unique.length; i += 128) await this.#write(prepare(unique.slice(i, i + 128).map(key => ({ key, value: null }))), durability)
+      for (let i = 0; i < unique.length; i += 128) await this.#write(prepare(unique.slice(i, i + 128).map(key => ({ key, value: null })), this.packsValues), durability)
     })
+  }
+
+  /** `then` in `tx`, if the store holds no value, neither one of its own nor one in a pack. */
+  #whenEmpty(tx: IDBTransaction, then: () => void): void {
+    const packed = this.packsValues ? tx.objectStore(PACK_INDEX).count() : undefined, count = tx.objectStore(TABLE).count()
+    count.onsuccess = () => { if (count.result === 0 && (packed?.result ?? 0) === 0) then() }
   }
 
   async putAllIfEmpty(entries: readonly { readonly key: string; readonly value: Uint8Array }[]): Promise<boolean> {
@@ -483,18 +503,16 @@ export class IndexedDbBytesStore implements BytesStore {
       encoded.push({ key: entry.key, value: encodeRecordValueSync(entry.key, entry.value) })
     }
     const touchesCas = encoded.some(entry => CAS_BODY_KEY.test(entry.key))
-    return this.#enqueue(() => this.#writeTx(EVERY, 'strict', tx => {
+    return this.#enqueue(() => this.#writeTx(this.#every, 'strict', tx => {
       const table = tx.objectStore(TABLE)
       let initialized = false
-      const packed = tx.objectStore(PACK_INDEX).count(), count = table.count()
-      count.onsuccess = () => {
-        if (count.result !== 0 || packed.result !== 0) return
+      this.#whenEmpty(tx, () => {
         for (const entry of encoded) {
           table.add(entry.value, entry.key)
         }
         if (touchesCas) bumpCasGen(tx)
         initialized = true
-      }
+      })
       return () => initialized
     }))
   }
@@ -505,7 +523,7 @@ export class IndexedDbBytesStore implements BytesStore {
   }
 
   #listKeys(prefix: string): Promise<string[]> {
-    return this.#readTx(EVERY, tx => {
+    return this.#readTx(this.#every, tx => {
       const table = tx.objectStore(TABLE)
       const request = prefix.length === 0 ? table.getAllKeys() : table.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff', false, true))
       let packed: string[] = []
@@ -569,7 +587,7 @@ export class IndexedDbBytesStore implements BytesStore {
     await Promise.race([ready, owner])
     try {
       // The packed keys, in order, go out between the records of their own
-      await this.#readTx(EVERY, tx => { this.#sync(tx, () => undefined); return () => undefined })
+      await this.#readTx(this.#every, tx => { this.#sync(tx, () => undefined); return () => undefined })
       const packed = [...this.#places.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0), shadowed = new Set<string>()
       let next = 0
       const packedBefore = async function* (this: IndexedDbBytesStore, end: string | undefined): AsyncIterable<BytesStoreEntry> {
@@ -605,9 +623,10 @@ export class IndexedDbBytesStore implements BytesStore {
 
   putStreamIfEmpty(entries: AsyncIterable<BytesStoreEntry>): Promise<boolean> {
     return this.#enqueue(async () => {
-      const empty = await this.#readTx(EVERY, tx => {
-        const packed = tx.objectStore(PACK_INDEX).count(), count = tx.objectStore(TABLE).count()
-        return () => count.result === 0 && packed.result === 0
+      const empty = await this.#readTx(this.#every, tx => {
+        let found = false
+        this.#whenEmpty(tx, () => { found = true })
+        return () => found
       })
       if (!empty) return false
       // Multiple handles can stream restores to the same database. Only the final
@@ -623,12 +642,10 @@ export class IndexedDbBytesStore implements BytesStore {
           const raw = encodeRecordValueSync(entry.key, entry.value)
           await this.#writeTx([STAGING], 'relaxed', tx => { tx.objectStore(STAGING).add(raw, prefix + entry.key); return () => undefined })
         }
-        committed = await this.#writeTx([TABLE, STAGING, META, PACK_INDEX], 'strict', tx => {
+        committed = await this.#writeTx([STAGING, ...this.#every], 'strict', tx => {
           const table = tx.objectStore(TABLE), staging = tx.objectStore(STAGING)
           let initialized = false
-          const packed = tx.objectStore(PACK_INDEX).count(), count = table.count()
-          count.onsuccess = () => {
-            if (count.result !== 0 || packed.result !== 0) return
+          this.#whenEmpty(tx, () => {
             initialized = true
             let touchedCas = false
             const cursor = staging.openCursor(range)
@@ -644,7 +661,7 @@ export class IndexedDbBytesStore implements BytesStore {
               table.add(entry.value, key)
               entry.continue()
             }
-          }
+          })
           return () => initialized
         })
         return committed

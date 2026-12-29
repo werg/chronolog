@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { IndexedDbBytesStore } from './indexeddb-bytes-store.js'
+import { decodeRecordValueSync } from './record-envelope.js'
 
 // Minimal in-memory IndexedDB covering exactly the surface IndexedDbBytesStore
 // uses (fake-indexeddb is not a workspace dependency). Transactions run one at
@@ -128,7 +129,7 @@ class FakeObjectStore {
 
 class FakeDatabase {
   onversionchange: (() => void) | null = null
-  constructor(readonly data: DbData) {}
+  constructor(readonly data: DbData, readonly version: number) {}
   get objectStoreNames() { return { contains: (name: string) => this.data.stores.has(name) } }
   createObjectStore(name: string, options?: { autoIncrement?: boolean }) { this.data.stores.set(name, { rows: new Map(), ...(options?.autoIncrement === true ? { next: 1 } : {}) }) }
   transaction(names: string | readonly string[]) {
@@ -140,7 +141,7 @@ class FakeDatabase {
 }
 
 const fakeIndexedDb = {
-  open(name: string, version: number) {
+  open(name: string, asked?: number) {
     const request = Object.assign(new FakeRequest(), {
       onupgradeneeded: null as ((event: { oldVersion: number }) => void) | null,
       onblocked: null as (() => void) | null,
@@ -149,7 +150,9 @@ const fakeIndexedDb = {
     setTimeout(() => {
       const existing = databases.get(name)
       const data: DbData = existing ?? { version: 0, stores: new Map() }
-      request.result = new FakeDatabase(data)
+      const version = asked ?? (data.version || 1)
+      if (version < data.version) { request.error = new DOMException('The version asked for is less than the one there is', 'VersionError'); request.onerror?.(); return }
+      request.result = new FakeDatabase(data, version)
       if (version > data.version) {
         let aborted = false
         request.transaction = { abort: () => { aborted = true } }
@@ -335,9 +338,59 @@ describe('IndexedDbBytesStore', () => {
     } finally { await a.close(); await b.close() }
   })
 
+  /** A database as 0.16.0 made it, with the places for packs. */
+  const madeWithPacks = (name: string) => {
+    databases.set('chronolog-data:' + name, { version: 2, stores: new Map(['values', 'checkpoint-staging', 'changelog-meta', 'packs', 'pack-index']
+      .map(store => [store, { rows: new Map(), ...(store === 'packs' ? { next: 1 } : {}) }])) })
+  }
+  /** What a build before 0.16 does with the store: it opens version 1, and finds each value under its own key in `values`. */
+  const readByOlderBuild = async (name: string): Promise<Map<Key, Uint8Array>> => {
+    const request = fakeIndexedDb.open('chronolog-data:' + name, 1)
+    await new Promise<void>((resolve, reject) => {
+      request.onupgradeneeded = () => { reject(new Error('created again')) }
+      request.onsuccess = () => { resolve() }
+      request.onerror = () => { reject(request.error) }
+    })
+    const rows = databases.get('chronolog-data:' + name)!.stores.get('values')!.rows as Map<string, Uint8Array>
+    return new Map([...rows].map(([key, raw]) => [key, decodeRecordValueSync(key, raw, 'INDEXEDDB_VALUE_CORRUPT')]))
+  }
   const body = (i: number) => ({ key: 'cas/pub/' + String(i).padStart(64, '0'), value: Uint8Array.of(i & 255, i >> 8) })
 
+  it('leaves a store that a build before 0.16 opens and reads whole, once the page has gone back to it', async () => {
+    const store = await IndexedDbBytesStore.open('undone')
+    expect(store.packsValues).toBe(false)
+    const many = Array.from({ length: 300 }, (_, i) => body(i))
+    await store.conditionalBatch(null, [...many, { key: 'head', value: bytes(1) }])
+    await store.putMany(many.slice(0, 16).map(({ key }) => ({ key, value: bytes(9) })))
+    await store.deleteMany([body(20).key])
+    await store.close()
+    const read = await readByOlderBuild('undone')
+    expect(read.size).toBe(300)
+    expect(read.get('head')).toEqual(bytes(1))
+    expect(read.get(body(3).key)).toEqual(bytes(9))
+    expect(read.get(body(299).key)).toEqual(body(299).value)
+  })
+
+  it('shares a store that a build before 0.16 made with it, both open: a release beside a preview of a later one', async () => {
+    databases.set('chronolog-data:previewed', { version: 1, stores: new Map(['values', 'checkpoint-staging', 'changelog-meta'].map(store => [store, { rows: new Map() }])) })
+    expect((await readByOlderBuild('previewed')).size).toBe(0)
+    const preview = await IndexedDbBytesStore.open('previewed')
+    try {
+      expect(await preview.putStreamIfEmpty((async function* () { yield { key: 'head', value: bytes(1) }; yield body(1) })())).toBe(true)
+      expect(await preview.putAllIfEmpty([{ key: 'x', value: bytes(3) }])).toBe(false)
+      await preview.putMany(Array.from({ length: 100 }, (_, i) => body(i)))
+      expect((await readByOlderBuild('previewed')).size).toBe(101)
+      expect((await preview.keys('cas/')).length).toBe(100)
+    } finally { await preview.close() }
+  })
+
+  it('opens no store of a later version than it knows', async () => {
+    databases.set('chronolog-data:later', { version: 3, stores: new Map() })
+    await expect(IndexedDbBytesStore.open('later')).rejects.toThrow('INDEXEDDB_STORE_LATER_VERSION')
+  })
+
   it('stores bodies that come many at a time joined: two records for each 16, and one more for the whole write', async () => {
+    madeWithPacks('nothing-beside')
     const store = await IndexedDbBytesStore.open('nothing-beside')
     const puts = vi.spyOn(FakeObjectStore.prototype, 'put'), adds = vi.spyOn(FakeObjectStore.prototype, 'add')
     try {
@@ -355,6 +408,7 @@ describe('IndexedDbBytesStore', () => {
   })
 
   it('finds joined bodies from another handle, after it opens again, and in scans', async () => {
+    madeWithPacks('packed')
     const a = await IndexedDbBytesStore.open('packed'), b = await IndexedDbBytesStore.open('packed')
     const many = Array.from({ length: 300 }, (_, i) => body(i))
     try {
@@ -378,6 +432,7 @@ describe('IndexedDbBytesStore', () => {
   })
 
   it('takes a key out of its pack when it is written again or deleted, in every handle, and drops an empty pack', async () => {
+    madeWithPacks('unpacked')
     const a = await IndexedDbBytesStore.open('unpacked'), b = await IndexedDbBytesStore.open('unpacked')
     const many = Array.from({ length: 16 }, (_, i) => body(i))
     const packsNow = () => databases.get('chronolog-data:unpacked')!.stores.get('packs')!.rows.size
@@ -400,6 +455,7 @@ describe('IndexedDbBytesStore', () => {
   })
 
   it('writes nothing of a batch with joined bodies when a part of it fails, or its condition does not hold', async () => {
+    madeWithPacks('packed-or-nothing')
     const store = await IndexedDbBytesStore.open('packed-or-nothing')
     const many = Array.from({ length: 16 }, (_, i) => body(i))
     try {
