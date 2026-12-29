@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **The reducer workers send each call where it was run before.** A call went to the first free worker, so a short reducer call could occupy the worker that had just run a program, and the next run then started cold on another one: about half a second and 30 to 40 MB read again in the desktop. A run now goes to the worker that last ran one, and short calls leave that worker free.
 - **A page no longer loads what runs processes only to show a topic whose binding may derive.** That code (345 KB with gzip; more where an app bundles it with other modules) came with the first such binding, so whoever opened a page for the first time waited for it before anything showed, though the page ran nothing. It now comes with the first run of such a program, as [PERFORMANCE.md](docs/PERFORMANCE.md) says. A page that shows a machine loads them at its start as before (`preloadProcesses()`).
 - **A page loads the code of a run lane when it first uses one** (`createBrowserWasiRunLane`), not at its start. Most pages never run anything there. That brings what every page loads back under its limit.
 - **A page with a sandbox of its own compiles a large program on several workers.** A WASI run on the session's thread was given no process workers, also where `processWorkers` was passed: it compiled and ran everything itself. It now gets the ones passed, and in a browser page Worker ones of the tab owner's.

@@ -224,6 +224,60 @@ describe('one pool: scheduling', () => {
     expect(host.poolStats().computeTasks).toBe(4)
   })
 
+  /** Ticks until `ready` (a worker spawning, a call reaching it). */
+  const until = async (ready: () => boolean): Promise<void> => {
+    for (let i = 0; i < 50 && !ready(); i++) await tick()
+    expect(ready()).toBe(true)
+  }
+
+  it('gives a job to the worker that ran the last one, and keeps short calls off it while another is free', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 3 })
+    const sandbox = await opened(host)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const call = (label: string): Promise<unknown> => started(sandbox.invoke({ cas, topics: {}, state: null, perfLabel: label } as never))
+    const job = (): Promise<unknown> => sandbox.runJob!({ kind: 'wasi-proc-v3', descriptor: {}, inputs: 5, context: null, partition: 'public' } as never, { cas })
+    const jobsRun = (): number[] => workers.map(w => w.started.filter(s => s === 'job:wasi-proc-v3').length)
+    const calls = [call('hold')]
+    await until(() => workers[0]!.heldInvokes.length === 1)
+    await job()
+    expect(jobsRun()).toEqual([0, 1])
+    // Two more calls at once: the second one's worker starts, and both free up again
+    calls.push(call('hold'))
+    await until(() => workers[1]!.heldInvokes.length === 1)
+    calls.push(call('hold'))
+    await until(() => workers[2]?.heldInvokes.length === 1)
+    workers[1]!.answerHeld()
+    workers[2]!.answerHeld()
+    await Promise.all(calls.slice(1))
+    // A short call arrives just before the next job: it takes the other worker, the job its warm one
+    calls.push(call('hold'))
+    await until(() => workers[2]!.heldInvokes.length === 1)
+    await job()
+    expect(jobsRun()).toEqual([0, 2, 0])
+    // The first worker is free too and comes first in the pool: the job still goes where the last one ran
+    workers[0]!.answerHeld()
+    await calls[0]
+    await job()
+    expect(jobsRun()).toEqual([0, 3, 0])
+    workers[2]!.answerHeld()
+    await Promise.all(calls)
+  })
+
+  it('gives a reducer call to a free worker that has run its program', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 2 })
+    const sandbox = await opened(host)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const call = (moduleSpecifier: string, label: string): Promise<unknown> => started(sandbox.invoke({ cas, topics: {}, state: null, moduleSpecifier, exportName: 'default', perfLabel: label } as never))
+    const first = call('program-a', 'hold')
+    await until(() => workers[0]!.heldInvokes.length === 1)
+    await call('program-b', 'b')
+    expect(workers[1]!.started).toContain('b')
+    workers[0]!.answerHeld()
+    await first
+    await call('program-b', 'b-again')
+    expect(workers[1]!.started).toContain('b-again')
+  })
+
   it('runs own and ingest work in process when every worker the cap allows runs long; backlog work waits', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1, spareAfterMs: 0 })
     await opened(host)
