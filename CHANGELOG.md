@@ -9,6 +9,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - **Breaking: a page log no longer takes a `sandbox`; every reducer call and derivation run goes through a reducer host.** A sandbox of the caller's own ran everything on the session's thread, so a long run held up writes and queries, and it took its own code path. Leave `sandbox` out, or pass `reducerHost`. Where a caller hands a `LogSession` or a `DerivationTable` a sandbox, it takes one from a host (`createInProcessSandbox()`, `host.sandbox()`), which has `runJob`. A bundle that serves QuickJS elsewhere says where with `provideQuickJsWasm(load)`, and a host made with `engine` sets the time limits (`watchdogMs`).
+- **A state no longer names a part that was thrown away.** A page that had opened a kept state, and then swept its store, could name a value's part by its digest alone when the value came back, though the part was gone. Saving then failed with `TOPIC_NODES_NOT_LOADED`, whether or not the log runs a batch program. The part is written again (`rust/core/tree`).
 
 ### On-log modules
 

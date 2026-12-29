@@ -1124,7 +1124,10 @@ impl<'a> Writer<'a> {
     fn entry(&mut self, id: Id, own: usize, was: Was<'a>) -> Result<Cut> {
         let (digest, from, links) = (self.store.digest(id), self.out.len(), self.links.len());
         let there = self.is_there(&digest, was);
-        if !(there && self.nodes.states.contains(&digest)) {
+        // Named by its digest alone only where its node can be found: one of this write or one that a node names, or else nothing of it is here to write it from.
+        // `states` also has what loaded nodes named, and `keep` may have let go of such a node since
+        let found = self.new.contains_key(&digest) || self.nodes.from.contains_key(&digest) || matches!(self.store.body(self.store.content(id)), Body::Stub { .. });
+        if !(there && found && self.nodes.states.contains(&digest)) {
             // Counted without the key: in a node of its own there is none
             let (cut, alone) = self.place(id, 0, was)?;
             if !self.nodes.cuts_off(alone) {
