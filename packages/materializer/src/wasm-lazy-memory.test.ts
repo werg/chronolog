@@ -234,7 +234,8 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     expect(output).toEqual(eager.output)
   })
 
-  it('a device that holds none of the image asks for the pages it missed together, through the fetcher of any content', async () => {
+  // Read whole, the image of 2,048 pages is asked for in groups; read page by page, a dozen blocks of 16
+  it.each([['page by page', undefined, 20], ['whole', 'eager', 40]] as const)('a device that holds none of an image it reads %s asks for many pages at a time, through the fetcher of any content', async (_, memory, most) => {
     const s = await setup('io')
     const cold = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const give = async (hash: string) => {
@@ -256,7 +257,7 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     const asked: number[] = []
     clearWarmContinuationInstances()
     const { output } = await executeWasiProcV3({
-      cas: cold, partition: 'public', context: {},
+      cas: cold, partition: 'public', context: {}, ...(memory === undefined ? {} : { memory }),
       descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000 },
       inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] } },
       fetchMissing: async missing => {
@@ -267,9 +268,8 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     })
     clearWarmContinuationInstances()
     expect(output).toEqual((await resume(s, s.cas, 'eager')).second.output)
-    // The step reads a dozen pages of 16 blocks each: a few requests bring them, not one for each
     expect(Math.max(...asked)).toBeGreaterThan(16)
-    expect(asked.length).toBeLessThan(20)
+    expect(asked.length).toBeLessThan(most)
     clearWarmContinuationInstances()
   })
 

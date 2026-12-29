@@ -1502,7 +1502,9 @@ class StepSideBuilds {
  * of one restart per missing page. Bounded by the nodes a `memoryBytes` image can have; the first
  * missing node, in level order, is reported as the missing dependency.
  */
-async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string, memoryBytes: number, partition: CasPartition | 'any'): Promise<void> {
+async function hydrateMerkleMemory(
+  cas: ContentAddressedStore, rootHash: string, memoryBytes: number, partition: CasPartition | 'any', fetchNodes?: (hashes: readonly string[]) => Promise<unknown>,
+): Promise<void> {
   const pages = Math.ceil(memoryBytes / CHECKPOINT_PAGE_SIZE)
   const maxNodes = 2 * pages + 8
   const seen = new Set<string>([rootHash])
@@ -1513,6 +1515,13 @@ async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string,
       const batch = level.slice(at, at + CAS_NODES_AT_ONCE)
       const toLoad = batch.filter(hash => lookupStreamedLeaf(hash) === null)
       const loaded = toLoad.length > 0 ? await cas.ensureLoadedMany(toLoad, partition) : []
+      const absent = toLoad.filter((_, i) => !loaded[i])
+      // All that this store lacks of them in one request: a node asked for by itself is a restart of the step
+      if (absent.length > 0 && fetchNodes !== undefined) {
+        await fetchNodes(absent).catch(() => undefined)
+        const held = await cas.ensureLoadedMany(absent, partition)
+        for (const [i, hash] of toLoad.entries()) if (!loaded[i]) loaded[i] = held[absent.indexOf(hash)]!
+      }
       for (const [i, hash] of toLoad.entries()) {
         const node = loaded[i] ? cas.getSyncView(hash, partition) : null
         if (node === null) throw new MissingDependencyError(hash, 'cas')
@@ -1562,6 +1571,7 @@ async function readMerkleMemory(
   memoryRootRef: string,
   memoryBytes: number,
   partition: CasPartition,
+  fetchNodes?: (hashes: readonly string[]) => Promise<unknown>,
 ): Promise<Uint8Array> {
   const rootHash = parseCasRef(memoryRootRef)
   if (memoryBytes === 0) return new Uint8Array(0)
@@ -1577,7 +1587,7 @@ async function readMerkleMemory(
   try {
     // The previous image is also the base the next checkpoint is written over: while the run
     // holds its reads, its graph stays retained for writeDirtyMerkleMemory.
-    await hydrateMerkleMemory(cas, rootHash, memoryBytes, readPart)
+    await hydrateMerkleMemory(cas, rootHash, memoryBytes, readPart, fetchNodes)
     for (let attempt = 0; attempt < 256; attempt++) {
       try {
         const pf = new MerklePageFile({
@@ -5958,7 +5968,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
       const lazy = lazyMemory = lazyMerkleMemory(cas, image.memoryRoot, memoryBytes, partition, options.fetchNodes, held)
       prevMemory = { byteLength: memoryBytes, unchanged: (offset, page) => untouched?.[offset / CHECKPOINT_PAGE_SIZE] !== 0 || lazy.matches(offset / CHECKPOINT_PAGE_SIZE, page) }
     } else {
-      memory = warmSnapshot ?? await readMerkleMemory(cas, image.memoryRoot, memoryBytes, partition)
+      memory = warmSnapshot ?? await readMerkleMemory(cas, image.memoryRoot, memoryBytes, partition, options.fetchNodes)
       const whole = memory
       prevMemory = { byteLength: whole.byteLength, image: whole, unchanged: (offset, page) => equalBytes(whole.subarray(offset, offset + page.length), page) }
     }
@@ -6622,7 +6632,7 @@ async function runStep(
       const frames = await readFrames(cas, readPart, program, image.stackRoot)
       // Memory that this device made again is in no checkpoint that others know of, and its store may let go of it
       const memory = read.note === undefined ? lazyMerkleMemory(cas, image.memoryRoot, image.memoryBytes, partition, options.fetchNodes)
-        : (await readMerkleMemory(cas, image.memoryRoot, image.memoryBytes, partition)).slice()
+        : (await readMerkleMemory(cas, image.memoryRoot, image.memoryBytes, partition, options.fetchNodes)).slice()
       slot.opened({ at: { ...read.at, image, frames }, contentLinks: read.contentLinks ?? [] }, program, memory)
       return { output: null, reads }
     }
