@@ -11,7 +11,8 @@
 import { contentNamedIn } from '@chronolog/materializer/named-content'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
-import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
+import type { TransferredCasNode } from './log-session-types.js'
+import { LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 
 /** New nodes from which a publication first asks the host what it holds: below it, no round trip is added. */
 export const CONTENT_PROBE_MIN_NODES = 64
@@ -20,7 +21,7 @@ const CONTENT_PROBE_MIN_BYTES = 128 * 1024
 const LARGE_LEAF_BYTES = 16 * 1024
 
 /** Up to so many new nodes go out with the write that names them. */
-export const MAX_INLINE_NODES = 512
+const MAX_INLINE_NODES = 512
 
 /** The nodes read together, each batch in one read of the store: it bounds what lies in memory of them. */
 export const PUBLICATION_READS = 64
@@ -139,6 +140,31 @@ export async function contentToPublish(
   if (firstHeld === 0 || all.here.length < CONTENT_PROBE_MIN_NODES) return all
   const asked = new Set(first), second = all.here.filter(hash => !all.leaves.has(hash) && !asked.has(hash))
   return (await ask(cas, probe, second, held, looked)) === 0 ? all : walk()
+}
+
+/**
+ * The nodes under `roots` that go in the request with what names them, all of them that the host isn't known to have (`held`), as long as they are
+ * few and no larger than `most` as sent. Null: they go in requests of their own. `hashes`: what the host has once it has taken them.
+ */
+export async function contentToInline(cas: ContentToSend, roots: readonly string[], held: ReadonlySet<string>, most: number):
+  Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly hashes: readonly string[]; readonly named: readonly string[] } | null> {
+  let walked: Walk
+  try { walked = await walkContent(cas, roots, held, MAX_INLINE_NODES) } catch { return null }
+  if (walked.capped) return null
+  const nodes: TransferredCasNode[] = []
+  let bytes = 0, plainBytes = 0
+  for (let at = 0; at < walked.here.length; at += PUBLICATION_READS) {
+    const slice = walked.here.slice(at, at + PUBLICATION_READS), bodies = await cas.getTransferBodies(slice, 'deflate-raw', { unread: true })
+    for (const [i, hash] of slice.entries()) {
+      const read = bodies[i]!
+      if (!read.ok || read.value === null) return null
+      bytes += read.value.body.byteLength
+      plainBytes += read.value.plainByteLength
+      if (bytes > most || plainBytes > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES) return null
+      nodes.push({ hash, encoded: read.value.body, partition: 'public' })
+    }
+  }
+  return { nodes, hashes: [...walked.here, ...walked.elsewhere], named: walked.named }
 }
 
 /** Content of which all lies in the clear in this store, the nodes that name others. */
