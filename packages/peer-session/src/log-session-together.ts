@@ -34,6 +34,8 @@ export interface LogSessionTogetherAccess {
   inline(cas: ContentToSend, roots: readonly string[]): Promise<{ readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }>
   /** Mark writes as going out. Answers which of them another tab has written again. */
   handOut(domain: string, ids: readonly string[]): Promise<ReadonlySet<string>>
+  /** Mark changes as going out. Answers what to call where they are refused, or null where one of them was taken back. */
+  sending(rows: readonly KeptEntry[]): Promise<(() => void) | null>
   withoutKnown(entry: JointEntry): JointEntry
   ask<T>(call: () => Promise<T>): Promise<T>
   /** A host has the log. */
@@ -56,8 +58,6 @@ export interface JointRequests {
   writes: number
   /** Content that goes with the next one (`publishTogether`). */
   readonly along: Set<string>
-  /** The changes in the one that is on its way: whoever takes one back is told that somebody may have it. */
-  readonly out: Set<string>
 }
 
 interface Waiting {
@@ -113,8 +113,6 @@ async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting |
   return left.length === changes.length && left.every(({ id }, i) => id === changes[i]!.id) && items.every(item => queued.has(item)) ? { changes, items: sent, entries, content } : null
 }
 
-const refused = (): void => { perfCount('session.together.refused') }
-
 /** Give the host what waits here. It takes all of it or nothing. */
 export async function giveTogether(session: LogSessionTogetherAccess): Promise<void> {
   const { host, begins, genesis, authoring } = session
@@ -122,8 +120,9 @@ export async function giveTogether(session: LogSessionTogetherAccess): Promise<v
   const waiting = await waitingHere(session), sentMs = authoring.now()
   if (waiting === null || waiting.entries.length === 0 || session.session.closed) return
   const content = waiting.content === null ? {} : { content: waiting.content.request }
-  const { out } = session.requests
-  for (const { id } of waiting.changes) out.add(id)
+  const unsend = await session.sending(waiting.changes)
+  if (unsend === null) return
+  const refused = (): void => { unsend(); perfCount('session.together.refused') }
   let accepted = false
   try {
     const taken = await session.ask<{ readonly ok?: boolean }>(async () => begins === null
@@ -132,7 +131,7 @@ export async function giveTogether(session: LogSessionTogetherAccess): Promise<v
     if (taken.ok !== true) return refused()
     accepted = true
     await took(session, waiting, sentMs)
-  } catch (err) { if (accepted || session.session.closed || !isAnswer(err)) throw err; refused() } finally { out.clear() }
+  } catch (err) { if (accepted || session.session.closed || !isAnswer(err)) throw err; refused() }
 }
 
 /** The host has all of it. */
