@@ -364,6 +364,9 @@ thread, and everything below waits for it.
 - Node: `createNodeReducerHostAt({ workerUrl })` (`@chronolog/peer-session/native`) runs a
   worker entry that serves `@chronolog/peer-session/reducer-worker` in `worker_threads` (idle
   workers are unref'd).
+- A bundle that serves QuickJS elsewhere than beside the package's code says where with
+  `provideQuickJsWasm(load)` (`@chronolog/peer-session/worker`), at the top of its worker script:
+  the reducer workers run that script, and without it they look beside the code and fail.
 - Cloudflare Workers (blind host, hosted MCP): no `spawn`, so the host's in-process endpoint runs
   reducer calls (`hosted_cpu_budget` still bounds them).
 

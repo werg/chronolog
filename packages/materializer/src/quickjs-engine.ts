@@ -7,6 +7,7 @@ import { compileWasm, instantiateWasm } from '@chronolog/canonical'
 import { computeBlobDagHash, parseCasRef, readBlobDag, CasContentInvalidError, CasMissingNodeError, type ContentAddressedStore } from '@chronolog/records'
 import { QUICKJS_INTERPRETER_REF } from './quickjs-interpreter-artifact.js'
 import { DETERMINISM_PRELUDE } from './quickjs-prelude.js'
+import { providedQuickJsWasm } from './quickjs-source.js'
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { WasmModuleRejectedError } from './wasm-reader.js'
 
@@ -61,9 +62,9 @@ export async function ownWasm(fetched = false): Promise<Uint8Array<ArrayBuffer> 
 }
 
 let ownModule: Promise<WebAssembly.Module | null> | undefined
-/** On disk it is read and compiled once; anywhere else the glue fetches it, compiling as it comes. */
+/** The host's (`provideQuickJsWasm`), or on disk read and compiled once; anywhere else the glue fetches it, compiling as it comes. */
 async function startOwn(): Promise<QuickJSWASMModule> {
-  const wasmModule = await (ownModule ??= ownWasm().then(bytes => bytes === null ? null : compileWasm(bytes, 'quickjs', { cacheCode: true }))
+  const wasmModule = await (ownModule ??= (providedQuickJsWasm() ?? ownWasm().then(bytes => bytes === null ? null : compileWasm(bytes, 'quickjs', { cacheCode: true })))
     .catch((err: unknown) => { ownModule = undefined; throw err }))
   return newInstance(wasmModule === null ? { locateFile: () => ownUrl().href } : { wasmModule })
 }

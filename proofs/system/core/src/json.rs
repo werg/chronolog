@@ -529,18 +529,6 @@ pub fn decode_utf8(bytes: &[u8]) -> Option<&str> {
     core::str::from_utf8(bytes).ok()
 }
 
-/// As its text, which keeps the order of each object's fields.
-impl crate::saved::Saved for Json {
-    fn save(&self, w: &mut crate::saved::Writer) {
-        let mut text = String::new();
-        self.stringify(&mut text);
-        text.save(w);
-    }
-    fn read(r: &mut crate::saved::Reader) -> Option<Self> {
-        parse(&String::read(r)?).ok()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

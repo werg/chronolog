@@ -5773,7 +5773,7 @@ export class LogSession {
   }
 
   /** Whether nobody but this device has a change made here. */
-  #isOnlyHere(row: KeptEntry | undefined): boolean { return row?.mine !== undefined && row.unsent === true && row.mine.given !== true }
+  #isOnlyHere(row: KeptEntry | undefined): boolean { return row?.mine !== undefined && row.unsent === true && row.mine.given !== true && row.mine.sending !== true }
 
   /** Why the rules of the log don't take a change where its date puts it, by the authority held here; null: they do, or that can't be told here. */
   async #rulesRefuse(said: LogEntry): Promise<AuthorityRefusal | null> {
@@ -5802,9 +5802,13 @@ export class LogSession {
   async #giveChange(row: KeptEntry): Promise<SubmitEntryResult> {
     const content = contentOf(row), given: GivenEntry = { entry: row.entry!, keys: signerKeys([row.entry!], this.keyOf) }
     if (content.length > 0) await this.#contentAhead(content)
+    await this.#hearFirst()
     // A request stays within LOG_BATCH_BYTES: the entry takes the lockboxes that fit, the rest follow it
     const [first = [], ...rest] = lockboxChunks(row.mine?.boxes ?? [], LOG_BATCH_BYTES - row.entry!.length), after = this.#authorityCursor()
+    const unsend = await this.#noteSending([row])
+    if (unsend === null) return { ok: false, code: 'ENTRY_INVALID', reason: 'it was taken back' }
     const [answer] = await this.#submitEntries(AUTHORITY_DOMAIN, [{ ...given, ...(first.length > 0 ? { lockboxes: first } : {}) }], { after })
+    if (answer?.ok === false) unsend()
     if (answer === undefined || !answer.ok) return answer ?? { ok: false, code: 'ENTRY_INVALID', reason: 'the service gave no answer for it' }
     if (answer.deduplicated === true) await this.#takeBack(row.id)
     else this.#noteGiven(row)
@@ -5818,6 +5822,35 @@ export class LogSession {
     this.#settleChanges()
     this.#tellSent(row.id, true)
     return answer
+  }
+
+  /** Where the service did not answer last, a request that says nothing about what waits goes first: while it fails, all of that can be taken back. */
+  async #hearFirst(): Promise<void> {
+    if (this.#at.answers) return
+    await this.#refreshAuthority()
+    this.#at.answers = true
+  }
+
+  /**
+   * Changes made here are about to be given to the service: note that durably first, so that none of them is taken back where the answer is lost.
+   * Answers what to call where the service refuses them, or null where one of them was taken back or said again meanwhile, and then none goes.
+   */
+  async #noteSending(rows: readonly KeptEntry[]): Promise<(() => void) | null> {
+    // A mark from an earlier request, whose answer was lost, is not this one's to take off
+    const marked: string[] = [], mark = (kept: KeptEntry): KeptEntry | null => kept.mine === undefined ? null : { ...kept, mine: { ...kept.mine, sending: true } }
+    const unsend = (): void => {
+      for (const copy of marked) this.#entries.note(AUTHORITY_DOMAIN, copy, ({ mine, ...kept }) => { const { sending: _, ...left } = mine ?? {}; return { ...kept, ...(mine === undefined ? {} : { mine: left }) } })
+    }
+    for (const { copy } of rows) {
+      const row = this.#entries.row(AUTHORITY_DOMAIN, copy), entry = this.#entries.entry(AUTHORITY_DOMAIN, copy)
+      if (row?.mine === undefined || row.mine.sending === true || entry === undefined) continue
+      if (this.#store !== null && !await this.#store.noteMade({ row, entry }, mark)) break
+      this.#entries.note(AUTHORITY_DOMAIN, copy, kept => mark(kept) ?? kept)
+      marked.push(copy)
+    }
+    if (rows.every(({ copy }) => this.#entries.row(AUTHORITY_DOMAIN, copy)?.mine?.sending === true)) return unsend
+    unsend()
+    return null
   }
 
   /** What a change names goes to a service before it. Where none answers it goes later, with the change; what this device lacks itself is its caller's mistake. */
@@ -5857,8 +5890,10 @@ export class LogSession {
         rejected.push({ factId: row.id, code, reason })
         continue
       }
-      if (answer.ok) continue
-      const said = this.#entries.entry(AUTHORITY_DOMAIN, row.copy), refused = said === undefined ? null : await this.#rulesRefuse(said)
+      const said = this.#entries.entry(AUTHORITY_DOMAIN, row.copy)
+      // Taken back meanwhile: there is nothing to hear of it
+      if (answer.ok || said === undefined) continue
+      const refused = await this.#rulesRefuse(said)
       // What only holds at this service may pass, and says nothing about the change
       if (refused !== null) await this.refuseChange(row.id, refused)
       rejected.push({ factId: row.id, code: answer.code, ...('reason' in answer ? { reason: answer.reason } : {}) })
@@ -5884,7 +5919,7 @@ export class LogSession {
     return all.gone - before
   }
 
-  readonly #together: JointRequests = { last: null, gone: 0, writes: 0, along: new Set(), out: new Set() }
+  readonly #together: JointRequests = { last: null, gone: 0, writes: 0, along: new Set() }
 
   /** Send what waits together, or open the log begun here with it. */
   #sendTogether(): Promise<unknown> {
@@ -5895,6 +5930,7 @@ export class LogSession {
     const { host } = this, begins = this.#begins
     // One change by itself says more where it is refused, and writes alone go in a request for each domain already
     if (host === null || !this.#online || (begins === null && (this.pendingCount < 2 || this.#changesToSend().length === 0))) return null
+    if (begins === null) await this.#hearFirst()
     return (await import('./log-session-together.js').catch(() => null))?.giveTogether({
       session: this, host, begins, genesis: this.#genesis, authoring: this.#authoringAccess, sentAt: this.#at, requests: this.#together,
       changes: () => this.#changesToSend(),
@@ -5903,10 +5939,11 @@ export class LogSession {
       waits: (domain, item, now) => (begins === null && this.#agedAt(item, now)) || this.#trialsHere?.withVoters(domain, item.factId) === true,
       inline: (cas, roots) => this.#inlineContent(cas, roots, [], LOG_BATCH_BYTES),
       handOut: (domain, ids) => this.#handOut(domain, ids),
+      sending: rows => this.#noteSending(rows),
       withoutKnown: entry => this.#withoutKnown(entry),
       ask: call => this.#withHostClock(call),
       begun: () => { this.#begun() },
-      there: ({ domain, ...given }, { copy }) => { this.#handIn(domain, copy, given.entry); this.#noteThere(given) },
+      there: ({ domain, ...given }, { copy }) => { this.#handIn(domain, copy, given.entry); this.#noteThere(given); this.#askNowThere(domain, copy) },
       given: rows => {
         for (const row of rows) this.#noteGiven(row)
         this.#settleChanges()
@@ -5993,7 +6030,7 @@ export class LogSession {
   /** Take back a change made here that nobody else has. False: somebody may have it. */
   async takeBackChange(id: string): Promise<boolean> {
     const now = this.#saidAgainAs(id)
-    if (this.#asking.has(now) || this.#together.out.has(now) || !this.#isOnlyHere(this.#entries.row(AUTHORITY_DOMAIN, now))) return false
+    if (this.#asking.has(now) || !this.#isOnlyHere(this.#entries.row(AUTHORITY_DOMAIN, now))) return false
     await this.#takeBack(now)
     this.#tellSent(now, false)
     return true
@@ -8146,13 +8183,18 @@ export class LogSession {
     for (const [i, res] of results.entries()) if (res.ok) {
       this.#handIn(domain, res.entry.copy, items[i]!.entry)
       if (res.entry.wants !== undefined) wants.push(...res.entry.wants)
-      const asked = this.#asksWaiting.get(res.entry.copy), at = asked === undefined ? undefined : this.#entries.known.get(domain)?.get(asked)?.head.at
-      if (this.#asksWaiting.delete(res.entry.copy) && at != null) this.#askThrough(domain, asked!, at)
+      this.#askNowThere(domain, res.entry.copy)
       this.noteSent([res.entry.copy], sentMs)
       if (res.clock !== undefined) this.noteVoterClock(res.clock.by ?? null, res.entry.copy, res.clock.at)
     }
     if (wants.length > 0) await this.#giveWanted(votedOn(domain)!, wants)
     return results
+  }
+
+  /** The service has an entry now: where somebody waits for its time to be closed, it is asked (`askClosing`). */
+  #askNowThere(domain: string, copy: string): void {
+    const asked = this.#asksWaiting.get(copy), at = asked === undefined ? undefined : this.#entries.known.get(domain)?.get(asked)?.head.at
+    if (this.#asksWaiting.delete(copy) && at != null) this.#askThrough(domain, asked!, at)
   }
 
   /** One page of `domain` from the service, after these cursors. What this device handed in itself comes back as a row alone, and gets its bytes here. */

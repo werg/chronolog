@@ -247,3 +247,16 @@ macro_rules! saved_in_place {
         }
     };
 }
+
+/// As its text, which keeps the order of each object's fields. Here and not beside `Json`: `rust/core/run-axioms` reads JSON
+/// with that file, and has no states.
+impl Saved for crate::json::Json {
+    fn save(&self, w: &mut Writer) {
+        let mut text = String::new();
+        self.stringify(&mut text);
+        text.save(w);
+    }
+    fn read(r: &mut Reader) -> Option<Self> {
+        crate::json::parse(&String::read(r)?).ok()
+    }
+}
