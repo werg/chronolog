@@ -15,7 +15,7 @@ const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 /**
  * The most a device repeats to go on from one: fuel for small waiting steps, fuel for quantum chains, and max steps.
  * A device without the instance repeats a chain in one turn that nothing interrupts: the quantum bound is four OS
- * slices, a guess that is to be chosen from a measurement of replay.
+ * slices, about a second of arithmetic on a server (docs/FASTER_STARTS.md, "Measurements").
  */
 export const REPLAY_MAX_FUEL = 500_000_000, REPLAY_MAX_QUANTUM_FUEL = 4_000_000_000, REPLAY_MAX_STEPS = 32
 /**

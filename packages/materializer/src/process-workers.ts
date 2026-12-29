@@ -479,8 +479,9 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
             let batch = asked.get(compression)
             if (batch === undefined) {
               asked.set(compression, batch = [])
-              // After whoever asks alongside: the callers that one read of a store wakes run on before this
-              setTimeout(() => void send(compression), 0)
+              // After whoever asks alongside, those that one read of a store wakes included. Never a timer: a lone
+              // write that waits for its own would be held up by it each time
+              queueMicrotask(() => void send(compression))
             }
             batch.push({ plain, done, failed })
           })

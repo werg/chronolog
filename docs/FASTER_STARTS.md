@@ -105,9 +105,25 @@ one that is starting. Reducer workers in browsers and in Node wire this up; an i
 
 ## Measurements
 
-**Nothing has been measured on the code as it is now.** The numbers taken while it was written had jobs of several processes
-noted, emitted modules shared, and no correction for the defects a review found, so they say nothing about it and are left out.
-Still to do: the profile above again, on a cold second device too, and a replay, to choose `REPLAY_MAX_QUANTUM_FUEL`.
+Claude Code's full-screen start in the OS, on an ARM server (Node 24, ten cores, a load of 6 to 14 from other work), in a
+harness whose stores are in memory. Three runs of each on a device that has converted the program, at f4d4d3636:
+
+| | to the prompt | to the end of the run | first run, to the prompt |
+|---|---|---|---|
+| 0.15.1 | 62 s (52 to 77) | 73 s | 88 s |
+| with this | 49 s (45 to 56) | 65 s | 56 s |
+| with this and process workers | 43 s (43 to 44) | 53 s | 62 s |
+
+- A Node host has to pass the workers (`processWorkers`); reducer workers have them already.
+- With process workers the session's thread is still the limit: in a profiled run it was busy 73 s of 80, each worker 1 to 2 s.
+- A start without workers compresses 0.9 GB where 0.15.1 compressed 0.7 GB: the modules a device now keeps, which this
+  harness throws away after each run.
+
+Making noted steps again, for a loop of arithmetic with loads and stores (same server, a load of 15): three steps of
+1,000,000,000 fuel and one more took 0.5 s with 64 KiB of memory touched and 1.4 s with 64 MiB, where one step takes 0.2 and
+0.5 s. `REPLAY_MAX_QUANTUM_FUEL` stays at four such steps. Programs that call more are slower than this loop, and so is a phone.
+
+Still to do: the start on a cold second device, and a replay of a real program.
 
 ## Order
 
