@@ -296,6 +296,19 @@ a few named fixtures and prototypes excepted):
   calls (their mutable globals are not all reachable from JavaScript, so a reused instance could
   not be reset reliably). ML-DSA's one instance is reused by design (its key caches).
 
+A Cloudflare Worker compiles nothing at run time: its modules are part of its deployment. Such a host runs the
+one-shot programs that it was built with. `prebuildProgram(program, { maxMemoryBytes, hostMemoryBytes })` gives, where the
+host is built, the bytes of each module that a run of the program compiles, and `runtimeModules()` those that every run
+needs. The host gives them back compiled with `providePrebuiltPrograms({ modules, programs })`, before its first run
+(a `build` may be a function, for a host that keeps them packed until a run needs one).
+`compileWasm` then answers from these by the hash of the bytes. The functions of a program that go on after a stop are
+one module (`forms`) there; a device that can compile makes them when they are first needed. A run answers what it
+answers elsewhere. Another program, and a trap that needs the exact form of its program, fail as the host's
+(`Wasm code generation disallowed`). `hostMemoryBytes` is what the host has for one instance: a program that asks for
+more, within `maxMemoryBytes`, ends in a `HostFaultError`, so the run learns nothing and other devices can make it. Such a host may serve the runs of
+sessions elsewhere: `serveWasiRunWorker(port)` answers a `createWasiRunLane(spawn)` over any channel that carries
+structured clones in order, with a port for each session.
+
 Where a synchronous run reaches a module it has not compiled (a `wasi-proc-v3` process spawning
 a `/pkg` child, a quantum child, a proof run's engine), a module past the limit stops the run with
 `PendingWasmCompileError`: the runner compiles it asynchronously and runs again from the start,

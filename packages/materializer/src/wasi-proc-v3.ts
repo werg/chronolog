@@ -44,7 +44,7 @@ import { PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type P
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type RunMount } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
-import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, wasiProcV3BuildSource, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
+import { providedBuild, WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, wasiProcV3BuildSource, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { answering, GuestCallError, guestFuelLimit, GuestMemory, guestObject, guestString, guestText, leastFuel, listFuel, readable, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
 import { ContentAhead, PendingContentError, RunContent } from './content-names.js'
@@ -1053,8 +1053,10 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
     const hit = (own ? ownV3Cache : compiledV3Cache).get(key)
     if (fits(hit)) return hit
   }
+  // A host that compiles nothing brings one build of a program, the form that stops, in which any may run. A kept build of another form is no use to it
+  const brings = own ? undefined : providedBuild(source, { maxMemoryBytes, lowering: 'stopping' })
   // A build kept beyond one run is taken instead of lowering and metering the source again.
-  if (!own) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
+  if (!own && brings === undefined) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
     const stored = builds?.takeMain(source, maxMemoryBytes, lowerings) ?? null
     if (stored === null) break
     let taken = takenV3Cache.get(`${stored.lowering}:${stored.root}`)
@@ -1067,8 +1069,10 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
     if (use !== 'child' && taken.stoppable !== undefined || fits(taken)) return taken
   }
   const bytes = program.read()
-  const lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || callsProcesses(bytes) ? 'stopping' : 'static'
-  const build = mainBuild(source, bytes, maxMemoryBytes, lowering, own)
+  let lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || callsProcesses(bytes) ? 'stopping' : 'static'
+  if (brings !== undefined) lowering = 'stopping'
+  const brought = brings ?? (own ? undefined : providedBuild(source, { maxMemoryBytes, lowering }))
+  const build = brought === undefined ? mainBuild(source, bytes, maxMemoryBytes, lowering, own) : keptBuild(brought, () => bytes)
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
   const key = lowering === 'stopping' ? stoppingKey : plainKey, mod = openBuild(key, build, lowering)

@@ -40,6 +40,7 @@ export { assertImageable } from './wasm-image.js'
 export { WASM_OUT_OF_FRAMES_EXPORT, validateWasmModule } from './wasm-instrumentation.js'
 export * from './wasm-rules.js'
 export * from './program-builds.js'
+export * from './prebuilt-programs.js'
 export {
   WASM_CONTINUATION_COMPILER, emitWasmContinuationModule,
   type ContinuationProfile, type WasmContinuationProgram, type EmittedModuleBuilds, type EmittedModuleVariant,
@@ -52,6 +53,7 @@ export * from './reducer-host.js'
 export * from './reducer-host-local.js'
 export * from './reducer-worker.js'
 export * from './wasi-run-lane.js'
+export { serveWasiRunWorker } from './wasi-run-serve.js'
 
 
 export * from './wasm-native-checker-artifact.js'

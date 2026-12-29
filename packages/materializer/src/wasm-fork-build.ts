@@ -4,10 +4,10 @@
  * needs its source too, for the functions' resumed forms. That is the program itself, which is content of its own, so the build
  * names it, in a section that engines pass over. Only what lowering made another module of (`lowerWasmExceptions`) is in there.
  */
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { PROCESS_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
 import { compilePausing, openPausing, type PausingOptions } from './wasm-pausing.js'
-import { StoppableProgram } from './wasm-stoppable-calls.js'
+import { StoppableProgram, type ResumeForm } from './wasm-stoppable-calls.js'
 
 const SECTION = new TextEncoder().encode('chronolog.fork/v3')
 /** An id, a size of five bytes, and the name with its length. */
@@ -78,4 +78,11 @@ export function forkSourceOf(build: Uint8Array): ForkSource | null {
 }
 
 /** What a run stops such a program with and goes on with. */
-export const stoppableProgram = (source: Uint8Array, exactTraps = false): StoppableProgram => new StoppableProgram(openPausing(source, undefined, exactTraps))
+export const stoppableProgram = (source: Uint8Array, exactTraps = false): StoppableProgram =>
+  new StoppableProgram(openPausing(source, undefined, exactTraps), exactTraps ? undefined : providedForms(source))
+
+/** The forms that a host brings, by the hex SHA-256 of the program's source. */
+const broughtForms = new Map<string, ResumeForm>()
+export function provideForms(source: string, form: ResumeForm): void { broughtForms.set(source, form) }
+const providedForms = (source: Uint8Array): ResumeForm | undefined =>
+  broughtForms.size === 0 ? undefined : broughtForms.get(bytesToHex(sha256Sync(source)))

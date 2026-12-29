@@ -657,6 +657,8 @@ function stepInputs(cur, proc, quantumFuel, tx) {
       fuelPolicy: proc.halt.fuelPolicy,
       maxFuel: proc.halt.maxFuel,
       quantumFuel,
+      // A step that ends for its fuel alone may be noted, not saved. In a log whose process tree is an older release each saves, as it did when it was written.
+      noted: true,
       // The drive takes a step's changes in this command's part, which must be able to pay for them.
       paths: Math.max(1, Math.min(MAX_STEP_PATHS, Math.floor(tx.factFuel / PATH_FUEL))),
       ...(proc.checkpointRoot !== null ? { checkpointRoot: proc.checkpointRoot } : {}),

@@ -13,7 +13,7 @@ import { base64ToBytes, compileWasmSync, instantiateWasm } from '@chronolog/cano
  *       (local.set $at (i32.add (local.get $at) (i32.const 64)))
  *       (br $l))))
  */
-const SCAN_WASM = 'AGFzbQEAAAABBwFgAn9/AX8CDQEBbQZtZW1vcnkCAAADAgEABwgBBG5leHQAAApUAVIAA38gACABTwRAIAEPCyAAKQMAIAApAwiEIAApAxAgACkDGISEIAApAyAgACkDKIQgACkDMCAAKQM4hISEQgBSBEAgAA8LIABBwABqIQAMAAsL'
+export const SCAN_WASM = 'AGFzbQEAAAABBwFgAn9/AX8CDQEBbQZtZW1vcnkCAAADAgEABwgBBG5leHQAAApUAVIAA38gACABTwRAIAEPCyAAKQMAIAApAwiEIAApAxAgACkDGISEIAApAyAgACkDKIQgACkDMCAAKQM4hISEQgBSBEAgAA8LIABBwABqIQAMAAsL'
 let scanModule: WebAssembly.Module | undefined
 export const COPY_PAGE = 4096
 
