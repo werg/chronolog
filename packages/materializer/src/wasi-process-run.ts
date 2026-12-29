@@ -211,12 +211,48 @@ function reached(from: string[], seen: ReadonlyMap<string, CasNode>, into: (hash
 }
 
 /**
- * What a job reads of its packages while it runs: a proof of its steps needs these bytes (`proveJobSlicesWith`). Run every step of the job with `cas`, which is the store that is given with its reads noted.
+ * What a prover has to have of the drive for a run or a step that read `observed` there: the entries and the listings, and of the `contents` (references: its packages, its open files) and the files
+ * that it read, the nodes that it opened.
  */
-export function jobContent(cas: ContentAddressedStore): { readonly cas: ContentAddressedStore; readonly nodes: (packages: Readonly<Record<string, string>>) => WasiProcessProofInput['drive']['nodes'] } {
+function driveWitness(
+  cas: ContentAddressedStore, partition: CasPartition, context: JsonValue, observed: Pick<WasiProcV3Reads, 'entries' | 'dirs'>, contents: readonly string[],
+  { got, opened }: { readonly got: ReadonlyMap<string, CasNode>; readonly opened: ReadonlyMap<string, CasNode> },
+): WasiProcessProofInput['drive'] {
+  const treeRoot = wasiDriveRoot(context), onMissing = (hash: string): never => { throw new Error(`WASI_PROCESS_WITNESS_MISSING:${hash}`) }
+  const entries: Record<string, JsonValue> = {}, dirs: Record<string, readonly string[]> = {}, all = [...contents]
+  if ([...Object.values(observed.entries), ...Object.values(observed.dirs)].includes(INVALID_READ)) throw new Error('WASI_PROCESS_NOT_PROVABLE:broken_drive')
+  if (treeRoot !== null) {
+    for (const path of Object.keys(observed.entries).sort(jsCompare)) {
+      const raw = getProllyEntrySync(cas, treeRoot, utf8(path), { partition, onMissingCas: onMissing })
+      entries[path] = raw === null ? null : entryWitness(raw)
+      const e = entries[path]
+      if (isRecord(e) && e.kind === 'file' && typeof e.size === 'number' && e.size > 0) {
+        const root = e.pageRoot || e.ref
+        if (typeof root === 'string') all.push(root)
+      }
+    }
+    for (const dir of Object.keys(observed.dirs).sort(jsCompare)) dirs[dir] = getCommittedVfsChildren(cas, treeRoot, dir, partition, onMissing)
+  }
+  const nodes = new Map([...got].map(([hash, node]) => [hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links }] as const))
+  reached(all.map(ref => parseCasRef(ref)), opened, (hash, node) => nodes.set(hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links }))
+  return { mounted: treeRoot !== null, entries, dirs, nodes: [...nodes.keys()].sort().map(h => nodes.get(h)!) }
+}
+
+export interface JobContent {
+  /** The store that is given, with its reads noted: every step of the job is run with it. */
+  readonly cas: ContentAddressedStore
+  readonly nodes: (packages: Readonly<Record<string, string>>) => WasiProcessProofInput['drive']['nodes']
+  /** What a proof of a step on a mounted drive needs: `context` and `reads` as the step had them, and `open`, what its checkpoint before names of files that were open (`openFiles`). */
+  readonly drive: (context: JsonValue, reads: Pick<WasiProcV3Reads, 'entries' | 'dirs'>, packages: Readonly<Record<string, string>>, open?: readonly string[]) => WasiProcessProofInput['drive']
+}
+/**
+ * What a job reads of its packages and its drive while it runs: a proof of its steps needs these bytes (`proveJobSlicesWith`). Run every step of the job with `cas`, which is the store that is given with its reads noted.
+ */
+export function jobContent(cas: ContentAddressedStore): JobContent {
   const seen = new Map<string, CasNode>()
   return {
     cas: noting(cas, seen),
+    drive: (context, observed, packages, open = []) => driveWitness(cas, 'public', context, observed, [...Object.values(packages), ...open], { got: new Map(), opened: seen }),
     nodes: packages => {
       const all = new Map<string, CasNode>()
       reached(Object.values(packages).map(ref => parseCasRef(ref)), seen, (hash, node) => all.set(hash, node))
@@ -373,26 +409,7 @@ export async function runWasiProcessForProof(
   const stated = stateRun(invocation.salt, fields)
 
   // The witness: committed entries and listings, answers and accounts, and of the packages and files only the nodes that the run opened.
-  const treeRoot = wasiDriveRoot(context)
-  const onMissing = (hash: string): never => { throw new Error(`WASI_PROCESS_WITNESS_MISSING:${hash}`) }
-  const entries: Record<string, JsonValue> = {}
-  const dirs: Record<string, readonly string[]> = {}
-  const contents = Object.values(invocation.packages)
-  if ([...Object.values(observed.entries), ...Object.values(observed.dirs)].includes(INVALID_READ)) throw new Error('WASI_PROCESS_NOT_PROVABLE:broken_drive')
-  if (treeRoot !== null) {
-    for (const path of Object.keys(observed.entries).sort(jsCompare)) {
-      const raw = getProllyEntrySync(cas, treeRoot, utf8(path), { partition, onMissingCas: onMissing })
-      entries[path] = raw === null ? null : entryWitness(raw)
-      const e = entries[path]
-      if (isRecord(e) && e.kind === 'file' && typeof e.size === 'number' && e.size > 0) {
-        const root = e.pageRoot || e.ref
-        if (typeof root === 'string') contents.push(root)
-      }
-    }
-    for (const dir of Object.keys(observed.dirs).sort(jsCompare)) dirs[dir] = getCommittedVfsChildren(cas, treeRoot, dir, partition, onMissing)
-  }
-  const nodes = new Map([...got].map(([hash, node]) => [hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links }] as const))
-  reached(contents.map(ref => parseCasRef(ref)), opened, (hash, node) => nodes.set(hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links }))
+  const drive = driveWitness(cas, partition, context, observed, Object.values(invocation.packages), { got, opened })
   const lookup = wasiProcUsers(context)
   const users = Object.keys(observed.users ?? {}).sort(jsCompare).map(key => ({ key, value: lookup(key) ?? null }))
   const questions = new Set(observed.log.map(l => topicQueryKey(l.topic, l.query))), observedAnswers = [...answers].filter(([key]) => questions.has(key))
@@ -409,7 +426,7 @@ export async function runWasiProcessForProof(
     ...(invocation.programLimits === undefined ? {} : { programLimits: invocation.programLimits }),
     ...(invocation.processes === undefined ? {} : { processes: invocation.processes }),
     writes: invocation.writes,
-    drive: { mounted: treeRoot !== null, entries, dirs, nodes: [...nodes.keys()].sort().map(h => nodes.get(h)!) },
+    drive,
     answers: observedAnswers.map(([key, answer]) => ({ key, answerJson: JSON.stringify(answer) })),
     users,
   }

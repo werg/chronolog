@@ -7,10 +7,13 @@ import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag } from '@chronolog/records'
+import type { JsonValue } from '@chronolog/protocol'
 import { CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, ContinuationChain, putContinuationDefinition, putContinuationSeed } from './continuation-chain.js'
 import { DerivationTable } from './derivation-table.js'
 import { decodeHostProcessState } from './job-state-format.js'
 import { MissingDependencyError } from './sandbox-errors.js'
+import { driveOf, MOUNTED_FILES } from './job-slices-drive.fixture.js'
+import { stableJson } from './wasi-process-statement.js'
 import { jobContent } from './wasi-process-run.js'
 import { followJobSlices, jobSlice, type JobState, jobStateName, putJobState, putSlicedJob, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
@@ -43,17 +46,28 @@ const program = (times: number) => binaryen.parseText(`(module
 /** Makes files on the drive and writes the inodes that it sees at them, between waits that last some slices (the Rust comparison runs it too). */
 const driven = () => binaryen.parseText(readFileSync(new URL('../../../proofs/wasm-native/tests/driven.wat', import.meta.url), 'utf8')).emitBinary()
 
-interface Output { readonly status?: string; readonly exitCode?: number; readonly checkpointRoot?: string; readonly stdoutDelta?: string; readonly stdout?: string; readonly stderr?: string; readonly quantumFuelUsed: number }
+/** The job of `tests/mounted.wat`, which reads and changes a drive that it has mounted. */
+const mounted = () => binaryen.parseText(readFileSync(new URL('../../../proofs/wasm-native/tests/mounted.wat', import.meta.url), 'utf8')).emitBinary()
+
+interface Output { readonly commands?: readonly JsonValue[]; readonly status?: string; readonly exitCode?: number; readonly checkpointRoot?: string; readonly stdoutDelta?: string; readonly stdout?: string; readonly stderr?: string; readonly quantumFuelUsed: number }
 /** Runs a job on the runtime. What it says of each slice is read from the checkpoints, as whoever proves a slice has it. */
-async function ran(times: number, stdin: string, bytes = program(times)) {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: MEMORY, allowWasi: true, polls: 'io+fuel', residency: true })
+async function ran(times: number, stdin: string, bytes = program(times), on?: Awaited<ReturnType<typeof driveOf>>, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
+  const compiled = await compileWasmContinuation(bytes, { maxMemoryBytes: MEMORY, allowWasi: true, polls: 'io+fuel', residency: true })
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: MAX_FUEL, program: await putWasmContinuationProgram(cas, compiled, 'public') }
   const json = async (ref: string) => JSON.parse(decodeUtf8((await cas.get(parseCasRef(ref), 'public'))!.bytes)) as { commitment: string }
   let job: SlicedJob | undefined, before: JobState | null = null
-  const told: ToldSlice[] = [], checkpoints: string[] = []
+  const told: ToldSlice[] = [], checkpoints: string[] = [], roots: string[] = []
   for (let at: string | undefined; ;) {
     const quantum = { entry: '_start', quantumFuel: QUANTUM, save: true, ...(at === undefined ? { argv: ['job', 'x'], stdin } : { checkpointRoot: at }) }
-    const out = (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum } })).output as unknown as Output
+    const step = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: on?.context() ?? {}, inputs: { quantum } })
+    const out = step.output as unknown as Output
+    // What a proof states of a step on a mounted drive: what it read there, and what it wrote
+    const { pure: _pure, ...read } = step.reads, said = on === undefined ? {} : {
+      reads: utf8(stableJson({ ...read, mountedDrive: true })),
+      ...((out.commands?.length ?? 0) > 0 ? { effects: utf8(stableJson({ commands: out.commands as JsonValue[] })) } : {}),
+    }
+    await on?.wrote(out.commands ?? [])
+    if (on !== undefined) roots.push(on.root())
     at = out.checkpointRoot
     job ??= {
       module: casRef((await putBlobDag(cas, bytes, 'public')).hash), commitment: (await json(at ?? '')).commitment,
@@ -65,10 +79,10 @@ async function ran(times: number, stdin: string, bytes = program(times)) {
       return all.bytes.slice(had - all.dropped)
     }
     told.push({
-      quantumFuel: QUANTUM, end: after === null ? 'exit' : 'suspended', ...(after === null ? { code: out.exitCode! } : {}), fuel: out.quantumFuelUsed, instructions: out.quantumFuelUsed, stdout: wrote('stdout'), stderr: wrote('stderr'),
+      ...said, quantumFuel: QUANTUM, end: after === null ? 'exit' : 'suspended', ...(after === null ? { code: out.exitCode! } : {}), fuel: out.quantumFuelUsed, instructions: out.quantumFuelUsed, stdout: wrote('stdout'), stderr: wrote('stderr'),
       ...(after === null ? {} : { state: { memory: after.memory, frames: after.frames, globals: after.globals, unread: after.unread.length, ...(after.hostState === undefined ? {} : { hostState: after.hostState }) } }),
     })
-    if (at === undefined || after === null) { expect(at, 'a state that is read is one that is written').toBeUndefined(); return { cas, descriptor, job, told, checkpoints, out } }
+    if (at === undefined || after === null) { expect(at, 'a state that is read is one that is written').toBeUndefined(); return { cas, descriptor, job, told, checkpoints, roots, out } }
     checkpoints.push(at)
     before = after
   }
@@ -206,6 +220,30 @@ it('a job that made files on the drive has its states, with the inodes that it s
   }
   expect(await resumed(node.wasiState.inodesChosen)).not.toHaveProperty('rejected')
   for (const bad of [-1, 0.5, '2']) expect(await resumed(bad)).toMatchObject({ rejected: 'wasi:invalid_checkpoint' })
+}, 120_000)
+
+it('a job on a mounted drive is followed step by step, with the checkpoint and the drive of a device that runs it', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), ranOn = await driveOf(cas, MOUNTED_FILES)
+  const { job, told, checkpoints, roots, out } = await ran(1, '', mounted(), ranOn, cas)
+  expect(out).toMatchObject({ exitCode: 3 })
+  expect(checkpoints.length).toBeGreaterThan(3)
+  expect(told.map(t => decodeUtf8(t.stdout)).join('')).toContain('from the drive\nmade by the job\nadded later\nmade by the job\nfirst\nmade by the job\nadded later\nrenamed\n')
+  const followed = await driveOf(cas, MOUNTED_FILES), holds = () => Promise.resolve()
+  const on = { cas, context: () => followed.context(), wrote: (_index: number, commands: readonly JsonValue[]) => followed.wrote(commands) }
+  let state: JobState | null = null
+  for (const [i, one] of told.entries()) {
+    state = await followJobSlices(job, state, [one], holds, on)
+    if (i < checkpoints.length) expect(await putJobState(cas, job, state!, QUANTUM), `step ${i}`).toBe(checkpoints[i])
+    else expect(state).toBeNull()
+    expect(followed.root(), `the drive after step ${i}`).toBe(roots[i])
+  }
+  // A device whose drive has something else where the step read is not moved, nor one that has none
+  const other = await driveOf(cas, { ...MOUNTED_FILES, '/in': 'something else\n' })
+  await expect(followJobSlices(job, null, [told[0]!], holds, { ...on, context: () => other.context() })).rejects.toThrow('JOB_SLICE_DRIVE')
+  await expect(followJobSlices(job, null, [told[0]!], holds)).rejects.toThrow('JOB_SLICE_DRIVE')
+  // Nor is a step that says nothing of the drive taken by a device that has one
+  const { reads: _reads, ...silent } = told[0]!
+  await expect(followJobSlices(job, null, [silent], holds, on)).rejects.toThrow('JOB_SLICE_DRIVE')
 }, 120_000)
 
 it('a job that asks where it is, moves and closes an output has its states, which say of its descriptors only what differs from how it began', async () => {

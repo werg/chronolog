@@ -414,6 +414,7 @@ pub fn main() {
                 let link_state = it.live.snapshot_link_state(it.first_frame);
                 let host_state = process.snapshot_host_state(&sh, link_state).unwrap_or_else(|why| refuse(why));
                 let host_restore = process.snapshot_restore_data(&sh);
+                process.hold_unwritten(&mut sh);
                 let host_state_bytes = host_state.encode();
                 let host_restore_bytes = host_restore.encode();
                 let [frames_at, globals_at, host_at, restore_at] = [&frames, &globals, &host_state_bytes, &host_restore_bytes]

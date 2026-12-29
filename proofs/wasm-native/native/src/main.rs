@@ -153,6 +153,8 @@ struct Job {
     modules: Vec<(Vec<u8>, bool)>,
     /// The fuel of each step, and the input that came with it.
     steps: Vec<(u64, Vec<u8>)>,
+    /// Where the job has a drive mounted, what each step has of it.
+    drives: Option<Vec<Json>>,
 }
 
 /// A step that was run.
@@ -204,12 +206,20 @@ impl Job {
         if steps.is_empty() {
             return Err(no("a job without steps"));
         }
-        Ok(Self { text, base, module, program, modules, steps })
+        let drives = match said.get("drives") {
+            None => None,
+            Some(Json::Array(all)) if all.len() == quanta.len() => Some(all.clone()),
+            Some(_) => return Err(no("job.drives has one entry for each step")),
+        };
+        Ok(Self { text, base, module, program, modules, steps, drives })
     }
 
     /// Runs step `i` from what the one before left.
     fn step(&self, i: usize, from: Option<&Kept>) -> Result<Step, Refusal> {
-        let (of, _) = request::read(&self.text, &self.base).map_err(no)?;
+        let (mut of, _) = request::read(&self.text, &self.base).map_err(no)?;
+        if let Some(drives) = &self.drives {
+            of.drive = request::drive(&drives[i]).map_err(no)?;
+        }
         let (quantum, arrived) = &self.steps[i];
         // A step's state is the runtime's, which has no salt
         let slice = Slice { from, quantum: *quantum, salt: [0; 32] };

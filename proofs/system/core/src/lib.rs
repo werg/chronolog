@@ -207,6 +207,10 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         },
         reads: json::Json::Null,
     };
+    // A slice of a job has no sink: its outputs are bytes of its own statement. What it did on a mounted drive is stated as of a whole run
+    if root_sink.is_none() && sh.vfs.drive.mounted && matches!(outcome, Outcome::Exit(_)) {
+        r.commands = sh.vfs.staged_commands(false).map_err(stopped)?;
+    }
     if let (Outcome::Exit(_), Some(sink)) = (&outcome, root_sink) {
         if sh.sink_overflows(sink) {
             return Err(outside("large_output (more than 4 MiB on stdout or stderr)"));

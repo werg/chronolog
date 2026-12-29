@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chronolog_run_statement::{End, SliceEnd, slice_outcome};
 use chronolog_wasi_proof_core::{
     cas::{cas_node_hash, cas_ref},
+    json,
+    request,
     content::CasNode,
     reference,
     statement::Invocation,
@@ -112,13 +114,20 @@ fn as_the_runtime(job: &str) -> Result<usize, String> {
     let (mut from, mut n): (Option<Kept>, usize) = (None, 0);
     let mut written = vec![];
     for line in lines {
-        let is: Vec<&str> = line.split(' ').collect();
+        // What a job on a mounted drive has beside that, by name
+        let (tagged, is): (Vec<&str>, Vec<&str>) = line.split(' ').partition(|part| part.contains(':') && !part.starts_with("wasi:") && !part.starts_with("suspended:"));
+        let of_drive = |name: &str| tagged.iter().find_map(|part| part.strip_prefix(name)).map(base64);
         let slice = Slice {
             from: from.as_ref(),
             quantum,
             salt: [0; 32],
         };
-        let ran = slices::run(&program, &module, asked(&stdin), &slice, MOST);
+        let mut of = asked(&stdin);
+        if let Some(text) = of_drive("drive:") {
+            let text = String::from_utf8(text).expect("a drive in text");
+            of.drive = request::drive(&json::parse(&text).expect("a drive in JSON")).expect("a drive");
+        }
+        let ran = slices::run(&program, &module, of, &slice, MOST);
         let (_, _, came, kept) = ran.map_err(|e| format!("slice {n}: {e}"))?;
         written.extend(came.stdout);
         let same = |what: &str, ours: String, runtime: String| match ours == runtime {
@@ -132,6 +141,11 @@ fn as_the_runtime(job: &str) -> Result<usize, String> {
             return Ok(n + 1);
         }
         same("the fuel", came.fuel.to_string(), is[1].into())?;
+        if !tagged.is_empty() {
+            let text = |bytes: Option<Vec<u8>>| String::from_utf8(bytes.unwrap_or_default()).expect("text");
+            same("the reads", text(came.reads.clone()), text(of_drive("reads:")))?;
+            same("the writes", text(came.effects.clone()), text(of_drive("effects:")))?;
+        }
         same("the output", hex(&written), hex(&base64(is[2])))?;
         same(
             "goes on",

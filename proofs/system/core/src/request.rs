@@ -8,7 +8,7 @@ use crate::host::{base64_decode, Executable, Limits, UserAnswer};
 use crate::json::{parse, Json};
 use crate::statement::Invocation;
 use crate::content::CasNode;
-use crate::vfs::VfsEntry;
+use crate::vfs::{DriveWitness, VfsEntry};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -56,35 +56,8 @@ pub fn read(text: &str, base: &Path) -> Read<(Invocation, Vec<u8>)> {
             limits: limits(e, "limits")?,
         });
     }
-    if let Some(drive) = given(&v, "drive") {
-        inv.drive.mounted = flag(drive, "mounted")?;
-        for (path, e) in members(drive, "entries")? {
-            let entry = match e {
-                Json::Null => None,
-                e => Some(VfsEntry {
-                    kind: string(e, "kind")?,
-                    ino: maybe(e, "ino", int)?,
-                    version: maybe(e, "version", int)?,
-                    mode: maybe(e, "mode", int)?,
-                    size: maybe(e, "size", int)?,
-                    page_root: maybe(e, "pageRoot", string)?,
-                    page_size: maybe(e, "pageSize", int)?,
-                    blob: maybe(e, "ref", string)?,
-                    target: maybe(e, "target", string)?,
-                    updated_at_ms: maybe(e, "updatedAtMs", int)?,
-                    mtime_ns: maybe(e, "mtimeNs", string)?,
-                }),
-            };
-            inv.drive.entries.insert(path.clone(), entry);
-        }
-        for (dir, _) in members(drive, "dirs")? {
-            inv.drive.dirs.insert(dir.clone(), strings(given(drive, "dirs").unwrap_or(&Json::Null), dir)?);
-        }
-        for n in list(drive, "nodes")? {
-            let bytes = base64(&string(n, "bytesBase64")?)?;
-            let links = strings(n, "links")?.iter().map(|l| digest(l)).collect::<Read<Vec<_>>>()?;
-            inv.drive.nodes.insert(cas_node_hash(&bytes, &links), CasNode { bytes, links });
-        }
+    if let Some(given) = given(&v, "drive") {
+        inv.drive = drive(given)?;
     }
     for a in list(&v, "answers")? {
         let answer = parse(&string(a, "answerJson")?).map_err(|e| format!("request.answers: {e:?}"))?;
@@ -106,6 +79,40 @@ pub fn read(text: &str, base: &Path) -> Read<(Invocation, Vec<u8>)> {
         return Err(String::from("request: a name given twice"));
     }
     Ok((inv, module))
+}
+
+/// What a run has of the drive: the `drive` of a request.
+pub fn drive(drive: &Json) -> Read<DriveWitness> {
+    let mut out = DriveWitness::default();
+    out.mounted = flag(drive, "mounted")?;
+    for (path, e) in members(drive, "entries")? {
+        let entry = match e {
+            Json::Null => None,
+            e => Some(VfsEntry {
+                kind: string(e, "kind")?,
+                ino: maybe(e, "ino", int)?,
+                version: maybe(e, "version", int)?,
+                mode: maybe(e, "mode", int)?,
+                size: maybe(e, "size", int)?,
+                page_root: maybe(e, "pageRoot", string)?,
+                page_size: maybe(e, "pageSize", int)?,
+                blob: maybe(e, "ref", string)?,
+                target: maybe(e, "target", string)?,
+                updated_at_ms: maybe(e, "updatedAtMs", int)?,
+                mtime_ns: maybe(e, "mtimeNs", string)?,
+            }),
+        };
+        out.entries.insert(path.clone(), entry);
+    }
+    for (dir, _) in members(drive, "dirs")? {
+        out.dirs.insert(dir.clone(), strings(given(drive, "dirs").unwrap_or(&Json::Null), dir)?);
+    }
+    for n in list(drive, "nodes")? {
+        let bytes = base64(&string(n, "bytesBase64")?)?;
+        let links = strings(n, "links")?.iter().map(|l| digest(l)).collect::<Read<Vec<_>>>()?;
+        out.nodes.insert(cas_node_hash(&bytes, &links), CasNode { bytes, links });
+    }
+    Ok(out)
 }
 
 /// What is there under a key, `null` being nothing.

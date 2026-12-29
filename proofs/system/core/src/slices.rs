@@ -1,4 +1,4 @@
-//! A job that runs in slices, each from one saved state to the next (docs/WASM_NATIVE_JOBS.md). For now of one process that reads its input, writes its outputs and has nothing else open.
+//! A job that runs in slices, each from one saved state to the next (docs/WASM_NATIVE_JOBS.md). For now of one process, which may have a drive mounted.
 //!
 //! A slice is stated like a run, by rules of its own, and its outcome says that it is a slice: nobody takes the last one for a whole run.
 
@@ -62,18 +62,6 @@ pub fn shows(stated: &Stated, asked: &Asked, state: Option<&[u8; 32]>) -> [u8; S
         *place = part;
     }
     out
-}
-
-/// Calls that change nothing but the input's place and the outputs, and say nothing that another slice would hear otherwise.
-const PLAIN: &[&str] = &[
-    "args_get", "args_sizes_get", "environ_get", "environ_sizes_get", "fd_fdstat_get", "fd_prestat_dir_name", "fd_prestat_get", "fd_read", "fd_write", "proc_exit",
-];
-pub fn is_plain(module: &str, field: &str) -> bool {
-    match module {
-        "wasi_snapshot_preview1" => PLAIN.contains(&field),
-        "chronolog_proc" => matches!(field, "sha256" | "sha1"),
-        _ => false,
-    }
 }
 
 impl Shared {
@@ -161,6 +149,14 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, sink: usi
         How::Ended(result) => (result, None),
         How::Suspended(state) => (Ok(0), Some(state)),
     };
+    // With a drive mounted the next slice is given the drive and not what this one did there, and saves another state for it: whoever checks has to know that there was one
+    if sh.vfs.drive.mounted {
+        sh.vfs.read_mounted = Some(true);
+    }
+    // A slice states no writes to the log yet, and a proof without them would say that there were none
+    if !sh.vfs.log.staged.is_empty() {
+        return Err(String::from("UNSUPPORTED_IMPORT: a job that writes to the log is outside the provable posix/v1 profile"));
+    }
     // Without its outputs: a slice may end inside of a character, so they are bytes and no text
     let done = crate::conclude(header, id, sh, None, result)?;
     let r = done.result;

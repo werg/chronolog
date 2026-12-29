@@ -10,33 +10,50 @@ import binaryen from 'binaryen'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { jobStateName, readJobState } from '../../packages/materializer/src/job-slices.js'
+import { jobStateName, openFiles, readJobState } from '../../packages/materializer/src/job-slices.js'
+import { driveOf, MOUNTED_FILES } from '../../packages/materializer/src/job-slices-drive.fixture.js'
+import { jobContent } from '../../packages/materializer/src/wasi-process-run.js'
+import { stableJson } from '../../packages/materializer/src/wasi-process-statement.js'
 import { compileWasmContinuation } from '../../packages/materializer/src/wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from '../../packages/materializer/src/wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../packages/materializer/src/wasi-proc-v3.js'
 import { randomModule } from '../../packages/materializer/src/wasm-pausing-programs.fixture.js'
 
 const MEMORY = 1 << 20, MAX_FUEL = 1 << 24, base64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64') || '-'
-interface Output { readonly status?: string; readonly rejected?: string; readonly exitCode?: number; readonly waitReason?: string; readonly checkpointRoot?: string; readonly stdout?: string; readonly quantumFuelUsed?: number }
+interface Output { readonly commands?: readonly JsonValue[]; readonly status?: string; readonly rejected?: string; readonly exitCode?: number; readonly waitReason?: string; readonly checkpointRoot?: string; readonly stdout?: string; readonly quantumFuelUsed?: number }
 
-async function job(name: string, module: Uint8Array, stdin: string, quantumFuel: number): Promise<void> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), read = async (ref: string): Promise<Uint8Array> => (await cas.get(ref.slice('cas:sha256-'.length), 'public'))!.bytes
+async function job(name: string, module: Uint8Array, stdin: string, quantumFuel: number, files?: Readonly<Record<string, string>>): Promise<void> {
+  const content = jobContent(new ContentAddressedStore({ store: new MemoryBytesStore() })), { cas } = content
+  const on = files === undefined ? undefined : await driveOf(cas, files)
+  let open: readonly string[] = []
+  const read = async (ref: string): Promise<Uint8Array> => (await cas.get(ref.slice('cas:sha256-'.length), 'public'))!.bytes
   const program = await compileWasmContinuation(module, { maxMemoryBytes: MEMORY, allowWasi: true, polls: 'io+fuel', residency: true })
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: MAX_FUEL, program: await putWasmContinuationProgram(cas, program, 'public') }
   const lines = [`= ${name} ${base64(module)} ${base64(Buffer.from(stdin))} ${quantumFuel}`]
   for (let at: string | undefined, n = 0; n === 0 || at !== undefined && n < 50; n++) {
     const quantum: Record<string, JsonValue> = { entry: '_start', quantumFuel, save: true, ...(at === undefined ? { argv: ['job'], stdin } : { checkpointRoot: at }) }
-    const out = (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum, intentId: '' } })).output as Output
+    const context = on?.context() ?? {}
+    const step = await executeWasiProcV3({ cas, descriptor, partition: 'public', context, inputs: { quantum, intentId: '' } })
+    const out = step.output as Output
+    // Of a mounted drive: what the prover has to have of it for this step, and what a proof states of what the step read and wrote there
+    const onDrive: string[] = []
+    if (on !== undefined) {
+      const { pure: _pure, ...seen } = step.reads, commands = out.commands ?? []
+      const said = (value: unknown) => base64(utf8(stableJson(value as JsonValue)))
+      onDrive.push(`drive:${said(content.drive(context, step.reads, {}, open))}`, `reads:${said({ ...seen, mountedDrive: true })}`, `effects:${commands.length === 0 ? '-' : said({ commands })}`)
+      await on.wrote(commands)
+    }
     const head = [out.rejected ?? `${out.status}${out.waitReason === undefined ? '' : `:${out.waitReason}`}`, out.quantumFuelUsed ?? 0, base64(Buffer.from(out.stdout ?? ''))]
     at = out.status === 'suspended' ? out.checkpointRoot : undefined
-    if (at === undefined) { lines.push(head.join(' ')); break }
+    if (at === undefined) { lines.push([...head, ...onDrive].join(' ')); break }
     const header = JSON.parse(new TextDecoder().decode(await read(at))) as { commitment: string; memoryRoot: string; memoryBytes: number; stackRoot: string; globalsBase64: string }
     const state = await readJobState(cas, {
       module: descriptor.program, commitment: header.commitment,
       of: { args: ['job'], env: {}, stdin: utf8(stdin), timeMs: 0, intentId: '', maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
     }, at)
     if (state === null) throw new Error('a checkpoint that is no state of such a job')
-    lines.push([...head, base64(await read(header.stackRoot)), header.globalsBase64 || '-', header.memoryBytes, header.memoryRoot.slice('cas:sha256-'.length), bytesToHex(jobStateName(state))].join(' '))
+    open = openFiles(state)
+    lines.push([...head, base64(await read(header.stackRoot)), header.globalsBase64 || '-', header.memoryBytes, header.memoryRoot.slice('cas:sha256-'.length), bytesToHex(jobStateName(state)), ...onDrive].join(' '))
   }
   console.log(lines.join('\n'))
 }
@@ -68,6 +85,8 @@ function begins(seed: number): Uint8Array {
   m.addFunctionExport('_start', '_start')
   return m.emitBinary()
 }
+const mounted = binaryen.parseText(readFileSync(new URL('../../proofs/wasm-native/tests/mounted.wat', import.meta.url), 'utf8'))
+for (const quantum of [3000, 900]) await job('mounted', mounted.emitBinary(), '', quantum, MOUNTED_FILES)
 const [count = '0', from = '0'] = process.argv.slice(2)
 for (let seed = Number(from); seed < Number(from) + Number(count); seed++) {
   // One quantum for each, from a few instructions to some thousand

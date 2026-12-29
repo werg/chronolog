@@ -1,6 +1,6 @@
 # Wasm-native proofs of long jobs
 
-Status: slices of a job of one process without a drive are proved, by the native prover, and a device goes on by them without running anything (`packages/materializer/src/job-slices.ts`), step by step or by one proof of the chain. No session makes or uses such proofs yet. [What is built](#what-is-built) has the figures and the limits. The rest of the page is the design. Where a number is measured, it says by what.
+Status: slices of a job of one process, with a mounted drive or without one, are proved, by the native prover, and a device goes on by them without running anything (`packages/materializer/src/job-slices.ts`), step by step or by one proof of the chain. No session makes or uses such proofs yet. [What is built](#what-is-built) has the figures and the limits. The rest of the page is the design. Where a number is measured, it says by what.
 
 A long job runs in slices. Each goes on from the state that the last one saved. This page says how a slice gets a proof, so that a replica can take the state after it without running anything, and how a run of any length is cut into proofs.
 
@@ -103,11 +103,12 @@ A slice is a run, with a name of 16 fields like any other ([RUN_STATEMENT.md](RU
 | `input` | the state that it went on from (32 bytes, zero for the first slice), `quantumFuel` (8), and what arrived |
 | `outcome` | an end that no whole run has: 0x80 is added to the number of the end. One more end is **`suspended`**, whose code says what the job waits for |
 | `stdout`, `stderr` | what this slice wrote, as bytes: it may end inside of a character |
+| `reads`, `effects` | what this slice read of a mounted drive, and what it wrote there, as of a whole run |
 | `state` | the state after it, 32 bytes; empty if the job has ended |
 | `fuel` | of this slice, and its instructions; 0 instructions if it ended badly |
 
 - **A state** is a SHA-256 over a fixed form in bytes: a salt, the memory's root and size, the root of the frames, the globals, the index and fuel so far, and the hash of what the host keeps. Whoever takes a slice gets these parts, checks them against the hash and writes the checkpoint's node from them. No JSON is written in the proof.
-- **What the host keeps** follows from the state before and the slice's open fields: unread input, the end of each output, clocks. The reader computes it for a job of one process without files.
+- **What the host keeps** follows from the state before and the slice's open fields: unread input, the end of each output, clocks. The reader computes it for a job of one process.
 - **A chain** is checked by names: `program`, `rules`, `args`, `limits`, `place` equal, and the state in one slice's `input` is the `state` of the one before. The first has none. The index is in the state, so a slice can't be left out, come twice or in another order.
 - **Hidden.** With a salt for each state, two neighbours show the same 32 bytes and nothing else. What stays open is the number of slices, and that of the pages only by the proof's class.
 - **Trap, end of fuel, too deep.** The runtime keeps the checkpoint before. The slice says how it ended, and `state` is empty.
@@ -167,9 +168,10 @@ Each has a test that tries it and has to fail, with a proof that holds next to i
 - **The system** (`seal/system/src/slices.rs`, built as `slices.wasm`): takes the state before in, runs the slice, hashes the state after it, and says the slice's name. It looks only at the pages that the prover names, and has a row for all others.
 - **The chain** (`src/slices.rs`): `follow` makes each name from the end of the slice before, so nothing that somebody hands in is compared with anything but a name.
 - **On a device** (`packages/materializer/src/job-slices.ts`): the same names in TypeScript, and from each slice the checkpoint that the runtime would have saved, to the byte. The runtime goes on from it, and `ContinuationChain.advanceFromSlices` moves a chain by it. Whether a slice is proved is asked of the caller, or of the checker (`slicesHold`).
-- **Proving a recorded job** (`proveJobSlicesWith`, `packages/materializer/src/native-process-prover.ts`): from the job and the fuel of each step. A job that opened files of its packages needs their bytes, too: run every step of the job with the store `jobContent(cas).cas`, and give the prover that `content`. `checkJobSlicesWith` says, without proving, whether every step has a proof.
+- **A mounted drive** isn't part of the state. A step has the drive as it then is, its writes are applied before the next one, and the saved state keeps of the drive only the files that are open and not written yet. An open file that didn't change is named by the drive's own reference, whatever its size. What the drive is told is what the runtime tells it: a file when it is closed or synced, a time only if it was set or the step had read the file, and inode numbers where a rename cuts the step's writes. A device that takes a step by its proof holds the drive against what the step states that it read and applies what it wrote (`SliceDrive`), so it has the same drive and the same checkpoint as one that ran it.
+- **Proving a recorded job** (`proveJobSlicesWith`, `packages/materializer/src/native-process-prover.ts`): from the job and the fuel of each step. A job that opened files of its packages needs their bytes, too: run every step of the job with the store `jobContent(cas).cas`, and give the prover that `content`. Of a job on a mounted drive, each step also needs what it saw there: `content.drive`, with the step's context and reads and the files that were open (`openFiles`). `checkJobSlicesWith` says, without proving, whether every step has a proof.
 
-**Compared with the runtime:** 320 jobs with 3,891 slices leave the same frames, globals and memory (`tests/slices.rs`, `SLICES_OF`). For the jobs in `tests/slices.txt` also the state's name is the same, as TypeScript makes it from the runtime's checkpoint.
+**Compared with the runtime:** 320 jobs with 3,891 slices leave the same frames, globals and memory (`tests/slices.rs`, `SLICES_OF`). For the jobs in `tests/slices.txt` also the state's name is the same, as TypeScript makes it from the runtime's checkpoint, and for the job on a mounted drive the reads and writes of every step.
 
 **The attempt above, made for real.** Somebody stops the program of a private balance after 17,047 fuel, writes 1,000,000 where 70 is left, and proves the last slice from there. The proof is right. The checker refuses it for a run, and so does a private topic (`last_slice` in `checker/examples/fixtures.rs`, `private-history-slice.test.ts`).
 
@@ -199,15 +201,16 @@ It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about 
 
 - A slice is one proof. How many steps that can have is in [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 - A program's step form is about twice its form for one run, mostly the lines that write and read the frame at each stop and the table of where they are. CPython's takes the largest place that a folded proof has.
-- One process, without files. It may read its input, write its outputs, and ask for its arguments, environment and descriptors. Any other call is refused before anything is proved.
-- Refused by name: jobs with POSIX processes, programs that drop a data segment, and those with a vector in a global or in a frame at a stop. A program that exports `raise`, as C programs with signals do, is proved: without processes nothing queues a signal.
+- One process. It may read its input, write its outputs, use files of its own, of its packages and of a mounted drive.
+- Every step of a job has the job's one time and id in its name. A session of Chronolog OS gives each step its own, and runs its jobs with POSIX processes, so the jobs of a session aren't proved yet.
+- Refused by name: jobs with POSIX processes, programs that drop a data segment, those with a vector in a global or in a frame at a stop, and writes to the log, a directory renamed on the drive, and states that the checkpoint's binary form doesn't hold: a changed file larger than a blob held open over a step, locks, a terminal. A program that exports `raise`, as C programs with signals do, is proved: without processes nothing queues a signal.
 
 ## The order
 
 1. **The canonical stops in the lowering.** Built.
 2. **The state.** Built.
-3. **One process without files.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. A slice looks only at the pages that it uses: built. The pinned checker takes a slice by the root of the job's module, and `slicesHold` gives `ContinuationChain.advanceFromSlices` that check: built.
-4. **Files and processes**, with the trusted system.
+3. **One process.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. A slice looks only at the pages that it uses: built. The pinned checker takes a slice by the root of the job's module, and `slicesHold` gives `ContinuationChain.advanceFromSlices` that check: built.
+4. **Files**: built, with the trusted system. **Processes**: not yet.
 5. **One proof for many slices** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)): built (`proofs/wasm-native/src/slice_chain.rs`, `followJobSliceChain`). Its statement is 128 bytes and the number of slices:
 
 | Bytes | What |

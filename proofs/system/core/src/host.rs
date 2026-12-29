@@ -13,7 +13,7 @@
 //! different program): `/proc`, `/sys/procs` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
 //! safe integers.
 
-use crate::content::{Content, Hash};
+use crate::content::{Content, Hash, Stored};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
 use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
 use crate::script::{program_of, starts_another, Holds, Not, ProgramFiles, SCRIPT_HEAD};
@@ -1848,7 +1848,7 @@ impl Process {
         for (&fd, &desc_idx) in &self.table.files {
             if fd < 0 { continue; }
             let d = &sh.descs[desc_idx];
-            if d.kind == FdKind::File {
+            if d.kind == FdKind::File && !matches!(d.data, Content::Stored(_)) {
                 let bytes = d.data.start(u64::MAX).unwrap_or_default();
                 let hash = blob_dag_hash(&bytes);
                 blobs.entry(hash).or_insert(bytes);
@@ -1858,7 +1858,7 @@ impl Process {
             for m in pm.maps.values() {
                 if let crate::shared_maps::SharedTarget::File { desc, .. } = m.target {
                     if let Some(d) = sh.descs.get(desc) {
-                        if d.kind == FdKind::File {
+                        if d.kind == FdKind::File && !matches!(d.data, Content::Stored(_)) {
                             let bytes = d.data.start(u64::MAX).unwrap_or_default();
                             let hash = blob_dag_hash(&bytes);
                             blobs.entry(hash).or_insert(bytes);
@@ -1868,7 +1868,7 @@ impl Process {
             }
         }
         for node in sh.vfs.mnt_overlay.values() {
-            if node.kind == NodeKind::File {
+            if node.kind == NodeKind::File && !matches!(node.bytes, Content::Stored(_)) {
                 let bytes = node.bytes.start(u64::MAX).unwrap_or_default();
                 let hash = blob_dag_hash(&bytes);
                 blobs.entry(hash).or_insert(bytes);
@@ -1978,7 +1978,8 @@ impl Process {
                     ino: node.ino,
                     mode: node.mode,
                     bytes: Content::from(node.bytes.clone()),
-                    base: false,
+                    // As of every file that is reopened from a state: what stays of it is paid for again at its first change
+                    base: kind == NodeKind::File,
                     target: node.target.clone(),
                     updated_at_ms: sh.time_ms,
                     mtime_ns: Some(node.mtime_ns),
@@ -1994,15 +1995,23 @@ impl Process {
         }
 
         // 2. Verify and restore /mnt overlay files, dirs, symlinks, modes, times, and deletes
-        let fetch_blob = |cref: &crate::state_format::ContentRef| -> Result<Vec<u8>, &'static str> {
-            if cref.paged {
-                return Err("unsupported_paged_content_ref");
+        // What was written comes along as bytes. A file that nobody changed since it was opened by its reference is opened by it again
+        let nodes = sh.vfs.packages.nodes.clone();
+        let fetch_blob = |cref: &crate::state_format::ContentRef| -> Result<Content, &'static str> {
+            let content = match data.blobs.get(&cref.hash) {
+                Some(bytes) if !cref.paged => {
+                    if blob_dag_hash(bytes) != cref.hash {
+                        return Err("content_blob_hash_mismatch");
+                    }
+                    Content::from(bytes.clone())
+                }
+                _ if cref.paged => Content::from(Stored::pages(&nodes, &alloc::format!("cas:sha256-{}", crate::cas::hex(&cref.hash)), None).map_err(|_| "content_pages_missing")?),
+                _ => Content::from(Stored::blob(&nodes, cref.hash).map_err(|_| "missing_content_blob")?),
+            };
+            if content.len() != cref.size {
+                return Err("content_size_mismatch");
             }
-            let bytes = data.blobs.get(&cref.hash).ok_or("missing_content_blob")?;
-            if bytes.len() as u64 != cref.size || blob_dag_hash(bytes) != cref.hash {
-                return Err("content_blob_hash_mismatch");
-            }
-            Ok(bytes.clone())
+            Ok(content)
         };
         sh.vfs.mnt_overlay.clear();
         sh.vfs.mnt_deleted.clear();
@@ -2036,13 +2045,14 @@ impl Process {
                     kind: NodeKind::File,
                     ino: next_ino,
                     mode: mode.unwrap_or(if cref.program { 0o755 } else { 0o644 }),
-                    bytes: Content::from(bytes),
-                    base: false,
+                    bytes,
+                    base: true,
                     target: None,
                     updated_at_ms: sh.time_ms,
                     mtime_ns,
                     unset: mode.is_none(),
                     program: cref.program,
+                    // With a drive mounted this is a file that was open and not written: the step writes it when it closes it
                     phase: Some(0),
                 },
             );
@@ -2136,26 +2146,25 @@ impl Process {
             }
         }
         for f in &state.open_fds {
+            let none = Content::default;
             let (kind, bytes) = match f.builtin {
-                BuiltinFd::Stdin => (FdKind::Stdin, state.unread.clone()),
-                BuiltinFd::Stdout => (FdKind::Stdout, Vec::new()),
-                BuiltinFd::Stderr => (FdKind::Stderr, Vec::new()),
-                BuiltinFd::Preopen => (FdKind::Preopen, Vec::new()),
-                BuiltinFd::Chronolog => (FdKind::Chronolog, Vec::new()),
-                BuiltinFd::Device => (FdKind::Device, Vec::new()),
-                BuiltinFd::None if f.directory => (FdKind::Dir, Vec::new()),
+                BuiltinFd::Stdin => (FdKind::Stdin, Content::from(state.unread.clone())),
+                BuiltinFd::Stdout => (FdKind::Stdout, none()),
+                BuiltinFd::Stderr => (FdKind::Stderr, none()),
+                BuiltinFd::Preopen => (FdKind::Preopen, none()),
+                BuiltinFd::Chronolog => (FdKind::Chronolog, none()),
+                BuiltinFd::Device => (FdKind::Device, none()),
+                BuiltinFd::None if f.directory => (FdKind::Dir, none()),
                 BuiltinFd::None => {
                     if let Some(prior_fd) = f.content_of {
                         let &prior_idx = fd_to_desc.get(&prior_fd).ok_or("invalid_content_of_fd")?;
-                        let b = sh.descs[prior_idx].data.start(u64::MAX).map_err(|_| "content_of_read")?;
-                        (FdKind::File, b)
+                        (FdKind::File, sh.descs[prior_idx].data.clone())
                     } else if let Some(cref) = f.content.as_ref() {
                         (FdKind::File, fetch_blob(cref)?)
                     } else if f.path.starts_with("/pkg/") {
                         // Read-only package files are stored in-place (`inPlace: true` in TS): reopen from packages.
                         let c = sh.vfs.open_stored(&f.path).map_err(|_| "missing_pkg_open_fd")?.ok_or("missing_pkg_open_fd")?;
-                        let b = c.start(u64::MAX).map_err(|_| "pkg_open_fd_read")?;
-                        (FdKind::File, b)
+                        (FdKind::File, c)
                     } else {
                         return Err("missing_open_fd_content");
                     }
@@ -2170,8 +2179,8 @@ impl Process {
                 write_only: f.write_only,
                 append: f.append,
                 offset: if f.builtin == BuiltinFd::Stdin { 0 } else { f.offset as i64 },
-                data: Content::from(bytes),
-                base: !f.dirty && kind == FdKind::File,
+                data: bytes,
+                base: kind == FdKind::File,
                 dirty: f.dirty,
                 package_dir: None,
                 file: desc_idx,
@@ -2226,6 +2235,27 @@ impl Process {
         Ok(())
     }
 
+    /// The files of the drive that are open and have changes that are not written: the runtime writes such a file when it is closed or synced.
+    fn unwritten(&self, sh: &Shared) -> BTreeSet<String> {
+        let maps = sh.all_maps.get(&self.table.pid).into_iter().flat_map(|pm| pm.maps.values()).filter_map(|m| match m.target {
+            SharedTarget::File { desc, .. } => Some(desc),
+            _ => None,
+        });
+        self.table.files.values().copied().chain(maps)
+            .map(|i| &sh.descs[i])
+            .filter(|d| d.dirty && !d.detached)
+            .filter_map(|d| d.path.strip_prefix("/mnt"))
+            .map(String::from)
+            .collect()
+    }
+
+    /// Before a job in slices stages writes that are not its last: what it holds open and has not written stays out of them.
+    pub fn hold_unwritten(&self, sh: &mut Shared) {
+        if sh.vfs.drive.mounted {
+            sh.vfs.left_open = self.unwritten(sh);
+        }
+    }
+
     /// Snapshots this process's host-side state into canonical `HostProcessState` for slice checkpoints.
     /// Refuses with a named error if any live state cannot be represented faithfully in the format.
     pub fn snapshot_host_state(
@@ -2237,11 +2267,15 @@ impl Process {
         use crate::state_format::{BuiltinFd, ContentRef, HostProcessState, OpenFdState, SharedMapState};
         use crate::vfs::NodeKind;
 
+        // With a drive mounted the next step sees there what this one wrote, renamed and removed: of the drive only a file that is open and not written yet stays the job's own
+        let mounted = sh.vfs.drive.mounted;
+        let unwritten = self.unwritten(sh);
+        let stays = |path: &str| !mounted || unwritten.contains(path);
         // Refuse any live state that the binary format cannot represent faithfully
-        if !sh.vfs.moves.is_empty() {
+        if !mounted && !sh.vfs.moves.is_empty() {
             return Err("unsupported_drive_moves");
         }
-        if !sh.vfs.sealed.is_empty() {
+        if !mounted && !sh.vfs.sealed.is_empty() {
             return Err("unsupported_sealed_phases");
         }
         if sh.vfs.nix_nodes.keys().any(|k| k != "/") {
@@ -2258,6 +2292,11 @@ impl Process {
         }
 
         let content_ref = |c: &crate::content::Content, program: bool| -> Result<ContentRef, &'static str> {
+            let program = program || crate::vfs::holds_program(c).map_err(|_| "content_read_failed")?;
+            if let Content::Stored(file) = c {
+                let (hash, paged) = file.named();
+                return Ok(ContentRef { hash, size: c.len(), stored: c.len(), paged, program });
+            }
             let bytes = c.start(u64::MAX).map_err(|_| "content_read_failed")?;
             if bytes.len() > BLOB_FILE_MAX_BYTES {
                 return Err("unsupported_paged_file_in_slice_state");
@@ -2403,6 +2442,9 @@ impl Process {
         let mut overlay_dirs = Vec::new();
         let mut symlinks = Vec::new();
         for (path, node) in &sh.vfs.mnt_overlay {
+            if mounted && (node.kind != NodeKind::File || !stays(path)) {
+                continue;
+            }
             match node.kind {
                 NodeKind::File => overlay_files.push((path.clone(), content_ref(&node.bytes, node.program)?)),
                 NodeKind::Dir => overlay_dirs.push(path.clone()),
@@ -2414,18 +2456,18 @@ impl Process {
                 NodeKind::Device => return Err("unsupported_mnt_device"),
             }
         }
-        let deleted_paths: Vec<String> = sh.vfs.mnt_deleted.iter().cloned().collect();
+        let deleted_paths: Vec<String> = sh.vfs.mnt_deleted.iter().filter(|_| !mounted).cloned().collect();
         let tmp_root = compute_tmp_root(sh.vfs.tmp_next_ino.unwrap_or(TMP_FIRST_INO), &sh.vfs.tmp_nodes)?;
 
         let mut modes_map: BTreeMap<String, u32> = sh
             .vfs
             .modes
             .iter()
-            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p))
+            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p) && stays(p))
             .map(|(p, &m)| (p.clone(), m as u32))
             .collect();
         for (p, node) in &sh.vfs.mnt_overlay {
-            if !node.unset && node.kind == NodeKind::File {
+            if !node.unset && node.kind == NodeKind::File && stays(p) {
                 modes_map.insert(p.clone(), node.mode as u32);
             }
         }
@@ -2434,17 +2476,17 @@ impl Process {
             .vfs
             .times
             .iter()
-            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p))
+            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p) && stays(p))
             .map(|(p, &t)| (p.clone(), t))
             .collect();
         let inodes: Vec<(String, u64)> = sh
             .vfs
             .inodes
             .iter()
-            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p))
+            .filter(|(p, _)| sh.vfs.mnt_overlay.contains_key(*p) && stays(p))
             .map(|(p, &ino)| (p.clone(), ino as u64))
             .collect();
-        let flushed_paths: Vec<String> = sh.vfs.flushed_paths.iter().cloned().collect();
+        let flushed_paths: Vec<String> = sh.vfs.flushed_paths.iter().filter(|_| !mounted).cloned().collect();
         let changed_ns = sh.vfs.changed.then_some(sh.vfs.shown_ns);
 
         // A table that gives the lowest free number counts none up
@@ -3251,7 +3293,16 @@ impl Process {
                     (Err(errno), _) | (_, Err(errno)) => return Ok(errno),
                 };
                 sh.sync_vfs_clock();
+                if sh.vfs.in_slices {
+                    self.hold_unwritten(sh);
+                }
+                let moves = sh.vfs.moves.len();
                 let rc = sh.vfs.rename(&from, &to)?;
+                sh.vfs.left_open.clear();
+                // In slices a move that the drive makes itself is a call of its own
+                if sh.vfs.in_slices && sh.vfs.moves.len() > moves {
+                    sh.charge_host(inst, 0)?;
+                }
                 if rc == vfs::ERRNO_SUCCESS && from != to {
                     self.detach(sh, &to);
                     Self::detach_directory(sh, &to);

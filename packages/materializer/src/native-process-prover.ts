@@ -94,6 +94,8 @@ export function proveWasmNativeWith(prover: string, recorded: Recorded, cas: Con
 export interface RecordedStep {
   readonly quantumFuel: number
   readonly arrived?: Uint8Array
+  /** What the step saw of a mounted drive (`jobContent(...).drive`). A job that had one has this in every step. */
+  readonly drive?: WasiProcessProofInput['drive']
 }
 
 export interface NativeSlicesOptions extends NativeProverOptions {
@@ -149,17 +151,20 @@ function toldSlice(said: SaidSlice, begins: boolean): ToldSlice {
   }
 }
 
+const no = (why: string): never => { throw new Error(`JOB_SLICE_${why}`) }
+
 /** What the prover is asked about the steps of a recorded job. */
 async function ofJob(job: SlicedJob, steps: readonly RecordedStep[], cas: ContentAddressedStore, options: NativeSlicesOptions) {
   const module = await readBlobDag(cas, parseCasRef(job.module), 'public')
   if (module === null) throw new Error('JOB_SLICE_MAIN_MISSING')
   const { of } = job
-  const request: WasiProcessProofInput & { readonly quanta: readonly number[]; readonly arrived: readonly (string | null)[] } = {
+  const request: WasiProcessProofInput & { readonly quanta: readonly number[]; readonly arrived: readonly (string | null)[]; drives?: readonly WasiProcessProofInput['drive'][] } = {
     format: WASI_PROCESS_INPUT_FORMAT, module: `base64:${bytesToBase64(module)}`, args: of.args, env: of.env, stdinBase64: bytesToBase64(of.stdin), timeMs: of.timeMs, intentId: of.intentId,
     maxFuel: of.maxFuel, maxMemoryBytes: of.maxMemoryBytes, saltHex: bytesToHex(of.salt), placeHex: bytesToHex(job.place ?? new Uint8Array()), packageInodes: of.packageInodes, queriesLog: of.queriesLog,
     packages: of.packages, executables: [], writes: of.writes, drive: { mounted: false, entries: {}, dirs: {}, nodes: options.content?.nodes(of.packages) ?? [] }, answers: [], users: [],
     quanta: steps.map(s => s.quantumFuel), arrived: steps.map(s => (s.arrived === undefined ? null : bytesToBase64(s.arrived))),
   }
+  if (steps.some(s => s.drive !== undefined)) request.drives = steps.map(s => s.drive ?? no('STEP_WITHOUT_DRIVE'))
   return request
 }
 
@@ -172,7 +177,7 @@ export async function checkJobSlicesWith(prover: string, job: SlicedJob, steps: 
 }
 
 /**
- * Proves the steps of a recorded job, from its beginning, and folds them into one chain. The job's program is read from `cas`, which gets the modules that a check reads. A job is one process without a drive.
+ * Proves the steps of a recorded job, from its beginning, and folds them into one chain. The job's program is read from `cas`, which gets the modules that a check reads. A job is one process.
  * Minutes to hours, by the number of steps, and some GB of memory.
  */
 export async function proveJobSlicesWith(prover: string, job: SlicedJob, steps: readonly RecordedStep[], cas: ContentAddressedStore, options: NativeSlicesOptions): Promise<NativeProvedSlices> {

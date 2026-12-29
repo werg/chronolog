@@ -402,6 +402,12 @@ pub struct Vfs {
     pub read_mounted: Option<bool>,
     read_mnt: BTreeSet<String>,
     pub(crate) times: BTreeMap<String, u64>,
+    /// Files that are written when they are closed or synced and are open still, which a job in slices leaves out of what it stages before then. Set where it stages: at a step's end and at a rename.
+    pub(crate) left_open: BTreeSet<String>,
+    /// In slices: what the phase has written on the drive, in the order in which it came there.
+    arrived: Vec<String>,
+    /// In slices: those whose time the drive is to be told. The saved state keeps a time of every file written; the drive gets only one that was set, or one of a file that the step had read (`quantumTimes`).
+    to_tell: BTreeSet<String>,
     pub(crate) modes: BTreeMap<String, i64>,
     next_ino: i64,
     /// The operation's id, and the inodes that it chose for what it made on the drive (`inodeOf` of the runtime). A program may see one
@@ -499,6 +505,9 @@ impl Vfs {
             read_dirs: BTreeMap::new(),
             read_mounted: None,
             read_mnt: BTreeSet::new(),
+            to_tell: BTreeSet::new(),
+            left_open: BTreeSet::new(),
+            arrived: Vec::new(),
             times: BTreeMap::new(),
             modes: BTreeMap::new(),
             next_ino: 1_000_000,
@@ -581,6 +590,11 @@ impl Vfs {
         }
         let mtime = self.changed_ns();
         if ns == Ns::Mnt {
+            if self.read_mnt.contains(sub) {
+                self.to_tell.insert(String::from(sub));
+            } else {
+                self.to_tell.remove(sub);
+            }
             if self.tmp_next_ino.is_some() || self.read_mnt.contains(sub) {
                 self.times.insert(String::from(sub), mtime);
             } else {
@@ -623,6 +637,7 @@ impl Vfs {
             node.mtime_ns = Some(time);
         }
         if ns == Ns::Mnt {
+            self.to_tell.insert(sub.clone());
             self.times.insert(sub, time);
         }
         Ok(ERRNO_SUCCESS)
@@ -647,6 +662,7 @@ impl Vfs {
         let ino = self.alloc_ino(ns);
         self.holds_node(&sub);
         self.held += 2 * target.len() as u64;
+        self.arrives(ns, &sub);
         let mtime_ns = self.touched(ns, &sub);
         let phase = (ns == Ns::Mnt).then_some(self.phase);
         let node = OverlayNode {
@@ -1096,6 +1112,7 @@ impl Vfs {
                 self.alloc_ino(ns)
             }
         };
+        self.arrives(ns, &sub);
         let mtime_ns = self.touched(ns, &sub);
         let phase = (ns == Ns::Mnt).then_some(self.phase);
         let map = match ns {
@@ -1151,6 +1168,7 @@ impl Vfs {
         }
         let ino = self.alloc_ino(ns);
         self.holds_node(&sub);
+        self.arrives(ns, &sub);
         let mtime_ns = self.touched(ns, &sub);
         let phase = (ns == Ns::Mnt).then_some(self.phase);
         let node = OverlayNode { kind: NodeKind::Dir, ino, mode, bytes: Content::default(), base: false, target: None, updated_at_ms: self.time_ms, mtime_ns, unset: false, program: false, phase };
@@ -1302,6 +1320,8 @@ impl Vfs {
             self.modes.remove(&to);
             move_keys(&mut self.times, &from, &to);
             move_keys(&mut self.modes, &from, &to);
+            self.to_tell.remove(&to);
+            move_set(&mut self.to_tell, &from, &to);
             self.inodes.remove(&from);
             self.inodes.insert(to.clone(), ino);
             self.mnt_deleted.remove(&to);
@@ -1311,8 +1331,13 @@ impl Vfs {
             self.phase_deleted.entry(from).or_insert(NodeKind::File);
             return Ok(ERRNO_SUCCESS);
         }
-        let phase_owns = from_ns == Ns::Mnt && (self.mnt_overlay.get(&from).is_some_and(|n| n.phase == Some(self.phase)) || self.phase_deleted.contains_key(&from));
+        // What is open and not written yet isn't the phase's until it is
+        let phase_owns = from_ns == Ns::Mnt && (self.mnt_overlay.get(&from).is_some_and(|n| n.phase == Some(self.phase) && !self.left_open.contains(&from)) || self.phase_deleted.contains_key(&from));
         if from_ns == Ns::Mnt && (st.kind == NodeKind::Dir || (self.drive.mounted && !phase_owns && self.at_phase_start(&from)?)) {
+            // The runtime pays by what is below it, which is not counted here
+            if self.in_slices && st.kind == NodeKind::Dir {
+                return Err(Stop::Unsupported(String::from("a directory renamed by a job in slices")));
+            }
             self.seal()?;
             let mut args = alloc::vec![("from", Json::Str(from.clone())), ("to", Json::Str(to.clone()))];
             if dst.is_some() {
@@ -1325,6 +1350,7 @@ impl Vfs {
             move_set(&mut self.sealed_gone, &from, &to);
             move_keys(&mut self.times, &from, &to);
             move_keys(&mut self.modes, &from, &to);
+            move_set(&mut self.to_tell, &from, &to);
             self.inodes.remove(&to);
             move_keys(&mut self.inodes, &from, &to);
             if self.posix {
@@ -1335,6 +1361,7 @@ impl Vfs {
         }
         // It is the file that was there, whatever it replaces
         let ino = if self.in_slices && from_ns == Ns::Mnt && st.kind == NodeKind::File { Some(self.drive_ino(&from, st.kind)?) } else { None };
+        let timed = self.to_tell.contains(&from);
         let (bytes, base) = match self.open_stored(from_raw)? {
             Some(file) => (file, true),
             None => self.read_overlay(from_raw),
@@ -1348,6 +1375,9 @@ impl Vfs {
             let kept = to_ns == Ns::Mnt && (self.times.contains_key(&to) || self.times.contains_key(&from));
             if let Some(mt) = st.mtime_ns {
                 self.set_time(to_raw, Some(mt))?;
+                if self.in_slices && !timed {
+                    self.to_tell.remove(&to);
+                }
             }
             if to_ns == Ns::Mnt && !kept {
                 self.times.remove(&to);
@@ -1364,9 +1394,9 @@ impl Vfs {
     /// begins, which the run observes (and records) here; with `anew` also of each directory that stands there now.
     fn this_phase(&mut self, anew: bool) -> Result<Phase, Stop> {
         let phase = Some(self.phase);
-        let mut written: Vec<(&String, &OverlayNode)> = self.mnt_overlay.iter().filter(|(_, n)| n.phase == phase).collect();
+        let mut written: Vec<(&String, &OverlayNode)> = self.mnt_overlay.iter().filter(|(p, n)| n.phase == phase && !self.left_open.contains(*p)).collect();
         written.sort_by(|a, b| js_cmp(a.0, b.0));
-        let written: Vec<Written> = written.into_iter().map(|(p, n)| Written::new(p.clone(), n.clone())).collect();
+        let written: Vec<Written> = written.into_iter().map(|(p, n)| Written::new(p.clone(), n.clone(), self.in_slices.then(|| self.inodes.get(p).copied()).flatten())).collect();
         let mut paths: Vec<Deleted> = self.phase_deleted.keys().map(|p| Deleted { path: p.clone(), anew: false }).collect();
         if anew {
             paths.extend(self.mnt_overlay.iter().filter(|(p, n)| n.phase == phase && n.kind == NodeKind::Dir && !self.phase_deleted.contains_key(*p)).map(|(p, _)| Deleted { path: p.clone(), anew: true }));
@@ -1379,13 +1409,25 @@ impl Vfs {
                 deleted.push(d);
             }
         }
-        Ok(Phase { deleted, written })
+        Ok(Phase { deleted, written, times: None })
     }
 
     /// Keep what the phase did, and begin the next phase on the drive that leaves.
     fn seal(&mut self) -> Result<(), Stop> {
-        let done = self.this_phase(true)?;
+        if self.in_slices {
+            self.number_written()?;
+        }
+        let mut done = self.this_phase(true)?;
+        // A job in slices stages a phase's times with the phase, as it is sealed
+        done.times = self.in_slices.then(|| self.told_times());
+        self.to_tell.clear();
         self.sealed.push(Sealed::Phase(done));
+        // What is held back is still to be written, in the next phase
+        for (p, n) in &mut self.mnt_overlay {
+            if n.phase == Some(self.phase) && self.left_open.contains(p) {
+                n.phase = Some(self.phase + 1);
+            }
+        }
         for (p, _) in core::mem::take(&mut self.phase_deleted) {
             self.sealed_present.remove(&p);
             self.sealed_gone.insert(p);
@@ -1401,13 +1443,47 @@ impl Vfs {
         Ok(())
     }
 
+    /// The runtime gives all that a job in slices wrote its inode as the phase is sealed (`inodeOf`): files, then links, then the directories that are new, each in the order of writing.
+    fn number_written(&mut self) -> Result<(), Stop> {
+        let arrived = core::mem::take(&mut self.arrived);
+        let mut seen = BTreeSet::new();
+        let written: Vec<(String, NodeKind)> = arrived.iter().chain(self.mnt_overlay.keys())
+            .filter_map(|path| self.mnt_overlay.get(path).map(|node| (path, node)))
+            .filter(|(path, node)| node.phase == Some(self.phase) && !self.left_open.contains(*path) && seen.insert(*path))
+            .map(|(path, node)| (path.clone(), node.kind))
+            .collect();
+        for kind in [NodeKind::File, NodeKind::Symlink, NodeKind::Dir] {
+            for (path, _) in written.iter().filter(|(path, is)| *is == kind && (kind != NodeKind::Dir || !self.sealed_present.contains(path))).cloned().collect::<Vec<_>>() {
+                self.drive_ino(&path, kind)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `path` is written now, for the first time in this phase.
+    fn arrives(&mut self, ns: Ns, path: &str) {
+        if ns == Ns::Mnt && self.in_slices && self.mnt_overlay.get(path).is_none_or(|node| node.phase != Some(self.phase)) {
+            self.arrived.push(String::from(path));
+        }
+    }
+
+    fn told_times(&self) -> BTreeMap<String, u64> {
+        self.times.iter().filter(|(path, _)| !self.in_slices || self.to_tell.contains(*path)).map(|(path, &time)| (path.clone(), time)).collect()
+    }
+
     /// `stagedVfsCommands`: the drive commands a replica applies, sealed phases first. `by_reference`: every file by reference,
     /// and the fewest commands.
     pub fn staged_commands(&mut self, by_reference: bool) -> Result<Vec<Json>, Stop> {
-        let (last, mut times, mut cmds) = (self.this_phase(by_reference)?, self.times.clone(), Vec::new());
+        let (last, mut times, mut cmds) = (self.this_phase(by_reference)?, self.told_times(), Vec::new());
         for sealed in &self.sealed {
             match sealed {
-                Sealed::Phase(phase) => phase.commands(by_reference, None, &mut cmds)?,
+                Sealed::Phase(phase) => {
+                    let mut told = phase.times.clone();
+                    phase.commands(by_reference, told.as_mut(), &mut cmds)?;
+                    if let Some(told) = told.filter(|times| !times.is_empty()) {
+                        cmds.push(time_command(&told));
+                    }
+                }
                 Sealed::Move(rename) => cmds.push(rename.clone()),
             }
         }
@@ -1437,6 +1513,11 @@ pub fn mode_of(n: &OverlayNode) -> i64 {
         Content::Stored(_) => n.program,
     };
     if n.unset && program() { 0o755 } else { n.mode }
+}
+
+/// Whether a file's content is a linked program. Of one that doesn't begin as a module nothing more is read.
+pub(crate) fn holds_program(content: &Content) -> Result<bool, Stop> {
+    Ok(content.start(4)? == *b"\0asm" && is_program(&content.whole()?))
 }
 
 /// Whether a file is a linked program (`isProgramModule`): a module that exports the function `_start`, looked for among its

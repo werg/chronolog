@@ -1,12 +1,14 @@
 /**
- * Slices of a long job that were proved (docs/WASM_NATIVE_JOBS.md): what a device makes of them without running anything. For now of one process without files, which has nothing open but its streams.
+ * Slices of a long job that were proved (docs/WASM_NATIVE_JOBS.md): what a device makes of them without running anything. For now of one process, which may have a drive mounted.
  * `proofs/wasm-native/src/slices.rs` gives the same names. Whether a slice is true, `holds` says (`slicesHold`), for a name that is made here from the state that the device already has.
  */
 import { base64ToBytes, blake3Sync, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, RUN_FIELDS, runFuel, sha256Sync, type SLICE_ENDS, SLICE_RULES, sliceOutcome, type StatedRun, stateRun, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { type CasPartition, casRef, computeCasHash, type ContentAddressedStore, decodeTreeNode, parseCasRef, readBlobDag, readMerklePageFile, tryDecodeMerklePageManifest } from '@chronolog/records'
+import { type CasPartition, casRef, computeCasHash, ContentAddressedStore, decodeTreeNode, MemoryBytesStore, parseCasRef, readBlobDag, readMerklePageFile, tryDecodeMerklePageManifest } from '@chronolog/records'
 import { decodeHostProcessState, encodeCheckpointProcessState, encodePlainHostProcessState, processStateNameV2, putLinkRoot } from './job-state-format.js'
 import { type ModuleRoots, moduleRoots, type RunModule } from './module-roots.js'
+import { validateWasiProcV3Reads } from './wasi-proc-v3.js'
+import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { processProofVerifier } from './process-proof-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { WASM_MERKLE_CHECKPOINT_FORMAT } from './wasm-checkpoint-parts.js'
@@ -133,6 +135,12 @@ function memoryOf(state: Pick<JobState, 'memory'>): { readonly root: string; rea
   return pageSize === 4096 ? { root: computeCasHash(state.memory, links), bytes: byteLength, links } : no('MEMORY')
 }
 
+/** The content of the files that are open in a state: a prover of the next step on a mounted drive needs it (`jobContent(...).drive`). */
+export function openFiles(state: JobState): string[] {
+  if (state.hostState === undefined) return []
+  return decodeHostProcessState(state.hostState).openFds.flatMap(({ content }) => content === undefined ? [] : ['pageRoot' in content ? content.pageRoot : content.ref])
+}
+
 /** A state's canonical v2 name, which is all that a proof shows of it. */
 export function jobStateName(s: JobState): Uint8Array {
   const memRoot = hexToBytes(memoryOf(s).root)
@@ -198,16 +206,38 @@ export function jobSlice(job: SlicedJob, from: JobState | null, told: ToldSlice)
   return { run, done, state, shows: concatBytes(run.run, fromState, toState ?? endedState(digest), digest, gaveDigest(job, told, arrived)) }
 }
 
+/** The drive of a job whose steps are followed. A step saw the drive as it was before it, and writes to it: the proof says both, and only the device knows whether that was this drive. */
+export interface SliceDrive {
+  readonly cas: ContentAddressedStore
+  readonly partition?: CasPartition
+  /** The context of the step `index` (its `drive`). Asked for after `wrote` of the step before. */
+  context(index: number): Promise<JsonValue> | JsonValue
+  /** What the step wrote, once it is known to hold: to be applied to the drive. */
+  wrote(index: number, commands: readonly JsonValue[]): Promise<void>
+}
+
+/** Refuses a step that didn't see this drive, and hands on what it wrote. Without a drive the job has none mounted, and what it writes to `/mnt` stays its own. */
+export async function onDrive(drive: SliceDrive | undefined, index: number, told: ToldSlice): Promise<void> {
+  const said = <T,>(bytes: Uint8Array | undefined): T | undefined => bytes === undefined || bytes.length === 0 ? undefined : JSON.parse(decodeUtf8(bytes)) as T
+  const reads = { entries: {}, dirs: {}, log: [], ...said<Record<string, JsonValue>>(told.reads) } as Record<string, JsonValue>
+  const context = drive === undefined ? {} : await drive.context(index)
+  // A step says that it had a drive mounted: one that doesn't say it saw none, and saved another state
+  if ((reads.mountedDrive === true) !== (wasiDriveRoot(context) !== null)) no('DRIVE')
+  if (!await validateWasiProcV3Reads(drive?.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() }), drive?.partition ?? 'public', context, reads)) no('DRIVE')
+  if (drive !== undefined) await drive.wrote(index, said<{ readonly commands?: readonly JsonValue[] }>(told.effects)?.commands ?? [])
+}
+
 /** Whether there is a proof of a slice that shows just these bytes. `run`: the first 32 of them. */
 export type SliceHolds = (run: Uint8Array, index: number, shows: Uint8Array) => Promise<void>
 
 /** Goes from `from` (null: from the beginning) through slices, each by what its proof has to show, which is made from the end of the one before. What the job goes on from then, or null if it ended. */
-export async function followJobSlices(job: SlicedJob, from: JobState | null, slices: readonly ToldSlice[], holds: SliceHolds): Promise<JobState | null> {
+export async function followJobSlices(job: SlicedJob, from: JobState | null, slices: readonly ToldSlice[], holds: SliceHolds, drive?: SliceDrive): Promise<JobState | null> {
   let state = from
   for (const [i, told] of slices.entries()) {
     if (i > 0 && state === null) no('AFTER_THE_END')
     const next = jobSlice(job, state, told)
     await holds(next.run.run, i, next.shows)
+    await onDrive(drive, i, told)
     ;({ state } = next)
   }
   return state
@@ -243,7 +273,7 @@ export async function followJobSliceChain(
   slices: readonly ToldSlice[],
   chainProof: Uint8Array,
   size: number,
-  options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter } = {},
+  options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter; readonly drive?: SliceDrive } = {},
 ): Promise<JobState | null> {
   if (slices.length === 0) return no('EMPTY_CHAIN')
   if (chainProof[15] !== 9) return no('PROOF')
@@ -265,6 +295,7 @@ export async function followJobSliceChain(
   const statement = concatBytes(digest, from === null ? NOTHING : jobStateName(from), state === null ? endedState(digest) : jobStateName(state), sliceGaveRoot(gave))
   const by = await moduleRoots(cas, mods, 5, { ...options, fuel })
   ;(await processProofVerifier()).verifySliceChain({ proof: chainProof, statement, stepCount: slices.length, size, roots: by }, fuel)
+  for (const [i, told] of slices.entries()) await onDrive(options.drive, i, told)
   return state
 }
 

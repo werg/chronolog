@@ -6,7 +6,7 @@ import {
 } from '@chronolog/records'
 import type { DeriveRequest } from './derive-bridge.js'
 import type { DerivationAnswer, DerivationTable } from './derivation-table.js'
-import { jobSlice, putJobEnd, putJobState, putSlicedJob, readJobState, type SliceHolds, type SlicedJob, type ToldSlice } from './job-slices.js'
+import { jobSlice, onDrive, putJobEnd, putJobState, putSlicedJob, readJobState, type SliceDrive, type SliceHolds, type SlicedJob, type ToldSlice } from './job-slices.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 export const CONTINUATION_DEFINITION_FORMAT = 'chronolog-continuation-definition/v1'
@@ -342,11 +342,13 @@ export class ContinuationChain {
   /**
    * Goes on by slices that were proved, without running anything (docs/WASM_NATIVE_JOBS.md). The definition's `fn` is the job's module, its input `job` what is asked of it (`putSlicedJob`), and its
    * work for one step what a slice may use. A step's state is the checkpoint that the runtime has there, so it can go on from it. `holds` throws if a run by this name isn't proved. All slices or none.
+   * `drive`: that of a job that has one mounted. It gets the writes of each step as that one is taken, also if a later one of the call is refused: they are to be kept back until the call returns.
    */
   async advanceFromSlices(
     job: SlicedJob,
     slices: readonly ToldSlice[],
     holds: SliceHolds,
+    drive?: SliceDrive,
   ): Promise<ContinuationFrontier> {
     if (slices.length < 1 || slices.length > MAX_CONTINUATION_STEPS_PER_CALL) invalid('BUDGET')
     if (this.#busy) invalid('BUSY')
@@ -361,6 +363,7 @@ export class ContinuationChain {
         if (told.quantumFuel !== quantumWork) invalid('QUANTUM')
         const { run, done, state: next, shows } = jobSlice(job, state, told)
         await holds(run.run, i, shows)
+        await onDrive(drive, i, told)
         const stateRef = next === null ? await putJobEnd(cas, asked, told, done) : await putJobState(cas, job, next, quantumWork)
         const step: ContinuationStep = {
           format: CONTINUATION_STEP_FORMAT, definition: this.definitionRef, predecessor: frontier.ref, sequence: done.slices, stateRef, status: next === null ? 'terminated' : 'runnable',

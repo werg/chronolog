@@ -31,6 +31,8 @@ pub struct Phase {
     pub deleted: Vec<Deleted>,
     /// What it wrote, by path.
     pub written: Vec<Written>,
+    /// The times to tell with this phase, where each is staged with its own.
+    pub times: Option<BTreeMap<String, u64>>,
 }
 pub struct Deleted {
     pub path: String,
@@ -39,6 +41,8 @@ pub struct Deleted {
 pub struct Written {
     path: String,
     node: OverlayNode,
+    /// In slices: the inode that was chosen for it, which the command says (`inodes`).
+    ino: Option<i64>,
     /// The reference of a file, and whether it is a page file's.
     named: OnceCell<(Hash, bool)>,
 }
@@ -52,14 +56,18 @@ pub enum Sealed {
 fn string(s: &str) -> Json {
     Json::Str(String::from(s))
 }
+fn numbered<'a>(mut arguments: Vec<(&'a str, Json)>, ino: Option<i64>) -> Vec<(&'a str, Json)> {
+    arguments.extend(ino.map(|ino| ("ino", Json::Int(ino))));
+    arguments
+}
 pub fn command(name: &str, arguments: Vec<(&str, Json)>) -> Json {
     let arguments = arguments.into_iter().map(|(k, v)| (String::from(k), v)).collect();
     Json::Object(alloc::vec![(String::from("command"), string(name)), (String::from("arguments"), Json::Object(arguments))])
 }
 
 impl Written {
-    pub fn new(path: String, node: OverlayNode) -> Written {
-        Written { path, node, named: OnceCell::new() }
+    pub fn new(path: String, node: OverlayNode, ino: Option<i64>) -> Written {
+        Written { path, node, ino, named: OnceCell::new() }
     }
 
     fn named(&self) -> Result<(Hash, bool), Stop> {
@@ -83,6 +91,7 @@ struct TreeFile<'a> {
     size: u64,
     mode: i64,
     time: Option<u64>,
+    ino: Option<i64>,
 }
 
 impl Phase {
@@ -95,16 +104,16 @@ impl Phase {
             let (path, size, mode) = (&w.path[..], w.node.bytes.len(), mode_of(&w.node));
             if inline_bytes > 0 && inline + size <= inline_bytes {
                 inline += size;
-                writes.push((path, "base64", Json::Str(base64(&w.node.bytes.whole()?)), mode));
+                writes.push((path, "base64", Json::Str(base64(&w.node.bytes.whole()?)), mode, w.ino));
                 continue;
             }
             match w.named()? {
-                (hash, true) => writes.push((path, "pageRoot", Json::Str(cas_ref(&hash)), mode)),
-                (hash, false) => files.push(TreeFile { path, hash, size, mode, time: times.as_ref().and_then(|times| times.get(path).copied()) }),
+                (hash, true) => writes.push((path, "pageRoot", Json::Str(cas_ref(&hash)), mode, w.ino)),
+                (hash, false) => files.push(TreeFile { path, hash, size, mode, time: times.as_ref().and_then(|times| times.get(path).copied()), ino: w.ino }),
             }
         }
         if let [file] = &files[..] {
-            writes.push((file.path, "casRef", Json::Str(cas_ref(&file.hash)), file.mode));
+            writes.push((file.path, "casRef", Json::Str(cas_ref(&file.hash)), file.mode, file.ino));
             writes.sort_by(|a, b| js_cmp(a.0, b.0));
             files.clear();
         }
@@ -127,12 +136,12 @@ impl Phase {
             out.extend(deleted.map(delete));
         }
         // A tree makes the directories above its files
-        let mut dirs: Vec<&Written> = of(NodeKind::Dir).filter(|w| w.node.mode != 0o755 || !made.contains(&w.path[..])).collect();
+        let mut dirs: Vec<&Written> = of(NodeKind::Dir).filter(|w| w.node.mode != 0o755 || w.ino.is_some() || !made.contains(&w.path[..])).collect();
         dirs.sort_by_key(|w| w.path.encode_utf16().count());
-        out.extend(dirs.into_iter().map(|w| command("mkdir", alloc::vec![("path", string(&w.path)), ("mode", Json::Int(w.node.mode))])));
-        out.extend(of(NodeKind::Symlink).map(|w| command("symlink", alloc::vec![("path", string(&w.path)), ("target", string(w.node.target.as_deref().unwrap_or("")))])));
+        out.extend(dirs.into_iter().map(|w| command("mkdir", numbered(alloc::vec![("path", string(&w.path)), ("mode", Json::Int(w.node.mode))], w.ino))));
+        out.extend(of(NodeKind::Symlink).map(|w| command("symlink", numbered(alloc::vec![("path", string(&w.path)), ("target", string(w.node.target.as_deref().unwrap_or("")))], w.ino))));
         trees(&files, out);
-        out.extend(writes.into_iter().map(|(path, key, content, mode)| command("writeFile", alloc::vec![("path", string(path)), (key, content), ("mode", Json::Int(mode))])));
+        out.extend(writes.into_iter().map(|(path, key, content, mode, ino)| command("writeFile", numbered(alloc::vec![("path", string(path)), (key, content), ("mode", Json::Int(mode))], ino))));
         Ok(())
     }
 }
@@ -185,10 +194,14 @@ fn trees(files: &[TreeFile], out: &mut Vec<Json>) {
         rest = others;
         let list = files.iter().map(|file| {
             let mut entry = alloc::vec![string(&file.path[dir.len() + 1..]), Json::Str(cas_ref(&file.hash)), Json::Int(file.size as i64)];
-            if file.mode != 0o644 || file.time.is_some() {
+            if file.mode != 0o644 || file.time.is_some() || file.ino.is_some() {
                 entry.push(Json::Int(file.mode));
             }
-            entry.extend(file.time.map(|time| Json::Str(alloc::format!("{time}"))));
+            let time = file.time.map(|time| Json::Str(alloc::format!("{time}")));
+            match file.ino {
+                Some(ino) => entry.extend([time.unwrap_or(Json::Null), Json::Int(ino)]),
+                None => entry.extend(time),
+            }
             Json::Array(entry)
         });
         let text = blob_dag_hash(&text("chronolog-file-list/v1", "files", list.collect()));
