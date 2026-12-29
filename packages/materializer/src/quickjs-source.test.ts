@@ -17,7 +17,7 @@ it('runs on the QuickJS the host says it keeps, and asks again after a load that
   const run = () => sandbox.invoke({
     imports: { 'app/one': `cas:sha256-${program}` }, builtins: {}, moduleSpecifier: 'app/one', exportName: 'default', method: 'query', state: null, payload: 1,
     tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 1, operationId: 'one' }, topics: {}, cas,
-    casPartition: 'public', readOnly: true, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 10_000_000, logId: 'ab'.repeat(32),
+    casPartition: 'private', readOnly: true, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 10_000_000, logId: 'ab'.repeat(32),
   })
   try {
     await expect(run()).rejects.toThrow()
