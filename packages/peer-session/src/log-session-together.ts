@@ -56,6 +56,8 @@ export interface JointRequests {
   writes: number
   /** Content that goes with the next one (`publishTogether`). */
   readonly along: Set<string>
+  /** The changes in the one that is on its way: whoever takes one back is told that somebody may have it. */
+  readonly out: Set<string>
 }
 
 interface Waiting {
@@ -100,7 +102,9 @@ async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting |
   }
   // Written again by a sibling tab meanwhile
   for (const [domain, some] of byDomain) if ((await session.handOut(domain, some.map(item => item.factId))).size > 0) return null
-  return session.changes().length === changes.length ? { changes, items: sent, entries, content } : null
+  // Others were made or taken back meanwhile
+  const left = session.changes()
+  return left.length === changes.length && left.every(({ id }, i) => id === changes[i]!.id) ? { changes, items: sent, entries, content } : null
 }
 
 const refused = (): void => { perfCount('session.together.refused') }
@@ -110,15 +114,19 @@ export async function giveTogether(session: LogSessionTogetherAccess): Promise<v
   const { host, begins, genesis, authoring } = session
   if (begins === null && typeof host.submitTogether !== 'function') return
   const waiting = await waitingHere(session), sentMs = authoring.now()
-  if (waiting === null || waiting.entries.length === 0) return
+  if (waiting === null || waiting.entries.length === 0 || session.session.closed) return
   const content = waiting.content === null ? {} : { content: waiting.content.request }
+  const { out } = session.requests
+  for (const { id } of waiting.changes) out.add(id)
+  let accepted = false
   try {
     const taken = await session.ask<{ readonly ok?: boolean }>(async () => begins === null
       ? host.submitTogether(authoring.logId, { entries: waiting.entries.map(entry => session.withoutKnown(entry)), ...content })
       : { ok: true, log: await host.openLog({ genesis, entries: [...begins.map(given => ({ domain: AUTHORITY_DOMAIN, ...given })), ...waiting.entries], ...content }) })
     if (taken.ok !== true) return refused()
-  } catch (err) { if (session.session.closed || !isAnswer(err)) throw err; return refused() }
-  return took(session, waiting, sentMs)
+    accepted = true
+    await took(session, waiting, sentMs)
+  } catch (err) { if (accepted || session.session.closed || !isAnswer(err)) throw err; refused() } finally { out.clear() }
 }
 
 /** The host has all of it. */
