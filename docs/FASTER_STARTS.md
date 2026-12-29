@@ -70,6 +70,15 @@ since the last save. Some ten restarts in one start cost 10 to 15 s. A device co
 repeat would cost more than the copy, or every such stop could pause in place (and engines without that would still
 replay).
 
+**Tried again with that copy** (2026-12-29, not landed): a journal copied each such memory and its globals before a step
+took it, and put them back when the step started over. The restarts then repeated far less, and with no time for storage
+the start was about the same (23 s against 27 s, one run each). With storage as slow as the browser's packed store it was
+slower: 68, 50, 42 and 58 s to the prompt against 30, 30, 27 and 51 s (20 cores, other work running). Noted runs still
+repeated 1 to 6 steps (a memory that had grown cannot be put back) and every one of them wrote 810 MB of compressed
+content, which most saved runs kept to 600 MB; why is not known. The copy is also the whole memory in every such step,
+which a keystroke in a large program would pay. Skipping saves does not make a start faster while its time is in running
+the program.
+
 **To do:** choose the fuel bound from a measurement of replay. A device without the instance repeats the chain in one turn
 that nothing interrupts.
 
