@@ -12,6 +12,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   live view tells the session what the page asked first (`setFirstQueries`), so that the checkpoints this device publishes
   bring those answers, with no `firstQueries` declared. `connectTabWorkerOwner` takes `onPictures` for the pictures a Worker
   posts while it opens the log.
+- `openPictures` needs no `logId` or `account`: a page knows neither before its log is open, and one whose profile holds one
+  log's data alone may leave them out.
 
 ### On-log modules
 

@@ -215,8 +215,8 @@ export function picturesInOrder(own: PictureSet | null, published: PictureSet | 
 }
 
 /** Whether a set may be drawn: of this log, whole, and answered by the programs the page names. */
-const usable = (set: PictureSet, logId: string, programs: ReadonlyMap<string, string>): boolean =>
-  set.pictures.length > 0 && set.pictures.every(p => p.format === PICTURE_FORMAT && p.logId === logId &&
+const usable = (set: PictureSet, logId: string | undefined, programs: ReadonlyMap<string, string>): boolean =>
+  set.pictures.length > 0 && set.pictures.every(p => p.format === PICTURE_FORMAT && (logId === undefined || p.logId === logId) &&
     p.answers.every(({ topic, program }) => (programs.get(topic) ?? program) === program))
 
 /**
@@ -228,9 +228,12 @@ const usable = (set: PictureSet, logId: string, programs: ReadonlyMap<string, st
  */
 export function openPictures(options: {
   readonly profileId: string
-  readonly logId: string
-  /** Who looks: the account, or the device key without one. */
-  readonly account: string
+  /**
+   * The log, and who looks (the account, or the device key without one). A page knows neither before its log is open;
+   * one whose profile holds one log's data alone may leave them out, and draws what that profile last drew.
+   */
+  readonly logId?: string
+  readonly account?: string
   /** The programs the page's definition names, by topic: a picture another one answered is not drawn. */
   readonly programs?: ReadonlyMap<string, string>
   /** Those from beside the checkpoints: what the host put into the page (`LogService.publishedPictures`), or what the log's first answer brings (`onPictures`). */
@@ -238,7 +241,7 @@ export function openPictures(options: {
   readonly store?: PictureStore
 }): PagePictures {
   const { logId, account, programs = new Map<string, string>() } = options
-  const store = options.store ?? profilePictures(options.profileId), key = JSON.stringify([logId, account])
+  const store = options.store ?? profilePictures(options.profileId), key = JSON.stringify([logId ?? null, account ?? null])
   const own = store.get(key).then((stored): PictureSet | null => {
     const set = stored === null ? null : { ...JSON.parse(stored) as Pick<PictureSet, 'pictures' | 'unsent'>, by: 'device' as const }
     return set !== null && usable(set, logId, programs) ? set : null
