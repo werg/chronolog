@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, computeBlobDagHash, parseCasRef, putBlobDag, readBlobDag, readCasClosure } from '@chronolog/records'
+import type { JsonValue } from '@chronolog/protocol'
 import { requestDigest, type AnswerPart } from './wasi-exchange.js'
 import { clearWarmContinuationInstances, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import { $, drop, fork, job, num, oneShot, program, proves, type Step } from './wasi-job-test-fixture.js'
@@ -179,6 +180,24 @@ describe('where nobody answers', () => {
   const body = `${open()} ${put(m, `{"method":"POST","url":"${URL}","length":9}\nb`)} ${put(m, 'body')} ${$('all', m)}`
   it('a one-shot run hears that at once', async () => {
     expect(await oneShot(program(body))).toMatchObject({ exitCode: 0, stdout: '0 0 {"error":"offline"}\nEOF ' })
+  })
+  it('a one-shot run ends at its first request without an answer, and goes on past it when it is made again with one', async () => {
+    const asks = (url: string, body: { sha256: string; size: number } | null = null, method = 'GET') => ({ digest: requestDigest({ method, url, headers: [] }, body), method, url, headers: [], body: null })
+    const bytes = program(`${open()} ${put(m, GET)} ${$('all', m)} ${open('$s')} ${put(other, `{"method":"POST","url":"${URL}/2","length":2}\nhi`)} ${$('all', other)}`)
+    const given = (request: { digest: string; method: string; url: string }, ...parts: AnswerPart[]) => ({ digest: request.digest, method: request.method, url: request.url, parts })
+    const run = (...answers: ReturnType<typeof given>[]) => oneShot(bytes, undefined, undefined, { answers: answers as unknown as JsonValue })
+    const first = asks(URL), second = { ...asks(`${URL}/2`, { sha256: bytesToHex(sha256Sync(utf8('hi'))), size: 2 }, 'POST'), body: { refs: [casRef(computeBlobDagHash(utf8('hi')))], bytes: 2 } }
+    // Nothing else of a run that asks is said
+    expect(await run()).toEqual({ asks: first })
+    const one = given(first, head(), data('one'), END)
+    expect(await run(one)).toEqual({ asks: second })
+    expect(await run(one, given(second, { error: 'denied', detail: 'no' }))).toMatchObject({ exitCode: 0, stdout: `0 ${HEAD}oneEOF 0 {"detail":"no","error":"denied"}\nEOF ` })
+    // An answer is for the request that it was given to: one that says another time by now is the same, and another address is not
+    expect(await run({ ...one, digest: 'f'.repeat(64) })).toEqual({ asks: second })
+    expect(await run({ ...one, digest: 'f'.repeat(64), url: `${URL}/3` })).toEqual({ rejected: 'wasi:asked_otherwise' })
+    for (const parts of [[], [END], [head()], [head(), { data: '!', size: 1 }, END], [head(), { data: 'aGk=', size: 3 }, END], [{ error: 'denied' }, END]]) {
+      expect(await run(given(first, ...parts))).toEqual({ rejected: 'wasi:invalid_input' })
+    }
   })
   it('a proof is refused', async () => {
     await expect(proves(body)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:/dev/http')

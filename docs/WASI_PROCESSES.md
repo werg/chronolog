@@ -1517,7 +1517,8 @@ a step of the starter commits it.
 Accounts go with processes, not with what passes between them: whatever one process takes from another through a pipe, a
 socket, a terminal of the job's own, shared memory or `/tmp`, it writes as its own account. A job that types another's input
 on to a shell of its own runs it as itself, and a program that shows a member a prompt has that member's rights for what they
-type at it. An HTTP request is not a write to the log: the owner's device answers it, as before.
+type at it. What a process asks of the outside (`/dev/http`) is answered
+by a device of its account too: the exchange names the account where that is not the job's owner. The older `await_http` waits for the owner's.
 
 Model: [ProcessAccounts](../specs/tla/ProcessAccounts.tla). Tests: `proc-tree-accounts.test.ts`.
 

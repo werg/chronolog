@@ -47,6 +47,8 @@ const ME = $('cat', "'/proc/self/account'")
 // A terminal, and fuel enough that a step ends only where the program waits
 const AT_ONCE = { tty: { cols: 80, rows: 24 }, halt: { quantumFuel: 10_000_000 } }
 
+const ASK = `(local.set $m (call $open '/dev/http' (i32.const 0))) (drop (call $put (local.get $m) '{"method":"GET","url":"https://a.example/"}\n'))`
+
 const LOOP = '(loop $l (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const 60000))))'
 const PROGRAMS = {
   told: told(),
@@ -63,6 +65,8 @@ const PROGRAMS = {
   // Says whom it reads for: before it reads, after each of two lines, and then a child of it of itself and of its parent
   who: program(`${ME} (call $show (i32.const 0)) ${ME} (call $show (i32.const 0)) ${ME}
     ${fork(`${ME} ${$('cat', "'/proc/1/account'")}`)} (call $wait (i32.const -1) (i32.const 0))`, CAT),
+  // Asks the outside for whoever started it, then for who typed a line
+  asks: program(`${ASK} (call $show (i32.const 0)) ${ASK} ${$('all', '(local.get $m)')}`),
 }
 
 async function fixture(context: TestContext) {
@@ -278,4 +282,23 @@ it('tells a program a second account once it reads that one\'s input, whoever co
   expect(await type('ada', 'who', 'two\n')).toMatchObject({ outcome: 'accepted' })
   expect((await get('who')).stdout).toBe(`${first}one\r\none\r\n${second}two\r\ntwo\r\n${first}${first}${first}0 `)
   await agree('who', [])
+})
+
+it('has what a process asks of the outside answered by whoever it asks for, not by whoever started the job', async context => {
+  const { ada, bob, send, spawn, type, get, agree } = await fixture(context)
+  expect(await spawn('asks', AT_ONCE)).toMatchObject({ outcome: 'accepted' })
+  // The member who signs the step in which it asks has no part in it
+  expect(await type('bob', 'asks', 'x\r')).toMatchObject({ outcome: 'accepted' })
+  const { exchanges, incarnation } = await get('asks') as { exchanges: { id: number; digest: string; account?: string }[]; incarnation: number }
+  expect(exchanges).toMatchObject([{ id: 1 }, { id: 2, account: bob.id }])
+  expect(exchanges[0]).not.toHaveProperty('account')
+  const answer = (who: 'ada' | 'bob' | 'admin', id: number, signer: string) => send(who, 'deliver', { pid: 'asks', kind: 'http', incarnation, step: true,
+    answers: [{ id, digest: exchanges[0]!.digest, n: 0, approval: 'once', via: 'direct', signer, parts: [{ head: { status: 200, headers: [], url: 'https://a.example/' } }, { data: 'YQ==', size: 1 }, { end: true }] }] })
+  expect(await answer('ada', 2, ada.id)).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
+  expect(await answer('bob', 1, bob.id)).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
+  expect(await get('asks')).toMatchObject({ status: 'waiting' })
+  expect(await answer('ada', 1, ada.id)).toMatchObject({ outcome: 'accepted' })
+  expect(await answer('bob', 2, bob.id)).toMatchObject({ outcome: 'accepted' })
+  expect(await get('asks')).toMatchObject({ status: 'exited', exitCode: 0 })
+  await agree('asks', [])
 })

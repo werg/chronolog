@@ -1,3 +1,4 @@
+import { AskedOtherwiseError, AsksOutsideError, givenAnswers, readAnswers, type ExchangeHost } from './wasi-exchange.js'
 import type { WorkingSet } from './hot-pages.js'
 import { pushAll } from './push-all.js'
 import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
@@ -2468,6 +2469,8 @@ interface SharedProcState {
   readonly resolveProgram: (ref: string, bin: string | undefined, use: ProgramUse) => ResolvedProgram
   readonly vfs: DemandVfs
   readonly fuel: FuelMeter
+  /** Where its inputs answer what it asks of the outside (`/dev/http`). */
+  readonly outside: ExchangeHost | undefined
   readonly writesAllowed: ReadonlySet<string>
   /** The run's first process was started with `UID=0`: it writes files whatever their mode. */
   superuser: boolean
@@ -2855,7 +2858,7 @@ function buildProcessHost(
   }
   const ext = new WasiExt(table, {
     memory: u8, dataView: dv, charge: chargeHost,
-    scheduler: turn.scheduler, ...(posixProcesses ? { spawnLimits: POSIX_SPAWN_LIMITS } : {}),
+    scheduler: turn.scheduler, ...(posixProcesses ? { spawnLimits: POSIX_SPAWN_LIMITS } : {}), ...(shared.outside === undefined ? {} : { exchanges: shared.outside }),
     nextSignal() {
       const { signals } = table, signal = turn.leaves ? 0 : signals.next(turn.scheduler.schedule.thread ?? table.pid)
       if (signal !== 0) signals.pending.splice(signals.pending.indexOf(signal), 1)
@@ -4526,6 +4529,17 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   }
   const stdin = await wasiProcV3Stdin(cas, inputs, readPart)
   if (stdin === null) return unusable
+  const answers = inputs.answers === undefined ? undefined : readAnswers(inputs.answers)
+  if (answers === null) return unusable
+  const stored = new Map<string, Uint8Array>()
+  for (const { parts } of answers ?? []) {
+    for (const part of parts) {
+      if (!('data' in part) || typeof part.data === 'string' || stored.has(part.data.bodyRef)) continue
+      const bytes = await wasiProcV3Stdin(cas, { stdinRef: part.data.bodyRef }, readPart)
+      if (bytes?.byteLength !== part.size) return unusable
+      stored.set(part.data.bodyRef, bytes)
+    }
+  }
   const timeMs = typeof inputs.timeMs === 'number' && Number.isSafeInteger(inputs.timeMs) ? inputs.timeMs : 0
   const intentId = typeof inputs.intentId === 'string' ? inputs.intentId : '0'.repeat(64)
   const writesAllowed = new Set<string>(Array.isArray(inputs.writes) ? inputs.writes.filter((w): w is string => typeof w === 'string') : [])
@@ -4666,6 +4680,9 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           resolveProgram,
           vfs,
           fuel,
+          outside: answers === undefined ? undefined : {
+            file: () => vfs.file(new Uint8Array(0)), room: descriptor.maxMemoryBytes, given: givenAnswers(answers), stored: ref => stored.get(ref)!,
+          },
           writesAllowed,
           superuser: false,
           stagedWrites: Object.create(null) as SharedProcState['stagedWrites'],
@@ -4845,6 +4862,11 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             compiles++
             continue
           }
+          if (err instanceof AsksOutsideError) {
+            for (const blob of err.blobs) await putStagedContent(cas, blob, partition)
+            return { output: { asks: err.request as unknown as JsonValue }, reads: readsSoFar(vfs, shared) }
+          }
+          if (err instanceof AskedOtherwiseError) return { output: { rejected: 'wasi:asked_otherwise' }, reads: readsSoFar(vfs, shared) }
           if (err instanceof TooManyQueriesError) return { output: { rejected: 'wasi:too_many_queries' }, reads: readsSoFar(vfs, shared) }
           if (err instanceof WasiDeadlockError) return { output: { rejected: 'wasi:deadlock' }, reads: readsSoFar(vfs, shared) }
           if (err instanceof FuelExhaustedError) return { output: { rejected: 'wasi:fuel_exhausted' }, reads: readsSoFar(vfs, shared) }

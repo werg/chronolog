@@ -14,8 +14,15 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - The SQLite module is compiled for size (`-Os`, linked at `-O2`): 346 KB compressed instead of 422 KB, with queries and writes
   1 to 3% slower. Same SQLite, same features.
 
+- **Breaking: what a process asks of the outside is answered by the account it asks for** ([PROC_HTTP.md](docs/PROC_HTTP.md)). In a
+  shared terminal the starter's device sent whatever anybody typed, with the starter's approvals and keys. An exchange of `/dev/http`
+  now names whoever typed it (`account`) where that is not the job's owner, and only a device of theirs may answer.
+- A one-shot run can ask too: with `answers` in its inputs it ends at the first request without one (`{ asks }`), and is made again
+  with the answer. Until now every request in one was `offline`.
+
 ### On-log modules
 
+- `chronolog/proc-tree` (release 22) takes the answers of an exchange from the account that asks.
 - `chronolog:sqlite` has a new built-in id (`sqlite-cas@1#sha256-48fc5b28…`), since its module's bytes changed. A log that pins
   the old id needs the old runtime.
 

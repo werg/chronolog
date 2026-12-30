@@ -192,14 +192,14 @@ export const drop = (call: string) => `(drop ${call})`, num = (call: string) => 
 export const LIMITS = { maxMemoryBytes: 1 << 20, maxFuel: 1_000_000_000 }
 /** Stores the packages of a run. */
 export type Packages = (cas: ContentAddressedStore) => Promise<Record<string, string>>
-export async function oneShot(bytes: Uint8Array, child?: Uint8Array, packages?: Packages) {
+export async function oneShot(bytes: Uint8Array, child?: Uint8Array, packages?: Packages, inputs: Record<string, JsonValue> = {}) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
   const { output } = await executeWasiProcV3({
-    cas, partition: 'public', context: {}, inputs: { args: ['t'] },
+    cas, partition: 'public', context: {}, inputs: { args: ['t'], ...inputs },
     descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, program: await put(bytes), packages: { ...(child === undefined ? {} : { child: await put(child) }), ...await packages?.(cas) }, ...LIMITS },
   })
-  return output as { stdout?: string; exitCode?: number; signal?: number; rejected?: string }
+  return output as { stdout?: string; exitCode?: number; signal?: number; rejected?: string; asks?: JsonValue }
 }
 
 /** Makes a step of a job. `cold`: on a device that has only the checkpoint. `run`: by which operation, with what drive, and who hears what it read. */

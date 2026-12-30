@@ -463,6 +463,7 @@ function takeAnswers(proc, answers, tx) {
     // One head before all else, and nothing after the end
     if (parts.some((part, i) => (part.head !== undefined && n + i > 0) || ((part.end !== undefined || part.error !== undefined) && i < parts.length - 1))) return invalid;
     const x = { ...exchanges[at] };
+    if (principalOf(tx) !== (x.account ?? proc.owner)) return { code: 'proc:http_owner_required' };
     if (x.over) continue;
     if (n > x.n) return { code: 'proc:http_gap' };
     const rest = parts.slice(x.n - n);
@@ -1016,7 +1017,6 @@ export const procTreeComponent = {
     }
 
     if (action === 'deliver' && input.kind === 'http' && Array.isArray(input.answers)) {
-      if (principalOf(tx) !== existing.owner) return { ok: false, code: 'proc:http_owner_required' };
       const ignored = { ok: true, state, events: [{ type: 'proc.ignored', payload: { pid, kind: 'http' } }] };
       if (ended(existing) || input.incarnation !== existing.incarnation || !existing.exchanges) return ignored;
       const taken = takeAnswers(existing, input.answers, tx);
