@@ -22,7 +22,7 @@ import { idOfKey, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys 
 import { checkPullProgress, compareAuthored } from './log-entries.js'
 import type { LogReadViewQueryResult } from './log-application.js'
 import { takePictures, type PictureQuestion } from './picture.js'
-import { STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
+import { seedStandardModules, STANDARD_PROGRAMS } from '@chronolog/materializer/std-modules'
 import { standingAt, type FirstReads, type LogBase } from './log-session-checkpoint-format.js'
 import { type FoldedEntry, type LogRows, logRowsAfter, NO_LOG_ROWS } from './log-rows.js'
 import { certificateProblem, isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceGenesisHead, sequenceMembers, unpackCertificate, type SequenceCertificate, type SequencePolicy } from './settled-sequence.js'
@@ -139,6 +139,8 @@ import { FoldRetries } from './fold-retries.js'
 
 /** An entry's basis is the first of these its steps have (`factAttestation`). */
 const NO_BINDINGS: ReadonlyMap<string, BindRegister> = new Map()
+/** This build's standard programs, by content hash. */
+const STANDARD_BY_HASH: ReadonlyMap<string, string> = new Map(Object.entries(STANDARD_PROGRAMS).map(([name, { ref }]) => [parseCasRef(ref), name]))
 const FACT_BASIS_ORDER = ['overturned', 'pending', 'claimed', 'proven', 'verified'] as const
 
 /** The step bases a kept fold may name. */
@@ -4153,6 +4155,9 @@ export class LogSession {
     readonly maxBytes?: number
   }): Promise<number> {
     const alone = progress?.links === false
+    // A standard program comes from this build's own code, and links nothing
+    hashes = await this.takeStandardPrograms(hashes)
+    if (hashes.length === 0) return 0
     let names: readonly PublicName[]
     if (progress?.isPublic === true) names = publicNames(hashes)
     else {
@@ -6540,7 +6545,7 @@ export class LogSession {
     const wantAuth = options?.authenticated ?? true
     const cursors: Record<string, string> = {}
     for (const [d, cursor] of this.#at.cursors) cursors[d] = cursor
-    const has = wantAuth && options?.checkpoints !== false ? await this.#standardHere() : []
+    const has = wantAuth ? this.#standardHere() : []
     const reader = wantAuth ? this.#readRequest() : undefined
     return {
       logId: this.logId,
@@ -7854,12 +7859,20 @@ export class LogSession {
     if (hashes.length > 0) await this.fetchContent(hashes, undefined, { links: false, isPublic: true }).catch(() => { perfCount('session.checkpoint.parts-missing') })
   }
 
-  /** The release's standard programs if this device's store has them all, else none: which ones it has would tell the service what else is used here. */
-  async #standardHere(): Promise<string[]> {
-    const cas = this.#modulePrograms?.options.cas, hashes = Object.values(STANDARD_MODULE_IMPORTS).map(ref => ref.slice('cas:sha256-'.length))
-    if (cas === undefined) return []
-    const here = await cas.getRawMany(hashes.map(hash => ({ hash, partition: 'public' })))
-    return here.includes(null) ? [] : hashes
+  /** This build's standard programs: it needs none of them from anybody. That list tells only which build asks. */
+  #standardHere(): string[] {
+    return this.#modulePrograms?.options.cas === undefined ? [] : [...STANDARD_BY_HASH.keys()]
+  }
+
+  /** Put those of `hashes` that are standard programs of this build into the store; gives back the others. */
+  async takeStandardPrograms(hashes: readonly string[]): Promise<readonly string[]> {
+    const cas = this.#modulePrograms?.options.cas
+    const names = cas === undefined ? [] : hashes.flatMap(hash => STANDARD_BY_HASH.get(hash) ?? [])
+    if (names.length === 0) return hashes
+    const here = await cas!.getRawMany(names.map(name => ({ hash: parseCasRef(STANDARD_PROGRAMS[name]!.ref), partition: 'public' })))
+    const lacked = names.filter((_, i) => here[i] === null)
+    if (lacked.length > 0) await seedStandardModules(cas!, lacked)
+    return hashes.filter(hash => !STANDARD_BY_HASH.has(hash))
   }
 
   /** Content that came along with checkpoints, from the service or a peer: each node is stored only if it hashes to its name. */
@@ -14542,6 +14555,7 @@ export class LogSession {
       set lastBootResponse(value) { session.#at.lastBoot = value; session.#at.startless = new Set(value?.startless) },
       takeCheckpointContent: nodes => this.takeCheckpointContent(nodes),
       standardHere: () => this.#standardHere(),
+      takeStandardPrograms: hashes => this.takeStandardPrograms(hashes),
       get skewMs() { return session.#at.skewMs },
       set skewMs(value) { session.#at.skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),

@@ -281,7 +281,10 @@ export interface BootRequest {
   readonly checkpoints?: boolean
   /** `true`: the page draws from pictures, so the answer brings those beside its checkpoints, before what the checkpoints consist of. */
   readonly pictures?: boolean
-  /** Programs this device has already, though it is new to the log: they don't come along with a checkpoint. */
+  /**
+   * Programs this device has already, though it is new to the log: they don't come along, and the answer names those it left out
+   * (`BootResponse.omitted`). Every build has its standard programs.
+   */
   readonly has?: readonly string[]
 }
 
@@ -349,6 +352,8 @@ export interface BootResponse {
   readonly bestCheckpoints: Readonly<Record<string, OfferedCheckpoint | null>>
   /** The content those checkpoints consist of, as `getContent` answers for it, for the domains a device has no cursor in: it starts from them without asking again. What is missing here is fetched as any content. */
   readonly content: readonly TransferredCasNode[]
+  /** Programs that would have come along but for the request's `has`: who asked takes them from what it has. */
+  readonly omitted?: readonly string[]
   readonly authenticated: boolean
   readonly principalHex: string | null
   readonly genesis: DomainLogGenesis

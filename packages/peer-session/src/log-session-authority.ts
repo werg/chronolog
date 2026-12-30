@@ -48,8 +48,10 @@ export interface LogSessionAuthorityAccess {
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   lastBootResponse: BootResponse | null
   takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void>
+  /** Put those of `hashes` that are standard programs of this build into the store; gives back the others. */
+  takeStandardPrograms(hashes: readonly string[]): Promise<readonly string[]>
   /** The standard programs in this device's store. */
-  standardHere(): Promise<readonly string[]>
+  standardHere(): readonly string[]
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: string): Promise<Uint8Array>
   readRequest(): SignedHostRequest<null>
@@ -158,7 +160,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
 
   // Who asks without a name takes the answer that a cache has for everybody
-  const has = wantAuth && options?.checkpoints !== false ? await session.standardHere() : []
+  const has = wantAuth ? session.standardHere() : []
   const bootOnce = (): Promise<BootResponse> => {
     const reader = wantAuth ? session.readRequest() : undefined
     return session.host!.boot({
@@ -191,6 +193,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     session.passKeys(response.keys)
     // What is missing or wrong is fetched when it is read
     await session.takeCheckpointContent(content).catch(() => undefined)
+    // What the answer left out this build has: in the store before anything that runs it
+    if (response.omitted !== undefined) await session.takeStandardPrograms(response.omitted).catch(() => undefined)
     // Install an offered authority checkpoint before pulling authority so cold readers skip historical
     // release/rebind entries and votes in O(1). If absent or refused, full authority pull runs below.
     if (options?.checkpoints !== false && response.bestCheckpoints[AUTHORITY_DOMAIN] != null) {

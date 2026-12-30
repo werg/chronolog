@@ -2305,7 +2305,9 @@ export class LogService {
       const offered = domainResults.flatMap(({ best, known }) => known === undefined && best !== null ? [best] : [])
       const roots = [...(request.pictures === true ? offered.flatMap(({ picture }) => picture === undefined ? [] : [contentRootOf(picture)]) : []), ...offered.flatMap(({ bundle }) => bundle?.roots ?? [])]
       // Who comes back has the programs from when it was here
-      const has = new Set(Array.isArray(request.has) ? request.has : []), parts = domainResults.flatMap(({ best, known, back }) => (known === undefined && best?.bundle !== undefined ? [...best.bundle.first ?? [], ...back ? [] : best.bundle.programs ?? []] : [])).filter(hash => !has.has(hash))
+      const has = new Set(Array.isArray(request.has) ? request.has : []), omitted = new Set<string>()
+      const lacked = (hash: string): boolean => !has.has(hash) || (omitted.add(hash), false)
+      const parts = domainResults.flatMap(({ best, known, back }) => (known === undefined && best?.bundle !== undefined ? [...best.bundle.first ?? [], ...back ? [] : best.bundle.programs ?? []] : [])).filter(lacked)
       // On a cold boot of an uncheckpointed domain with entries (e.g. a fresh small page before its
       // first checkpoint), bring its active bound public reducer modules along in the boot answer so
       // the new device does not pay an extra serial `getContent` round trip before it can fold.
@@ -2313,12 +2315,12 @@ export class LogService {
       const coldDomains = new Set(domainResults.filter(({ best, known, back, page }) => known === undefined && !back && best === null && page.entries.length > 0).map(({ domain }) => domain))
       const coldPrograms: string[] = []
       if (coldDomains.size > 0) {
-        const seen = new Set<string>([...has, ...parts])
+        const seen = new Set<string>(parts)
         const addRef = (ref: string | undefined): void => {
           if (typeof ref !== 'string' || !ref.startsWith('cas:sha256-')) return
           try {
             const hash = parseCasRef(ref)
-            if (!seen.has(hash)) { seen.add(hash); coldPrograms.push(hash) }
+            if (!seen.has(hash)) { seen.add(hash); if (lacked(hash)) coldPrograms.push(hash) }
           } catch { /* ignore malformed ref */ }
         }
         for (const [topic, binding] of log.authority.bindings.entries()) {
@@ -2371,7 +2373,7 @@ export class LogService {
       const startless = request.checkpoints === false ? [] : domainResults.flatMap(({ domain, best }) => (best === null && log.since[domain] !== undefined ? [domain] : []))
       return {
         authenticated, principalHex, genesis: log.genesis, keys,
-        firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(this.#sharedWithAll === null ? {} : { givesContent: true as const }), ...(startless.length > 0 ? { startless } : {}), ...(log.restored ? { restored: log.store } : {}),
+        firstPages, bestCheckpoints, content, ...(omitted.size > 0 ? { omitted: [...omitted] } : {}), deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(this.#sharedWithAll === null ? {} : { givesContent: true as const }), ...(startless.length > 0 ? { startless } : {}), ...(log.restored ? { restored: log.store } : {}),
         lockboxes,
       }
     })()
