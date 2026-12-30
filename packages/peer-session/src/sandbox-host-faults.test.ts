@@ -18,7 +18,6 @@ import * as cas from 'chronolog:cas';
 import * as pages from 'chronolog:pages';
 import * as prolly from 'chronolog:prolly';
 import { openDb } from 'chronolog:sqlite';
-import { invoke } from 'chronolog:wasm';
 export default {
   reduce(state, tx, ctx) {
     const p = tx.payload;
@@ -35,7 +34,6 @@ export default {
       pages: () => pages.open(p.ref, { readOnly: true }).readText(),
       prolly: () => prolly.get(p.ref, 'k'),
       sqlite: () => openDb(p.ref).query('SELECT v FROM t'),
-      wasm: () => invoke(p.ref, 'f', []),
       query: () => ctx.query('other', {}),
       sql: () => openDb(null).query("SELECT chronolog_topic_query('sqlOther', '{}') AS r"),
     }[p.kind];
@@ -46,16 +44,6 @@ export default {
 const OTHER = 'export default { query(state) { return { other: true } } }'
 const DEP = 'export const dep = 1'
 const IMPORTER = (depHash: string) => `import { dep } from 'cas:sha256-${depHash}'; export default { reduce() { return { ok: true, state: dep } } }`
-
-/** (module (memory 1 1) (func (export "f") (result i32) i32.const 7)) */
-const WASM = Uint8Array.from([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
-  0x03, 0x02, 0x01, 0x00,
-  0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
-  0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
-  0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x07, 0x0b,
-])
 
 /** A store whose reads of the hashes in `failing` fail as a broken disk would. */
 function faultyStore(): { readonly cas: ContentAddressedStore; readonly failing: Set<string> } {
@@ -100,13 +88,11 @@ describe('sandbox host callbacks: a storage error is a host fault, whatever the 
   it('raises HostFaultError for a failed read under each builtin, then answers once the store heals', async () => {
     const { cas, failing, input, sandbox, roots, other, sqlOther } = await harness()
     const blob = await cas.put(utf8('hello'), [], 'private')
-    const wasm = await cas.put(WASM, [], 'private')
     const cases: readonly { readonly kind: string; readonly ref?: string; readonly fail: readonly string[] }[] = [
       { kind: 'cas', ref: blob, fail: [blob] },
       { kind: 'pages', ref: roots.pagesRoot!, fail: [...(await cas.reachable([parse(roots.pagesRoot!)]))] },
       { kind: 'prolly', ref: roots.prollyRoot!, fail: [...(await cas.reachable([parse(roots.prollyRoot!)]))] },
       { kind: 'sqlite', ref: roots.dbRoot!, fail: [...(await cas.reachable([parse(roots.dbRoot!)]))] },
-      { kind: 'wasm', ref: wasm, fail: [wasm] },
       // A nested query (`ctx.query`) and SQL's `chronolog_topic_query` load the other topic's module
       { kind: 'query', fail: [other] },
       { kind: 'sql', fail: [sqlOther] },

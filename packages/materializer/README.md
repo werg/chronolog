@@ -1,26 +1,16 @@
 # `@chronolog/materializer`
 
-Deterministic QuickJS-NG and pure-WASM sandboxes, derivation evaluation and pinned standard programs for page logs.
+Deterministic QuickJS-NG sandbox, WASI process derivations, and pinned standard programs for page logs.
 
 ## `QuickJsSandbox` (`quickjs-sandbox.ts`)
 
 - Deep-frozen inputs and `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (for example `ctx.can('writer')` or `ctx.can('scope:billing')`), `ctx.reject()`, `ctx.effectId(slot)`, `ctx.before(time)`, `ctx.deadline(time)`, `ctx.topicLastOpId()`, `ctx.authorLastOpId()`, `ctx.config`. `Date`, `Math.random` and `Intl` are removed.
 - Reducers and their nested queries are functions of the operation and explicit visible state. A topic's last write and an author's last write are the heads the fold keeps (`ReducerInvocationInput.foldHeads`); SQL answers the same values.
 - Two-argument scoped loader for `chronolog-pkg/v1` packages (`pkg:<hash>/<path>`, relative imports, package-scoped `dependencies`) with per-package `builtins` attenuation. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
-- Builtins: `chronolog:crypto` (`crypto@6`: `sha256`, `hmacSha256`, `verifyMLDSA65`, `verifyP256(pub, msg, sig, 'der' | 'compact')`, `canonicalJson`), `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`.
+- Builtins: `chronolog:crypto` (`crypto@6`: `sha256`, `hmacSha256`, `verifyMLDSA65`, `verifyP256(pub, msg, sig, 'der' | 'compact')`, `canonicalJson`), `chronolog:cas`, `chronolog:sqlite`.
 - **Fuel:** one `FuelMeter` per invocation, sized by the domain's fuel per fact, is shared by QuickJS interrupt ticks, nested `ctx.query()` calls, host bridges (charged per byte), WASM instructions, and SQLite (one unit per 1,000 VDBE opcodes and per 32 KiB of page I/O). Exhaustion ends the call as `vm:fuel_exhausted`.
 - **Stack:** a deterministic QuickJS stack budget (`QUICKJS_STACK_BYTES`, `QUICKJS_NESTED_STACK_BYTES`) ends deep recursion as `vm:stack_exhausted` at the same point on every engine.
 - **Watchdog:** deterministic calls use their pinned fuel and memory budgets. Explicitly allowlisted unmetered code also has a local wall-clock watchdog; a timeout suspends progress and never becomes a deterministic rejection. Local reads may use operational deadlines. Warm VM images preserve the same isolated-call semantics and exact fuel boundary as fresh contexts.
-
-## `WasmSandbox` (`wasm-sandbox.ts`)
-
-Runs standalone `runtime: 'wasm-pure'` reducers (`chronolog-wasm/v1` ABI) and `chronolog:wasm` `invoke` / `invokeJson` calls. Each module is rewritten once per CAS hash before compilation:
-
-- injected fuel metering at every function entry, loop header and branch join, plus dynamic charges for bulk memory ops;
-- a call-depth cap (`WASM_MAX_CALL_DEPTH = 1024`, `vm:stack_exhausted`);
-- exactly one memory at most, which must declare a maximum no larger than genesis `maxMemoryBytes` (`vm:limit`);
-- NaN canonicalization after every float op whose NaN payload is platform-dependent (one-shot programs: where the payload can be read, `wasm-tight.ts`);
-- admission of fixed-width 128-bit SIMD under `chronolog-wasm-rules/v3` ([WASM execution rules](../../docs/WASM_RULES.md)), with rejection of `relaxed_simd`, `v128` at exported function or host import ABI boundaries (`v128_boundary`), threads/atomics, shared or 64-bit memory, multi-memory, exceptions, tail calls, GC and start functions (`vm:module_rejected`). Imports are limited to `chronolog.{sha256, cas_put, cas_get}`.
 
 ## Fuel and the SQLite driver contract (`@chronolog/materializer/fuel`, `/sqlite-driver`)
 
@@ -31,21 +21,6 @@ Runs standalone `runtime: 'wasm-pure'` reducers (`chronolog-wasm/v1` ABI) and `c
 `evaluateDerivation()`, `verifyDerivationOutput()`, `createBytesStoreDerivationMemo()`, `createWasiCasRunner()`, `putWasiProcV3Derivation()`, salted private inputs (`derivationInputs`, `openSaltedDerivationInput`). Execution adapters register by profile and pinned function in `runners[profile][fn]`; a wildcard stays inside its profile. See [Derivations, claims, challenges and sanctions](../../docs/DERIVATIONS.md).
 
 `putWasiProcV3Derivation()` stores one run of a Wasm program (arguments, environment, standard input, drive, time and random seed) that `evaluateDerivation()` runs on the canonical engine with the output a log records for the same request. A run the program or its limits refused throws `DerivationRefusedError`. See [Deterministic WASI processes](../../docs/WASI_PROCESSES.md).
-
-## Finite computation prefixes (`continuation-chain.ts`)
-
-`ContinuationChain` uses the existing `DerivationTable` to extend an application-authorized
-checkpoint through a bounded number of independently executed steps. A definition pins the
-descriptor, interpreted revision, process incarnation, immutable input roots, logical work and
-clock. `advance()` returns a finite frontier even for an endless computation; `verifyCandidate()`
-checks every intermediate step before adopting a received tail atomically. Waiting and terminated
-states return immediately. `advanceContinuationRound()` gives already discovered runnable chains
-one step each under a bounded round-robin policy.
-
-The host must supply its existing seed-acceptance policy and the same public CAS used by the
-derivation table. These helpers create neither log operations nor effect authority. A descriptor
-must implement the continuation output ABI under a separately qualified execution profile; this
-API does not register native Linux. See [verified finite computation prefixes](../../docs/CONTINUATION_CHAINS.md).
 
 ## Standard modules (`@chronolog/materializer/std-modules`)
 

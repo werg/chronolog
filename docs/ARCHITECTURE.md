@@ -25,7 +25,7 @@ Authenticated sets, authority relation indexes, settlement deltas, and exported 
 
 ### Rights (`rust/core/rights`)
 
-One WebAssembly module says who may do what in a log and judges every change of it, from rows made of the authority registers ([authority model](AUTHORITY_MODEL.md) §5). `@chronolog/datalog` is apart from it: rules for [derived tables](DERIVED_TABLES.md).
+One WebAssembly module says who may do what in a log and judges every change of it, from rows made of the authority registers ([authority model](AUTHORITY_MODEL.md) §5).
 
 ### Finality
 
@@ -385,8 +385,6 @@ pnpm package:pack        # @chronolog/pack
 ## Documentation
 
 - [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, builders, signals and snapshot verification.
-- [The rule language](DATALOG_SPEC.md): what a program of `@chronolog/datalog` can say, which are refused, and how the engine keeps it up.
-- [Derived tables](DERIVED_TABLES.md): a design with a prototype, tables that a topic derives by rules for reducers to look things up in.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$builders`, `@chronolog/pack` and the registry log.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.
 - [Lifecycle of a write](authored-operation-set.md): authoring, the returned operation, ordering, reactive views and checkpoints on a page log.

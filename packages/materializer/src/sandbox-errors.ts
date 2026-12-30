@@ -214,3 +214,35 @@ export class WasmContinuationPagesMissingError extends MissingDependencyError {
 
 /** A checkpoint that no run made: the step is refused with `wasi:invalid_checkpoint`. */
 export class InvalidCheckpointError extends Error {}
+
+const WASM_STACK_EXHAUSTED_BRAND = Symbol.for('chronolog.WasmStackExhaustedError')
+const WASM_MEMORY_LIMIT_BRAND = Symbol.for('chronolog.wasm-memory-limit')
+
+/** A module declaring more memory than the invocation may use: `vm:limit`, on every engine. */
+export class WasmMemoryLimitError extends Error {
+  readonly code = 'WASM_MEMORY_LIMIT_EXCEEDED' as const
+  readonly [WASM_MEMORY_LIMIT_BRAND] = true
+  constructor() {
+    super('WASM_MEMORY_LIMIT_EXCEEDED')
+    this.name = 'WasmMemoryLimitError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (WASM_MEMORY_LIMIT_BRAND in value || Object.prototype.isPrototypeOf.call(WasmMemoryLimitError.prototype, value))
+  }
+}
+
+/**
+ * Thrown when a metered WASM call exceeds the deterministic call-depth budget (`WASM_MAX_CALL_DEPTH`).
+ * An invocation that hits it ends as `vm:stack_exhausted`.
+ */
+export class WasmStackExhaustedError extends Error {
+  readonly code = 'STACK_EXHAUSTED' as const
+  readonly [WASM_STACK_EXHAUSTED_BRAND] = true
+  constructor() {
+    super('WASM_STACK_EXHAUSTED')
+    this.name = 'WasmStackExhaustedError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (WASM_STACK_EXHAUSTED_BRAND in value || Object.prototype.isPrototypeOf.call(WasmStackExhaustedError.prototype, value))
+  }
+}

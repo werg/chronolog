@@ -434,11 +434,5 @@ seed-bound tail verification under the application's checkpoint policy, optional
 and the existing explicit adoption/effect protocol. These experiments narrow the execution uncertainty; they do not mark
 the full arbitrary-WASI or direct-Linux milestones complete.
 
-[Verified finite computation prefixes](CONTINUATION_CHAINS.md) now supply the generic bounded
-tail contract through the existing derivation table. The executable evidence uses an ordinary
-QuickJS descriptor. A native adapter must separately bind its exact canonical step allowance,
-actual accumulated work, logical clock, input cut, complete state and failure classifications;
-its soft polling allowance cannot be assumed to equal exact guest instruction consumption.
-
 The native and Linux experiments use the pinned upstream
 [Binaryen 123 Asyncify implementation](https://github.com/WebAssembly/binaryen/blob/version_123/src/passes/Asyncify.cpp).

@@ -10,7 +10,7 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { digestStr, driveTreeCommands, driveTreeFile, type DriveCommand, type DriveTree } from './wasi-proc-v3-vfs.js'
-import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
+import { HOST_CALL_FUEL, hostBytesFuel } from './fuel.js'
 import { clearSideBuilds, clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import {

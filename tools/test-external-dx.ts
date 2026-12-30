@@ -42,7 +42,7 @@ async function latestTarball(dir: string): Promise<string> {
   return withMtime[0]!.path
 }
 
-const standaloneSlugs = ['protocol', 'crypto', 'records', 'prolly', 'datalog', 'kernel', 'sqlite-cas', 'materializer', 'derivations'] as const
+const standaloneSlugs = ['protocol', 'crypto', 'records', 'prolly', 'kernel', 'sqlite-cas', 'materializer', 'derivations'] as const
 const standaloneTarballs = await Promise.all(standaloneSlugs.map(slug => latestTarball(join(values['standalone-dir'], slug))))
 const sessionTarball = await latestTarball(values['session-dir'])
 const packTarball = await latestTarball(values['pack-dir'])
@@ -66,7 +66,6 @@ try {
     import { generateMlKemKeyPair, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
     import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
     import { buildProllyTree } from '@chronolog/prolly'
-    import { parseProgram, analyzeProgram, evaluateProgram } from '@chronolog/datalog'
     import { SovereignFuelMeter, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
     import { createSqliteCasDriver } from 'chronolog-db'
     import { QuickJsSandbox, MissingDependencyError, FuelExhaustedError } from '@chronolog/materializer'
@@ -82,7 +81,7 @@ try {
     const fuelErr = new FuelExhaustedError()
     assert.equal(Symbol.for('chronolog.FuelExhaustedError') in fuelErr, true)
 
-    // Interop check across all 9 standalone packages
+    // Interop check across all 8 standalone packages
     const kp = await generateSigningKeyPair()
     const sig = await signMLDSA65(kp.privateKey, new TextEncoder().encode('combo'))
     assert.equal(await verifyMLDSA65(kp.publicKey, new TextEncoder().encode('combo'), sig), true)
@@ -97,19 +96,17 @@ try {
     assert.equal(new TextDecoder().decode(await readBlobDag(cas, blob.hash, 'public')), 'cas-ok')
 
     assert.equal(typeof buildProllyTree, 'function')
-    const prog = analyzeProgram(parseProgram('ok("yes").'))
-    assert.equal(evaluateProgram(prog).query('ok').length, 1)
 
     const meter = new SovereignFuelMeter({ budget: 500, schedule: DEFAULT_COST_SCHEDULE })
     assert.equal(meter.remaining, 500)
 
     const sqlite = await createSqliteCasDriver()
-    assert.ok(sqlite.builtinId.startsWith('sqlite-cas@'))
+    assert.ok(sqlite.builtinId.startsWith('cas:sha256-'))
     assert.equal(typeof QuickJsSandbox, 'function')
     assert.equal(typeof reconstructCleanForkDb, 'function')
   `
   execFileSync(process.execPath, ['--input-type=module', '-e', comboScript], { cwd: comboDir, stdio: 'inherit' })
-  process.stdout.write('COMBO_9_STANDALONE_PACKAGES_OK\n')
+  process.stdout.write('COMBO_8_STANDALONE_PACKAGES_OK\n')
 
   // -------------------------------------------------------------------------
   // 2. Umbrella + CLI + strict TypeScript ambient types for all 4 templates

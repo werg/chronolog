@@ -3,7 +3,8 @@ import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QuickJsSandbox } from './quickjs-sandbox.js'
-import { ReducerStuckError, UNMETERED_FUEL } from './wasm-sandbox.js'
+import { UNMETERED_FUEL } from './fuel.js'
+import { ReducerStuckError } from './sandbox-errors.js'
 
 const BUILTINS = { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID }
 const LOOP_SOURCE = `export default { reduce(state, tx) { if (tx.payload.forever) { for (;;) {} } let n = 0; for (let i = 0; i < tx.payload.n; i++) n += i; return { ok: true, state: n }; } };`

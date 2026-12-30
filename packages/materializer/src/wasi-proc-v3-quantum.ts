@@ -20,12 +20,11 @@ import { WatchedDrive, watchContents, type StoredWatchedDrive, type Watching } f
 import { exchangeContents, type ExchangeAnswer, type ListedExchange, type StoredExchanges } from './wasi-exchange.js'
 import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, positionErrno, randomBlocks, randomBytes, readDevice } from './wasi-devices.js'
 import { ICANON, ECHO, postOutput, rawTermios, Terminal, TOSTOP, type StoredTerminal } from './wasi-tty.js'
-import {
-  HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow,
-} from './wasm-sandbox.js'
+import { HOST_CALL_FUEL, hostBytesFuel } from './fuel.js'
+import { isHostStackOverflow } from './sandbox-errors.js'
 import { PAGE_MARK_BYTES, pageMark } from './page-marks.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, CanonicalError, compileWasm, compileWasmStreaming, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, joinBytes, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, CanonicalError, compileWasm, compileWasmStreaming, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, joinBytes, sha256Sync, takeOldest, utf8, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
@@ -1273,7 +1272,7 @@ export async function putEmittedWasmBuild(
   wasmBytes: Uint8Array,
   partition: CasPartition = 'public',
 ): Promise<string> {
-  const { hash: wasmBlobHash } = await putBlobDag(cas, wasmBytes, partition)
+  const { hash: wasmBlobHash } = await putBlobDag(asMade(cas), wasmBytes, partition)
   const manifest: StoredEmittedModule = {
     format: WASM_EMITTED_MODULE_FORMAT,
     preparedHash,
@@ -1284,7 +1283,7 @@ export async function putEmittedWasmBuild(
     moduleHash: bytesToHex(sha256Sync(wasmBytes)),
     wasmRef: casRef(wasmBlobHash),
   }
-  const ref = casRef(await cas.put(utf8(canonicalJson(manifest as unknown as JsonValue)), [wasmBlobHash], partition))
+  const ref = casRef(await asMade(cas).put(utf8(canonicalJson(manifest as unknown as JsonValue)), [wasmBlobHash], partition))
   return ref
 }
 
@@ -1331,7 +1330,9 @@ export async function readEmittedWasmBuild(
 }
 
 /** Modules emitted here that no run has kept yet, by program and variant: emitting often outlasts the run that asked. */
+const UNKEPT_EMITTED_MAX_BYTES = 128 * 1024 * 1024
 const unkeptEmitted = new Map<string, { readonly preparedHash: string; readonly variant: EmittedModuleVariant; readonly bytes: Uint8Array<ArrayBuffer> }>()
+let unkeptEmittedBytes = 0
 
 /**
  * The emitted modules a run takes and keeps (`EmittedModuleBuilds`): this device's own alone. No
@@ -1352,16 +1353,37 @@ export function createEmittedModuleBuilds(options: {
     },
     saw: preparedHash => { used.add(preparedHash) },
     made: (preparedHash, variant, bytes) => {
-      if (builds?.keep !== undefined) unkeptEmitted.set(emittedBuildKey(preparedHash, variant), { preparedHash, variant, bytes })
-    },
-    unkept: () => builds?.keep === undefined ? [] : [...new Set([...unkeptEmitted.values()].flatMap(made => used.has(made.preparedHash) ? [made.preparedHash] : []))],
-    keep: async () => {
-      for (const [key, { preparedHash, variant, bytes }] of unkeptEmitted) {
-        // Only into a run of the same program: its bytes go nowhere the program is not
-        if (builds?.keep === undefined || !used.has(preparedHash)) continue
-        await builds.keep(key, await putEmittedWasmBuild(options.cas, preparedHash, variant, bytes, options.partition))
+      if (builds?.keep === undefined || bytes.byteLength > UNKEPT_EMITTED_MAX_BYTES) return
+      const key = emittedBuildKey(preparedHash, variant)
+      const prev = unkeptEmitted.get(key)
+      if (prev !== undefined) {
+        unkeptEmittedBytes -= prev.bytes.byteLength
         unkeptEmitted.delete(key)
       }
+      while (unkeptEmitted.size > 0 && unkeptEmittedBytes + bytes.byteLength > UNKEPT_EMITTED_MAX_BYTES) {
+        const evicted = takeOldest(unkeptEmitted)
+        if (evicted === undefined) break
+        unkeptEmittedBytes -= evicted[1].bytes.byteLength
+      }
+      unkeptEmitted.set(key, { preparedHash, variant, bytes })
+      unkeptEmittedBytes += bytes.byteLength
+    },
+    unkept: () => builds?.keep === undefined ? [] : [...new Set([...unkeptEmitted.values()].flatMap(made => used.has(made.preparedHash) ? [made.preparedHash] : []))],
+    keep: async (keepOptions) => {
+      const kept: { readonly key: string; readonly ref: string }[] = []
+      for (const [key, { preparedHash, variant, bytes }] of [...unkeptEmitted]) {
+        // Only into a run of the same program: its bytes go nowhere the program is not
+        if (builds?.keep === undefined || !used.has(preparedHash)) continue
+        const ref = await putEmittedWasmBuild(options.cas, preparedHash, variant, bytes, options.partition)
+        if (keepOptions?.defer !== true) await builds.keep(key, ref)
+        kept.push({ key, ref })
+        const removed = unkeptEmitted.get(key)
+        if (removed !== undefined) {
+          unkeptEmittedBytes -= removed.bytes.byteLength
+          unkeptEmitted.delete(key)
+        }
+      }
+      return kept
     },
     ...(options.emit === undefined ? {} : { emit: options.emit }),
   }

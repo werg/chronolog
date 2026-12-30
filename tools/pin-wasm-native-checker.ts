@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { bytesToHex, compileWasm, sha256Sync } from '@chronolog/canonical'
 import { casRef, computeCasHash } from '@chronolog/records'
-import { instrumentWasmModule } from '../packages/materializer/src/wasm-sandbox.js'
+import { instrumentWasmModule } from '../packages/materializer/src/wasm-instrumentation.js'
 import { packedSource } from './lib/packed-wasm.ts'
 import { embeddedWasmNativeCheckerBefore, wasmNativeCheckerSources } from './lib/wasm-native-checker-inputs.js'
 

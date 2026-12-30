@@ -189,11 +189,6 @@ describe('IndexedDbBytesStore', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
   const bytes = (n: number) => Uint8Array.of(n)
-  const gate = () => {
-    let resolve!: () => void
-    const promise = new Promise<void>(ready => { resolve = ready })
-    return { resolve, promise }
-  }
 
   // Web Locks as browsers grant them: shared holders together, an exclusive holder alone, in request order
   const fakeLocks = () => {
@@ -280,38 +275,6 @@ describe('IndexedDbBytesStore', () => {
     } finally { await reader.close(); await writer.close() }
   })
 
-  it('initializes an empty store from just one of two concurrent restore streams', async () => {
-    const a = await IndexedDbBytesStore.open('restore'), b = await IndexedDbBytesStore.open('restore')
-    const stagedA = gate(), finishA = gate()
-    const stagedB = gate(), finishB = gate()
-    const restoreA = a.putStreamIfEmpty((async function* () {
-      yield { key: 'first', value: bytes(1) }
-      stagedA.resolve()
-      await finishA.promise
-      yield { key: 'last-a', value: bytes(2) }
-    })())
-    await stagedA.promise
-    const restoreB = b.putStreamIfEmpty((async function* () {
-      yield { key: 'first', value: bytes(3) }
-      stagedB.resolve()
-      await finishB.promise
-      yield { key: 'last-b', value: bytes(4) }
-    })())
-    try {
-      await stagedB.promise
-      finishA.resolve()
-      expect(await restoreA).toBe(true)
-      finishB.resolve()
-      expect(await restoreB).toBe(false)
-      expect(await b.entries()).toEqual([{ key: 'first', value: bytes(1) }, { key: 'last-a', value: bytes(2) }])
-    } finally {
-      finishA.resolve()
-      finishB.resolve()
-      await Promise.allSettled([restoreA, restoreB])
-      await a.close(); await b.close()
-    }
-  })
-
   it('atomically publishes bounded mixed mutations across connections and rolls back the entire batch', async () => {
     const a = await IndexedDbBytesStore.open('conditional'), b = await IndexedDbBytesStore.open('conditional')
     try {
@@ -372,7 +335,6 @@ describe('IndexedDbBytesStore', () => {
       await a.conditionalBatch(null, many)
       await a.put('zzz', bytes(2))
       expect(await b.get(body(250).key)).toEqual(body(250).value)
-      expect(await b.putAllIfEmpty([{ key: 'x', value: bytes(3) }])).toBe(false)
       const all = [{ key: 'aaa', value: bytes(1) }, ...many, { key: 'zzz', value: bytes(2) }]
       expect(await b.entries()).toEqual(all)
       const scanned = []
@@ -433,7 +395,6 @@ describe('IndexedDbBytesStore', () => {
       await b.deleteMany(many.map(entry => entry.key))
       expect(await a.keys()).toEqual([])
       expect(packsNow()).toBe(0)
-      expect(await a.putAllIfEmpty([{ key: 'x', value: bytes(3) }])).toBe(true)
     } finally { await a.close(); await b.close() }
   })
 
@@ -499,6 +460,27 @@ describe('IndexedDbBytesStore', () => {
       // With a condition there is a limit, as in every store
       const many = Array.from({ length: store.conditionalBatchLimit + 1 }, (_, i) => ({ key: `more/${i}`, value: null }))
       await expect(store.conditionalBatch({ key: 'old', expected: null }, many)).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
+    } finally { await store.close() }
+  })
+
+  it('serializes writes after in-flight concurrent getMany reads and serves cached getMany hits under Web Locks', async () => {
+    const locks = fakeLocks()
+    vi.stubGlobal('navigator', { locks })
+    const store = await IndexedDbBytesStore.open('rw-barrier-and-cache')
+    try {
+      const keys = ['a', 'b', 'c', 'd'].map(c => casKey(c))
+      await store.putMany(keys.map((key, i) => ({ key, value: bytes(i + 1) })))
+      // Concurrent getMany followed immediately by a repacking write must never race on #places/#synced
+      const r1 = store.getMany(keys.slice(0, 2))
+      const r2 = store.getMany(keys.slice(2, 4))
+      const w = store.putMany(keys.map((key, i) => ({ key, value: bytes(i + 10) })))
+      expect(await Promise.all([r1, r2])).toEqual([[bytes(1), bytes(2)], [bytes(3), bytes(4)]])
+      await w
+      // Cold getMany populates the 32 MiB cache under a shared lease; immediate repeat hits cache with 0 transactions
+      expect(await store.getMany(keys)).toEqual([bytes(10), bytes(11), bytes(12), bytes(13)])
+      const txSpy = vi.spyOn(FakeDatabase.prototype, 'transaction')
+      expect(await store.getMany(keys)).toEqual([bytes(10), bytes(11), bytes(12), bytes(13)])
+      expect(txSpy).not.toHaveBeenCalled()
     } finally { await store.close() }
   })
 

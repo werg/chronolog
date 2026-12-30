@@ -33,12 +33,6 @@ export interface BytesStoreWriteOptions {
   readonly durability?: 'strict' | 'relaxed'
 }
 
-export interface BytesStoreChange {
-  readonly seq: number
-  readonly key: string
-  readonly deleted: boolean
-}
-
 export interface BytesStore {
   /** The most mutations a `conditionalBatch` under a condition takes, where that is more than BYTES_STORE_CONDITIONAL_BATCH_LIMIT: each transaction is a wait of its own. */
   readonly conditionalBatchLimit?: number
@@ -83,10 +77,6 @@ export interface BytesStore {
    * without reading values: what a warm open scans before reading only the values it needs.
    */
   keys?(prefix?: string): Promise<readonly string[]>
-  /** Stage a stream and atomically publish only after it completes; false leaves an existing store untouched. */
-  putStreamIfEmpty?(entries: AsyncIterable<BytesStoreEntry>): Promise<boolean>
-  /** Atomically initialize an empty store; false leaves an existing store untouched. */
-  putAllIfEmpty?(entries: readonly BytesStoreEntry[]): Promise<boolean>
 }
 
 // Keep the ordered keys in small sorted blocks. Seeking a tail never enumerates
@@ -143,9 +133,6 @@ export class MemoryBytesStore implements BytesStore {
   readonly conditionalBatchLimit: number = 2048
   readonly #ordered = new OrderedKeys()
   readonly #values = new Map<string, Uint8Array>()
-  readonly #changelog: BytesStoreChange[] = []
-  #seq = 0
-  #changelogFloor = 0
   readonly #quotaBytes: number
   readonly #maxValueBytes: number
   #usedBytes = 0
@@ -158,11 +145,6 @@ export class MemoryBytesStore implements BytesStore {
   }
   #recordChange(key: string, deleted: boolean, existed: boolean): void {
     if (deleted || !existed) this.#ordered.update(key, deleted)
-    this.#changelog.push({ seq: ++this.#seq, key, deleted })
-    if (this.#changelog.length > 16_384) {
-      const removed = this.#changelog.splice(0, this.#changelog.length - 8_192)
-      if (removed.length > 0) this.#changelogFloor = removed[removed.length - 1]!.seq
-    }
   }
   async get(key: string): Promise<Uint8Array | null> {
     const value = this.#values.get(key)
@@ -241,55 +223,12 @@ export class MemoryBytesStore implements BytesStore {
       }
     }
   }
-  async putAllIfEmpty(entries: readonly BytesStoreEntry[]): Promise<boolean> {
-    const captured = entries.map(entry => ({ key: entry.key, value: entry.value }))
-    if (new Set(captured.map(entry => entry.key)).size !== captured.length) throw new Error('BYTES_STORE_DUPLICATE_KEY')
-    if (captured.some(entry => entry.value.byteLength > this.#maxValueBytes)) throw new Error('BYTES_STORE_VALUE_TOO_LARGE')
-    const bytes = captured.reduce((sum, entry) => sum + entry.value.byteLength, 0)
-    if (bytes > this.#quotaBytes) throw new Error('BYTES_STORE_QUOTA_EXCEEDED')
-    if (this.#values.size !== 0) return false
-    for (const entry of captured) {
-      this.#values.set(entry.key, entry.value)
-      this.#recordChange(entry.key, false, false)
-    }
-    this.#usedBytes = bytes
-    return true
-  }
   iterateEntries(): AsyncIterable<BytesStoreEntry> { return this.iteratePrefix('') }
   async keys(prefix = ''): Promise<readonly string[]> { return [...this.#ordered.range(prefix)] }
   async *iteratePrefix(prefix: string, options?: { readonly after?: string; readonly before?: string; readonly limit?: number }): AsyncIterable<BytesStoreEntry> {
     // Capture references synchronously. Stored values are replaced, never mutated.
     const snapshot = Array.from(this.#ordered.range(prefix, options), key => ({ key, value: this.#values.get(key)! }))
     for (const { key, value } of snapshot) yield { key, value: new Uint8Array(value) }
-  }
-  async latestChangeSeq(): Promise<number> { return this.#seq }
-  async readChangesSince(afterSeq: number): Promise<{ readonly latestSeq: number; readonly changes: readonly BytesStoreChange[]; readonly reset?: boolean }> {
-    if (afterSeq < this.#changelogFloor) {
-      return { latestSeq: this.#seq, changes: [], reset: true }
-    }
-    return {
-      latestSeq: this.#seq,
-      changes: this.#changelog.filter(c => c.seq > afterSeq),
-    }
-  }
-  async putStreamIfEmpty(entries: AsyncIterable<BytesStoreEntry>): Promise<boolean> {
-    if (this.#values.size !== 0) return false
-    const staged = new Map<string, Uint8Array>()
-    let bytes = 0
-    for await (const entry of entries) {
-      if (staged.has(entry.key)) throw new Error('BYTES_STORE_DUPLICATE_KEY')
-      if (!(entry.value instanceof Uint8Array) || entry.value.byteLength > this.#maxValueBytes) throw new Error('BYTES_STORE_VALUE_TOO_LARGE')
-      bytes += entry.value.length
-      if (bytes > this.#quotaBytes) throw new Error('BYTES_STORE_QUOTA_EXCEEDED')
-      staged.set(entry.key, entry.value)
-    }
-    if (this.#values.size !== 0) return false
-    for (const [key, value] of staged) {
-      this.#values.set(key, value)
-      this.#recordChange(key, false, false)
-    }
-    this.#usedBytes = bytes
-    return true
   }
   async entries(): Promise<readonly BytesStoreEntry[]> {
     return Array.from(this.#ordered.range(''), key => ({ key, value: new Uint8Array(this.#values.get(key)!) }))
@@ -305,7 +244,7 @@ export async function readBytesMany(store: BytesStore, keys: readonly string[]):
   return values
 }
 
-/** Coalesced atomic write when supported by the store, otherwise sequential durable puts in order. */
+/** Coalesced atomic write when supported by the store, chunked at `BYTES_STORE_BATCH_LIMIT`, otherwise sequential durable puts in order. */
 export async function writeBytesMany(
   store: BytesStore,
   entries: readonly BytesStoreEntry[],
@@ -313,7 +252,13 @@ export async function writeBytesMany(
 ): Promise<void> {
   if (entries.length === 0) return
   if (entries.length === 1) { await store.put(entries[0]!.key, entries[0]!.value, options); return }
-  if (store.putMany !== undefined) { await store.putMany(entries, options); return }
+  if (store.putMany !== undefined) {
+    if (entries.length <= BYTES_STORE_BATCH_LIMIT) { await store.putMany(entries, options); return }
+    for (let at = 0; at < entries.length; at += BYTES_STORE_BATCH_LIMIT) {
+      await store.putMany(entries.slice(at, at + BYTES_STORE_BATCH_LIMIT), options)
+    }
+    return
+  }
   for (const entry of entries) await store.put(entry.key, entry.value, options)
 }
 

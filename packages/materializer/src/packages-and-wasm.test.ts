@@ -1,6 +1,5 @@
-import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
+import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -13,107 +12,14 @@ import {
   createBytesStoreDerivationMemo,
   evaluateDerivation,
   QuickJsSandbox,
-  CRYPTO_BUILTIN_ID, WASM_BUILTIN_ID,
+  CRYPTO_BUILTIN_ID,
   verifyDerivationOutput,
 } from './index.js'
-
-/** Minimal hand-assembled valid WebAssembly module exporting `add(i32, i32) -> i32`. */
-const WASM_ADD_BYTES = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, // \0asm
-  0x01, 0x00, 0x00, 0x00, // version 1
-  // Type section (1): 1 type: (i32, i32) -> i32
-  0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
-  // Function section (3): 1 func of type 0
-  0x03, 0x02, 0x01, 0x00,
-  // Export section (7): export "add" -> func 0
-  0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
-  // Code section (10): local.get 0, local.get 1, i32.add, end
-  0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
-])
-
-/**
- * Valid standalone pure-WASM reducer (chronolog-wasm/v1 ABI):
- * Exports: memory (1 page, max 1), alloc(len)->i32, reduce(ptr,len)->i64 (packed outPtr<<32 | outLen),
- * returning `jsonResponse`, stored in linear memory at offset 16, or for `null` what it was given as its new state.
- */
-function buildPureWasmReducerBytes(jsonResponse: string | null): Uint8Array {
-  const INPUT = 1024, respBytes = utf8(jsonResponse ?? '{"ok":true,"state":')
-  const outPtr = jsonResponse === null ? INPUT - respBytes.byteLength : 16
-  const outLen = respBytes.byteLength
-  // Encode unsigned LEB128
-  const uleb = (n: number): number[] => {
-    const out: number[] = []
-    let v = n >>> 0
-    do {
-      let b = v & 0x7f
-      v >>>= 7
-      if (v !== 0) b |= 0x80
-      out.push(b)
-    } while (v !== 0)
-    return out
-  }
-  // Signed LEB128 for i64 constant
-  const sleb64 = (n: bigint): number[] => {
-    const out: number[] = []
-    let v = n
-    let more = true
-    while (more) {
-      let b = Number(v & 0x7fn)
-      v >>= 7n
-      if ((v === 0n && (b & 0x40) === 0) || (v === -1n && (b & 0x40) !== 0)) {
-        more = false
-      } else {
-        b |= 0x80
-      }
-      out.push(b)
-    }
-    return out
-  }
-  const sec = (id: number, body: number[]): number[] => [id, ...uleb(body.length), ...body]
-  const str = (s: string): number[] => {
-    const b = [...utf8(s)]
-    return [...uleb(b.length), ...b]
-  }
-
-  // Types: 0: (i32)->i32 [alloc], 1: (i32,i32)->i64 [reduce]
-  const typeSec = sec(1, [
-    0x02,
-    0x60, 0x01, 0x7f, 0x01, 0x7f,
-    0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e,
-  ])
-  const funcSec = sec(3, [0x02, 0x00, 0x01])
-  const memSec = sec(5, [0x01, 0x01, 0x01, 0x01]) // 1 page, declared max 1 page (required)
-  const expSec = sec(7, [
-    0x03,
-    ...str('memory'), 0x02, 0x00,
-    ...str('alloc'), 0x00, 0x00,
-    ...str('reduce'), 0x00, 0x01,
-  ])
-  const allocBody = [0x00, 0x41, ...uleb(INPUT), 0x0b]
-  // reduce: returns i64.const ((outPtr << 32) | outLen)
-  const packed = (BigInt(outPtr) << 32n) | BigInt(outLen)
-  const reduceBody = jsonResponse !== null ? [0x00, 0x42, ...sleb64(packed), 0x0b]
-    // '}' behind the input, which stands behind the data: all of it is the answer
-    : [0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x41, 0xfd, 0x00, 0x3a, 0x00, 0x00, 0x42, ...sleb64(packed + 1n), 0x20, 0x01, 0xad, 0x7c, 0x0b]
-  const codeSec = sec(10, [
-    0x02,
-    ...uleb(allocBody.length), ...allocBody,
-    ...uleb(reduceBody.length), ...reduceBody,
-  ])
-  // Data segment placing respBytes at offset 16
-  const dataSeg = [0x00, 0x41, ...uleb(outPtr), 0x0b, ...uleb(respBytes.length), ...respBytes]
-  const dataSec = sec(11, [0x01, ...dataSeg])
-
-  return new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...typeSec, ...funcSec, ...memSec, ...expSec, ...codeSec, ...dataSec,
-  ])
-}
 
 async function reduce(sandbox: QuickJsSandbox, cas: ContentAddressedStore, ref: string, payload: JsonValue,
   state: JsonValue = null, maxFuel = 500_000): Promise<JsonValue> {
   const result = await sandbox.invoke({
-    imports: { 'app/main': ref }, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:wasm': WASM_BUILTIN_ID },
+    imports: { 'app/main': ref }, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID },
     moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
     tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), operationId: 'run', authorTimestampMs: 1 },
     state, payload, topics: {}, cas, casPartition: 'public', readOnly: false,
@@ -125,7 +31,7 @@ async function reduce(sandbox: QuickJsSandbox, cas: ContentAddressedStore, ref: 
   return outcome.state
 }
 
-describe('Scoped chronolog-pkg/v1, capability attenuation, WASM and derivations', () => {
+describe('Scoped chronolog-pkg/v1, capability attenuation, and derivations', () => {
   it('resolves multi-file relative imports, isolates diamond dependencies, and enforces per-package capability attenuation', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 
@@ -220,69 +126,6 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, WASM and derivations'
     } finally { sandbox.dispose() }
   })
 
-  it('executes both chronolog:wasm libraries from JS and standalone pure-WASM topic reducers (cached once per hash)', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-
-    const addWasmHash = await cas.put(WASM_ADD_BYTES, [], 'public')
-    const hybridPkg = await putPackageDag(cas, {
-      name: 'hybrid-wasm',
-      runtime: 'hybrid',
-      files: {
-        'index.js': `
-          import { invoke } from 'chronolog:wasm';
-          export default {
-            reduce(state, tx) {
-              const next = invoke('${casRef(addWasmHash)}', 'add', [state || 0, tx.payload.delta]);
-              return { ok: true, state: next };
-            },
-          };
-        `,
-      },
-      builtins: ['chronolog:wasm'],
-    })
-
-    const pureWasmBytes = buildPureWasmReducerBytes('{"ok":true,"state":{"fromWasm":42}}')
-    const pureWasmPkg = await putPackageDag(cas, {
-      name: 'pure-wasm-topic',
-      runtime: 'wasm-pure',
-      files: { 'reducer.wasm': pureWasmBytes },
-      wasm: { entry: 'reducer.wasm', abi: 'chronolog-wasm/v1' },
-      builtins: [],
-    })
-
-    const sandbox = new QuickJsSandbox()
-    try {
-      const first = await reduce(sandbox, cas, hybridPkg.ref, { delta: 19 })
-      expect(await reduce(sandbox, cas, hybridPkg.ref, { delta: 23 }, first)).toBe(42)
-      expect(await reduce(sandbox, cas, pureWasmPkg.ref, {})).toEqual({ fromWasm: 42 })
-      expect(sandbox.wasmSandbox?.cachedModuleCount).toBe(2)
-    } finally { sandbox.dispose() }
-  })
-
-  it('shows a WASM program the topics its entry names, and reads no other', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
-    const echo = await putPackageDag(cas, {
-      name: 'echo', runtime: 'wasm-pure', files: { 'reducer.wasm': buildPureWasmReducerBytes(null) },
-      wasm: { entry: 'reducer.wasm', abi: 'chronolog-wasm/v1' }, builtins: [],
-    })
-    const read: string[] = [], topics = {}
-    for (const name of ['mine', 'other', 'secret']) Object.defineProperty(topics, name, { enumerable: true, get: () => { read.push(name); return { of: name } } })
-    const shown = async (named?: readonly string[]) => {
-      const result = await sandbox.invoke({
-        imports: { 'app/main': echo.ref }, builtins: {}, moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
-        tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), operationId: 'run', authorTimestampMs: 1 },
-        state: null, payload: {}, topics, ...(named === undefined ? {} : { named }), cas, casPartition: 'public', readOnly: false,
-        maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
-      })
-      return result.ok ? (result.value as { state: { topics: unknown } }).state.topics : result
-    }
-    try {
-      expect(await shown(['mine', 'other', 'gone'])).toEqual({ mine: { of: 'mine' }, other: { of: 'other' } })
-      expect(await shown()).toEqual({})
-      expect(read).toEqual(['mine', 'other'])
-    } finally { sandbox.dispose() }
-  })
-
   it('evaluates quickjs-inline derivations deterministically with memoization and verifies the output', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
@@ -338,77 +181,4 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, WASM and derivations'
       expect(await reduce(sandbox, cas, first.outputRef, { v: 21 })).toBe(42)
     } finally { sandbox.dispose() }
   })
-})
-
-describe('chronolog:wasm: a large module compiles asynchronously, never in the call', () => {
-  const wat = (text: string): Uint8Array => {
-    const module = binaryen.parseText(text)
-    try { return new Uint8Array(module.emitBinary()) } finally { module.dispose() }
-  }
-  // 70 KB of data on the second page: past the limit, and never under the input `alloc` hands out
-  const PADDING = `(data (i32.const 65536) "${'x'.repeat(70_000)}")`
-  const RESPONSE = '{"ok":true,"state":{"fromWasm":42}}'
-  const largeAdd = wat(`(module (memory 3 3) ${PADDING}
-  (func (export "add") (param i32 i32) (result i32) (i32.add (local.get 0) (local.get 1))))`)
-  const largeReducer = wat(`(module (memory (export "memory") 3 3) ${PADDING}
-  (data (i32.const 16) "${RESPONSE.replaceAll('"', '\\"')}")
-  (func (export "alloc") (param i32) (result i32) (i32.const 1024))
-  (func (export "reduce") (param i32 i32) (result i64) (i64.const ${(16n << 32n) | BigInt(RESPONSE.length)})))`)
-
-  it('a JS call into a large module and a large pure-WASM reducer each stop to compile it, then run; results and usage match the sync-only path', async () => {
-    expect(largeAdd.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
-    expect(largeReducer.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const addHash = await cas.put(largeAdd, [], 'public')
-    const hybrid = await putPackageDag(cas, {
-      name: 'large-wasm-call',
-      runtime: 'hybrid',
-      files: { 'index.js': `
-          import { invoke } from 'chronolog:wasm';
-          // The compile signal is the host's, never the program's: catching around the call changes nothing
-          export default { reduce(state, tx) {
-            try { return { ok: true, state: invoke('${casRef(addHash)}', 'add', [state || 0, tx.payload.delta]) }; } catch (e) { return { ok: true, state: 'caught' }; }
-          } };
-        ` },
-      builtins: ['chronolog:wasm'],
-    })
-    const pure = await putPackageDag(cas, {
-      name: 'large-wasm-reducer',
-      runtime: 'wasm-pure',
-      files: { 'reducer.wasm': largeReducer },
-      wasm: { entry: 'reducer.wasm', abi: 'chronolog-wasm/v1' },
-      builtins: [],
-    })
-    const run = async () => {
-      resetWasmCompileCounters()
-      resetPerfCounters()
-      const sandbox = new QuickJsSandbox()
-      const call = (ref: string) => sandbox.invoke({
-        imports: { 'app/main': ref }, builtins: { 'chronolog:wasm': WASM_BUILTIN_ID },
-        moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
-        tx: { opId: '0'.repeat(64), author: '1'.repeat(64), operationId: 'run', authorTimestampMs: 1 },
-        state: 19, payload: { delta: 23 }, topics: {}, cas, casPartition: 'public', readOnly: false,
-        maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000, reportUsage: true,
-        // A call that ends in an error is recorded as one, so the comparison reports it
-      }).catch((error: unknown) => ({ error: String(error) }))
-      try {
-        const results = [await call(hybrid.ref), await call(pure.ref)]
-        return { results, syncLarge: wasmCompileCounters.syncLarge, restarts: perfCounters()['vm.compile-restart'] ?? 0 }
-      } finally { sandbox.dispose() }
-    }
-    const prepared = await run()
-    expect(prepared.results[0]).toMatchObject({ ok: true, value: { state: 42 } })
-    expect(prepared.results[1]).toMatchObject({ ok: true, value: { state: { fromWasm: 42 } } })
-    expect(prepared.syncLarge).toBe(0)
-    // Once for the runtime itself, which comes with a sandbox's first call into WebAssembly, and once for each module
-    expect(prepared.restarts).toBe(3)
-    setSyncWasmCompiles(true)
-    let syncOnly: Awaited<ReturnType<typeof run>>
-    try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
-    expect(syncOnly.syncLarge).toBe(2)
-    expect(syncOnly.restarts).toBe(1)
-    // Tier-1: the same values and usage (fuel included) either way
-    expect(syncOnly.results).toEqual(prepared.results)
-  })
-
 })

@@ -88,11 +88,6 @@ declare module 'chronolog:derive' {
   export function derive<T = DeriveOutput>(request: DeriveRequest): T
 }
 
-declare module 'chronolog:wasm' {
-  export function invoke(wasmHashOrRef: string, exportName: string, args?: readonly unknown[]): unknown
-  export function invokeJson(wasmHashOrRef: string, exportName: string, input?: unknown): unknown
-}
-
 declare module 'chronolog:sqlite' {
   export interface SqliteDdlGrant {
     readonly createTable?: boolean

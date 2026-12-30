@@ -52,7 +52,6 @@ jobs:
             packages/crypto/package.json
             packages/records/package.json
             packages/prolly/package.json
-            packages/datalog/package.json
             packages/kernel/package.json
             packages/sqlite-cas/package.json
             packages/materializer/package.json
@@ -264,7 +263,6 @@ jobs:
       peer_session_integrity: ${{ steps.publish.outputs.peer_session_integrity }}
       pack_version: ${{ steps.publish.outputs.pack_version }}
       prolly_version: ${{ steps.publish.outputs.prolly_version }}
-      datalog_version: ${{ steps.publish.outputs.datalog_version }}
       db_version: ${{ steps.publish.outputs.db_version }}
     runs-on: ubuntu-24.04
     permissions:
@@ -331,9 +329,6 @@ jobs:
               "@chronolog/prolly")
                 echo "prolly_version=$version" >> "$GITHUB_OUTPUT"
                 ;;
-              "@chronolog/datalog")
-                echo "datalog_version=$version" >> "$GITHUB_OUTPUT"
-                ;;
               "chronolog-db")
                 echo "db_version=$version" >> "$GITHUB_OUTPUT"
                 ;;
@@ -348,7 +343,6 @@ jobs:
             'evidence/standalone/crypto/*.tgz' \
             'evidence/standalone/records/*.tgz' \
             'evidence/standalone/prolly/*.tgz' \
-            'evidence/standalone/datalog/*.tgz' \
             'evidence/standalone/kernel/*.tgz' \
             'evidence/standalone/sqlite-cas/*.tgz' \
             'evidence/standalone/materializer/*.tgz' \
@@ -371,7 +365,6 @@ jobs:
       EXPECTED_INTEGRITY: ${{ needs.publish-packages.outputs.peer_session_integrity }}
       PACK_VERSION: ${{ needs.publish-packages.outputs.pack_version }}
       PROLLY_VERSION: ${{ needs.publish-packages.outputs.prolly_version }}
-      DATALOG_VERSION: ${{ needs.publish-packages.outputs.datalog_version }}
       DB_VERSION: ${{ needs.publish-packages.outputs.db_version }}
     steps:
       - uses: actions/setup-node@v7
@@ -388,7 +381,6 @@ jobs:
             "@chronolog/peer-session@$PEER_SESSION_VERSION" \
             "@chronolog/pack@$PACK_VERSION" \
             "@chronolog/prolly@$PROLLY_VERSION" \
-            "@chronolog/datalog@$DATALOG_VERSION" \
             "chronolog-db@$DB_VERSION"; do
             until meta=$(npm view "$spec" dist --json --prefer-online --fetch-retries=0 --registry=https://registry.npmjs.org) &&
               tarball=$(jq -er .tarball <<<"$meta") &&
@@ -416,16 +408,13 @@ jobs:
           npm init -y
           npm install --registry=https://registry.npmjs.org \
             "@chronolog/prolly@$PROLLY_VERSION" \
-            "@chronolog/datalog@$DATALOG_VERSION" \
             "chronolog-db@$DB_VERSION"
           node --input-type=module -e '
             import assert from "node:assert/strict"
             import { buildProllyTree } from "@chronolog/prolly"
-            import { analyzeProgram, evaluateProgram, parseProgram } from "@chronolog/datalog"
             import { createSqliteCasDriver } from "chronolog-db"
             assert.equal(typeof buildProllyTree, "function")
-            assert.equal(evaluateProgram(analyzeProgram(parseProgram("ok(\"yes\")."))).query("ok").length, 1)
-            assert.ok((await createSqliteCasDriver()).builtinId.startsWith("sqlite-cas@"))
+            assert.ok((await createSqliteCasDriver()).builtinId.startsWith("cas:sha256-"))
           '
 
   # Runs after publication and registry verification, so a failure cannot block either; it fails
@@ -498,7 +487,6 @@ jobs:
             'artifacts/standalone/crypto/*.tgz' \
             'artifacts/standalone/records/*.tgz' \
             'artifacts/standalone/prolly/*.tgz' \
-            'artifacts/standalone/datalog/*.tgz' \
             'artifacts/standalone/kernel/*.tgz' \
             'artifacts/standalone/sqlite-cas/*.tgz' \
             'artifacts/standalone/materializer/*.tgz' \

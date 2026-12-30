@@ -1,7 +1,7 @@
 import { assertCanonicalCbor } from '@chronolog/canonical'
 import { parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
-import { type FuelMeter, hostBytesFuel } from './wasm-sandbox.js'
+import { type FuelMeter, hostBytesFuel } from './fuel.js'
 
 function proofBlobTree(bytes: Uint8Array, links: readonly string[], maxBytes: number) {
   if (links.length === 0) return null

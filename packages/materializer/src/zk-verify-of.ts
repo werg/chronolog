@@ -9,7 +9,7 @@
  * Numbers are little-endian. Only a batch can be of a hidden program here: the proof of one run of one takes `zk_verify`.
  */
 import { concatBytes, utf8 } from '@chronolog/canonical'
-import { FuelMeter } from './wasm-sandbox.js'
+import { FuelMeter } from './fuel.js'
 import { batchLists, besideOfProof, type ProcessProofVerifier, type ProvedRun, WASM_NATIVE_MAX_MODULE_BYTES, ZK_VERIFY_BUDGET } from './process-proof-verifier.js'
 
 const MAGIC = utf8('chronolog-zk-of/v1\0')

@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, NO_STEP, utf8 } from '@chronolog/canonical'
 import { USUAL_WAIT_MS } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { MemoryBytesStore } from '@chronolog/records'
 import {
   applyAuthorityEntry,
   AuthorityRegisters,
@@ -35,7 +35,6 @@ import { stepFacts, withPasskey } from './ordering-step.fixture.js'
 import { PROGRAM_INLINE_MAX_BYTES, programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { sequencerPolicy } from './settled-sequence.js'
-import { createInProcessSandbox } from '@chronolog/materializer'
 
 /**
  * What topics set, and the relations that change it (docs/SOVEREIGN_DOMAINS.md §1, §5,
@@ -582,67 +581,6 @@ describe('per-domain fact fuel', () => {
     await cold.syncWithHost()
     for (const s of [a, b, cold]) expect([outcomes(s), s.getEngine().getTopicState('heavy'), s.factFuel('heavy')]).toEqual([['fuel_exhausted', 'accepted', 'fuel_exhausted'], [2], 1_000_000])
   })
-
-  /**
-   * `(func (export "spin") (param $n i32) (result i32) (local $i i32)
-   *    loop local.get $i i32.const 1 i32.add local.tee $i local.get $n i32.lt_s br_if 0 end local.get $i)`
-   */
-  const SPIN_WASM = Uint8Array.from([
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
-    0x03, 0x02, 0x01, 0x00,
-    0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
-    0x07, 0x08, 0x01, 0x04, 0x73, 0x70, 0x69, 0x6e, 0x00, 0x00,
-    0x0a, 0x17, 0x01, 0x15, 0x01, 0x01, 0x7f, 0x03, 0x40, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00, 0x48, 0x0d, 0x00, 0x0b, 0x20, 0x01, 0x0b,
-  ])
-  const SPIN_SOURCE = `import { invoke } from 'chronolog:wasm';
-export default { reduce(state, tx) { return { ok: true, state: invoke(tx.payload.ref, 'spin', [tx.payload.n]) } } };`
-
-  /** A wasm call of `n` loop rounds folded on a writer (warm) and on a device replaying from an empty store (cold). */
-  const wasmFact = async (factFuel: number | undefined, n: number) => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const genesis = await createLog(host, {
-      creator: owner, creatorAccountId: 'owner', finality: 'none',
-      settings: { '/': { ...(factFuel !== undefined ? { limits: { fuel: factFuel } } : {}) } },
-    })
-    const device = async () => {
-      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
-      await session.bootFromHost()
-      return { session, cas }
-    }
-    const warm = await device()
-    const ref = `cas:sha256-${await warm.cas.put(SPIN_WASM, [], 'public')}`
-    const module = `cas:sha256-${await warm.cas.put(utf8(SPIN_SOURCE), [], 'public')}`
-    expect((await warm.session.bindTopic({ topic: 'spin', module, initialState: 0 })).ok).toBe(true)
-    const authored = await warm.session.authorCommand({ topic: 'spin', command: 'spin', input: { ref, n } })
-    await warm.session.syncWithHost()
-    const cold = await device()
-    await cold.session.syncWithHost()
-    const outcomes = (s: LogSession) => s.getEngine().listOutcomes().filter(o => o.topic === 'spin').map(o => ({ status: o.status, usage: o.usage, totalFuel: o.totalFuel }))
-    return { provisional: authored.provisionalOutcome, warm: outcomes(warm.session), cold: outcomes(cold.session), state: [warm.session.getEngine().getTopicState('spin'), cold.session.getEngine().getTopicState('spin')] }
-  }
-
-  it('charges a wasm call per WASM_INSTRUCTIONS_PER_FUEL, as the sandbox meters it: identical on a warm replica and a cold replay', async () => {
-    // ~2.11M metered instructions: 211 units of 10,000 (2.11M fuel at one per instruction, over the
-    // default budget), plus 6 JS ticks at weight 4
-    const atDefault = await wasmFact(undefined, 300_000)
-    const usage = { wasmOps: 211, jsTicks: 6, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 }
-    expect(atDefault.provisional).toMatchObject({ status: 'accepted', usage, totalFuel: 235 })
-    expect(atDefault.warm).toEqual([{ status: 'accepted', usage, totalFuel: 235 }])
-    expect(atDefault.cold).toEqual(atDefault.warm)
-    expect(atDefault.state).toEqual([300_000, 300_000])
-    const cost = 235
-    // A domain that declares just the call's cost admits it; one under it refuses it as fuel exhausted, alike on both
-    const declared = await wasmFact(cost, 300_000)
-    expect(declared.warm).toEqual([{ status: 'accepted', usage, totalFuel: cost }])
-    expect(declared.cold).toEqual(declared.warm)
-    const tight = await wasmFact(cost - 100, 300_000)
-    expect(tight.provisional?.status).toBe('fuel_exhausted')
-    expect(tight.warm).toEqual([{ status: 'fuel_exhausted', usage: expect.anything(), totalFuel: cost - 100 }])
-    expect(tight.cold).toEqual(tight.warm)
-    expect(tight.state).toEqual([0, 0])
-  }, 120_000)
 })
 
 it('encodes only the visible slice of a binary field, using identical tagged base64 on every platform', () => {

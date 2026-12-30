@@ -163,14 +163,7 @@ const allButRows = (base: string | null): string => canonicalJson({ format: WASM
 /** The bytes of the node of `note`. */
 export const replayBytes = ({ base, rows }: ReplayNote): Uint8Array => utf8(`${allButRows(base).slice(0, -2)}${rows}]}`)
 
-/** The bytes of a checkpoint's node; undefined where they are more than one may hold. */
-export function encodeReplayCheckpoint({ base, steps }: ReplayCheckpoint): Uint8Array | undefined {
-  let note: ReplayNote | undefined = replayNote(base)
-  for (const step of steps) if ((note = addReplayStep(note, step)) === undefined) return undefined
-  return replayBytes(note)
-}
-
-/** The checkpoint in a node: null if it is another kind of node, undefined if it is none that `encodeReplayCheckpoint` gives. */
+/** The checkpoint in a node: null if it is another kind of node, undefined if it is none that `replayBytes` gives. */
 export function readReplayCheckpoint(node: { readonly bytes: Uint8Array; readonly links: readonly string[] }): ReplayNote | null | undefined {
   let parsed: { readonly format?: unknown; readonly base?: unknown; readonly steps?: unknown }
   try { parsed = JSON.parse(decodeUtf8(node.bytes)) as typeof parsed } catch { return null }

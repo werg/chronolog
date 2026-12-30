@@ -24,7 +24,6 @@ export type ChronologBuiltinName =
   | 'chronolog:cas'
   | 'chronolog:blob'
   | 'chronolog:sqlite'
-  | 'chronolog:wasm'
   | 'chronolog:pages'
   | 'chronolog:prolly'
   | 'chronolog:derive'
@@ -34,15 +33,14 @@ const ALLOWED_BUILTINS = new Set<string>([
   'chronolog:cas',
   'chronolog:blob',
   'chronolog:sqlite',
-  'chronolog:wasm',
   'chronolog:pages',
   'chronolog:prolly',
   // Declaring it grants nothing: the invocation's `derive` host does (see quickjs-sandbox)
   'chronolog:derive',
 ])
 
-export type ChronologPackageRuntime = 'esm-quickjs' | 'wasm-pure' | 'hybrid' | 'wasi-proc-v3'
-export type ChronologWasmAbi = 'chronolog-wasm/v1' | 'wasi-proc-v3'
+export type ChronologPackageRuntime = 'esm-quickjs' | 'wasi-proc-v3'
+export type ChronologWasmAbi = 'wasi-proc-v3'
 
 /** Portable JSON metadata, with no dependency from records on the protocol package. */
 export type ChronologToolSchema = null | boolean | number | string
@@ -120,7 +118,7 @@ export interface ChronologPackageNode {
   readonly dependencies: Readonly<Record<string, string>>
   /** Capability allowlist for THIS package only */
   readonly builtins: readonly ChronologBuiltinName[]
-  /** Optional WASM module entry (required when runtime === 'wasm-pure') */
+  /** Optional WASM module entry (for `wasi-proc-v3` packages). */
   readonly wasm?: { readonly entry: string; readonly abi: ChronologWasmAbi }
   /** Optional executable tool metadata for `runtime === 'wasi-proc-v3'` `/pkg/<name>` packages. */
   readonly tool?: ChronologPackageToolMeta
@@ -911,7 +909,7 @@ function normalizeToolSchema(input: unknown): ChronologToolSchema {
 
 export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPackageNode {
   if (pkg.format !== 'chronolog-pkg/v1') throw new Error('PKG_FORMAT_INVALID')
-  if (pkg.runtime !== 'esm-quickjs' && pkg.runtime !== 'wasm-pure' && pkg.runtime !== 'hybrid' && pkg.runtime !== 'wasi-proc-v3') {
+  if (pkg.runtime !== 'esm-quickjs' && pkg.runtime !== 'wasi-proc-v3') {
     throw new Error(`PKG_RUNTIME_INVALID:${String(pkg.runtime)}`)
   }
   if (pkg.name !== undefined && (typeof pkg.name !== 'string' || pkg.name.length === 0 || pkg.name.length > 256)) {
@@ -934,7 +932,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
     if (!Object.hasOwn(files, normTarget)) throw new Error(`PKG_EXPORT_MISSING_FILE:${subpath}:${normTarget}`)
     exportsMap[subpath] = normTarget
   }
-  if (pkg.runtime !== 'wasm-pure' && pkg.runtime !== 'wasi-proc-v3' && Object.keys(exportsMap).length === 0) {
+  if (pkg.runtime !== 'wasi-proc-v3' && Object.keys(exportsMap).length === 0) {
     throw new Error('PKG_EXPORTS_EMPTY')
   }
 
@@ -957,10 +955,8 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
   if (pkg.wasm !== undefined) {
     const entry = normalizePosixPath(pkg.wasm.entry)
     if (!Object.hasOwn(files, entry)) throw new Error(`PKG_WASM_ENTRY_MISSING:${entry}`)
-    if (pkg.wasm.abi !== 'chronolog-wasm/v1' && pkg.wasm.abi !== 'wasi-proc-v3') throw new Error(`PKG_WASM_ABI_INVALID:${String(pkg.wasm.abi)}`)
+    if (pkg.wasm.abi !== 'wasi-proc-v3') throw new Error(`PKG_WASM_ABI_INVALID:${String(pkg.wasm.abi)}`)
     wasm = { entry, abi: pkg.wasm.abi }
-  } else if (pkg.runtime === 'wasm-pure') {
-    throw new Error('PKG_WASM_ENTRY_REQUIRED')
   }
 
   let tool: ChronologPackageToolMeta | undefined
@@ -1167,7 +1163,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array, links?: readonly stri
       const wasmMap = rawWasm as ReadonlyMap<CborMapKey, CborValue>
       const entry = wasmMap.get('entry')
       const abi = wasmMap.get('abi')
-      if (typeof entry !== 'string' || (abi !== 'chronolog-wasm/v1' && abi !== 'wasi-proc-v3')) return null
+      if (typeof entry !== 'string' || abi !== 'wasi-proc-v3') return null
       wasm = { entry, abi }
     }
     const rawTool = map.get('tool')
@@ -1262,9 +1258,9 @@ export async function putPackageDag(
     const stored = await putBlobDag(cas, bytes, partition)
     setOwn(fileRefs, path, casRef(stored.hash))
   }
-  const runtime = input.runtime ?? (input.wasm !== undefined && Object.keys(fileRefs).length === 1 ? 'wasm-pure' : 'esm-quickjs')
+  const runtime = input.runtime ?? 'esm-quickjs'
   const firstFile = Object.keys(fileRefs).sort()[0]
-  const exportsMap = input.exports ?? (runtime === 'wasm-pure' || runtime === 'wasi-proc-v3' ? {} : (firstFile === undefined ? {} : { '.': firstFile }))
+  const exportsMap = input.exports ?? (runtime === 'wasi-proc-v3' ? {} : (firstFile === undefined ? {} : { '.': firstFile }))
   const manifest = assertValidPackageNode({
     format: 'chronolog-pkg/v1',
     ...(input.name === undefined ? {} : { name: input.name }),

@@ -113,49 +113,23 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
   prolly: {
     name: '@chronolog/prolly',
     slug: 'chronolog-prolly',
-    description: 'History-independent, content-defined Prolly Merkle search trees with O(Δ) diffs and compact inclusion/absence proofs',
+    description: 'History-independent, content-defined Prolly Merkle search trees with O(Δ) diffs',
     repositoryDirectory: 'packages/prolly',
     workspacePackageJson: 'packages/prolly/package.json',
     readmePath: 'packages/prolly/README.md',
     entries: {
       index: 'packages/prolly/src/index.ts',
-      proof: 'packages/prolly/src/proof.ts',
       sync: 'packages/prolly/src/sync.ts',
     },
-    portableEntries: ['index', 'proof', 'sync'],
-    keywords: ['chronolog', 'prolly-tree', 'merkle-search-tree', 'proofs'],
+    portableEntries: ['index', 'sync'],
+    keywords: ['chronolog', 'prolly-tree', 'merkle-search-tree'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import * as prolly from '@chronolog/prolly'
-        import * as proof from '@chronolog/prolly/proof'
         import * as sync from '@chronolog/prolly/sync'
         assert.equal(typeof sync.mutateProllyTreeSync, 'function')
         assert.equal(typeof prolly.buildProllyTree, 'function')
-        assert.equal(typeof proof.verifyProllyProof, 'function')
-      `)
-    },
-  },
-
-  datalog: {
-    name: '@chronolog/datalog',
-    slug: 'chronolog-datalog',
-    description: 'A small Datalog whose results are kept up with what changes, for the rights of a Chronolog log',
-    repositoryDirectory: 'packages/datalog',
-    workspacePackageJson: 'packages/datalog/package.json',
-    readmePath: 'packages/datalog/README.md',
-    entries: {
-      index: 'packages/datalog/src/index.ts',
-    },
-    portableEntries: ['index'],
-    keywords: ['chronolog', 'datalog', 'authorization', 'incremental'],
-    async smokeTest(dir) {
-      runNode(dir, `
-        import assert from 'node:assert/strict'
-        import { parseProgram, analyzeProgram, evaluateProgram } from '@chronolog/datalog'
-        const prog = analyzeProgram(parseProgram('member("alice"). allow(X) :- member(X).'))
-        const out = evaluateProgram(prog)
-        assert.equal(out.query('allow').length, 1)
       `)
     },
   },
@@ -220,7 +194,7 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
         import { readFile } from 'node:fs/promises'
         import { createSqliteCasDriver } from 'chronolog-db'
         const driver = await createSqliteCasDriver()
-        assert.ok(driver.builtinId.startsWith('sqlite-cas@'))
+        assert.ok(driver.builtinId.startsWith('cas:sha256-'))
         // Fuel from the materializer's fuel subpath alone: no sandbox, compiler or standard programs
         const source = await readFile(new URL(import.meta.resolve('chronolog-db')), 'utf8')
         for (const heavy of ['QuickJsSandbox', 'compileWasmContinuation', 'STANDARD_MODULE_IMPORTS']) assert.ok(!source.includes(heavy), heavy)

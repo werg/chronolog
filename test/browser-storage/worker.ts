@@ -158,13 +158,6 @@ async function idbConformance(name: string): Promise<void> {
   check(prefixCount === 150, 'prefix scan returns all matching pages')
   await store.deleteMany(['page/000', 'page/001'])
   check(await store.get('page/000') === null && await store.get('page/001') === null, 'deleteMany removes keys')
-  const target = await IndexedDbBytesStore.open(name + '-stream-restore')
-  try {
-    await fails(target.putStreamIfEmpty((async function* () { yield { key: 'identity', value: Uint8Array.of(1) }; throw Error('restore-interrupted') })()), 'restore-interrupted')
-    check((await target.entries()).length === 0, 'interrupted IDB import publishes no identity')
-    check(await target.putStreamIfEmpty(store.iterateEntries()), 'IDB streamed atomic restore')
-    check(!await target.putStreamIfEmpty((async function* () { throw Error('must not consume input') })()), 'IDB restore refuses existing identity')
-  } finally { await target.close() }
   await store.close()
   await fails(store.put('after-close', Uint8Array.of(1)), 'INDEXEDDB_STORE_CLOSED')
   store = await IndexedDbBytesStore.open(name)

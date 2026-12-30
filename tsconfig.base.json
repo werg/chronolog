@@ -31,12 +31,6 @@
       "@chronolog/prolly/sync": [
         "./packages/prolly/src/sync.ts"
       ],
-      "@chronolog/prolly/proof": [
-        "./packages/prolly/src/proof.ts"
-      ],
-      "@chronolog/datalog": [
-        "./packages/datalog/src/index.ts"
-      ],
       "@chronolog/kernel": [
         "./packages/kernel/src/index.ts"
       ],
@@ -148,6 +142,9 @@
       "@chronolog/materializer/sqlite-driver": [
         "./packages/materializer/src/sqlite-driver.ts"
       ],
+      "@chronolog/materializer/sqlite-builtin": [
+        "./packages/materializer/src/sqlite-builtin.ts"
+      ],
       "chronolog-db": [
         "./packages/sqlite-cas/src/index.ts"
       ],
@@ -162,6 +159,9 @@
       ],
       "@chronolog/records/merkle-pages": [
         "./packages/records/src/merkle-pages.ts"
+      ],
+      "@chronolog/records/peer-limits": [
+        "./packages/records/src/peer-limits.ts"
       ],
       "@chronolog/transport-webrtc": [
         "./packages/transport-webrtc/src/index.ts"
@@ -240,9 +240,6 @@
       ],
       "@chronolog/peer-session/passkey": [
         "./packages/peer-session/src/passkey.ts"
-      ],
-      "@chronolog/peer-session/sandbox": [
-        "./packages/peer-session/src/sandbox.ts"
       ],
       "@chronolog/peer-session/short-number": [
         "./packages/peer-session/src/short-number.ts"

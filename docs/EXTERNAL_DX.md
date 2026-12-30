@@ -133,11 +133,10 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | `@chronolog/protocol` | Yes | Deterministic CBOR, ML-DSA-65 signing/verification, canonical JSON, claims, and effect identities. |
 | `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, and Shamir secret sharing (`./shamir`). |
 | `@chronolog/records` | Yes (`./native` is Node) | Merkle-DAG `ContentAddressedStore`, `MemoryBytesStore`, `NativeBytesStore` (`node:sqlite`), `IndexedDbBytesStore`, CAS maps/blobs/trees/packages, framed channels. |
-| `@chronolog/prolly` | Yes | History-independent Prolly Merkle search trees with O(Δ) diffs and compact inclusion/absence proofs (`./proof`). |
-| `@chronolog/datalog` | Yes | A [rule language](DATALOG_SPEC.md) for derived tables, and its incremental engine. |
+| `@chronolog/prolly` | Yes | History-independent Prolly Merkle search trees with O(Δ) diffs. |
 | `@chronolog/kernel` | Yes | The page-log domain fold (`DomainFoldEngine`), sovereign 3-layer fuel, compute pool, and content-intrinsic Negentropy reconciliation. |
 | `chronolog-db` | Yes | Deterministic Merkle-paged SQLite + FTS5 + `sqlite-vec` WebAssembly database over CAS. |
-| `@chronolog/materializer` | Yes | `QuickJsSandbox`, `WasmSandbox`, reducer hosts, `DerivationTable`, standard modules, and derivation evaluator for custom runtimes. Ships the Raft (`raft-rs`) and BFT (Malachite) step reactor as `./engine.wasm`, read and compiled only by `createWasiProtocolEngine` (`./protocol-wasi`). |
+| `@chronolog/materializer` | Yes | `QuickJsSandbox`, reducer hosts, `DerivationTable`, standard modules, and derivation evaluator for custom runtimes. Ships the Raft (`raft-rs`) and BFT (Malachite) step reactor as `./engine.wasm`, read and compiled only by `createWasiProtocolEngine` (`./protocol-wasi`). |
 | `@chronolog/derivations` | Yes | Verifiable derivation claims, challenges, sanctions, and clean-fork SQLite-CAS reconstruction. |
 
 ---

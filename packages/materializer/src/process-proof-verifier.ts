@@ -1,6 +1,8 @@
 import { bytesToHex, compileWasm, instantiateWasm, sha256Sync, unpackAhead } from '@chronolog/canonical'
-import { HostFaultError, PendingWasmCompileError } from './sandbox-errors.js'
-import { FuelMeter, FuelExhaustedError, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_INSTRUCTIONS_PER_FUEL, WASM_MAX_CALL_DEPTH, WasmStackExhaustedError } from './wasm-sandbox.js'
+import { WASM_INSTRUCTIONS_PER_FUEL } from '@chronolog/kernel'
+import { FuelExhaustedError, FuelMeter, hostBytesFuel } from './fuel.js'
+import { HostFaultError, PendingWasmCompileError, WasmStackExhaustedError } from './sandbox-errors.js'
+import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
 import { WASM_NATIVE_CHECKER_METERED_SHA256 } from './wasm-native-checker-artifact.js'
 
 /** A proof of a run, and what the run's program is known by: exactly one of the last three. */

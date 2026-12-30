@@ -2,7 +2,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@ch
 import { expect, it } from 'vitest'
 import { moduleRoots } from './module-roots.js'
 import { WASM_NATIVE_MAX_MODULE_BYTES } from './process-proof-verifier.js'
-import { FuelMeter } from './wasm-sandbox.js'
+import { FuelMeter } from './fuel.js'
 
 it('says of a module that is too large to be rooted here that no list has it', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

@@ -23,7 +23,7 @@ export function assertImageable(module: Uint8Array): void {
       while (!r.done) {
         const op = r.byte()
         // The instructions that change it in bulk are refused in here, as in every program Chronolog runs
-        skipImmediates(r, op, { native: false })
+        skipImmediates(r, op, {})
         if (op === 0x26) throw new Error('WASM_IMAGE:table_changes')
       }
     }

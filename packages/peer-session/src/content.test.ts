@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { decodeRecord, verifyRecord } from '@chronolog/authority'
+import { decodeRecord } from '@chronolog/authority'
 import { ApplicationContent, ContentBrokenError, CONTENT_CHUNK_BYTES, MAX_CONTENT_CHUNKS, assertContentManifest } from './content.js'
 import { contentFixture, deferred, payload } from './content-test-fixture.js'
 
@@ -55,7 +55,7 @@ describe('encrypted resumable content', () => {
     expect(await content.get(reference, { maxBytes: 5 })).toEqual(bytes)
   })
 
-  it('keeps source serving local-only, resumes interrupted pulls from persisted chunks, and signs retention only for complete verified objects', async () => {
+  it('keeps source serving local-only and resumes interrupted pulls from persisted chunks', async () => {
     const f = await contentFixture(); cleanup.push(f.close)
     const [a, b] = f.contents, bytes = payload(CONTENT_CHUNK_BYTES * 2 + 1), reference = await a!.put(bytes)
     let manifestCalls = 0; const chunks: number[] = [], source = a!.source()
@@ -66,32 +66,21 @@ describe('encrypted resumable content', () => {
     const iterator = b!.get(reference, { stream: true })[Symbol.asyncIterator]()
     expect((await iterator.next()).value).toEqual(bytes.subarray(0, CONTENT_CHUNK_BYTES))
     await iterator.return?.()
-    await expect(b!.source().retained!(reference)).rejects.toThrow('CONTENT_INCOMPLETE')
     const beforeLocalRead = chunks.slice()
     expect(await b!.get(reference, { localOnly: true })).toBeNull()
     expect(chunks).toEqual(beforeLocalRead)
     await b!.close()
     const reopened = f.reopen(1); cleanup.push(() => reopened.close())
     reopened.attachSource('fixture', { manifest: (ref, options) => source.manifest(ref, options), chunk: async (ref, index) => { chunks.push(index); return source.chunk(ref, index) } })
-    const receipt = await reopened.retain(reference)
-    await verifyRecord('content-retention', receipt, f.identities[1]!.publicKey)
-    expect(receipt.payload.storageId).toBe('storage-1')
+    expect(await reopened.get(reference, { maxBytes: bytes.length })).toEqual(bytes)
     expect(chunks).toEqual([0, 1, 2])
     expect(await reopened.get(reference, { maxBytes: bytes.length })).toEqual(bytes)
     expect(chunks).toEqual([0, 1, 2])
-    a!.attachSource('retained-peer', reopened.source())
-    const refreshed = await a!.retention(reference)
-    expect(refreshed).toHaveLength(1)
-    // ML-DSA-65 signs with fresh randomness. A refreshed attestation commits to
-    // the same identity and payload without promising byte-identical signatures.
-    expect(refreshed[0]).toMatchObject({ signer: receipt.signer, payload: receipt.payload })
-    await verifyRecord('content-retention', refreshed[0]!, f.identities[1]!.publicKey)
-    expect(await a!.retained(reference)).toEqual(refreshed)
     await reopened.discard(reference)
-    await expect(reopened.source().retained!(reference)).rejects.toThrow('CONTENT_MANIFEST_MISSING')
+    expect(await reopened.source().manifest(reference)).toBeNull()
   })
 
-  it('validates manifests, ciphertext hashes, signatures and reference/peer scopes before cache or retention acceptance', async () => {
+  it('validates manifests, ciphertext hashes, and reference scopes before cache acceptance', async () => {
     const f = await contentFixture(3); cleanup.push(f.close)
     const [a, b, c] = f.contents, reference = await a!.put(payload(9)), source = a!.source(), manifest = (await source.manifest(reference))!
     const detach = b!.attachSource('bad-manifest', { manifest: async () => ({ ...manifest, chunks: [] }), chunk: (ref, index, options) => source.chunk(ref, index, options) })
@@ -101,10 +90,6 @@ describe('encrypted resumable content', () => {
     await expect(b!.get(reference, { maxBytes: 9 })).rejects.toThrow('CONTENT_CHUNK_INVALID')
     // A read's ceiling holds before any source is asked: nothing is attached to this reader
     await expect(c!.get(reference, { maxBytes: 8 })).rejects.toThrow('CONTENT_READ_LIMIT_EXCEEDED')
-    const receipt = await a!.retain(reference)
-    await expect(c!.verifyRetention({ ...reference, bytes: 8 }, receipt)).rejects.toThrow('CONTENT_RETENTION_INVALID')
-    await expect(c!.verifyRetention(reference, receipt, f.identities[1]!.publicKey)).rejects.toThrow('CONTENT_RETENTION_INVALID')
-    await expect(c!.verifyRetention(reference, { ...receipt, signature: '00'.repeat(3309) })).rejects.toThrow('AUTHORITY_SIGNATURE_INVALID')
     expect(() => assertContentManifest({ ...manifest, chunks: new Array(MAX_CONTENT_CHUNKS + 1).fill(manifest.chunks[0]) })).toThrow('CONTENT_MANIFEST_INVALID')
     await expect(c!.get({ ...reference, applicationId: 'cd'.repeat(32) }, { maxBytes: 9 })).rejects.toThrow('CONTENT_SCOPE_INVALID')
   })
@@ -137,7 +122,6 @@ describe('encrypted resumable content', () => {
     await expect(content.resumeUpload(upload.id)).rejects.toThrow('CONTENT_STAGE_DISCARDED')
     const empty = await content.put(new Uint8Array())
     expect(await content.get(empty, { maxBytes: 0 })).toEqual(new Uint8Array())
-    expect((await content.retain(empty)).payload.reference).toEqual(empty)
     await content.discard(empty)
     expect(await content.source().manifest(empty)).toBeNull()
   })

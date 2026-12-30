@@ -34,7 +34,6 @@ import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '../../materializer/src/wasi-proc-v3.js'
 import { createSqliteCasDriver } from '../../sqlite-cas/src/driver.js'
-import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { wasiLogQueryWasm, wasiSpinWasm } from './wasi-spin-fixture.js'
 import type { BindRegister } from '../../peer-session/src/datalog-authority.js'
@@ -116,10 +115,6 @@ export default {
     try { return { ok: true, state: ways[tx.payload.way](ctx) }; } catch (e) { return { ok: true, state: { caught: String(e && e.message) } }; }
   },
 };`
-/** A pure WASM reducer: gets every topic with its input and answers the same whatever they hold. */
-const PURE_WASM = `(module (memory (export "memory") 2 2) (data (i32.const 16) "{\\"ok\\":true,\\"state\\":42}")
-  (func (export "alloc") (param i32) (result i32) (i32.const 1024))
-  (func (export "reduce") (param i32 i32) (result i64) (i64.const ${(16n << 32n) | 22n})))`
 /** Reads another topic, and catches what that throws when asked to. */
 const READER = `export default {
   reduce(state, tx, ctx) {
@@ -159,10 +154,6 @@ async function programSetup() {
     counter: bind('counter', await pkg('test/counter', COUNTER, [])),
     reader: bind('reader', await pkg('test/reader', READER, [])),
     asker: bind('asker', await pkg('test/asker', ASKER, ['chronolog:sqlite'])),
-    pureWasm: bind('pureWasm', (await putPackageDag(cas, {
-      name: 'test/pure', version: '1.0.0', runtime: 'wasm-pure', files: { 'main.wasm': wat(PURE_WASM) },
-      wasm: { entry: 'main.wasm', abi: 'chronolog-wasm/v1' }, builtins: [],
-    }, 'public')).ref),
     deriver: bind('calc', await pkg('test/calc', DERIVER, ['chronolog:derive']), { derive: { descriptors: [descriptor] } }),
     gate: bind('gate', await pkg('test/gate', GATE, [])),
   }
@@ -242,8 +233,6 @@ const CASES: Readonly<Record<string, FoldCase>> = {
     ...[false, true].map(careful => [`${way}: a topic that cannot be loaded${careful ? ', caught' : ''}`,
       { binding: (s: Setup) => s.asker, payload: { way, careful }, paged: () => ({ files: unreadable() }) }] as const),
   ])),
-  'WASM: a topic not loaded yet': { binding: s => s.pureWasm, payload: {}, expects: ['files'], paged: () => ({ files: paged(FILES) }) },
-  'WASM: a topic that cannot be loaded': { binding: s => s.pureWasm, payload: {}, expects: ['files'], paged: () => ({ files: unreadable() }) },
   'refused: a derivation this device cannot run': {
     binding: s => s.deriver, payload: { a: 1 }, topics: { kv: { b: 1 } },
     derive: () => ({
@@ -360,7 +349,6 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     expect(results['plain write']).toMatchObject({ outcome: { state: { n: 7 } } })
     expect(results['derive-enabled binding']).toMatchObject({ outcome: { state: { out: { sum: 42 }, k: 1 } } })
     expect(results['a topic not loaded yet']).toMatchObject({ outcome: { state: { entry: FILES['/etc/motd'] } } })
-    expect(results['WASM: a topic not loaded yet']).toMatchObject({ outcome: { state: 42 } })
     expect(results['query: a topic not loaded yet']).toMatchObject({ outcome: { state: FILES } })
     for (const way of ['sqlTopic', 'sqlQuery', 'sqlTable']) expect(results[`${way}: a topic not loaded yet`], way).toMatchObject({ outcome: { state: JSON.stringify(FILES) } })
     for (const name of Object.keys(CASES).filter(n => n.includes('cannot be loaded'))) {

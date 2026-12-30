@@ -32,15 +32,6 @@ it('accounts incremental writes, replacements and failures under exclusive owner
   } finally { await store.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
-it('rolls back interrupted streamed restores', async () => {
-  const target = await NativeBytesStore.open(':memory:')
-  try {
-    await expect(target.putStreamIfEmpty((async function* () { yield { key: 'identity', value: Uint8Array.of(1) }; throw Error('input interrupted') })())).rejects.toThrow('input interrupted')
-    expect(await target.entries()).toEqual([])
-    expect(await target.putStreamIfEmpty((async function* () { yield { key: 'identity', value: Uint8Array.of(2) } })())).toBe(true)
-  } finally { await target.close() }
-})
-
 it('releases the durable SQLite fence when its owning process is killed', async () => {
   const directory = ownedTempDir('chronolog-worker-crash-'), path = join(directory, 'peer.sqlite')
   const moduleUrl = new URL('./native.ts', import.meta.url).href

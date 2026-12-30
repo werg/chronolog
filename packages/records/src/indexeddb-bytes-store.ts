@@ -9,7 +9,6 @@ import {
 } from './record-envelope.js'
 
 const TABLE = 'values'
-const STAGING = 'checkpoint-staging'
 const META = 'changelog-meta'
 /**
  * Content bodies that are written many at a time lie joined in `PACKS`, a few under each number, with one record in
@@ -96,11 +95,6 @@ const generationOf = (value: unknown): number => typeof value === 'number' ? val
 const isBody = (key: string): boolean => CAS_BODY_KEY.test(key)
 const samePlace = (a: Place | undefined, b: Place | undefined): boolean => a?.pack === b?.pack && a?.from === b?.from && a?.to === b?.to
 
-function bumpCasGen(tx: IDBTransaction): void {
-  const meta = tx.objectStore(META), read = meta.get(GENERATION_KEY)
-  read.onsuccess = () => { meta.put(generationOf(read.result) + 1, GENERATION_KEY) }
-}
-
 export interface IndexedDbBytesStoreOpenOptions {
   /** Fail with APPLICATION_DATA_STORAGE_MISSING instead of creating a fresh database. */
   readonly create?: boolean
@@ -168,7 +162,7 @@ export class IndexedDbBytesStore implements BytesStore {
           request.transaction?.abort()
           return
         }
-        for (const name of [TABLE, STAGING, META, PACKS, PACK_INDEX]) {
+        for (const name of [TABLE, META, PACKS, PACK_INDEX]) {
           if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name, name === PACKS ? { autoIncrement: true } : undefined)
         }
       }
@@ -222,10 +216,10 @@ export class IndexedDbBytesStore implements BytesStore {
         const numbers = index.getAllKeys(range), entries = index.getAll(range)
         entries.onsuccess = () => {
           // In one go: nothing else looks between forgetting and learning
-          if (again) { this.#places.clear(); this.#indexed = 0; this.#removals = count }
+          if (again && count > this.#removals) { this.#places.clear(); this.#indexed = 0; this.#removals = count }
           const found = entries.result as PackEntry[]
           for (let i = 0; i < found.length; i++) this.#learn(numbers.result[i] as number, found[i]!)
-          this.#synced = generation
+          if (generation > this.#synced) this.#synced = generation
           then(generation, true)
         }
       }
@@ -306,6 +300,7 @@ export class IndexedDbBytesStore implements BytesStore {
       const { casGen, values } = await this.#readKeys(hit ? [] : [key], true)
       if (casGen !== this.#cacheGen) this.#clearCache()
       this.#cacheGen = casGen
+      this.#leaseValidated = true
       if (!hit) return this.#keepRead(key, values[0]!)
     }
     const cached = this.#cache.get(key)
@@ -348,34 +343,102 @@ export class IndexedDbBytesStore implements BytesStore {
     })
   }
 
+  #leaseOpening: Promise<(() => void) | undefined> | undefined
+  /** Whether `#cacheGen` was already validated under the current shared lease. */
+  #leaseValidated = false
+  #leaseUsers = 0
+  #leaseTimer: ReturnType<typeof setTimeout> | undefined
+
+  #armLeaseRelease(stop: () => void): void {
+    if (this.#releaseLease !== stop || this.#leaseUsers > 0) return
+    clearTimeout(this.#leaseTimer)
+    this.#leaseTimer = setTimeout(stop, 0)
+  }
+
+  #acquireLease(): (() => void) | Promise<(() => void) | undefined> | undefined {
+    if (this.#releaseLease !== undefined) return this.#releaseLease
+    const locks = this.#locks
+    if (!locks) return undefined
+    if (this.#leaseOpening !== undefined) return this.#leaseOpening
+    const box: { p?: Promise<(() => void) | undefined> } = {}
+    const opening = new Promise<(() => void) | undefined>((resolve, reject) => {
+      void locks.request(this.#lockName, { mode: 'shared' }, async () => {
+        let release!: () => void
+        const held = new Promise<void>(r => { release = r })
+        const stop = (): void => {
+          if (this.#releaseLease === stop) {
+            clearTimeout(this.#leaseTimer)
+            this.#leaseTimer = undefined
+            this.#releaseLease = undefined
+            this.#leaseValidated = false
+          }
+          release()
+        }
+        this.#releaseLease = stop
+        this.#leaseValidated = false
+        if (this.#leaseOpening === box.p) this.#leaseOpening = undefined
+        resolve(stop)
+        await held
+        clearTimeout(this.#leaseTimer)
+      }).catch(error => {
+        if (this.#leaseOpening === box.p) this.#leaseOpening = undefined
+        reject(error)
+      })
+    })
+    box.p = opening
+    if (this.#releaseLease !== undefined) return this.#releaseLease
+    this.#leaseOpening = opening
+    return opening
+  }
+
   getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> {
     const captured = [...keys]
     if (captured.length > 128) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
     for (const key of captured) assertRecordKey(key)
     if (captured.length === 0) return Promise.resolve([])
     return this.#beside(async () => {
-      const hasCacheable = this.#readCacheBytes > 0 && captured.some(k => this.#cacheable(k)), lease = this.#releaseLease
+      const hasCacheable = this.#readCacheBytes > 0 && captured.some(k => this.#cacheable(k))
+      const maybeLease = hasCacheable && this.#locks ? this.#acquireLease() : undefined
+      const lease = typeof maybeLease === 'function' || maybeLease === undefined ? maybeLease : await maybeLease
       if (hasCacheable && lease !== undefined) {
-        const missingIndices: number[] = []
-        const out: (Uint8Array | null)[] = Array.from({ length: captured.length }, () => null)
-        for (let i = 0; i < captured.length; i++) {
-          const key = captured[i]!
-          const cached = this.#cacheable(key) ? this.#cache.get(key) : undefined
-          if (cached !== undefined) {
-            this.#cache.delete(key)
-            this.#cache.set(key, cached)
-            out[i] = new Uint8Array(cached)
-          } else {
-            missingIndices.push(i)
+        this.#leaseUsers++
+        clearTimeout(this.#leaseTimer)
+        this.#leaseTimer = undefined
+        try {
+          if (this.#leaseValidated) {
+            const missingIndices: number[] = []
+            const out: (Uint8Array | null)[] = Array.from({ length: captured.length }, () => null)
+            for (let i = 0; i < captured.length; i++) {
+              const key = captured[i]!
+              const cached = this.#cacheable(key) ? this.#cache.get(key) : undefined
+              if (cached !== undefined) {
+                this.#cache.delete(key)
+                this.#cache.set(key, cached)
+                out[i] = new Uint8Array(cached)
+              } else {
+                missingIndices.push(i)
+              }
+            }
+            if (missingIndices.length === 0) return out
+            const { values } = await this.#readKeys(missingIndices.map(i => captured[i]!))
+            for (let j = 0; j < missingIndices.length; j++) {
+              const idx = missingIndices[j]!
+              out[idx] = this.#keepRead(captured[idx]!, values[j]!, lease)
+            }
+            return out
           }
+          // First read under a fresh lease: read keys + casGen in one transaction, validate cache, and keep hits.
+          const { casGen, values } = await this.#readKeys(captured, true)
+          if (lease === this.#releaseLease) {
+            if (casGen !== this.#cacheGen) this.#clearCache()
+            this.#cacheGen = casGen
+            this.#leaseValidated = true
+          }
+          return values.map((v, i) => this.#keepRead(captured[i]!, v, lease))
+        } finally {
+          this.#leaseUsers--
+          this.#armLeaseRelease(lease)
         }
-        if (missingIndices.length === 0) return out
-        const { values } = await this.#readKeys(missingIndices.map(i => captured[i]!))
-        for (let j = 0; j < missingIndices.length; j++) {
-          const idx = missingIndices[j]!
-          out[idx] = this.#keepRead(captured[idx]!, values[j]!, lease)
-        }
-        return out
       }
       return (await this.#readKeys(captured)).values
     })
@@ -419,6 +482,7 @@ export class IndexedDbBytesStore implements BytesStore {
           else table.put(raw, key)
         }
         for (const { entry, data } of prepared.packs) {
+          for (const key of entry.keys) table.delete(key)
           const request = tx.objectStore(PACKS).put(data)
           request.onsuccess = () => {
             added.push({ pack: request.result as number, entry })
@@ -498,33 +562,6 @@ export class IndexedDbBytesStore implements BytesStore {
     return this.#enqueue(async () => {
       for (let i = 0; i < unique.length; i += 128) await this.#write(prepare(unique.slice(i, i + 128).map(key => ({ key, value: null }))), durability)
     })
-  }
-
-  async putAllIfEmpty(entries: readonly { readonly key: string; readonly value: Uint8Array }[]): Promise<boolean> {
-    const encoded: { key: string; value: Uint8Array }[] = []
-    const seen = new Set<string>()
-    for (const entry of entries) {
-      assertRecordKey(entry.key)
-      if (entry.value.length > MAX_RECORD_VALUE_BYTES) throw new Error('BYTES_STORE_VALUE_LIMIT')
-      if (seen.has(entry.key)) throw new Error('BYTES_STORE_DUPLICATE_KEY')
-      seen.add(entry.key)
-      encoded.push({ key: entry.key, value: encodeRecordValueSync(entry.key, entry.value) })
-    }
-    const touchesCas = encoded.some(entry => CAS_BODY_KEY.test(entry.key))
-    return this.#enqueue(() => this.#writeTx(EVERY, 'strict', tx => {
-      const table = tx.objectStore(TABLE)
-      let initialized = false
-      const packed = tx.objectStore(PACK_INDEX).count(), count = table.count()
-      count.onsuccess = () => {
-        if (count.result !== 0 || packed.result !== 0) return
-        for (const entry of encoded) {
-          table.add(entry.value, entry.key)
-        }
-        if (touchesCas) bumpCasGen(tx)
-        initialized = true
-      }
-      return () => initialized
-    }))
   }
 
   /** Sorted keys starting with `prefix` (`getAllKeys` over the key range: values are never read). */
@@ -632,57 +669,6 @@ export class IndexedDbBytesStore implements BytesStore {
     return entries.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
   }
 
-  putStreamIfEmpty(entries: AsyncIterable<BytesStoreEntry>): Promise<boolean> {
-    return this.#enqueue(async () => {
-      const empty = await this.#readTx(EVERY, tx => {
-        const packed = tx.objectStore(PACK_INDEX).count(), count = tx.objectStore(TABLE).count()
-        return () => count.result === 0 && packed.result === 0
-      })
-      if (!empty) return false
-      // Multiple handles can stream restores to the same database. Only the final
-      // transaction checks and initializes the live store; staging is per restore.
-      const restoreId = crypto.randomUUID()
-      const prefix = restoreId + ':'
-      const range = IDBKeyRange.bound(prefix, restoreId + ';', false, true)
-      const clear = () => this.#writeTx([STAGING], 'relaxed', tx => { tx.objectStore(STAGING).delete(range); return () => undefined })
-      let committed = false
-      try {
-        for await (const entry of entries) {
-          assertRecordKey(entry.key)
-          const raw = encodeRecordValueSync(entry.key, entry.value)
-          await this.#writeTx([STAGING], 'relaxed', tx => { tx.objectStore(STAGING).add(raw, prefix + entry.key); return () => undefined })
-        }
-        committed = await this.#writeTx([TABLE, STAGING, META, PACK_INDEX], 'strict', tx => {
-          const table = tx.objectStore(TABLE), staging = tx.objectStore(STAGING)
-          let initialized = false
-          const packed = tx.objectStore(PACK_INDEX).count(), count = table.count()
-          count.onsuccess = () => {
-            if (count.result !== 0 || packed.result !== 0) return
-            initialized = true
-            let touchedCas = false
-            const cursor = staging.openCursor(range)
-            cursor.onsuccess = () => {
-              const entry = cursor.result
-              if (entry === null) {
-                staging.delete(range)
-                if (touchedCas) bumpCasGen(tx)
-                return
-              }
-              const key = (entry.key as string).slice(prefix.length)
-              if (CAS_BODY_KEY.test(key)) touchedCas = true
-              table.add(entry.value, key)
-              entry.continue()
-            }
-          }
-          return () => initialized
-        })
-        return committed
-      } finally {
-        if (!committed) await clear().catch(() => undefined)
-      }
-    })
-  }
-
   close(): Promise<void> {
     if (this.#closing !== undefined) return this.#closing
     this.#closed = true
@@ -697,7 +683,13 @@ export class IndexedDbBytesStore implements BytesStore {
   }
 
   #enqueue<T>(work: () => Promise<T>): Promise<T> {
-    const task = this.#afterPending(work)
+    // Capture only reads that were already started before this task was enqueued;
+    // reads enqueued after this task wait on `this.#pending` instead.
+    const priorReads = this.#reading.size > 0 ? [...this.#reading] : null
+    const task = this.#afterPending(priorReads === null ? work : async () => {
+      await Promise.allSettled(priorReads)
+      return work()
+    })
     this.#pending = task.then(() => undefined, () => undefined)
     return task
   }

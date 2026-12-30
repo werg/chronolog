@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { BYTES_STORE_BATCH_LIMIT, MemoryBytesStore, readBytesMany } from './bytes-store.js'
+import { BYTES_STORE_BATCH_LIMIT, MemoryBytesStore, readBytesMany, writeBytesMany } from './bytes-store.js'
 import { NativeBytesStore } from './native.js'
 
 type Store = MemoryBytesStore | NativeBytesStore
@@ -18,13 +18,11 @@ describe.each(['memory', 'native'] as const)('%s conditional batches', kind => {
       ], { durability: 'strict' })).toBe(true)
       const before = await store.entries()
       expect(before).toEqual([{ key: 'new', value: Uint8Array.of(2, 3) }, { key: 'revision', value: Uint8Array.of(1) }])
-      const seq = store instanceof MemoryBytesStore ? await store.latestChangeSeq() : null
       expect(await store.conditionalBatch({ key: 'revision', expected: null }, [
         { key: 'revision', value: Uint8Array.of(2) }, { key: 'new', value: null }, { key: 'wrong', value: Uint8Array.of(9) },
       ])).toBe(false)
       expect(await store.entries()).toEqual(before)
-      if (store instanceof MemoryBytesStore) expect(await store.latestChangeSeq()).toBe(seq)
-      else expect(store.usageBytes()).toBe(3)
+      if (!(store instanceof MemoryBytesStore)) expect(store.usageBytes()).toBe(3)
       expect(await store.conditionalBatch({ key: 'revision', expected: Uint8Array.of(1) }, [])).toBe(true)
       expect(await store.entries()).toEqual(before)
     })
@@ -123,4 +121,24 @@ it('answers whoever iterates a prefix in the middle of it', async () => {
     for await (const { key } of store.iteratePrefix('k/')) await store.put(`seen/${key}`, (await store.get(key))!)
     expect(await store.keys('seen/')).toEqual(['seen/k/1', 'seen/k/2', 'seen/k/3'])
   } finally { await store.close() }
+})
+
+it('chunks writeBytesMany past BYTES_STORE_BATCH_LIMIT and scans bounded prefixes cleanly on NativeBytesStore', async () => {
+  const store = await NativeBytesStore.open(':memory:', { quotaBytes: 1024 * 1024 })
+  try {
+    const rows = Array.from({ length: BYTES_STORE_BATCH_LIMIT + 75 }, (_, i) => ({
+      key: `batch/${String(i).padStart(4, '0')}`,
+      value: Uint8Array.of(i % 251),
+    }))
+    await writeBytesMany(store, rows)
+    expect(await store.keys('batch/')).toEqual(rows.map(r => r.key))
+    // Prefix bounds stop before unrelated trailing keys
+    await store.put('z/after', Uint8Array.of(99))
+    const seen: string[] = []
+    for await (const entry of store.iteratePrefix('batch/')) seen.push(entry.key)
+    expect(seen).toEqual(rows.map(r => r.key))
+    expect(await store.get('z/after')).toEqual(Uint8Array.of(99))
+  } finally {
+    await store.close()
+  }
 })

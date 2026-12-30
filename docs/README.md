@@ -47,7 +47,6 @@
 - [HTTP in the process tree](PROC_HTTP.md): how programs reach the world outside through the device of the account that runs them (`/dev/http`, `chronolog_proc.await_http`).
 - [Programs whose calls nest deeply](WASM_DEEP_CALLS.md): build-time `compileDeepCalls` transformation for compilers and proof checkers needing deeper stacks than `WASM_MAX_CALL_DEPTH`.
 - [Load once, start from there (`WASM_IMAGES`)](WASM_IMAGES.md): self-imaging Wasm modules (`guests/self-image`) that pre-load libraries once as ordinary `wasi-cas-v1` derivations.
-- [Verified finite computation prefixes](CONTINUATION_CHAINS.md): `ContinuationChain` bounded replay and independent verification over `DerivationTable`.
 - [Portable Wasm continuation experiments](WASM_CONTINUATIONS.md): experimental automatic suspension inside guest control flow and Linux userspace boundaries.
 - [Shared work accounting for continuation experiments](WASM_SHARED_WORK.md): separating hard transition caps from soft pause allowances in multi-instance Wasm machines.
 - [Reentrant native scheduling work](NATIVE_INTERRUPT_WORK.md): interrupt-safe accounting across kernel → user → kernel continuation boundaries.
@@ -60,8 +59,6 @@
 ## Reference
 
 - [CRDT contract](CRDT_CONTRACT.md): the formal invariants every replica must uphold, covering ordering, state roots, encryption partitions, reducers, SQLite, key groups, admission, seals and snapshot verification.
-- [The rule language](DATALOG_SPEC.md): what a program of `@chronolog/datalog` can say, which are refused, and how the engine keeps it up.
-- [Derived tables](DERIVED_TABLES.md): a design with a prototype, tables that a topic derives by rules for reducers to look things up in.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): how builds, published sites, snapshots and checkpoints can be recomputed by anyone, and how a wrong result is challenged.
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
 - [Lazy replicas](LAZY_REPLICAS.md): a replica pays only for what its user observes or acts on: demand leases, verification policy, cost counters and the audit of eager work.

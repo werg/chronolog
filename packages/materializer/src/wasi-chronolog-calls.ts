@@ -13,7 +13,7 @@ import { sqlTopicQuery } from './wasi-chronolog-device.js'
 import { loadedProcessProofVerifier, MAX_PROCESS_PROOF_BYTES, type ProvedRun, WASM_NATIVE_MAX_MODULE_BYTES, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './process-proof-verifier.js'
 import { checkZkOf, MOST_ZK_OF_BYTES, readZkOf, startsZkOf, type ZkOf, zkOfRoots } from './zk-verify-of.js'
 import { SOURCE_TOPIC_RE, SQL_TOPIC_RE } from './wasi-vfs-router.js'
-import { FuelExhaustedError, FuelMeter } from './wasm-sandbox.js'
+import { FuelExhaustedError, FuelMeter } from './fuel.js'
 
 const HEX64_RE = /^[0-9a-f]{64}$/u
 const MAX_COMPRESS_BYTES = 16 * 1024 * 1024

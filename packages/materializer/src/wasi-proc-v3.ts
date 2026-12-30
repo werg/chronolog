@@ -72,19 +72,16 @@ import { exportsToLibraries, librariesOf, linkStoppable, restoreLibraries, type 
 import { CALL_STOPS, LEAVES, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
 import { canPause, pausable, type PausedReads, pausingImports } from './wasm-paused-reads.js'
 import { type Ended, readGlobals, StoppableCalls, StoppableInstances, writeGlobals, type StoppableProgram } from './wasm-stoppable-calls.js'
+import { FuelExhaustedError, FuelMeter, HOST_CALL_FUEL, hostBytesFuel } from './fuel.js'
+import { WasmStackExhaustedError } from './sandbox-errors.js'
 import {
-  FuelExhaustedError,
-  FuelMeter,
-  HOST_CALL_FUEL,
-  hostBytesFuel,
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_GROW_REFUSED_GLOBAL_EXPORT,
   PROCESS_MAX_CALL_DEPTH,
   WASM_MAX_CALL_DEPTH,
   WasmModuleRejectedError,
-  WasmStackExhaustedError,
-} from './wasm-sandbox.js'
+} from './wasm-instrumentation.js'
 
 /**
  * `wasi-proc-v3`: Chronolog-native Wasm process & process-tree derivation profile.

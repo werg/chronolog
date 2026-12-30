@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { FuelMeter, instrumentWasmModule, WasmModuleRejectedError, WasmSandbox, type WasmCallHostContext } from './wasm-sandbox.js'
+import { instrumentWasmModule, WasmModuleRejectedError } from './wasm-instrumentation.js'
 
 const header = [0, 97, 115, 109, 1, 0, 0, 0]
 // The input fixtures use only single-byte lengths.
@@ -46,23 +45,5 @@ describe('float-free instrumentation', () => {
     }
     for (let sub = 0; sub <= 7; sub++) dead(0xfc, sub)
     dead(0xfd, 0x13)
-  })
-
-  it('never promotes a warm default cache entry to strict, or relaxes sandbox policy per call', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const hash = await cas.put(fixture([0x41, 7], [1, 1, 0x7d]), [], 'public')
-    const host: WasmCallHostContext = {
-      cas, readPartition: 'public', writePartition: 'public', readOnly: true, maxMemoryBytes: 131072,
-      fuel: new FuelMeter(100), onMissingCas: h => { throw new Error(h) },
-    }
-    const sandbox = new WasmSandbox()
-    expect(sandbox.invokeNumeric(hash, 'f', [], host)).toBe(7)
-    expect(() => sandbox.invokeNumeric(hash, 'f', [], { ...host, ...strict })).toThrow(/float_forbidden/)
-    expect(() => new WasmSandbox(strict).invokeNumeric(hash, 'f', [], { ...host, forbidFloats: false })).toThrow(/float_forbidden/)
-    expect(sandbox.invokeNumeric(hash, 'f', [], host)).toBe(7)
-    const integer = await cas.put(fixture([0x41, 7]), [], 'public')
-    expect(sandbox.invokeNumeric(integer, 'f', [], { ...host, ...strict })).toBe(7)
-    expect(sandbox.invokeNumeric(integer, 'f', [], host)).toBe(7)
-    expect(sandbox.cachedModuleCount).toBe(3)
   })
 })

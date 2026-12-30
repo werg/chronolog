@@ -1,5 +1,5 @@
 import { installProcessProofVerifier, processProofVerifier, type ProvedRun } from '../../packages/materializer/src/process-proof-verifier.js'
-import { FuelMeter } from '../../packages/materializer/src/wasm-sandbox.js'
+import { FuelMeter } from '../../packages/materializer/src/fuel.js'
 
 /** The proofs in proofs/wasm-native/fixtures under the pinned verifier: the same answers and fuel in Node, Chromium and workerd. Bytes in Base64. */
 export interface ProbeInput {

@@ -17,12 +17,10 @@ import {
   buildProllyTree,
   createEmptyProllyTree,
   decodeProllyNode,
-  decodeProllyProof,
   deleteProllyEntry,
   diffProllyTreeHashes,
   diffProllyTrees,
   encodeProllyKey,
-  encodeProllyProof,
   getProllyEntry,
   getProllyRootInfo,
   getProllyValueHash,
@@ -30,22 +28,16 @@ import {
   isProllyMissingNodeError,
   mutateProllyTree,
   ProllyMissingNodeError,
-  proveAbsence,
-  proveInclusion,
-  proveProllyLookup,
   prollyTreeRoot,
   prollyValueLinks,
   rangeProllyEntries,
   setProllyEntry,
   validateChunkerConfig,
-  verifyProllyProof,
 } from './index.js'
 import { createEmptyProllyTreeSync, getProllyEntrySync, getProllyRootInfoSync, mutateProllyTreeSync, prollyChangedKeysSync, prollyLeafEntriesSync, prollyRangeNodesSync, rangeProllyEntriesSync } from './sync.js'
 import type {
-  ProllyAbsenceProof,
   ProllyChunkerConfig,
   ProllyEntry,
-  ProllyInclusionProof,
   ProllyKeyMode,
   ProllyMutation,
 } from './index.js'
@@ -74,18 +66,6 @@ function shuffle<T>(items: readonly T[], rng: () => number): T[] {
     out[j] = tmp
   }
   return out
-}
-
-function containsSubsequence(haystack: Uint8Array, needle: Uint8Array): boolean {
-  if (needle.length === 0) return true
-  if (needle.length > haystack.length) return false
-  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
-    for (let j = 0; j < needle.length; j++) {
-      if (haystack[i + j] !== needle[j]) continue outer
-    }
-    return true
-  }
-  return false
 }
 
 const SMALL_CHUNKER: ProllyChunkerConfig = { targetSize: 4, minSize: 2, maxSize: 6 }
@@ -303,305 +283,6 @@ describe('@chronolog/prolly', () => {
     })
   })
 
-  describe('selective disclosure & Merkle proofs (inclusion and absence)', () => {
-    it('proves "invoice 42 is paid" with ZERO disclosure of neighboring keys or values', async () => {
-      const cas = createTestCas()
-      const entries: ProllyEntry[] = Array.from({ length: 100 }, (_, i) => ({
-        key: utf8(`invoice:${String(i).padStart(4, '0')}`),
-        value: i === 42
-          ? utf8('PAID')
-          : utf8(`CONFIDENTIAL_NEIGHBOR_VALUE_${i}_SSN_999_${i}`),
-      }))
-
-      for (const keyMode of ['hash-keyed', 'order-keyed'] as const) {
-        const root = await buildProllyTree(cas, entries, {
-          keyMode,
-          domain: keyMode === 'hash-keyed' ? 'invoices' : '',
-        })
-        const proof = await proveInclusion(cas, root, utf8('invoice:0042'))
-        expect(proof).not.toBeNull()
-
-        const verified = verifyProllyProof(root, proof!, {
-          expectedKey: utf8('invoice:0042'),
-          expectedValue: utf8('PAID'),
-          expectedKeyMode: keyMode,
-          expectedDomain: keyMode === 'hash-keyed' ? 'invoices' : '',
-        })
-        expect(verified.valid).toBe(true)
-        expect(verified.kind).toBe('inclusion')
-        expect(verified.index).toBeTypeOf('number')
-
-        // Round-trip canonical CBOR wire encoding
-        const encoded = encodeProllyProof(proof!)
-        expect(encoded.byteLength).toBeLessThan(1024)
-        const decoded = decodeProllyProof(encoded)
-        expect(verifyProllyProof(root, decoded).valid).toBe(true)
-
-        // Selective disclosure check: ZERO neighboring values or keys appear in the serialized proof!
-        for (let i = 0; i < 100; i++) {
-          if (i === 42) continue
-          expect(containsSubsequence(encoded, utf8(`CONFIDENTIAL_NEIGHBOR_VALUE_${i}`))).toBe(false)
-          expect(containsSubsequence(encoded, utf8(`invoice:${String(i).padStart(4, '0')}`))).toBe(false)
-        }
-      }
-    })
-
-    it('proves absence in hash-keyed mode with ZERO plaintext identifiers or values leaked', async () => {
-      const cas = createTestCas()
-      const secretUsers = Array.from({ length: 80 }, (_, i) => `alice-secret-user-${i}@corp.internal`)
-      const entries: ProllyEntry[] = secretUsers.map((u, i) => ({
-        key: utf8(u),
-        value: utf8(`secret-salary-${i * 10_000}`),
-      }))
-      const root = await buildProllyTree(cas, entries, {
-        keyMode: 'hash-keyed',
-        domain: 'users',
-        chunker: SMALL_CHUNKER,
-      })
-
-      // Test many absent keys to hit interior gaps, cross-leaf gaps, etc.
-      for (let k = 0; k < 25; k++) {
-        const missingKey = utf8(`nonexistent-user-${k}@example.com`)
-        const proof = await proveAbsence(cas, root, missingKey)
-        expect(proof).not.toBeNull()
-        expect(verifyProllyProof(root, proof!, { expectedKey: missingKey }).valid).toBe(true)
-
-        const encoded = encodeProllyProof(proof!)
-        const decoded = decodeProllyProof(encoded)
-        expect(verifyProllyProof(root, decoded).valid).toBe(true)
-
-        // ZERO plaintext neighboring user IDs AND ZERO neighboring values anywhere in proof bytes!
-        for (let i = 0; i < secretUsers.length; i++) {
-          expect(containsSubsequence(encoded, utf8(secretUsers[i]!))).toBe(false)
-          expect(containsSubsequence(encoded, utf8(`secret-salary-${i * 10_000}`))).toBe(false)
-        }
-        if (proof!.left !== undefined) expect(proof!.left.storageKey.length).toBe(32)
-        if (proof!.right !== undefined) expect(proof!.right.storageKey.length).toBe(32)
-      }
-    })
-
-    it('verifies all 4 absence cases: empty, below-min, above-max, and between (same-leaf and cross-leaf)', async () => {
-      const cas = createTestCas()
-
-      // 1. Empty tree
-      const emptyRoot = await createEmptyProllyTree(cas, {
-        keyMode: 'order-keyed',
-        chunker: SMALL_CHUNKER,
-      })
-      expect(await proveInclusion(cas, emptyRoot, utf8('anything'))).toBeNull()
-      const emptyAbsence = await proveAbsence(cas, emptyRoot, utf8('anything'))
-      expect(emptyAbsence?.reason).toBe('empty')
-      expect(verifyProllyProof(emptyRoot, emptyAbsence!).valid).toBe(true)
-
-      // 2. Single-entry tree
-      const singleRoot = await buildProllyTree(
-        cas,
-        [{ key: utf8('m'), value: utf8('middle') }],
-        { keyMode: 'order-keyed', chunker: SMALL_CHUNKER },
-      )
-      const singleInc = await proveInclusion(cas, singleRoot, utf8('m'))
-      expect(verifyProllyProof(singleRoot, singleInc!).index).toBe(0)
-
-      const singleBelow = await proveAbsence(cas, singleRoot, utf8('a'))
-      expect(singleBelow?.reason).toBe('below-min')
-      expect(verifyProllyProof(singleRoot, singleBelow!).valid).toBe(true)
-
-      const singleAbove = await proveAbsence(cas, singleRoot, utf8('z'))
-      expect(singleAbove?.reason).toBe('above-max')
-      expect(verifyProllyProof(singleRoot, singleAbove!).valid).toBe(true)
-
-      // 3. Multi-level tree with gaps between every consecutive pair (hits same-leaf & cross-leaf & cross-branch!)
-      const entries: ProllyEntry[] = Array.from({ length: 60 }, (_, i) => ({
-        key: utf8(`k-${String(i * 2).padStart(4, '0')}`), // even numbers: 0000, 0002, ..., 0118
-        value: utf8(`secret-val-${i}`),
-      }))
-      const root = await buildProllyTree(cas, entries, {
-        keyMode: 'order-keyed',
-        chunker: SMALL_CHUNKER,
-      })
-      const info = await getProllyRootInfo(cas, root)
-      expect(info.height).toBeGreaterThanOrEqual(2)
-
-      // Every present key verifies inclusion at its exact sorted index
-      for (let i = 0; i < entries.length; i++) {
-        const inc = await proveInclusion(cas, root, entries[i]!.key)
-        expect(inc).not.toBeNull()
-        const res = verifyProllyProof(root, inc!)
-        expect(res.valid).toBe(true)
-        expect(res.index).toBe(i)
-        expect(await proveAbsence(cas, root, entries[i]!.key)).toBeNull()
-      }
-
-      // Below min
-      const below = await proveAbsence(cas, root, utf8('a-before-all'))
-      expect(below?.reason).toBe('below-min')
-      expect(verifyProllyProof(root, below!).valid).toBe(true)
-
-      // Above max
-      const above = await proveAbsence(cas, root, utf8('z-after-all'))
-      expect(above?.reason).toBe('above-max')
-      expect(verifyProllyProof(root, above!).valid).toBe(true)
-
-      // Every interior gap (odd numbers 0001, 0003, ..., 0117) including cross-leaf & cross-branch!
-      for (let i = 0; i < entries.length - 1; i++) {
-        const gapKey = utf8(`k-${String(i * 2 + 1).padStart(4, '0')}`)
-        const proof = await proveProllyLookup(cas, root, gapKey)
-        expect(proof.kind).toBe('absence')
-        if (proof.kind === 'absence') {
-          expect(proof.reason).toBe('between')
-          expect(verifyProllyProof(root, proof).valid).toBe(true)
-          const encoded = encodeProllyProof(proof)
-          // Neighbor values are never disclosed in absence proofs!
-          expect(containsSubsequence(encoded, utf8(`secret-val-${i}`))).toBe(false)
-          expect(containsSubsequence(encoded, utf8(`secret-val-${i + 1}`))).toBe(false)
-        }
-      }
-    })
-
-    it('rejects every class of tampered inclusion and absence proof', async () => {
-      const cas = createTestCas()
-      const entries: ProllyEntry[] = Array.from({ length: 30 }, (_, i) => ({
-        key: utf8(`k-${String(i * 2).padStart(3, '0')}`),
-        value: utf8(`v-${i}`),
-      }))
-      const root = await buildProllyTree(cas, entries, {
-        keyMode: 'order-keyed',
-        chunker: SMALL_CHUNKER,
-      })
-
-      const validInc = (await proveInclusion(cas, root, utf8('k-010')))!
-      const validBetween = (await proveAbsence(cas, root, utf8('k-011')))!
-      const validBelow = (await proveAbsence(cas, root, utf8('a')))!
-      const validAbove = (await proveAbsence(cas, root, utf8('z')))!
-
-      // 1. Wrong root hash
-      expect(verifyProllyProof('0'.repeat(64), validInc).valid).toBe(false)
-      expect(verifyProllyProof('not-hex', validInc).valid).toBe(false)
-
-      // 2. Tampered value bytes
-      const badValue: ProllyInclusionProof = { ...validInc, value: utf8('v-tampered') }
-      expect(verifyProllyProof(root, badValue).valid).toBe(false)
-
-      // 3. Tampered target key
-      const badKey: ProllyInclusionProof = { ...validInc, key: utf8('k-012') }
-      expect(verifyProllyProof(root, badKey).valid).toBe(false)
-
-      // 4. Flipped bit in sibling hash
-      const firstLevelWithStep = validInc.entry.levels.findIndex(l => l.steps.length > 0)
-      expect(firstLevelWithStep).toBeGreaterThanOrEqual(0)
-      const tamperedLevels = validInc.entry.levels.map((lvl, idx) => {
-        if (idx !== firstLevelWithStep) return lvl
-        return {
-          steps: lvl.steps.map((s, sIdx) => {
-            if (sIdx !== 0) return s
-            const flipped = s.hash.slice()
-            flipped[0] = flipped[0]! ^ 0xff
-            return { ...s, hash: flipped }
-          }),
-        }
-      })
-      expect(
-        verifyProllyProof(root, {
-          ...validInc,
-          entry: { ...validInc.entry, levels: tamperedLevels },
-        }).valid,
-      ).toBe(false)
-
-      // 5. Swapped step side (left <-> right)
-      const swappedLevels = validInc.entry.levels.map((lvl, idx) => {
-        if (idx !== firstLevelWithStep) return lvl
-        return {
-          steps: lvl.steps.map((s, sIdx) =>
-            sIdx === 0 ? { ...s, side: s.side === 'left' ? ('right' as const) : ('left' as const) } : s,
-          ),
-        }
-      })
-      expect(
-        verifyProllyProof(root, {
-          ...validInc,
-          entry: { ...validInc.entry, levels: swappedLevels },
-        }).valid,
-      ).toBe(false)
-
-      // 6. Tampered step count
-      const badCountLevels = validInc.entry.levels.map((lvl, idx) => {
-        if (idx !== firstLevelWithStep) return lvl
-        return {
-          steps: lvl.steps.map((s, sIdx) => (sIdx === 0 ? { ...s, count: s.count + 1 } : s)),
-        }
-      })
-      expect(
-        verifyProllyProof(root, {
-          ...validInc,
-          entry: { ...validInc.entry, levels: badCountLevels },
-        }).valid,
-      ).toBe(false)
-
-      // 7. Dropped level
-      expect(
-        verifyProllyProof(root, {
-          ...validInc,
-          entry: { ...validInc.entry, levels: validInc.entry.levels.slice(0, -1) },
-        }).valid,
-      ).toBe(false)
-
-      // 8. Forged absence of an EXISTING key using non-adjacent neighbours (k-008 and k-012 skipping k-010!)
-      const incLeft = (await proveInclusion(cas, root, utf8('k-008')))!
-      const incRight = (await proveInclusion(cas, root, utf8('k-012')))!
-      const nonAdjacentAbsence: ProllyAbsenceProof = {
-        kind: 'absence',
-        reason: 'between',
-        rootHeader: validBetween.rootHeader,
-        key: utf8('k-010'),
-        left: incLeft.entry,
-        right: incRight.entry,
-      }
-      const nonAdjRes = verifyProllyProof(root, nonAdjacentAbsence)
-      expect(nonAdjRes.valid).toBe(false)
-      expect(nonAdjRes.reason).toContain('not adjacent')
-
-      // 9. Forged below-min using index 1 instead of index 0
-      const incIndex1 = (await proveInclusion(cas, root, utf8('k-002')))!
-      const fakeBelowMin: ProllyAbsenceProof = {
-        ...validBelow,
-        key: utf8('k-000'),
-        right: incIndex1.entry,
-      }
-      expect(verifyProllyProof(root, fakeBelowMin).valid).toBe(false)
-
-      // 10. Forged above-max using index count-2 instead of count-1
-      const incSecondLast = (await proveInclusion(cas, root, utf8('k-056')))!
-      const fakeAboveMax: ProllyAbsenceProof = {
-        ...validAbove,
-        key: utf8('k-058'),
-        left: incSecondLast.entry,
-      }
-      expect(verifyProllyProof(root, fakeAboveMax).valid).toBe(false)
-
-      // 11. Forged empty absence on non-empty tree
-      const fakeEmpty: ProllyAbsenceProof = {
-        kind: 'absence',
-        reason: 'empty',
-        rootHeader: validBetween.rootHeader,
-        key: utf8('k-010'),
-      }
-      expect(verifyProllyProof(root, fakeEmpty).valid).toBe(false)
-
-      // 12. Forged between where targetKey equals left neighbour
-      const equalBoundary: ProllyAbsenceProof = {
-        ...validBetween,
-        key: utf8('k-010'),
-      }
-      expect(verifyProllyProof(root, equalBoundary).valid).toBe(false)
-
-      // 13. Expected option mismatches
-      expect(verifyProllyProof(root, validInc, { expectedKey: utf8('other') }).valid).toBe(false)
-      expect(verifyProllyProof(root, validInc, { expectedValue: utf8('other') }).valid).toBe(false)
-      expect(verifyProllyProof(root, validInc, { expectedKeyMode: 'hash-keyed' }).valid).toBe(false)
-      expect(verifyProllyProof(root, validInc, { expectedDomain: 'other' }).valid).toBe(false)
-    })
-  })
-
   describe('O(diff) diffing', () => {
     it('computes exact added/removed/changed sets across arbitrary mutations and height changes', async () => {
       const cas = createTestCas()
@@ -767,15 +448,12 @@ describe('@chronolog/prolly', () => {
       const casB = createTestCas()
       await casB.putManyVerified(subgraph)
 
-      // Cold peer casB can read every entry and generate verifiable proofs!
+      // Cold peer casB can read every entry!
       for (const entry of entries) {
         const val = await getProllyEntry(casB, root, entry.key)
         expect(val).not.toBeNull()
         expect(equalBytes(val!, entry.value)).toBe(true)
       }
-      const proof = await proveInclusion(casB, root, utf8('doc-033'))
-      expect(proof).not.toBeNull()
-      expect(verifyProllyProof(root, proof!).valid).toBe(true)
     })
 
     it('works in private CAS partition as well', async () => {
@@ -815,7 +493,6 @@ describe('prolly values that name CAS references', () => {
     expect(await setProllyEntry(cas, empty, key, value)).toBe(root)
     expect(mutateProllyTreeSync(cas, empty, [{ type: 'set', key, value }])).toBe(root)
     expect((await cas.reachable([root])).has(a)).toBe(true)
-    expect(verifyProllyProof(root, (await proveInclusion(cas, root, key))!).valid).toBe(true)
   })
 
   it('ignores raw, malformed, noncanonical and too-deep binary envelopes', () => {
@@ -841,7 +518,6 @@ describe('missing prolly nodes', () => {
       const expected = { code: 'PROLLY_NODE_MISSING', hash, kind, message: `PROLLY_NODE_MISSING: ${hash}` }
       await expect(getProllyEntry(sparse, root, key)).rejects.toMatchObject(expected)
       await expect(getProllyEntry(sparse, root, key)).rejects.toBeInstanceOf(ProllyMissingNodeError)
-      await expect(proveInclusion(sparse, root, key)).rejects.toMatchObject(expected)
       expect(() => getProllyEntrySync(sparse, root, key)).toThrowError(expect.objectContaining(expected))
       if (kind === 'node') {
         const nodes = await full.collectSubgraph([root])

@@ -2,7 +2,6 @@ export {
   provideQuickJsWasm,
   createInProcessSandbox,
   QuickJsSandbox,
-  WasmSandbox,
   instrumentWasmModule,
   validateWasmModule,
   WASM_RULES_VERSION,

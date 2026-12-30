@@ -93,18 +93,6 @@ export const WORKSPACE_PACKAGES: readonly WorkspacePackage[] = [
     evidenceDir: 'standalone/prolly',
   },
   {
-    id: 'datalog',
-    name: '@chronolog/datalog',
-    dir: 'packages/datalog',
-    manifest: 'packages/datalog/package.json',
-    kind: 'standalone',
-    publishable: true,
-    coordinatedVersion: true,
-    slug: 'chronolog-datalog',
-    artifactDir: 'artifacts/standalone/datalog',
-    evidenceDir: 'standalone/datalog',
-  },
-  {
     id: 'kernel',
     name: '@chronolog/kernel',
     dir: 'packages/kernel',

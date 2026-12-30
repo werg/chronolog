@@ -1,18 +1,13 @@
-import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import {
   ContentAddressedStore,
   CasMissingNodeError,
   casRetentionOwner,
-  blobDagIndex,
-  computeBlobDagHash,
   computeCasHash,
   decodeEncBlobManifest,
   encodeEncBlobManifest,
   putBlobDag,
   readBlobDag,
   statBlobDag,
-  verifyBlobDagIndex,
-  type BlobDagLeaf,
   type BytesStore,
   type BytesStoreMutation,
   type CasPublication,
@@ -20,7 +15,7 @@ import {
 } from '@chronolog/records'
 import { EPOCH_PAYLOAD_SALT_BYTES, encryptEpochPayload, decryptEpochPayload, epochKeyCommitment, type EncryptedEpochPayload } from '@chronolog/crypto'
 import { bytesToHex, concatBytes, equalBytes, sha256, utf8, compareCodePoints } from '@chronolog/canonical'
-import { check, decodeRecord, encodeRecord, equalRecord, signRecord, verifyRecord, type Signed, type SigningIdentity } from '@chronolog/authority'
+import { check, decodeRecord, encodeRecord, equalRecord, type SigningIdentity } from '@chronolog/authority'
 import {
   ContentBrokenError, CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_CONTENT_BYTES,
   isPublicBlobReference, isPrivateContentReference,
@@ -39,11 +34,6 @@ export type {
   ContentPutInput, ContentPutOptions, PublicBlobReference,
 } from './content-bytes.js'
 
-export interface ContentReadScope {
-  /** Only keys originally granted in this source scope; never substitute the destination's keys. */
-  epochKey(epoch: string): Uint8Array | null
-}
-
 export interface ContentAuthority {
   readonly applicationId: string
   isReader(publicKey: string): boolean
@@ -52,8 +42,6 @@ export interface ContentAuthority {
   epochKey(epoch: string, group?: string): Uint8Array | null
   ensureReleaseEpoch?(group: string): Promise<void>
   releaseKey?(group: string, epoch: string, id: string): Promise<Uint8Array | null>
-  /** Resolve an explicitly retained source application from immutable branch provenance. */
-  inheritedScope?(applicationId: string): ContentReadScope | null
 }
 
 export const MAX_CONTENT_CHUNKS = MAX_CONTENT_BYTES / CONTENT_CHUNK_BYTES
@@ -72,22 +60,13 @@ export const CONTENT_FETCH_WINDOW_BYTES = 4 * 1024 * 1024
 /** `group`: the key group (64-hex) whose epoch key encrypts it; absent for the default group. */
 export interface ContentReference { readonly releaseKey?: string; readonly profile: 'authored-content-v1'; readonly applicationId: string; readonly id: string; readonly epoch: string; readonly bytes: number; readonly mediaType: string; readonly group?: string }
 export interface ContentManifest { readonly stageId: string; readonly reference: Omit<ContentReference, 'id'>; readonly chunks: readonly { readonly hash: string; readonly bytes: number }[] }
-export type ContentRetention = Signed<{ readonly reference: ContentReference; readonly peer: string; readonly storageId: string }>
 export interface ContentOptions { readonly signal?: AbortSignal }
-/** Interior nodes of a public blob DAG; enough to verify every leaf by its own hash. */
-export interface BlobIndex { readonly hash: string; readonly bytes: number; readonly nodes: readonly Uint8Array[] }
 export type { ChunkSink } from './content-pull.js'
 export interface ContentSource {
   manifest(reference: ContentReference, options?: ContentOptions): Promise<ContentManifest | null>
   chunk(reference: ContentReference, index: number, options?: ContentOptions): Promise<Uint8Array | null>
   /** Stream chunks `start..start+count-1` in order to `onChunk` (null = not available here). */
   chunks?(reference: ContentReference, start: number, count: number, onChunk: ChunkSink, options?: ContentOptions): Promise<void>
-  retained?(reference: ContentReference, options?: ContentOptions): Promise<ContentRetention>
-  blobInfo?(hash: string, options?: ContentOptions): Promise<BlobInfo | null>
-  blobChunk?(hash: string, index: number, options?: ContentOptions): Promise<Uint8Array | null>
-  blobIndex?(hash: string, options?: ContentOptions): Promise<BlobIndex | null>
-  /** Stream blob leaves `start..start+count-1` in order to `onChunk` (null = not available here). */
-  blobChunks?(hash: string, start: number, count: number, onChunk: ChunkSink, options?: ContentOptions): Promise<void>
 }
 export interface ContentUpload {
   readonly id: string
@@ -128,17 +107,6 @@ export function assertContentManifest(value: unknown): asserts value is ContentM
     check(digest(chunk.hash) && Number.isSafeInteger(chunk.bytes) && Number(chunk.bytes) > 0 && Number(chunk.bytes) <= MAX_CONTENT_ENCRYPTED_CHUNK_BYTES, 'CONTENT_MANIFEST_INVALID')
   }
   check(encodeRecord(value).length <= MAX_CONTENT_MANIFEST_BYTES, 'CONTENT_MANIFEST_INVALID')
-}
-export function assertContentRetention(value: unknown): asserts value is ContentRetention {
-  object(value, ['payload', 'signer', 'signature'])
-  check(isSigningPublicKeyHex(value.signer) && typeof value.signature === 'string' && isSignatureHex(value.signature), 'CONTENT_RETENTION_INVALID')
-  object(value.payload, ['reference', 'peer', 'storageId'])
-  assertContentReference(value.payload.reference)
-  check(value.payload.peer === value.signer && typeof value.payload.storageId === 'string' && value.payload.storageId.length > 0 && value.payload.storageId.length <= 256, 'CONTENT_RETENTION_INVALID')
-}
-export function assertBlobInfo(value: unknown): asserts value is BlobInfo {
-  object(value, ['hash', 'bytes'])
-  check(digest(value.hash) && Number.isSafeInteger(value.bytes) && Number(value.bytes) >= 0 && Number(value.bytes) <= MAX_BLOB_BYTES, 'CONTENT_BLOB_INVALID')
 }
 function body(reference: ContentReference): Omit<ContentReference, 'id'> { const { id: _id, ...rest } = reference; return rest }
 function encodeChunk(payload: EncryptedEpochPayload): Uint8Array {
@@ -228,19 +196,6 @@ export class ApplicationContent {
   readonly #reads = new Map<string, Set<AbortController>>()
   readonly #readHolds = new Set<CasPublication>()
   readonly #lifetime = new AbortController()
-  #retainAttachment: ((ref: ContentReference, id?: string) => Promise<void>) | undefined
-  /** Install a platform's signed retention service for user-created private content. */
-  attachRetention(retain: (ref: ContentReference, id?: string) => Promise<void>): () => void {
-    this.#retainAttachment = retain
-    return () => { if (this.#retainAttachment === retain) this.#retainAttachment = undefined }
-  }
-  async finishPut(ref: BlobReference, options: Pick<ContentPutOptions, 'durability' | 'attachmentId'>): Promise<BlobReference> {
-    if (isPrivateContentReference(ref) && options.durability !== 'peer-only') {
-      if (options.durability === 'mirrored') check(this.#retainAttachment !== undefined, 'CONTENT_MIRROR_UNAVAILABLE')
-      await this.#retainAttachment?.(ref, options.attachmentId)
-    }
-    return ref
-  }
   readonly #prefix: string
   readonly #cas: ContentAddressedStore
   readonly #options: {
@@ -420,21 +375,15 @@ export class ApplicationContent {
   #reader(): void { this.#lifetime.signal.throwIfAborted(); check(this.#options.authority.isReader(this.#options.identity.publicKey), 'CONTENT_READER_REQUIRED') }
   #reference(input: ContentReference): ContentReference {
     assertContentReference(input)
-    check(input.applicationId === this.#options.authority.applicationId ||
-      this.#options.authority.inheritedScope?.(input.applicationId) != null, 'CONTENT_SCOPE_INVALID')
+    check(input.applicationId === this.#options.authority.applicationId, 'CONTENT_SCOPE_INVALID')
     return { ...input }
   }
   async #readEpochKey(reference: ContentReference): Promise<Uint8Array | null> {
     const authority = this.#options.authority
     if (reference.releaseKey) {
-      if (reference.applicationId !== authority.applicationId) return null
       return await authority.releaseKey?.(reference.group ?? 'default', reference.epoch, reference.releaseKey) ?? null
     }
-    if (reference.applicationId === authority.applicationId) return authority.epochKey(reference.epoch, reference.group)
-    if (reference.group !== undefined) return null
-    const inherited = authority.inheritedScope?.(reference.applicationId)
-    check(inherited != null, 'CONTENT_SCOPE_INVALID')
-    return inherited.epochKey(reference.epoch)
+    return authority.epochKey(reference.epoch, reference.group)
   }
   #serial<T>(work: () => Promise<T>): Promise<T> {
     const task = this.#tail.then(() => { this.#lifetime.signal.throwIfAborted(); return work() })
@@ -722,62 +671,6 @@ export class ApplicationContent {
       }
     } finally { chunks?.close(); await scope.release() }
   }
-  async #receipt(reference: ContentReference, signal: AbortSignal): Promise<ContentRetention> {
-    const receipt = await signRecord('content-retention', { reference, peer: this.#options.identity.publicKey, storageId: this.#options.storageId }, this.#options.identity)
-    signal.throwIfAborted(); this.#reader(); return receipt
-  }
-  /** Transfer/check the entire encrypted object before claiming local retention. */
-  async retain(input: ContentReference, options: ContentOptions = {}): Promise<ContentRetention> {
-    const reference = this.#reference(input), scope = await this.#readScope(reference, options)
-    try {
-      const lease = await this.#cacheLease('private', reference.id)
-      const manifest = await this.#manifest(reference, scope.signal, false, lease); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
-      await this.#commitCache(lease, () => this.#cacheWrites(lease, reference.bytes, reference))
-      const chunks = this.#chunkReader(reference, manifest, scope.signal, lease, true)
-      try { for (let index = 0; index < manifest.chunks.length; index++) await chunks.next(index) } finally { chunks.close() }
-      return await this.#receipt(reference, scope.signal)
-    } finally { await scope.release() }
-  }
-  async verifyRetention(input: ContentReference, receipt: ContentRetention, expectedPeer?: string): Promise<void> {
-    const reference = this.#reference(input)
-    assertContentRetention(receipt)
-    check(equalRecord(receipt.payload.reference, reference) && (expectedPeer === undefined || receipt.signer === expectedPeer) && this.#options.authority.isReader(receipt.signer), 'CONTENT_RETENTION_INVALID')
-    await verifyRecord('content-retention', receipt, expectedPeer)
-  }
-  /** Ask attached sources to retain the object; these signed availability facts are not finality. */
-  async retention(input: ContentReference, options: ContentOptions = {}): Promise<readonly ContentRetention[]> {
-    const reference = this.#reference(input), scope = await this.#readScope(reference, options)
-    try {
-      const receipts = new Map((await this.retained(reference)).map(receipt => [receipt.signer, receipt]))
-      for (const source of [...this.#sources.values()]) {
-        if (source.retained === undefined) continue
-        const receipt = await awaitOwnedTask(scope.signal, () => source.retained!(reference, { signal: scope.signal }))
-        await this.verifyRetention(reference, receipt)
-        if (receipt.signer === this.#options.identity.publicKey || receipt.payload.storageId === this.#options.storageId) continue
-        check(receipts.size < 8 || receipts.has(receipt.signer), 'CONTENT_RETENTION_LIMIT')
-        receipts.set(receipt.signer, structuredClone(receipt))
-        await this.#serial(async () => {
-          scope.signal.throwIfAborted()
-          const stored = new Map((await this.retained(reference)).map(value => [value.signer, value]))
-          check(stored.size < 8 || stored.has(receipt.signer), 'CONTENT_RETENTION_LIMIT')
-          stored.set(receipt.signer, structuredClone(receipt))
-          await this.#options.store.put(`${this.#prefix}/retentions/${reference.id}`, encodeRecord([...stored.values()]))
-        })
-      }
-      scope.signal.throwIfAborted()
-      return await this.retained(reference)
-    } finally { await scope.release() }
-  }
-  async retained(input: ContentReference): Promise<readonly ContentRetention[]> {
-    this.#reader(); const reference = this.#reference(input)
-    const raw = await this.#options.store.get(`${this.#prefix}/retentions/${reference.id}`)
-    if (raw === null || raw.length === 0) return []
-    check(raw.length <= 16 * 1024, 'CONTENT_RETENTION_LIMIT')
-    const receipts = decodeRecord<ContentRetention[]>(raw)
-    check(Array.isArray(receipts) && receipts.length <= 8, 'CONTENT_RETENTION_LIMIT')
-    for (const receipt of receipts) await this.verifyRetention(reference, receipt)
-    return receipts.filter(receipt => receipt.signer !== this.#options.identity.publicKey && receipt.payload.storageId !== this.#options.storageId)
-  }
   /** Drop local content (public blob by hash or reference, or private content) and abort its reads. */
   async discard(target: BlobReference | string): Promise<void> {
     if (!isPrivateContentReference(target)) return this.#deleteBlob(typeof target === 'string' ? target : isPublicBlobReference(target) ? target.hash : '')
@@ -790,7 +683,6 @@ export class ApplicationContent {
       await this.#cas.get(reference.id, 'public', { cache: false })
       await this.#dropCacheEntry('private', reference.id, [
         { key: `${this.#prefix}/manifest/${reference.id}`, value: new Uint8Array() },
-        { key: `${this.#prefix}/retentions/${reference.id}`, value: null },
       ])
       await this.#cas.deleteNodes(hashes, 'public')
     })
@@ -801,60 +693,6 @@ export class ApplicationContent {
     if (st === null) return null
     signal.throwIfAborted()
     return { hash, bytes: st.bytes }
-  }
-  /** Verified leaf list of a local blob, or null when it is not (fully indexed) here. */
-  async #localBlobIndex(hash: string, signal: AbortSignal): Promise<BlobIndex & { readonly leaves: readonly BlobDagLeaf[] } | null> {
-    signal.throwIfAborted(); this.#reader()
-    try { return await awaitOwnedTask(signal, () => blobDagIndex(this.#cas, hash, 'public')) }
-    catch (error) { signal.throwIfAborted(); if (error instanceof Error && error.message.startsWith('CAS_BLOB_')) return null; throw error }
-  }
-  /** Pull every leaf of a verified blob index through the windowed puller; leaves are hashed once on arrival. */
-  async #pullBlob(hash: string, bytes: number, leaves: readonly BlobDagLeaf[], interior: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly links: readonly string[] }[],
-    first: ContentSource, lease: CacheLease | undefined, signal: AbortSignal): Promise<Uint8Array> {
-    const ordered = [first, ...[...this.#sources.values()].filter(source => source !== first)]
-    const sources = ordered.filter(source => source.blobChunks !== undefined || source.blobChunk !== undefined)
-      .map(source => rangeOf(
-        source.blobChunks === undefined ? undefined : (start, count, sink, s) => source.blobChunks!(hash, start, count, sink, { signal: s }),
-        async (i, s) => source.blobChunk === undefined ? null : source.blobChunk(hash, i, { signal: s })))
-    const assembled = new Uint8Array(bytes)
-    const publication = lease === undefined ? undefined : await this.#cas.beginPublication()
-    const puller = new ChunkPuller({
-      count: leaves.length, sources, signal, missing: 'CONTENT_BLOB_MISSING',
-      windowChunks: CONTENT_FETCH_WINDOW_BYTES / CONTENT_CHUNK_BYTES, initialWindow: CONTENT_FETCH_WINDOW_BYTES / CONTENT_CHUNK_BYTES,
-      local: async (i, s) => {
-        const node = await awaitOwnedTask(s, () => this.#cas.get(leaves[i]!.hash, 'public', { cache: false }))
-        if (node === null || node.links.length !== 0 || node.bytes.length !== leaves[i]!.bytes) return null
-        if (publication !== undefined) await this.#serial(async () => {
-          s.throwIfAborted(); this.#reader()
-          await publication.cas.putVerified(leaves[i]!.hash, node.bytes, [], 'public', { cache: false })
-        })
-        return node.bytes
-      },
-      accept: async (i, chunk, s) => {
-        const leaf = leaves[i]!
-        check(chunk instanceof Uint8Array && chunk.byteLength === leaf.bytes, 'CONTENT_BLOB_INVALID')
-        if (publication === undefined) { check(computeCasHash(chunk, []) === leaf.hash, 'CONTENT_BLOB_INVALID'); return chunk }
-        await this.#serial(async () => {
-          s.throwIfAborted(); this.#reader()
-          try { await publication.cas.putVerified(leaf.hash, chunk, [], 'public', { cache: false }) }
-          catch (error) { throw error instanceof Error && error.message === 'CAS_HASH_MISMATCH' ? new Error('CONTENT_BLOB_INVALID') : error }
-        })
-        return chunk
-      },
-    })
-    try {
-      for (let index = 0; index < leaves.length; index++) assembled.set(await puller.take(index), index * CONTENT_CHUNK_BYTES)
-      signal.throwIfAborted()
-      if (publication !== undefined && lease !== undefined) {
-        await this.#serial(async () => {
-          signal.throwIfAborted(); this.#reader()
-          // Intermediate nodes remain held until the complete graph and cache record are published.
-          for (let index = interior.length - 1; index >= 0; index--) await publication.cas.putVerified(interior[index]!.hash, interior[index]!.bytes, interior[index]!.links, 'public')
-          await this.#commitCache(lease, async () => { signal.throwIfAborted(); return this.#cacheWrites(lease, bytes) }, publication)
-        })
-      }
-      return assembled
-    } finally { puller.close(); await publication?.abort() }
   }
   async #storeLocalBlob(bytes: Uint8Array, signal: AbortSignal, lease?: CacheLease): Promise<BlobInfo> {
     let info!: BlobInfo
@@ -889,7 +727,7 @@ export class ApplicationContent {
       throw error
     }
   }
-  /** Retrieve a CAS chronolog-blob/v1 locally, falling back to connected peers and verifying the CAS root hash. */
+  /** Retrieve a local CAS chronolog-blob/v1. */
   async #getBlob(hash: string, options: BlobGetOptions = {}): Promise<Uint8Array | null> {
     check(digest(hash), 'CONTENT_BLOB_INVALID')
     const maxBytes = options.maxBytes ?? MAX_BLOB_BYTES
@@ -917,44 +755,6 @@ export class ApplicationContent {
           return assembled
         }
       }
-      if (options.localOnly === true) return null
-      let failure: unknown
-      for (const source of [...this.#sources.values()]) {
-        try {
-          if (source.blobIndex !== undefined) {
-            const index = await awaitOwnedTask(scope.signal, () => source.blobIndex!(hash, { signal: scope.signal }))
-            if (index === null) continue
-            check(index !== null && typeof index === 'object' && index.hash === hash && Array.isArray(index.nodes) && index.nodes.length <= 64, 'CONTENT_BLOB_INVALID')
-            assertBlobInfo({ hash: index.hash, bytes: index.bytes })
-            if (options.expectedBytes !== undefined) check(index.bytes === options.expectedBytes, 'CONTENT_BLOB_INVALID')
-            check(index.bytes <= maxBytes, 'CONTENT_READ_LIMIT_EXCEEDED')
-            let verified: ReturnType<typeof verifyBlobDagIndex>
-            try { verified = verifyBlobDagIndex(hash, index.bytes, index.nodes) } catch { throw new Error('CONTENT_BLOB_INVALID') }
-            return await this.#pullBlob(hash, index.bytes, verified.leaves, verified.interior, source, lease, scope.signal)
-          }
-          if (source.blobInfo === undefined || source.blobChunk === undefined) continue
-          // Sources without an index: whole-blob verification after assembly.
-          const info = await awaitOwnedTask(scope.signal, () => source.blobInfo!(hash, { signal: scope.signal }))
-          if (info === null) continue
-          assertBlobInfo(info)
-          check(info.hash === hash, 'CONTENT_BLOB_INVALID')
-          if (options.expectedBytes !== undefined) check(info.bytes === options.expectedBytes, 'CONTENT_BLOB_INVALID')
-          check(info.bytes <= maxBytes, 'CONTENT_READ_LIMIT_EXCEEDED')
-          const count = Math.ceil(info.bytes / CONTENT_CHUNK_BYTES)
-          const assembled = new Uint8Array(info.bytes)
-          for (let index = 0; index < count; index++) {
-            const expectedLen = Math.min(CONTENT_CHUNK_BYTES, info.bytes - index * CONTENT_CHUNK_BYTES)
-            const chunk = await awaitOwnedTask(scope.signal, () => source.blobChunk!(hash, index, { signal: scope.signal }))
-            check(chunk instanceof Uint8Array && chunk.byteLength === expectedLen, 'CONTENT_BLOB_INVALID')
-            assembled.set(chunk, index * CONTENT_CHUNK_BYTES)
-          }
-          check(computeBlobDagHash(assembled) === hash, 'CONTENT_BLOB_INVALID')
-          scope.signal.throwIfAborted()
-          if (lease !== undefined) await this.#storeLocalBlob(assembled, scope.signal, lease)
-          return assembled
-        } catch (error) { scope.signal.throwIfAborted(); failure = error }
-      }
-      if (failure !== undefined) throw failure instanceof Error ? failure : new Error('CONTENT_SOURCE_FAILED', { cause: failure })
       return null
     } finally { await scope.release() }
   }
@@ -980,19 +780,6 @@ export class ApplicationContent {
         for (let index = start; index < start + count; index++) await onChunk(index, manifest === null ? null : await this.#localChunk(reference, manifest, index, scope.signal))
       } finally { await scope.release() }
     }
-    const blobChunks = async (hash: string, start: number, count: number, onChunk: ChunkSink, options: ContentOptions = {}): Promise<void> => {
-      check(digest(hash), 'CONTENT_BLOB_INVALID')
-      const scope = await this.#blobScope(hash, options)
-      try {
-        check(Number.isSafeInteger(start) && Number.isSafeInteger(count) && start >= 0 && count > 0 && start + count <= MAX_BLOB_BYTES / CONTENT_CHUNK_BYTES, 'CONTENT_CHUNK_INDEX_INVALID')
-        const index = await this.#localBlobIndex(hash, scope.signal)
-        for (let i = start; i < start + count; i++) {
-          const leaf = index?.leaves[i]
-          const node = leaf === undefined ? null : await awaitOwnedTask(scope.signal, () => this.#cas.get(leaf.hash, 'public', { cache: false }))
-          await onChunk(i, node === null || node.links.length !== 0 ? null : node.bytes)
-        }
-      } finally { await scope.release() }
-    }
     const one = async (run: (sink: ChunkSink) => Promise<void>): Promise<Uint8Array | null> => {
       let value: Uint8Array | null = null
       await run((_index, bytes) => { value = bytes })
@@ -1005,29 +792,6 @@ export class ApplicationContent {
       },
       chunk: (input, index, options = {}) => one(sink => chunks(input, index, 1, sink, options)),
       chunks,
-      retained: async (input, options = {}) => {
-        const reference = this.#reference(input), scope = await this.#readScope(reference, options)
-        try {
-          const manifest = await this.#manifest(reference, scope.signal, true); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
-          for (let index = 0; index < manifest.chunks.length; index++) check(await this.#localChunk(reference, manifest, index, scope.signal) !== null, 'CONTENT_INCOMPLETE')
-          return await this.#receipt(reference, scope.signal)
-        } finally { await scope.release() }
-      },
-      blobInfo: async (hash, options = {}) => {
-        check(digest(hash), 'CONTENT_BLOB_INVALID')
-        const scope = await this.#blobScope(hash, options)
-        try { return await this.#localBlobInfo(hash, scope.signal) } finally { await scope.release() }
-      },
-      blobIndex: async (hash, options = {}) => {
-        check(digest(hash), 'CONTENT_BLOB_INVALID')
-        const scope = await this.#blobScope(hash, options)
-        try {
-          const index = await this.#localBlobIndex(hash, scope.signal)
-          return index === null ? null : { hash, bytes: index.bytes, nodes: index.nodes }
-        } finally { await scope.release() }
-      },
-      blobChunk: (hash, index, options = {}) => one(sink => blobChunks(hash, index, 1, sink, options)),
-      blobChunks,
     }
   }
   #putBytes(bytes: Uint8Array, options?: ContentPutBytesOptions): Promise<ContentReference> { return putContentBytes(this, bytes, options) }
@@ -1244,10 +1008,10 @@ export class ApplicationContent {
   put(input: ContentPutInput, options?: ContentPutOptions & { readonly visibility?: 'private' }): Promise<ContentReference>
   put(input: ContentPutInput, options?: ContentPutOptions): Promise<BlobReference>
   put(input: ContentPutInput, options: ContentPutOptions = {}): Promise<BlobReference> {
-    if (input instanceof Uint8Array) return this.#putBuffer(input, options).then(ref => this.finishPut(ref, options))
+    if (input instanceof Uint8Array) return this.#putBuffer(input, options)
     check(options.deduplicate !== true || options.visibility === 'public', 'CONTENT_DEDUPLICATE_REQUIRES_BYTES')
     check(options.group === undefined || options.group === 'default', 'CONTENT_GROUP_REQUIRES_DEDUPLICATE')
-    return this.#putStream(input, options).then(ref => this.finishPut(ref, options))
+    return this.#putStream(input, options)
   }
   async #putBuffer(bytes: Uint8Array, options: ContentPutOptions): Promise<BlobReference> {
     const visibility = options.visibility ?? 'private'
@@ -1310,7 +1074,8 @@ export class ApplicationContent {
   /** True when the public blob (or private content manifest) is held locally. */
   async has(target: BlobReference | string): Promise<boolean> {
     if (isPrivateContentReference(target)) {
-      return await this.source().manifest(this.#reference(target)) !== null
+      const reference = this.#reference(target), scope = await this.#readScope(reference, {})
+      try { return await this.#manifest(reference, scope.signal, true) !== null } finally { await scope.release() }
     }
     return this.#hasBlob(typeof target === 'string' ? target : isPublicBlobReference(target) ? target.hash : '')
   }

@@ -6,7 +6,7 @@ import { compileWasmContinuation } from '../../materializer/src/wasm-continuatio
 import { runContinuationParts, runWasmContinuationQuantum } from '../../materializer/src/wasm-continuation-prototype.js'
 import {
   instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT,
-} from '../../materializer/src/wasm-sandbox.js'
+} from '../../materializer/src/wasm-instrumentation.js'
 
 const PAGE = 65_536
 

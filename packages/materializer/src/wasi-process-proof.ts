@@ -7,7 +7,7 @@ import { batchLists, besideOfProof, MAX_PROCESS_PROOF_BYTES, processProofVerifie
 import { WASM_NATIVE_CHECKER_CAS_REF } from './wasm-native-checker-artifact.js'
 import { fitsWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, wasiRunCommand, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
-import { FuelMeter } from './wasm-sandbox.js'
+import { FuelMeter } from './fuel.js'
 import {
   CAS_REF_RE, HEX64, isRecord, limitsDoc, normalizeWasiProcessInvocation, wasiProcessOutput, wasiProcessQuestion, wasiProcessReads, wasiProcessStreams, type OpenFields, type WasiProcessExecutable, type WasiProcessStreams,
 } from './wasi-process-statement.js'

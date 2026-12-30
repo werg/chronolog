@@ -14,7 +14,7 @@ import { wasiProcUsers } from './wasi-proc-v3-users.js'
 import { getCommittedVfsChildren, INVALID_READ, TOPIC_ANSWER_LIMITS, topicQueryKey, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { hasWasmExceptions, lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { hasWasmThreads, lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
-import { WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import { WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { HEX64, isRecord, jsCompare, limitsDoc, normalizeWasiProcessInvocation, wasiProcessContent, wasiProcessFields, type GivenProof, type WasiProcessExecutable, type WasiProcessInvocation, type WasiProcessStreams } from './wasi-process-statement.js'
 
 /** Runs a process as a proof of it has to: the statement of the run, and the witness for the prover. */

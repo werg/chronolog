@@ -8,14 +8,12 @@ import { expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
-import { CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, ContinuationChain, putContinuationDefinition, putContinuationSeed } from './continuation-chain.js'
-import { DerivationTable } from './derivation-table.js'
 import { decodeHostProcessState } from './job-state-format.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { driveOf, MOUNTED_FILES, stepAt } from './job-slices-drive.fixture.js'
 import { stableJson } from './wasi-process-statement.js'
 import { jobContent } from './wasi-process-run.js'
-import { followJobSlices, jobSlice, type JobState, jobStateName, putJobState, putSlicedJob, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
+import { followJobSlices, jobSlice, type JobState, jobStateName, putJobState, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -89,18 +87,6 @@ async function ran(times: number, stdin: string, bytes = program(times), on?: Aw
   }
 }
 
-/** A chain of the job's steps on a device with this store, which runs nothing. */
-async function openChain(cas: ContentAddressedStore, job: SlicedJob, at: { readonly sequence: number; readonly stateRef: string }, inputs?: { name: string; ref: string }[], quantumWork = QUANTUM) {
-  const node = async (text: string) => casRef(await cas.put(utf8(text), [], 'public'))
-  const definition = {
-    format: CONTINUATION_DEFINITION_FORMAT, logId: 'a'.repeat(64), topic: 'jobs/one', incarnation: 'b'.repeat(64), revision: await node('{}'), fn: job.module,
-    inputs: inputs ?? [{ name: 'job', ref: await putSlicedJob(cas, job) }], quantumWork, clock: { epochNanoseconds: '0', nanosecondsPerWorkUnit: '1' },
-  } as const
-  const seedRef = await putContinuationSeed(cas, { format: CONTINUATION_SEED_FORMAT, definition: await putContinuationDefinition(cas, definition), ...at, status: 'runnable', authorityRef: await node('[]') })
-  const table = new DerivationTable({ cas, allowed: new Set([job.module]), policy: { mode: 'execute' }, claims: () => [], sandbox: { invoke: () => { throw new Error('it ran something') }, runJob: () => { throw new Error('it ran something') } } })
-  return ContinuationChain.open({ cas, table, definition, seedRef, acceptSeed: () => Promise.resolve(true) })
-}
-
 it('a device that runs nothing has the checkpoints of one that runs every slice, and goes on from them', async () => {
   // The second writes more than a checkpoint keeps of an output
   for (const [times, stdin] of [[200, 'some input for it'], [4000, 'thirty bytes of input for this']] as const) {
@@ -163,36 +149,6 @@ it('no other slice has the name of one that was proved, and nothing is taken tha
   }
   expect(await readJobState(cas, { ...job, commitment: 'f'.repeat(64) }, checkpoints[0]!)).toBeNull()
   expect(await readJobState(cas, job, checkpoints[0]!)).not.toBeNull()
-}, 120_000)
-
-it('a chain goes on by proved slices without running anything, all of them or none', async () => {
-  const { cas, job, told, checkpoints, out } = await ran(200, 'some input for it')
-  const proved = new Set<string>()
-  await followJobSlices(job, null, told, run => { proved.add(bytesToHex(run)); return Promise.resolve() })
-  const holds = (run: Uint8Array) => proved.has(bytesToHex(run)) ? Promise.resolve() : Promise.reject(new Error('no proof'))
-  const asked = await putSlicedJob(cas, job)
-  const opened = (at: { readonly sequence: number; readonly stateRef: string }, inputs?: { name: string; ref: string }[], quantumWork?: number) => openChain(cas, job, at, inputs, quantumWork)
-  const chain = await opened({ sequence: 0, stateRef: asked }), begun = chain.frontier
-  await expect(chain.advanceFromSlices(job, [told[0]!, { ...told[1]!, stdout: utf8('a lie') }], holds)).rejects.toThrow('no proof')
-  await expect(chain.advanceFromSlices({ ...job, of: { ...job.of, stdin: utf8('other') } }, told, holds)).rejects.toThrow('CONTINUATION_JOB_BINDING')
-  expect(chain.frontier).toEqual(begun)
-  expect(await chain.advanceFromSlices(job, told.slice(0, 2), holds)).toMatchObject({ sequence: 2, stateRef: checkpoints[1], status: 'runnable' })
-  await expect(chain.advanceFromSlices(job, told.slice(1), holds)).rejects.toThrow('no proof')
-  const end = await chain.advanceFromSlices(job, told.slice(2), holds)
-  expect(end).toMatchObject({ sequence: told.length, status: 'terminated' })
-  expect(JSON.parse(decodeUtf8((await cas.get(parseCasRef(end.stateRef), 'public'))!.bytes))).toMatchObject({
-    job: asked, end: 'exit', code: 3, slices: told.length, stdout: { base64: bytesToBase64(utf8(out.stdout!)), dropped: 0 },
-  })
-  await expect(chain.advanceFromSlices(job, [told[0]!], holds)).rejects.toThrow('CONTINUATION_JOB_STATE')
-
-  // From a checkpoint that is accepted, the same steps; not from one with another number, nor for other work
-  const later = await opened({ sequence: 2, stateRef: checkpoints[1]! })
-  expect(await later.advanceFromSlices(job, told.slice(2), holds)).toMatchObject({ sequence: told.length, stateRef: end.stateRef })
-  for (const [at, why] of [[{ sequence: 1, stateRef: checkpoints[1]! }, 'JOB_STATE'], [{ sequence: 2, stateRef: asked }, 'JOB_STATE']] as const) {
-    await expect((await opened(at)).advanceFromSlices(job, told.slice(2), holds)).rejects.toThrow(`CONTINUATION_${why}`)
-  }
-  await expect((await opened({ sequence: 0, stateRef: asked }, [])).advanceFromSlices(job, told, holds)).rejects.toThrow('CONTINUATION_JOB_BINDING')
-  await expect((await opened({ sequence: 0, stateRef: asked }, undefined, QUANTUM + 1)).advanceFromSlices(job, told, holds)).rejects.toThrow('CONTINUATION_QUANTUM')
 }, 120_000)
 
 it('a job that made files on the drive has its states, with the inodes that it saw', async () => {
@@ -307,8 +263,8 @@ it('a second device with nothing of the first\'s goes on from a proved state to 
     clearWarmContinuationInstances()
     clearPureWasiProcV3Memo()
     // Nothing runs up to here: the state is what the proofs show, and of its memory there is only the name
-    const chain = await openChain(other.cas, job, { sequence: 0, stateRef: await putSlicedJob(other.cas, job) })
-    const { stateRef: at } = await chain.advanceFromSlices(job, told.slice(0, 2), () => Promise.resolve())
+    const followed = await followJobSlices(job, null, told.slice(0, 2), () => Promise.resolve())
+    const at = await putJobState(other.cas, job, followed!, QUANTUM)
     expect(at).toBe(checkpoints[1])
     const [pages] = (await other.cas.get(parseCasRef((JSON.parse(decodeUtf8((await other.cas.get(parseCasRef(at), 'public'))!.bytes)) as { memoryRoot: string }).memoryRoot), 'public'))!.links
     expect(await other.cas.get(pages!, 'public'), 'of its memory it has only the name').toBeNull()

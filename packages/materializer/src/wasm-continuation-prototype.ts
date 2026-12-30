@@ -15,7 +15,8 @@ import {
   equalBytes, perfCount, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError, programErrorText, WasmContinuationPagesMissingError } from './sandbox-errors.js'
-import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import { HOST_CALL_FUEL, hostBytesFuel } from './fuel.js'
+import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
   LEAVES, openPausing, PAUSE_ABSENT, PAUSE_FRAMES, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_MOST_FRAME_BYTES, PAUSE_SLICE, pauseDeep,
 } from './wasm-pausing.js'
@@ -189,7 +190,7 @@ export interface EmittedModuleBuilds {
   /** Wasm bytes emitted here, to be kept by `keep`: emitting often outlasts the run that asked for it. */
   made?(preparedHash: string, variant: EmittedModuleVariant, bytes: Uint8Array<ArrayBuffer>): void
   /** Store what was emitted here for the programs this run used, at its end. */
-  keep?(): Promise<void>
+  keep?(options?: { readonly defer?: boolean }): Promise<readonly { readonly key: string; readonly ref: string }[]>
   /** The programs this run used that `keep` has something to store for. */
   unkept?(): readonly string[]
   /** Optional off-thread emitter (worker pool) used when `find` misses. */
@@ -803,7 +804,7 @@ export async function hydrateWarmContinuation(
   for (let from = 0, until = 0; from < absent.length; from += HYDRATE_PAGES) {
     if (performance.now() >= until) {
       await new Promise(resolve => { setTimeout(resolve, 0) })
-      until = performance.now() + EMIT_SLICE_MS
+      until = performance.now() + 8
     }
     if (warmInstances.get(key) !== entry) return false
     const pages = absent.slice(from, from + HYDRATE_PAGES)
@@ -1224,11 +1225,7 @@ function stoppableProgram(program: WasmContinuationProgram, pages: boolean, exac
 
 /** Emit a WebAssembly module variant synchronously from a prepared continuation program. */
 export function emitWasmContinuationModule(program: WasmContinuationProgram, variant: EmittedModuleVariant): Uint8Array<ArrayBuffer> {
-  const steps = stoppableProgram(program, variant.pages, variant.exactTrap, variant.importMemory).code.emit()
-  for (;;) {
-    const step = steps.next()
-    if (step.done === true) return step.value
-  }
+  return stoppableProgram(program, variant.pages, variant.exactTrap, variant.importMemory).code.emit()
 }
 
 /** Validate and compile a pre-emitted module taken from `emittedBuilds`; returns null if it does not match `variant`. */
@@ -1282,9 +1279,6 @@ function compileExactTrap(program: WasmContinuationProgram, pages: boolean, emit
   return pending
 }
 
-/** How long making a module may keep the thread, in ms, and how long it then lets others have it. */
-const EMIT_SLICE_MS = 8
-
 /** So large a program gets its form without page checks at once: it takes a few seconds beside its first steps. */
 const UNGUARDED_AT_ONCE_BYTES = 128 * 1024 * 1024
 /** How long making that form takes, in ms for each byte of the other one. */
@@ -1337,15 +1331,7 @@ function compileUnguarded(program: WasmContinuationProgram, emittedBuilds?: Emit
       bytes = await emittedBuilds.emit(program.prepared, variant).catch(() => null)
     }
     if (bytes === null) {
-      const steps = stoppableProgram(program, false, false, true).code.emit()
-      for (let until = 0; ;) {
-        if (performance.now() >= until) {
-          await new Promise(resolve => { setTimeout(resolve, 0) })
-          until = performance.now() + EMIT_SLICE_MS
-        }
-        const step = steps.next()
-        if (step.done === true) { bytes = step.value; break }
-      }
+      bytes = stoppableProgram(program, false, false, true).code.emit()
     }
     const module = await WebAssembly.compile(bytes)
     emittedBuilds?.made?.(program.preparedHash, variant, bytes)
@@ -1484,13 +1470,9 @@ function compileSide(program: WasmContinuationProgram, exactTrap = false): WebAs
   const known = compiledSides.get(key)
   if (known !== undefined) return known
   if (!knownTransform(program.format) || digest(program.bytes) !== program.moduleHash) fail('PROGRAM_IDENTITY')
-  let bytes: Uint8Array<ArrayBuffer>
-  if (exactTrap) {
-    const steps = stoppableProgram(program, program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM, true).code.emit()
-    for (;;) { const s = steps.next(); if (s.done === true) { bytes = s.value; break } }
-  } else {
-    bytes = program.bytes as Uint8Array<ArrayBuffer>
-  }
+  const bytes: Uint8Array<ArrayBuffer> = exactTrap
+    ? stoppableProgram(program, program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM, true).code.emit()
+    : program.bytes as Uint8Array<ArrayBuffer>
   assertWasmCompilable(bytes)
   try { return keepSide(key, new WebAssembly.Module(bytes)) } catch (error) {
     // A page's main thread compiles only small modules in a call
@@ -1507,13 +1489,9 @@ export async function precompileSideModule(program: WasmContinuationProgram, exa
   const key = exactTrap ? `${program.moduleHash}:exactTrap` : program.moduleHash
   if (compiledSides.has(key) || !knownTransform(program.format) || await digestAsync(program.bytes) !== program.moduleHash) return
   try {
-    let bytes: Uint8Array<ArrayBuffer>
-    if (exactTrap) {
-      const steps = stoppableProgram(program, program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM, true).code.emit()
-      for (;;) { const s = steps.next(); if (s.done === true) { bytes = s.value; break } }
-    } else {
-      bytes = program.bytes as Uint8Array<ArrayBuffer>
-    }
+    const bytes: Uint8Array<ArrayBuffer> = exactTrap
+      ? stoppableProgram(program, program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM, true).code.emit()
+      : program.bytes as Uint8Array<ArrayBuffer>
     assertWasmCompilable(bytes)
     keepSide(key, await WebAssembly.compile(bytes))
   } catch { /* the `dlopen` reports it */ }

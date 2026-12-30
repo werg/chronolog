@@ -438,20 +438,6 @@ export function prollyValueLinks(value: Uint8Array): readonly string[] {
   return [...found].sort()
 }
 
-export interface ProllyMerkleStep {
-  /** Side of the sibling subtree relative to the proven node. */
-  readonly side: 'left' | 'right'
-  /** Entry count of the sibling subtree (>= 1). */
-  readonly count: number
-  /** 32-byte Merkle hash of the sibling subtree. */
-  readonly hash: Uint8Array
-}
-
-export interface ProllyLevelProof {
-  /** Bottom-up binary Merkle steps inside this Prolly node. */
-  readonly steps: readonly ProllyMerkleStep[]
-}
-
 export interface MerkleLeafItem {
   readonly count: number
   readonly hash: Uint8Array
@@ -559,33 +545,6 @@ export function computeBinaryMerkleRoot(items: readonly MerkleLeafItem[]): Merkl
     throw new Error('PROLLY_MERKLE_EMPTY: binary Merkle root requires at least one item')
   }
   return computeSubtree(items, 0, items.length)
-}
-
-/** Extract the bottom-up blinded sibling path for `targetIndex` within `items`. */
-export function buildBinaryMerkleSteps(
-  items: readonly MerkleLeafItem[],
-  targetIndex: number,
-): readonly ProllyMerkleStep[] {
-  if (targetIndex < 0 || targetIndex >= items.length) {
-    throw new Error('PROLLY_MERKLE_INDEX_OUT_OF_RANGE')
-  }
-  const steps: ProllyMerkleStep[] = []
-  const descend = (start: number, end: number): void => {
-    const len = end - start
-    if (len === 1) return
-    const split = start + largestPowerOfTwoLessThan(len)
-    if (targetIndex < split) {
-      descend(start, split)
-      const sibling = computeSubtree(items, split, end)
-      steps.push({ side: 'right', count: sibling.count, hash: copyBytes(sibling.hash) })
-    } else {
-      descend(split, end)
-      const sibling = computeSubtree(items, start, split)
-      steps.push({ side: 'left', count: sibling.count, hash: copyBytes(sibling.hash) })
-    }
-  }
-  descend(0, items.length)
-  return steps
 }
 
 // ---------------------------------------------------------------------------

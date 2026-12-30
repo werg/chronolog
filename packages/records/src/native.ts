@@ -193,13 +193,15 @@ export class NativeBytesStore implements BytesStore {
    * Not one snapshot: `iterateEntries` is that. */
   async *iteratePrefix(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry> {
     const past = options?.after !== undefined && options.after >= prefix ? options.after : undefined
+    const upper = prefix.length > 0 ? prefix + '\uffff' : undefined
+    if (upper !== undefined && past !== undefined && past >= upper) return
     if (prefix.length > 0 && past === undefined) {
       const exact = await this.get(prefix)
       if (exact !== null) yield { key: prefix, value: exact }
     }
     let after = past ?? prefix
     for (;;) {
-      const page = await this.#enqueue(() => this.#request<BytesStoreEntry[]>('page', { after }))
+      const page = await this.#enqueue(() => this.#request<BytesStoreEntry[]>('page', { after, ...(upper === undefined ? {} : { upper }) }))
       if (page.length === 0) return
       for (const entry of page) {
         if (!entry.key.startsWith(prefix)) return
@@ -212,9 +214,10 @@ export class NativeBytesStore implements BytesStore {
   keys(prefix = ''): Promise<readonly string[]> {
     return this.#enqueue(async () => {
       const out: string[] = []
+      const upper = prefix.length > 0 ? prefix + '\uffff' : undefined
       let from = prefix
       for (;;) {
-        const page = await this.#request<string[]>('keyPage', { from })
+        const page = await this.#request<string[]>('keyPage', { from, ...(upper === undefined ? {} : { upper }) })
         for (const key of page) {
           if (!key.startsWith(prefix)) return out
           out.push(key)
@@ -228,21 +231,6 @@ export class NativeBytesStore implements BytesStore {
     const entries: BytesStoreEntry[] = []
     for await (const entry of this.iterateEntries()) entries.push(entry)
     return entries
-  }
-  putAllIfEmpty(entries: readonly BytesStoreEntry[]): Promise<boolean> {
-    if (entries.some(entry => !(entry.value instanceof Uint8Array) || entry.value.length > this.#maxValueBytes)) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
-    const captured = entries.map(entry => ({ key: entry.key, value: entry.value }))
-    return this.putStreamIfEmpty((async function* () { yield* captured })())
-  }
-  putStreamIfEmpty(entries: AsyncIterable<BytesStoreEntry>): Promise<boolean> {
-    return this.#enqueue(async () => {
-      if (!await this.#request<boolean>('restoreBegin')) return false
-      try {
-        for await (const entry of entries) await this.#request('restorePut', entry)
-        await this.#request('restoreCommit')
-        return true
-      } catch (error) { await this.#request('restoreAbort'); throw error }
-    })
   }
   checkpointWal(): Promise<void> { return this.#enqueue(() => this.#request('checkpoint')) }
   usageBytes(): number { if (this.#closed) throw new Error('BYTES_STORE_CLOSED'); return this.#usedBytes }

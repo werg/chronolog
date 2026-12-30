@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { casRef, computeCasHash } from '@chronolog/records'
-import { instrumentWasmModule } from '../../materializer/src/wasm-sandbox.js'
+import { instrumentWasmModule } from '../../materializer/src/wasm-instrumentation.js'
 import {
   WASI_PROCESS_ZK_COMMAND_SHA256, WASM_NATIVE_CHECKER_CAS_REF, WASM_NATIVE_CHECKER_METERED_SHA256, WASM_NATIVE_CHECKER_SHA256, WASM_NATIVE_CHECKER_SOURCES_SHA256,
 } from '../../materializer/src/wasm-native-checker-artifact.js'

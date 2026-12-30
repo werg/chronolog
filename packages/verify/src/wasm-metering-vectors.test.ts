@@ -4,7 +4,7 @@ import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import {
   instrumentWasmModule, WasmModuleRejectedError, WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT, type InstrumentWasmOptions,
-} from '../../materializer/src/wasm-sandbox.js'
+} from '../../materializer/src/wasm-instrumentation.js'
 
 interface Vector {
   readonly name: string

@@ -1,4 +1,0 @@
-import { defineConfig } from 'vitest/config'
-
-// The host's side of the prototypes: npx vitest run --config spikes/shown/vitest.config.ts   (at the repository's root)
-export default defineConfig({ test: { include: ['spikes/shown/host/**/*.test.ts'], testTimeout: 60_000 } })

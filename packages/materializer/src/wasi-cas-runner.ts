@@ -15,14 +15,14 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import type { DerivationRunner } from './derivation.js'
+import { WasmStackExhaustedError } from './sandbox-errors.js'
 import {
   instrumentWasmModule,
+  outOfFrames,
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_MAX_CALL_DEPTH,
-  WasmStackExhaustedError,
-} from './wasm-sandbox.js'
-import { outOfFrames } from './wasm-instrumentation.js'
+} from './wasm-instrumentation.js'
 
 /** Paths as the module names them (U+FEFF at the start is part of the name). */
 const pathText = new TextDecoder('utf-8', { ignoreBOM: true })

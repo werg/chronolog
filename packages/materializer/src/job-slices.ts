@@ -15,7 +15,7 @@ import { WASM_MERKLE_CHECKPOINT_FORMAT } from './wasm-checkpoint-parts.js'
 import { compileWasmContinuation, compileWasmContinuationSide } from './wasm-continuation-compiler.js'
 import { programCommitment, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 import { KEPT_STDIO_BYTES, putCheckpoint, putWasmContinuationProgram, readContinuationProgram, type StoredMerkleCheckpoint } from './wasi-proc-v3-quantum.js'
-import { FuelMeter } from './wasm-sandbox.js'
+import { FuelMeter } from './fuel.js'
 import { stableJson, type WasiProcessInvocation, wasiProcessQuestion } from './wasi-process-statement.js'
 
 const NONE = new Uint8Array()

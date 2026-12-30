@@ -16,7 +16,7 @@ npx chronolog inspect device.sqlite --log-id ... # inspect lockfiles, bundles, g
 
 ## TypeScript reducer types
 
-Add `"types": ["@chronolog/pack/reducer-env"]` to your `tsconfig.json` (or `/// <reference types="@chronolog/pack/reducer-env" />`) to get ambient module declarations for `chronolog:sqlite`, `chronolog:crypto`, `chronolog:cas`, `chronolog:wasm`, and `chronolog/*` standard modules. Import portable interfaces and `typedReducer` from `@chronolog/pack/reducer-types`.
+Add `"types": ["@chronolog/pack/reducer-env"]` to your `tsconfig.json` (or `/// <reference types="@chronolog/pack/reducer-env" />`) to get ambient module declarations for `chronolog:sqlite`, `chronolog:crypto`, `chronolog:cas`, and `chronolog/*` standard modules. Import portable interfaces and `typedReducer` from `@chronolog/pack/reducer-types`.
 
 ## Programmatic Exports
 
