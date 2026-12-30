@@ -54,16 +54,12 @@ it.each([['private', false], ['public', true]] as const)('a new device of a %s d
   }
   const store = new MemoryBytesStore()
   const fresh = await open(store)
-  expect(await came()).toEqual(expect.arrayContaining([...programs, ...first]))
-  await fresh.close()
-  // Another device whose store has the release's programs, from another log say
-  const other = new MemoryBytesStore()
-  for (const ref of Object.values(await seedStandardModules(new ContentAddressedStore({ store: other })))) standard.add(ref.slice('cas:sha256-'.length))
-  const seeded = await open(other)
+  // The page's own programs come along; the standard ones every build has, so they never do
+  for (const ref of Object.values(await seedStandardModules(new ContentAddressedStore({ store: new MemoryBytesStore() })))) standard.add(ref.slice('cas:sha256-'.length))
   const got = await came()
   expect(got.filter(hash => standard.has(hash))).toEqual([])
-  expect(got).toEqual(expect.arrayContaining(programs.filter(hash => !standard.has(hash))))
-  await seeded.close()
+  expect(got).toEqual(expect.arrayContaining([...programs, ...first].filter(hash => !standard.has(hash))))
+  await fresh.close()
   // One that comes back after so long that it starts from the newer state
   for (let i = 0; i <= SIGNED_AHEAD_ENTRIES; i++) await p.run(p.a, { commit: false })
   await p.settle(p.a)

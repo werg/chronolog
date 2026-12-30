@@ -13,6 +13,7 @@ import { assertNamedStored, claimedContent, packResults, resultRoots, takeResult
 import { exactNames, needsBindingSync, takesOver, syncBinding } from './binding-sync.js'
 import { type EntryOffer, LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
+import { HAS_DIGITS } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
 import { domainLabel, domainsOf, domainWith, foldEngineOptionsOf, fuelOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
 import { AtHost, type HostWatch } from './at-host.js'
@@ -7861,7 +7862,7 @@ export class LogSession {
 
   /** This build's standard programs: it needs none of them from anybody. That list tells only which build asks. */
   #standardHere(): string[] {
-    return this.#modulePrograms?.options.cas === undefined ? [] : [...STANDARD_BY_HASH.keys()]
+    return this.#modulePrograms?.options.cas === undefined ? [] : [...STANDARD_BY_HASH.keys()].map(hash => hash.slice(0, HAS_DIGITS))
   }
 
   /** Put those of `hashes` that are standard programs of this build into the store; gives back the others. */
