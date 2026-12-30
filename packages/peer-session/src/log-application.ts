@@ -2000,7 +2000,9 @@ export class LogApplicationSession {
     if (options.deferSync !== true) app.#kick(0)
     app.session.tagRelay = app.#tagRelay
     app.session.claimPeers = {
-      online: () => app.#signalEngine?.presence.active === true ? new Set(app.#signalEngine.presence.online().map(e => e.device)) : null,
+      online: () => app.#signalEngine !== null
+        ? (app.#signalEngine.presence.active ? new Set(app.#signalEngine.presence.online().map(e => e.device)) : null)
+        : (app.#pendingPresenceStart ? new Set() : null),
       ask: ask => { void app.#loadSignals().then(s => s.sendReserved(LOG_CLAIMS_TOPIC, ask, CLAIMS_ASKED_TTL_MS)).catch(() => undefined) },
     }
     app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
