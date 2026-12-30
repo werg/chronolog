@@ -21,7 +21,10 @@ const bare = (votes: ReturnType<typeof votesOf>) => votes.filter(({ seal }) => s
 async function page() {
   const passed = { ms: 0 }
   const page = await meshPage(3, { mesh: false, passed, finality: (_, [owner]) => committeePolicy([owner!.publicKeyHex], 'majority', { quietMs: 100, intervalMs: 200 }) }), [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
+  // The owner sees neither before both are there: else its own timer may vote on the first alone, which is then signed by itself
+  page.gates[0]!.paused = true
   for (const topic of ['feed', 'notes']) await writer.submit({ updates: [{ topic, command: 'add', input: topic }] })
+  page.gates[0]!.paused = false
   passed.ms += 5_000
   return { owner, writer, open: (i: number, peers?: boolean) => page.open(i, peers), final: (app: LogApplicationSession) => ['feed', 'secret'].map(domain => app.session.finality(domain).finalThroughMs) }
 }
