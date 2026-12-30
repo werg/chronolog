@@ -64,8 +64,7 @@ export function digestReplica(app: LogApplicationSession, factIds: Readonly<Reco
       for (let i = 0; ; i++) {
         const outcome = engine.getOutcome(factId, i)
         if (outcome === undefined) break
-        const { continuation: _continuation, ...rest } = outcome
-        parts.push(rest)
+        parts.push(outcome)
       }
       outcomes[`${spec.domain}/${factId}`] = canonicalJson(JSON.parse(JSON.stringify(parts)) as JsonValue)
     }

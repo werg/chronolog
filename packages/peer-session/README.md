@@ -300,7 +300,7 @@ The main entry also reads content lists and blobs (`contentListNodes`, `contentR
 | --- | --- |
 | `/browser`, `/worker` | Browser storage, tab ownership, log RPC and worker services |
 | `/rtc-connections` | What `/browser` loads by itself to serve WebRTC connections. A page that serves the package's files serves this one too |
-| `/live-view` | Reactive views (`createLiveView`, `createViewStore`) and stale picture snapshots (`LiveViewSnapshot`, `PagePictures`) |
+| `/live-view` | Reactive views (`createLiveView`, `createTopicReader`) and stale picture snapshots (`LiveViewSnapshot`, `PagePictures`) |
 | `/log-service` | Host a log service, connect over HTTP or serve an application over a message port |
 | `/signing` | ML-DSA-65 and the signed-record codec (`signRecord`, `verifyRecord`, `createSigningIdentity`, `importSigningIdentity`, `exportSigningIdentity`) for a host, CLI or tab that signs or verifies without a session |
 | `/canonical` | Canonical CBOR, SHA-256, `principalOf`, and byte/hex helpers without importing the full session |
@@ -316,7 +316,6 @@ The main entry also reads content lists and blobs (`contentListNodes`, `contentR
 | `/proofs` | A run that somebody hands you: `verifyWasiProcessProof` with `wasiProcessOutput` and `wasiProcessFuel`, and `installProcessProofVerifier` for a Worker |
 | `/committee` | A committee member's seat (`joinCommittee`, `createCommitteeEngine`) and the journal of what a key signed (`ProtocolStepJournal`) |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |
-| `/sandbox` | `QuickJsSandbox`, the reducer engine on the calling thread, to run a program outside a session. It comes without what runs processes, which `/kernel` loads too |
 | `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
 | `/webrtc`, `/webrtc-native` | Browser and Node transports |

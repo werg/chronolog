@@ -153,8 +153,13 @@ export function wasmArtifactInputs(): string[] {
 }
 
 /** Package `exports` entries for all bundled WASM / manifest subpaths. */
-export function wasmExportMap(): Record<string, string> {
-  return Object.fromEntries(WASM_ARTIFACTS.map(artifact => [artifact.exportPath, `./${artifact.tarballPath}`]))
+export function wasmExportMap(): Record<string, string | { readonly types: string; readonly default: string }> {
+  return Object.fromEntries(WASM_ARTIFACTS.map(artifact => [
+    artifact.exportPath,
+    artifact.exportPath.endsWith('.wasm')
+      ? { types: './wasm-module.d.ts', default: `./${artifact.tarballPath}` }
+      : `./${artifact.tarballPath}`,
+  ]))
 }
 
 /** Collect third-party Cargo notices for every Rust crate compiled into a bundled WASM artifact. */

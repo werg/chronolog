@@ -135,6 +135,7 @@ export function assertNegentropyMessage(message: NegentropyMessage): void {
       bad('malformed range bound')
     }
     if (prev !== null && compareBounds(prev, upper) >= 0) bad('range bounds must increase')
+    const lower = prev ?? ZERO_BOUND
     prev = upper
     if (range.mode === 'fingerprint') {
       if (typeof range.fingerprint !== 'string' || !FINGERPRINT_PATTERN.test(range.fingerprint)) bad('malformed fingerprint')
@@ -142,6 +143,7 @@ export function assertNegentropyMessage(message: NegentropyMessage): void {
       if (!Array.isArray(range.ids)) bad('an idlist range needs ids')
       for (const item of range.ids!) {
         if (typeof item !== 'object' || item === null || !isTimestamp(item.timestamp) || !isNegentropyId(item.id)) bad('malformed id')
+        if (compareBounds(item, lower) < 0 || compareBounds(item, upper) >= 0) bad('idlist item outside range')
       }
     } else if (range.mode !== 'skip') {
       bad('unknown range mode')
@@ -347,8 +349,7 @@ export class NegentropyReconciler {
           localSet.add(id)
           if (!remoteSet.has(id)) haveIds.push(id)
         }
-        for (let i = 0; i < remoteIds.length; i++) {
-          const id = remoteIds[i]!.id
+        for (const id of remoteSet) {
           if (!localSet.has(id)) needIds.push(id)
         }
         pushSkip(upper)

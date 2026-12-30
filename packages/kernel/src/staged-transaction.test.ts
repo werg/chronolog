@@ -85,40 +85,4 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     expect(engine.getTopicState('topicB')).toEqual({ count: 1, seenA: 7 })
     expect(seen.at(-1)).toBe(okFact.request!.id)
   })
-
-  it('commits cooperative yielded outcomes with DurableContinuation', async () => {
-    const seed = new Uint8Array(32).fill(11)
-    const prog: DomainProgram = {
-      hash: PROG_HASH,
-      reduce(_state, _command, _input, ctx) {
-        return {
-          state: { step: 1, ramRoot: 'e'.repeat(64) },
-          continuation: {
-            incarnation: 'inc-1',
-            branchId: LOG_ID,
-            expectedCheckpointRoot: 'e'.repeat(64),
-            inputCursor: 100,
-            consumedStepId: ctx.request.id,
-            kind: 'interpreter',
-            wakeAtMs: 5000,
-          },
-        }
-      },
-    }
-    const engine = new DomainFoldEngine({
-      domain: 'default',
-      label: 'public',
-      logId: LOG_ID,
-      costSchedule: DEFAULT_COST_SCHEDULE,
-    })
-    engine.registerProgram(prog)
-    engine.bindInitial('vm', PROG_HASH, { step: 0 })
-
-    const fact = entryBy(seed, 3000, { commands: [{ topic: 'vm', command: 'step', input: {} }] })
-    const res = await engine.fold([{ entry: fact, rules: makeOracle() }])
-
-    expect(res[0]?.status).toBe('yielded')
-    expect(res[0]?.continuation?.expectedCheckpointRoot).toBe('e'.repeat(64))
-    expect(engine.getTopicState('vm')).toEqual({ step: 1, ramRoot: 'e'.repeat(64) })
-  })
 })

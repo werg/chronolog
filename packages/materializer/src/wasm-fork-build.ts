@@ -45,10 +45,7 @@ export function compileForkBuild({ named, program, lowered }: ForkProgram, memor
 
 /** The same program with the fuel exact at every trap, from its `source`. It stops and goes on at the same places. */
 export function exactForkBuild(source: Uint8Array): Uint8Array<ArrayBuffer> {
-  const emitted = openPausing(source, undefined, true).emit()
-  let step = emitted.next()
-  while (step.done !== true) step = emitted.next()
-  return step.value
+  return openPausing(source, undefined, true).emit()
 }
 
 /** What a kept build says of its source. `null`: it is of a program that has no such form. */

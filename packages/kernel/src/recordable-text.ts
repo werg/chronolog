@@ -5,7 +5,8 @@ export const STATE_TEXT_MAX_BYTES = 64 * 1024 * 1024
 /** How deep a state may be nested. */
 export const STATE_MAX_DEPTH = 60
 
-const bytesOver = (text: string, max: number): boolean => text.length * 3 > max && (text.length > max || new TextEncoder().encode(text).length > max)
+const TEXT_ENCODER = new TextEncoder()
+const bytesOver = (text: string, max: number): boolean => text.length * 3 > max && (text.length > max || TEXT_ENCODER.encode(text).length > max)
 
 /** How deep each list and object is that can be kept. A state never changes, so the next one costs what is new in it. */
 const depths = new WeakMap<object, number>()
@@ -31,8 +32,19 @@ function depthOf(value: unknown, room: number): number | null {
     const depth = deepest === null ? null : depthOf(item, room - 1)
     deepest = deepest === null || depth === null ? null : Math.max(deepest, depth + 1)
   }
-  if (list) value.forEach(inside)
-  else for (const name in value) if (Object.hasOwn(value, name)) { if (bytesOver(name, STATE_NAME_MAX_BYTES)) { deepest = null; break } inside((value as Record<string, unknown>)[name]) }
+  if (list) {
+    for (let i = 0; i < value.length; i++) {
+      inside(value[i])
+      if (deepest === null) break
+    }
+  } else {
+    for (const name in value) {
+      if (!Object.hasOwn(value, name)) continue
+      if (bytesOver(name, STATE_NAME_MAX_BYTES)) { deepest = null; break }
+      inside((value as Record<string, unknown>)[name])
+      if (deepest === null) break
+    }
+  }
   if (deepest !== null) depths.set(value, deepest)
   return deepest
 }
@@ -55,22 +67,35 @@ export class TextKeysMergedError extends Error {
  */
 export function wellFormedText<T>(value: T): T
 export function wellFormedText(value: unknown): unknown {
-  if (typeof value === 'string') return value.toWellFormed()
+  if (typeof value === 'string') return value.isWellFormed() ? value : value.toWellFormed()
   if (Array.isArray(value)) {
-    const items = value.map(item => wellFormedText(item as unknown))
-    return items.some((item, i) => item !== value[i]) ? items : value as unknown[]
+    let copy: unknown[] | null = null
+    for (let i = 0; i < value.length; i++) {
+      const item: unknown = value[i]
+      const fixed = wellFormedText(item)
+      if (fixed !== item) {
+        if (copy === null) copy = value.slice(0, i)
+      }
+      if (copy !== null) copy.push(fixed)
+    }
+    return (copy ?? value) as unknown[]
   }
   if (value === null || typeof value !== 'object') return value
   const proto: unknown = Object.getPrototypeOf(value)
   if (proto !== Object.prototype && proto !== null) return value
-  const keys = new Set<string>()
+  const record = value as Record<string, unknown>
   let changed = false
-  const entries = Object.entries(value).map(([key, item]) => {
-    const fixedKey = key.toWellFormed(), fixedItem = wellFormedText(item as unknown)
-    if (keys.has(fixedKey)) throw new TextKeysMergedError(fixedKey)
-    keys.add(fixedKey)
-    changed ||= fixedKey !== key || fixedItem !== item
-    return [fixedKey, fixedItem] as const
-  })
-  return changed ? Object.fromEntries(entries) : value
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue
+    if (!key.isWellFormed() || wellFormedText(record[key]) !== record[key]) { changed = true; break }
+  }
+  if (!changed) return value
+  const out: Record<string, unknown> = proto === null ? Object.create(null) as Record<string, unknown> : {}
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue
+    const fixedKey = key.isWellFormed() ? key : key.toWellFormed()
+    if (Object.hasOwn(out, fixedKey)) throw new TextKeysMergedError(fixedKey)
+    out[fixedKey] = wellFormedText(record[key])
+  }
+  return out
 }

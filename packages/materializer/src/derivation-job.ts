@@ -82,6 +82,8 @@ export interface DerivationJobResult {
    * thread that ran it, with the same `env`, once this answer is on its way.
    */
   readonly after?: DerivationJob
+  /** Emitted module refs stored by `keep-builds`, to register with `env.programBuilds.keep` after durable CAS adoption. */
+  readonly kept?: readonly { readonly key: string; readonly ref: string }[]
 }
 
 /** Run `job` against `env` (on whichever thread calls it). */
@@ -113,8 +115,8 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
     const { createEmittedModuleBuilds } = await import('./wasi-proc-v3-quantum.js')
     const emitted = createEmittedModuleBuilds({ cas: env.cas, partition: job.partition, builds: env.programBuilds })
     for (const program of job.programs) emitted.saw!(program)
-    await emitted.keep!()
-    return { output: true }
+    const kept = await emitted.keep!({ defer: true })
+    return { output: true, ...(kept.length === 0 ? {} : { kept }) }
   }
   if (job.kind === 'side-build') {
     if (env.programBuilds === undefined) return { output: false }

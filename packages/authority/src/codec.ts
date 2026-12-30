@@ -18,32 +18,37 @@ function normalized(value: unknown, depth = 0): unknown {
   check(value !== null && typeof value === 'object' && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null), 'RECORD_INVALID')
   return Object.fromEntries(Object.keys(value).sort().map(key => [key, normalized((value as Record<string, unknown>)[key], depth + 1)]))
 }
+const RECORD_ENCODER = new TextEncoder()
+const RECORD_DECODER = new TextDecoder('utf-8', { fatal: true })
+
 export function encodeRecord(value: unknown): Uint8Array {
-  const bytes = new TextEncoder().encode(JSON.stringify(normalized(value)))
+  const bytes = RECORD_ENCODER.encode(JSON.stringify(normalized(value)))
   check(bytes.length <= 32 * 1024 * 1024, 'RECORD_BYTES_LIMIT'); return bytes
 }
 export function decodeRecord<T>(bytes: Uint8Array): T {
   check(bytes.length <= 32 * 1024 * 1024, 'RECORD_BYTES_LIMIT')
-  const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes), (_key, item: unknown) => {
+  const value: unknown = JSON.parse(RECORD_DECODER.decode(bytes), (_key, item: unknown) => {
     if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
       const record = item as Record<string, unknown>
       if (Object.keys(record).length === 1 && typeof record.$bytes === 'string') { check(/^(?:[0-9a-f]{2})*$/u.test(record.$bytes), 'RECORD_BYTES_INVALID'); return hexToBytes(record.$bytes) }
-      if (Object.keys(record).length === 1 && typeof record.$integer === 'string') { check(/^-?(?:0|[1-9][0-9]*)$/u.test(record.$integer), 'RECORD_INTEGER_INVALID'); return BigInt(record.$integer) }
+      if (Object.keys(record).length === 1 && typeof record.$integer === 'string') {
+        if (record.$integer === '-0') throw Object.assign(new Error('RECORD_INVALID'), { code: 'RECORD_INVALID' })
+        check(/^-?(?:0|[1-9][0-9]*)$/u.test(record.$integer), 'RECORD_INTEGER_INVALID')
+        return BigInt(record.$integer)
+      }
     }
     return item
   })
-  check(equalRecord(value, decodeUncanonical(bytes)), 'RECORD_INVALID')
   check(equalBytes(encodeRecord(value), bytes), 'RECORD_NOT_CANONICAL')
   return value as T
 }
-function decodeUncanonical(bytes: Uint8Array): unknown { return JSON.parse(new TextDecoder().decode(bytes)) as unknown }
 export function equalRecord(a: unknown, b: unknown): boolean { return equalBytes(encodeRecord(a), encodeRecord(b)) }
 export async function recordDigest(value: unknown): Promise<string> { return bytesToHex(await sha256(encodeRecord(value))) }
 function signedBytes(domain: string, payload: unknown): Uint8Array { return encodeRecord(['chronolog/authored/v1', domain, payload]) }
 export async function signRecord<T>(domain: string, payload: T, identity: SigningIdentity): Promise<Signed<T>> {
   check(isSigningPublicKeyHex(identity.publicKey), 'AUTHORITY_HEX_INVALID')
   const captured = structuredClone(payload)
-  const signature = bytesToHex(new Uint8Array(await signMLDSA65(identity.privateKey, new Uint8Array(Uint8Array.from(signedBytes(domain, captured)).buffer))))
+  const signature = bytesToHex(new Uint8Array(await signMLDSA65(identity.privateKey, signedBytes(domain, captured))))
   const result = { payload: captured, signer: identity.publicKey, signature }
   await verifyRecord(domain, result, identity.publicKey); return result
 }

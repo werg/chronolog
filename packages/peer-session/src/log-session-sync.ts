@@ -8,7 +8,7 @@ import type { KeyOf, WholeKey } from './log-keys.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { BootResponse, DomainRecord, GivenEntry, SubmitEntryResult, SessionSyncResult, PendingOutboxItem, PutContentRequest } from './log-session-types.js'
-import { SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, errorMessage } from './log-session-wire-limits.js'
+import { SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, errorMessage, isRefusal } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
 
 /** Refusals a later sync may get past: the item stays in the outbox. */
@@ -176,8 +176,10 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               session.noteHostHolds(prepared.hashes)
               whole = prepared.results
             } catch (err) {
-              // If inline content fails (e.g. clock skew on put_content), it goes by itself, root by root
-              if ((err as { status?: unknown } | null)?.status === 429) throw err
+              // Only fall back to separate content upload on a service refusal (e.g. clock skew on
+              // put_content or inline-content rejection); transport/timeout/5xx/429 errors propagate
+              // instead of hammering an unreachable host with redundant requests.
+              if (!isRefusal(err)) throw err
               session.clearHostHolds()
               await session.publishDeclaredContent(domain, said)
               results = await session.submitEntries(domain, submitItems)
@@ -219,10 +221,12 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               continue
             }
             await session.sealForNow(list)
-            const again = given(session, list), retried = await session.submitEntries(domain, again)
-            session.publishResults(domain, retried.flatMap((res, i) => res.ok ? [list[i]!.entry] : []))
+            const ready = list.filter(item => item.row.entry !== undefined && session.pendingOutbox.includes(item))
+            if (ready.length === 0) continue
+            const again = given(session, ready), retried = await session.submitEntries(domain, again)
+            session.publishResults(domain, retried.flatMap((res, i) => res.ok ? [ready[i]!.entry] : []))
             for (const [i, res] of retried.entries()) {
-              const item = list[i]!
+              const item = ready[i]!
               if (res.ok) {
                 await settle(domain, item, res)
                 rewrappedCount += 1

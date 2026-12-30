@@ -273,8 +273,10 @@ export function readVote(head: Pick<EntryHead, 'domain' | 'at'>, parts: readonly
   for (const [name, ...values] of parts) {
     const [a, b, , d] = values, has = (count: number) => values.length === count
     if (name.startsWith('list/')) {
-      if (!has(2) || !isDigest(a) || (b !== null && !isCount(b)) || copies.has(a.join())) return null
-      copies.add(a.join())
+      if (!has(2) || !isDigest(a) || (b !== null && !isCount(b))) return null
+      const copyKey = bytesToHex(a)
+      if (copies.has(copyKey)) return null
+      copies.add(copyKey)
       list.push({ copy: a, at: b })
     } else if (name.startsWith('place/')) {
       const question = readQuestion(values, under, ofAuthority)

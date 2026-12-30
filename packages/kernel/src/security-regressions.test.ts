@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, encodeCanonicalCbor, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
 import {
+  assertNegentropyMessage,
   NegentropyReconciler,
 } from './negentropy.js'
 
@@ -31,6 +32,36 @@ describe('kernel security & consensus regressions', () => {
     }
     expect([...clientNeeds]).toEqual([allItems[252]!.id])
     expect([...serverNeeds]).toEqual([])
+  })
+
+  it('Negentropy rejects out-of-range idlist items and deduplicates remote idlist entries', () => {
+    const idA = '1'.repeat(64), idB = '2'.repeat(64), idC = '3'.repeat(64)
+    expect(() => assertNegentropyMessage({
+      v: 1,
+      ranges: [
+        { upperBound: { timestamp: 100, id: '' }, mode: 'skip' },
+        { upperBound: { timestamp: 200, id: '' }, mode: 'idlist', ids: [{ timestamp: 50, id: idA }] },
+      ],
+    })).toThrow('NEGENTROPY_INVALID_MESSAGE')
+    expect(() => assertNegentropyMessage({
+      v: 1,
+      ranges: [
+        { upperBound: { timestamp: 100, id: '' }, mode: 'idlist', ids: [{ timestamp: 100, id: idA }] },
+      ],
+    })).toThrow('NEGENTROPY_INVALID_MESSAGE')
+    const local = new NegentropyReconciler([{ timestamp: 10, id: idA }])
+    const res = local.reconcile({
+      v: 1,
+      ranges: [
+        {
+          upperBound: { timestamp: 100, id: '' },
+          mode: 'idlist',
+          ids: [{ timestamp: 20, id: idB }, { timestamp: 20, id: idB }, { timestamp: 30, id: idC }],
+        },
+      ],
+    })
+    expect(res.needIds).toEqual([idB, idC])
+    expect(res.haveIds).toEqual([idA])
   })
 })
 

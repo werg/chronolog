@@ -205,14 +205,34 @@ export function judgeChange(genesis: AuthorityGenesis, regs: AuthorityRegisters,
       : e.kind === 'in' ? [['shown', partyOf(e.subject), SETS.of(e.set)]]
         : e.kind === 'invited' ? [['shown', partyOf(e.subject), SETS.of(inviteSet(e.inviteId))]]
           : [[e.kind, keyParty(e.device).slice(1), personId(e.account)]])
-  const said = before.rights.change({ author: keyParty(by.author).slice(1), along: by.along.map(id => keyParty(id).slice(1)), at: by.at, facts, edits })
-  return 'wrote' in said ? null : { why: said.refused.why, who: said.refused.party === null ? null : nameOf(regs, next, said.refused.party), cap: capOf(said.refused.word), target: said.refused.place === '' ? PAGE : targetAt(said.refused.place) }
+  const refused = before.rights.check({ author: keyParty(by.author).slice(1), along: by.along.map(id => keyParty(id).slice(1)), at: by.at, facts, edits })
+  return refused === null ? null : { why: refused.why, who: refused.party === null ? null : nameOf(regs, next, refused.party), cap: capOf(refused.word), target: refused.place === '' ? PAGE : targetAt(refused.place) }
+}
+const PERSON_NAMES = new WeakMap<AuthorityRegisters, ReadonlyMap<string, string>>()
+function personNamesOf(regs: AuthorityRegisters): ReadonlyMap<string, string> {
+  const map = PERSON_NAMES.get(regs)
+  if (map !== undefined) return map
+  const built = new Map<string, string>()
+  const note = (who: string): void => {
+    if (who.startsWith('acct:')) {
+      const id = personId(who.slice(5))
+      if (!built.has(id)) built.set(id, who)
+    }
+  }
+  for (const account of regs.accounts.values()) note(accountSubject(account))
+  for (const who of memberIndex(regs).memberOf.keys()) note(who)
+  for (const who of regs.worksFor.keys()) note(who)
+  PERSON_NAMES.set(regs, built)
+  return built
 }
 function nameOf(regs: AuthorityRegisters, next: AuthorityRegisters, party: Party): string {
   const id = party.slice(1)
-  if (party[0] === '\x03') return `pid:${bytesToHex(Uint8Array.from(id, c => c.charCodeAt(0)))}`
+  if (party[0] === '\x03') {
+    const raw = new Uint8Array(id.length)
+    for (let i = 0; i < id.length; i++) raw[i] = id.charCodeAt(i)
+    return `pid:${bytesToHex(raw)}`
+  }
   if (party[0] === '\x01') return SETS.name(id.charCodeAt(0) | id.charCodeAt(1) << 8 | id.charCodeAt(2) << 16 | id.charCodeAt(3) << 24) ?? 'a set'
-  for (const r of [next, regs]) for (const who of [...r.accounts.values()].map(accountSubject).concat([...memberIndex(r).memberOf.keys()], [...r.worksFor.keys()])) if (who.startsWith('acct:') && personId(who.slice(5)) === id) return who
-  return 'somebody'
+  return personNamesOf(next).get(id) ?? (next === regs ? undefined : personNamesOf(regs).get(id)) ?? 'somebody'
 }
 const NOBODYS_ORG = packRow({ flags: ORG, sets: [], may: [] })

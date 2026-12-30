@@ -5,7 +5,7 @@
  * A read of the state that fails is never an outcome. The call ends and gives what was finished before; the parts are fetched and it goes on, or the fold stops
  * there and tries again (`FoldInterruptedError`). The program learns nothing of it.
  */
-import { bytesToHex, concatBytes, hexToBytes, isTemplate, isTopicName, sha256Sync, templateOf } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes, isTemplate, isTopicName, sha256Sync, takeOldest, templateOf } from '@chronolog/canonical'
 import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TopicTree, type TreeState } from '@chronolog/kernel'
 import type { StatePart } from '@chronolog/materializer'
 import type * as BatchHostModule from '@chronolog/materializer/batch-program'
@@ -279,7 +279,12 @@ export class BatchBinding implements BatchDomainProgram {
       so = { ...step, state: bare(state) }
       await pause()
     } while (so.next !== undefined)
-    if (state !== null) this.#adopted.set(key, new WeakRef(state))
+    if (state !== null) {
+      if (this.#adopted.size >= 256) {
+        for (const [k, ref] of this.#adopted) if (ref.deref() === undefined) this.#adopted.delete(k)
+      }
+      this.#adopted.set(key, new WeakRef(state))
+    }
     return { state }
   }
 
@@ -321,7 +326,7 @@ export class BatchBinding implements BatchDomainProgram {
       })
     }
     const out = names.map(name => this.#bounds.get(name)!)
-    for (const name of this.#bounds.keys()) { if (this.#bounds.size <= BOUNDS_KEPT) break; this.#bounds.delete(name) }
+    while (this.#bounds.size > BOUNDS_KEPT) takeOldest(this.#bounds)
     return out
   }
 
@@ -458,12 +463,19 @@ export class BatchBinding implements BatchDomainProgram {
     if (isTemplate(topic) || !topic.startsWith(this.#below)) return undefined
     const own = this.#own(topic)
     if (own === '') return undefined
-    const parts = own.split('/')
-    for (let i = parts.length; i >= 1; i--) {
+    await this.ready()
+    const ready = this.#now()
+    if (ready === null) return undefined
+    const parts = own.split('/'), keys = this.#access.keys(this.#domain)
+    let found: string | undefined
+    for (let i = 1; i <= parts.length; i++) {
       const prefix = this.#named(parts.slice(0, i).join('/'))
-      if (await this.held({ topic: prefix, atMs }, stateOf) !== null) return { topic: prefix, atMs }
+      const state = (await stateOf(prefix))?.state ?? null
+      if (state === null) continue
+      const h = await this.#call(ready, call => ready.program.held(this.#topic(prefix, state, keys), atMs, call))
+      if (h !== null) found = prefix
     }
-    return undefined
+    return found === undefined ? undefined : { topic: found, atMs }
   }
   /** Whether what `topic` holds is this program's own, or with `at` that of the one which stands there: neither has one of its own below that. */
   async owns(topic: string, at?: PlaceBelow, stateOf?: StateOf): Promise<boolean> {

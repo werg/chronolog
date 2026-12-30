@@ -62,16 +62,18 @@ const LINT_RULES: readonly LintRule[] = [
   },
 ]
 
-/** Strip comments and string literals (preserving line/column layout) so the linter avoids false positives. */
+/** Strip comments and string literals (preserving UTF-16 line/column layout) so the linter avoids false positives. */
 function maskCommentsAndStrings(source: string): string {
-  const chars = [...source]
+  const n = source.length
+  const chars = new Array<string>(n)
+  for (let k = 0; k < n; k++) chars[k] = source[k]!
   let i = 0
-  while (i < chars.length) {
+  while (i < n) {
     const c = chars[i]!
     const next = chars[i + 1]
     // Single-line comment
     if (c === '/' && next === '/') {
-      while (i < chars.length && chars[i] !== '\n') {
+      while (i < n && chars[i] !== '\n') {
         chars[i] = ' '
         i++
       }
@@ -82,11 +84,11 @@ function maskCommentsAndStrings(source: string): string {
       chars[i] = ' '
       chars[i + 1] = ' '
       i += 2
-      while (i < chars.length && !(chars[i] === '*' && chars[i + 1] === '/')) {
+      while (i < n && !(chars[i] === '*' && chars[i + 1] === '/')) {
         if (chars[i] !== '\n') chars[i] = ' '
         i++
       }
-      if (i + 1 < chars.length) {
+      if (i + 1 < n) {
         chars[i] = ' '
         chars[i + 1] = ' '
         i += 2
@@ -100,11 +102,11 @@ function maskCommentsAndStrings(source: string): string {
       const prefix = source.slice(Math.max(0, i - 16), i)
       const isImportSpec = /(?:from\s+|import\s*\(\s*)$/u.test(prefix)
       i++
-      while (i < chars.length) {
+      while (i < n) {
         if (chars[i] === '\\') {
           if (!isImportSpec) {
             chars[i] = ' '
-            if (i + 1 < chars.length && chars[i + 1] !== '\n') chars[i + 1] = ' '
+            if (i + 1 < n && chars[i + 1] !== '\n') chars[i + 1] = ' '
           }
           i += 2
           continue
@@ -158,7 +160,7 @@ export function lintDeterminism(source: string, file = 'index.js'): readonly Det
   return diagnostics
 }
 
-const BUILTIN_IMPORT_RE = /(?:from\s*['"]|import\s*['"]|import\s*\(\s*['"])(chronolog:(?:crypto|cas|sqlite|wasm|pages|prolly))['"]/gu
+const BUILTIN_IMPORT_RE = /(?:from\s*['"]|import\s*['"]|import\s*\(\s*['"])(chronolog:(?:crypto|cas|blob|sqlite|wasm|pages|prolly|derive))['"]/gu
 
 /** Auto-detect minimal chronolog:* builtins imported by JS/TS source files. */
 export function detectRequiredBuiltins(sources: Iterable<string>): readonly ChronologBuiltinName[] {

@@ -18,6 +18,7 @@
  */
 import { bytesToHex } from './bytes.js'
 import { HostFaultError } from './host-fault.js'
+import { takeOldest } from './oldest.js'
 import { perfCount } from './perf.js'
 import { sha256Sync } from './sync-hash.js'
 
@@ -366,10 +367,9 @@ export class WasmModuleCache<K = string> {
       this.#ready.size > 1 &&
       (this.#totalBytes > budget || (this.#maxEntries !== undefined && this.#ready.size > this.#maxEntries))
     ) {
-      const oldestKey = this.#ready.keys().next().value as K
-      const oldest = this.#ready.get(oldestKey)!
-      this.#ready.delete(oldestKey)
-      this.#totalBytes -= oldest.bytes
+      const evicted = takeOldest(this.#ready)
+      if (evicted === undefined) break
+      this.#totalBytes -= evicted[1].bytes
     }
     return module
   }

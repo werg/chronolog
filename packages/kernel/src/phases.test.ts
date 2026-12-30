@@ -1,6 +1,7 @@
 import { openRules } from './log-rules.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { DomainFoldEngine, ProgramRejectedError, type DomainFoldContext, type DomainProgram, type FoldRow } from './domain-fold.js'
+import { TopicTree, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { entryBy } from './entry.fixture.js'
 import type { LogEntry } from './log-entry.js'
 
@@ -96,5 +97,31 @@ describe('what stands above a topic has a say in what is written to it', () => {
     const apart = await run(true, false)
     expect(new Set(apart.out.map(o => o.split(':')[0])).size).toBeGreaterThan(2)
     for (const parallel of [true, false]) expect(await run(parallel, true)).toEqual(apart)
+  })
+  it('rolls back an accepted batch command when settle above refuses the fact', async () => {
+    const calls: string[] = []
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG })
+    const BATCH = 'b3'.repeat(32)
+    const mutated: TreeState = { root: new Uint8Array(32).fill(9), top: {} }
+    const batchProg: BatchDomainProgram = {
+      hash: BATCH,
+      bound: () => [{ fuel: 10, uses: [{ name: 'top/batch', how: 'write' }], signers: [] }],
+      async run(_commands, _topics, _sinceMs, done) {
+        done({ code: 'accepted', stage: '', fuel: 10, answer: new Uint8Array(0), states: [['top/batch', mutated]], adds: [] })
+      },
+      async merge(_topic, state) { return state },
+    }
+    e.registerProgram(above(TOP, calls, {
+      ...counts,
+      settle: () => ({ state: { settled: 'never' }, result: { refuse: 'settle denied' } }),
+    }))
+    e.bindInitial('top', TOP, {})
+    e.registerProgram(batchProg)
+    e.bindInitial('top/batch', BATCH, new TopicTree(null))
+    const fact = entryBy(seed, 2_000, { log: LOG, commands: [{ topic: 'top/batch', command: 'run', input: new Uint8Array([1, 2, 3]) }] })
+    const outcomes = await e.fold([{ entry: fact, rules: openRules() }])
+    expect(outcomes.map(o => o.reason ?? o.status)).toEqual(['NOT_SETTLED:top: settle denied'])
+    expect(e.getTopicState('top')).toEqual({ asked: 1 })
+    expect(e.getTopicState('top/batch')).toEqual(new TopicTree(null))
   })
 })

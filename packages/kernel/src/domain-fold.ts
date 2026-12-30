@@ -15,7 +15,6 @@ import { ACK_OUTBOX, APPLY_OUTBOX, encodeOutboxHead, MAX_OUTBOX_DELIVER_BATCH, M
 import { EntryHistory, partOutcome } from './entry-history.js'
 import { markName, OnceMarks, type OnceMark } from './once-marks.js'
 import { commandIdOf, writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
-import type { DurableContinuation } from './contracts.js'
 import {
   DEFAULT_COST_SCHEDULE,
   SovereignFuelExhaustedError,
@@ -35,11 +34,10 @@ export interface CommandOutcomeRecord {
   /** Which of its entry's commands it is about (`do/n`). */
   readonly index: number
   readonly topic: string
-  readonly status: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
+  readonly status: 'accepted' | 'rejected' | 'fuel_exhausted'
   readonly reason?: string
   /** The topic whose program refused it, where that is another one than `topic`: a program below the one that was called. */
   readonly at?: string
-  readonly continuation?: DurableContinuation
   readonly usage: UsageVector
   readonly totalFuel: number
   /** What the command returned as its `result`, while its topic keeps it. */
@@ -451,7 +449,6 @@ export interface DomainProgram {
     ctx: DomainFoldContext,
   ): MaybePromise<{
     readonly state: unknown
-    readonly continuation?: DurableContinuation
     /**
      * Commands for other topics of this domain, run right after this part as the same author in the
      * same fact (derived applies). Each topic gets its own with one `applyFrom`, in the order it is
@@ -2432,7 +2429,7 @@ export class DomainFoldEngine {
                   opId: commandIdOf(entry, writing.commands.length + PHASES.indexOf(phase), layer, [...asking.keys()].indexOf(topic)), updates: writing.commands, updateIndex: 0, resultOf: () => undefined, clockMs: clockFor(program.hash), meter,
                 })
                 const { res, commit } = await reduceStaged(program, topic, getStagedState(topic), phase, { command: phase, arguments: { below: asks.map(b => ({ ...b, ...more(b.topic, b.index) })), ...more(topic) } }, ctx, true)
-                if (res.continuation !== undefined || (res.applies?.length ?? 0) > 0 || (res.outbox?.length ?? 0) > 0) throw new ProgramRejectedError('PHASE_SENDS', topic)
+                if ((res.applies?.length ?? 0) > 0 || (res.outbox?.length ?? 0) > 0) throw new ProgramRejectedError('PHASE_SENDS', topic)
                 commit()
                 const { refuse, given } = (res.result ?? {}) as { readonly refuse?: unknown; readonly given?: unknown }
                 if (refuse !== undefined) no ??= why(typeof refuse === 'string' ? refuse : 'REFUSED')
@@ -2456,7 +2453,7 @@ export class DomainFoldEngine {
         }
 
         /** What it made of its topics. Of a refused one that is all that stays of the entry. */
-        let batchLeft: Pick<FactChange, 'states' | 'adds' | 'written'> | undefined
+        let batchLeft: (Pick<FactChange, 'states' | 'adds' | 'written'> & { readonly refused: boolean }) | undefined
         const skipped = (index: number, topic: string): void => {
           stagedOutcomes.push({ factId, index, topic, status: 'rejected', reason: 'ATOMIC_FACT_SKIPPED_AFTER_FAILURE', usage: ZERO_USAGE, totalFuel: 0 })
         }
@@ -2672,7 +2669,6 @@ export class DomainFoldEngine {
             // They go from hand to hand and never through the state, where a later write could take
             // them up again. They are part of this part: its outcome covers them, and one refused refuses it.
             const applies = appliesOf(res.applies === undefined ? undefined : keptOutput(prog, res.applies, topic), topic)
-            if (applies.size > 0 && res.continuation !== undefined) throw new ProgramRejectedError('APPLY_YIELDED', topic)
             const applyUpdates = [...ctx.updates]
             for (const [target, commands] of applies) {
               note(programKey(target))
@@ -2711,16 +2707,15 @@ export class DomainFoldEngine {
                 // The part's outcome is all its author sees of it: it says which topic refused
                 throw error instanceof ProgramRejectedError ? new ProgramRejectedError(error.message, `topic ${target}`) : error
               })
-              // An apply is final: it neither yields nor applies further
-              if (applied.continuation !== undefined || (applied.applies?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
+              // An apply is final: it does not apply further
+              if ((applied.applies?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
               commitApplied()
             }
             outcome = {
               factId,
               index,
               topic: topic,
-              status: res.continuation !== undefined ? 'yielded' : 'accepted',
-              ...(res.continuation !== undefined ? { continuation: res.continuation } : {}),
+              status: 'accepted',
               ...(res.result !== undefined ? { result: res.result } : {}),
               ...(row.applies === true && applies.size > 0 ? { applies: [...applies].map(([topic, commands]) => ({ topic, commands })) } : {}),
               ...(asked !== undefined ? { deadlines: asked } : {}),
@@ -2777,7 +2772,7 @@ export class DomainFoldEngine {
               const next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
               for (const [name, state] of done.states) next.set(name, new TopicTree(state))
               for (const [name, add] of done.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
-              batchLeft = { states: next, adds, written: done.code === 'accepted' ? uses.filter(u => u.how === 'write').map(u => u.name) : [] }
+              batchLeft = { states: next, adds, written: done.code === 'accepted' ? uses.filter(u => u.how === 'write').map(u => u.name) : [], refused: done.code !== 'accepted' }
             }
             const no = refused !== null ? { reason: refused } : done!.code === 'accepted' ? undefined : refusedBy(topic, done!)
             if (no !== undefined) factFailed = true
@@ -2793,6 +2788,9 @@ export class DomainFoldEngine {
           const refused = await askAbove('settle', (topic, index) => (index === undefined ? { sent: sent.filter(s => s.topic.startsWith(`${topic}/`)) } : { result: stagedOutcomes.find(o => o.index === index)?.result ?? null }))
           if (refused !== null) {
             factFailed = true
+            // An accepted batch command's mutations must not commit when `settle` refuses the fact;
+            // only a fee charged by a batch command that refused itself stays.
+            if (batchLeft !== undefined && !batchLeft.refused) batchLeft = undefined
             for (const [i, o] of stagedOutcomes.entries()) stagedOutcomes[i] = { factId, index: o.index, topic: o.topic, status: 'rejected', reason: refused, usage: o.usage, totalFuel: o.totalFuel }
           }
         }
@@ -2812,7 +2810,7 @@ export class DomainFoldEngine {
         }
 
         for (const rec of stagedOutcomes) {
-          const finalRec: CommandOutcomeRecord = factFailed && (rec.status === 'accepted' || rec.status === 'yielded')
+          const finalRec: CommandOutcomeRecord = factFailed && rec.status === 'accepted'
             ? {
                 factId: rec.factId,
                 index: rec.index,

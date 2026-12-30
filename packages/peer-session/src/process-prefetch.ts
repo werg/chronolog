@@ -1,5 +1,6 @@
 /** Fetching ahead what a process of `wasi-proc-v3` needs for its first step (docs/LAZY_MEMORY.md#idle-prefetch). Loaded with the first process. */
 import { continuationProgramRest, prefetchStartFiles, prefetchVfsDrive, readWasiProcV3Descriptor, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream, wasmCheckpointParts, wasiProcV3Packages } from '@chronolog/materializer/derivation-table'
+import type { ReducerSandbox } from '@chronolog/materializer/reducer-host'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { IdleFetch } from './idle-prefetch.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -14,7 +15,7 @@ export interface ProcessPrefetchAccess {
   /** `host.fetchBlob`, for what may be asked for by name (`LogSession.#blobOf`). */
   blob(host: LogServiceApi, ...asked: BlobAsked): Promise<Response | null>
   readonly closed: boolean
-  readonly sandbox: unknown
+  readonly sandbox: ReducerSandbox | undefined
   readonly hostHolds: (hashes: readonly string[]) => void
   /** A program names this image (`DerivationTableOptions.imageNamed`). */
   readonly imageNamed: (hash: string) => Promise<void>
@@ -56,10 +57,7 @@ export class ProcessPrefetch {
               if (warm !== null) {
                 streamed = true
                 this.#warmed.add(desc.program)
-                if (!this.#at.closed) {
-                  const sb = this.#at.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void } | undefined
-                  sb?.useWasmContinuation?.(warm.moduleHash, warm.module)
-                }
+                if (!this.#at.closed) this.#at.sandbox?.useWasmContinuation?.(warm.moduleHash, warm.module)
               }
             }
           } catch {
@@ -139,12 +137,7 @@ export class ProcessPrefetch {
         { onHostHolds: this.#at.hostHolds },
       )
       if (warm === null) return false
-      if (!this.#at.closed) {
-        const sb = this.#at.sandbox as {
-          readonly useMerkleMemory?: (rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]) => void
-        } | undefined
-        sb?.useMerkleMemory?.(warm.rootHash, warm.bytes, warm.leafPages)
-      }
+      if (!this.#at.closed) this.#at.sandbox?.useMerkleMemory?.(warm.rootHash, warm.bytes, warm.leafPages)
       return true
     } catch {
       return false
@@ -161,10 +154,7 @@ export class ProcessPrefetch {
     this.#warmed.add(programRef)
     try {
       const compiled = await warmWasiContinuationProgram(cas, programRef, 'public')
-      if (compiled !== null && !this.#at.closed) {
-        const sb = this.#at.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void } | undefined
-        sb?.useWasmContinuation?.(compiled.moduleHash, compiled.module)
-      }
+      if (compiled !== null && !this.#at.closed) this.#at.sandbox?.useWasmContinuation?.(compiled.moduleHash, compiled.module)
     } catch {
       // Best-effort execution-cache warm; allow a later retry if aborted or still downloading.
       this.#warmed.delete(programRef)

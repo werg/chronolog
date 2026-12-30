@@ -8,8 +8,9 @@ import { openEnds } from './authority-ends.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, deadlineDates, keepDeadlines, type OpenDate, type Rush, rushed, type ToldDeadlines, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName, concatBytes, nameInKey, ROOT_TOPIC } from '@chronolog/canonical'
-import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC } from './log-signals.js'
+import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC } from './log-signal-constants.js'
 import { APPLY_OUTBOX, MAX_OUTBOX_DELIVER_BATCH, decodeAnyEntry, decodeEntry, encodeEntry, flowRulePermitsRead, markName, markPath, MAX_ENTRY_CONTENT, onceMark, parseOutboxReceiverKey, readEntry, signDrafts, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot, readVote, type ShownRows } from '@chronolog/kernel'
+import { preloadRights } from '@chronolog/authority/rights'
 import { preloadStateTree, stateParts, type Path, type PartsTree } from '@chronolog/state-tree'
 import { selfWordValues } from '@chronolog/state-tree/shown'
 import { claimsIn } from '@chronolog/derivations'
@@ -646,6 +647,7 @@ export class LogService {
   /** What guests handed in, by log and domain (`#countGuest`). */
   readonly #guestRows = new Map<string, Map<string, Uint8Array>>()
 
+  #rightsReady = false
   /**
    * Run one call alone and commit its writes together. A call that throws writes nothing, and the
    * logs it touched are loaded again from the store.
@@ -653,6 +655,7 @@ export class LogService {
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
     const queued = performance.now()
     const next = this.#queue.then(async () => {
+      if (!this.#rightsReady) { await preloadRights(); this.#rightsReady = true }
       const started = performance.now()
       perfMax('service.queue.wait.maxMs', started - queued)
       this.#tx = new Map()

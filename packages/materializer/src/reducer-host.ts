@@ -614,6 +614,7 @@ class PoolWorker {
   readonly opened = new Map<number, SandboxMirror>()
   #sentQuickjs = new WeakSet<WebAssembly.Module>()
   #sentSqlite: WebAssembly.Module | null | undefined = undefined
+  #sentMerkleMemories = new Set<string>()
   /** The programs it keeps between their steps, by the checkpoint each stands at (its hash). */
   kept: ReadonlySet<string> = new Set()
   keptBytes = 0
@@ -672,6 +673,14 @@ class PoolWorker {
     if (!this.ready || this.loopback) return
     // A transport unable to clone modules can still run jobs from verified bytes.
     try { this.endpoint.postMessage({ t: 'wasm-continuation', moduleHash, module }) } catch { /* optional cache hint */ }
+  }
+
+  ensureMerkleMemory(rootHash: string | undefined): void {
+    if (rootHash === undefined || !this.ready || this.loopback || this.#sentMerkleMemories.has(rootHash)) return
+    const entry = this.#host.merkleMemories.get(rootHash)
+    if (entry === undefined) return
+    this.#sentMerkleMemories.add(rootHash)
+    this.shareMerkleMemory(rootHash, entry.bytes, entry.leafPages)
   }
 
   shareMerkleMemory(rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]): void {
@@ -782,7 +791,6 @@ class PoolWorker {
       clearTimeout(this.#startup)
       // Seed once, before queued jobs. Subsequent insertions are pushed directly.
       for (const [hash, module] of this.#host.wasmContinuations) this.shareContinuation(hash, module)
-      for (const [hash, entry] of this.#host.merkleMemories) this.shareMerkleMemory(hash, entry.bytes, entry.leafPages)
       if (this.#host.keptIdleMs !== undefined) this.keep({ idleMs: this.#host.keptIdleMs })
       this.#flush()
       this.#host.workerReady(this)
@@ -1015,18 +1023,24 @@ class WorkerSandbox implements ReducerSandbox {
       if (env.background === true && !this.#host.parallel) throw new ComputeSkippedError(job.kind)
       const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true, checkpoint: resumesAt(job), job: job.kind })
       this.#host.markJob(worker, job.kind)
+      let handedOff = false
       try {
         if (env.background === true && worker.loopback) throw new ComputeSkippedError(job.kind)
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
         const result = await this.#runJobOn(worker, job, env)
-        // Sent behind the answer and not waited for: the thread takes its calls in turn. Advice, so a failure is left be
-        if (result.after !== undefined) void this.#runJobOn(worker, result.after, env).catch(() => undefined)
+        // Sent behind the answer and not waited for: keep the worker accounted until `after` finishes
+        // so the pool never dispatches urgent calls onto a worker busy flushing emitted builds.
+        if (result.after !== undefined) {
+          const after = result.after
+          handedOff = true
+          void this.#runJobOn(worker, after, env).catch(() => undefined).finally(() => { this.#host.release(worker) })
+        }
         return result
       } catch (error) {
         if (!(error instanceof WorkersUnavailableError) || worker.loopback) throw error
       } finally {
-        this.#host.release(worker)
+        if (!handedOff) this.#host.release(worker)
       }
     }
   }
@@ -1036,6 +1050,7 @@ class WorkerSandbox implements ReducerSandbox {
     const cid = this.#host.casId(env.cas)
     this.#host.countCall(worker)
     worker.open(this.#sid, this.#options)
+    worker.ensureMerkleMemory(resumesAt(job))
     const context: HostReadContext = { job: env, builtins: this.#options.builtins }
     const hostReads = hostReadKinds(context)
     const message: ToWorker = worker.loopback
@@ -1046,7 +1061,11 @@ class WorkerSandbox implements ReducerSandbox {
     // The worker is ours and has just hashed it
     env.cas.adopt(reply.durable ?? [])
     settle(env.cas, reply)
-    return answer(reply, hostFailure) as DerivationJobResult
+    const result = answer(reply, hostFailure) as DerivationJobResult
+    if (result.kept !== undefined && env.programBuilds?.keep !== undefined) {
+      for (const { key, ref } of result.kept) await env.programBuilds.keep(key, ref)
+    }
+    return result
   }
 
   useWasmContinuation(moduleHash: string, module: WebAssembly.Module): void {
@@ -1783,7 +1802,6 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
       this.#merkleMemories.delete(oldest[0])
       this.#merkleMemoryBytes -= oldest[1].bytes.byteLength
     }
-    for (const worker of this.#workers) worker.shareMerkleMemory(rootHash, bytes, leafPages)
   }
 
   async close(): Promise<void> {

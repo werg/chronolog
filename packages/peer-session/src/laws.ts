@@ -406,5 +406,9 @@ export function isLawShown(shown: ReadonlyMap<string, ShownRecord>, program: str
   if (rec.by !== 'lemma') return true
   if (rec.from === null || rec.from === law) return false
   seen.add(key)
-  return isLawShown(shown, program, rec.from, seen) && isLawShown(shown, lemmaProgramId(rec.from, law), law, seen)
+  try {
+    return isLawShown(shown, program, rec.from, seen) && isLawShown(shown, lemmaProgramId(rec.from, law), law, seen)
+  } finally {
+    seen.delete(key)
+  }
 }

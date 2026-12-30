@@ -406,11 +406,16 @@ export async function loadZkSeat(source?: WebAssembly.Module | Uint8Array | Arra
   if (source === undefined && cachedRuntime) return cachedRuntime
   const load = async (): Promise<ZkSeatRuntime> => {
     const raw = source ?? await defaultWasmSource()
-    const mod = raw instanceof Uint8Array
-      ? await compileWasm(raw, 'zk-seat', { cacheCode: true })
-      : raw instanceof ArrayBuffer
-        ? await compileWasm(new Uint8Array(raw), 'zk-seat', { cacheCode: true })
-        : raw
+    let mod: WebAssembly.Module
+    if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) {
+      const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw)
+      if (!isVerifiedZkSeatWasm(bytes)) {
+        throw new Error('ZK_SEAT_WASM_HASH_MISMATCH: zk-seat.wasm bytes do not match pinned ZK_SHOWN_WASM_SHA256')
+      }
+      mod = await compileWasm(bytes, 'zk-seat', { cacheCode: true })
+    } else {
+      mod = raw
+    }
 
     const mem: { current: WebAssembly.Memory | null } = { current: null }
     const view = (): DataView => new DataView(mem.current!.buffer)
@@ -427,10 +432,7 @@ export async function loadZkSeat(source?: WebAssembly.Module | Uint8Array | Arra
         return 0
       },
       environ_get: () => 0,
-      clock_time_get(_id: number, _prec: number, at: number): number {
-        view().setBigUint64(at, BigInt(Math.round(performance.now() * 1e6)), true)
-        return 0
-      },
+      clock_time_get: () => WASI_ENOSYS,
       fd_write(_fd: number, vectors: number, count: number, written: number): number {
         let size = 0
         for (let i = 0; i < count; i++) {
@@ -466,20 +468,34 @@ export async function loadZkSeat(source?: WebAssembly.Module | Uint8Array | Arra
     }
     const readOut = (size: number): Uint8Array =>
       new Uint8Array(memory.buffer, exports.shown_at() >>> 0, size).slice()
+    const resetOnTrap = <T>(fn: () => T): T => {
+      try {
+        return fn()
+      } catch (err) {
+        if (source === undefined && err instanceof WebAssembly.RuntimeError && cachedRuntime === p) {
+          cachedRuntime = null
+        }
+        throw err
+      }
+    }
 
     return {
       statementBytes: STATEMENT_BYTES,
       proveRaw(statement: Uint8Array, secret: Uint8Array): Uint8Array {
         if (statement.length !== STATEMENT_BYTES) throw new Error(`ZK_SEAT: statement must be ${STATEMENT_BYTES} bytes`)
-        put(statement, secret)
-        const size = exports.shown_prove() >>> 0
-        if (size === 0) throw new Error('ZK_SEAT: invalid statement or secret input')
-        return readOut(size)
+        return resetOnTrap(() => {
+          put(statement, secret)
+          const size = exports.shown_prove() >>> 0
+          if (size === 0) throw new Error('ZK_SEAT: invalid statement or secret input')
+          return readOut(size)
+        })
       },
       checkRaw(statement: Uint8Array, proof: Uint8Array): boolean {
         if (statement.length !== STATEMENT_BYTES) return false
-        put(statement, proof)
-        return exports.shown_check() === 1
+        return resetOnTrap(() => {
+          put(statement, proof)
+          return exports.shown_check() === 1
+        })
       },
       memoryBytes: () => memory.buffer.byteLength,
     }

@@ -83,6 +83,7 @@ describe('the signed entry', () => {
     const raw = (format: number, list: unknown) => encodeKernelCbor([[format, head.log, 'notes', head.by, head.at], seedOf(3), list, [seal.signatures]])
     expect(() => decodeEntry(raw(3, parts(1)))).toThrow('ENTRY_FORMAT_UNKNOWN')
     expect(() => decodeEntry(raw(2, [['request', 'a'], ['request', 'b']]))).toThrow('ENTRY_PARTS')
+    expect(() => decodeEntry(raw(2, [['seal', seedOf(1)]]))).toThrow('ENTRY_PARTS')
     expect(() => decodeEntry(Uint8Array.of(...bytes, 0))).toThrow()
   })
 })

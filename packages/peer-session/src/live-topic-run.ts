@@ -10,7 +10,7 @@
  * It keeps what each tick ran with. An input that comes to what was predicted costs nothing, and otherwise it goes back no further
  * than to the last save before the first tick that differs. Ticks run again give nothing out.
  */
-import { canonicalJson } from './view-store.js'
+import { canonicalViewJson as canonicalJson } from './view-store.js'
 import type { LiveCommand, LiveOut, LiveProgram, LiveRows, LiveRuns, LiveSum } from './live-topic-program.js'
 
 export interface LiveRunOptions {

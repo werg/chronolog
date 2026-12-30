@@ -92,14 +92,15 @@ export function readAnswers(value: JsonValue | undefined): readonly GivenAnswer[
     if (part === null) return false
     if (part.head !== undefined) {
       const head = object(part.head)
-      return only('head') && i === 0 && !last && head !== null && Number.isSafeInteger(head.status) && isText(head.url) && Array.isArray(head.headers) &&
+      return only('head') && i === 0 && !last && head !== null && Number.isSafeInteger(head.status) &&
+        (head.status as number) >= 100 && (head.status as number) <= 599 && isText(head.url) && Array.isArray(head.headers) &&
         head.headers.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(isText))
     }
     if (part.end !== undefined) return only('end') && last && i > 0 && part.end === true
-    if (part.error !== undefined) return only('error', 'detail') && last && isText(part.error) && (part.detail === undefined || isText(part.detail))
+    if (part.error !== undefined) return only('error', 'detail') && last && isText(part.error) && part.error.length > 0 && (part.detail === undefined || (isText(part.detail) && part.detail.length <= 1024))
     const { data, size } = part, ref = isText(data) ? null : object(data)
-    if (!only('data', 'size') || i === 0 || last || !Number.isSafeInteger(size) || (size as number) < 0) return false
-    if (!isText(data)) return isText(ref?.bodyRef) && /^cas:sha256-[0-9a-f]{64}$/u.test(ref.bodyRef)
+    if (!only('data', 'size') || i === 0 || last || !Number.isSafeInteger(size) || (size as number) < 1) return false
+    if (!isText(data)) return ref !== null && Object.keys(ref).length === 1 && isText(ref.bodyRef) && /^cas:sha256-[0-9a-f]{64}$/u.test(ref.bodyRef)
     try { return base64ToBytes(data).byteLength === size } catch { return false }
   }
   if (!Array.isArray(value)) return null

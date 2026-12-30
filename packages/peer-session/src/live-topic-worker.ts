@@ -56,6 +56,7 @@ const messageOf = (cause: unknown): string => cause instanceof Error ? cause.mes
 /** The worker's side. `programs` are those a page may name instead of its topic's reducer. `cas` is the page's content, from which a program loads what it needs. */
 export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string, (args: unknown, cas: ContentAddressedStore) => Promise<LiveProgram> | LiveProgram>> = {}): void {
   let run: LiveRun | null = null, spent = 0
+  let sandbox: { dispose(): void } | null = null
   /** Content of the page, which a program reads through a store of its own: what it read it holds, checked, for as long as it runs. */
   let asking: PortBytesStore | null = null
   const contentOfPage = (): ContentAddressedStore => {
@@ -68,13 +69,17 @@ export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string,
   }
   const open = async (what: LiveSource, options: LiveRunOptions, state: unknown, kept?: LiveKept): Promise<LiveView> => {
     let program: LiveProgram
+    sandbox?.dispose()
+    sandbox = null
     if ('program' in what) {
       if (!Object.hasOwn(programs, what.program)) throw new Error(`LIVE_PROGRAM_UNKNOWN:${what.program}`)
       program = await programs[what.program]!(what.args, contentOfPage())
     } else {
       // Only a worker that runs one needs it, and a page loads this file too
-      const { binding, logId, at } = what, { QuickJsSandbox } = await import('@chronolog/materializer')
-      const bound = createModuleProgram({ ...binding, programHash: bindingProgramHash(binding) }, { logId, cas: contentOfPage(), sandbox: new QuickJsSandbox() })
+      const { binding, logId, at } = what, { QuickJsSandbox } = await import('@chronolog/materializer/quickjs-sandbox')
+      const nextSandbox = new QuickJsSandbox()
+      sandbox = nextSandbox
+      const bound = createModuleProgram({ ...binding, programHash: bindingProgramHash(binding) }, { logId, cas: contentOfPage(), sandbox: nextSandbox })
       program = reducerProgram(boundReduce(() => bound, at, fuel => { spent = Math.max(spent, fuel) }))
     }
     run?.close()
@@ -86,7 +91,7 @@ export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string,
     step: async (step: Parameters<LiveRun['step']>[0]) => ({ report: await run!.step(step), spent }),
     logged: (state: unknown) => run!.logged(state),
     sealing: (all: boolean, most?: number) => run!.sealing(all, most),
-    close: () => { run?.close(); run = null; asking?.close(new Error('LIVE_CLOSED')); port.removeEventListener('message', listen) },
+    close: () => { run?.close(); run = null; sandbox?.dispose(); sandbox = null; asking?.close(new Error('LIVE_CLOSED')); port.removeEventListener('message', listen) },
   }
   const listen = ({ data }: { readonly data: unknown }): void => {
     const asked = data as Partial<Asked> | null

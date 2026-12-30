@@ -6,7 +6,7 @@
  * instance; it sends the bytes a call may touch along with it, and gets those back that the call changed. Which device
  * has workers, and how fast they are, shows in no result.
  */
-import { bytesToHex, hashDomainSync, instantiateWasm, perfCount } from '@chronolog/canonical'
+import { bytesToHex, hashDomainSync, instantiateWasm, perfCount, takeOldest } from '@chronolog/canonical'
 import { CAS_COMPRESSION_MIN_BYTES, encodeCasBody, encodeCasBodyAsync, NATIVE_POOLED_DEFLATE_MIN_BYTES, type CasCompression, type CasOffload } from '@chronolog/records'
 import { computePoolCap, type ComputeEnvironment } from '@chronolog/kernel'
 import { PROCESS_TURN_FUEL } from './process-schedule.js'
@@ -56,8 +56,8 @@ type ToWorker =
   | { readonly t: 'emit'; readonly work: PausingWork }
   /** Emit a complete module variant from `prepared` data off-thread. */
   | { readonly t: 'emitModule'; readonly id: number; readonly prepared: Uint8Array; readonly pages: boolean; readonly exactTrap: boolean; readonly importMemory: boolean }
-  /** Hash canonical CAS nodes off-thread, transferring buffers both ways (zero copy). */
-  | { readonly t: 'hashCas'; readonly id: number; readonly buffers: readonly Uint8Array[] }
+  /** Hash packed canonical CAS nodes off-thread, transferring one contiguous buffer. */
+  | { readonly t: 'hashCas'; readonly id: number; readonly packed: Uint8Array; readonly lengths: readonly number[] }
   /** Compress packed canonical CAS nodes off-thread, transferring buffers both ways. */
   | { readonly t: 'compressCas'; readonly id: number; readonly packed: Uint8Array; readonly lengths: readonly number[]; readonly compression: CasCompression }
 
@@ -166,10 +166,13 @@ const MOST_EMITTING = 6
  */
 const WORTH_A_WORKER_BYTES = 2 * 1024 * 1024
 
+/** Most compiled programs kept on a single process worker before LRU eviction. */
+const WORKER_PROGRAMS_LIMIT = 32
+
 interface HeldWorker {
   readonly endpoint: ReducerWorkerEndpoint
-  /** The builds it has opened. */
-  readonly builds: Set<string>
+  /** The builds it has opened, in LRU order (capped in lockstep with `serveProcessWorker`). */
+  readonly builds: Map<string, 1>
   serve: ((message: FromWorker) => void) | null
   fail: ((error: Error) => void) | null
   /** Ends it when it had nothing to do for long. */
@@ -195,6 +198,9 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
     worker.serve = worker.fail = null
     worker.endpoint.setBusy?.(false)
     void Promise.resolve(worker.endpoint.terminate()).catch(() => undefined)
+    if (every.size === 0 && starting === 0 && utilityWaiters.length > 0) {
+      for (const waiter of utilityWaiters.splice(0)) waiter(null)
+    }
   }
   /** Told of a worker that has nothing to do, instead of it resting. */
   let wanted: ((worker: HeldWorker) => void) | null = null
@@ -261,11 +267,16 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
     return Math.max(1, Math.min(4, idle.length))
   }
   const sent = (id: number, items: readonly Uint8Array[]): { readonly message: ToWorker; readonly transfer: readonly ArrayBuffer[] } => {
-    const buffers = items.map(item => new Uint8Array(item))
-    return { message: { t: 'hashCas', id, buffers }, transfer: buffers.map(buffer => buffer.buffer) }
+    let bytes = 0
+    const lengths = new Array<number>(items.length)
+    for (let i = 0; i < items.length; i++) { lengths[i] = items[i]!.byteLength; bytes += lengths[i]! }
+    const packed = new Uint8Array(bytes)
+    let at = 0
+    for (const item of items) { packed.set(item, at); at += item.byteLength }
+    return { message: { t: 'hashCas', id, packed, lengths }, transfer: [packed.buffer] }
   }
   const start = (): void => {
-    const worker: HeldWorker = { endpoint: spawn(), builds: new Set(), serve: null, fail: null, idle: undefined }
+    const worker: HeldWorker = { endpoint: spawn(), builds: new Map(), serve: null, fail: null, idle: undefined }
     const begun = (): void => { starting--; worker.serve = worker.fail = null }
     starting++
     worker.serve = () => { begun(); rest(worker) }
@@ -309,11 +320,18 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
         said.push(message)
         told()
       }
+      const active = new Set([program, ...libraries].map(p => p.key))
       const sent = [program, ...libraries].map(({ key, source, exactTraps = false, module }) => {
         const known = worker.builds.has(key)
-        worker.builds.add(key)
+        worker.builds.delete(key)
+        worker.builds.set(key, 1)
         return { key, opened: known ? null : { source, exactTraps, module } }
       })
+      while (worker.builds.size > Math.max(WORKER_PROGRAMS_LIMIT, active.size)) {
+        const oldest = worker.builds.keys().next().value as string
+        if (active.has(oldest)) break
+        worker.builds.delete(oldest)
+      }
       post({ t: 'start', programs: sent, frames, image, fuel }, [image.memory.buffer as ArrayBuffer])
       perfCount('wasi-proc-v3.process-away')
       return {
@@ -520,14 +538,23 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
   const post = (message: FromWorker, transfer?: readonly ArrayBuffer[]): void => { port.postMessage(message, transfer) }
 
   const run = async ({ programs: sent, frames, image, fuel }: Extract<ToWorker, { t: 'start' }>): Promise<void> => {
+    const active = new Set(sent.map(({ key }) => key))
     const [entry, ...libraries] = sent.map(({ key, opened }) => {
       let found = programs.get(key)
       if (found === undefined) {
         if (opened === null) throw new Error('WASI_PROCESS_WORKER_BUILD')
-        programs.set(key, found = { key, ...opened, program: stoppableProgram(opened.source, opened.exactTraps) })
+        found = { key, ...opened, program: stoppableProgram(opened.source, opened.exactTraps) }
+      } else {
+        programs.delete(key)
       }
+      programs.set(key, found)
       return found
     }) as [OpenLibrary & { imagePages?: readonly number[] }, ...OpenLibrary[]]
+    while (programs.size > Math.max(WORKER_PROGRAMS_LIMIT, active.size)) {
+      const oldest = programs.keys().next().value as string
+      if (active.has(oldest)) break
+      takeOldest(programs)
+    }
     const { module } = entry
     const global = (name: string): WebAssembly.Global => exports[name] as WebAssembly.Global
     const size = (): number => memory.buffer.byteLength
@@ -620,11 +647,7 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
     if (message.t === 'emitModule') {
       let bytes: Uint8Array<ArrayBuffer> | null
       try {
-        const steps = openPausing(message.prepared, message.pages ? 'checked' : undefined, message.exactTrap, message.importMemory).emit()
-        for (;;) {
-          const step = steps.next()
-          if (step.done === true) { bytes = step.value; break }
-        }
+        bytes = openPausing(message.prepared, message.pages ? 'checked' : undefined, message.exactTrap, message.importMemory).emit()
       } catch {
         bytes = null
       }
@@ -632,7 +655,13 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
       return
     }
     if (message.t === 'hashCas') {
-      const hashes = message.buffers.map(buf => bytesToHex(hashDomainSync('cas', buf)))
+      const hashes = new Array<string>(message.lengths.length)
+      let at = 0
+      for (let i = 0; i < message.lengths.length; i++) {
+        const len = message.lengths[i]!
+        hashes[i] = bytesToHex(hashDomainSync('cas', message.packed.subarray(at, at + len)))
+        at += len
+      }
       post({ t: 'hashedCas', id: message.id, hashes })
       return
     }

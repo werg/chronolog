@@ -26,6 +26,7 @@ export interface WasiRunJob {
   readonly context: JsonValue
   readonly partition: CasPartition
   readonly drvHash?: string
+  readonly memoScope?: string
   readonly queryTopic?: ProcTopicQueryFn
 }
 

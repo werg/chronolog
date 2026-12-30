@@ -335,4 +335,33 @@ describe('laws of programs', () => {
     expect(sOwner.isLawShown(contractQ, lawB)).toBe(false)
     expect(sOwner.isLawShown(contractP, lawB)).toBe(true)
   })
+
+  it('evaluates diamond lemma DAGs without false-negative cycle rejection', async () => {
+    const { isLawShown, lemmaProgramId, shownId } = await import('./laws.js')
+    const prog = digest('diamond-prog')
+    const lawA = digest('diamond-A'), lawB = digest('diamond-B'), lawC = digest('diamond-C')
+    const rec = (program: string, law: string, by: 'proof' | 'lemma', from: string | null) => ({
+      program, law, by, from, output: null, marks: null, claims: [], atMs: 1, convicted: null,
+    })
+    // Diamond: (prog, C) via B -> needs (prog, B) [via A -> needs (prog, A) and (A->B, B)] and (B->C, C)
+    // Add shared lemma path where (B->C, C) itself depends on (B->C, A) -> shared leaf, and verify backtracking
+    const shown = new Map([
+      [shownId(prog, lawA), rec(prog, lawA, 'proof', null)],
+      [shownId(lemmaProgramId(lawA, lawB), lawB), rec(lemmaProgramId(lawA, lawB), lawB, 'proof', null)],
+      [shownId(prog, lawB), rec(prog, lawB, 'lemma', lawA)],
+      [shownId(lemmaProgramId(lawB, lawC), lawC), rec(lemmaProgramId(lawB, lawC), lawC, 'lemma', lawB)],
+      [shownId(lemmaProgramId(lawB, lawC), lawB), rec(lemmaProgramId(lawB, lawC), lawB, 'proof', null)],
+      [shownId(lemmaProgramId(lawB, lawC), lawC), rec(lemmaProgramId(lawB, lawC), lawC, 'proof', null)],
+      [shownId(prog, lawC), rec(prog, lawC, 'lemma', lawB)],
+    ])
+    expect(isLawShown(shown, prog, lawC)).toBe(true)
+    // True cycle is still rejected
+    const cyclic = new Map([
+      [shownId(prog, lawA), rec(prog, lawA, 'lemma', lawB)],
+      [shownId(prog, lawB), rec(prog, lawB, 'lemma', lawA)],
+      [shownId(lemmaProgramId(lawA, lawB), lawB), rec(lemmaProgramId(lawA, lawB), lawB, 'proof', null)],
+      [shownId(lemmaProgramId(lawB, lawA), lawA), rec(lemmaProgramId(lawB, lawA), lawA, 'proof', null)],
+    ])
+    expect(isLawShown(cyclic, prog, lawA)).toBe(false)
+  })
 })

@@ -445,21 +445,21 @@ function Waiting(): ReactNode {
   return long ? createElement('p', { role: 'status', style: { margin: '3rem 1.5rem', textAlign: 'center' } }, 'There is nothing to show yet. This device gets the app from the page\u2019s log, and the first time it also checks its proof.') : null
 }
 
-function Whole({ screen, theme, pictures, again }: { readonly screen: Screen; readonly theme: material.Theme; readonly pictures: Pictures; readonly again: () => void }): ReactNode {
+function Whole({ screen, theme, pictures, container, again }: { readonly screen: Screen; readonly theme: material.Theme; readonly pictures: Pictures; readonly container: Element; readonly again: () => void }): ReactNode {
   const all = useSyncExternalStore(screen.on, screen.whole)
   useEffect(() => { screen.observeDwell() }, [all, screen])
   useEffect(() => {
     const settle = () => { screen.observeDwell() }
     const mo = new MutationObserver(settle)
-    mo.observe(document.body, { childList: true, characterData: true, subtree: true })
-    document.addEventListener('transitionend', settle, { capture: true, passive: true })
-    document.addEventListener('animationend', settle, { capture: true, passive: true })
+    mo.observe(container, { childList: true, characterData: true, subtree: true })
+    container.addEventListener('transitionend', settle, { capture: true, passive: true })
+    container.addEventListener('animationend', settle, { capture: true, passive: true })
     return () => {
       mo.disconnect()
-      document.removeEventListener('transitionend', settle, true)
-      document.removeEventListener('animationend', settle, true)
+      container.removeEventListener('transitionend', settle, true)
+      container.removeEventListener('animationend', settle, true)
     }
-  }, [screen])
+  }, [screen, container])
   const content = screen.isFallback
     ? createElement(PicturesOf.Provider, { value: pictures }, all)
     : createElement(LibraryErrorBoundary, { onCrash: reason => screen.useFallback(reason) },
@@ -510,8 +510,10 @@ export async function show(element: Element, session: Session, options: ScreenOp
   const theme = material.createTheme(LOOKS, chosen ? themeOfLibrary(chosen) : {})
   if (chosen && element instanceof HTMLElement) for (const [name, value] of Object.entries(themeVars(chosen))) element.style.setProperty(name, value)
   watchPresses()
+  let closed = false, generation = 0
   let close = await start()
   async function start(): Promise<() => void> {
+    const myGen = ++generation
     const tab = crypto.randomUUID(), screen = new Screen({
       did: (count, did) => { session.extensions.call('app.did', [tab, count, did]).catch((error: unknown) => console.error(error)) },
       confirm: (count, sheetId, press, read) => { session.extensions.call('app.confirm', [tab, count, sheetId, press, read]).catch((error: unknown) => console.error(error)) },
@@ -530,11 +532,29 @@ export async function show(element: Element, session: Session, options: ScreenOp
         pictures.again()
       }).catch((error: unknown) => console.error(error))
     })
+    const cleanup = () => { deaf(); approvals.close(); root.unmount(); pictures.close(); session.extensions.call('app.close', [tab]).catch(() => {}) }
+    const reload = () => {
+      if (closed) return
+      close()
+      void start().then(
+        next => { if (closed || myGen !== generation) next(); else close = next },
+        (error: unknown) => console.error(error),
+      )
+    }
     element.classList.add('ui')
-    root.render([createElement(Whole, { key: 'app', screen, theme, pictures, again: () => { close(); void start().then(next => { close = next }) } }), createElement(ApprovalSheet, { key: 'approval', approvals }), createElement(OtherApps, { key: 'others', call: (name, args) => session.extensions.call(name, args) })])
-    await session.extensions.call('app.open', [tab])
-    await approvals.passkey()
-    return () => { deaf(); approvals.close(); root.unmount(); pictures.close(); session.extensions.call('app.close', [tab]).catch(() => {}) }
+    root.render([createElement(Whole, { key: 'app', screen, theme, pictures, container: element, again: reload }), createElement(ApprovalSheet, { key: 'approval', approvals }), createElement(OtherApps, { key: 'others', call: (name, args) => session.extensions.call(name, args) })])
+    try {
+      await session.extensions.call('app.open', [tab])
+      await approvals.passkey()
+    } catch (error) {
+      cleanup()
+      throw error
+    }
+    if (closed || myGen !== generation) {
+      cleanup()
+      return () => {}
+    }
+    return cleanup
   }
-  return () => close()
+  return () => { if (closed) return; closed = true; close() }
 }

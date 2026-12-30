@@ -170,19 +170,19 @@ export function wasiProgramBuilds(builds: ProgramBuilds, fetch?: (hashes: readon
  */
 export class BuildsAhead {
   /** What was asked for, so a step's preview and its commit ask once. */
-  readonly #added = new Set<string>()
+  readonly #added = new Map<string, 1>()
   readonly #queue: (() => Promise<void>)[] = []
   #running = 0
   /** Builds being made here now, by key, until the job making them ended. */
   readonly #making = new Map<string, Promise<void>>()
-  /** Builds a step was told there are none of: it compiles them itself. */
-  readonly #inSteps = new Set<string>()
+  /** Ref-counted builds a step was told there are none of: it compiles them itself (released when the step ends). */
+  readonly #inSteps = new Map<string, number>()
 
   /** Make the build `id` names with `build`, at most `runs` at a time. Advice: one that fails is left to the `dlopen`. */
   add(id: string, runs: number, builds: WasiProgramBuilds, build: (builds: WasiProgramBuilds) => Promise<unknown>): void {
     if (runs < 1 || this.#added.has(id)) return
-    if (this.#added.size >= 4096) this.#added.clear()
-    this.#added.add(id)
+    if (this.#added.size >= 4096) this.#added.delete(this.#added.keys().next().value!)
+    this.#added.set(id, 1)
     this.#queue.push(async () => {
       const keys: string[] = []
       let end!: () => void
@@ -216,11 +216,20 @@ export class BuildsAhead {
     }
   }
 
+  #dropInStep(key: string): void {
+    const count = this.#inSteps.get(key)
+    if (count === undefined) return
+    if (count <= 1) this.#inSteps.delete(key)
+    else this.#inSteps.set(key, count - 1)
+  }
+
   /**
    * `builds` as a step asks for them: a build being made now is waited for, not made twice. One still
-   * queued is not: its worker may be the one that would wait.
+   * queued is not: its worker may be the one that would wait. Call `release()` in `finally` so a
+   * failed or interrupted step never leaves a build key stuck in `#inSteps`.
    */
-  forRun(builds: WasiProgramBuilds): WasiProgramBuilds {
+  forRun(builds: WasiProgramBuilds): WasiProgramBuilds & { readonly release: () => void } {
+    const held = new Set<string>()
     return {
       ...builds,
       find: async (key, pinned) => {
@@ -232,12 +241,22 @@ export class BuildsAhead {
           const made = await builds.find(key, pinned)
           if (made !== undefined) return made
         }
-        this.#inSteps.add(key)
+        if (!held.has(key)) {
+          held.add(key)
+          this.#inSteps.set(key, (this.#inSteps.get(key) ?? 0) + 1)
+        }
         return undefined
       },
       built: async (key, programRef, format) => {
-        await builds.built(key, programRef, format)
-        this.#inSteps.delete(key)
+        try {
+          await builds.built(key, programRef, format)
+        } finally {
+          if (held.delete(key)) this.#dropInStep(key)
+        }
+      },
+      release: () => {
+        for (const key of held) this.#dropInStep(key)
+        held.clear()
       },
     }
   }

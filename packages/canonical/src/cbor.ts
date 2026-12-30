@@ -274,6 +274,10 @@ class Decoder {
     return value
   }
   private byte(): number { canonicalInvariant(this.offset < this.input.length, 'CBOR_INVALID', 'Unexpected end of CBOR input'); return this.input[this.offset++]! }
+  private view(size: number): Uint8Array {
+    canonicalInvariant(Number.isSafeInteger(size) && size >= 0 && this.offset + size <= this.input.length, 'CBOR_INVALID', 'Invalid or truncated CBOR byte range')
+    const value = this.input.subarray(this.offset, this.offset + size); this.offset += size; return value
+  }
   private bytes(size: number): Uint8Array {
     canonicalInvariant(Number.isSafeInteger(size) && size >= 0 && this.offset + size <= this.input.length, 'CBOR_INVALID', 'Invalid or truncated CBOR byte range')
     const value = this.input.slice(this.offset, this.offset + size); this.offset += size; return value
@@ -309,7 +313,7 @@ class Decoder {
     const size = Number(argument)
     const maxBignumBytes = Math.min(this.limits.maxBlobBytes, this.limits.maxBignumBytes ?? DEFAULT_MAX_BIGNUM_BYTES)
     canonicalInvariant(size <= maxBignumBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR bignum exceeds byte limit')
-    const bytes = this.bytes(size)
+    const bytes = this.view(size)
     canonicalInvariant(bytes.length > 8 && bytes[0] !== 0, 'CBOR_NON_CANONICAL', 'CBOR bignum is not minimally encoded')
     const magnitude = BigInt(`0x${bytesToHex(bytes)}`)
     canonicalInvariant(magnitude > MAX_UINT64, 'CBOR_NON_CANONICAL', 'CBOR bignum must use the ordinary integer representation')
@@ -334,7 +338,7 @@ class Decoder {
     canonicalInvariant(argument <= Number.MAX_SAFE_INTEGER, 'CBOR_LIMIT_EXCEEDED', 'CBOR collection is too large')
     const size = Number(argument)
     if (major === 2) { canonicalInvariant(size <= this.limits.maxBlobBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR blob exceeds limit'); return this.bytes(size) }
-    if (major === 3) { canonicalInvariant(size <= this.limits.maxTextBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR text exceeds limit'); return decodeUtf8(this.bytes(size)) }
+    if (major === 3) { canonicalInvariant(size <= this.limits.maxTextBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR text exceeds limit'); return decodeUtf8(this.view(size)) }
     if (major === 4) {
       canonicalInvariant(size <= this.limits.maxArrayItems, 'CBOR_LIMIT_EXCEEDED', 'CBOR array exceeds item limit')
       canonicalInvariant(size <= this.input.length - this.offset, 'CBOR_INVALID', 'Truncated CBOR array')

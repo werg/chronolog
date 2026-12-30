@@ -1968,7 +1968,8 @@ export class ContentAddressedStore {
       for (let at = 0; at < level.length;) {
         const batch: string[] = []
         const room = Math.min(128, Math.ceil((end - this.#retainedBytes) / READ_AHEAD_MISS_BYTES) - missed)
-        for (; at < level.length && batch.length < Math.max(room, 1); at++) {
+        if (room <= 0 || this.#retainedBytes >= end) return this.#retainedBytes - before
+        for (; at < level.length && batch.length < room; at++) {
           const hash = level[at]!
           if (seen.has(hash) || !HEX32.test(hash)) continue
           seen.add(hash)
@@ -1978,7 +1979,6 @@ export class ContentAddressedStore {
           else for (const link of held.links) next.push(link)
         }
         if (batch.length === 0) continue
-        if (room <= 0 || this.#retainedBytes >= end) return this.#retainedBytes - before
         const nodes = await this.getMany(batch, allowedPartition, { cache: false, view: true })
         for (const [i, node] of nodes.entries()) {
           if (node === null) { missed += 1; continue }

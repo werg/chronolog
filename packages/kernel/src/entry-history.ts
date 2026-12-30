@@ -14,7 +14,7 @@ export interface FoldedEntry {
 export type PartOutcome = { readonly answer: unknown } | { readonly refused: string; readonly at?: string } | { readonly unfinished: true }
 
 export const partOutcome = ({ status, reason, at, answer, result }: CommandOutcomeRecord): PartOutcome =>
-  status === 'accepted' ? { answer: answer ?? result ?? null } : status === 'yielded' ? { unfinished: true } : { refused: reason ?? status, ...(at === undefined ? {} : { at }) }
+  status === 'accepted' ? { answer: answer ?? result ?? null } : { refused: reason ?? status, ...(at === undefined ? {} : { at }) }
 
 interface Link { readonly count: number; before: Link | null; entry: FoldedEntry | null; end?: unknown }
 

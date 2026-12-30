@@ -205,4 +205,16 @@ export default defineReducer({
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('detects chronolog:blob and chronolog:derive builtins and keeps UTF-16 positions after astral characters', async () => {
+    const { detectRequiredBuiltins, lintDeterminism } = await import('./linter.js')
+    expect(detectRequiredBuiltins([
+      `import { put } from 'chronolog:blob';\nimport { derive } from 'chronolog:derive';\nexport default {};`,
+    ])).toEqual(['chronolog:blob', 'chronolog:derive'])
+    // Astral emoji before a forbidden construct must not shift column or break import-specifier preservation
+    const src = `const label = "🚀🎉";\nconst t = Date.now();\n`
+    const diags = lintDeterminism(src, 'emoji.ts')
+    expect(diags).toHaveLength(1)
+    expect(diags[0]).toMatchObject({ code: 'nondeterministic:date', line: 2, column: 11 })
+  })
 })

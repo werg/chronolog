@@ -245,6 +245,22 @@ describe('emitted module builds (Part B)', () => {
     expect(await createEmittedModuleBuilds({ cas, partition: 'public', builds }).find(program.preparedHash, UNGUARDED)).toEqual(bytes)
   })
 
+  it('releases BuildsAhead in-step keys when a run fails before calling built()', async () => {
+    const ahead = new BuildsAhead()
+    const run = ahead.forRun({ find: () => undefined, built: () => {} })
+    expect(await run.find('lib-key')).toBeUndefined()
+    // Simulate step failure before built(): release() must unblock subsequent background side-builds
+    run.release()
+    let bgFindResult: string | undefined = 'not-called'
+    await new Promise<void>(resolve => {
+      ahead.add('bg-1', 1, { find: () => undefined, built: () => {} }, async bgBuilds => {
+        bgFindResult = await bgBuilds.find('lib-key')
+        resolve()
+      })
+    })
+    expect(bgFindResult).toBeUndefined()
+  })
+
   // A stored program's `prepared` data is taken on its sender's word, as its `bytes` are: what one run is
   // given must not reach a run of another program that has the same `bytes`
   it('gives the form without page checks only to programs prepared as it was made from', async () => {

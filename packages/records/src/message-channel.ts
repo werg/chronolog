@@ -1,6 +1,8 @@
 import type { FramedPeerConnection } from './connection.js'
 
 import { frameLiveMessageChannel, type LiveMessageConnection } from './live-channel.js'
+import { PEER_MESSAGE_LIMITS } from './peer-limits.js'
+export { PEER_MESSAGE_LIMITS } from './peer-limits.js'
 
 /** A binary message transport with a writable-buffer low-water notification. */
 export interface PeerMessageChannel {
@@ -18,13 +20,6 @@ export interface PeerMessageChannels {
   readonly live: PeerMessageChannel
 }
 
-export const PEER_MESSAGE_LIMITS = Object.freeze({
-  frameBytes: 1_048_576 + 65_536,
-  packetBytes: 16 * 1024,
-  queueBytes: 4 * 1024 * 1024,
-  queueFrames: 16,
-  bufferedBytes: 256 * 1024,
-})
 const HEADER = 16, HELLO = 1, DATA = 2, CREDIT = 3
 
 export interface MessageChannelStats {

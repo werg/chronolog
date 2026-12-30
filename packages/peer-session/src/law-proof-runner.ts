@@ -54,14 +54,15 @@ export async function runLawProofCheck(input: LawProofCheckInput, { cas, partiti
       }
     }
   }
-  const here = async (hash: string): Promise<boolean> => await cas.getRaw(hash, 'any') !== null || (await got(hash) && await cas.getRaw(hash, 'any') !== null)
+  const here = async (hash: string, partition: 'any' | 'public' = 'any'): Promise<boolean> =>
+    await cas.getRaw(hash, partition) !== null || (await got(hash) && await cas.getRaw(hash, partition) !== null)
   const file = (hash: string) => whole(async () => {
     const bytes = await readBlobDag(cas, hash, 'any', { maxBytes: MAX_PROGRAM_BYTES })
     if (bytes === null) throw new CasMissingNodeError(hash, 'any')
     return bytes
   })
 
-  if (!await here(input.lawSpec.checker)) return 'pending'
+  if (!await here(input.lawSpec.checker, 'public')) return 'pending'
   const checker = await readLawChecker(cas, input.lawSpec.checker)
   if (checker === null) return no(`invalid law checker: ${input.lawSpec.checker}`)
   if (checker.binding === 'self' && input.program !== input.proof) return no('proof does not match program (self binding requires program === from)')

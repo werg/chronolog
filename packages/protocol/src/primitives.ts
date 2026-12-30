@@ -15,7 +15,7 @@ const signingContext = utf8(SIGNING_CONTEXT)
 
 const PUBLIC_KEY_HEX_LEN = MLDSA65_PUBLIC_KEY_BYTES * 2
 const SIGNATURE_HEX_LEN = MLDSA65_SIGNATURE_BYTES * 2
-const validPublicKeyHexCache = new Set<string>()
+const validPublicKeyHexCache = new Map<string, 1>()
 
 function isLowerHexExact(value: string, expectedLength: number): boolean {
   if (value.length !== expectedLength) return false
@@ -30,8 +30,8 @@ export function isSigningPublicKeyHex(value: unknown): value is string {
   if (typeof value !== 'string' || value.length !== PUBLIC_KEY_HEX_LEN) return false
   if (validPublicKeyHexCache.has(value)) return true
   if (!isLowerHexExact(value, PUBLIC_KEY_HEX_LEN)) return false
-  if (validPublicKeyHexCache.size >= 2048) validPublicKeyHexCache.clear()
-  validPublicKeyHexCache.add(value)
+  if (validPublicKeyHexCache.size >= 2048) takeOldest(validPublicKeyHexCache)
+  validPublicKeyHexCache.set(value, 1)
   return true
 }
 export function isSignatureHex(value: unknown): value is string {
@@ -156,11 +156,13 @@ function signedPurpose(message: Uint8Array): string {
   return 'other'
 }
 /** Count an ML-DSA-65 operation and its time, in total and by purpose (`mldsa65.sign`, `mldsa65.sign:chronolog/entries/v2`, `.ms`). */
-function countMLDSA65(op: 'sign' | 'verify' | 'memo', message: Uint8Array, start: number): void {
+function countMLDSA65(op: 'sign' | 'verify' | 'memo', message: Uint8Array, start: number, knownPurpose?: string): string {
   const name = `mldsa65.${op}`
-  const purpose = `${name}:${signedPurpose(message)}`
+  const tag = knownPurpose ?? signedPurpose(message)
+  const purpose = `${name}:${tag}`
   perfCount(name); perfCount(purpose)
   if (op !== 'memo') { const ms = perfNow() - start; perfCount(`${name}.ms`, ms); perfCount(`${purpose}.ms`, ms) }
+  return tag
 }
 /**
  * Hedged FIPS 204 signing with fresh randomness. The module keeps the expanded keys of the seeds it
@@ -188,9 +190,10 @@ export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array, publicKey
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
   const start = perfNow()
   let signature: Uint8Array
+  let tag: string
   try { signature = hedgedSign(seed, message) }
-  finally { countMLDSA65('sign', message, start) }
-  if (publicKey !== undefined) remember(head(signature, 48), publicKey, message, signature, true)
+  finally { tag = countMLDSA65('sign', message, start) }
+  if (publicKey !== undefined) remember(head(signature, 48), publicKey, message, signature, true, tag)
   return signature
 }
 export function mldsa65PublicKeyFromSeedSync(seed: Uint8Array): Uint8Array {
@@ -209,6 +212,8 @@ interface Verdict {
   /** The message, or its SHA-256 when it is longer than `MESSAGE_KEPT_BYTES`; the length tells the two apart. */
   readonly message: Uint8Array
   readonly messageLength: number
+  /** Cached protocol purpose (`signedPurpose(message)`) so memo hits avoid rescanning/regex. */
+  readonly purpose: string
 }
 const MESSAGE_KEPT_BYTES = 1024
 /**
@@ -221,7 +226,7 @@ const accepted = new Map<string, Verdict>()
 const refused = new Map<string, Verdict>()
 const REFUSED_MEMO_ENTRIES = 256
 /** Receipts taken and not used yet (`acceptMLDSA65Receipts`). */
-const taken = new Set<string>()
+const taken = new Map<string, 1>()
 /** One copy of each signer's key, by its first 32 bytes: few keys sign many messages. */
 const memoKeys = new Map<string, Uint8Array>()
 
@@ -230,7 +235,7 @@ function ownKey(publicKey: Uint8Array): Uint8Array {
   const at = head(publicKey, 32), held = memoKeys.get(at)
   if (held !== undefined && equalBytes(held, publicKey)) return held
   const copy = new Uint8Array(publicKey)
-  if (memoKeys.size >= 1024) memoKeys.clear()
+  if (memoKeys.size >= 1024) takeOldest(memoKeys)
   memoKeys.set(at, copy)
   return copy
 }
@@ -239,12 +244,13 @@ function judged(v: Verdict, publicKey: Uint8Array, message: Uint8Array, signatur
   return v.messageLength === message.length && equalBytes(v.signature, signature) && equalBytes(v.publicKey, publicKey) &&
     equalBytes(v.message, message.length > MESSAGE_KEPT_BYTES ? sha256Sync(message) : message)
 }
-function remember(at: string, publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array, ok: boolean): void {
+function remember(at: string, publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array, ok: boolean, purpose: string): void {
   const memo = ok ? accepted : refused
   memo.delete(at)
   memo.set(at, {
     publicKey: ownKey(publicKey), signature: new Uint8Array(signature), messageLength: message.length,
     message: message.length > MESSAGE_KEPT_BYTES ? sha256Sync(message) : new Uint8Array(message),
+    purpose,
   })
   if (memo.size > (ok ? VERIFY_MEMO_ENTRIES : REFUSED_MEMO_ENTRIES)) takeOldest(memo)
 }
@@ -281,10 +287,10 @@ export function acceptMLDSA65Receipts(list: readonly string[]): number {
   let count = 0
   for (const r of list.slice(0, VERIFY_MEMO_ENTRIES)) {
     if (!/^[0-9a-f]{64}$/u.test(r)) continue
-    taken.delete(r); taken.add(r)
+    taken.delete(r); taken.set(r, 1)
     count += 1
   }
-  while (taken.size > VERIFY_MEMO_ENTRIES) taken.delete(taken.keys().next().value!)
+  while (taken.size > VERIFY_MEMO_ENTRIES) takeOldest(taken)
   return count
 }
 
@@ -299,15 +305,15 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
     const known = memo.get(at)
     if (known === undefined || !judged(known, publicKey, message, signature)) continue
     memo.delete(at); memo.set(at, known)
-    countMLDSA65('memo', message, 0)
+    countMLDSA65('memo', message, 0, known.purpose)
     if (memo === accepted) receipts?.push(receiptOf(publicKey, message, signature))
     return memo === accepted
   }
   if (taken.size > 0) {
     const receipt = receiptOf(publicKey, message, signature)
     if (taken.delete(receipt)) {
-      remember(at, publicKey, message, signature, true)
-      countMLDSA65('memo', message, 0)
+      const tag = countMLDSA65('memo', message, 0)
+      remember(at, publicKey, message, signature, true, tag)
       receipts?.push(receipt)
       return true
     }
@@ -316,9 +322,9 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
   const before = mldsa65KeyExpansions()
   const ok = mldsa65Verify(publicKey, message, signature, signingContext)
   countExpansions(before)
-  countMLDSA65('verify', message, start)
+  const tag = countMLDSA65('verify', message, start)
   if (ok) receipts?.push(receiptOf(publicKey, message, signature))
-  remember(at, publicKey, message, signature, ok)
+  remember(at, publicKey, message, signature, ok, tag)
   return ok
 }
 export async function verifyMLDSA65(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<boolean> {

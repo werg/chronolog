@@ -112,10 +112,7 @@ export class PausingRunner {
   #exact(imports: WebAssembly.Imports, signals: number[]): PausingRunner {
     const code = openPausing(this.#source, this.#pagesOption, true)
     if (this.#exactModule === null) {
-      const steps = code.emit()
-      let bytes!: Uint8Array<ArrayBuffer>
-      for (;;) { const s = steps.next(); if (s.done === true) { bytes = s.value; break } }
-      this.#exactModule = new WebAssembly.Module(bytes)
+      this.#exactModule = new WebAssembly.Module(code.emit())
     }
     // The first run reached a trap without stopping at any poll; replay must not stop early on a stateful caller stopNow.
     return new PausingRunner({ ...code, bytes: new Uint8Array(0), source: this.#source, pages: this.#pagesOption }, imports, () => false, signals, this.stack, true, this.#exactModule)

@@ -96,7 +96,7 @@ export interface PausingProgram extends PausingCode, PausingFrames {
 }
 
 export interface PausingCode {
-  readonly emit: (parts?: readonly PausingPart[]) => Generator<void, Uint8Array<ArrayBuffer>, void>
+  readonly emit: (parts?: readonly PausingPart[]) => Uint8Array<ArrayBuffer>
   readonly entries: ReadonlyMap<string, FunctionType>
   readonly exported: ReadonlyMap<string, { readonly slot: number } | { readonly constant: number }>
   readonly globals: readonly { readonly index: number; readonly type: NumericType }[]
@@ -185,8 +185,7 @@ function wrapPausingCode(
   const entries = initialMeta.entries as ReadonlyMap<string, FunctionType>
   const globals = initialMeta.globals as readonly { readonly index: number; readonly type: NumericType }[]
   return {
-    // eslint-disable-next-line require-yield
-    *emit(parts?: readonly PausingPart[]): Generator<void, Uint8Array<ArrayBuffer>, void> {
+    emit(parts?: readonly PausingPart[]): Uint8Array<ArrayBuffer> {
       const program = withOpen(k => rustPausingEmit(k, parts, reject))
       assertWasmCompilable(program)
       return program

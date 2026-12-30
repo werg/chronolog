@@ -100,10 +100,7 @@ export interface PackedBundleResult {
 }
 
 const STANDARD_EXTERNALS = [
-  'chronolog:crypto',
-  'chronolog:cas',
-  'chronolog:sqlite',
-  'chronolog:wasm',
+  'chronolog:*',
   'chronolog/*',
   'node:*',
 ]
@@ -367,44 +364,3 @@ export async function packNpmTarball(options: PackNpmTarballOptions): Promise<Pa
     sourceTreeRef: sourceTree.ref,
   }
 }
-
-/**
- * A pure-JS lightweight deterministic builder that executes RIGHT INSIDE QuickJS-NG
- * as a zero-authority `profile: 'quickjs-inline'` chronolog-drv/v2 derivation!
- * Strips simple TypeScript type annotations / `as Type` casts / interfaces and writes
- * the resulting ESM source straight to CAS.
- */
-export const INLINE_TS_BUILDER_SOURCE = `
-import { get, put } from 'chronolog:cas';
-
-function hexToUtf8(hex) {
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
-  return out;
-}
-
-function stripSimpleTs(src) {
-  return src
-    .replace(/^\\s*(?:export\\s+)?(?:interface|type)\\s+[A-Za-z_$][\\w$]*[^{=]*(\\{[^}]*\\}|=[^;]+;)/gm, '')
-    .replace(/(\\b(?:const|let|var)\\s+[A-Za-z_$][\\w$]*)\\s*:\\s*[A-Za-z_$][\\w$<>\\[\\]|&\\s?]*(?=\\s*=)/g, '$1')
-    .replace(/(\\([A-Za-z_$][\\w$]*)\\s*:\\s*[A-Za-z_$][\\w$<>\\[\\]|&\\s?]*(?=[,)])/g, '$1')
-    .replace(/(,\\s*[A-Za-z_$][\\w$]*)\\s*:\\s*[A-Za-z_$][\\w$<>\\[\\]|&\\s?]*(?=[,)])/g, '$1')
-    .replace(/\\)\\s*:\\s*[A-Za-z_$][\\w$<>\\[\\]|&\\s?]*\\s*\\{/g, ') {');
-}
-
-export default {
-  derive(payload) {
-    const srcRef = payload && payload.inputs && payload.inputs.src;
-    if (typeof srcRef !== 'string') throw new Error('INLINE_TS_MISSING_SRC');
-    const raw = JSON.parse(get(srcRef));
-    const tsSource = hexToUtf8(raw.bytesHex);
-    const jsSource = stripSimpleTs(tsSource);
-    const outHash = put(jsSource, []);
-    return { output: 'cas:sha256-' + outHash };
-  },
-};
-`.trimStart()

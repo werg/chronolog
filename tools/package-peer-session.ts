@@ -212,6 +212,7 @@ for (const [name, sourceFile] of Object.entries(entries)) {
   files.set(`${name}.d.ts`, `export * from './types/${declarationPath}';\n`)
 }
 files.set('reducer-env.d.ts', await readFile(join(root, 'packages/materializer/reducer-env.d.ts')))
+files.set('wasm-module.d.ts', 'declare const wasmModule: WebAssembly.Module;\nexport default wasmModule;\n')
 for (const artifact of WASM_ARTIFACTS) {
   files.set(artifact.tarballPath, await readFile(join(root, artifact.workspacePath)))
 }

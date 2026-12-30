@@ -1,7 +1,7 @@
 import type { MessageChannelStats, PeerMessageChannel } from './message-channel.js'
 import type { PeerLiveLane } from './connection.js'
-
-export const PEER_LIVE_MESSAGE_LIMITS = Object.freeze({ frameBytes: 16_448, queueFrames: 64, bufferedBytes: 65_536 })
+import { PEER_LIVE_MESSAGE_LIMITS } from './peer-limits.js'
+export { PEER_LIVE_MESSAGE_LIMITS } from './peer-limits.js'
 
 export interface LiveMessageConnection extends PeerLiveLane {
   readonly ready: Promise<void>

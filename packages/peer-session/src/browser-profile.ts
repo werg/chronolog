@@ -106,19 +106,25 @@ export interface PictureStore {
   put(key: string, value: string): Promise<void>
 }
 
+const pictureStores = new Map<string, PictureStore>()
+
 /**
  * The profile's pictures in its `chronolog-views:<profileId>` IndexedDB database, which
- * `wipeBrowserProfile` removes. Opens lazily, keeps one connection and closes it when another
- * context deletes the database. Rejects without IndexedDB.
+ * `wipeBrowserProfile` removes. Opens lazily, shares one connection per `profileId` and closes
+ * it when another context deletes the database. Rejects without IndexedDB.
  */
 export function profilePictures(profileId: string): PictureStore {
   assertBrowserProfileId(profileId)
+  const existing = pictureStores.get(profileId)
+  if (existing !== undefined) return existing
   let opening: Promise<IDBDatabase> | undefined
   const open = (): Promise<IDBDatabase> => {
     if (typeof indexedDB === 'undefined') return Promise.reject(new Error('BROWSER_STORAGE_BACKEND_UNSUPPORTED'))
     opening ??= new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(PROFILE_VIEWS_DATABASE_PREFIX + profileId, 1)
-      request.onupgradeneeded = () => { request.result.createObjectStore(PICTURES) }
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains(PICTURES)) request.result.createObjectStore(PICTURES)
+      }
       request.onerror = () => { reject(request.error ?? new Error('PICTURE_STORAGE_UNAVAILABLE')) }
       request.onblocked = () => { reject(new Error('PICTURE_STORAGE_BLOCKED')) }
       request.onsuccess = () => {
@@ -141,11 +147,13 @@ export function profilePictures(profileId: string): PictureStore {
       transaction.onerror = () => { /* abort reports the terminal error */ }
     })
   }
-  return {
+  const store: PictureStore = {
     async get(key) {
       const value = await run<unknown>('readonly', store => store.get(key))
       return typeof value === 'string' ? value : null
     },
     async put(key, value) { await run<unknown>('readwrite', store => store.put(value, key)) },
   }
+  pictureStores.set(profileId, store)
+  return store
 }

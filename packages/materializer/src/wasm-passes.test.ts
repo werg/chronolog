@@ -218,7 +218,7 @@ describe('wasm-passes bridge: Workers install hook, trap isolation, and module p
     compilePausing(randomModule(20).bytes, opts)
     compilePausing(randomModule(21).bytes, opts)
     compilePausing(randomModule(22).bytes, opts)
-    const reEmitted = first.emit().next().value
+    const reEmitted = first.emit()
     expect(reEmitted).toBeInstanceOf(Uint8Array)
     expect(Buffer.compare(reEmitted as Uint8Array, first.bytes)).toBe(0)
     const rebuiltMem = new Uint8Array(65_536)

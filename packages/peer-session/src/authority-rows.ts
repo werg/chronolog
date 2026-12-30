@@ -36,7 +36,12 @@ export const capOf = (word: number): string => RUNTIME_CAPABILITIES[word] ?? (wo
 export const inviteSet = (id: string): string => `invite:${id}`
 export const partyOf = (subject: string): Party =>
   subject.startsWith('acct:') ? personParty(subject.slice(5)) : subject.startsWith('pid:') ? keyParty(subject.slice(4)) : setParty(SETS.of(subject))
-const utf8Of = (latin1: string): string => new TextDecoder().decode(Uint8Array.from(latin1, c => c.charCodeAt(0)))
+const UTF8_DECODER = new TextDecoder()
+const utf8Of = (latin1: string): string => {
+  const bytes = new Uint8Array(latin1.length)
+  for (let i = 0; i < latin1.length; i++) bytes[i] = latin1.charCodeAt(i)
+  return UTF8_DECODER.decode(bytes)
+}
 /** The target that a place stands for (`placeOf`). */
 export function targetAt(place: string): string {
   if (place === '/') return PAGE

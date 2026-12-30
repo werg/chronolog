@@ -1773,12 +1773,17 @@ export class DerivationTable implements DeriveHost {
   }
 
   /** A WASI run, where the sandbox's host runs it. */
-  #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
+  async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
     // Builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
+    const runBuilds = this.#options.builds === undefined ? undefined : this.#ahead.forRun(this.#runBuilds(this.#options.builds))
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
-      ...(this.#options.builds === undefined ? {} : { programBuilds: this.#ahead.forRun(this.#runBuilds(this.#options.builds)) }),
+      ...(runBuilds === undefined ? {} : { programBuilds: runBuilds }),
       ...(this.#options.fetchMissing === undefined ? {} : { fetchMissing: this.#options.fetchMissing }) }
-    return this.#options.sandbox.runJob(job, env)
+    try {
+      return await this.#options.sandbox.runJob(job, env)
+    } finally {
+      runBuilds?.release()
+    }
   }
 
   /**

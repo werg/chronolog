@@ -1,22 +1,6 @@
 import { perfCount } from '@chronolog/canonical'
 
 /**
- * Durable continuation checkpoint returned by a yielding/preempted execution.
- * Carries fencing fields (`incarnation`, `branchId`, `expectedCheckpointRoot`, `consumedStepId`)
- * so delayed wakes or competing runners cannot double-resume obsolete work.
- */
-export interface DurableContinuation {
-  readonly incarnation: string
-  readonly branchId: string
-  readonly expectedCheckpointRoot: string
-  readonly inputCursor: number
-  readonly consumedStepId: string
-  readonly kind: 'cooperative' | 'transformed-wasm' | 'interpreter'
-  readonly wakeAtMs?: number
-  readonly wakeAtVirtualTime?: bigint
-}
-
-/**
  * A native implementation of a finality verifier program (`finality-verifier-v1`), answering in the
  * program's place. It must answer what the program answers; a `VerifierJetRegistry` samples that.
  */

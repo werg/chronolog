@@ -30,20 +30,66 @@ export async function verifyAlternativeUi({ module, release, specs, checkers }: 
 
 /** Where a device keeps what it chose. */
 export interface Kept { get(key: string): Promise<string | null>; set(key: string, value: string | null): Promise<void> }
-/** In the browser's own database, so that it is there the next time. */
-export const keptHere: Kept = (() => {
-  const store = async <T>(mode: IDBTransactionMode, does: (at: IDBObjectStore) => IDBRequest<T>): Promise<T> => {
-    const result = <R>(request: IDBRequest<R>) => new Promise<R>((resolve, reject) => { request.onsuccess = () => { resolve(request.result) }; request.onerror = () => { reject(request.error!) } })
-    const opening = indexedDB.open('chronolog-ui-chosen', 1)
-    opening.onupgradeneeded = () => { opening.result.createObjectStore('chosen') }
-    const db = await result(opening)
-    try { return await result(does(db.transaction('chosen', mode).objectStore('chosen'))) } finally { db.close() }
+
+function openKeptStore(dbName: string, storeName: string): Kept {
+  let opening: Promise<IDBDatabase> | undefined
+  const open = (): Promise<IDBDatabase> => {
+    opening ??= new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(dbName, 1)
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains(storeName)) request.result.createObjectStore(storeName)
+      }
+      request.onerror = () => { reject(request.error ?? new Error('UI_STORAGE_UNAVAILABLE')) }
+      request.onblocked = () => { reject(new Error('UI_STORAGE_BLOCKED')) }
+      request.onsuccess = () => {
+        const db = request.result
+        db.onversionchange = () => { db.close(); opening = undefined }
+        resolve(db)
+      }
+    })
+    const current = opening
+    current.catch(() => { if (opening === current) opening = undefined })
+    return current
+  }
+  const run = async <T>(mode: IDBTransactionMode, does: (at: IDBObjectStore) => IDBRequest<T>): Promise<T> => {
+    const db = await open()
+    return new Promise<T>((resolve, reject) => {
+      const tx = db.transaction(storeName, mode)
+      const request = does(tx.objectStore(storeName))
+      tx.oncomplete = () => { resolve(request.result) }
+      tx.onabort = () => { reject(tx.error ?? new Error('UI_STORAGE_ABORTED')) }
+      tx.onerror = () => { /* abort reports the terminal error */ }
+    })
   }
   return {
-    get: async key => await store('readonly', at => at.get(key) as IDBRequest<string | undefined>) ?? null,
-    set: async (key, value) => { await store('readwrite', at => (value === null ? at.delete(key) : at.put(value, key)) as IDBRequest<unknown>) },
+    get: async key => await run('readonly', at => at.get(key) as IDBRequest<string | undefined>) ?? null,
+    set: async (key, value) => { await run('readwrite', at => (value === null ? at.delete(key) : at.put(value, key)) as IDBRequest<unknown>) },
   }
-})()
+}
+
+const profileKeptStores = new Map<string, Kept>()
+
+/**
+ * Profile-scoped store for chosen alternative UIs and personal laws inside `chronolog-views:<profileId>`,
+ * ensuring multi-profile isolation and deletion by `wipeBrowserProfile(profileId)`.
+ */
+export function keptInProfile(profileId: string): Kept {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(profileId)) throw new Error('INVALID_PROFILE')
+  let store = profileKeptStores.get(profileId)
+  if (store === undefined) {
+    // Share `chronolog-views:<profileId>`'s object store with a namespaced key prefix so schema version stays 1.
+    const inner = openKeptStore(`chronolog-views:${profileId}`, 'pictures')
+    store = {
+      get: key => inner.get(`ui-chosen:${key}`),
+      set: (key, value) => inner.set(`ui-chosen:${key}`, value),
+    }
+    profileKeptStores.set(profileId, store)
+  }
+  return store
+}
+
+/** In the browser's own database, so that it is there the next time. Prefer `keptInProfile(profileId)` for multi-profile isolation. */
+export const keptHere: Kept = openKeptStore('chronolog-ui-chosen', 'chosen')
 
 /** A law of somebody's own: a spec as `ui spec` makes it, by the theorem that an app has to have a proof of. */
 interface Law { readonly theorem: string; readonly spec: string }

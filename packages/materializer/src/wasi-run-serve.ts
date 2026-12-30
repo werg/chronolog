@@ -19,8 +19,8 @@ class LaneStore implements BytesStore {
   }
   async get(key: string): Promise<Uint8Array | null> { return (await this.#fetch([key]))[0] ?? null }
   async getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> { return this.#fetch(keys) }
-  async put(key: string, value: Uint8Array): Promise<void> { this.#writes.push({ key, value: value.slice() }) }
-  async putMany(entries: readonly BytesStoreEntry[]): Promise<void> { for (const e of entries) this.#writes.push({ key: e.key, value: e.value.slice() }) }
+  async put(key: string, value: Uint8Array): Promise<void> { this.#writes.push({ key, value }) }
+  async putMany(entries: readonly BytesStoreEntry[]): Promise<void> { for (const e of entries) this.#writes.push({ key: e.key, value: e.value }) }
   /** What the run wrote since the last call. */
   takeWrites(): BytesStoreEntry[] {
     const writes = this.#writes
@@ -60,6 +60,7 @@ export function serveWasiRunWorker(port: ReducerWorkerPort, workers?: ProcessWor
       const store = new LaneStore(fetch)
       // Not partial: a node is absent exactly when the session's store lacks it, as on its thread.
       const cas = new ContentAddressedStore({ store })
+      if (workers !== undefined) cas.setOffload(workers.casOffload())
       // Held for the store's life: what each run loads (the trees it reads whole included) stays,
       // checked, for the next, up to the store's cache bound (`maxCacheBytes`) after a run.
       cas.retainReads()
@@ -106,7 +107,20 @@ export function serveWasiRunWorker(port: ReducerWorkerPort, workers?: ProcessWor
       resolve?.(message)
       return
     }
-    tail = tail.then(async () => { port.postMessage(await run(message)) })
+    tail = tail.then(async () => {
+      const done = await run(message)
+      const transfer: ArrayBuffer[] = []
+      if (done.t === 'done' && done.writes.length > 0) {
+        const seen = new Set<ArrayBuffer>()
+        for (const { value } of done.writes) {
+          if (value.buffer instanceof ArrayBuffer && value.byteOffset === 0 && value.byteLength === value.buffer.byteLength && !seen.has(value.buffer)) {
+            seen.add(value.buffer)
+            transfer.push(value.buffer)
+          }
+        }
+      }
+      port.postMessage(done, transfer)
+    })
   })
   port.postMessage({ t: 'ready' } satisfies FromRunWorker)
 }

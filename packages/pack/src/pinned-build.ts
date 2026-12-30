@@ -81,17 +81,23 @@ let loaded: Promise<Esbuild> | null = null
 
 /** The installed esbuild-wasm, after checking every pinned file's hash. */
 export function loadPinnedEsbuild(): Promise<Esbuild> {
-  loaded ??= (async () => {
-    const require = createRequire(import.meta.url)
-    const root = dirname(require.resolve('esbuild-wasm/package.json'))
-    for (const [file, expected] of Object.entries(PINNED_FILES)) {
-      const actual = bytesToHex(sha256Sync(new Uint8Array(await readFile(join(root, file)))))
-      if (actual !== expected) throw new Error(`PACK_BUILDER_MISMATCH:${file}`)
-    }
-    const esbuild = require('esbuild-wasm') as Esbuild
-    if (esbuild.version !== ESBUILD_WASM_VERSION) throw new Error(`PACK_BUILDER_MISMATCH:version:${esbuild.version}`)
-    return esbuild
-  })()
+  if (loaded === null) {
+    const attempt = (async () => {
+      const require = createRequire(import.meta.url)
+      const root = dirname(require.resolve('esbuild-wasm/package.json'))
+      for (const [file, expected] of Object.entries(PINNED_FILES)) {
+        const actual = bytesToHex(sha256Sync(new Uint8Array(await readFile(join(root, file)))))
+        if (actual !== expected) throw new Error(`PACK_BUILDER_MISMATCH:${file}`)
+      }
+      const esbuild = require('esbuild-wasm') as Esbuild
+      if (esbuild.version !== ESBUILD_WASM_VERSION) throw new Error(`PACK_BUILDER_MISMATCH:version:${esbuild.version}`)
+      return esbuild
+    })()
+    loaded = attempt
+    attempt.catch(() => {
+      if (loaded === attempt) loaded = null
+    })
+  }
   return loaded
 }
 

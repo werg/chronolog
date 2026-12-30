@@ -59,10 +59,6 @@ export function encodeRecordValueSync(key: string, bytes: Uint8Array): Uint8Arra
   return raw
 }
 
-export async function encodeRecordValue(key: string, bytes: Uint8Array): Promise<Uint8Array> {
-  return encodeRecordValueSync(key, bytes)
-}
-
 export function decodeRecordEntrySync(raw: Uint8Array, corruptionCode: string): { key: string; value: Uint8Array } {
   if (raw.length < 7 || raw.length > MAX_RECORD_ENVELOPE_BYTES || raw[0] !== RECORD_FORMAT) throw new Error(corruptionCode)
   try {
@@ -84,8 +80,4 @@ export function decodeRecordValueSync(key: string, raw: Uint8Array, corruptionCo
   const entry = decodeRecordEntrySync(raw, corruptionCode)
   if (entry.key !== key) throw new Error(corruptionCode)
   return entry.value
-}
-
-export async function decodeRecordValue(key: string, raw: Uint8Array, corruptionCode: string): Promise<Uint8Array> {
-  return decodeRecordValueSync(key, raw, corruptionCode)
 }

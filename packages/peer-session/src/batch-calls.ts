@@ -4,7 +4,7 @@ import { equalBytes, templateOf } from '@chronolog/canonical'
 import type { BatchHeld } from '@chronolog/materializer/batch-program'
 import type { Path } from '@chronolog/state-tree'
 import type { BatchBinding } from './batch-binding.js'
-import { isBatch, type BatchQuery, type TakeChanges } from './batch-config.js'
+import { isBatch, type BatchQuery, type PlaceBelow, type TakeChanges } from './batch-config.js'
 import { earlierBindings, type AuthorityAssertion, type BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import type { StateRef } from './domain-tree.js'
@@ -71,11 +71,18 @@ export class BatchCalls {
     if (!isBatch(program)) throw new Error(`SESSION_TOPIC_NOT_BATCH:${topic}`)
     const before = then?.programOf(topic)
     if (before === undefined ? then?.bound(topic) === true : !isBatch(before) || before.binding.module !== program.binding.module) throw new Error('BATCH_CHANGES_OTHER_PROGRAM')
-    const was = then === null || before === undefined ? new TopicState() : then.states, own = program.binding.topics, stateOf = treesIn(now.states)
+    const was = then === null || before === undefined ? new TopicState() : then.states, own = program.binding.topics, stateOf = treesIn(now.states), prevStateOf = treesIn(was)
+    const heldNowCache = new Map<string, Promise<BatchHeld | null>>()
+    const heldBeforeCache = new Map<string, Promise<BatchHeld | null>>()
+    const cachedHeld = (cache: Map<string, Promise<BatchHeld | null>>, binding: BatchBinding, at: PlaceBelow, states: (t: string) => TopicTree | undefined): Promise<BatchHeld | null> => {
+      let p = cache.get(at.topic)
+      if (p === undefined) cache.set(at.topic, p = binding.held(at, states))
+      return p
+    }
     const place = await program.resolvePlace(topic, stateOf, atMs)
     if (place !== undefined && isBatch(before)) {
-      const prevHeld = await before.held(place, treesIn(was))
-      const curHeld = await program.held(place, stateOf)
+      const prevHeld = await cachedHeld(heldBeforeCache, before, place, prevStateOf)
+      const curHeld = await cachedHeld(heldNowCache, program, place, stateOf)
       if (prevHeld !== null && curHeld !== null && prevHeld.program !== curHeld.program) throw new Error('BATCH_CHANGES_OTHER_PROGRAM')
     }
     for (const changed of [...now.states.changedSince(was)].sort()) {
@@ -85,7 +92,7 @@ export class BatchCalls {
       const [a, b] = [was, now.states].map(states => treesIn(states)(changed)?.state ?? null) as [TreeState | null, TreeState | null]
       if (a === b || a !== null && b !== null && equalBytes(a.root, b.root)) continue
       if (isOwn) { for (const part of await program.changes(name, changed, a, b, place, stateOf)) take(changed, part); continue }
-      const held = (await program.held(at!, stateOf))!, earlier = isBatch(before) ? await before.held(at!, treesIn(was)) : null
+      const held = (await cachedHeld(heldNowCache, program, at!, stateOf))!, earlier = isBatch(before) ? await cachedHeld(heldBeforeCache, before, at!, prevStateOf) : null
       if (earlier !== null && earlier.program !== held.program) throw new Error('BATCH_CHANGES_OTHER_PROGRAM')
       const by = { topic: at!.topic, ...held }, parts = await program.offers(name, at!, stateOf) ? await program.changes(name, changed, a, b, at, stateOf) : []
       if (parts.length === 0) take(changed, { emptied: [], rows: [] }, by)
