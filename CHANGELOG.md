@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A device of a private page no longer refuses with `AUTHORITY_BEFORE_BASE`.** One that started the authority from a checkpoint asked for the group's key as of time 0 while a domain had nothing settled and no checkpoint of its own: writing to a page nobody had written to failed, and with such a write kept, so did every later open of that device.
+
 ### On-log modules
 
 ## [0.17.0] - 2026-12-30

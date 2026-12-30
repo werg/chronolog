@@ -13524,7 +13524,8 @@ export class LogSession {
         }
         interruption = await this.#mergeAdds([...copies.map(k => k.engine), settled.engine, going.engine]) ?? interruption
         // A new key writes all of the state anew: for that it has to be here
-        const finalMs = settled.applied > 0 ? positionOf(final[settled.applied - 1]!) : base === undefined ? 0 : base.positionMs
+        // Nothing settled: the state is as of its checkpoint, and never before the time the authority starts to answer here
+        const finalMs = settled.applied > 0 ? positionOf(final[settled.applied - 1]!) : Math.max(base?.positionMs ?? 0, view?.startsAtMs ?? 0)
         for (const [engine, atMs] of [[settled.engine, finalMs], [going.engine, Number.MAX_SAFE_INTEGER]] as const) {
           if (this.#states.anew(domain, atMs)) await engine.hydrate().catch(() => { perfCount('session.state-key.waits') })
         }

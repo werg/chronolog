@@ -20,8 +20,11 @@ import {
   admitPrincipal,
   createLog,
   createLogIdentity,
+  generateEpochKey,
+  groupEpoch,
   notaryPolicy,
 } from '@chronolog/peer-session/log-service'
+import { AUTHORITY_DOMAIN } from '../../peer-session/src/datalog-authority.js'
 import { stateRootOf } from '../../peer-session/src/domain-tree.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
 
@@ -164,3 +167,67 @@ it('a sweep during a tree walk cannot leave a deleted root marked complete', asy
     await expect(session.fetchContent([own])).rejects.toThrow('CONTENT_MISSING')
   } finally { await session.close() }
 })
+
+it('a private page whose authority alone has a checkpoint: a writer started from it, its reopen and a replay agree', async () => {
+  const identity = createLogIdentity(), owner = createLogIdentity(), writer = createLogIdentity()
+  const clock = { t: 1_000_000 }, now = () => clock.t
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
+  const group = 'd'.repeat(64), key = generateEpochKey()
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
+    settings: { '/': { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
+  await setup.bootFromHost()
+  const module = await cas.put(utf8(`export default {
+    reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload.i] } },
+    query(state) { return state ?? [] },
+  }`), [], 'public')
+  await setup.publishContent([module])
+  expect((await setup.bindTopic({ topic: 'list', module: 'cas:sha256-' + module, initialState: [] })).ok).toBe(true)
+  await setup.close()
+
+  const apps: LogApplicationSession[] = []
+  const open = async (who: typeof owner, store = new MemoryBytesStore(), trust: 'admins' | 'none' = 'admins') => {
+    const app = await LogApplicationSession.open({ genesis, identity: who, host, store, syncIntervalMs: 0, now, checkpoints: { trust, publishEvery: 0 } })
+    apps.push(app)
+    if (who === owner) app.session.setGroupKey(group, key)
+    await app.sync()
+    await app.caughtUp()
+    return app
+  }
+  try {
+    const publisher = await open(owner)
+    const settle = async () => {
+      await publisher.caughtUp(); await host.vote(); clock.t += SLACK + 1; await host.vote(); await publisher.caughtUp(); await publisher.caughtUp()
+    }
+    await publisher.admitMember({ principalHex: writer.id, role: 'writer' })
+    await settle()
+    // Nothing is written yet, so the domain owes no checkpoint: the authority's alone, as a page's owner publishes it
+    expect((await publisher.publishCheckpoint(AUTHORITY_DOMAIN)).map(c => c.domain)).toEqual([AUTHORITY_DOMAIN])
+
+    const store = new MemoryBytesStore()
+    let device = await open(writer, store)
+    await settle()
+    await device.sync()
+    await device.caughtUp()
+    expect(device.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
+    expect(device.session.checkpointBaseOf('/')).toBeUndefined()
+    for (const i of [1, 2]) {
+      expect((await (await device.write('list', 'add', { i })).materialized()).outcome).toBe('accepted')
+      await device.sync()
+      await device.close()
+      device = await open(writer, store)
+    }
+    await settle()
+    expect(await publisher.query('list', null)).toEqual([1, 2])
+    const root = stateRootOf(publisher.session.getEngine())
+    expect(await device.query('list', null)).toEqual([1, 2])
+    expect(stateRootOf(device.session.getEngine())).toBe(root)
+    const replayed = await open(owner, new MemoryBytesStore(), 'none')
+    expect(replayed.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeUndefined()
+    expect(await replayed.query('list', null)).toEqual([1, 2])
+    expect(stateRootOf(replayed.session.getEngine())).toBe(root)
+  } finally {
+    for (const app of apps) await app.close().catch(() => undefined)
+  }
+}, 120_000)
