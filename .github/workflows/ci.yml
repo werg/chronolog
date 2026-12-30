@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      full:
+        description: 'Run every test file without reusing cached passes'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,10 +19,40 @@ concurrency:
   # On main a run that has begun ends, or none ever would where many push; of those that wait only the newest stays
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+env:
+  CHRONOLOG_TEST_CACHE_FULL: ${{ (github.event_name == 'workflow_dispatch' && inputs.full) && '1' || '0' }}
+
 jobs:
+  # Avoid running 6 duplicate Linux test shards alongside release.yml when this main push is
+  # publishing an unpublished version (release.yml already runs full Linux+Windows portable-tests).
+  ci-plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_fast_js: ${{ steps.check.outputs.run_fast_js }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          persist-credentials: false
+      - id: check
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            version=$(jq -er .version packages/peer-session/package.json)
+            status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/@chronolog%2fpeer-session/$version")
+            if [[ "$status" == "404" ]]; then
+              echo "Unpublished version $version on main: release.yml covers portable-tests; skipping duplicate fast-js."
+              echo "run_fast_js=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "run_fast_js=true" >> "$GITHUB_OUTPUT"
+
   fast-js:
-    # A release runs the same files on Linux and Windows (release.yml) or reuses the parent's green CI
-    if: ${{ !(startsWith(github.event.head_commit.message || '', 'release(') || startsWith(github.event.head_commit.message || '', 'release:')) }}
+    needs: [ci-plan]
+    if: >-
+      needs.ci-plan.outputs.run_fast_js == 'true' &&
+      !(startsWith(github.event.head_commit.message || '', 'release(') || startsWith(github.event.head_commit.message || '', 'release:'))
     name: fast-js (${{ matrix.shard }}/6)
     strategy:
       fail-fast: false
@@ -35,10 +70,22 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Restore incremental Vitest cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/chronolog-vitest
+          key: chronolog-vitest-v1-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of6-${{ github.sha }}
+          restore-keys: |
+            chronolog-vitest-v1-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of6-
       # Reducer responsiveness tests spin dedicated workers while checking strict
       # event-loop deadlines. Keep other CPU-heavy suites off those same cores.
-      # (no `--` before --shard: pnpm hands it on, and Vitest then takes --shard for a file name)
-      - run: pnpm test:fast --shard=${{ matrix.shard }}/6
+      - run: node tools/incremental-vitest.ts --shard=${{ matrix.shard }}/6
+      - name: Save incremental Vitest cache
+        if: always() && !cancelled()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/chronolog-vitest
+          key: chronolog-vitest-v1-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of6-${{ github.run_id }}-${{ github.run_attempt }}
 
   protocols:
     if: ${{ !(startsWith(github.event.head_commit.message || '', 'release(') || startsWith(github.event.head_commit.message || '', 'release:')) }}

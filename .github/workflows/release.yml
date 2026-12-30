@@ -13,12 +13,22 @@ on:
         description: 'Publish prerelease snapshot packages (<ver>-g<shortsha>) under npm --tag canary'
         type: boolean
         default: false
+      full:
+        description: 'Run every portable test file without reusing cached passes'
+        type: boolean
+        default: false
+  # Weekly uncached full portable-tests run to audit cache soundness (never publishes).
+  schedule:
+    - cron: '17 4 * * 0'
 
 # Serialize pushes before their platform tests start so overlapping releases
 # cannot race to update the same npm dist-tag.
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}
   queue: max
+
+env:
+  CHRONOLOG_TEST_CACHE_FULL: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full)) && '1' || '0' }}
 
 permissions:
   contents: read
@@ -106,7 +116,7 @@ jobs:
   # CHRONOLOG_VERSION drift, lint, typecheck, or compiled std-program drift immediately.
   preflight:
     needs: release-plan
-    if: needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.canary)
+    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.canary)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -135,11 +145,11 @@ jobs:
       - run: npx vitest run packages/protocol/src/version.test.ts
 
   # macOS runs the same tests every night (macos.yml): GitHub at times has no macOS machine for hours.
-  # Sharded cross-platform portable suite: 4 parallel shards per OS keep --no-file-parallelism
-  # determinism while cutting wall-clock time from ~37 min to ~9–10 min.
+  # Sharded cross-platform portable suite with cryptographic per-file input caching: unchanged test
+  # files reuse verified passes across commits, while weekly schedules and `full: true` run all fresh.
   portable-tests:
     needs: [release-plan, preflight]
-    if: (needs.release-plan.outputs.publish == 'true' && needs.release-plan.outputs.skip_portable_tests != 'true') || (github.event_name == 'workflow_dispatch' && !inputs.canary)
+    if: (needs.release-plan.outputs.publish == 'true' && needs.release-plan.outputs.skip_portable_tests != 'true') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.canary)
     strategy:
       fail-fast: false
       matrix:
@@ -162,8 +172,20 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      # (no `--` before --shard: pnpm hands it on, and Vitest then takes --shard for a file name)
-      - run: pnpm test:fast --shard=${{ matrix.shard }}/4
+      - name: Restore incremental Vitest cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/chronolog-vitest
+          key: chronolog-vitest-v1-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of4-${{ github.sha }}
+          restore-keys: |
+            chronolog-vitest-v1-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of4-
+      - run: node tools/incremental-vitest.ts --shard=${{ matrix.shard }}/4
+      - name: Save incremental Vitest cache
+        if: always() && !cancelled()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/chronolog-vitest
+          key: chronolog-vitest-v1-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of4-${{ github.run_id }}-${{ github.run_attempt }}
 
   # Runs in parallel with portable-tests: builds the npm archives that are published,
   # verifies standard peer-session & external DX consumers, and attests provenance.
@@ -462,7 +484,27 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Restore ESLint and TypeScript incremental cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules/.cache/eslint
+            node_modules/.cache/tsc
+          key: lint-tsc-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'eslint.config.*', 'tsconfig*.json') }}-${{ github.sha }}
+          restore-keys: |
+            lint-tsc-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'eslint.config.*', 'tsconfig*.json') }}-
+            lint-tsc-${{ runner.os }}-
       - run: pnpm check:commit
+      - name: Cache Cargo downloads for canary provenance
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-fetch-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
+          restore-keys: |
+            cargo-fetch-${{ runner.os }}-
       - name: Install pinned Rust toolchain and fetch bundled WASM crates
         shell: bash
         run: |
