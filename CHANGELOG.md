@@ -8,6 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- A browser page's Worker started a reducer worker as soon as its session opened, which loads the page
+  Worker's whole module graph again in the middle of the page load (some 35 more requests, and a page
+  usable up to 17% later on a slow line). With `deferStart` the first worker now starts when a
+  derivation job needs one; `prestart()` still starts one at once.
+
 ### On-log modules
 
 ## [0.17.2] - 2026-12-30

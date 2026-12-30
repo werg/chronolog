@@ -445,9 +445,10 @@ export interface WorkerReducerHostOptions {
   /** The compiled SQLite-CAS module (otherwise the session's, via `useSqliteWasm`, or the worker's default). */
   readonly sqliteWasmModule?: WebAssembly.Module
   /**
-   * Start no worker until `start()` (or `prestart()`) is called; calls run in process meanwhile.
-   * A browser page Worker starts them once its session is open, so their module loads never compete
-   * with its boot (default: workers start at the first call).
+   * A page's way. No worker before `start()`, and after it the first only when a derivation job
+   * needs one (or `prestart()` asks): until then calls run in process. So a page that runs nothing
+   * long loads no worker, whose module graph is the page Worker's over again, and none competes
+   * with its boot (default: workers start with the first sandbox).
    */
   readonly deferStart?: boolean
   /** A pool worker stops after this long without a call while another worker is free too (default 30 s). */
@@ -1243,14 +1244,16 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     else this.#stats.workerCalls++
   }
 
-  /** Start the first worker now (its module load overlaps the session's boot). */
-  prestart(): void { this.start() }
-
-  /** Allow workers (with `deferStart`, nothing starts before this); the first starts now if a sandbox exists. */
+  /** Allow workers (with `deferStart`, nothing starts before this). */
   start(): void {
     if (this.#degraded || this.#closed) return
     this.#started = true
-    if (this.#sandboxes.size > 0 && this.#workers.length === 0) this.#spawnWorker()
+  }
+
+  /** `start()`, and the first worker now if a sandbox exists, whatever it will be asked. */
+  prestart(): void {
+    this.start()
+    if (this.#started && this.#sandboxes.size > 0 && this.#workers.length === 0) this.#spawnWorker()
   }
 
   degrade(cause: string): void {
@@ -1519,7 +1522,8 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     // `opportunistic` (the task's kind): a free worker or nothing (`ComputeRunOptions.opportunistic`)
     if (options.opportunistic !== undefined) throw new ComputeSkippedError(options.opportunistic)
     if (!this.#workers.some(w => w.ready)) {
-      if (!this.#workers.some(w => w.starting)) this.#spawnWorker()
+      // With `deferStart` only a job is worth the first worker: what a page's load asks runs here
+      if (!this.#workers.some(w => w.starting) && (options.job !== undefined || this.#options.deferStart !== true)) this.#spawnWorker()
       if (options.job === undefined || this.#degraded || !this.#workers.some(w => w.starting)) return this.#take(this.#loopbackWorker(), priority)
     }
     if (options.nested === true) return this.#nestedCall(priority)
@@ -1674,7 +1678,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     const sid = ++this.#nextSid
     this.#sandboxes.add(sid)
     if (options.builtins !== undefined) this.#runtimes.set(sid, options.builtins)
-    if (this.#started && this.#workers.length === 0) this.#spawnWorker()
+    if (this.#options.deferStart !== true && this.#workers.length === 0) this.#spawnWorker()
     return new WorkerSandbox(this, sid, options)
   }
 

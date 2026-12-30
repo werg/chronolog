@@ -168,9 +168,12 @@ before that), and nothing waits for it: until a worker is ready calls run in pro
 still loading its module graph (seconds on a slow or failing network) never delays a session's
 first materialization (a new device's key and enrolment, a cold boot). The worker takes over at its
 first call after `ready`. A worker that fails to load, or is not ready within 20 s, while no worker
-ever listened, is given up and every call runs on the in-process endpoint. With `deferStart` no worker starts before `host.start()`: a browser page Worker
-starts its reducer workers shortly after its session opens, so their module loads (each worker
-evaluates the page Worker's module graph again) never compete with the page's boot.
+ever listened, is given up and every call runs on the in-process endpoint.
+
+With `deferStart`, a browser page Worker's host, no worker starts before `host.start()`, and after it
+the first only when a derivation job needs one: each worker evaluates the page Worker's module graph
+again, so a page that runs nothing long loads none, and none competes with its boot. `prestart()`
+starts one at once.
 
 Each worker runs one invocation at a time, in arrival order (the in-process endpoint runs them
 concurrently, as a bare sandbox does). Errors cross by kind:

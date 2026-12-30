@@ -200,3 +200,20 @@ it('a job waits for the worker that is starting, and runs here where none can st
     expect(host.poolStats().inProcessCalls).toBe(starts ? 0 : 1)
   }
 })
+
+describe("a page's workers", () => {
+  it('start with the first job, not with the session nor what it asks on loading', async () => {
+    const workers: FakeWorker[] = [], host = new WorkerReducerHost({ spawn: () => { const w = new FakeWorker(); workers.push(w); return w }, maxWorkers: 2, deferStart: true })
+    open.push(host)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = host.sandbox({})
+    host.start()
+    host.sandbox({})
+    await host.acquire('own')
+    await settled()
+    expect(workers).toHaveLength(0)
+    const ran = sandbox.runJob(step(), { cas })
+    await vi.waitFor(() => { expect(workers.map(w => w.jobs.length)).toEqual([1]) })
+    workers[0]!.finish()
+    await ran
+  })
+})

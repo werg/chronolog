@@ -88,7 +88,7 @@ describe('programs started early', () => {
     expect(await call(1)).toMatchObject({ ok: true, value: { state: { n: 1 } } })
     expect(host.poolStats()).toMatchObject({ workerCalls: 0, inProcessCalls: 1 })
     const starts = count('vm.start')
-    host.start()
+    host.prestart()
     for (let i = 0; i < 2_000 && count('vm.start') === starts; i += 1) await new Promise(resolve => setTimeout(resolve, 10))
     expect(count('vm.start') - starts).toBe(1)
     const captures = count('vm.image.capture')
