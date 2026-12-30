@@ -138,6 +138,8 @@ interface CacheEntry {
 }
 
 const HEX32 = /^[0-9a-f]{64}$/u
+/** What a node that `readAhead` asks for and the store does not hold counts against the call's bytes. */
+const READ_AHEAD_MISS_BYTES = 1024
 const DEFAULT_STORE_PREFIX = 'cas/'
 /** Public CAS keys in a BytesStore using the default prefix. */
 export const PUBLIC_CAS_STORE_PREFIX = `${DEFAULT_STORE_PREFIX}pub/`
@@ -1952,19 +1954,21 @@ export class ContentAddressedStore {
    * Read ahead for a reader holding `retainReads({ wholeTrees: true })`: load what lies under `roots`
    * into the nodes it retains, breadth first, until `maxBytes` more are held. Read-ahead fills at most
    * half of the retained bound, so what the reader does ask for keeps the other half. Best effort:
-   * a node the store does not hold is skipped. Returns the bytes it added; `aheadRead` says how many
-   * of all it ever added were then read.
+   * a node the store does not hold is skipped, and counts against `maxBytes` as a small one, since the
+   * store was asked: a call over much that is not held ends. Returns the bytes it added; `aheadRead`
+   * says how many of all it ever added were then read.
    */
   async readAhead(roots: readonly string[], allowedPartition: CasPartition | 'any', maxBytes: number): Promise<number> {
     const before = this.#retainedBytes
     const end = Math.min(before + maxBytes, this.#retainLimit() / 2)
     const seen = new Set<string>()
-    let level: readonly string[] = roots
+    let level: readonly string[] = roots, missed = 0
     while (this.#retainers > 0 && level.length > 0) {
       const next: string[] = []
       for (let at = 0; at < level.length;) {
         const batch: string[] = []
-        for (; at < level.length && batch.length < 128; at++) {
+        const room = Math.min(128, Math.ceil((end - this.#retainedBytes) / READ_AHEAD_MISS_BYTES) - missed)
+        for (; at < level.length && batch.length < Math.max(room, 1); at++) {
           const hash = level[at]!
           if (seen.has(hash) || !HEX32.test(hash)) continue
           seen.add(hash)
@@ -1974,10 +1978,10 @@ export class ContentAddressedStore {
           else for (const link of held.links) next.push(link)
         }
         if (batch.length === 0) continue
-        if (this.#retainedBytes >= end) return this.#retainedBytes - before
+        if (room <= 0 || this.#retainedBytes >= end) return this.#retainedBytes - before
         const nodes = await this.getMany(batch, allowedPartition, { cache: false, view: true })
         for (const [i, node] of nodes.entries()) {
-          if (node === null) continue
+          if (node === null) { missed += 1; continue }
           const known = this.#retained.has(batch[i]!)
           if (!this.#retain(batch[i]!, node, this.#partitionOf(batch[i]!, allowedPartition))) return this.#retainedBytes - before
           if (!known) this.#retained.get(batch[i]!)!.ahead = true

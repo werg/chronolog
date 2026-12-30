@@ -364,6 +364,20 @@ describe('ContentAddressedStore.hydrateTree retained bound', () => {
     } finally { release() }
   })
 
+  it('asks the store for no more than the bytes pay for where it holds nothing', async () => {
+    const store = new MemoryBytesStore(), asked: string[] = [], get = store.get.bind(store)
+    store.get = key => { asked.push(key); return get(key) }
+    const cas = new ContentAddressedStore({ store, maxCacheBytes: MiB, maxRetainedBytes: 64 * MiB })
+    // A library of files that this device never fetched
+    const absent = Array.from({ length: 4096 }, (_, i) => i.toString(16).padStart(64, '0'))
+    const release = cas.retainReads({ wholeTrees: true })
+    try {
+      expect(await cas.readAhead(absent, 'public', 256 * 1024)).toBe(0)
+      // 256 KiB pays for 256 such lookups, each one a key of the store
+      expect(new Set(asked).size).toBe(256)
+    } finally { release() }
+  })
+
   /** A tree of `count` leaves of `size` bytes in a new store, and a reader that counts what it reads of it. */
   const stored = async (count: number, size: number, options: { readonly maxCacheBytes?: number } = {}) => {
     const store = new MemoryBytesStore()
