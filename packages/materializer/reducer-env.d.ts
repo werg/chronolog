@@ -48,11 +48,6 @@ declare module 'chronolog:derive' {
     /** Answer `{ output, reads }` with the read set. Not part of any key. */
     readonly reads?: boolean
   }
-  export interface DeriveHttpRequest {
-    readonly id: string
-    readonly url?: string
-    readonly [key: string]: unknown
-  }
   export interface DeriveOutput {
     readonly rejected?: unknown
     readonly status?: string
@@ -72,7 +67,6 @@ declare module 'chronolog:derive' {
     readonly openFds?: readonly unknown[]
     readonly commands?: readonly unknown[]
     readonly writes?: Readonly<Record<string, readonly unknown[]>>
-    readonly httpRequest?: DeriveHttpRequest | null
     readonly waitReason?: string
     readonly waitTimeoutMs: number
     readonly processes?: readonly unknown[]
@@ -593,10 +587,7 @@ declare module 'chronolog/proc-tree' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const PROC_TREE_FORMAT: string
   export const PROC_SPEC_FORMAT: string
-  /** `chronolog-http-response/v2`: the owner's recorded decision and response for an HTTP wait. */
-  export const HTTP_RECEIPT_FORMAT: string
-  /** The lower-cased `https://host[:port]` prefix of a request URL, or null. */
-  export function httpRequestOrigin(url: unknown): string | null
+  export const EXCHANGE_WINDOW_BYTES: number
   /** What its processes wrote comes back as `applies`. A program that runs several of its commands in one returns them all. */
   export const procTreeComponent: BuiltReducer
   export default procTreeComponent

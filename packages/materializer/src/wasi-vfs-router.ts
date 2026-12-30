@@ -112,7 +112,6 @@ export interface ChronologDeviceHost {
   readonly askTopic: (topic: string, query: JsonValue) => { readonly value?: JsonValue; readonly error?: string }
   readonly canWrite: (topic: string) => boolean
   readonly stageWrite: (topic: string, command: string, args: Record<string, JsonValue>) => string | null
-  readonly handleHttp?: (request: Readonly<Record<string, JsonValue>>) => ChronologDeviceReply
   readonly handleLink?: (request: Readonly<Record<string, JsonValue>>) => ChronologDeviceReply
 }
 
@@ -137,14 +136,11 @@ export function leaveDirectories(path: string, directory: (before: string) => st
 /**
  * Unified `/dev/chronolog` request dispatcher shared by one-shot and resident WASI runtimes.
  * Handles `sql_query`, `sql_exec`, `source_query`, `source_push`, `topic_write`, `log_query`,
- * and (in resident processes) `http` and `link`.
+ * and (in resident processes) `link`.
  */
 export function dispatchChronologDevice(req: ChronologDeviceRequest, host: ChronologDeviceHost): ChronologDeviceReply {
   if (req.call === 'link') {
     return host.handleLink ? host.handleLink(req.request as Readonly<Record<string, JsonValue>>) : { error: 'chronolog:unavailable' }
-  }
-  if (req.call === 'http') {
-    return host.handleHttp ? host.handleHttp(req.request as Readonly<Record<string, JsonValue>>) : { error: 'chronolog:unavailable' }
   }
   if (req.call === 'topic_write') {
     if (!host.canWrite(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }

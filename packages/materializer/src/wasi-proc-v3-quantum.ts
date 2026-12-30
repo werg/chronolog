@@ -58,7 +58,7 @@ import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { InvalidCheckpointError, HostFaultError, isHostAllocationFailure, MissingContentNodesError, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import type { FetchMissing } from './derivation-job.js'
 import {
-  CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
+  CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED,
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import { AdmittedContent } from './admitted-content.js'
@@ -220,8 +220,6 @@ interface StoredOpenFd {
   readonly answerBase64?: string
   /** `/dev/chronolog`: a request written in part. */
   readonly requestBase64?: string
-  /** `/dev/chronolog`: the HTTP wait whose receipt it reads next. */
-  readonly http?: Readonly<Record<string, JsonValue>>
 }
 
 export interface ProcTtySpec {
@@ -409,7 +407,7 @@ interface HostThread {
   pollSince: number | undefined
   /** The answer to what it has stopped for to start, for when it asks again. */
   started: number | { readonly pid: number } | undefined
-  /** The answer that `await_http` left. */
+  /** Whether `lastOut` stays in the thread's checkpoint. */
   keepResult: boolean
   lastOut: Uint8Array
 }
@@ -500,7 +498,6 @@ interface StoredJob {
   readonly processes: readonly StoredJobProcess[]
   /** Where each is saved (`StoredProcess`), and the fuel it used in its life. One that had no turn in a step stays where it is. */
   readonly nodes: readonly { readonly pid: number; readonly ref: string; readonly used: string }[]
-  readonly requests?: Readonly<Record<string, Readonly<Record<string, JsonValue>>>>
   /** What is left of the budgets that children were started with; `within`: the one that such a budget is part of, which comes before it. */
   readonly budgets?: readonly { readonly left: number; readonly within?: number }[]
   readonly limits?: readonly (readonly [pid: number, budget: number])[]
@@ -571,12 +568,10 @@ export interface StoredMerkleCheckpoint extends Partial<StoredImage> {
 
 export interface WasiProcV3QuantumOutput {
   readonly status: 'suspended' | 'exited'
-  /** What the job waits for as a whole: `quantum` when one of its processes can go on. `http:<id>`: only for answers. */
-  readonly waitReason?: 'quantum' | 'input' | 'stdin' | 'writer' | `http:${string}`
+  /** What the job waits for as a whole: `quantum` when one of its processes can go on. */
+  readonly waitReason?: 'quantum' | 'input' | 'stdin' | 'writer'
   /** The accounts whose step some of its processes wait for, to write for them. */
   readonly waitsFor?: readonly string[]
-  /** The request that a process waits for the answer of; others may go on meanwhile. */
-  readonly httpRequest?: Readonly<Record<string, JsonValue>>
   /** How the first process ended while others of its job go on. */
   readonly leader?: { readonly exitCode: number; readonly signal?: number }
   /** What it asks of the outside, and waits for answers to (docs/PROC_HTTP.md). */
@@ -2024,39 +2019,6 @@ async function writeProcTmp(cas: ContentAddressedStore, tmp: ProcTmp, partition:
 /** The root directory, the one path outside the drive and the packages. */
 const ROOT_DIR: VfsEntry = { kind: 'dir', path: '/', ino: 1 }
 
-const HTTP_REQUEST_KEYS = ['format', 'id', 'url', 'also', 'accept', 'method', 'body', 'bodyRef', 'secret']
-/** The most addresses one request names. */
-const HTTP_MAX_ADDRESSES = 64
-const siteOf = (url: string): string | undefined => /^https:\/\/[^/?#\\]+/u.exec(url)?.[0].toLowerCase()
-
-/**
- * A valid `chronolog_proc.await_http` request (`chronolog-http/v2`), or null. `also` names more
- * addresses to GET with `url`, each once and all of its site: the owner approves a site, and one
- * receipt answers all of them. `accept` is the one request header a program sets.
- */
-function httpWaitRequest(value: unknown): (Record<string, JsonValue> & { readonly id: string }) | null {
-  const request = value as Record<string, JsonValue> | null
-  if (request === null || typeof request !== 'object' || Array.isArray(request) ||
-      request.format !== 'chronolog-http/v2' || typeof request.id !== 'string' ||
-      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(request.id) || Object.hasOwn(Object.prototype, request.id) ||
-      typeof request.url !== 'string' || !request.url.startsWith('https://') ||
-      typeof request.method !== 'string' || !['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method) ||
-      (request.body !== undefined && request.bodyRef !== undefined) ||
-      (request.method === 'GET' && (request.body !== undefined || request.bodyRef !== undefined)) ||
-      (request.bodyRef !== undefined && (typeof request.bodyRef !== 'string' || !CAS_REF_RE.test(request.bodyRef))) ||
-      (request.secret !== undefined && typeof request.secret !== 'string') ||
-      (request.accept !== undefined && (typeof request.accept !== 'string' || !/^[A-Za-z0-9*+./;=, -]{1,128}$/u.test(request.accept))) ||
-      Object.keys(request).some(key => !HTTP_REQUEST_KEYS.includes(key)) ||
-      utf8(canonicalJson(request)).length > 8192) return null
-  if (request.also !== undefined) {
-    const { url, also } = request, site = siteOf(url)
-    if (request.method !== 'GET' || request.secret !== undefined || site === undefined || !Array.isArray(also) ||
-        also.length < 1 || also.length >= HTTP_MAX_ADDRESSES || also.includes(url) || new Set(also).size !== also.length ||
-        !also.every(other => typeof other === 'string' && siteOf(other) === site)) return null
-  }
-  return { ...request, id: request.id }
-}
-
 function mountPath(sub: string): string {
   return sub === '/' ? '/mnt' : '/mnt' + sub
 }
@@ -2528,8 +2490,6 @@ function buildQuantumWasiHost(init: {
     if (writtenEnough) stopNext()
     return 0
   }
-  /** The HTTP requests that processes wait for the answers of, by id. */
-  const requests = new Map(Object.entries(init.job?.requests ?? {}))
   let latestFrame: JsonValue | null = init.state.frame ?? null, presented = false
   /** As the checkpoint has it. One that no checkpoint could hold stays as it is, and the step is refused. */
   const frame = (): JsonValue | null => {
@@ -2842,7 +2802,6 @@ function buildQuantumWasiHost(init: {
           dirty: saved.dirty,
           ...(saved.detached ? { detached: true } : {}),
           ...(saved.requestBase64 !== undefined ? { request: base64ToBytes(saved.requestBase64) } : {}),
-          ...(saved.http !== undefined ? { http: saved.http } : {}),
         })
       }
     }
@@ -4099,21 +4058,6 @@ function buildQuantumWasiHost(init: {
         }
         return 0
       }
-      if (entry?.kind === 'chronolog' && entry.http !== undefined && entry.offset >= fdSize(entry)) {
-        // An HTTP call waits, like `await_http`, until the owner's receipt is delivered.
-        const receipt = httpReceipt(entry.http.id as string)
-        if (receipt === null) {
-          const id = entry.http.id as string
-          requests.set(id, { ...entry.http, id })
-          return waitFor({ http: id })
-        }
-        const { data, body } = chronologDeviceHttpAnswer(receipt, openHttpBody, wholeBlob, bytes => bytesToHex(sha256Sync(bytes)))
-        takeHttpReceipt(entry.http.id as string)
-        entry.data = data
-        if (body !== undefined) entry.content = PagedFile.over(body, pageStore)
-        entry.offset = 0
-        delete entry.http
-      }
       if (entry?.kind === 'device') {
         const { parts, total } = me.guest.pieces(iovsPtr, iovsLen, entry.path === '/dev/null' ? 0 : Infinity, pay)
         chargeCall(total, entry.path.endsWith('random') ? randomBlocks(total) : 0)
@@ -4647,25 +4591,6 @@ function buildQuantumWasiHost(init: {
 
   // Finding out costs a host call and what was read of it
   const refused = (error: GuestCallError): number => { chargeCall(error.read); return error.errno }
-  // The owner's receipt for an HTTP wait, taken from the inbox once.
-  const httpReceipt = (id: string): string | null => inbox.find(d => d.kind === 'http' && d.requestId === id)?.data ?? null
-  const takeHttpReceipt = (id: string): string | null => {
-    const i = inbox.findIndex(d => d.kind === 'http' && d.requestId === id)
-    if (i < 0) return null
-    const [receipt] = inbox.splice(i, 1)
-    requests.delete(id)
-    return receipt!.data!
-  }
-  // A response body stored as a blob.
-  const openHttpBody = (ref: string): BlobDagReader => {
-    const hash = parseCasRef(ref)
-    return openBlobDagSync(cas, hash, partition, missingInTree(hash))
-  }
-  const wholeBlob = (blob: BlobDagReader): Uint8Array => {
-    const bytes = new Uint8Array(blob.byteLength)
-    blob.readInto(0, bytes)
-    return bytes
-  }
   const STAGE_ERRORS: Readonly<Record<number, string>> = {
     [-1]: 'chronolog:invalid_request', [-2]: 'db:invalid_topic', [-3]: CHRONOLOG_DEVICE_UNAUTHORIZED, [-4]: 'chronolog:too_many_writes',
   }
@@ -4745,14 +4670,6 @@ function buildQuantumWasiHost(init: {
         return stageWrites(topic, [{ command, arguments: args }], false) === 0 ? null : STAGE_ERRORS[-4]!
       },
       handleLink: linkFiles,
-      handleHttp: raw => {
-        const { id, ...rest } = raw
-        const request = httpWaitRequest({
-          format: 'chronolog-http/v2', ...rest,
-          id: id ?? `d${bytesToHex(sha256Sync(utf8(`${init.intentId}\0${canonicalJson(rest)}`))).slice(0, 32)}`,
-        })
-        return request === null ? { error: STAGE_ERRORS[-1]! } : { wait: request }
-      },
     })
   }
   const lookupUser = wasiProcUsers(init.context)
@@ -4808,23 +4725,6 @@ function buildQuantumWasiHost(init: {
       if (ev.kind === 'message') me.writer = ev.author === init.owner || init.owner === undefined ? undefined : ev.author
       const bytes = utf8(JSON.stringify(ev))
       return writeOut(bytes, outPtr, outCap)
-    },
-    // Cooperative ABI, matching await_input. The guest loops at a metered
-    // poll until a matching, committed observation is available. No host I/O.
-    await_http: (ptr: number, len: number) => {
-      if (len < 1 || len > 8192 || (ptr >>> 0) + len > u8().length) return -1
-      let request: ReturnType<typeof httpWaitRequest>
-      try { request = httpWaitRequest(parseJson(readStr(ptr, len))) } catch { return -1 }
-      if (request === null) return -1
-      const receipt = takeHttpReceipt(request.id)
-      if (receipt === null) {
-        requests.set(request.id, request)
-        me.wants = { http: request.id }
-        return 0
-      }
-      me.lastOut = utf8(receipt)
-      me.keepResult = true
-      return me.lastOut.length
     },
     await_input: (timeoutMs: number) => {
       if (inbox.length > 0 || me.ext.table.signals.next(me.tid) !== 0 || stdinOff < stdinBuf.byteLength) return 1
@@ -4953,10 +4853,9 @@ function buildQuantumWasiHost(init: {
   }
   net.exchanges.arrive(init.answers, schedule, (ref, size) => storedBytes(ref, size, 0, size, pageStore))
   // It wakes those that wait for it
-  for (const { pid, tid, outside: { until, event, http, stdin } } of schedule.outside()) {
+  for (const { pid, tid, outside: { until, event, stdin } } of schedule.outside()) {
     me = processes.get(pid)!
     if ((until !== undefined && until <= init.elapsedMs) || (event === true && inbox.some(isEvent)) ||
-        (http !== undefined && inbox.some(d => d.kind === 'http' && d.requestId === http)) ||
         (stdin === true && (stdinOff < stdinBuf.byteLength || (tty !== undefined && outside.readable().eof)))) schedule.wake(tid)
   }
   for (const proc of processes.values()) {
@@ -5118,7 +5017,6 @@ function buildQuantumWasiHost(init: {
     owes: (pid: number): number => signals.owes(pid),
     /** The job ends: so do those that are left. */
     endAll: (): void => { for (const pid of [...processes.keys()].reverse()) if (processes.has(pid)) end(pid, { exitCode: 0, signal: SIGKILL }) },
-    requestOf: (id: string): Readonly<Record<string, JsonValue>> | undefined => requests.get(id),
     /** What the process whose turn it is used in it. */
     turnUsed: turnFuel,
     list: () => [...processes.values()].sort((a, b) => a.pid - b.pid).map(({ pid, name }) => ({ pid, ppid: schedule.parentOf(pid), name, state: schedule.stoppedBy(pid) !== 0 ? 'stopped' as const : schedule.waits(pid) ? 'waiting' as const : 'ready' as const })),
@@ -5126,7 +5024,7 @@ function buildQuantumWasiHost(init: {
     writes,
     tmp: (): ProcTmp => tmp,
     /** `alone`: the first process had a turn, so its image can go with this. */
-    snapshotState: (alone: boolean): { readonly state: HostState; readonly processes: readonly StoredJobProcess[] | undefined; readonly requests: Readonly<Record<string, Record<string, JsonValue>>> } => {
+    snapshotState: (alone: boolean): { readonly state: HostState; readonly processes: readonly StoredJobProcess[] | undefined } => {
       const dirtyPaths = new Set([...liveFds()].filter(entry => entry.dirty && !entry.detached)
         .map(entry => stripMnt(entry.path)))
       const overlayFiles: Record<string, StoredContent> = {}
@@ -5139,7 +5037,7 @@ function buildQuantumWasiHost(init: {
         return there.length === 0 ? {} : { [name]: Object.fromEntries(there) }
       }
       const src = chronologFs?.work(saveContent)
-      const { nextPid } = schedule, first = processes.get(1), asked = new Set(schedule.outside().map(({ outside }) => outside.http))
+      const { nextPid } = schedule, first = processes.get(1)
       // One process without pipes has its descriptors' own numbers there
       const several = !alone || schedule.size > 1 || first === undefined || schedule.pipes > 0 || schedule.placeOf(1)?.group !== 1 || schedule.stoppedBy(1) !== 0 || schedule.threadsOf(1).length > 1 || schedule.untold || first.started !== undefined || first.replaced || first.view !== undefined
       // Whether a checkpoint says of its first four descriptors and its directory depends on how they are now, and on no call that was made: a state has no place for that
@@ -5163,7 +5061,6 @@ function buildQuantumWasiHost(init: {
           ...(entry.kind === 'dir' ? { directory: true } : entry.kind === 'place' ? { place: entry.of! } : entry.kind === 'file' ? {} : { builtin: entry.kind }),
           ...(entry.detached ? { detached: true } : {}),
           ...(entry.request !== undefined ? { requestBase64: bytesToBase64(entry.request) } : {}),
-          ...(entry.http !== undefined ? { http: entry.http } : {}),
         })
         return fd
       }
@@ -5234,7 +5131,7 @@ function buildQuantumWasiHost(init: {
         ...(frame() !== null ? { frame: frame() } : {}),
       }
       const streams = { stdin: stdinOff === 0 ? stdinBuf : stdinBuf.slice(stdinOff), stdout: stdout.kept(), stderr: stderr.kept() }
-      return { state: { ...settleJson(state), streams }, processes: several ? parts : undefined, requests: Object.fromEntries([...requests].filter(([id]) => asked.has(id)).sort(([a], [b]) => a < b ? -1 : 1)) }
+      return { state: { ...settleJson(state), streams }, processes: several ? parts : undefined }
     },
     /** What of the drive the job wants to hear of while it waits; undefined where nobody does. */
     watching: () => schedule.outside().some(({ outside }) => outside.news === true) ? watchedDrive.watching() : undefined,
@@ -7150,8 +7047,8 @@ async function runStep(
     if (host!.stagedCommands([]).commands.length > 0 || Object.keys(host!.writes).length > 0) refuse('writes')
     if (res?.status !== 'suspended' || host!.schedule.nextPid !== (state?.nextPid ?? 2) || !host!.schedule.single() || host!.schedule.threadsOf(1).length !== 1) return refuse('processes')
     if (res.row[12] instanceof Uint8Array) refuse('libraries')
-    const { waitReason, waitTimeoutMs, httpRequest } = waitOf(host!.schedule, host!.heldThreads(), options.elapsedMs ?? 0, id => host!.requestOf(id))
-    if (httpRequest !== undefined || host!.net.exchanges.listed(host!.schedule).length > 0) refuse('http')
+    const { waitReason, waitTimeoutMs } = waitOf(host!.schedule, host!.heldThreads(), options.elapsedMs ?? 0)
+    if (host!.net.exchanges.listed(host!.schedule).length > 0) refuse('http')
     const tmpRoot = await writeProcTmp(cas, host!.tmp(), partition)
     if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
     const snapshot = host!.snapshotState(true), content = host!.stateContent()
@@ -7200,7 +7097,7 @@ async function runStep(
   if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
   const snapshot = host?.snapshotState(live.get(1)?.result !== undefined), content = host?.stateContent()
   const staged = host?.stagedCommands([]), commands = staged?.commands ?? []
-  const waiting = host === null ? { waitReason: 'quantum' as const, waitTimeoutMs: null } : waitOf(host.schedule, host.heldThreads(), options.elapsedMs ?? 0, id => host.requestOf(id))
+  const waiting = host === null ? { waitReason: 'quantum' as const, waitTimeoutMs: null } : waitOf(host.schedule, host.heldThreads(), options.elapsedMs ?? 0)
   const exchanges = host?.net.exchanges.listed(host.schedule) ?? [], watching = host?.watching()
   const plain = snapshot?.processes === undefined
   let checkpointRoot: string, memoryRoot: string | undefined, park: () => void
@@ -7228,7 +7125,7 @@ async function runStep(
   // An answer over HTTP may name its body in its text, where a note's links do not find it: the step that takes one saves
   const answered = Array.isArray(quantum.deliveries) && (quantum.deliveries as ProcInboxDelivery[]).some(({ kind }) => kind === 'http')
   const canNoteQuantumBase = waiting.waitReason === 'quantum' && quantum.noted === true && quantum.save !== true && host !== null && noLogOrUserReads &&
-    !effectsTooLarge && quantum.forks === undefined && waiting.httpRequest === undefined && !answered
+    !effectsTooLarge && quantum.forks === undefined && !answered
   const buildNote = (isQuantum: boolean): ReplayNote | undefined => {
     const { checkpointRoot: _, ...given } = quantum
     const baseRef = note !== undefined ? note.base : (saved?.ref ?? null)
@@ -7258,7 +7155,7 @@ async function runStep(
     const canNoteSmallWait = waiting.waitReason !== 'quantum' && oneKept && saved !== undefined &&
       (note === undefined || !note.steps.some(s => s.quantumStep === true)) &&
       nothingRead && commands.length === 0 && Object.keys(host!.writes).length === 0 &&
-      quantum.save !== true && quantum.forks === undefined && waiting.httpRequest === undefined && !answered &&
+      quantum.save !== true && quantum.forks === undefined && !answered &&
       equalBytes(row[12] instanceof Uint8Array ? row[12] : NOTHING, proc.prevLink ?? NOTHING) && tmpRoot === saved.tmpRoot &&
       content!.blobs.length === 0 && [...content!.links].every(link => saved.links.has(link))
     const next = canNoteQuantum ? buildNote(true) : canNoteSmallWait ? buildNote(false) : undefined
@@ -7306,7 +7203,6 @@ async function runStep(
     const storedJob = (pipes: readonly StoredPipe[]): StoredJob => ({
       schedule: { ...queue, pipes }, processes: snapshot.processes!,
       nodes: [...nodes].sort(([a], [b]) => a - b).map(([pid, node]) => ({ pid, ...node })),
-      ...(Object.keys(snapshot.requests).length > 0 ? { requests: snapshot.requests } : {}),
       ...(made.length > 0 ? { budgets: made.map(({ left, within }) => ({ left, ...(within === null ? {} : { within: made.indexOf(within) }) })), limits } : {}),
       ...(leader === undefined ? {} : { leader }),
     })
@@ -7430,18 +7326,16 @@ const isOver = (schedule: ProcessSchedule): boolean => schedule.ready.length ===
 const MAX_LISTED_PROCESSES = 64
 
 /** What the job waits for as a whole. */
-function waitOf(schedule: ProcessSchedule, held: ReadonlySet<number>, elapsedMs: number, requestOf: (id: string) => Readonly<Record<string, JsonValue>> | undefined): Pick<WasiProcV3QuantumOutput, 'waitReason' | 'waitTimeoutMs' | 'httpRequest'> {
-  const waits = schedule.outside().filter(({ pid, tid, outside }) => !held.has(tid) && (schedule.stoppedBy(pid) === 0 || outside.http !== undefined)).map(({ outside }) => outside), id = waits.find(({ http }) => http !== undefined)?.http
-  const request = id === undefined ? undefined : requestOf(id), httpRequest = request === undefined ? {} : { httpRequest: request }
-  if (schedule.ready.some(tid => !held.has(tid))) return { waitReason: 'quantum', waitTimeoutMs: null, ...httpRequest }
+function waitOf(schedule: ProcessSchedule, held: ReadonlySet<number>, elapsedMs: number): Pick<WasiProcV3QuantumOutput, 'waitReason' | 'waitTimeoutMs'> {
+  const waits = schedule.outside().filter(({ pid, tid }) => !held.has(tid) && schedule.stoppedBy(pid) === 0).map(({ outside }) => outside)
+  if (schedule.ready.some(tid => !held.has(tid))) return { waitReason: 'quantum', waitTimeoutMs: null }
   // Nothing but a step of an account that some wait for moves them
   if (held.size > 0 && waits.length === 0) return { waitReason: 'writer', waitTimeoutMs: null }
-  if (id !== undefined && waits.every(({ http }) => http !== undefined)) return { waitReason: `http:${id}`, waitTimeoutMs: null, ...httpRequest }
   const until = Math.min(...waits.map(wait => wait.until ?? Infinity)), others = waits.filter(({ fed, news, stdin }) => (fed !== true && news !== true) || stdin === true)
   return {
     // Those that wait for each other go on when a signal comes. What a job asks of the outside is in `exchanges`
     waitReason: until !== Infinity || others.length === 0 || others.some(({ event }) => event === true) ? 'input' : 'stdin',
-    waitTimeoutMs: until === Infinity ? null : Math.max(1, until - elapsedMs), ...httpRequest,
+    waitTimeoutMs: until === Infinity ? null : Math.max(1, until - elapsedMs),
   }
 }
 

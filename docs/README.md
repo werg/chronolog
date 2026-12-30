@@ -44,7 +44,7 @@
 - [Faster programs](FASTER_PROGRAMS.md): how Chronolog compiles and runs Wasm faster across workers, registers, loops and noted checkpoints.
 - [Faster starts](FASTER_STARTS.md) (proposal): where the time goes while a large program starts, and four changes: save memory less often, keep emitted modules, move runtime work off the running thread, copy bytes once.
 - [Pausing, metering and page checks in one pass](OWN_PAUSING.md): the single-pass compiler (`wasm-pausing.ts`) for pausable programs, side libraries and `fork`.
-- [HTTP in the process tree](PROC_HTTP.md): how programs reach the world outside through the device of the account that runs them (`/dev/http`, `chronolog_proc.await_http`).
+- [HTTP in the process tree](PROC_HTTP.md): how programs reach the world outside through the device of the account that runs them (`/dev/http`).
 - [Programs whose calls nest deeply](WASM_DEEP_CALLS.md): build-time `compileDeepCalls` transformation for compilers and proof checkers needing deeper stacks than `WASM_MAX_CALL_DEPTH`.
 - [Load once, start from there (`WASM_IMAGES`)](WASM_IMAGES.md): self-imaging Wasm modules (`guests/self-image`) that pre-load libraries once as ordinary `wasi-cas-v1` derivations.
 - [Portable Wasm continuation experiments](WASM_CONTINUATIONS.md): experimental automatic suspension inside guest control flow and Linux userspace boundaries.

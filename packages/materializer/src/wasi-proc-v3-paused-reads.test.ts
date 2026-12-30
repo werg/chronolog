@@ -2,7 +2,7 @@
 // nothing it did is repeated. Whether it paused, started again (an engine that cannot keep the stack)
 // or had everything in memory: the output, the fuel and the reads are the same.
 import { readFileSync } from 'node:fs'
-import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { CAS_BLOB_CHUNK_BYTES, casRef, ContentAddressedStore, computeBlobDagHash, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { afterEach, expect, it } from 'vitest'
@@ -227,16 +227,16 @@ it('an engine that refuses to pause a step is the device\'s failure, not an outc
 
 it('an answer from the web whose body is not loaded yet is read once it is, and not asked for again', async () => {
   const d = await device()
-  const request = JSON.stringify({ call: 'http', request: { url: 'https://example.org/', method: 'GET' } }) + '\n'
+  const request = JSON.stringify({ method: 'GET', url: 'https://example.org/' }) + '\n'
   const program = await putWasmContinuationProgram(d.cas, await compileWasmContinuation(wat(`(module
     (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (memory (export "memory") 2 2)
-    (data (i32.const 100) "dev/chronolog") (data (i32.const 1024) "${request.replaceAll('"', '\\"').replace('\n', '\\n')}")
+    (data (i32.const 100) "dev/http") (data (i32.const 1024) "${request.replaceAll('"', '\\"').replace('\n', '\\n')}")
     (func $ok (param $errno i32) (if (local.get $errno) (then (unreachable))))
     (func (export "_start")
-      (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 13) (i32.const 0) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)))
+      (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 8) (i32.const 0) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)))
       (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const ${request.length}))
       (call $ok (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
       (loop $more
@@ -254,10 +254,14 @@ it('an answer from the web whose body is not loaded yet is read once it is, and 
   }
   const asked = await step(d.cas, {})
   expect(asked).toMatchObject({ status: 'suspended' })
-  const { id } = asked.httpRequest as { id: string }
+  const id = (asked.exchanges as { id: number }[])[0]!.id
   const body = text(9), ref = (await putTreeDag(d.cas, { body }, 'public')).tree.entries.body!
-  const data = JSON.stringify({ id, status: 200, headers: {}, sha256: bytesToHex(sha256Sync(body)), bodyRef: ref })
-  const next = { checkpointRoot: asked.checkpointRoot!, deliveries: [{ kind: 'http', requestId: id, data }] }
+  const data = JSON.stringify([{ id, n: 0, parts: [
+    { head: { status: 200, headers: [], url: 'https://example.org/' } },
+    { data: { bodyRef: ref }, size: body.byteLength },
+    { end: true },
+  ] }])
+  const next = { checkpointRoot: asked.checkpointRoot!, deliveries: [{ kind: 'http', data }] }
   const store = new MemoryBytesStore()
   await new ContentAddressedStore({ store }).putManyVerified(await d.cas.collectSubgraph([program, asked.checkpointRoot as string, ref].map(parseCasRef), { maxNodes: 10_000, maxBytes: 1 << 28 }))
   const cold = await step(new ContentAddressedStore({ store }), next)

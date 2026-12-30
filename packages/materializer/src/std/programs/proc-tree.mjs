@@ -45,9 +45,6 @@ import { getOwn } from '../../../../canonical/src/own-key.ts';
  * - A step's writes go out as its author's, so a process of a job writes only in steps that a device of its account signs: the
  *   account of who started the job, and from when the process reads what another typed or sent, that one's. In other steps it
  *   goes on up to its first write. `waitsFor` names the accounts that some wait for, whose `step` moves them.
- * - A process that waits for an HTTP response names its request (`httpRequest`). Where another
- *   process of its job waits for something else, that is the row's `waitReason`, and the job can be
- *   stepped meanwhile.
  */
 
 export const PROC_TREE_FORMAT = 'chronolog-proc-tree/v1';
@@ -313,7 +310,6 @@ function computeProcRoot(p) {
     exitCode: p.exitCode,
     inboxLen: p.inbox.length,
     waitReason: p.waitReason,
-    httpRequest: p.httpRequest,
     ...(p.exchanges ? { exchanges: p.exchanges } : {}),
     ...(p.watching ? { watching: p.watching } : {}),
     ...(p.waitsFor ? { waitsFor: p.waitsFor } : {}),
@@ -347,73 +343,11 @@ function matchesFence(proc, fence) {
     !Object.hasOwn(proc.consumedSteps, fence.consumedStepId);
 }
 
-// Only the process owner releases its HTTP request: their own tab asks them,
-// fetches, and records the decision and the observation in one receipt. The
-// receipt is signed by the fact that delivers it and names that device as its
-// `signer`. Administrators get no special standing here, so no device runs
-// requests on behalf of other members.
-export const HTTP_RECEIPT_FORMAT = 'chronolog-http-response/v2';
-const HTTP_RECEIPT_KEYS = ['format', 'id', 'requestDigest', 'origin', 'approval', 'via', 'fetchedAtMs', 'signer', 'logId',
-  'status', 'sha256', 'headers', 'base64', 'bodyRef', 'content', 'error', 'parts'];
-// A refusal is the owner's `denied` or the gateway's `invalid` (a request it
-// would not show); fetch errors follow an approval, `undeliverable` a response the process could not
-// take in (its step was refused for good).
+// Only the account that asks releases its `/dev/http` exchanges: their own device asks them,
+// fetches, and delivers the answer in numbered parts (`proc.exchanges`, docs/PROC_HTTP.md).
 const HTTP_REFUSALS = ['denied', 'invalid'];
-const HTTP_FETCH_ERRORS = ['blocked', 'network', 'timeout', 'redirect', 'too_large', 'rate_limited', 'uncertain', 'undeliverable'];
-
-/** The lower-cased scheme and authority of an `https:` request URL, as the gateway shows it in its prompt. */
-export function httpRequestOrigin(url) {
-  const m = typeof url === 'string' ? /^https:\/\/([^/?#\\]+)/u.exec(url) : null;
-  return m ? 'https://' + m[1].toLowerCase() : null;
-}
-
 const HTTP_ROUTES = ['direct', 'tendriller-relay'];
-const isHeaders = headers => headers === undefined || (headers && typeof headers === 'object' && !Array.isArray(headers) &&
-  Object.values(headers).every(v => typeof v === 'string'));
 const isHttpStatus = status => Number.isSafeInteger(status) && status >= 100 && status <= 599;
-
-// What was seen of one address of a request that names several (`also`): a response, with the length of
-// its part of the body, or a fetch error. `deferred`: the answers before it filled the body, so ask again.
-function isReceiptPart(part) {
-  if (!part || typeof part !== 'object' || Array.isArray(part)) return false;
-  if (part.error === 'deferred') return Object.keys(part).length === 1;
-  if (!HTTP_ROUTES.includes(part.via)) return false;
-  if (part.error !== undefined) return HTTP_FETCH_ERRORS.includes(part.error) && Object.keys(part).length === 2;
-  return Object.keys(part).every(k => ['via', 'status', 'headers', 'length'].includes(k)) &&
-    isHttpStatus(part.status) && isHeaders(part.headers) && Number.isSafeInteger(part.length) && part.length >= 0;
-}
-
-function receiptData(input, request, tx, ctx) {
-  try {
-    const receipt = typeof input.data === 'string' ? JSON.parse(input.data) : input.data;
-    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) ||
-        Object.keys(receipt).some(k => !HTTP_RECEIPT_KEYS.includes(k)) ||
-        receipt.format !== HTTP_RECEIPT_FORMAT || receipt.id !== input.requestId ||
-        receipt.signer !== tx.author || receipt.logId !== ctx.logId || typeof ctx.logId !== 'string' ||
-        receipt.requestDigest !== sha256('chronolog/http/request/v2:' + canonicalJson(request)) ||
-        receipt.origin === null || receipt.origin !== httpRequestOrigin(request.url) ||
-        !Number.isSafeInteger(receipt.fetchedAtMs) || receipt.fetchedAtMs < 0) return null;
-    const observed = ['status', 'sha256', 'headers', 'base64', 'bodyRef', 'content', 'parts'].filter(k => receipt[k] !== undefined);
-    if (receipt.approval === 'denied') {
-      if (!HTTP_REFUSALS.includes(receipt.error) || receipt.via !== undefined || observed.length > 0) return null;
-    } else if (receipt.approval === 'once' || receipt.approval === 'origin') {
-      if (receipt.error !== undefined) {
-        if (!HTTP_ROUTES.includes(receipt.via) || !HTTP_FETCH_ERRORS.includes(receipt.error) || observed.length > 0) return null;
-      } else {
-        if (request.also !== undefined) {
-          if (!Array.isArray(receipt.parts) || receipt.parts.length !== 1 + request.also.length || !receipt.parts.every(isReceiptPart) ||
-              receipt.via !== undefined || receipt.status !== undefined || receipt.headers !== undefined) return null;
-        } else if (receipt.parts !== undefined || !HTTP_ROUTES.includes(receipt.via) || !isHttpStatus(receipt.status) || !isHeaders(receipt.headers)) return null;
-        if (!/^[a-f0-9]{64}$/u.test(receipt.sha256)) return null;
-        if (receipt.bodyRef !== undefined) {
-          if (receipt.base64 !== undefined || !/^cas:sha256-[0-9a-f]{64}$/u.test(receipt.bodyRef) ||
-              receipt.bodyRef !== 'cas:sha256-' + (receipt.content?.hash ?? receipt.content?.id)) return null;
-        } else if (typeof receipt.base64 !== 'string' || receipt.base64.length > 5464 || receipt.content !== undefined) return null;
-      }
-    } else return null;
-    return canonicalJson(receipt, { maxBytes: 16384, maxNodes: 65536, maxDepth: 32 });
-  } catch { return null; }
-}
 
 // Parts of the answers to the exchanges that a process has with the world outside (`proc.exchanges`,
 // docs/PROC_HTTP.md). They come as the owner's device gets them, without a fence: what a delivery says
@@ -607,7 +541,6 @@ function killProc(proc, sig, signo, nowMs) {
     ...existing,
     status: 'killed',
     waitReason: null,
-    httpRequest: null,
     openFds: [],
     lastSignal: sig,
     signal: signo,
@@ -632,9 +565,6 @@ function runStored(cur, proc, tx, ctx, opts, events) {
   sendWrites(cur, ran);
   return { ok: true };
 }
-
-/** Whether all that a job waits for is an HTTP response. */
-const onlyHttp = proc => proc.httpRequest !== null && typeof proc.waitReason === 'string' && proc.waitReason.startsWith('http:');
 
 // Store a process changed by an action, and with `step: true` run its quantum in the same fact.
 function stepIf(cur, proc, input, tx, ctx, events) {
@@ -729,7 +659,6 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     // What a terminal shows of this fact: also what steps before it in the fact showed.
     ...showing(kept, shownBy(out), tx),
     inbox: left,
-    httpRequest: null,
     fuelUsed: fuelUsed.toString(),
     openFds: out.status === 'suspended' && Array.isArray(out.openFds) ? out.openFds : [],
     step: proc.step + 1,
@@ -757,14 +686,12 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     if (proc.halt.mode === 'runToCompletion' || proc.halt.onSuspend === 'abort') {
       return { ok: false, code: 'proc:halt_budget_exceeded' };
     }
-    const http = out.httpRequest ?? null;
-    const waitReason = (http !== null && out.waitReason === 'http:' + http.id) || out.waitReason === 'stdin' || out.waitReason === 'input' || out.waitReason === 'writer' ? out.waitReason : 'quantum';
+    const waitReason = out.waitReason === 'stdin' || out.waitReason === 'input' || out.waitReason === 'writer' ? out.waitReason : 'quantum';
     const wakeAtMs = Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
       ? nowMs + out.waitTimeoutMs
-      : http === null && Number.isSafeInteger(opts?.wakeAtMs) ? opts.wakeAtMs : null;
+      : Number.isSafeInteger(opts?.wakeAtMs) ? opts.wakeAtMs : null;
     if (wakeAtMs !== null && !Number.isSafeInteger(wakeAtMs)) return { ok: false, code: 'proc:invalid_deadline' };
     next.status = waitReason === 'quantum' ? 'yielded' : 'waiting';
-    next.httpRequest = http;
     next.waitReason = waitReason;
     if (Array.isArray(out.processes)) next.processes = out.processes;
     if (out.leader !== undefined) next.leader = out.leader;
@@ -908,7 +835,6 @@ export const procTreeComponent = {
         initialStdin: typeof input.stdin === 'string' ? input.stdin : '',
         status: 'running',
         waitReason: null,
-        httpRequest: null,
         fuelUsed: '0',
         openFds: [],
         incarnation: 1,
@@ -1000,10 +926,8 @@ export const procTreeComponent = {
       const refused = checkExpectedProcess(existing, input.expectedProcess);
       if (refused) return refused;
       let proc = { ...existing, consumedSteps: { ...existing.consumedSteps } };
-      // A signal ends any wait
       // Whoever processes of the job wait for to write for them has something to do without any input
       const awaited = proc.waitsFor?.includes(principalOf(tx)) === true;
-      if (onlyHttp(proc) && !awaited && !proc.inbox.some(d => d.kind === 'signal')) return { ok: false, code: 'proc:http_pending' };
       if (input.deadlineMs !== undefined) {
         if (!matchesFence(proc, input.fence)) return { ok: false, code: 'proc:continuation_fenced' };
         if (!Number.isSafeInteger(input.deadlineMs) || input.deadlineMs !== proc.nextDeadlineMs || nowMs < input.deadlineMs) {
@@ -1028,7 +952,8 @@ export const procTreeComponent = {
       return { ok: true, state: cur, events };
     }
 
-    if (action === 'deliver' && input.kind === 'http' && Array.isArray(input.answers)) {
+    if (action === 'deliver' && input.kind === 'http') {
+      if (!Array.isArray(input.answers)) return { ok: false, code: 'proc:invalid_receipt' };
       const ignored = { ok: true, state, events: [{ type: 'proc.ignored', payload: { pid, kind: 'http' } }] };
       if (ended(existing) || input.incarnation !== existing.incarnation || !existing.exchanges) return ignored;
       const taken = takeAnswers(existing, input.answers, tx);
@@ -1040,43 +965,29 @@ export const procTreeComponent = {
       if (!takesInput(cur, existing, delivery, tx)) return { ok: false, code: 'proc:inbox_full' };
       const proc = { ...existing, exchanges: taken.exchanges, inbox: [...existing.inbox, delivery], lastTimeMs: nowMs };
       proc.stateRoot = computeProcRoot(proc);
-      return stepIf(cur, proc, onlyHttp(existing) ? {} : input, tx, ctx, [{ type: 'proc.delivered', payload: { pid, kind: 'http', bytes: data.length } }]);
+      return stepIf(cur, proc, input, tx, ctx, [{ type: 'proc.delivered', payload: { pid, kind: 'http', bytes: data.length } }]);
     }
 
     if (action === 'deliver') {
-      const kind = input.kind === 'http' ? 'http' : input.kind === 'message' ? 'message' : 'stdin';
-      // The deliver rule governs stdin and messages. An HTTP observation comes
-      // only from the account that owns the process, whatever its role.
-      if (kind === 'http' ? principalOf(tx) !== existing.owner : !checkPermission(existing.permissions.deliver, existing, tx, ctx)) {
-        return { ok: false, code: kind === 'http' ? 'proc:http_owner_required' : 'proc:deliver_denied' };
+      const kind = input.kind === 'message' ? 'message' : 'stdin';
+      if (!checkPermission(existing.permissions.deliver, existing, tx, ctx)) {
+        return { ok: false, code: 'proc:deliver_denied' };
       }
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
-      if (kind !== 'http' && input.inputAfter !== undefined) {
+      if (input.inputAfter !== undefined) {
         if (input.inputAfter !== null && typeof input.inputAfter !== 'string') return { ok: false, code: 'proc:invalid_input_position' };
         // Right after the input its author saw last, or not at all
         if (input.inputAfter !== (existing.lastInput ?? null)) return { ok: false, code: 'proc:input_moved' };
       }
-      if (kind === 'http') {
-        // Its job may have gone on since it was asked for: the request it answers is what has to be there still
-        if (input.fence?.incarnation !== existing.incarnation || !existing.httpRequest ||
-            input.requestId !== existing.httpRequest.id || input.step !== true) {
-          return { ok: false, code: 'proc:continuation_fenced' };
-        }
-      } else {
-        const refused = checkExpectedProcess(existing, input.expectedProcess);
-        if (refused) return refused;
-        if (onlyHttp(existing) && input.step === true) return { ok: false, code: 'proc:http_pending' };
-      }
-      const data = kind === 'http' ? receiptData(input, existing.httpRequest, tx, ctx) :
-        typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
-      if (data === null) return { ok: false, code: 'proc:invalid_receipt' };
-      const delivery = { kind, data, ...(kind === 'http' ? { requestId: input.requestId } : {}),
-        author: principalOf(tx), opId: tx.opId, timestampMs: nowMs };
+      const refused = checkExpectedProcess(existing, input.expectedProcess);
+      if (refused) return refused;
+      const data = typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
+      const delivery = { kind, data, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs };
       if (!takesInput(cur, existing, delivery, tx)) return { ok: false, code: 'proc:inbox_full' };
       const proc = {
-        ...(kind === 'http' ? existing : withInput(existing, tx)),
+        ...withInput(existing, tx),
         inbox: [...existing.inbox, delivery],
         lastTimeMs: nowMs,
       };
@@ -1094,7 +1005,6 @@ export const procTreeComponent = {
       }
       const refused = checkExpectedProcess(existing, input.expectedProcess);
       if (refused) return refused;
-      if (onlyHttp(existing) && input.step === true) return { ok: false, code: 'proc:http_pending' };
       const nextTty = parseTty({ ...(existing.tty ?? {}), cols: input.cols, rows: input.rows });
       if (!nextTty) return { ok: false, code: 'proc:invalid_tty' };
       const sendSig = input.signal !== false;
@@ -1172,7 +1082,7 @@ export const procTreeComponent = {
           source = { ...past, step: selected.step, checkpointRoot: selected.checkpointRoot, ramRoot: selected.ramRoot,
             frame: selected.frame, stdout: typeof selected.stdout === 'string' ? selected.stdout : '',
             ...(selected.stdoutBytes === undefined ? {} : { stdoutBytes: selected.stdoutBytes }),
-            status: 'yielded', waitReason: null, httpRequest: null, nextDeadlineMs: null,
+            status: 'yielded', waitReason: null, nextDeadlineMs: null,
             openFds: [], stdoutDelta: '', resultValue: null, exitCode: null, lastSignal: null };
         }
       }
@@ -1264,7 +1174,7 @@ export const procTreeComponent = {
         profile: 'wasi-proc-v3',
         drive: cur.drive,
         processCount: Object.keys(cur.procs).length,
-        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'setPermissions', 'vfs', 'tty', 'canvas-frame', 'await_http', 'exchanges', 'watching', 'timers'],
+        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'setPermissions', 'vfs', 'tty', 'canvas-frame', 'exchanges', 'watching', 'timers'],
         supportsBranchPreview: true,
         supportsContinuations: true,
         supportsCowFork: true,

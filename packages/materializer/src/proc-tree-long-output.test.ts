@@ -1,6 +1,5 @@
-import { createHash } from 'node:crypto'
 import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, type TestContext } from 'vitest'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
@@ -151,23 +150,22 @@ it('a signal or a new window size drops no input that waits, however many entrie
   expect(delivered().map(d => d.signal)).toEqual(['SIGINT'])
 })
 
-it('a receipt that no step could take is refused, and the request still waits for one', async context => {
+it('an exchange answer that no step could take is refused, and the exchange still waits for one', async context => {
   const { run, proc, delivered } = await harness(context)
-  const request = { id: 'r1', method: 'GET', url: 'https://example.com/' }
-  const waiting = { status: 'suspended', waitReason: 'http:r1', httpRequest: request }
+  const exchange = { id: 1, digest: 'd'.repeat(64), method: 'GET', url: 'https://example.com/', headers: [], body: null, n: 0, got: 0, taken: 0 }
+  const waiting = { status: 'suspended', waitReason: 'input', exchanges: [exchange] }
   for (const [pid, length] of [['big', 64_000], ['small', 100]] as const) {
     await run('spawn', { pid, wasi: true, argv: ['p'], env: { A: 'a'.repeat(length) } }, waiting)
-    expect(proc(pid).httpRequest).toEqual(request)
-    const { checkpointRoot, incarnation, pendingContinuation } = proc(pid)
+    expect(proc(pid).exchanges).toEqual([exchange])
+    const { incarnation } = proc(pid)
     const answer = run('deliver', {
-      pid, kind: 'http', requestId: 'r1', step: true,
-      fence: { incarnation: incarnation!, checkpoint: parseCasRef(checkpointRoot as string), consumedStepId: (pendingContinuation as Row).stepId! },
-      data: { format: 'chronolog-http-response/v2', id: 'r1', requestDigest: createHash('sha256').update('chronolog/http/request/v2:' + canonicalJson(request)).digest('hex'),
-        origin: 'https://example.com', approval: 'once', via: 'direct', fetchedAtMs: 1, signer: OWNER, logId: LOG, status: 200, sha256: 'c'.repeat(64), base64: 'A'.repeat(5_000) },
+      pid, kind: 'http', incarnation: incarnation!, step: true,
+      answers: [{ id: 1, digest: exchange.digest, n: 0, approval: 'once', via: 'direct', signer: OWNER,
+        parts: [{ head: { status: 200, headers: [], url: exchange.url } }, { data: 'A'.repeat(5_000), size: 3750 }, { end: true }] }],
     })
     if (pid === 'big') {
       await expect(answer).rejects.toThrow('proc:inbox_full')
-      expect(proc(pid)).toMatchObject({ httpRequest: request, inbox: [] })
+      expect(proc(pid)).toMatchObject({ exchanges: [exchange], inbox: [] })
     } else {
       await answer
       expect(delivered().map(d => d.kind)).toEqual(['http'])

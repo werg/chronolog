@@ -194,9 +194,9 @@ describe('the schedule of a job', () => {
     const pipe = s.pipe(1), reader = child(s, 1)
     s.waitFor(reader, [{ pipe, end: 'read' }], { stdin: true, until: 500 })
     s.next()
-    s.waitFor(1, [], { http: 'a' })
+    s.waitFor(1, [], { fed: true })
     expect(s.next()).toEqual({ kind: 'idle' })
-    expect(s.outside()).toEqual([{ pid: 1, tid: 1, outside: { http: 'a' } }, { pid: reader, tid: reader, outside: { stdin: true, until: 500 } }])
+    expect(s.outside()).toEqual([{ pid: 1, tid: 1, outside: { fed: true } }, { pid: reader, tid: reader, outside: { stdin: true, until: 500 } }])
     expect(ProcessSchedule.restore(s.snapshot()).outside()).toEqual(s.outside())
     s.wake(1)
     expect(s.next()).toEqual(run(1))
@@ -210,7 +210,7 @@ describe('the schedule of a job', () => {
   })
 
   it('goes on after the first process for one whose wait ends by itself, not for one that waits for somebody', () => {
-    for (const [outside, kind] of [[{ until: 5 }, 'idle'], [{ http: 'a' }, 'idle'], [{ stdin: true }, 'done'], [{ event: true }, 'done']] as const) {
+    for (const [outside, kind] of [[{ until: 5 }, 'idle'], [{ fed: true }, 'idle'], [{ stdin: true }, 'done'], [{ event: true }, 'done']] as const) {
       const s = new ProcessSchedule()
       s.next()
       s.waitFor(child(s, 1), [], outside)

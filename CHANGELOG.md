@@ -8,7 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Removed legacy `chronolog_proc.await_http` and `/dev/chronolog` `"call":"http"` paths across the WASI runner, continuation compiler, and `wasm-passes.wasm`; all outbound process HTTP now runs exclusively through `/dev/http` (`exchanges` + streaming `answers`, up to 64 MiB request bodies, unlimited streamed response bodies, arbitrary headers, vault placeholders, per-exchange shared-terminal attribution, and one-shot `answers` replay).
+
 ### On-log modules
+
+- `chronolog/proc-tree` release 24: removed legacy `httpRequest` / `chronolog-http-response/v2` single-receipt HTTP wait path; `deliver { kind: 'http', answers }` over `/dev/http` exchanges is now the sole process HTTP path.
 
 ## [0.20.0] - 2026-12-30
 

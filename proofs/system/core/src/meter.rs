@@ -882,7 +882,6 @@ pub struct MeterOptions {
     pub forbid_floats: bool,
     pub allow_wasi_imports: bool,
     pub allow_proc_imports: bool,
-    pub allow_http_wait: bool,
     pub memory_max_bytes: Option<u64>,
     pub linking: LinkingMode,
     pub max_call_depth: i64,
@@ -899,7 +898,6 @@ impl Default for MeterOptions {
             forbid_floats: false,
             allow_wasi_imports: false,
             allow_proc_imports: false,
-            allow_http_wait: false,
             memory_max_bytes: None,
             linking: LinkingMode::None,
             max_call_depth: 1024,
@@ -997,7 +995,6 @@ fn rewrite(
         forbid_floats: false,
         allow_wasi_imports: true,
         allow_proc_imports: true,
-        allow_http_wait: false,
         memory_max_bytes: Some(memory_max_bytes),
         linking,
         max_call_depth: WASM_MAX_CALL_DEPTH,
@@ -1205,7 +1202,7 @@ fn rewrite_opts(
                     let word_sig = opts.words.as_ref().filter(|w| w.module == module && kind == 0)
                         .and_then(|w| w.functions.iter().find(|(n, _, _)| n == field));
                     let allowed_proc = opts.allow_proc_imports && module == "chronolog_proc" && kind == 0
-                        && (ALLOWED_PROC_IMPORTS.contains(&field) || (opts.allow_http_wait && field == "await_http"));
+                        && ALLOWED_PROC_IMPORTS.contains(&field);
                     if opts.interpreter_instructions.is_some() && kind == 0x02 {
                         memory_limits(&mut s, &mut memories, &mut memory_max_bytes_out, fixed_pages)?;
                         continue;

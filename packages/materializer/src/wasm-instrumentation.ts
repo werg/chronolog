@@ -566,8 +566,6 @@ export interface WasmInstrumentationOptions {
   readonly allowWasiImports?: boolean
   /** Allow `wasi_ext` and `chronolog_proc` direct log/VFS/CAS/crypto/compress/spawn host imports (`wasi-proc-v3`). */
   readonly allowProcImports?: boolean
-  /** Only a program that can be stopped can wait for an external observation. */
-  readonly allowHttpWait?: boolean
   /**
    * Clamp linear memory to this many bytes (whole 64 KiB pages): a memory without a maximum, or
    * with a larger one, is rewritten to declare this maximum, so `memory.grow` fails at the same
@@ -824,8 +822,7 @@ function rewriteWasm(
         const allowedDl = options.linking !== undefined && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)
         const allowedSide = side && mod === 'env' && kind === 0
         const word = mod === options.words?.module && kind === 0 ? options.words.functions.get(field) : undefined
-        const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 &&
-          (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))
+        const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 && ALLOWED_PROC_IMPORTS.has(field)
         if (options.interpreter !== undefined && kind === 0x02) { memoryLimits(s); continue }
         if (!allowedChronolog && !allowedWasi && !allowedProc && !allowedExt && !allowedDl && !allowedSide && word === undefined &&
             !(options.interpreter !== undefined && kind === 0x00)) {

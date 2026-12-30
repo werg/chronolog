@@ -755,10 +755,12 @@ it('refuses /dev/chronolog calls a program may not make, and charges each reques
   })
   expect((await stage(['db'])).output).toMatchObject({ stdout: '{"value":null}\n', writes: { db: [{ command: 'exec', arguments: exec.request }] } })
   expect((await stage([])).output).toMatchObject({ stdout: unauthorized })
-  // A one-shot run has no `await_http`, so no HTTP through the device either.
+  // HTTP moved to `/dev/http`, so `/dev/chronolog` rejects `call: 'http'` as an unknown call.
   const http = await deviceDescriptors(cas, deviceGuest(`${JSON.stringify({ call: 'http', request: { url: 'https://example.org/', method: 'GET' } })}\n`))
   expect((await executeWasiProcV3({ cas, descriptor: http.oneShot, inputs: {}, context: {}, partition: 'public' })).output)
-    .toMatchObject({ exitCode: 0, stdout: `${JSON.stringify({ error: 'chronolog:unavailable' })}\n` })
+    .toMatchObject({ exitCode: 0, stdout: `${JSON.stringify({ error: 'chronolog:unknown_call' })}\n` })
+  expect((await executeWasiProcV3({ cas, descriptor: http.resident, inputs: { quantum: { entry: '_start', quantumFuel: 50_000 } }, context: {}, partition: 'public' })).output)
+    .toMatchObject({ exitCode: 0, stdout: `${JSON.stringify({ error: 'chronolog:unknown_call' })}\n` })
 
   // A request costs one host call and its bytes, refused or not; one that is no request costs
   // nothing. Two programs that differ only in that each make 200 requests of the same length.

@@ -76,7 +76,7 @@ const LEAF_DEPTH = 16
 export const PAUSE_STACK_DEPTH = WASM_MAX_CALL_DEPTH - LEAF_DEPTH
 export const PAUSE_ROOM = PAUSE_STACK_DEPTH / 2
 
-export interface PausingOptions extends Pick<WasmInstrumentationOptions, 'allowWasiImports' | 'allowProcImports' | 'allowHttpWait'> {
+export interface PausingOptions extends Pick<WasmInstrumentationOptions, 'allowWasiImports' | 'allowProcImports'> {
   readonly memoryMaxBytes: number
   readonly pages?: 'checked' | 'proved'
   readonly maxDepth?: number

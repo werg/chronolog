@@ -64,8 +64,6 @@ export interface OutsideWait {
   readonly stdin?: true
   /** Until this time, in milliseconds. */
   readonly until?: number
-  /** The answer to the HTTP request of this id. */
-  readonly http?: string
   /** Anything sent to it. */
   readonly event?: true
   /** What comes by a pipe that is written to from outside (`feed`): a schedule says so by itself. */
@@ -230,11 +228,10 @@ class BinWriter {
   optOutside(o: OutsideWait | undefined): void {
     if (o === undefined) { this.u8(0); return }
     this.u8(1)
-    const flags = (o.stdin === true ? 1 : 0) | (o.until !== undefined ? 2 : 0) | (o.http !== undefined ? 4 : 0)
+    const flags = (o.stdin === true ? 1 : 0) | (o.until !== undefined ? 2 : 0)
       | (o.event === true ? 8 : 0) | (o.fed === true ? 16 : 0) | (o.news === true ? 32 : 0)
     this.u8(flags)
     if (o.until !== undefined) this.u64(f64ToBits(o.until))
-    if (o.http !== undefined) this.str(o.http)
   }
   optWait(w: Wait | null, sharedId: (key: string) => number): void {
     if (w === null) { this.u8(0); return }
@@ -291,11 +288,9 @@ class BinReader {
   outside(): OutsideWait {
     const flags = this.u8()
     const until = (flags & 2) !== 0 ? bitsToF64(this.u64()) : undefined
-    const http = (flags & 4) !== 0 ? this.str() : undefined
     return {
       ...((flags & 1) !== 0 ? { stdin: true as const } : {}),
       ...(until !== undefined ? { until } : {}),
-      ...(http !== undefined ? { http } : {}),
       ...((flags & 8) !== 0 ? { event: true as const } : {}),
       ...((flags & 16) !== 0 ? { fed: true as const } : {}),
       ...((flags & 32) !== 0 ? { news: true as const } : {}),

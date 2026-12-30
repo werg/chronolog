@@ -4,7 +4,6 @@ A program reaches the world outside through the device of the person it runs for
 delivers what comes as ordinary commands, which every replica then has. A [one-shot run](#in-a-one-shot-run) says it to whoever makes it, and is made again with the answer.
 
 - [`/dev/http`](#exchanges-through-devhttp) is a descriptor for one exchange, whose answer the program reads as it comes. Many can be out at once.
-- [`await_http`](#one-request-at-a-time) waits for one request and gets the whole answer in one receipt. `/dev/http` replaces it.
 
 ## Exchanges through /dev/http
 
@@ -105,59 +104,6 @@ inputs.answers = [{ digest, method: 'GET', url, parts: [{ head: { status: 200, h
 
 The answers are whole, their `parts` are those of a delivery with bodies by reference as `{ bodyRef }`, up to 64 MiB in all, and `answers: []` begins. The requests of a run get them one after the other. Up to the first that has none the run is the one that asked, so each is for the request it was given to:
 one with another `digest` at the same `method` and `url` takes it too, since a program may say what time it is, and one for something else refuses the run (`wasi:asked_otherwise`), as when the drive has changed what the program does. So nothing is asked twice.
-
-## One request at a time
-
-A resident guest asks for an external observation without performing network I/O during replay. The account that owns the process releases the request: its own device asks the person, performs the request and submits an ordinary signed delivery that records both the decision and the response. Replay consumes that recorded observation. No other device, including an administrator's, can complete the wait.
-
-### Guest ABI
-
-Compile the guest with `compileWasmContinuation(..., { allowWasi: true, maxMemoryBytes })`. Import `chronolog_proc.await_http(ptr: i32, len: i32) -> i32` with a UTF-8 JSON `chronolog-http/v2` request. A request is at most 8,192 bytes. Include an HTTPS URL, method, and a unique ID. Only a symbolic secret binding may be included. Any data in this request becomes part of process state.
-
-```json
-{"format":"chronolog-http/v2","id":"weather","url":"https://example.org/weather","method":"GET"}
-```
-
-A `GET` may name up to 63 more addresses of the same site in `also`, each once. The owner approves the site, the device fetches all of them at the same time, and one delivery answers them, so a program that needs a hundred files pays for two steps and not for a hundred. The answers stand in the order the request names the addresses, whatever order they arrived in. `accept` (1 to 128 characters) is the one request header a program sets.
-
-```json
-{"format":"chronolog-http/v2","id":"files","url":"https://example.org/a","also":["https://example.org/b","https://example.org/c"],"method":"GET"}
-```
-
-Loop at a metered poll, as for `await_input`. A return of zero asks the VM to suspend at the next poll. A negative return indicates malformed input. A positive return gives the length of the UTF-8 receipt, available via `chronolog_proc.read_last_out`.
-
-```c
-int bytes;
-while ((bytes = await_http(request, length)) == 0) {}
-if (bytes > 0 && bytes <= capacity) read_last_out(receipt, bytes);
-```
-
-A program that cannot import `chronolog_proc` (CPython's `pip`, a shell) makes the same wait through [`/dev/chronolog`](WASI_PROCESSES.md#host-calls-through-devchronolog): write `{"call":"http","request":{"id":"weather","url":"https://example.org/weather","method":"GET"}}` and a newline, then read until end of file, retrying a read that answers `AGAIN`. It reads a JSON line with the status, headers, SHA-256 and length, then the response bytes, whether the receipt inlined them or stored them as a blob.
-
-### Gateway
-
-Query the settled process topic with `{ query: 'list', arguments: {} }`. A process with `status: 'waiting'` and `waitReason: 'http:' + proc.httpRequest.id` has an outstanding request. The owner's device releases only its own account's processes (`proc.owner`). Keep network release separate from the fold, and remember a dispatched request on the device so a reload does not send a write twice. A fork can share a suspended checkpoint and request while its PID, incarnation and step are distinct.
-
-```js
-const { incarnation, checkpointRoot, stepId } = proc.pendingContinuation
-// The checkpoint's bare hash: a `cas:` reference in a command would send the process's memory along with it
-const fence = { incarnation, checkpoint: checkpointRoot.slice('cas:sha256-'.length), consumedStepId: stepId }
-const input = { command: 'deliver', arguments: {
-  pid: proc.pid, kind: 'http', requestId: proc.httpRequest.id,
-  data: receipt, step: true, fence,
-} }
-```
-
-Only a device of the process owner's account can resume this wait. The owner is the account (or, with no account, the device key) that spawned or forked the process, recorded as `owner`. Administrators have no special standing for HTTP deliveries, so a page never needs a device that runs requests for other members. Any other deliverer is refused with `proc:http_owner_required`. The `deliver` permission rule still governs `stdin` and `message` deliveries.
-
-The delivery carries a `chronolog-http-response/v2` receipt. The ML-DSA-65 signature of the delivering fact covers it, so a browser tab whose device key stays in its Worker can record one. The reducer checks:
-
-- `signer` names the delivering device (the fact's author) and `logId`, `id` and `requestDigest` (SHA-256 of `chronolog/http/request/v2:` plus the canonical request) match the pending request.
-- `origin` is the lower-cased `https://host[:port]` prefix of the request URL, the origin the person approved.
-- `approval` is `once`, `origin` (remembered for that origin) or `denied`.
-- A refusal has `approval: 'denied'`, `error: 'denied'` (the person said no) or `'invalid'` (the device would not show the request, for example a URL whose parsed origin differs from the displayed one), and no `via` or response fields.
-- An approved request names `via: 'direct'` (the device's own fetch) or `'tendriller-relay'` (a host relay used only when the origin refuses cross-origin requests). It has either a response (`status`, `sha256`, optional string `headers`, and inline `base64` or a CAS `bodyRef` with its `content` reference) or one fetch `error`: `blocked`, `network`, `timeout`, `redirect`, `too_large`, `rate_limited`, `uncertain` or `undeliverable` (the response came, and the log refused for good the step that takes it in, as when the program crashes on it).
-- A response to a request with `also` has `parts` in place of `via`, `status` and `headers`: one for each address in order, either `via`, `status`, `length` and optional `headers`, or an `error` with its `via`. Its body (`sha256`, and `base64` or `bodyRef` with `content`) is those of the parts one after the other, at most 16 MiB. A part `{"error":"deferred"}` had no room left in it: the program asks for that address again.
 - No other fields appear, and the receipt is at most 16 KiB.
 
 A denial or failed fetch therefore ends the wait with a signed error the guest can read, instead of leaving it pending. The guest receives the receipt bytes through `read_last_out`. The device remains responsible for protecting credentials, verifying external responses and publishing content in the correct privacy partition.

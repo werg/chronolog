@@ -283,22 +283,18 @@ describe('chronolog/proc-tree permissions on a running process', () => {
   const OWNER = 'b'.repeat(64), MEMBER = 'c'.repeat(64), ADMIN = 'a'.repeat(64), GUEST = 'd'.repeat(64)
   const anonymous = { account: null }
 
-  it('shows the processes of a job where there are several, and goes on with it while a request of one waits', async context => {
+  it('shows the processes of a job where there are several, and drops them when only the first remains', async context => {
     const { run, next, state } = await harness(context)
     const processes = [{ pid: 1, ppid: 0, name: 'sh', state: 'waiting', fuelUsed: '5' }, { pid: 2, ppid: 1, name: 'fetch', state: 'waiting', fuelUsed: '3' }]
-    const httpRequest = { id: 'r', method: 'GET', url: 'https://example.com/' }
-    next({ processes, httpRequest, waitReason: 'stdin' })
+    next({ processes, waitReason: 'stdin' })
     expect(await run('spawn', { pid: 'p' })).toMatchObject({ ok: true })
-    expect(state().procs.p).toMatchObject({ status: 'waiting', waitReason: 'stdin', httpRequest, processes })
-    // Its prompt takes input all the same; then only the request is left to wait for
-    next({ processes, leader: { exitCode: 3 }, httpRequest, waitReason: 'http:r' })
+    expect(state().procs.p).toMatchObject({ status: 'waiting', waitReason: 'stdin', processes })
+    next({ processes, leader: { exitCode: 3 }, waitReason: 'input' })
     expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'x', step: true })).toMatchObject({ ok: true })
-    expect(state().procs.p).toMatchObject({ waitReason: 'http:r', httpRequest, leader: { exitCode: 3 } })
-    expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'x', step: true })).toMatchObject({ ok: false, code: 'proc:http_pending' })
-    // A signal ends that wait too
+    expect(state().procs.p).toMatchObject({ waitReason: 'input', leader: { exitCode: 3 } })
     next({ waitReason: 'stdin' })
     expect(await run('signal', { pid: 'p', signal: 'SIGINT', step: true })).toMatchObject({ ok: true })
-    expect(state().procs.p).toMatchObject({ waitReason: 'stdin', httpRequest: null })
+    expect(state().procs.p).toMatchObject({ waitReason: 'stdin' })
     for (const key of ['processes', 'leader']) expect(state().procs.p).not.toHaveProperty(key)
   })
 

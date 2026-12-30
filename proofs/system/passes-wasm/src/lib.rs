@@ -253,7 +253,6 @@ pub extern "C" fn meter_module(
         forbid_floats: flags & 2 != 0,
         allow_wasi_imports: flags & 4 != 0,
         allow_proc_imports: flags & 8 != 0,
-        allow_http_wait: flags & 16 != 0,
         memory_max_bytes: if flags & 32 != 0 { Some(u64::from(memory_max_pages) * 65_536) } else { None },
         linking: mode,
         max_call_depth: i64::from(max_call_depth),

@@ -40,10 +40,6 @@ impl W<'_> {
     fn u32(&mut self, v: u32) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn i32(&mut self, v: i32) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
-    fn str(&mut self, s: &str) {
-        self.u32(s.len() as u32);
-        self.0.extend_from_slice(s.as_bytes());
-    }
     fn u32s(&mut self, list: &[u32]) {
         self.u32(list.len() as u32);
         for &v in list { self.u32(v); }
@@ -56,13 +52,11 @@ impl W<'_> {
         let mut flags = 0u8;
         if o.stdin { flags |= 1; }
         if o.until.is_some() { flags |= 2; }
-        if o.http.is_some() { flags |= 4; }
         if o.event { flags |= 8; }
         if o.fed { flags |= 16; }
         if o.news { flags |= 32; }
         self.u8(flags);
         if let Some(u) = o.until { self.u64(u); }
-        if let Some(ref h) = o.http { self.str(h); }
     }
     fn opt_outside(&mut self, o: Option<&OutsideWait>) {
         match o {
@@ -130,11 +124,6 @@ impl<'a> R<'a> {
     fn u32(&mut self) -> Result<u32, &'static str> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
     fn i32(&mut self) -> Result<i32, &'static str> { Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
     fn u64(&mut self) -> Result<u64, &'static str> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
-    fn str(&mut self) -> Result<String, &'static str> {
-        let n = self.u32()? as usize;
-        let b = self.take(n)?;
-        String::from_utf8(b.to_vec()).map_err(|_| "utf8")
-    }
     fn pipe_end(&mut self) -> Result<PipeEnd, &'static str> {
         let pipe = self.u32()?;
         let end = match self.u8()? {
@@ -148,11 +137,9 @@ impl<'a> R<'a> {
         if self.u8()? == 0 { return Ok(None); }
         let flags = self.u8()?;
         let until = if flags & 2 != 0 { Some(self.u64()?) } else { None };
-        let http = if flags & 4 != 0 { Some(self.str()?) } else { None };
         Ok(Some(OutsideWait {
             stdin: flags & 1 != 0,
             until,
-            http,
             event: flags & 8 != 0,
             fed: flags & 16 != 0,
             news: flags & 32 != 0,

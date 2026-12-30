@@ -358,7 +358,6 @@ pub enum PagesMode {
 pub struct PausingOptions {
     pub allow_wasi_imports: bool,
     pub allow_proc_imports: bool,
-    pub allow_http_wait: bool,
     pub memory_max_bytes: u64,
     pub pages: PagesMode,
     pub max_depth: Option<u32>,
@@ -3830,7 +3829,6 @@ pub fn compile_pausing_with_parts(
     let meter_opts = MeterOptions {
         allow_wasi_imports: options.allow_wasi_imports,
         allow_proc_imports: options.allow_proc_imports,
-        allow_http_wait: options.allow_http_wait,
         memory_max_bytes: Some(options.memory_max_bytes),
         linking: options.linking,
         validate_only: true,
@@ -3952,7 +3950,6 @@ pub fn prepare_pausing_works(bytes: &[u8], options: &PausingOptions) -> Result<O
     let meter_opts = MeterOptions {
         allow_wasi_imports: options.allow_wasi_imports,
         allow_proc_imports: options.allow_proc_imports,
-        allow_http_wait: options.allow_http_wait,
         memory_max_bytes: Some(options.memory_max_bytes),
         linking: options.linking,
         validate_only: true,

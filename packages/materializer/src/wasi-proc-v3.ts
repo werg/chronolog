@@ -2697,7 +2697,7 @@ function buildProcessHost(
     return askSharedTopic(shared, topic, query)
   }
   // A `/dev/chronolog` request makes the call its import makes, at the same charge.
-  // One-shot runs omit `handleHttp` / `handleLink` (no `await_http` or file linking).
+  // One-shot runs omit `handleLink` (no file linking).
   const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceAnswer => {
     chargeHost(req.bytes)
     try {
@@ -2713,7 +2713,7 @@ function buildProcessHost(
       askTopic,
       canWrite: topic => shared.writesAllowed.has(topic),
       stageWrite: (topic, command, args) => stage(shared, topic, command, args) ? null : 'chronolog:no_space',
-    }) as ChronologDeviceAnswer
+    })
   }
 
   const envList = Object.entries(invocation.env)

@@ -93,7 +93,7 @@ const CALLS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     log_query: 'iiiiii', sql_query: 'iiiiii', sql_exec: 'iiii', source_query: 'iiiiii', source_push: 'iiii',
     user_lookup: 'iiiii', topic_write: 'iiii', cas_get: 'iiii', cas_put: 'iiiii', sha256: 'iii', sha1: 'iii',
     deflate_raw: 'iiii', inflate_raw: 'iiii', spawn: 'iiii', last_out_len: '', read_last_out: 'ii', zk_verify: 'iiiii', zk_verify_module: 'iiiiii',
-    poll_event: 'ii', await_input: 'i', await_http: 'ii', tty_size: '', present_frame: 'ii',
+    poll_event: 'ii', await_input: 'i', tty_size: '', present_frame: 'ii',
   },
   wasi_ext: {
     pipe: 'ii', dup2: 'iii', posix_spawn: 'iiiiiii', proc_exec: 'iiiiii', waitpid: 'iii', map_shared: 'iiiiI', map_move: 'iii', munmap: 'ii', mprotect: 'iii', msync: 'iii',
@@ -107,7 +107,7 @@ const CALLS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
 /** The calls only one of the hosts has. */
 const ONLY: Readonly<Record<CallHost, ReadonlySet<string>>> = {
   'one-shot': new Set(),
-  resident: new Set(['poll_event', 'await_input', 'await_http', 'tty_size', 'present_frame'].map(name => `chronolog_proc.${name}`)),
+  resident: new Set(['poll_event', 'await_input', 'tty_size', 'present_frame'].map(name => `chronolog_proc.${name}`)),
 }
 
 /** Whether `module` is one whose calls this table has. */

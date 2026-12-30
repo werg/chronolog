@@ -215,7 +215,6 @@ export interface RustMeterOptions {
   readonly forbidFloats?: boolean
   readonly allowWasiImports?: boolean
   readonly allowProcImports?: boolean
-  readonly allowHttpWait?: boolean
   readonly memoryMaxBytes?: number
   readonly linking?: 'main' | 'side'
   readonly maxCallDepth?: number
@@ -272,7 +271,6 @@ export function rustMeterWasmModule(
       | (options.forbidFloats === true ? 2 : 0)
       | (options.allowWasiImports === true ? 4 : 0)
       | (options.allowProcImports === true ? 8 : 0)
-      | (options.allowHttpWait === true ? 16 : 0)
       | (options.memoryMaxBytes !== undefined ? 32 : 0)
       | (options.fixedMemories === true ? 64 : 0)
       | (hasExtras ? 128 : 0)
@@ -420,7 +418,6 @@ export interface RustPausingPartData {
 export interface RustPausingOptions {
   readonly allowWasiImports?: boolean
   readonly allowProcImports?: boolean
-  readonly allowHttpWait?: boolean
   readonly memoryMaxBytes: number
   readonly pages?: 'checked' | 'proved'
   readonly maxDepth?: number
@@ -433,7 +430,6 @@ export interface RustPausingOptions {
 function encodePausingArgs(options: RustPausingOptions, hasParts: boolean) {
   const flags = (options.allowWasiImports === true ? 1 : 0)
     | (options.allowProcImports === true ? 2 : 0)
-    | (options.allowHttpWait === true ? 4 : 0)
     | (options.forks === true ? 8 : 0)
     | (options.exactTrap === true ? 16 : 0)
     | (options.maxDepth !== undefined ? 32 : 0)

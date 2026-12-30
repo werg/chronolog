@@ -58,7 +58,6 @@ pub enum FutexWord {
 pub struct OutsideWait {
     pub stdin: bool,
     pub until: Option<u64>,
-    pub http: Option<String>,
     pub event: bool,
     pub fed: bool,
     pub news: bool,
@@ -66,7 +65,7 @@ pub struct OutsideWait {
 
 impl OutsideWait {
     pub fn is_empty(&self) -> bool {
-        !self.stdin && self.until.is_none() && self.http.is_none() && !self.event && !self.fed && !self.news
+        !self.stdin && self.until.is_none() && !self.event && !self.fed && !self.news
     }
 }
 
@@ -630,7 +629,6 @@ impl ProcessSchedule {
             if self.may_run(tid)
                 && (end.is_none()
                     || outside.until.is_some()
-                    || outside.http.is_some()
                     || outside.fed
                     || self.procs[&pid].session != 1)
             {
@@ -1770,7 +1768,7 @@ impl ProcessSchedule {
 saved!(ProcessEnd { exit_code, signal });
 saved_enum!(End { 0 => Read, 1 => Write });
 saved_enum!(FutexWord { 0 => Local(at), 1 => Shared(region, at) });
-saved!(OutsideWait { stdin, until, http, event, fed, news });
+saved!(OutsideWait { stdin, until, event, fed, news });
 saved_enum!(Wait { 0 => Child { pid, group, news }, 1 => Pipe { ends, room, outside }, 2 => Futex { at, outside } });
 saved_enum!(State { 0 => Ready, 1 => Running, 2 => Waiting(wait) });
 saved!(Timer { due, elapsed });

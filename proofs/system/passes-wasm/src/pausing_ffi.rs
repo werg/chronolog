@@ -277,7 +277,6 @@ pub fn compile(
     let opts = PausingOptions {
         allow_wasi_imports: flags & 1 != 0,
         allow_proc_imports: flags & 2 != 0,
-        allow_http_wait: flags & 4 != 0,
         forks: flags & 8 != 0,
         exact_trap: flags & 16 != 0,
         memory_max_bytes: u64::from(memory_max_pages) * 65_536,
@@ -327,7 +326,6 @@ pub fn works(
     let opts = PausingOptions {
         allow_wasi_imports: flags & 1 != 0,
         allow_proc_imports: flags & 2 != 0,
-        allow_http_wait: flags & 4 != 0,
         forks: flags & 8 != 0,
         exact_trap: flags & 16 != 0,
         memory_max_bytes: u64::from(memory_max_pages) * 65_536,

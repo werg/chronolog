@@ -119,7 +119,7 @@ function begin(source: Uint8Array, options: WasmContinuationCompileOptions): { r
   const lowered = side ? lowerWasmThreads(plain, 'side') : allowWasi ? lowerWasmThreads(plain) : plain
   const pausing: PausingOptions = {
     memoryMaxBytes: maxMemoryBytes, stackBytes: stackMemoryBytes,
-    ...(allowWasi && !side ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
+    ...(allowWasi && !side ? { allowWasiImports: true, allowProcImports: true } : {}),
     ...(linking === undefined ? {} : { linking }),
     ...(residency ? { pages: 'checked' as const } : {}),
   }
