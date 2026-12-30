@@ -22,7 +22,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
-- `chronolog/proc-tree` (release 22) takes the answers of an exchange from the account that asks.
+- `chronolog/proc-tree` (release 23) takes the answers of an exchange from the account that asks, and names the `device` that account last typed on.
 - `chronolog:sqlite` has a new built-in id (`sqlite-cas@1#sha256-48fc5b28…`), since its module's bytes changed. A log that pins
   the old id needs the old runtime.
 

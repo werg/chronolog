@@ -59,6 +59,7 @@ The record of the process lists what is out, first by number: up to 64 exchanges
 - `headers` with more than 2 KiB of JSON are one blob, `{ "ref", "size" }`: the same array, never over 64 KiB, since the first line isn't.
 - `account` is whose process asks, where that is not the job's owner: in a shared terminal, whoever typed the line ([whose writes a step sends](WASI_PROCESSES.md#whose-writes-a-step-sends)). It stays that of the process when the last byte of the request was written. Their
   device asks them, fetches and delivers. No other can, so nobody lends their rights, keys or address to what another typed.
+- `device` is the one that account last typed on, where that is not the one that started the job. Of several devices that show the terminal this one does it, so that a request goes out once.
 - `digest` is the SHA-256 (hex) of `chronolog/http/request/v3:` and the canonical JSON of `{ method, url, headers, body }`, with the headers themselves and `body` as `{ sha256, size }`, of all its bytes, or `null`.
 - `n` parts of the answer have come, with `got` bytes of the body, of which the program has read `taken`.
 

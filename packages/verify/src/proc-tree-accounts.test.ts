@@ -290,8 +290,8 @@ it('has what a process asks of the outside answered by whoever it asks for, not 
   // The member who signs the step in which it asks has no part in it
   expect(await type('bob', 'asks', 'x\r')).toMatchObject({ outcome: 'accepted' })
   const { exchanges, incarnation } = await get('asks') as { exchanges: { id: number; digest: string; account?: string }[]; incarnation: number }
-  expect(exchanges).toMatchObject([{ id: 1 }, { id: 2, account: bob.id }])
-  expect(exchanges[0]).not.toHaveProperty('account')
+  expect(exchanges).toMatchObject([{ id: 1 }, { id: 2, account: bob.id, device: bob.id }])
+  for (const field of ['account', 'device']) expect(exchanges[0]).not.toHaveProperty(field)
   const answer = (who: 'ada' | 'bob' | 'admin', id: number, signer: string) => send(who, 'deliver', { pid: 'asks', kind: 'http', incarnation, step: true,
     answers: [{ id, digest: exchanges[0]!.digest, n: 0, approval: 'once', via: 'direct', signer, parts: [{ head: { status: 200, headers: [], url: 'https://a.example/' } }, { data: 'YQ==', size: 1 }, { end: true }] }] })
   expect(await answer('ada', 2, ada.id)).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
