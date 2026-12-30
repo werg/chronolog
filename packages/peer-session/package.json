@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/peer-session",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "type": "module",
   "sideEffects": false,
   "exports": {
