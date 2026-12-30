@@ -9,7 +9,7 @@ import { createLiveView, type ReactiveSession } from './live-view.js'
 import { LogApplicationSession, type LogReadView } from './log-application.js'
 import { LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
-import { openPictures, type Picture, type PictureQuestion, type PictureSet } from './picture.js'
+import { PICTURE_FORMAT, openPictures, type Picture, type PictureQuestion, type PictureSet } from './picture.js'
 import { encodePicture, signedPicture } from './published-picture.js'
 import { offerSaid, saidBy } from './checkpoint-state-fixture.js'
 import type { LogCheckpoint } from './log-session-types.js'
@@ -149,6 +149,17 @@ describe('the picture beside a checkpoint', () => {
     await live.ready()
     expect(seen.at(-1)).toEqual({ value: ['one'], stale: false })
     live.close()
+  })
+
+  it('does not keep a device that has its own waiting for a published one', async () => {
+    const picture = { format: PICTURE_FORMAT, logId: 'l', domain: '/', root: 'r', throughMs: 1, answers: [] } as unknown as Picture
+    const kept = JSON.stringify({ pictures: [picture] })
+    const open = (stored: string | null) => openPictures({ profileId: 'p', published: new Promise<PictureSet>(() => undefined), store: { get: () => Promise.resolve(stored), put: () => Promise.resolve() } })
+    expect(await open(kept).sets).toEqual([{ by: 'device', pictures: [picture] }])
+    let settled = false
+    void open(null).sets.then(() => { settled = true })
+    await new Promise(done => setTimeout(done, 20))
+    expect(settled).toBe(false)
   })
 
   it('is sealed like its domain, and whoever does not read the domain gets none', async () => {

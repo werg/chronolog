@@ -249,7 +249,9 @@ export function openPictures(options: {
   const published = Promise.resolve(options.published ?? null).then(set => set !== null && usable(set, logId, programs) ? set : null, () => null)
   return {
     view: pictureView, asked: askedOf, take: takePictures,
-    sets: own.then(async set => picturesInOrder(set, set?.unsent === true ? null : await published)),
+    // With pictures of its own a device waits for nobody's: published ones may come late, or never. Only one without waits
+    sets: own.then(async set => picturesInOrder(set, set?.unsent === true ? null : set === null ? await published
+      : await Promise.race([published, new Promise<null>(done => { setTimeout(done, 0, null) })]))),
     keep: ({ pictures, unsent }) => store.put(key, JSON.stringify({ pictures, unsent })),
   }
 }
