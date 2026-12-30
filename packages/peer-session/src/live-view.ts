@@ -48,7 +48,9 @@ export interface LiveView<Value, Revision extends ReactiveRevision = LogRevision
   close(): void }
 export interface ReactiveReadView<Revision extends ReactiveRevision = ReactiveRevision> { readonly revision: Revision; release(): void | Promise<void> }
 /** A session a live view follows: a page log's `LogApplicationSession` or a client of one. */
-export interface ReactiveSession<View extends ReactiveReadView = LogReadView, Status extends ReactiveStatus = LogApplicationStatus> { readView(): Promise<View>; onChange(listener: (change: ReactiveChange) => void): () => void; onStatus(listener: (value: Status) => void): () => void }
+export interface ReactiveSession<View extends ReactiveReadView = LogReadView, Status extends ReactiveStatus = LogApplicationStatus> { readView(): Promise<View>; onChange(listener: (change: ReactiveChange) => void): () => void; onStatus(listener: (value: Status) => void): () => void
+  /** Told what the page asked first, so that a checkpoint this device publishes brings those answers (`LogApplicationSession.setFirstQueries`). */
+  setFirstQueries?(questions: readonly PictureQuestion[]): void | Promise<void> }
 
 /** How long the state rests before this device's own pictures are taken again; not at all while it has unsent writes. */
 const PICTURE_REST_MS = 500
@@ -56,10 +58,11 @@ const PICTURE_REST_MS = 500
 /**
  * Invalidation rederives a coherent captured snapshot. With `pictures`, `derive` first runs on a
  * picture, and what it gives is delivered with `stale: true` until the live state is read. If the
- * picture lacks one answer, nothing is delivered early.
+ * picture lacks one answer, nothing is delivered early. `session` may be one that is still opening:
+ * the picture is drawn meanwhile, which is what it is for.
  */
 export function createLiveView<Value, View extends ReactiveReadView = LogReadView, Status extends ReactiveStatus = LogApplicationStatus>(
-  session: ReactiveSession<View, Status>,
+  session: ReactiveSession<View, Status> | PromiseLike<ReactiveSession<View, Status>>,
   derive: (view: View) => Value | Promise<Value>,
   options: {
     readonly signal?: AbortSignal
@@ -90,6 +93,9 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
 ): LiveView<Value, View['revision'], Status> {
   type Snapshot = LiveViewSnapshot<Value, View['revision']>
   const pictures = options.pictures
+  const opening = typeof (session as { readonly then?: unknown }).then === 'function'
+  /** The session once it is here. */
+  let source = opening ? null : session as ReactiveSession<View, Status>
   let snapshot: Snapshot | null = null
   /** The first live derivation has begun: a picture is no longer drawn. */
   let begun = false
@@ -123,9 +129,9 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   /** Take this device's own pictures of the newest state, one after another. */
   const take = (): void => {
     kept = kept.then(async () => {
-      if (closed || first === null || pictures === undefined) return
+      if (closed || first === null || pictures === undefined || source === null) return
       const unsent = (status?.pendingOperations ?? 0) > 0
-      const view = await session.readView()
+      const view = await source.readView()
       try {
         const own = await pictures.take(view as unknown as LogReadView, first.questions, first.without)
         if (own.gaps.length === 0) await pictures.keep({ pictures: own.pictures, unsent })
@@ -147,19 +153,23 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   // Only a read started after that request can satisfy it.
   let refreshGeneration = 0
   const run = async (): Promise<void> => {
-    if (closed || running) return; running = true
+    if (closed || running || source === null) return; running = true
     try {
       while (dirty && !closed) {
         dirty = false
         const generation = refreshGeneration
         let view: View | undefined
         try {
-          view = await session.readView()
+          view = await source.readView()
           if (!begun) { begun = true; await painting }
           const questions = pictures !== undefined && first === null ? pictures.asked(view as unknown as LogReadView) : null
           const value = await derive(questions === null ? view : questions.view as unknown as View)
           if (closed) return
-          if (questions !== null) first = questions.asked()
+          if (questions !== null) {
+            first = questions.asked()
+            const asked = first?.questions, from = source
+            if (asked !== undefined) void (async () => from.setFirstQueries?.(asked))().catch(() => { /* Only the next new device waits longer */ })
+          }
           if (generation !== refreshGeneration) continue
           // Publish every completed derive even when newer facts arrived meanwhile: it is coherent
           // at its own revision, and dropping it would starve first paint under a steady fact
@@ -209,18 +219,20 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   }
   const watchTopics = options.watchTopics !== undefined && options.watchTopics.length > 0 ? new Set(options.watchTopics) : null
   const watchTables = options.watchTables !== undefined && options.watchTables.length > 0 ? new Set(options.watchTables) : null
-  stopChange = session.onChange((change) => {
-    if (snapshot !== null && snapshot.stale !== true && change.kind === 'materialized') {
-      if (watchTopics !== null && change.changedTopics !== undefined && change.changedTopics.length > 0) {
-        if (!change.changedTopics.some(t => watchTopics.has(t))) return
+  const follow = (from: ReactiveSession<View, Status>): void => {
+    stopChange = from.onChange((change) => {
+      if (snapshot !== null && snapshot.stale !== true && change.kind === 'materialized') {
+        if (watchTopics !== null && change.changedTopics !== undefined && change.changedTopics.length > 0) {
+          if (!change.changedTopics.some(t => watchTopics.has(t))) return
+        }
+        if (watchTables !== null && change.changedTables !== undefined && change.changedTables.length > 0) {
+          if (!change.changedTables.some(t => watchTables.has(t))) return
+        }
       }
-      if (watchTables !== null && change.changedTables !== undefined && change.changedTables.length > 0) {
-        if (!change.changedTables.some(t => watchTables.has(t))) return
-      }
-    }
-    changed()
-  })
-  stopStatus = session.onStatus(value => { const prevDb = status?.database, prevPresentation = status?.presentation; status = value; notify(() => options.onStatus?.(value)); if (value.phase === 'closed') close(); else if ((value.database === 'ready' && prevDb !== 'ready') || value.presentation !== prevPresentation) changed() })
+      changed()
+    })
+    stopStatus = from.onStatus(value => { const prevDb = status?.database, prevPresentation = status?.presentation; status = value; notify(() => options.onStatus?.(value)); if (value.phase === 'closed') close(); else if ((value.database === 'ready' && prevDb !== 'ready') || value.presentation !== prevPresentation) changed() })
+  }
   if (options.pauseWhenHidden === true) {
     const doc = options.visibilityDocument !== undefined
       ? options.visibilityDocument
@@ -236,7 +248,19 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
       stopVisibility = () => { doc.removeEventListener('visibilitychange', onVisibility) }
     }
   }
+  if (source !== null) follow(source)
   options.signal?.addEventListener('abort', close, { once: true }); if (options.signal?.aborted) close(); else if (isPaused()) missed = true; else invalidate()
+  if (opening) void Promise.resolve(session as PromiseLike<ReactiveSession<View, Status>>).then(opened => {
+    if (closed) return
+    source = opened
+    follow(opened)
+    changed()
+  }, (failure: unknown) => {
+    if (closed) return
+    error = failure
+    for (const waiter of waiters) waiter.reject(failure); waiters.clear()
+    notify(() => options.onError?.(failure))
+  })
   if (pictures !== undefined && !closed) void pictures.sets.then(sets => { if (!begun) painting = paint(pictures, sets) }, () => { /* unreadable: no early paint */ })
   const pause = (): void => { manualPaused = true }
   const resume = (): void => { if (!manualPaused) return; manualPaused = false; if (!isPaused() && missed) invalidate() }

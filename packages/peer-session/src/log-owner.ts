@@ -162,7 +162,7 @@ const approverPort = () => import(/*! @chronolog-lazy */ './approver-port.js')
 const PLAIN = {
   queryFinal: 'read', results: 'read', keepPastCheckpoints: 'read', refusals: 'read', givenUp: 'read', leftOut: 'read', ordererToFollow: 'read',
   members: 'read', circles: 'read', openSealed: 'read', invites: 'read', releases: 'read', history: 'read', routes: 'read', approval: 'read',
-  approvalObject: 'read', signersWaiting: 'read', takenOver: 'read', branchPolicies: 'read', sync: 'read', listPersistedBranches: 'read', warmCompute: 'read',
+  approvalObject: 'read', signersWaiting: 'read', takenOver: 'read', branchPolicies: 'read', sync: 'read', listPersistedBranches: 'read', warmCompute: 'read', setFirstQueries: 'read',
   acknowledgeRefusal: 'write', acknowledgeGivenUp: 'write', followOrderer: 'write', sealFor: 'write', join: 'write', setDisplayName: 'write', setOnline: 'write',
   startCircle: 'admin', changeCircle: 'admin', shareCircleHistory: 'admin', createInvite: 'admin', revokeInvite: 'admin', admitMember: 'admin', removeDevice: 'admin', removePerson: 'admin',
   bindTopic: 'admin', rebindTopic: 'admin', publishRelease: 'admin', unpublishRelease: 'admin', setRoute: 'admin', setApproval: 'admin', compareDevice: 'admin', deviceDiffers: 'admin',

@@ -1592,7 +1592,7 @@ export class LogApplicationSession {
   readonly #checkpointEvery: number
   readonly #checkpointMinIntervalMs: number
   readonly #checkpointQuietMs: number
-  readonly #firstQueries: readonly PictureQuestion[]
+  #firstQueries: readonly PictureQuestion[]
   readonly #checkpointServiceWaitMs: number
   /** By domain, what this device learned of its last checkpoint since it opened (`#lastCheckpoint`). */
   readonly #checkpoints = new Map<string, Partial<LastCheckpoint>>()
@@ -1833,8 +1833,8 @@ export class LogApplicationSession {
     }
     for (const { domain } of this.session.domains) observe(domain)
     session.keepsBundles((domain, bytes) => this.#keepBundle(domain, bytes))
-    if (this.#firstQueries.length > 0) session.makesPictures(async (domain, throughMs) => {
-      const picture = domain === AUTHORITY_DOMAIN ? null : (await session.exportCheckpoint(domain, { throughMs, firstQueries: this.#firstQueries }))?.picture ?? null
+    session.makesPictures(async (domain, throughMs) => {
+      const picture = domain === AUTHORITY_DOMAIN || this.#firstQueries.length === 0 ? null : (await session.exportCheckpoint(domain, { throughMs, firstQueries: this.#firstQueries }))?.picture ?? null
       return picture === null ? undefined : this.#putCheckpointPart(domain, encodePicture(picture), PICTURE_MEDIA_TYPE)
     })
     this.#unsubscribe = session.onChange((domains, source) => {
@@ -6835,6 +6835,14 @@ export class LogApplicationSession {
     }
     if (candidates.length > 0) await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase === undefined ? undefined : { rebase, response }))
     return sealed
+  }
+
+  /**
+   * What the page asks right after it opened (`OpenLogApplicationOptions.firstQueries`), said once it is known: a live
+   * view that draws from pictures says it (`createLiveView({ pictures })`). Checkpoints published from here on go by it.
+   */
+  setFirstQueries(questions: readonly PictureQuestion[]): void {
+    this.#firstQueries = questions
   }
 
   /**

@@ -1,5 +1,6 @@
 import { SessionError } from './operation-error.js'
 import { connectLogApplication, type RemoteLogApplication } from './log-owner.js'
+import type { PictureSet } from './picture.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
 
 export const TAB_OWNER_PROTOCOL = portProtocol('chronolog/tab-owner')
@@ -37,6 +38,11 @@ export interface ConnectTabWorkerOwnerOptions<S extends TabWorkerServicesHandle 
    * `retire` to the Worker before the page goes away, then releases. `'ignore'`: the host does it.
    */
   readonly pagehide?: 'retire' | 'ignore'
+  /**
+   * The pictures the Worker was handed while it opens the log (`open({ onPictures })`), which it posts as
+   * `{ protocol, type: 'pictures', set }`: what the tab draws until the log is open (`openPictures({ published })`).
+   */
+  readonly onPictures?: (set: PictureSet) => void
   /** Start tab-side services for the Worker right after it is spawned, before `boot`. */
   readonly onWorker?: (worker: Worker, ctx: { readonly signal: AbortSignal }) => S
 }
@@ -125,8 +131,13 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
     const id = randomId()
     try { worker.postMessage({ protocol, type: 'retire', id, profileId: options.profileId }); return id } catch { return null }
   }
+  const onPicturesMessage = (event: MessageEvent): void => {
+    const data = event.data as { readonly protocol?: unknown; readonly type?: unknown; readonly set?: PictureSet } | null
+    if (data?.protocol === protocol && data.type === 'pictures' && data.set !== undefined) options.onPictures?.(data.set)
+  }
   const release = (reason: unknown, unloading = false): Promise<void> => {
     if (releasing !== undefined) return releasing
+    worker.removeEventListener('message', onPicturesMessage)
     try { services?.closeNow?.() } catch { /* best effort */ }
     globalThis.removeEventListener?.('pagehide', onPageHide)
     options.signal?.removeEventListener('abort', onExternalAbort)
@@ -153,6 +164,7 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
 
   try {
     options.signal?.addEventListener('abort', onExternalAbort, { once: true })
+    if (options.onPictures !== undefined) worker.addEventListener('message', onPicturesMessage)
     services = options.onWorker?.(worker, { signal: lifetime.signal })
     const bootId = randomId()
     const readyPromise = waitForWorker<{ readonly ownerInstanceId: string }>(worker, protocol, d => d.type === 'ready' && d.id === bootId, { signal: lifetime.signal, timeoutMs })

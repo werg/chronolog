@@ -8,6 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- A page can draw from a picture while its session is still opening: `createLiveView` takes a promise of the session. The
+  live view tells the session what the page asked first (`setFirstQueries`), so that the checkpoints this device publishes
+  bring those answers, with no `firstQueries` declared. `connectTabWorkerOwner` takes `onPictures` for the pictures a Worker
+  posts while it opens the log.
+
 ### On-log modules
 
 ## [0.18.0] - 2026-12-30

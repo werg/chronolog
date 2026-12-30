@@ -5,7 +5,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { contentRootOf } from './content-bytes.js'
 import { signHostRequest } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
-import { LogApplicationSession } from './log-application.js'
+import { createLiveView, type ReactiveSession } from './live-view.js'
+import { LogApplicationSession, type LogReadView } from './log-application.js'
 import { LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { openPictures, type Picture, type PictureQuestion, type PictureSet } from './picture.js'
@@ -118,6 +119,36 @@ describe('the picture beside a checkpoint', () => {
     await without.caughtUp()
     await without.query('notes', { all: false })
     expect(calls).toEqual(plain.calls)
+  })
+
+  it('is made of what a page asked first, as its live view says, and a new device draws it before its session is open', async () => {
+    // Nobody declares a query
+    const p = await page({ sealed: true, asked: [] })
+    await (await p.open(p.reader)).caughtUp()
+    await p.add('one')
+    const titles = (view: LogReadView) => view.query<string[]>('notes', { all: false })
+    const store = { get: () => Promise.resolve(null), put: () => Promise.resolve() }
+    const pictures = (published: Promise<PictureSet> | PictureSet | null) => openPictures({ profileId: 'p', logId: p.genesis.logId, account: 'x', published, store })
+    const own = createLiveView(p.a, titles, { pictures: pictures(null) })
+    await own.ready()
+    await p.a.publishCheckpoint()
+    own.close()
+
+    let shown: (set: PictureSet) => void = () => undefined
+    const published = new Promise<PictureSet>(done => { shown = done })
+    const { at, goOn } = slow(p.host), opening = p.open(p.reader, { at, onPictures: set => shown(set) })
+    // A page's session comes over from its Worker when it is open: here, when the test hands it over
+    let hand: (session: ReactiveSession<LogReadView>) => void = () => undefined
+    const live = createLiveView(new Promise<ReactiveSession<LogReadView>>(done => { hand = done }), titles, { pictures: pictures(published) })
+    const seen: { readonly value: string[]; readonly stale: boolean }[] = []
+    live.subscribe(({ value, stale }) => seen.push({ value, stale: stale === true }))
+    // The service holds back all but the first answer
+    await expect.poll(() => seen).toEqual([{ value: ['one'], stale: true }])
+    goOn()
+    hand(await opening)
+    await live.ready()
+    expect(seen.at(-1)).toEqual({ value: ['one'], stale: false })
+    live.close()
   })
 
   it('is sealed like its domain, and whoever does not read the domain gets none', async () => {
