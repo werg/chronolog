@@ -96,9 +96,11 @@ const exportedFunctions = [
   '_chronolog_validate_expr',
 ] as const
 
-// Every flag but the path maps, which name the temporary build and toolchain directories
-const FLAGS: readonly string[] = Object.freeze([
-  '-O2',
+// Every flag but the path maps, which name the temporary build and toolchain directories. The C is compiled for size: a page
+// downloads this module before it shows anything, and `-Os` makes it a fifth smaller compressed for a few percent of query
+// time. It is linked at `-O2`, since a link for size renames the imports and ALLOWED_IMPORTS could not be checked.
+const COMPILE_FLAGS: readonly string[] = Object.freeze([
+  '-Os',
   '-I', 'vendor',
   '-DSQLITE_CORE',
   '-DSQLITE_ENABLE_FTS5',
@@ -115,6 +117,11 @@ const FLAGS: readonly string[] = Object.freeze([
   // No built-in VFS (os_unix.c: syscalls, the host clock, getenv): the CAS VFS is the only one
   '-DSQLITE_OS_OTHER=1',
   '-DSQLITE_MAX_EXPR_DEPTH=256',
+  '-Wno-unused-function',
+  '-Wno-deprecated-non-prototype',
+])
+const LINK_FLAGS: readonly string[] = Object.freeze([
+  '-O2',
   '-sMODULARIZE=1',
   '-sEXPORT_ES6=1',
   '-sEXPORT_NAME=createSqliteCasWasm',
@@ -131,10 +138,6 @@ const FLAGS: readonly string[] = Object.freeze([
   '-sFILESYSTEM=0',
   `-sEXPORTED_FUNCTIONS=${JSON.stringify(exportedFunctions)}`,
   '-sEXPORTED_RUNTIME_METHODS=["UTF8ToString","stringToUTF8","lengthBytesUTF8","HEAPU8","HEAPU32","getValue","setValue"]',
-  '-Wno-unused-function',
-  '-Wno-deprecated-non-prototype',
-  ...COMPILE_UNITS,
-  '-o', 'out/sqlite-cas.mjs',
 ])
 
 // Every import the module may have: the Chronolog host functions c/chronolog_sqlite_cas.c declares
@@ -203,7 +206,7 @@ function sourceFiles(): SourceHashEntry[] {
 /** One digest over the toolchain pin, the flags, the environment and every source. */
 function sourceDigest(sources: readonly SourceHashEntry[]): string {
   const h = createHash('sha256')
-  h.update(JSON.stringify({ toolchain: EMSCRIPTEN_TOOLCHAIN, flags: FLAGS, env: BUILD_ENV, prefixes: [PREFIX_BUILD, PREFIX_TOOLCHAIN] }))
+  h.update(JSON.stringify({ toolchain: EMSCRIPTEN_TOOLCHAIN, compile: COMPILE_FLAGS, link: LINK_FLAGS, units: COMPILE_UNITS, env: BUILD_ENV, prefixes: [PREFIX_BUILD, PREFIX_TOOLCHAIN] }))
   for (const s of sources) h.update(`\0${s.path}\0${s.sha256}`)
   return h.digest('hex')
 }
@@ -230,15 +233,19 @@ async function build(): Promise<{ readonly sources: SourceHashEntry[]; readonly 
     const config = writeEmscriptenConfig(toolchain, join(dir, 'emscripten-config.py'))
     // Nothing from the caller's environment that emcc or clang reads: no EMCC_CFLAGS, EM_*, CC...
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, ...BUILD_ENV, EM_CONFIG: config }
-    const args = [
-      `-ffile-prefix-map=${dir}=${PREFIX_BUILD}`,
-      `-ffile-prefix-map=${toolchain.install}=${PREFIX_TOOLCHAIN}`,
-      ...FLAGS,
-    ]
+    const maps = [`-ffile-prefix-map=${dir}=${PREFIX_BUILD}`, `-ffile-prefix-map=${toolchain.install}=${PREFIX_TOOLCHAIN}`]
+    const emcc = (...args: readonly string[]): void => {
+      const res = spawnSync(toolchain.emcc, [...maps, ...args], { stdio: 'inherit', cwd: dir, env })
+      if (res.error) throw res.error
+      if (res.status !== 0) throw new Error(`SQLITE_CAS_BUILD_FAILED: emcc exited ${res.status}`)
+    }
     console.log(`Compiling sqlite-cas.wasm with Emscripten ${EMSCRIPTEN_TOOLCHAIN.emscripten} in ${dir}...`)
-    const res = spawnSync(toolchain.emcc, args, { stdio: 'inherit', cwd: dir, env })
-    if (res.error) throw res.error
-    if (res.status !== 0) throw new Error(`SQLITE_CAS_BUILD_FAILED: emcc exited ${res.status}`)
+    const objects = COMPILE_UNITS.map(unit => {
+      const object = `out/${unit.slice(unit.indexOf('/') + 1, -2)}.o`
+      emcc(...COMPILE_FLAGS, '-c', unit, '-o', object)
+      return object
+    })
+    emcc(...LINK_FLAGS, ...objects, '-o', 'out/sqlite-cas.mjs')
     const wasm = readFileSync(join(dir, 'out/sqlite-cas.wasm'))
     const mjs = readFileSync(join(dir, 'out/sqlite-cas.mjs'))
     if (wasm.includes(Buffer.from(dir)) || mjs.includes(Buffer.from(dir))) throw new Error('SQLITE_CAS_BUILD_PATH_EMBEDDED')
