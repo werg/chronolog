@@ -115,3 +115,12 @@ it('reads more keys than a store takes in one batch, in their order', async () =
     expect(await readBytesMany(store, keys)).toEqual(keys.map((_, i) => i % 3 === 0 ? null : Uint8Array.of(i % 251)))
   } finally { await store.close() }
 })
+
+it('answers whoever iterates a prefix in the middle of it', async () => {
+  const store = await NativeBytesStore.open(':memory:')
+  try {
+    for (const key of ['k/1', 'k/2', 'k/3']) await store.put(key, Uint8Array.of(1))
+    for await (const { key } of store.iteratePrefix('k/')) await store.put(`seen/${key}`, (await store.get(key))!)
+    expect(await store.keys('seen/')).toEqual(['seen/k/1', 'seen/k/2', 'seen/k/3'])
+  } finally { await store.close() }
+})

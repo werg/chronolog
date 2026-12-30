@@ -187,7 +187,7 @@ it('where the device is to save data the history waits, and comes once it isn\'t
   expect(app.session.holdsHistory).toBe(true)
 }, 60_000)
 
-it('on the SQLite store, which does nothing else while a prefix is iterated, the history comes all the same', async () => {
+it('on the SQLite store the history comes too, moved while its rows are iterated', async () => {
   const missed = 300, { open } = await away(false, missed, undefined, 0, await NativeBytesStore.open(':memory:'))
   const app = await open(300)
   await vi.waitFor(() => { expect([app.session.entriesUnchecked(), app.session.holdsHistory]).toEqual([0, true]) }, { timeout: 20_000, interval: 20 })

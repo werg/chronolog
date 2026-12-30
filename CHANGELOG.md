@@ -12,8 +12,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   than the browser's store and the SQLite store take in one batch, so writes failed with
   `BYTES_STORE_BATCH_LIMIT`. `readBytesMany` now takes any number of keys, and the move and `setAside`
   write in batches the store takes.
-- On the SQLite store (`NativeBytesStore`), which does nothing else while a prefix is iterated, the same
-  move could also wait on itself for ever. It now reads a batch and ends the iteration first.
+- The SQLite store (`NativeBytesStore`) did nothing else for as long as a prefix was iterated, so reading
+  or writing it from inside the loop waited for ever, in that move and in two of the log service's reads.
+  `iteratePrefix` now takes a turn per page, as the browser's store does; `iterateEntries` is still one
+  snapshot.
 
 ### On-log modules
 

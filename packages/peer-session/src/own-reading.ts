@@ -240,16 +240,14 @@ export async function setAside(store: BytesStore, logId: string, domain: string,
 /** The own reading of `domain` has reached what this device shows: it is the log's history here from now on, and `published` what that starts from (null: the log's start). */
 async function takeOwnReading(store: BytesStore, logId: string, domain: string, published: CheckpointBaseRecord | null): Promise<void> {
   const at = gapPrefix(logId), [base] = recordsOf(logId, domain, ['cb']) as [string]
-  const prefix = at + logOf(logId, domain)
-  // A batch is read, and its iteration over, before anything else is asked of the store: an open iteration may hold the store (`NativeBytesStore`)
-  for (let after: string | undefined; ;) {
-    const rows: BytesStoreEntry[] = []
-    for await (const row of store.iteratePrefix!(prefix, after === undefined ? {} : { after })) if (rows.push(row) === BYTES_STORE_BATCH_LIMIT) break
+  let rows: BytesStoreEntry[] = []
+  const move = async (): Promise<void> => {
     const here = await readBytesMany(store, rows.map(({ key }) => key.slice(at.length)))
     await writeBytesMany(store, rows.flatMap(({ key, value }, i) => here[i] === null ? [{ key: key.slice(at.length), value }] : []))
-    if (rows.length < BYTES_STORE_BATCH_LIMIT) break
-    after = rows.at(-1)!.key
+    rows = []
   }
+  for await (const row of store.iteratePrefix!(at + logOf(logId, domain))) if (rows.push(row) === BYTES_STORE_BATCH_LIMIT) await move()
+  await move()
   if (published === null) await deleteBytesMany(store, [base])
   else await store.put(base, encodeKernelCbor(published))
   await dropOwnReading(store, logId, domain)

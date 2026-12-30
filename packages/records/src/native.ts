@@ -188,29 +188,25 @@ export class NativeBytesStore implements BytesStore {
       }
     } finally { release(); await owner }
   }
-  /** Key-ordered entries whose key starts with `prefix` (pages from the first key >= prefix, or from the first past `after`). */
+  /** Key-ordered entries whose key starts with `prefix` (pages from the first key >= prefix, or from the first past `after`).
+   * Each page is a turn of its own, as `IndexedDbBytesStore` reads: between them the store answers others, whoever iterates among them.
+   * Not one snapshot: `iterateEntries` is that. */
   async *iteratePrefix(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry> {
     const past = options?.after !== undefined && options.after >= prefix ? options.after : undefined
-    let release!: () => void, started!: () => void
-    const held = new Promise<void>(resolve => { release = resolve }), ready = new Promise<void>(resolve => { started = resolve })
-    const owner = this.#enqueue(async () => { started(); await held })
-    await Promise.race([ready, owner])
-    try {
-      if (prefix.length > 0 && past === undefined) {
-        const exact = await this.#request<Uint8Array | null>('get', { key: prefix })
-        if (exact !== null) yield { key: prefix, value: exact }
+    if (prefix.length > 0 && past === undefined) {
+      const exact = await this.get(prefix)
+      if (exact !== null) yield { key: prefix, value: exact }
+    }
+    let after = past ?? prefix
+    for (;;) {
+      const page = await this.#enqueue(() => this.#request<BytesStoreEntry[]>('page', { after }))
+      if (page.length === 0) return
+      for (const entry of page) {
+        if (!entry.key.startsWith(prefix)) return
+        after = entry.key
+        yield entry
       }
-      let after = past ?? prefix
-      for (;;) {
-        const page = await this.#request<BytesStoreEntry[]>('page', { after })
-        if (page.length === 0) return
-        for (const entry of page) {
-          if (!entry.key.startsWith(prefix)) return
-          after = entry.key
-          yield entry
-        }
-      }
-    } finally { release(); await owner }
+    }
   }
   /** Sorted keys starting with `prefix`, paged by key (values are never read). */
   keys(prefix = ''): Promise<readonly string[]> {
