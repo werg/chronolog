@@ -483,7 +483,8 @@ export async function readBlobDag(
     const nodes = await cas.getMany(children.map(c => c.hash), partition, { view: true })
     for (let i = 0; i < children.length; i++) {
       const node = nodes[i] ?? null
-      if (node === null) throw new CasMissingNodeError(children[i]!.hash, partition)
+      // With nothing under the root here, naming the root brings the file at once, not one subtree per try
+      if (node === null) throw new CasMissingNodeError(children[i]!.hash, partition, children === tree.children && nodes.every(n => n === null) ? rootHash : undefined)
       const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
       if (sub === null) {
         if (offset + node.bytes.byteLength > out.byteLength) throw new CasContentInvalidError('CAS_BLOB_SIZE_MISMATCH')

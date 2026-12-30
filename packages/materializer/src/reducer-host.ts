@@ -81,7 +81,7 @@ export interface ReducerWorkerEndpoint {
 /** A serialized error crossing the worker boundary (kinds the kernel tests with `instanceof`). */
 export type WireError =
   | { readonly kind: 'missing'; readonly hash: string; readonly dep: 'cas' | 'module' | 'sqlite' | 'op'; readonly parent?: string; readonly source?: string; readonly tree?: string; readonly nodes?: readonly string[]; readonly within?: string }
-  | { readonly kind: 'exec-missing'; readonly hash: string; readonly partition: CasPartition | 'any' }
+  | { readonly kind: 'exec-missing'; readonly hash: string; readonly partition: CasPartition | 'any'; readonly treeRoot?: string }
   | { readonly kind: 'unsupported-runtime'; readonly reason: string; readonly required: RuntimeManifest; readonly supported: RuntimeManifest }
   | { readonly kind: 'stuck' }
   | { readonly kind: 'timeout'; readonly message: string }
@@ -101,7 +101,7 @@ export function toWireError(error: unknown): WireError {
   if (error instanceof MissingContentTreeError) return { kind: 'missing', hash: error.hash, dep: 'cas', tree: error.treeRoot, within: error.within }
   if (error instanceof MissingContentNodesError) return { kind: 'missing', hash: error.hash, dep: 'cas', nodes: error.nodes, ...(error.within === undefined ? {} : { within: error.within }) }
   if (error instanceof MissingDependencyError) return { kind: 'missing', hash: error.hash, dep: error.kind, ...(error.parent === undefined ? {} : { parent: error.parent }), ...(error.source === undefined ? {} : { source: error.source }) }
-  if (error instanceof CasMissingNodeError) return { kind: 'exec-missing', hash: error.hash, partition: error.partition }
+  if (error instanceof CasMissingNodeError) return { kind: 'exec-missing', hash: error.hash, partition: error.partition, ...(error.treeRoot === undefined ? {} : { treeRoot: error.treeRoot }) }
   if (error instanceof UnsupportedReducerRuntimeError) return { kind: 'unsupported-runtime', reason: error.reason, required: error.required, supported: error.supported }
   if (error instanceof ReducerStuckError) return { kind: 'stuck' }
   if (error instanceof OperationalTimeoutError) return { kind: 'timeout', message: error.message }
@@ -117,7 +117,7 @@ export function fromWireError(wire: WireError): Error {
     case 'missing': return wire.tree !== undefined ? new MissingContentTreeError(wire.hash, wire.tree, wire.within)
       : wire.nodes !== undefined ? new MissingContentNodesError(wire.hash, wire.nodes, wire.within)
       : new MissingDependencyError(wire.hash, wire.dep, wire.parent, wire.source)
-    case 'exec-missing': return new CasMissingNodeError(wire.hash, wire.partition)
+    case 'exec-missing': return new CasMissingNodeError(wire.hash, wire.partition, wire.treeRoot)
     case 'unsupported-runtime': return new UnsupportedReducerRuntimeError(wire.reason, wire.required, wire.supported)
     case 'stuck': return new ReducerStuckError()
     case 'timeout': return new OperationalTimeoutError(wire.message)

@@ -73,6 +73,7 @@ import { isLogHost, type LogHost } from './log-hosts.js'
 import { NegentropyIndex } from './negentropy-index.js'
 import { NAMED_PARTS } from './log-session-checkpoint-format.js'
 import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, CopyCompared, CopiesCompared, CopyMessages, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, DomainReached, ContentUnavailable, AuthorityRefusal, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry } from './log-session-types.js'
+import { HAS_DIGITS } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -2306,7 +2307,7 @@ export class LogService {
       const roots = [...(request.pictures === true ? offered.flatMap(({ picture }) => picture === undefined ? [] : [contentRootOf(picture)]) : []), ...offered.flatMap(({ bundle }) => bundle?.roots ?? [])]
       // Who comes back has the programs from when it was here
       const has = new Set(Array.isArray(request.has) ? request.has : []), omitted = new Set<string>()
-      const lacked = (hash: string): boolean => !has.has(hash) || (omitted.add(hash), false)
+      const lacked = (hash: string): boolean => !has.has(hash.slice(0, HAS_DIGITS)) || (omitted.add(hash), false)
       const parts = domainResults.flatMap(({ best, known, back }) => (known === undefined && best?.bundle !== undefined ? [...best.bundle.first ?? [], ...back ? [] : best.bundle.programs ?? []] : [])).filter(lacked)
       // On a cold boot of an uncheckpointed domain with entries (e.g. a fresh small page before its
       // first checkpoint), bring its active bound public reducer modules along in the boot answer so

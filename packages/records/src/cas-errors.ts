@@ -6,7 +6,8 @@ const CAS_MISSING_NODE_BRAND = Symbol.for('chronolog.CasMissingNodeError')
 export class CasMissingNodeError extends Error {
   readonly code = 'CAS_MISSING_NODE'
   readonly [CAS_MISSING_NODE_BRAND] = true
-  constructor(readonly hash: string, readonly partition: CasPartition | 'any') {
+  /** `treeRoot`: the tree of which none of what lies under its root is held, so whoever fetches brings it whole. */
+  constructor(readonly hash: string, readonly partition: CasPartition | 'any', readonly treeRoot?: string) {
     super(`CAS_MISSING_NODE: ${hash}`)
     this.name = 'CasMissingNodeError'
   }

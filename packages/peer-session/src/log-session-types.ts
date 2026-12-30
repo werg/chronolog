@@ -271,6 +271,9 @@ export interface PeerIngestResult {
   readonly broken: number
 }
 
+/** How many hex digits of a hash `BootRequest.has` gives: enough to tell one program from another, at a third of the bytes. */
+export const HAS_DIGITS = 16
+
 export interface BootRequest {
   readonly logId: string
   /** Who asks, signed for this request alone (`boot`): a member's answer holds what it may read. Without it, or from someone who may read nothing, the public part. */
@@ -281,10 +284,7 @@ export interface BootRequest {
   readonly checkpoints?: boolean
   /** `true`: the page draws from pictures, so the answer brings those beside its checkpoints, before what the checkpoints consist of. */
   readonly pictures?: boolean
-  /**
-   * Programs this device has already, though it is new to the log: they don't come along, and the answer names those it left out
-   * (`BootResponse.omitted`). Every build has its standard programs.
-   */
+  /** The standard programs of the device's build, which the answer then leaves out: the first `HAS_DIGITS` digits of each hash. */
   readonly has?: readonly string[]
 }
 

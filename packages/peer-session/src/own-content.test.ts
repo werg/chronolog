@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { hexToBytes, utf8 } from '@chronolog/canonical'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
+import { STANDARD_PROGRAMS } from '@chronolog/materializer/std-modules'
 import { casRef, decodeCasNode, MemoryBytesStore, putBlobDag, putPackageDag, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
@@ -327,7 +328,9 @@ it('a checkpoint names the copies of a private program, and a new device gets th
   expect(later.session.checkpointBaseOf('/')).toBeDefined()
   expect(await box(later)).toMatchObject({ out: `${SECRET}\n` })
   const came = (await Promise.all(boot.mock.results.map(({ value }) => value as ReturnType<typeof service.boot>))).flatMap(answer => answer.content.map(node => node.hash))
-  expect(came).toEqual(expect.arrayContaining([...programs, ...first]))
+  // All but the standard programs, which the device takes from its build
+  const standard = new Set(Object.values(STANDARD_PROGRAMS).map(({ ref }) => ref.slice('cas:sha256-'.length)))
+  expect(came).toEqual(expect.arrayContaining([...programs, ...first].filter(hash => !standard.has(hash))))
   expect(content.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => programs.includes(hash) || first.includes(hash))).toEqual([])
   expect(p.heard(all, SECRET, 'chronolog:derive')).toEqual([])
 })

@@ -16,6 +16,7 @@ import {
   putPackageDag,
   putTreeDag,
   readBlobDag,
+  type CasMissingNodeError,
   resolvePackageRelativePath,
   CAS_BLOB_CHUNK_BYTES,
   PUBLIC_CAS_STORE_PREFIX,
@@ -217,6 +218,25 @@ describe('blob DAG index (per-leaf verification)', () => {
     const small = await putBlobDag(cas, bytes.subarray(0, 10), 'public')
     expect(verifyBlobDagIndex(small.hash, 10, []).leaves).toEqual([{ hash: small.hash, bytes: 10 }])
     expect(() => verifyBlobDagIndex(small.hash, 10, [index.nodes[0]!])).toThrow('CAS_BLOB_INDEX_INVALID')
+  })
+})
+
+describe('a file that is not held', () => {
+  it('names its tree when nothing under its root is here, so one fetch brings it, and only the node it lacks otherwise', async () => {
+    const full = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const bytes = new Uint8Array(CAS_BLOB_CHUNK_BYTES * 130).map((_, i) => (i / CAS_BLOB_CHUNK_BYTES) & 255)
+    const { hash } = await putBlobDag(full, bytes, 'public')
+    const root = (await full.get(hash, 'public'))!, [first, second] = root.links as [string, string]
+    const here = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const hold = async (id: string) => { const node = (await full.get(id, 'public'))!; await here.put(node.bytes, node.links, 'public') }
+    await hold(hash)
+    const lacking = async () => readBlobDag(here, hash, 'public').then(() => { throw new Error('read it') }, (error: unknown) => error as CasMissingNodeError)
+    expect(await lacking()).toMatchObject({ code: 'CAS_MISSING_NODE', hash: first, treeRoot: hash })
+    // With one subtree here whole, the next is all that is asked for
+    for (const id of await full.reachable([first])) await hold(id)
+    const next = await lacking()
+    expect(next.hash).toBe(second)
+    expect(next.treeRoot).toBeUndefined()
   })
 })
 

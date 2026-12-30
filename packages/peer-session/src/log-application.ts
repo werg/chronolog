@@ -4311,6 +4311,8 @@ export class LogApplicationSession {
   /** What it needs, once the code that says so is here (`#cycle`). */
   #confirmNeeds(): ConfirmNeeds | null { return this.#deviceActs !== null && this.#onlySignedIn() ? this.#deviceActs.confirmNeeds(this.#devicesDesk, this.session.authority!.latest()) : null }
   #deviceActs: Awaited<ReturnType<typeof devices>> | null = null
+  /** The code for `status.confirm` on its way: `sync` waits for it, the cycles don't. */
+  #deviceActsComing: Promise<void> | null = null
 
   readonly #comparing: DeviceActsDesk['comparing'] = { now: null }
   get #devicesDesk(): DeviceActsDesk {
@@ -5942,6 +5944,7 @@ export class LogApplicationSession {
       while (this.#syncing !== null && (this.#cycles <= enough || this.#goesOn)) await this.#syncing
     }
     await this.session.foldsHeld()
+    await this.#deviceActsComing
   }
 
   /**
@@ -6544,7 +6547,12 @@ export class LogApplicationSession {
       const { signersAsks, signers, takeovers } = this.#signersDesk.regs()
       // Without these there is nothing to answer, to count or to say yes to
       if (signersAsks.size > 0 || signers.former.some(({ number }) => standsAlone(signers, number) && !takeovers.has(String(number)))) await (await devices()).tendSigners(this.#devicesDesk)
-      if (this.#deviceActs === null && this.#onlySignedIn()) { this.#deviceActs = await devices(); this.#emitStatus() }
+      // Only `status.confirm` waits for that code: a sync that stopped for it would hold back everything after it
+      if (this.#deviceActs === null && this.#onlySignedIn()) this.#deviceActsComing ??= devices().then(acts => {
+        if (this.#closed || this.#deviceActs !== null) return
+        this.#deviceActs = acts
+        this.#emitStatus()
+      }).catch(() => undefined).finally(() => { this.#deviceActsComing = null })
       this.#lastSyncAtMs = Date.now()
       this.#checkSoon()
       this.#silentSinceMs = null
