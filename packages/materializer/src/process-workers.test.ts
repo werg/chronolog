@@ -334,6 +334,21 @@ describe('processes in workers', () => {
     expect(touchedBy('chronolog_proc', 'cas_put', [0, 0], memory).map(([at, bytes]) => [at, bytes.length])).toEqual([[0, 65_536]])
   })
 
+  it('starts no worker for a batch to hash or compress that would not repay one', async () => {
+    let started = 0
+    const w = createProcessWorkers(() => {
+      started++
+      return { postMessage: () => undefined, onMessage: () => undefined, onError: () => undefined, terminate: () => undefined }
+    }, { environment: { hardwareConcurrency: 8, deviceMemory: 8 } })
+    open.push(w)
+    const nodes = (bytes: number): Uint8Array[] => Array.from({ length: 16 }, () => new Uint8Array(bytes / 16))
+    expect(await w.hashCas(nodes(512 * 1024))).toBeNull()
+    expect(await w.compressCas(nodes(512 * 1024), 'deflate-raw')).toBeNull()
+    expect(started).toBe(0)
+    expect(await w.hashCas(nodes(4 * 1024 * 1024))).toBeNull()
+    expect(started).toBeGreaterThan(0)
+  })
+
   it('offloads module emission, CAS hashing, and CAS compression onto workers with identical results (Part C)', async () => {
     const w = threads()
     open.push(w)

@@ -160,6 +160,11 @@ const IDLE_MS = 30_000
 const WORKS_AHEAD = 2
 /** The most workers that emit one program. More are hardly faster, and each takes a few hundred megabytes for a large one. */
 const MOST_EMITTING = 6
+/**
+ * The least a hash or compression batch is that another worker starts for: one holds tens of megabytes and takes tens of
+ * milliseconds to start, and every thread with a store has its own. Smaller batches go to one that is there, or stay here.
+ */
+const WORTH_A_WORKER_BYTES = 2 * 1024 * 1024
 
 interface HeldWorker {
   readonly endpoint: ReducerWorkerEndpoint
@@ -210,11 +215,11 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
    * A worker with nothing to do, or null: the caller then does its work itself. A busy one is never waited for, since its
    * process may run for long, and what waits for this is often a step. `boot`: work of seconds waits for one that starts.
    */
-  const acquireUtility = (boot: boolean): Promise<HeldWorker | null> => {
+  const acquireUtility = (boot: boolean, grow: boolean): Promise<HeldWorker | null> => {
     if (closed || room <= 0) return Promise.resolve(null)
     const worker = idle.pop()
     if (worker !== undefined) { clearTimeout(worker.idle); return Promise.resolve(worker) }
-    if (every.size < room) start()
+    if (grow && every.size < room) start()
     if (!boot || starting === 0) return Promise.resolve(null)
     return new Promise<HeldWorker | null>(resolve => { utilityWaiters.push(resolve) })
   }
@@ -222,8 +227,9 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
     build: (id: number) => { readonly message: ToWorker; readonly transfer?: readonly ArrayBuffer[] },
     expectType: T['t'],
     boot = false,
+    grow = true,
   ): Promise<T | null> => {
-    const worker = await acquireUtility(boot)
+    const worker = await acquireUtility(boot, grow)
     if (worker === null) return null
     const id = nextUtilityId++
     const { message, transfer } = build(id)
@@ -251,7 +257,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
   /** How many of the workers with nothing to do a batch is split over; one more is started for the next batch. */
   const shardsFor = (items: number, bytes: number): number => {
     if (items < 16 || bytes < 128 * 1024) return 1
-    if (every.size < Math.min(room, 4)) start()
+    if (bytes >= WORTH_A_WORKER_BYTES && every.size < Math.min(room, 4)) start()
     return Math.max(1, Math.min(4, idle.length))
   }
   const sent = (id: number, items: readonly Uint8Array[]): { readonly message: ToWorker; readonly transfer: readonly ArrayBuffer[] } => {
@@ -396,7 +402,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       if (shards <= 1) {
         const reply = await runUtility<Extract<FromWorker, { t: 'hashedCas' }>>(
           id => sent(id, items),
-          'hashedCas',
+          'hashedCas', false, total >= WORTH_A_WORKER_BYTES,
         )
         if (reply === null || reply.hashes.length !== items.length) return null
         perfCount('cas.hash.offloaded', items.length)
@@ -407,7 +413,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       for (let at = 0; at < items.length; at += chunk) slices.push(items.slice(at, at + chunk))
       const parts = await Promise.all(slices.map(slice => runUtility<Extract<FromWorker, { t: 'hashedCas' }>>(
         id => sent(id, slice),
-        'hashedCas',
+        'hashedCas', false, total >= WORTH_A_WORKER_BYTES,
       )))
       if (parts.some((reply, i) => reply === null || reply.hashes.length !== slices[i]!.length)) return null
       perfCount('cas.hash.offloaded', items.length)
@@ -426,7 +432,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
         for (const item of slice) { packed.set(item, at); at += item.byteLength }
         const reply = await runUtility<Extract<FromWorker, { t: 'compressedCas' }>>(
           id => ({ message: { t: 'compressCas', id, packed, lengths, compression }, transfer: [packed.buffer] }),
-          'compressedCas',
+          'compressedCas', false, total >= WORTH_A_WORKER_BYTES,
         )
         if (reply === null || reply.lengths.length !== slice.length) return null
         const out = new Array<Uint8Array>(slice.length)
