@@ -1,6 +1,6 @@
 import { perfCount, nameInKey } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine } from '@chronolog/kernel'
-import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
+import { BYTES_STORE_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { checkpointBaseRecord, type CheckpointBaseRecord, type LogBase, unsigned } from './log-session-checkpoint-format.js'
 import { gapPrefix, loadAfter, type LoadAfter, type LogSessionStore, pad, placeOf } from './log-session-store.js'
@@ -232,20 +232,24 @@ export async function setAside(store: BytesStore, logId: string, domain: string,
     const t = placeOf(key, prefix), of = key.slice(prefix.length + 17)
     if ((needed.has(key) || t > last) && (of.startsWith('v/') || (t <= throughMs && !of.startsWith('origin/')))) rows.push({ key: at + key, value })
   }
-  await writeBytesMany(store, [...rows, { key: mark, value: encodeKernelCbor(count) }])
+  // In as many batches as the store takes, the mark last: until it stands, the next try copies them all again
+  for (let i = 0; i < rows.length; i += BYTES_STORE_BATCH_LIMIT) await writeBytesMany(store, rows.slice(i, i + BYTES_STORE_BATCH_LIMIT))
+  await store.put(mark, encodeKernelCbor(count))
 }
 
 /** The own reading of `domain` has reached what this device shows: it is the log's history here from now on, and `published` what that starts from (null: the log's start). */
 async function takeOwnReading(store: BytesStore, logId: string, domain: string, published: CheckpointBaseRecord | null): Promise<void> {
   const at = gapPrefix(logId), [base] = recordsOf(logId, domain, ['cb']) as [string]
-  let rows: BytesStoreEntry[] = []
-  const move = async (): Promise<void> => {
+  const prefix = at + logOf(logId, domain)
+  // A batch is read, and its iteration over, before anything else is asked of the store: an open iteration may hold the store (`NativeBytesStore`)
+  for (let after: string | undefined; ;) {
+    const rows: BytesStoreEntry[] = []
+    for await (const row of store.iteratePrefix!(prefix, after === undefined ? {} : { after })) if (rows.push(row) === BYTES_STORE_BATCH_LIMIT) break
     const here = await readBytesMany(store, rows.map(({ key }) => key.slice(at.length)))
     await writeBytesMany(store, rows.flatMap(({ key, value }, i) => here[i] === null ? [{ key: key.slice(at.length), value }] : []))
-    rows = []
+    if (rows.length < BYTES_STORE_BATCH_LIMIT) break
+    after = rows.at(-1)!.key
   }
-  for await (const row of store.iteratePrefix!(at + logOf(logId, domain))) { rows.push(row); if (rows.length === 256) await move() }
-  await move()
   if (published === null) await deleteBytesMany(store, [base])
   else await store.put(base, encodeKernelCbor(published))
   await dropOwnReading(store, logId, domain)

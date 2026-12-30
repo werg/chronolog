@@ -1,17 +1,29 @@
 // A device takes a state that others signed rather than read all it missed, and reads the entries under it when there is time
 // (`LogSession.checkBases`, docs/FINALITY.md): the state becomes its own word then, and the log's history is here.
-import { MemoryBytesStore } from '@chronolog/records'
-import { expect, it, vi } from 'vitest'
+import { nameInKey } from '@chronolog/canonical'
+import { BYTES_STORE_BATCH_LIMIT, MemoryBytesStore, type BytesStoreEntry } from '@chronolog/records'
+import { NativeBytesStore } from '@chronolog/records/native'
+import { afterEach, expect, it, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogApplicationSession } from './log-application.js'
+import { pad } from './log-session-store.js'
 import type { PullAfterResponse } from './log-session-types.js'
 import { SIGNED_AHEAD_ENTRIES } from './log-session-wire-limits.js'
+import { setAside } from './own-reading.js'
 import { tallyPage } from './tally-page.fixture.js'
 
 type Tally = Readonly<Record<string, number>>
 type Page = Awaited<ReturnType<typeof tallyPage>>
 const tally = (app: LogApplicationSession) => app.query<Tally>('tally', null)
 const FAR = SIGNED_AHEAD_ENTRIES + 6
+
+const refused: string[] = []
+/** A store that takes a batch no longer than the browser's and the CLI's do. */
+class BoundedStore extends MemoryBytesStore {
+  private bound(of: string, many: number): void { if (many > BYTES_STORE_BATCH_LIMIT) { refused.push(`${of} ${many} ${new Error().stack!.split('\n').slice(2, 6).join(' ')}`); throw new Error('BYTES_STORE_BATCH_LIMIT') } }
+  async getMany(keys: readonly string[]) { this.bound('get', keys.length); return Promise.all(keys.map(key => this.get(key))) }
+  override async putMany(entries: readonly BytesStoreEntry[]) { this.bound('put', entries.length); return super.putMany(entries) }
+}
 
 /** The service as one device meets it: `pulls` are the entries of the page's domain that it gave, request by request. */
 function link(p: Page) {
@@ -32,8 +44,8 @@ function link(p: Page) {
 }
 
 /** A page with four votes that the voter's device has read, and `missed` more since, under a state that the owner signed. */
-async function away(sealed: boolean, missed: number, sign = async (p: Page, owner: LogApplicationSession): Promise<unknown> => { p.clock.t++; return owner.publishCheckpoint('/') }, since = 0) {
-  const p = await tallyPage(sealed), owner = await p.open(p.owner), store = new MemoryBytesStore(), { state, host, other } = link(p)
+async function away(sealed: boolean, missed: number, sign = async (p: Page, owner: LogApplicationSession): Promise<unknown> => { p.clock.t++; return owner.publishCheckpoint('/') }, since = 0, store: BoundedStore | NativeBytesStore = new BoundedStore()) {
+  const p = await tallyPage(sealed), owner = await p.open(p.owner), { state, host, other } = link(p)
   const mine = await p.open(p.voter, 60_000, store, { host })
   for (let i = 0; i < 4; i++) await mine.write('tally', 'vote', 'before')
   await p.settle(owner, mine)
@@ -50,6 +62,7 @@ async function away(sealed: boolean, missed: number, sign = async (p: Page, owne
   const rows = async (prefix: string) => (await store.keys()).filter(key => key.startsWith(prefix))
   return { p, owner, store, state, other, open, rows }
 }
+afterEach(() => { expect(refused.splice(0)).toEqual([]) })
 const checked = (app: LogApplicationSession) => vi.waitFor(() => { expect(app.session.entriesUnchecked()).toBe(0) }, { timeout: 20_000, interval: 20 })
 
 for (const sealed of [false, true]) it(`far behind: it goes over from what it had to the signed state in one step, and has the whole history a while later (${sealed ? 'private' : 'public'})`, async () => {
@@ -173,3 +186,18 @@ it('where the device is to save data the history waits, and comes once it isn\'t
   await checked(app)
   expect(app.session.holdsHistory).toBe(true)
 }, 60_000)
+
+it('on the SQLite store, which does nothing else while a prefix is iterated, the history comes all the same', async () => {
+  const missed = 300, { open } = await away(false, missed, undefined, 0, await NativeBytesStore.open(':memory:'))
+  const app = await open(300)
+  await vi.waitFor(() => { expect([app.session.entriesUnchecked(), app.session.holdsHistory]).toEqual([0, true]) }, { timeout: 20_000, interval: 20 })
+  expect(await tally(app)).toEqual({ before: 4, after: missed })
+}, 60_000)
+
+it('sets aside more rows than the store takes in one batch', async () => {
+  const store = await NativeBytesStore.open(':memory:'), rows = 2 * BYTES_STORE_BATCH_LIMIT + 5
+  for (let t = 0; t < rows; t++) await store.put(`le/g/${nameInKey('/')}/t${pad(t)}/v/a`, Uint8Array.of(1))
+  await setAside(store, 'g', '/', undefined, rows, 7)
+  expect(await store.keys('gap/g/le/')).toHaveLength(rows)
+  await store.close()
+})

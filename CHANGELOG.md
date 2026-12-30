@@ -8,6 +8,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- A device that took a signed state and then read the history under it moved the rows 256 at a time, more
+  than the browser's store and the SQLite store take in one batch, so writes failed with
+  `BYTES_STORE_BATCH_LIMIT`. `readBytesMany` now takes any number of keys, and the move and `setAside`
+  write in batches the store takes.
+- On the SQLite store (`NativeBytesStore`), which does nothing else while a prefix is iterated, the same
+  move could also wait on itself for ever. It now reads a batch and ends the iteration first.
+
 ### On-log modules
 
 ## [0.17.1] - 2026-12-30

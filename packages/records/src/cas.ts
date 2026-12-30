@@ -2415,7 +2415,7 @@ export class ContentAddressedStore {
     const read = [...new Set(hashes.filter(hash => !this.#transferHeld(hash)))]
     const keys = read.map(hash => this.#key('public', hash))
     const stored = new Map<string, Promise<Uint8Array | null>>()
-    const batch = keys.length && this.#store.getMany !== undefined ? this.#store.getMany(keys) : null
+    const batch = keys.length && this.#store.getMany !== undefined ? readBytesMany(this.#store, keys) : null
     if (batch !== null) {
       const all = batch.then(values => values, () => null)
       read.forEach((hash, index) => stored.set(hash, all.then(values => values === null ? this.#store.get(keys[index]!) : values[index] ?? null)))

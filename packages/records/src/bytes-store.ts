@@ -23,6 +23,9 @@ export interface BytesStoreCondition {
   readonly expected: Uint8Array | null
 }
 
+/** The most keys one `getMany`, or entries one `putMany`, takes in the stores that bound them. */
+export const BYTES_STORE_BATCH_LIMIT = 128
+
 /** Includes application data and every bookkeeping mutation in one transaction. */
 export const BYTES_STORE_CONDITIONAL_BATCH_LIMIT = 128
 
@@ -293,9 +296,13 @@ export class MemoryBytesStore implements BytesStore {
   }
 }
 
-/** Bounded prefetch for owners reopening an authenticated journal. */
+/** The values of `keys`, in their order: any number of them, read in as many batches as the store takes. Past one batch they are not one snapshot. */
 export async function readBytesMany(store: BytesStore, keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> {
-  return store.getMany === undefined ? Promise.all(keys.map(key => store.get(key))) : store.getMany(keys)
+  if (store.getMany === undefined) return Promise.all(keys.map(key => store.get(key)))
+  if (keys.length <= BYTES_STORE_BATCH_LIMIT) return store.getMany(keys)
+  const values: (Uint8Array | null)[] = []
+  for (let at = 0; at < keys.length; at += BYTES_STORE_BATCH_LIMIT) values.push(...await store.getMany(keys.slice(at, at + BYTES_STORE_BATCH_LIMIT)))
+  return values
 }
 
 /** Coalesced atomic write when supported by the store, otherwise sequential durable puts in order. */

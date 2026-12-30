@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { MemoryBytesStore } from './bytes-store.js'
+import { BYTES_STORE_BATCH_LIMIT, MemoryBytesStore, readBytesMany } from './bytes-store.js'
 import { NativeBytesStore } from './native.js'
 
 type Store = MemoryBytesStore | NativeBytesStore
@@ -105,4 +105,13 @@ it('seeks to a bounded tail, preserving snapshot order through splits, batches a
   const bounded = []
   for await (const row of store.iteratePrefix('row/', { before: key(4003) })) bounded.push(row.key)
   expect(bounded).toEqual([key(4000), key(4002)])
+})
+
+it('reads more keys than a store takes in one batch, in their order', async () => {
+  const store = await NativeBytesStore.open(':memory:'), keys = Array.from({ length: 2 * BYTES_STORE_BATCH_LIMIT + 5 }, (_, i) => `k${i}`)
+  try {
+    for (const [i, key] of keys.entries()) if (i % 3 !== 0) await store.put(key, Uint8Array.of(i % 251))
+    await expect(store.getMany(keys)).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
+    expect(await readBytesMany(store, keys)).toEqual(keys.map((_, i) => i % 3 === 0 ? null : Uint8Array.of(i % 251)))
+  } finally { await store.close() }
 })
