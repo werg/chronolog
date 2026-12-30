@@ -10,6 +10,19 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.20.0] - 2026-12-30
+
+### Outer shell
+
+- Slimmed browser, worker, and `log-client` bundles (`@chronolog/peer-session/worker` down ~300 KiB gzipped; zero eager WebRTC on browser boot; lazy `rights.wasm`, `reducer-host`, and `LogSignals`; split `log-owner` server/client).
+- Removed dead legacy packages and paths (`@chronolog/datalog`, `ContinuationChain`, `chronolog:wasm` / `WasmSandbox`, `spikes/`, `tools/prototypes/`, `browser-seat`, Prolly `proof.ts`, removed device-checkpoint `putAllIfEmpty` staging, and pre-page-log P2P retention receipts).
+- Opened held peer/selfAdmit lockboxes before first-draw pictures during `bootFromHost`, and allowed late-arriving pictures on keyless live views.
+- Hardened kernel batch+`settle` atomicity, Negentropy bounds, `IndexedDbBytesStore` concurrent packed reads & batch chunking, `Rights.check()` fast path, lazy `merkleMemories` transfer, and SQLite-CAS WASM boundaries.
+
+### On-log modules
+
+- Protocol 10: `chronolog:sqlite` (`sqlite-cas.wasm` + `sqlite-bridge@1` shim) is now carried in the log (`'builtins'` genesis part, `'builtin'` registry kind). Devices use their own built-in copy with zero download when the hash matches, or load and verify the log-carried module deterministically when it differs.
+
 ## [0.19.0] - 2026-12-30
 
 ### Outer shell
