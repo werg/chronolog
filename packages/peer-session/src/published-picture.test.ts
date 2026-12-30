@@ -322,4 +322,49 @@ describe('a service that lies', () => {
     await there.caughtUp()
     await expect(there.session.signedRoot(p.right)).rejects.toThrow('PATH_OLDER')
   }, 60_000)
+
+  it('opens held peer/selfAdmit lockboxes before beforeCatchUp when authority checkpoint defers pullAuthority', async () => {
+    const p = await page({ sealed: true })
+    await (await p.open(p.reader)).caughtUp()
+    for (const title of ['alpha', 'beta']) await p.add(title)
+    // Publish checkpoints for both authority and `/` so cold boot installs an authority checkpoint and defers pullAuthority()
+    const published = await p.a.publishCheckpoint()
+    expect(published.map(cp => cp.domain).sort()).toEqual(['/', 'authority'])
+
+    // Capture the reader's lockbox from the service (as if delivered via SelfAdmitted.lockboxes or a peer before boot),
+    // then strip `boot.lockboxes` on the wire so the ONLY way `#showPictures` has the group key is opening held lockboxes before `beforeCatchUp`.
+    const fullBoot = await p.host.boot({
+      logId: p.genesis.logId,
+      reader: signHostRequest({ action: 'read', to: p.host.address, logId: p.genesis.logId, body: null, issuedAtMs: p.now(), signer: p.reader }),
+      pictures: true,
+      cursors: {},
+    })
+    expect(fullBoot.bestCheckpoints['authority']).not.toBeNull()
+    expect(fullBoot.lockboxes.length).toBeGreaterThan(0)
+    const deliveredBoxes = fullBoot.lockboxes
+    const strippedHost = new Proxy<LogServiceApi>(p.host, {
+      get(target, name) {
+        const value = Reflect.get(target, name, target) as unknown
+        if (typeof value !== 'function') return value
+        if (name === 'boot') {
+          return async (...args: Parameters<LogServiceApi['boot']>) => ({ ...(await target.boot(...args)), lockboxes: [] })
+        }
+        return (...args: unknown[]) => (value as (...a: unknown[]) => unknown).apply(target, args)
+      },
+    })
+    const { at, calls, goOn } = slow(strippedHost)
+    let shown: (set: PictureSet) => void = () => undefined
+    const first = new Promise<PictureSet>(done => { shown = done })
+    const opening = LogApplicationSession.open({
+      genesis: p.genesis, identity: p.reader, host: at, store: new MemoryBytesStore(), now: p.now,
+      syncIntervalMs: 0, firstQueries: ASKED, lockboxes: deliveredBoxes, onPictures: set => shown(set),
+    })
+    opened.push(await opening)
+    const set = await first
+    expect(calls).toEqual(['boot'])
+    expect(set).toMatchObject({ by: 'page', pictures: [{ domain: '/', answers: [{ topic: 'notes', input: { all: false }, value: ['alpha', 'beta'] }] }] })
+    goOn()
+    await opened.at(-1)!.caughtUp()
+    expect(await opened.at(-1)!.query('notes', { all: false })).toEqual(['alpha', 'beta'])
+  }, 60_000)
 })

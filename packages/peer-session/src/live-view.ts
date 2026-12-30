@@ -97,8 +97,8 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   /** The session once it is here. */
   let source = opening ? null : session as ReactiveSession<View, Status>
   let snapshot: Snapshot | null = null
-  /** The first live derivation has begun: a picture is no longer drawn. */
-  let begun = false
+  /** A complete live derivation (with every requested topic readable) has finished: pictures are no longer drawn. */
+  let liveSettled = false
   let painting: Promise<void> = Promise.resolve()
   /** What the first live derivation asked: the questions of this device's next opening. */
   let first: { readonly questions: readonly PictureQuestion[]; readonly without: readonly string[] } | null = null
@@ -106,12 +106,13 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   let kept: Promise<void> = Promise.resolve()
   const paint = async (from: PagePictures, sets: readonly PictureSet[]): Promise<void> => {
     for (const { by, pictures: list } of sets) {
-      if (begun || closed) return
+      if (liveSettled || closed) return
+      if (snapshot !== null && snapshot.stale !== true && list.every(p => p.answers.length === 0)) continue
       const { view, missed } = from.view(list)
       let value: Value
       try { value = await derive(view as unknown as View) } catch { continue }
       if (missed() !== null) continue
-      if (closed) return
+      if (liveSettled || closed) return
       const through = list.map(p => p.throughMs)
       const delivered: Snapshot = {
         revision: view.revision, value, stale: true,
@@ -161,14 +162,19 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
         let view: View | undefined
         try {
           view = await source.readView()
-          if (!begun) { begun = true; await painting }
-          const questions = pictures !== undefined && first === null ? pictures.asked(view as unknown as LogReadView) : null
+          const questions = pictures !== undefined && (first === null || first.without.length > 0) ? pictures.asked(view as unknown as LogReadView) : null
           const value = await derive(questions === null ? view : questions.view as unknown as View)
           if (closed) return
+          const nextAsked = questions === null ? null : questions.asked()
+          const missingCount = questions === null ? 0 : (questions.missing?.().length ?? nextAsked?.without.length ?? 0)
+          if (missingCount === 0 && !liveSettled) { liveSettled = true; await painting }
           if (questions !== null) {
-            first = questions.asked()
-            const asked = first?.questions, from = source
-            if (asked !== undefined) void (async () => from.setFirstQueries?.(asked))().catch(() => { /* Only the next new device waits longer */ })
+            // Capture on the first answerable render, and upgrade if a subsequent render resolves topics that were previously absent (`without`).
+            if (nextAsked !== null && (first === null || nextAsked.questions.length > first.questions.length || nextAsked.without.length < first.without.length)) {
+              first = nextAsked
+              const asked = first.questions, from = source
+              void (async () => from.setFirstQueries?.(asked))().catch(() => { /* Only the next new device waits longer */ })
+            }
           }
           if (generation !== refreshGeneration) continue
           // Publish every completed derive even when newer facts arrived meanwhile: it is coherent
@@ -231,7 +237,17 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
       }
       changed()
     })
-    stopStatus = from.onStatus(value => { const prevDb = status?.database, prevPresentation = status?.presentation; status = value; notify(() => options.onStatus?.(value)); if (value.phase === 'closed') close(); else if ((value.database === 'ready' && prevDb !== 'ready') || value.presentation !== prevPresentation) changed() })
+    stopStatus = from.onStatus(value => {
+      const prevDb = status?.database, prevPresentation = status?.presentation, prevPending = status?.pendingOperations ?? 0
+      status = value
+      notify(() => options.onStatus?.(value))
+      if (value.phase === 'closed') close()
+      else {
+        if ((value.database === 'ready' && prevDb !== 'ready') || value.presentation !== prevPresentation) changed()
+        // When pending local writes finish settling, refresh the kept picture so `unsent: true` clears even if the state digest didn't change.
+        if (prevPending > 0 && (value.pendingOperations ?? 0) === 0 && snapshot !== null && snapshot.stale !== true) rest()
+      }
+    })
   }
   if (options.pauseWhenHidden === true) {
     const doc = options.visibilityDocument !== undefined
@@ -261,7 +277,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
     for (const waiter of waiters) waiter.reject(failure); waiters.clear()
     notify(() => options.onError?.(failure))
   })
-  if (pictures !== undefined && !closed) void pictures.sets.then(sets => { if (!begun) painting = paint(pictures, sets) }, () => { /* unreadable: no early paint */ })
+  if (pictures !== undefined && !closed) void pictures.sets.then(sets => { if (!liveSettled && !closed) painting = paint(pictures, sets) }, () => { /* unreadable: no early paint */ })
   const pause = (): void => { manualPaused = true }
   const resume = (): void => { if (!manualPaused) return; manualPaused = false; if (!isPaused() && missed) invalidate() }
   return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, get paused() { return isPaused() }, pause, resume, ready, refresh() { refreshGeneration++; snapshot = null; invalidate(); return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }

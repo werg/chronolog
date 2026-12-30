@@ -54,6 +54,8 @@ export interface LogSessionAuthorityAccess {
   standardHere(): readonly string[]
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: string): Promise<Uint8Array>
+  /** Open any lockboxes delivered before authority knew their epoch (via peer or `SelfAdmitted.lockboxes`). */
+  openHeldPeerLockboxes(): Promise<number>
   readRequest(): SignedHostRequest<null>
   boxesListed(boxes: readonly GroupLockbox[]): void
   entrance(): Promise<LogEntrance>
@@ -242,6 +244,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     for (const lb of response.lockboxes) {
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
     }
+    unwrappedLockboxCount += await session.openHeldPeerLockboxes()
     if (wantAuth) session.boxesListed(response.lockboxes)
     let installing: Promise<void> | undefined
     try {

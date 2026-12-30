@@ -163,7 +163,11 @@ export function pictureView(pictures: readonly Picture[]): { readonly view: LogR
 }
 
 /** What a page asked a read view, for `takePictures` to ask again: `null` when a picture cannot answer some of it. */
-export function askedOf<View extends LogReadView>(live: View): { readonly view: View; readonly asked: () => { readonly questions: readonly PictureQuestion[]; readonly without: readonly string[] } | null } {
+export function askedOf<View extends LogReadView>(live: View): {
+  readonly view: View
+  readonly asked: () => { readonly questions: readonly PictureQuestion[]; readonly without: readonly string[] } | null
+  readonly missing?: () => readonly string[]
+} {
   const questions = new Map<string, PictureQuestion>(), without = new Set<string>()
   let answerable = true
   const note = (topic: string, input: unknown): void => {
@@ -184,12 +188,18 @@ export function askedOf<View extends LogReadView>(live: View): { readonly view: 
       for (const { topic, input = null } of requests) note(topic, input)
       return live.queryMany(requests)
     },
+    sqlJoin: (...args: Parameters<LogReadView['sqlJoin']>) => { answerable = false; return live.sqlJoin(...args) },
     topicSource: (topic: string) => { const source = live.topicSource(topic); if (source === null) without.add(topic); return source },
+    topicLastOpId: (topic: string) => { note(topic, undefined); return live.topicLastOpId(topic) },
     readEvents: (options?: LogReadEventsOptions) => { answerable = false; return live.readEvents(options) },
     evidenceForDomain: (name?: string) => { answerable = false; return live.evidenceForDomain(name) },
     can: (capability: string, principalHex?: string) => { answerable = false; return live.can(capability, principalHex) },
   }
-  return { view, asked: () => answerable && questions.size > 0 ? { questions: [...questions.values()], without: [...without] } : null }
+  return {
+    view,
+    asked: () => answerable && questions.size > 0 ? { questions: [...questions.values()], without: [...without] } : null,
+    missing: () => [...without],
+  }
 }
 
 /** Pictures of one moment that are drawn together, and whose word they are. */
@@ -246,12 +256,25 @@ export function openPictures(options: {
     const set = stored === null ? null : { ...JSON.parse(stored) as Pick<PictureSet, 'pictures' | 'unsent'>, by: 'device' as const }
     return set !== null && usable(set, logId, programs) ? set : null
   }).catch(() => null)
-  const published = Promise.resolve(options.published ?? null).then(set => set !== null && usable(set, logId, programs) ? set : null, () => null)
+  let publishedReady = false, publishedValue: PictureSet | null = null
+  const published = Promise.resolve(options.published ?? null).then(
+    set => {
+      publishedValue = set !== null && usable(set, logId, programs) ? set : null
+      publishedReady = true
+      return publishedValue
+    },
+    () => { publishedReady = true; return null },
+  )
   return {
     view: pictureView, asked: askedOf, take: takePictures,
-    // With pictures of its own a device waits for nobody's: published ones may come late, or never. Only one without waits
-    sets: own.then(async set => picturesInOrder(set, set?.unsent === true ? null : set === null ? await published
-      : await Promise.race([published, new Promise<null>(done => { setTimeout(done, 0, null) })]))),
+    // With pictures of its own a device waits for nobody's: published ones may come late, or never. Only one without waits.
+    // Flush one microtask so an already-resolved published promise still participates without scheduling a macrotask timer.
+    sets: own.then(async set => {
+      if (set === null) return picturesInOrder(null, await published)
+      if (set.unsent === true) return [set]
+      if (!publishedReady) await Promise.resolve()
+      return picturesInOrder(set, publishedReady ? publishedValue : null)
+    }),
     keep: ({ pictures, unsent }) => store.put(key, JSON.stringify({ pictures, unsent })),
   }
 }
