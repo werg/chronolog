@@ -1,5 +1,5 @@
 //! `/dev/chronolog` (`wasi-chronolog-device.ts`): calls of `chronolog_proc` that a program makes with plain writes and reads. A one-shot run has
-//! no `http` and no `link` there. What it is told stands among the answers that the run read, as for the calls themselves.
+//! no `link` there. What it is told stands among the answers that the run read, as for the calls themselves.
 
 use crate::host::{js_string, parse_json, sql_topic_query, topic_ok, write_entry, Instance, Shared, Stop};
 use crate::json::{decode_utf8, Json};
@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 const MAX_REQUEST: usize = 64 * 1024;
 const INVALID: &str = "chronolog:invalid_request";
 const UNAUTHORIZED: &str = "chronolog:unauthorized";
-const CALLS: [&str; 8] = ["sql_query", "sql_exec", "log_query", "topic_write", "source_query", "source_push", "http", "link"];
+const CALLS: [&str; 7] = ["sql_query", "sql_exec", "log_query", "topic_write", "source_query", "source_push", "link"];
 
 /// The value of a call, or the name of its error.
 type Answer = Result<Json, String>;
@@ -89,7 +89,6 @@ fn answer(sh: &mut Shared, inst: &mut dyn Instance, line: &[u8]) -> Result<Answe
         None | Some(Json::Null) => match call {
             "log_query" | "topic_write" => "",
             "source_query" | "source_push" => "source",
-            "http" => "http",
             "link" => "drive",
             _ => "db",
         },
@@ -121,7 +120,7 @@ fn dispatch(sh: &mut Shared, call: &str, topic: &str, request: Json) -> Result<A
     // `rawArgs`: what is no object stands for none
     let arguments = |value: Json| if matches!(value, Json::Object(_)) { value } else { Json::Object(Vec::new()) };
     match call {
-        "http" | "link" => return refuse("chronolog:unavailable"),
+        "link" => return refuse("chronolog:unavailable"),
         "sql_query" | "sql_exec" if !topic_ok(topic, "db") => return refuse("db:invalid_topic"),
         "source_query" | "source_push" if !topic_ok(topic, "source") => return refuse("source:invalid_topic"),
         "topic_write" | "sql_exec" | "source_push" => {
