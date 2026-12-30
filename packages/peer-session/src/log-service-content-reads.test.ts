@@ -1,5 +1,5 @@
 import { utf8 } from '@chronolog/canonical'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { BYTES_STORE_BATCH_LIMIT, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { contentInStore } from './content-host.js'
 import { LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_READ_AHEAD } from './log-session-wire-limits.js'
@@ -48,6 +48,7 @@ function batched(inner: MemoryBytesStore) {
     async getMany(keys: readonly string[]) {
       calls.push(keys)
       await new Promise(resolve => setTimeout(resolve, 2))
+      if (keys.length > BYTES_STORE_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
       if (state.failBatches) throw new Error('BATCH_READ_FAILED')
       return Promise.all(keys.map(async key => { if (base.fail.has(key)) throw new Error(`STORE_READ_FAILED:${key}`); return inner.get(key) }))
     },
@@ -146,12 +147,12 @@ describe('a content answer from a store a round trip away', () => {
     const answer = await host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true })
     expect(answer.nodes.map(n => n.hash)).toEqual(expected.nodes)
     // Every node through a batch call, each key once: the root, LOG_SERVICE_CONTENT_READ_AHEAD of
-    // its links, then a batch sized by what the budget has left: about 100 pages in three calls
+    // its links, then a batch sized by what the budget has left, which is more than one call takes
     const keys = calls.flat()
     expect(new Set(keys).size).toBe(keys.length)
     for (const n of answer.nodes) expect(keys).toContain(`cas/pub/${n.hash}`)
     expect(answer.nodes.length).toBeGreaterThan(90)
-    expect(calls.length).toBeLessThanOrEqual(3)
+    expect(calls.length).toBeLessThanOrEqual(4)
     expect(keys.length).toBeLessThanOrEqual(answer.nodes.length * 3 / 2 + LOG_SERVICE_CONTENT_READ_AHEAD)
     expect(shared.reads.size).toBe(0)
     // A batch call that fails whole: each of its keys is read alone, and the answer is the same
