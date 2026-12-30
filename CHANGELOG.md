@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- A browser page's repeat visit was slower than with 0.15: since bodies are stored in packs (0.16.0), every
+  read of the IndexedDB store covered four object stores and asked for the pack index before it asked for its
+  value, three requests one after another. A page's start makes hundreds of reads in a row. Now a read or
+  write of what is no content body uses the value store alone, as before packs, and a read of a body asks for
+  its value at once beside the count of body writes, reading the pack index only when that count has moved.
+
 ### On-log modules
 
 ## [0.17.3] - 2026-12-30

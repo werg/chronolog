@@ -17,7 +17,10 @@ const META = 'changelog-meta'
  * (LevelDB in Chrome) writes records under scattered keys again and again as it sorts them: the 111,000 bodies of one
  * start of a large program, each under its hash, took Chromium 33 to 56 s to store, and 10 to 18 s in packs of 16.
  * A key is found through an index this handle keeps in memory. Larger packs did not store faster, and reading keys that
- * lie in many of them loads that much more.
+ * lie in many of them loads that much more. Only content bodies are joined, and every write of one is counted
+ * (`cas-generation`): a transaction that asks for none leaves the packs alone, and one that does asks for its values at
+ * once, reading the index first only where the count has moved. A page's start makes hundreds of reads one after the
+ * other, and each request that waits for another's answer is one more turn of a busy thread.
  */
 const PACKS = 'packs'
 const PACK_INDEX = 'pack-index'
@@ -89,6 +92,10 @@ function prepare(changes: readonly BytesStoreMutation[]): Prepared {
 
 const generationOf = (value: unknown): number => typeof value === 'number' ? value : 0
 
+/** Whether `key` is a content body's, which may lie in a pack. */
+const isBody = (key: string): boolean => CAS_BODY_KEY.test(key)
+const samePlace = (a: Place | undefined, b: Place | undefined): boolean => a?.pack === b?.pack && a?.from === b?.from && a?.to === b?.to
+
 function bumpCasGen(tx: IDBTransaction): void {
   const meta = tx.objectStore(META), read = meta.get(GENERATION_KEY)
   read.onsuccess = () => { meta.put(generationOf(read.result) + 1, GENERATION_KEY) }
@@ -124,6 +131,8 @@ export class IndexedDbBytesStore implements BytesStore {
   #releaseLease: (() => void) | undefined
   /** Where each packed key lies, as far as the index has been read: up to pack `#indexed`, after `#removals` removals. */
   readonly #places = new Map<string, Place>()
+  /** The `cas-generation` at which `#places` was last as the index; -1 before it was read. */
+  #synced = -1
   #indexed = 0
   #removals = 0
   readonly #packCache = new Map<number, Uint8Array>()
@@ -176,7 +185,7 @@ export class IndexedDbBytesStore implements BytesStore {
 
   /** Whether a read of `key` may be cached: a content-addressed body, with the cache on. */
   #cacheable(key: string): boolean {
-    return this.#readCacheBytes > 0 && CAS_BODY_KEY.test(key)
+    return this.#readCacheBytes > 0 && isBody(key)
   }
 
   #clearCache(): void {
@@ -196,19 +205,29 @@ export class IndexedDbBytesStore implements BytesStore {
     this.#cacheSize += size
   }
 
-  /** Read what the index has that this handle doesn't, then `then`, in the same transaction: what it asks for is as the index says. */
-  #sync(tx: IDBTransaction, then: () => void): void {
-    const removals = tx.objectStore(META).get(REMOVALS_KEY)
-    removals.onsuccess = () => {
-      const count = generationOf(removals.result), again = count > this.#removals
-      const index = tx.objectStore(PACK_INDEX), range = IDBKeyRange.lowerBound(again ? 0 : this.#indexed, true)
-      const numbers = index.getAllKeys(range), entries = index.getAll(range)
-      entries.onsuccess = () => {
-        // In one go: nothing else looks between forgetting and learning
-        if (again) { this.#places.clear(); this.#indexed = 0; this.#removals = count }
-        const found = entries.result as PackEntry[]
-        for (let i = 0; i < found.length; i++) this.#learn(numbers.result[i] as number, found[i]!)
-        then()
+  /**
+   * Ask how often bodies had been written and, where that is not what it was when this was called, read what the index
+   * has that this handle doesn't. `then` gets the count, and whether the index was read: what `#places` said when this
+   * was called no longer holds in `tx` then.
+   */
+  #sync(tx: IDBTransaction, then: (generation: number, moved: boolean) => void): void {
+    const synced = this.#synced, written = tx.objectStore(META).get(GENERATION_KEY)
+    written.onsuccess = () => {
+      const generation = generationOf(written.result)
+      if (generation === synced) { then(generation, false); return }
+      const removals = tx.objectStore(META).get(REMOVALS_KEY)
+      removals.onsuccess = () => {
+        const count = generationOf(removals.result), again = count > this.#removals
+        const index = tx.objectStore(PACK_INDEX), range = IDBKeyRange.lowerBound(again ? 0 : this.#indexed, true)
+        const numbers = index.getAllKeys(range), entries = index.getAll(range)
+        entries.onsuccess = () => {
+          // In one go: nothing else looks between forgetting and learning
+          if (again) { this.#places.clear(); this.#indexed = 0; this.#removals = count }
+          const found = entries.result as PackEntry[]
+          for (let i = 0; i < found.length; i++) this.#learn(numbers.result[i] as number, found[i]!)
+          this.#synced = generation
+          then(generation, true)
+        }
       }
     }
   }
@@ -228,7 +247,7 @@ export class IndexedDbBytesStore implements BytesStore {
     this.#packCacheSize += data.length
   }
 
-  /** Ask for the values of `keys` in `tx`, after `#sync`. The answer, a copy of each, is there once their requests are. */
+  /** Ask for the values of `keys` in `tx`, where `#places` says they lie. The answer, a copy of each, is there once their requests are. */
   #lookup(tx: IDBTransaction, keys: readonly string[]): () => (Uint8Array | null)[] {
     const packs = new Map<number, () => unknown>()
     const reads = keys.map((key): () => Uint8Array | null => {
@@ -263,13 +282,18 @@ export class IndexedDbBytesStore implements BytesStore {
     return () => reads.map(read => read())
   }
 
-  /** The values of `keys`, and how often content bodies had been written when they were read. */
-  #readKeys(keys: readonly string[]): Promise<{ casGen: number; values: (Uint8Array | null)[] }> {
-    return this.#readTx(EVERY, tx => {
-      const generation = tx.objectStore(META).get(GENERATION_KEY)
-      let values: () => (Uint8Array | null)[]
-      this.#sync(tx, () => { values = this.#lookup(tx, keys) })
-      return () => ({ casGen: generationOf(generation.result), values: values() })
+  /** The values of `keys`, and, where `bodies` are asked about, how often bodies had been written when they were read. */
+  #readKeys(keys: readonly string[], bodies = keys.some(isBody)): Promise<{ casGen: number; values: (Uint8Array | null)[] }> {
+    return this.#readTx(bodies ? EVERY : [TABLE], tx => {
+      let casGen = 0, values: (() => (Uint8Array | null)[]) | undefined, places: readonly (Place | undefined)[] = []
+      if (bodies) this.#sync(tx, (generation, moved) => {
+        casGen = generation
+        if (moved && keys.some((key, i) => !samePlace(this.#places.get(key), places[i]))) values = this.#lookup(tx, keys)
+      })
+      // Asked for at once, where the index last had them. The count is answered first: where a key lies elsewhere by now, it is asked for again
+      places = keys.map(key => this.#places.get(key))
+      values = this.#lookup(tx, keys)
+      return () => ({ casGen, values: values!() })
     })
   }
 
@@ -279,7 +303,7 @@ export class IndexedDbBytesStore implements BytesStore {
     // (facts, outbox, cursors) never bump casGen, so the immutable CAS body cache stays hot.
     if (validate) {
       const hit = this.#cache.has(key)
-      const { casGen, values } = await this.#readKeys(hit ? [] : [key])
+      const { casGen, values } = await this.#readKeys(hit ? [] : [key], true)
       if (casGen !== this.#cacheGen) this.#clearCache()
       this.#cacheGen = casGen
       if (!hit) return this.#keepRead(key, values[0]!)
@@ -362,11 +386,11 @@ export class IndexedDbBytesStore implements BytesStore {
    * first, so that the latest write is the one a read finds.
    */
   #write(prepared: Prepared, durability: 'strict' | 'relaxed', condition?: BytesStoreCondition): Promise<boolean> {
-    const touchesCas = prepared.keys.some(key => CAS_BODY_KEY.test(key))
-    let failure: unknown, applied = false, removals = -1
+    const touchesCas = prepared.keys.some(isBody), bodies = touchesCas || (condition !== undefined && isBody(condition.key))
+    let failure: unknown, applied = false, removals = -1, generation = -1
     const added: { pack: number; entry: PackEntry }[] = [], removed: string[] = []
-    return this.#writeTx(EVERY, durability, tx => {
-      const table = tx.objectStore(TABLE), packs = tx.objectStore(PACKS), index = tx.objectStore(PACK_INDEX), meta = tx.objectStore(META)
+    return this.#writeTx(bodies ? EVERY : [TABLE], durability, tx => {
+      const table = tx.objectStore(TABLE)
       const apply = (): void => {
         applied = true
         const out = new Map<number, Set<string>>()
@@ -379,15 +403,15 @@ export class IndexedDbBytesStore implements BytesStore {
           removed.push(key)
         }
         for (const [pack, gone] of out) {
-          const request = index.get(pack)
+          const index = tx.objectStore(PACK_INDEX), request = index.get(pack)
           request.onsuccess = () => {
             const { keys, at } = request.result as PackEntry, kept = keys.flatMap((key, i) => gone.has(key) ? [] : [i])
-            if (kept.length === 0) { index.delete(pack); packs.delete(pack); return }
+            if (kept.length === 0) { index.delete(pack); tx.objectStore(PACKS).delete(pack); return }
             index.put({ keys: kept.map(i => keys[i]!), at: Uint32Array.from(kept.flatMap(i => [at[i * 2]!, at[i * 2 + 1]!])) }, pack)
           }
         }
         if (out.size > 0) {
-          const count = meta.get(REMOVALS_KEY)
+          const meta = tx.objectStore(META), count = meta.get(REMOVALS_KEY)
           count.onsuccess = () => { removals = generationOf(count.result) + 1; meta.put(removals, REMOVALS_KEY) }
         }
         for (const { key, raw } of prepared.own) {
@@ -395,19 +419,19 @@ export class IndexedDbBytesStore implements BytesStore {
           else table.put(raw, key)
         }
         for (const { entry, data } of prepared.packs) {
-          const request = packs.put(data)
+          const request = tx.objectStore(PACKS).put(data)
           request.onsuccess = () => {
             added.push({ pack: request.result as number, entry })
-            index.put(entry, request.result)
+            tx.objectStore(PACK_INDEX).put(entry, request.result)
           }
         }
-        if (touchesCas) bumpCasGen(tx)
+        if (touchesCas) tx.objectStore(META).put(generation + 1, GENERATION_KEY)
       }
-      this.#sync(tx, () => {
+      const begin = (): void => {
         if (condition === undefined) { apply(); return }
         const { key, expected } = condition, current = this.#lookup(tx, [key])
         // Behind the value's own request: requests are answered in the order they were made
-        const behind = meta.get(REMOVALS_KEY)
+        const behind = table.count(key)
         behind.onsuccess = () => {
           try {
             const value = current()[0]!
@@ -419,13 +443,17 @@ export class IndexedDbBytesStore implements BytesStore {
             tx.abort()
           }
         }
-      })
+      }
+      if (bodies) this.#sync(tx, at => { generation = at; begin() })
+      else begin()
       return () => applied
     }).then(done => {
       // What this write did to the index, once it is there to be read. Where another write removed keys meanwhile, all is read again
       for (const key of removed) this.#places.delete(key)
       if (removals === this.#removals + 1) this.#removals = removals
       for (const { pack, entry } of added) this.#learn(pack, entry)
+      // This write is in the index as this handle has it: its own count does not make it read the index again
+      if (done && touchesCas && this.#synced === generation) this.#synced = generation + 1
       return done
     }, error => { throw failure ?? error })
   }
@@ -505,11 +533,12 @@ export class IndexedDbBytesStore implements BytesStore {
   }
 
   #listKeys(prefix: string): Promise<string[]> {
-    return this.#readTx(EVERY, tx => {
+    const bodies = reachesBodies(prefix)
+    return this.#readTx(bodies ? EVERY : [TABLE], tx => {
       const table = tx.objectStore(TABLE)
       const request = prefix.length === 0 ? table.getAllKeys() : table.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff', false, true))
       let packed: string[] = []
-      if (reachesBodies(prefix)) this.#sync(tx, () => { packed = [...this.#places.keys()].filter(key => key.startsWith(prefix)) })
+      if (bodies) this.#sync(tx, () => { packed = [...this.#places.keys()].filter(key => key.startsWith(prefix)) })
       return () => {
         const own = (request.result as unknown[]).filter((key): key is string => typeof key === 'string')
         return packed.length === 0 ? own : [...new Set([...own, ...packed])].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)

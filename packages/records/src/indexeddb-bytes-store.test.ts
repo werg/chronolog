@@ -40,6 +40,9 @@ class FakeTransaction {
   oncomplete: (() => void) | null = null
   onabort: (() => void) | null = null
   onerror: (() => void) | null = null
+  /** While a test keeps one: of every request, whether it was asked only once another's answer had come. */
+  static asked: { waited: boolean; stores: number }[] | undefined
+  #answering = false
   constructor(readonly db: DbData, readonly names: readonly string[]) {
     lock = lock.then(() => new Promise<void>(release => { setTimeout(() => { this.#run(release) }, 0) }))
   }
@@ -57,8 +60,13 @@ class FakeTransaction {
   }
   request(exec: () => unknown): FakeRequest {
     const request = new FakeRequest()
+    FakeTransaction.asked?.push({ waited: this.#answering, stores: this.names.length })
     this.#queue.push(() => {
-      try { request.result = exec(); request.onsuccess?.() }
+      try {
+        request.result = exec()
+        this.#answering = true
+        try { request.onsuccess?.() } finally { this.#answering = false }
+      }
       catch (error) { request.error = error; this.error = error; this.abort() }
     })
     return request
@@ -374,6 +382,36 @@ describe('IndexedDbBytesStore', () => {
       const c = await IndexedDbBytesStore.open('packed')
       try { expect(await c.getMany([body(7).key, body(299).key])).toEqual([body(7).value, body(299).value]) }
       finally { await c.close() }
+    } finally { await a.close(); await b.close() }
+  })
+
+  it('asks for all of a read at once: the pack index only after a write of bodies it has not seen', async () => {
+    const a = await IndexedDbBytesStore.open('one-go', { readCacheBytes: 0 }), b = await IndexedDbBytesStore.open('one-go', { readCacheBytes: 0 })
+    const many = Array.from({ length: 16 }, (_, i) => body(i))
+    /** Of `work`'s requests: how many there were, how many waited for an answer, and the stores their transactions covered. */
+    const asking = async (work: () => Promise<unknown>) => {
+      const asked = FakeTransaction.asked = [] as NonNullable<typeof FakeTransaction.asked>
+      try { await work() } finally { FakeTransaction.asked = undefined }
+      return { requests: asked.length, waited: asked.filter(request => request.waited).length, stores: [...new Set(asked.map(request => request.stores))] }
+    }
+    try {
+      await a.conditionalBatch(null, [...many, { key: 'head', value: bytes(1) }])
+      // What is no body lies in no pack: one store, the value and nothing beside
+      expect(await asking(() => b.get('head'))).toEqual({ requests: 1, waited: 0, stores: [1] })
+      expect(await asking(() => b.getMany(['head', 'none']))).toEqual({ requests: 2, waited: 0, stores: [1] })
+      expect(await asking(() => b.put('head', bytes(2)))).toEqual({ requests: 1, waited: 0, stores: [1] })
+      expect(await asking(() => b.keys('ls/'))).toEqual({ requests: 1, waited: 0, stores: [1] })
+      // A body in a pack this handle has not heard of: the index is read first
+      expect((await asking(async () => expect(await b.get(body(3).key)).toEqual(body(3).value))).waited).toBeGreaterThan(0)
+      // Since then nothing was written: how often bodies were written, and the pack is at hand
+      expect(await asking(async () => expect(await b.get(body(4).key)).toEqual(body(4).value))).toEqual({ requests: 1, waited: 0, stores: [4] })
+      expect(await asking(async () => expect(await b.getMany([body(5).key, 'head'])).toEqual([body(5).value, bytes(2)]))).toEqual({ requests: 2, waited: 0, stores: [4] })
+      // Another handle's write of a body is seen by the next read
+      await a.put(body(4).key, bytes(42))
+      expect((await asking(async () => expect(await b.get(body(4).key)).toEqual(bytes(42)))).waited).toBeGreaterThan(0)
+      // Its own writes leave a handle's index as it is
+      await b.put(body(5).key, bytes(43))
+      expect(await asking(async () => expect(await b.getMany([body(5).key, body(6).key])).toEqual([bytes(43), body(6).value]))).toEqual({ requests: 2, waited: 0, stores: [4] })
     } finally { await a.close(); await b.close() }
   })
 
