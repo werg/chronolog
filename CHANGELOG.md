@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.18.0] - 2026-12-30
+
+### Outer shell
+
 - A join or boot answer carries no standard program: a device lists those of its build in `has`, the answer names what it left
   out in the new `omitted`, and the device takes them from its own code, as any later content read does. A new device's join
   downloads about 110 KB less on a page that uses them.
