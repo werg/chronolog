@@ -24,6 +24,10 @@ import { join, resolve } from 'node:path'
 import console from 'node:console'
 import process from 'node:process'
 import { EMSCRIPTEN_TOOLCHAIN, installEmscripten, writeEmscriptenConfig } from './lib/emscripten-toolchain.ts'
+import type { computeBlobDagHash } from '../packages/records/src/cas-objects.js'
+import type { SQLITE_BRIDGE_ID, sqliteBuiltinBody } from '../packages/materializer/src/sqlite-builtin.js'
+import { SQLITE_MODULE_SHIM } from '../packages/materializer/src/sqlite-shim.ts'
+import { sourceConstants } from './lib/pinned-source.ts'
 
 interface SourceHashEntry {
   readonly path: string
@@ -49,7 +53,21 @@ const distDir = join(pkgDir, 'wasm')
 const manifestPath = join(distDir, 'manifest.json')
 const driverPath = join(pkgDir, 'src/driver.ts')
 const protocolPath = join(workspace, 'packages/protocol/src/reducers.ts')
+const artifactPath = join(workspace, 'packages/materializer/src/sqlite-builtin-artifact.ts')
+const {
+  computeBlobDagHash: blobDagHash,
+  sqliteBuiltinBody: buildBuiltinBody,
+  SQLITE_BRIDGE_ID: sqliteBridgeId,
+} = await sourceConstants<{
+  readonly computeBlobDagHash: typeof computeBlobDagHash
+  readonly sqliteBuiltinBody: typeof sqliteBuiltinBody
+  readonly SQLITE_BRIDGE_ID: typeof SQLITE_BRIDGE_ID
+}>(
+  "export { computeBlobDagHash } from './packages/records/src/cas-objects.ts'\n"
+  + "export { SQLITE_BRIDGE_ID, sqliteBuiltinBody } from './packages/materializer/src/sqlite-builtin.ts'\n",
+)
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
+const builtinRefFor = (wasm: Uint8Array): string => `cas:sha256-${blobDagHash(buildBuiltinBody(wasm, SQLITE_MODULE_SHIM, sqliteBridgeId))}`
 
 // Vendored upstream sources, pinned by hash: the build refuses any other bytes. Changing one is a
 // deliberate edit of this table (and a new builtin id), never a silent drift.
@@ -260,8 +278,8 @@ async function build(): Promise<{ readonly sources: SourceHashEntry[]; readonly 
 function manifestFor({ sources, wasm, mjs }: { readonly sources: readonly SourceHashEntry[]; readonly wasm: Buffer; readonly mjs: Buffer }): SqliteCasManifest {
   const wasmSha256 = sha256(wasm)
   return {
-    format: 2,
-    builtinId: `sqlite-cas@1#sha256-${wasmSha256}`,
+    format: 3,
+    builtinId: builtinRefFor(wasm),
     wasmSha256,
     wasmBytes: wasm.byteLength,
     mjsSha256: sha256(mjs),
@@ -274,12 +292,14 @@ function manifestFor({ sources, wasm, mjs }: { readonly sources: readonly Source
 }
 
 const driverPin = /export const SQLITE_CAS_BUILTIN_ID = '([^']+)'/
-const protocolPin = /'chronolog:sqlite': '(sqlite-cas@1#sha256-[0-9a-f]{64})'/
+const protocolPin = /'chronolog:sqlite': '(cas:sha256-[0-9a-f]{64})'/
+const artifactPin = /export const SQLITE_BUILTIN_REF = '(cas:sha256-[0-9a-f]{64})'/
 
 function stalePins(builtinId: string): string[] {
   const problems: string[] = []
   if (driverPin.exec(readFileSync(driverPath, 'utf8'))?.[1] !== builtinId) problems.push('SQLITE_CAS_BUILTIN_ID in packages/sqlite-cas/src/driver.ts')
   if (protocolPin.exec(readFileSync(protocolPath, 'utf8'))?.[1] !== builtinId) problems.push("DEFAULT_RUNTIME_MANIFEST 'chronolog:sqlite' in packages/protocol/src/reducers.ts")
+  if (artifactPin.exec(readFileSync(artifactPath, 'utf8'))?.[1] !== builtinId) problems.push('SQLITE_BUILTIN_REF in packages/materializer/src/sqlite-builtin-artifact.ts')
   return problems
 }
 
@@ -296,7 +316,7 @@ if (mode === 'check') {
   if (manifest.wasmSha256 !== sha256(wasm)) problems.push('sqlite-cas.wasm does not match its manifest')
   problems.push(...importProblems(wasm))
   if (manifest.mjsSha256 !== sha256(readFileSync(join(distDir, 'sqlite-cas.mjs')))) problems.push('sqlite-cas.mjs does not match its manifest')
-  if (manifest.builtinId !== `sqlite-cas@1#sha256-${manifest.wasmSha256}`) problems.push('the manifest builtinId does not name its wasm')
+  if (manifest.builtinId !== builtinRefFor(wasm)) problems.push('the manifest builtinId does not name its sqlite builtin body (wasm + shim)')
   problems.push(...stalePins(manifest.builtinId).map(p => `${p} is not ${manifest.builtinId}`))
   if (problems.length > 0) {
     console.error(`SQLITE_CAS_STALE: ${problems.join('; ')}. Run: pnpm build:sqlite-cas`)
@@ -332,5 +352,8 @@ if (mode === 'check') {
   const protocol = readFileSync(protocolPath, 'utf8')
   if (!protocolPin.test(protocol)) throw new Error('SQLITE_DEFAULT_RUNTIME_PIN_MISSING')
   writeFileSync(protocolPath, protocol.replace(protocolPin, `'chronolog:sqlite': '${manifest.builtinId}'`))
+  const artifact = readFileSync(artifactPath, 'utf8')
+  if (!artifactPin.test(artifact)) throw new Error('SQLITE_ARTIFACT_PIN_MISSING')
+  writeFileSync(artifactPath, artifact.replace(artifactPin, `export const SQLITE_BUILTIN_REF = '${manifest.builtinId}'`))
   console.log('Built sqlite-cas.wasm:', { builtinId: manifest.builtinId, wasmBytes: manifest.wasmBytes, mjsSha256: manifest.mjsSha256 })
 }

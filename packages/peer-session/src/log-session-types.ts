@@ -176,6 +176,11 @@ export interface DomainLogGenesis {
    */
   readonly interpreter: string
   /**
+   * Heavy builtin modules the log starts with (name -> CAS ref of the carried body, e.g. `{ sqlite: SQLITE_BUILTIN_REF }`).
+   * Each entry seeds a `'builtin'` registry entry at genesis until a `registry_entry` replaces it.
+   */
+  readonly builtins: Readonly<Record<string, string>>
+  /**
    * What the page grants from its start, besides the creator's `owner` grant on the page: a
    * signed-in page grants `@signed-in` a role, an open page `@anyone` (docs/AUTHORITY_MODEL.md §4).
    */
@@ -209,6 +214,8 @@ export interface CreateDomainLogOptions {
   readonly createdAtMs?: number
   /** What topics set, by name (`/` is the root, `authority` the rules). Default: everybody reads all of it, in one history. */
   readonly settings?: Readonly<Record<string, TopicOptions>>
+  /** Initial `'builtin'` registry entries (defaults to `{ sqlite: SQLITE_BUILTIN_REF }`). */
+  readonly builtins?: Readonly<Record<string, string>>
   readonly trustedIssuers?: readonly string[]
   /**
    * What the page grants from its start, besides the creator's `owner` grant (default: `writer` to
@@ -1160,7 +1167,7 @@ export interface SettledCommand {
     readonly command: string
     readonly input?: unknown
     /** Its outcome in the settled fold; absent until the fold reached it. */
-    readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
+    readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted'
     readonly reason?: string
     /** The topic whose program refused it, if that is one below `topic` (docs/BATCH_PROGRAMS.md, "Programs below a program"). */
     readonly at?: string

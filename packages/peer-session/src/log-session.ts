@@ -57,7 +57,7 @@ import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, D
 import type { OrderedRules } from './ordered-rules.js'
 import type { BootRequest, CertificatePage, DomainFinality, DomainReached, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF, type RegistryKind } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, DEFAULT_SQLITE_BUILTIN, QUICKJS_INTERPRETER_REF, SQLITE_BUILTIN_REF, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF, type RegistryKind } from './program-registry.js'
 import { PROGRAM_MAX_BYTES, programRef } from './program-bodies.js'
 import type { ExportCache, ExportCacheStats } from './domain-exports.js'
 
@@ -89,7 +89,7 @@ interface BodyPeer {
 import type { Approver } from './log-approver.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, reportFault, sha256Sync, principalOf, type PrincipalId, hexToBytes, ROOT_TOPIC, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
+import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, reportFault, sha256Sync, principalOf, type PrincipalId, hexToBytes, ROOT_TOPIC, takeOldest, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
 import { preloadRights } from '@chronolog/authority/rights'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
@@ -3862,9 +3862,9 @@ export class LogSession {
     }
     return this.#runOf(b)!
   }
-  /** Fetches what bindings run. What they name themselves anybody may hear, and the rest is asked for by its copy. An interpreter comes as every program that the registry names. */
+  /** Fetches what bindings run. What they name themselves anybody may hear, and the rest is asked for by its copy. An interpreter or builtin comes as every program that the registry names. */
   async #fetchBound(hashes: readonly string[]): Promise<void> {
-    const programs = hashes.filter(hash => this.#registryNames(casRef(hash), 'interpreter')), rest = hashes.filter(hash => !programs.includes(hash))
+    const programs = hashes.filter(hash => this.#registryNames(casRef(hash), 'interpreter') || this.#registryNames(casRef(hash), 'builtin')), rest = hashes.filter(hash => !programs.includes(hash))
     const open = rest.filter(hash => !this.#behindCopies.has(hash)), others = rest.filter(hash => this.#behindCopies.has(hash))
     await Promise.all([...programs.map(hash => this.#interpreterHere(casRef(hash))), open.length > 0 && this.fetchContent(open, undefined, { isPublic: true }), others.length > 0 && this.fetchContent(others)])
   }
@@ -5920,14 +5920,25 @@ export class LogSession {
   async publishTogether({ content = [] }: { readonly content?: readonly string[] } = {}): Promise<number> {
     this.#assertOpen()
     const all = this.#together, before = all.gone
-    for (const root of content) all.along.add(root)
-    try { await this.#requested(async () => { await this.#sealing; await this.#sendTogether() }) } finally { for (const root of content) all.along.delete(root) }
+    const unique = [...new Set(content)]
+    for (const root of unique) {
+      this.#togetherAlongCounts.set(root, (this.#togetherAlongCounts.get(root) ?? 0) + 1)
+      all.along.add(root)
+    }
+    try { await this.#requested(async () => { await this.#sealing; await this.#sendTogether() }) } finally {
+      for (const root of unique) {
+        const left = (this.#togetherAlongCounts.get(root) ?? 1) - 1
+        if (left <= 0) { this.#togetherAlongCounts.delete(root); all.along.delete(root) }
+        else this.#togetherAlongCounts.set(root, left)
+      }
+    }
     all.writes = 0
     // A sync that was first took it along
     return all.gone - before
   }
 
   readonly #together: JointRequests = { last: null, gone: 0, writes: 0, along: new Set() }
+  readonly #togetherAlongCounts = new Map<string, number>()
 
   /** Send what waits together, or open the log begun here with it. */
   #sendTogether(): Promise<unknown> {
@@ -7860,20 +7871,24 @@ export class LogSession {
     if (hashes.length > 0) await this.fetchContent(hashes, undefined, { links: false, isPublic: true }).catch(() => { perfCount('session.checkpoint.parts-missing') })
   }
 
-  /** This build's standard programs: it needs none of them from anybody. That list tells only which build asks. */
+  /** This build's standard programs, interpreter, and heavy builtins: it needs none of them from anybody. That list tells only which build asks. */
   #standardHere(): string[] {
-    return this.#modulePrograms?.options.cas === undefined ? [] : [...STANDARD_BY_HASH.keys()].map(hash => hash.slice(0, HAS_DIGITS))
+    if (this.#modulePrograms?.options.cas === undefined) return []
+    const own = [...STANDARD_BY_HASH.keys(), parseCasRef(QUICKJS_INTERPRETER_REF), parseCasRef(SQLITE_BUILTIN_REF)]
+    return [...new Set(own.map(hash => hash.slice(0, HAS_DIGITS)))]
   }
 
-  /** Put those of `hashes` that are standard programs of this build into the store; gives back the others. */
+  /** Put those of `hashes` that are standard programs of this build into the store; skip this build's own interpreter and heavy builtins; gives back the others. */
   async takeStandardPrograms(hashes: readonly string[]): Promise<readonly string[]> {
     const cas = this.#modulePrograms?.options.cas
+    const ownBinaries = new Set([parseCasRef(QUICKJS_INTERPRETER_REF), parseCasRef(SQLITE_BUILTIN_REF)])
     const names = cas === undefined ? [] : hashes.flatMap(hash => STANDARD_BY_HASH.get(hash) ?? [])
-    if (names.length === 0) return hashes
-    const here = await cas!.getRawMany(names.map(name => ({ hash: parseCasRef(STANDARD_PROGRAMS[name]!.ref), partition: 'public' })))
-    const lacked = names.filter((_, i) => here[i] === null)
-    if (lacked.length > 0) await seedStandardModules(cas!, lacked)
-    return hashes.filter(hash => !STANDARD_BY_HASH.has(hash))
+    if (names.length > 0) {
+      const here = await cas!.getRawMany(names.map(name => ({ hash: parseCasRef(STANDARD_PROGRAMS[name]!.ref), partition: 'public' })))
+      const lacked = names.filter((_, i) => here[i] === null)
+      if (lacked.length > 0) await seedStandardModules(cas!, lacked)
+    }
+    return hashes.filter(hash => !STANDARD_BY_HASH.has(hash) && !ownBinaries.has(hash))
   }
 
   /** Content that came along with checkpoints, from the service or a peer: each node is stored only if it hashes to its name. */
@@ -7885,21 +7900,32 @@ export class LogSession {
     await cas.putManyVerified(nodes.map((n, i) => ({ hash: n.hash, bytes: plain[i]!, partition: 'public' as const })))
   }
 
-  /** This device's copy of a program body: inline in its registry entry, in its own CAS, or the interpreter it was built with (never fetched from the log). */
+  /** This device's copy of a program body: inline in its registry entry, in its own CAS, or the interpreter/builtin it was built with (never fetched from the log). */
   async #heldProgramBody(ref: string): Promise<Uint8Array | null> {
     const held = this.#authorityView?.programs.held(ref)
     if (held !== undefined) return held
     const cas = this.#modulePrograms?.options.cas, here = cas === undefined ? null : await readBlobDag(cas, parseCasRef(ref), 'public', { maxBytes: PROGRAM_MAX_BYTES })
-    return here ?? (ref === QUICKJS_INTERPRETER_REF ? (await import('./interpreter-in-log.js')).ownBody() : null)
+    if (here !== null) return here
+    if (ref === QUICKJS_INTERPRETER_REF) return (await import('./interpreter-in-log.js')).ownBody()
+    if (ref === SQLITE_BUILTIN_REF) return (await import('./builtin-in-log.js')).ownSqliteBody()
+    return null
   }
 
   /** The service holds the interpreter that the genesis names. Kept over a restart, so a device asks once. */
   #interpreterThere = false
   #carried = false
+  /** The service holds this build's heavy builtins (`chronolog:sqlite`). Kept over a restart, so a device asks once. */
+  #builtinsThere = false
+  #carriedBuiltins = false
 
   /** Whether this device should see to it that the log has the interpreter its genesis names (`carryInterpreter`). */
   get owesInterpreter(): boolean {
     return !this.#interpreterThere && !this.#carried && this.#genesis.interpreter === QUICKJS_INTERPRETER_REF && this.host !== null && this.#mayWriteIn()
+  }
+
+  /** Whether this device may need to carry this build's `chronolog:sqlite` builtin into the log (`carryBuiltins`). */
+  get owesBuiltins(): boolean {
+    return !this.#builtinsThere && !this.#carriedBuiltins && this.#genesis.builtins[DEFAULT_SQLITE_BUILTIN] === SQLITE_BUILTIN_REF && this.host !== null && this.#mayWriteIn()
   }
 
   /**
@@ -7916,6 +7942,42 @@ export class LogSession {
       this.#at.holds.add(parseCasRef(this.#genesis.interpreter))
       this.#interpreterThere = true
       this.#store?.putInterpreterThere(true)
+    })
+  }
+
+  /**
+   * Carry this build's `chronolog:sqlite` builtin into the log lazily once a bound program uses
+   * `chronolog:sqlite` (or when `force` is true), so non-SQL pages never download or upload SQLite,
+   * while SQL pages carry their exact SQLite wasm + shim for future/divergent builds.
+   */
+  async carryBuiltins(options?: { readonly getWasmBytes?: () => Promise<Uint8Array | null>; readonly force?: boolean }): Promise<void> {
+    if (!this.owesBuiltins || this.#savesData() || this.foregroundBusy || this.#pendingOutbox.length > 0) return
+    if (options?.force !== true) {
+      const cas = this.#modulePrograms?.options.cas
+      const bindings = this.#authorityView?.latest().registers.bindings
+      if (cas === undefined || bindings === undefined || bindings.size === 0) return
+      const { moduleBuiltins } = await import('@chronolog/materializer/builtin-need')
+      let usesSqlite = false
+      for (const b of bindings.values()) {
+        if (b.interpreterRef === BATCH_INTERPRETER_REF) continue
+        const sqliteRef = b.builtins['chronolog:sqlite']
+        if (sqliteRef !== undefined && sqliteRef !== SQLITE_BUILTIN_REF) continue
+        const need = await moduleBuiltins(cas, b.module, b.imports, ['chronolog:sqlite'])
+        if (need.builtins.has('chronolog:sqlite')) { usesSqlite = true; break }
+      }
+      if (!usesSqlite) return
+    }
+    this.#carriedBuiltins = true
+    await this.#whileOpen(async () => {
+      const host = this.host!, { carryBuiltin, ownSqliteBody } = await import('./builtin-in-log.js')
+      const getBody = async (): Promise<Uint8Array | null> => {
+        const raw = options?.getWasmBytes !== undefined ? await options.getWasmBytes() : undefined
+        return ownSqliteBody(raw)
+      }
+      if (!await carryBuiltin(SQLITE_BUILTIN_REF, getBody, this.#contentProbe(host), (cas, hashes, root) => this.#requested(() => this.#putNodes(cas, host, hashes, [root])))) return
+      this.#at.holds.add(parseCasRef(SQLITE_BUILTIN_REF))
+      this.#builtinsThere = true
+      this.#store?.putBuiltinsThere(true)
     })
   }
 
@@ -8535,7 +8597,10 @@ export class LogSession {
               { cas, fetchMissing: (hashes, isPublic) => this.fetchContent(hashes, undefined, { isPublic }).then(() => undefined) },
             )
             // What is missing may be here next time
-            if (verdict !== 'pending' && verdict !== 'sealed') this.#lawProofCache.set(cacheKey, verdict)
+            if (verdict !== 'pending' && verdict !== 'sealed') {
+              if (this.#lawProofCache.size >= 2048) takeOldest(this.#lawProofCache)
+              this.#lawProofCache.set(cacheKey, verdict)
+            }
           }
         }
       }
@@ -13727,8 +13792,8 @@ export class LogSession {
     }
   }
 
-  async #openHeldPeerLockboxes(): Promise<void> {
-    if (this.#heldPeerLockboxes.size === 0) return
+  async #openHeldPeerLockboxes(): Promise<number> {
+    if (this.#heldPeerLockboxes.size === 0) return 0
     const opened: { group: string; epoch: string }[] = []
     for (const [id, lb] of [...this.#heldPeerLockboxes]) {
       if (!this.#logNames(lb)) continue
@@ -13738,6 +13803,7 @@ export class LogSession {
       this.#heldPeerLockboxes.delete(id)
     }
     this.#emitPeerKeys(opened)
+    return opened.length
   }
 
   #emitPeerKeys(keys: readonly { readonly group: string; readonly epoch: string }[]): void {
@@ -14560,6 +14626,7 @@ export class LogSession {
       get skewMs() { return session.#at.skewMs },
       set skewMs(value) { session.#at.skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
+      openHeldPeerLockboxes: () => this.#openHeldPeerLockboxes(),
       readRequest: () => this.#readRequest(),
       boxesListed: boxes => { this.#boxesListed(boxes) },
       entrance: () => session.entrance(),
@@ -14699,6 +14766,7 @@ export class LogSession {
         this.#at.owed = Object.keys(owed.since).length > 0 || [...owed.lacked.values()].some(names => names.size > 0) ? owed : null
         // One that lacks entries may lack that too
         if (this.#at.owed !== null && this.#interpreterThere) { this.#interpreterThere = false; this.#store?.putInterpreterThere(false) }
+        if (this.#at.owed !== null && this.#builtinsThere) { this.#builtinsThere = false; this.#store?.putBuiltinsThere(false) }
       },
       owed: () => this.#at.owed,
       takeFrom: async (domain, next, entries, votes) => {
@@ -14914,6 +14982,7 @@ export class LogSession {
       states: this.#states, checkpointBases: this.#checkpointBases, get serviceCursors() { return session.#at.cursors }, get voteCursors() { return session.#at.voteCursors },
       addedToRestored: added => { this.#added = added },
       interpreterThere: there => { this.#interpreterThere = there },
+      builtinsThere: there => { this.#builtinsThere = there },
       get otherHost() { return session.#otherHost.host },
       readElsewhere: () => { this.#at.unmet = true },
       takeStoredVotes: async (domain, votes) => { if (votes.length > 0) await this.#entries.take(votesDomain(domain), votes, 'store') },

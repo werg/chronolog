@@ -6,6 +6,7 @@ import { bytesToHex, compareBytes, hexToBytes, isPrincipalId, utf8 } from '@chro
 import { decodeGenesis, encodeGenesis, genesisId, GENESIS_PARTS, GenesisError, showGenesisPart, type GenesisParts, type ShownPart } from '@chronolog/kernel'
 import { startHash, type GenesisSigners } from './authority-signers.js'
 import type { DomainLogGenesis, ForkOriginMetadata, TopicSettings } from './log-session-types.js'
+import { REGISTRY_NAME } from './program-registry.js'
 
 const HEX = /^(?:[0-9a-f]{2}){32,}$/u, REF = 'cas:sha256-'
 type Plain = null | boolean | number | string | Uint8Array | readonly Plain[] | { readonly [name: string]: Plain }
@@ -31,8 +32,26 @@ const table = (list: unknown): Record<string, unknown> => Object.fromEntries((li
 
 const refBytes = (ref: string): Uint8Array => {
   const hash = hexToBytes(ref.slice(REF.length))
-  if (!ref.startsWith(REF) || hash.length !== 32) throw new GenesisError('rights, roles and the interpreter are named by their content')
+  if (!ref.startsWith(REF) || hash.length !== 32) throw new GenesisError('rights, roles, the interpreter and builtins are named by their content')
   return hash
+}
+
+const builtinPairs = (builtins: Readonly<Record<string, string>>): Plain =>
+  Object.entries(builtins).sort(([a], [b]) => compareBytes(utf8(a), utf8(b))).map(([name, ref]) => {
+    if (!REGISTRY_NAME.test(name)) throw new GenesisError(`invalid builtin registry name: ${name}`)
+    return [name, refBytes(ref)] as const
+  })
+
+const readBuiltins = (list: unknown): Record<string, string> => {
+  if (!Array.isArray(list)) throw new GenesisError('builtins must be a list of [name, hash] pairs')
+  const out: Record<string, string> = {}
+  for (const item of list) {
+    if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || !REGISTRY_NAME.test(item[0]) || !(item[1] instanceof Uint8Array) || item[1].length !== 32) {
+      throw new GenesisError('each builtin entry must be [name, 32-byte hash]')
+    }
+    out[item[0]] = REF + bytesToHex(item[1])
+  }
+  return out
 }
 
 /** `startHash` of a genesis: asked for with every id and every copy of it, which share their records. */
@@ -55,6 +74,7 @@ function partsOf(genesis: Omit<DomainLogGenesis, 'logId'>): GenesisParts {
     rights: refBytes(genesis.rights),
     roles: refBytes(genesis.roles),
     interpreter: refBytes(genesis.interpreter),
+    builtins: builtinPairs(genesis.builtins),
     grants: genesis.grants,
     signers: { ...signers, proofs: pairs(proofs), helpers: helpers === null ? null : { ...helpers, weights: pairs(helpers.weights) } },
     start: startOf(genesis),
@@ -111,6 +131,7 @@ export function readGenesis(bytes: Uint8Array): DomainLogGenesis {
       rights: REF + at<string>('rights'),
       roles: REF + at<string>('roles'),
       interpreter: REF + at<string>('interpreter'),
+      builtins: readBuiltins(parts.get('builtins')),
       grants: at('grants'),
       signers: {
         ...fromPart(signers) as Omit<GenesisSigners, 'proofs' | 'helpers'>,

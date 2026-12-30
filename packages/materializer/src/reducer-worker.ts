@@ -29,7 +29,7 @@ export interface ReducerWorkerPort {
 
 export interface ServeReducerWorkerOptions {
   /** Build the SQLite-CAS driver from the module the session posted (null: the worker's own default). */
-  readonly loadSqliteDriver?: (module: WebAssembly.Module | null) => Promise<SqliteBuiltinDriver>
+  readonly loadSqliteDriver?: (module: WebAssembly.Module | null, extra?: { readonly builtinId?: string; readonly shim?: string }) => Promise<SqliteBuiltinDriver>
   /** Where the processes of a WASI run may compute while others do. */
   readonly processWorkers?: ProcessWorkers
   /** Byte bound of each worker CAS cache (default: the session's own, `DEFAULT_CAS_CACHE_BYTES`, and 24 MiB on a phone). */
@@ -324,6 +324,9 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     ...(quickjs === undefined ? {} : { wasmModule: quickjs }),
     ...(wire.sqlite ? { sqliteDriver: await driver() } : {}),
     ...(wire.builtins === true ? { builtins: sandboxBuiltins(sid, wire) } : {}),
+    ...(options.loadSqliteDriver === undefined ? {} : {
+      loadSqliteBuiltin: ({ wasmModule, builtinId, shim }) => options.loadSqliteDriver!(wasmModule, { builtinId, shim }),
+    }),
     ...(wire.watchdogMs === undefined ? {} : { watchdogMs: wire.watchdogMs }),
     ...(wire.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: wire.unmeteredWatchdogMs }),
   })

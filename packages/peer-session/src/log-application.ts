@@ -14,16 +14,17 @@ import { observeOperation } from './operation-observer.js'
  * and folded provisionally; `finalized()` resolves when the log service has settled it.
  */
 import type { ReducerSandbox } from '@chronolog/materializer'
-import { createWorkerReducerHost, type ReducerHost } from '@chronolog/materializer/reducer-host'
+import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import type { ProcessWorkers } from '@chronolog/materializer/process-workers'
-import { defaultReducerHost } from './reducer-host-default.js'
+import { resolveDefaultReducerHost } from './reducer-host-registry.js'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
-import { createBuiltinRuntime } from './builtin-providers.js'
+import { createBuiltinRuntime, instantiateSqliteBuiltin } from './builtin-providers.js'
 import type { LogBuiltinHints } from './log-builtin-hints.js'
 import type { TagRelay } from './log-session-tags.js'
 import type { TagMailer } from './tag-mail.js'
 import type { LogDraft, LogDrafts, LogDraftOptions, LogDraftsApi } from './log-drafts.js'
-import { LOG_CLAIMS_TOPIC, LOG_DRAFTS_TOPIC, LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
+import { DEFAULT_PRESENCE_TTL_MS, LOG_CLAIMS_TOPIC, LOG_DRAFTS_TOPIC, LOG_VOTES_TOPIC } from './log-signal-constants.js'
+import type { LogSignals, LogPresenceEntry, LogPresenceMember, LogSignal, LogSignalDiagnostics, LogSignalSendOptions, LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
@@ -43,7 +44,8 @@ import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './lo
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { ContentProgress } from './log-content-progress.js'
 import { ContentBrokenError, contentRootOf, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
-import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
+import type { CasMirrorClient } from './cas-mirror.js'
+import { normalizeVerifiedCasNode, type MirrorCasNode } from './cas-node-normalize.js'
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import type { SqlJoinCache, SqlJoinCacheStats, SqlJoinResult, SqlJoinSources } from './sql-join.js'
@@ -736,7 +738,7 @@ export interface LogEvent {
   /** The update's input (the reducer's `tx.payload`). */
   readonly payload: unknown
   /** Its outcome in this revision's fold. */
-  readonly outcome: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
+  readonly outcome: 'accepted' | 'rejected' | 'fuel_exhausted'
   readonly reason: string | null
   /** The topic whose program refused it, if that is one below `topic`. */
   readonly at?: string
@@ -765,7 +767,7 @@ export interface LogEvents {
 export type SnapshotHandle = LogReadView
 
 export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry, LogPresenceMember, LogSignalSiblings, LogSignalSiblingsFactory } from './log-signals.js'
-export { LOG_PRESENCE_TOPIC, LOG_RTC_SIGNAL_TOPIC, LOG_ALL_TOPICS, MAX_PRESENCE_STATE_BYTES } from './log-signals.js'
+export { LOG_PRESENCE_TOPIC, LOG_RTC_SIGNAL_TOPIC, LOG_ALL_TOPICS, MAX_PRESENCE_STATE_BYTES } from './log-signal-constants.js'
 
 /**
  * `app.signals`: live signals, each a frame signed by the sending device (`log-signal-frame.ts`)
@@ -1098,7 +1100,7 @@ export interface LogApplicationStatus {
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'reducerHost', 'processWorkers', 'finalityJets', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferSync', 'lockboxes', 'hosts',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferSync', 'lockboxes', 'preloadedBoot', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
@@ -1238,6 +1240,8 @@ export interface OpenLogApplicationOptions {
   readonly deferSync?: boolean
   /** The keys that came with this device's join (`LogEntered.lockboxes`), where it joined before it opened the log. */
   readonly lockboxes?: readonly GroupLockbox[]
+  /** Optional first boot answer piggybacked onto `LogEntrance.join(..., boot)` so opening skips a duplicate `/boot` RTT. */
+  readonly preloadedBoot?: BootResponse
 }
 
 const commandIdsOf = (entry: LogEntry): string[] => (entry.takes?.entry ?? entry).commands.map((_, i) => commandIdOf(entry, i))
@@ -1639,13 +1643,17 @@ export class LogApplicationSession {
   readonly #makeContent: () => Promise<ApplicationContent>
   readonly #unpublished = new Set<string>()
   readonly #openOptions: OpenLogApplicationOptions
+  readonly #ownedReducerHost: ReducerHost | null
 
   private constructor(
     session: LogSession,
     options: OpenLogApplicationOptions,
     cas: ContentAddressedStore,
     sandbox: ReducerSandbox,
+    ownedReducerHost: ReducerHost | null = null,
   ) {
+    this.#ownedReducerHost = ownedReducerHost
+    this.#pendingJoinBoot = options.preloadedBoot
     this.session = session
     session.checkEntries = options.checkpoints?.checkEntries ?? CHECK_ENTRIES
     const defaultGroup = (): string | undefined =>
@@ -1919,12 +1927,13 @@ export class LogApplicationSession {
     const builtins = options.builtins ?? createBuiltinRuntime()
     // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
     if (options.processWorkers !== undefined) cas.setOffload(options.processWorkers.casOffload())
-    const reducerHost = options.reducerHost ?? (options.processWorkers !== undefined
-      ? createWorkerReducerHost({ processWorkers: options.processWorkers })
-      : defaultReducerHost())
+    const ownedReducerHost = options.reducerHost === undefined && options.processWorkers !== undefined
+      ? (await import('@chronolog/materializer/reducer-host')).createWorkerReducerHost({ processWorkers: options.processWorkers })
+      : null
+    const reducerHost = options.reducerHost ?? ownedReducerHost ?? await resolveDefaultReducerHost()
     // The one worker pool also runs compute tasks (signature checks of a catch-up) where it has workers
     const computePool = isComputeRunner(reducerHost) && reducerHost.cap > 0 ? reducerHost : null
-    const sandbox = reducerHost.sandbox({ builtins })
+    const sandbox = reducerHost.sandbox({ builtins, loadSqliteBuiltin: instantiateSqliteBuiltin })
     let hints: LogBuiltinHints | null = null
     const prefetchReporter: { report?: (error: unknown) => void } = {}
     const idle = options.idlePrefetch
@@ -1963,7 +1972,7 @@ export class LogApplicationSession {
       ...(options.finalityJets !== undefined ? { finalityJets: options.finalityJets } : {}),
     })
     if (options.lockboxes !== undefined) await session.ingestPeerLockboxes(options.lockboxes)
-    const app = new LogApplicationSession(session, options, cas, sandbox)
+    const app = new LogApplicationSession(session, options, cas, sandbox, ownedReducerHost)
     prefetchReporter.report = error => {
       const message = error instanceof Error ? error.message : String(error)
       if (app.#closed || app.#lastPrefetchError === message) return
@@ -1992,7 +2001,7 @@ export class LogApplicationSession {
     app.session.tagRelay = app.#tagRelay
     app.session.claimPeers = {
       online: () => app.#signalEngine?.presence.active === true ? new Set(app.#signalEngine.presence.online().map(e => e.device)) : null,
-      ask: ask => { app.#signalsEngine.sendReserved(LOG_CLAIMS_TOPIC, ask, CLAIMS_ASKED_TTL_MS).catch(() => undefined) },
+      ask: ask => { void app.#loadSignals().then(s => s.sendReserved(LOG_CLAIMS_TOPIC, ask, CLAIMS_ASKED_TTL_MS)).catch(() => undefined) },
     }
     app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
     app.session.onClaimed(() => { if (!app.#closed) app.#publicationDue() })
@@ -2042,15 +2051,17 @@ export class LogApplicationSession {
   #meshed(): Promise<LogPeerMesh> {
     const options = this.#peersOptions
     if (options === null) return Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' }))
-    return this.#meshComing ??= import('./log-peer-mesh.js').then(({ LogPeerMesh: Mesh }) => this.#startMesh(Mesh, options)).catch((error: unknown) => { this.#meshComing = null; throw error })
+    return this.#meshComing ??= Promise.all([import('./log-peer-mesh.js'), this.#loadSignals()])
+      .then(([{ LogPeerMesh: Mesh }, signals]) => this.#startMesh(Mesh, options, signals))
+      .catch((error: unknown) => { this.#meshComing = null; throw error })
   }
 
-  #startMesh(Mesh: typeof LogPeerMesh, options: LogPeersOptions): LogPeerMesh {
+  #startMesh(Mesh: typeof LogPeerMesh, options: LogPeersOptions, signals: LogSignals): LogPeerMesh {
     if (this.#closed) throw Object.assign(new Error('LOG_PEERS_CLOSED'), { code: 'LOG_PEERS_CLOSED' })
     const app = this, mesh = this.#mesh = new Mesh({
       id: this.id,
       session: this.session,
-      signals: this.#signalsEngine,
+      signals,
       lifetime: this.signal,
       now: this.#openOptions.now ?? Date.now,
       isReader: device => app.canPeerLink(device),
@@ -2325,8 +2336,13 @@ export class LogApplicationSession {
 
   /** The fact id of `topic`'s last accepted write in the current state (`null`: none yet), for `LogSubmission.expects`. */
   topicLastOpId(topic: string): string | null {
-    if (!this.session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+    if (!this.session.hasTopic(topic)) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
     return this.session.topicLastOp(topic)
+  }
+
+  /** Whether `topic` is bound or present in this log's current state. */
+  hasTopic(topic: string): boolean {
+    return this.session.hasTopic(topic)
   }
 
   /** Ask a topic's program (`query(state, input, ctx)`). */
@@ -2419,17 +2435,53 @@ export class LogApplicationSession {
 
   /** The one domain of a write. A topic that isn't there needs a command in the write that introduces it, unless this device hasn't read the log's rules: the write waits for them. */
   #domainOfWrite(updates: readonly LogTopicUpdate[]): string {
-    if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
+    if (updates.length === 0) throw Object.assign(new Error('SUBMIT_EMPTY'), { code: 'SUBMIT_EMPTY' })
     const introduced = new Set(updates.filter(u => u.command === SET_REDUCER).map(u => u.topic)), topics = updates.map(u => u.topic), domain = this.session.domainOfAll(topics)
     const unknown = !this.session.readRules ? undefined : topics.find(topic => !introduced.has(topic) && !this.session.hasTopic(topic))
-    if (unknown !== undefined) throw new Error(this.session.readDomainOf(unknown) === undefined ? `UNKNOWN_TOPIC:${unknown}` : `TOPIC_IN_DOMAIN:${unknown}:${domain}`)
+    if (unknown !== undefined) {
+      const code = this.session.readDomainOf(unknown) === undefined ? 'UNKNOWN_TOPIC' : 'TOPIC_IN_DOMAIN'
+      throw Object.assign(new Error(code === 'UNKNOWN_TOPIC' ? `UNKNOWN_TOPIC:${unknown}` : `TOPIC_IN_DOMAIN:${unknown}:${domain}`), { code })
+    }
     return domain
   }
 
   async query<T = unknown>(topic: string, input: unknown): Promise<T> {
-    if (this.session.readDomainOf(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+    if (this.session.readDomainOf(topic) === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
     return (await this.session.query(topic, input)) as T
   }
+
+  /** Ask a topic's program if the topic exists and is queryable, returning `undefined` otherwise. */
+  async queryOptional<T = unknown>(topic: string, input: unknown = null): Promise<T | undefined> {
+    if (!this.session.hasTopic(topic)) return undefined
+    try {
+      return (await this.session.query(topic, input)) as T
+    } catch (error) {
+      const code = (error as { readonly code?: unknown } | null)?.code
+      const msg = error instanceof Error ? error.message : String(error)
+      if (code === 'UNKNOWN_TOPIC' || code === 'SESSION_TOPIC_NOT_QUERYABLE' || msg.startsWith('UNKNOWN_TOPIC:') || msg.startsWith('SESSION_TOPIC_NOT_QUERYABLE:')) return undefined
+      throw error
+    }
+  }
+
+  /** Branch hash and Merkle proof for `prefix` and everything below it (`LogSession.proveBranch`). */
+  proveBranch(...args: Parameters<LogSession['proveBranch']>): ReturnType<LogSession['proveBranch']> {
+    return this.session.proveBranch(...args)
+  }
+
+  /** Enrolled proof checkers and liar bound `L` (`LogSession.lawPolicy`). */
+  lawPolicy(): ReturnType<LogSession['lawPolicy']> { return this.session.lawPolicy() }
+  /** The `ShownRecord` for `(program, law)`, or null if never shown (`LogSession.shownLaw`). */
+  shownLaw(program: string, law: string): ReturnType<LogSession['shownLaw']> { return this.session.shownLaw(program, law) }
+  /** Whether `program` is currently shown to keep `law` (`LogSession.isLawShown`). */
+  isLawShown(program: string, law: string): boolean { return this.session.isLawShown(program, law) }
+  /** Set or clear enrolled law checkers and liar bound `L` (`LogSession.setLawPolicy`). */
+  setLawPolicy(...args: Parameters<LogSession['setLawPolicy']>): ReturnType<LogSession['setLawPolicy']> { return this.session.setLawPolicy(...args) }
+  /** Phase-1 anti-copying commitment by an enrolled checker (`LogSession.commitLawCheck`). */
+  commitLawCheck(...args: Parameters<LogSession['commitLawCheck']>): ReturnType<LogSession['commitLawCheck']> { return this.session.commitLawCheck(...args) }
+  /** Unified letting-in call for apps, contracts, and lemmas (`LogSession.showLaw`). */
+  showLaw(...args: Parameters<LogSession['showLaw']>): ReturnType<LogSession['showLaw']> { return this.session.showLaw(...args) }
+  /** Permanently convict `(program, law)` (`LogSession.convictLaw`). */
+  convictLaw(...args: Parameters<LogSession['convictLaw']>): ReturnType<LogSession['convictLaw']> { return this.session.convictLaw(...args) }
 
   /**
    * Called on each change of the application's state; with `topics`, only on changes that touch
@@ -2785,11 +2837,11 @@ export class LogApplicationSession {
   get #draftsPrefix(): string { return `la/${this.logId}/draft/` }
   get #draftsOpen(): Promise<LogDrafts<LogOperation>> {
     if (this.#drafts !== null) return this.#drafts
-    const drafts = import(/*! @chronolog-lazy */ './log-drafts.js').then(({ draftsOf }) => draftsOf(this, {
+    const drafts = Promise.all([import(/*! @chronolog-lazy */ './log-drafts.js'), this.#loadSignals()]).then(([{ draftsOf }, signals]) => draftsOf(this, {
       store: this.#store,
       prefix: this.#draftsPrefix,
       now: this.#openOptions.now ?? Date.now,
-      signals: this.#signalsEngine,
+      signals,
       family: this.#writeTarget === 'family',
       domainOfWrite: updates => this.#domainOfWrite(updates),
       ranAt: (request, atMs) => { this.#ranAt(request, atMs) },
@@ -6408,15 +6460,19 @@ export class LogApplicationSession {
   /** Whether it was looked once whether the device has room for the history (`LogSession.makeRoom`). */
   #roomMade = false
 
-  /** Give the log its interpreter if it lacks it (`LogSession.carryInterpreter`), and check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
+  /** Give the log its interpreter and heavy builtins if it lacks them (`LogSession.carryInterpreter`, `LogSession.carryBuiltins`), and check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
   #checkSoon(): void {
     const { checkAfterMs = CHECK_AFTER_MS } = this.#openOptions.checkpoints ?? {}
-    if (this.#checking || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0 && !this.session.owesInterpreter)) return
+    if (this.#checking || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0 && !this.session.owesInterpreter && !this.session.owesBuiltins)) return
     const check = async (): Promise<void> => {
       if (this.#closed) return
       this.#roomMade = true
       await this.session.makeRoom()
-      if (this.session.online) { await this.session.carryInterpreter(); await this.session.checkBases() }
+      if (this.session.online) {
+        await this.session.carryInterpreter()
+        await this.session.carryBuiltins({ getWasmBytes: () => this.builtins.bytes('chronolog:sqlite') })
+        await this.session.checkBases()
+      }
     }
     this.#checking = true
     this.#due.in('check', checkAfterMs, () => {
@@ -7172,51 +7228,81 @@ export class LogApplicationSession {
   // ── Live signals and presence: signed frames over links first, the service relay for the rest ──
 
   #signalEngine: LogSignals | null = null
+  #signalEngineLoading: Promise<LogSignals> | null = null
+  #signalSessionId: string | null = null
+  readonly #pendingSignalJoins = new Map<string, number>()
+  #pendingPresenceStart = false
+  #pendingPresenceState: unknown = null
+  readonly #pendingPresenceListeners = new Map<(entries: readonly LogPresenceEntry[]) => void, { stop?: () => void }>()
   #signalLoopRunning = false
   #signalWatchStop: AbortController | null = null
 
-  /** The signal and presence engine (`log-signals.ts`), made on first use. */
-  get #signalsEngine(): LogSignals {
-    if (this.#signalEngine !== null) return this.#signalEngine
+  get #signalSession(): string {
+    return this.#signalSessionId ??= bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+  }
+
+  /** Load and initialize the signal and presence engine (`log-signals.ts`) on first use. */
+  #loadSignals(): Promise<LogSignals> {
+    if (this.#signalEngine !== null) return Promise.resolve(this.#signalEngine)
+    if (this.#signalEngineLoading !== null) return this.#signalEngineLoading
     const app = this
     const now = this.#openOptions.now ?? Date.now
-    this.#signalEngine = new LogSignals({
-      logId: this.logId,
-      id: this.id,
-      signingSeed: this.identity.signingSeed,
-      lifetime: this.signal,
-      now,
-      mayUseSignals: author => app.#mayUseSignals(author),
-      keyOf: app.session.keyOf,
-      // Whoever relays signals answers, whatever else of the service is out: a new device finds the others by it
-      missesKey: id => { void app.session.wantKeys([id], true) },
-      passKey: key => { app.session.keys.pass(key) },
-      isReader: device => app.canPeerLink(device),
-      seal: (topic, text, group) => app.#sealSignal(topic, text, group),
-      open: (topic, body) => app.#openSignal(topic, body),
-      relay: (frame, to) => app.#relayFrame(frame, to),
-      wakeRelay: () => app.#startSignalLoop(),
-      claimsAsked: (by, payload) => {
-        const ask = readClaimAsk(payload)
-        if (ask !== null) app.session.claimsAsked(by, ask)
-      },
-      drafted: (by, payload, group) => { app.#draftsOpen.then(drafts => { drafts.receive(by, payload, group) }, () => undefined) },
-      affinityTopics: () => app.session.interests.joined(),
-    }, {
-      ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
-      ...(this.#openOptions.presence?.siblings !== undefined ? { siblings: this.#openOptions.presence.siblings } : {}),
+    const session = this.#signalSession
+    const loading = import(/*! @chronolog-lazy */ './log-signals.js').then(({ LogSignals: Signals }) => {
+      if (this.#signalEngine !== null) return this.#signalEngine
+      const engine = new Signals({
+        logId: this.logId,
+        id: this.id,
+        signingSeed: this.identity.signingSeed,
+        lifetime: this.signal,
+        now,
+        mayUseSignals: author => app.#mayUseSignals(author),
+        keyOf: app.session.keyOf,
+        // Whoever relays signals answers, whatever else of the service is out: a new device finds the others by it
+        missesKey: id => { void app.session.wantKeys([id], true) },
+        passKey: key => { app.session.keys.pass(key) },
+        isReader: device => app.canPeerLink(device),
+        seal: (topic, text, group) => app.#sealSignal(topic, text, group),
+        open: (topic, body) => app.#openSignal(topic, body),
+        relay: (frame, to) => app.#relayFrame(frame, to),
+        wakeRelay: () => app.#startSignalLoop(),
+        claimsAsked: (by, payload) => {
+          const ask = readClaimAsk(payload)
+          if (ask !== null) app.session.claimsAsked(by, ask)
+        },
+        drafted: (by, payload, group) => { app.#draftsOpen.then(drafts => { drafts.receive(by, payload, group) }, () => undefined) },
+        affinityTopics: () => app.session.interests.joined(),
+      }, {
+        session,
+        ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
+        ...(this.#openOptions.presence?.siblings !== undefined ? { siblings: this.#openOptions.presence.siblings } : {}),
+      })
+      this.#signalEngine = engine
+      this.session.onKeys(() => engine.authorityChanged())
+      let there = new Set<string>()
+      engine.presence.onChange(entries => {
+        this.session.claimPeersChanged()
+        const nowOnline = new Set(entries.filter(e => e.online).map(e => e.device)), came = [...nowOnline].some(device => !there.has(device))
+        there = nowOnline
+        if (came) this.#drafts?.then(drafts => { drafts.showAgain() }, () => undefined)
+      })
+      if (this.#paused) engine.setPaused(true)
+      for (const [listener, entry] of this.#pendingPresenceListeners) {
+        entry.stop = engine.presence.onChange(listener)
+      }
+      this.#pendingPresenceListeners.clear()
+      for (const [topic, count] of this.#pendingSignalJoins) {
+        for (let i = 0; i < count; i++) engine.join(topic)
+      }
+      this.#pendingSignalJoins.clear()
+      if (this.#pendingPresenceStart) {
+        this.#pendingPresenceStart = false
+        engine.presence.start()
+      }
+      return engine
     })
-    const engine = this.#signalEngine
-    this.session.onKeys(() => engine.authorityChanged())
-    let there = new Set<string>()
-    engine.presence.onChange(entries => {
-      this.session.claimPeersChanged()
-      const now = new Set(entries.filter(e => e.online).map(e => e.device)), came = [...now].some(device => !there.has(device))
-      there = now
-      if (came) this.#drafts?.then(drafts => { drafts.showAgain() }, () => undefined)
-    })
-    if (this.#paused) engine.setPaused(true)
-    return engine
+    loading.catch(() => { if (this.#signalEngineLoading === loading) this.#signalEngineLoading = null })
+    return this.#signalEngineLoading = loading
   }
 
   #relayChain: Promise<void> = Promise.resolve()
@@ -7224,7 +7310,13 @@ export class LogApplicationSession {
   /** Votes by tag over the service (tag-mail.ts), for those whom no link leads to. Only who votes with many others loads what they need. */
   readonly #tagRelay: TagRelay & { take(payload: unknown): Promise<void> } = {
     online: () => {
-      const { presence } = this.#signalsEngine
+      const engine = this.#signalEngine
+      if (engine === null) {
+        this.#pendingPresenceStart = true
+        void this.#loadSignals().catch(() => undefined)
+        return new Set()
+      }
+      const { presence } = engine
       // Whoever votes so has to be seen, and to listen
       if (!presence.active) presence.start()
       return this.#pushed ? new Set(presence.online().map(e => e.device)) : new Set()
@@ -7594,18 +7686,49 @@ export class LogApplicationSession {
     return this.#signalsApi = {
       available: true,
       get delivery() { return app.#peersOptions === null ? 'relay' : 'peers' },
-      get session() { return app.#signalsEngine.session },
-      get canSend() { return app.#signalsEngine.canSend },
-      send: (topic, payload, options = {}) => app.#signalsEngine.send(topic, payload, options),
-      subscribe: (options = {}) => app.#signalsEngine.subscribe(options),
-      join: topic => {
-        const leave = app.#signalsEngine.join(topic)
-        app.#signalsEngine.presence.start()
-        return leave
+      get session() { return app.#signalEngine?.session ?? app.#signalSession },
+      get canSend() { return app.#signalEngine?.canSend ?? app.#mayUseSignals(app.id) },
+      send: async (topic, payload, options = {}) => (await app.#loadSignals()).send(topic, payload, options),
+      subscribe: (options = {}) => {
+        const loading = app.#loadSignals()
+        void loading.catch(() => undefined)
+        return {
+          async *[Symbol.asyncIterator]() {
+            const engine = await loading
+            yield* engine.subscribe(options)
+          },
+        }
       },
-      leave: topic => { app.#signalsEngine.leave(topic) },
-      joined: () => app.#signalsEngine.joined(),
-      diagnostics: () => app.#signalsEngine.diagnostics(),
+      join: topic => {
+        let left = false
+        if (app.#signalEngine !== null) {
+          const leave = app.#signalEngine.join(topic)
+          app.#signalEngine.presence.start()
+          return leave
+        }
+        app.#pendingSignalJoins.set(topic, (app.#pendingSignalJoins.get(topic) ?? 0) + 1)
+        app.#pendingPresenceStart = true
+        void app.#loadSignals().catch(() => undefined)
+        return () => {
+          if (left) return
+          left = true
+          if (app.#signalEngine !== null) { app.#signalEngine.leave(topic); return }
+          const n = app.#pendingSignalJoins.get(topic) ?? 0
+          if (n <= 1) app.#pendingSignalJoins.delete(topic)
+          else app.#pendingSignalJoins.set(topic, n - 1)
+        }
+      },
+      leave: topic => {
+        if (app.#signalEngine !== null) { app.#signalEngine.leave(topic); return }
+        const n = app.#pendingSignalJoins.get(topic) ?? 0
+        if (n <= 1) app.#pendingSignalJoins.delete(topic)
+        else app.#pendingSignalJoins.set(topic, n - 1)
+      },
+      joined: () => app.#signalEngine !== null ? app.#signalEngine.joined() : [...app.#pendingSignalJoins.keys()].sort(),
+      diagnostics: () => app.#signalEngine?.diagnostics() ?? {
+        sent: 0, signed: 0, linkOnly: 0, ticks: 0, delivered: 0, rendezvous: 0, viaPeer: 0, viaRelay: 0, viaTab: 0, forwarded: 0, relayed: 0,
+        dropped: { invalid: 0, forged: 0, duplicate: 0, expired: 0, unauthorized: 0, unknownAuthor: 0, unknownChain: 0, undecryptable: 0, notJoined: 0, notForMe: 0, late: 0 },
+      },
     }
   }
 
@@ -7619,15 +7742,31 @@ export class LogApplicationSession {
     if (this.#presenceApi !== null) return this.#presenceApi
     const app = this
     return this.#presenceApi = {
-      set: state => app.#signalsEngine.presence.set(state),
-      get state() { return app.#signalsEngine.presence.state },
-      start: () => { app.#signalsEngine.presence.start() },
-      list: () => app.#signalsEngine.presence.entries(),
-      online: () => app.#signalsEngine.presence.online(),
-      get: device => app.#signalsEngine.presence.get(principalOf(device)),
-      members: () => app.#signalsEngine.presence.members(),
-      onChange: listener => app.#signalsEngine.presence.onChange(listener),
-      get ttlMs() { return app.#signalsEngine.presence.ttlMs },
+      set: async state => {
+        app.#pendingPresenceState = state
+        await (await app.#loadSignals()).presence.set(state)
+      },
+      get state() { return app.#signalEngine !== null ? app.#signalEngine.presence.state : app.#pendingPresenceState },
+      start: () => {
+        if (app.#signalEngine !== null) { app.#signalEngine.presence.start(); return }
+        app.#pendingPresenceStart = true
+        void app.#loadSignals().catch(() => undefined)
+      },
+      list: () => app.#signalEngine?.presence.entries() ?? [],
+      online: () => app.#signalEngine?.presence.online() ?? [],
+      get: device => app.#signalEngine?.presence.get(principalOf(device)),
+      members: () => app.#signalEngine?.presence.members() ?? [],
+      onChange: listener => {
+        if (app.#signalEngine !== null) return app.#signalEngine.presence.onChange(listener)
+        const entry: { stop?: () => void } = {}
+        app.#pendingPresenceListeners.set(listener, entry)
+        void app.#loadSignals().catch(() => undefined)
+        return () => {
+          app.#pendingPresenceListeners.delete(listener)
+          entry.stop?.()
+        }
+      },
+      get ttlMs() { return app.#signalEngine?.presence.ttlMs ?? app.#openOptions.presence?.ttlMs ?? DEFAULT_PRESENCE_TTL_MS },
     }
   }
 
@@ -7729,6 +7868,7 @@ export class LogApplicationSession {
     this.#contentClosed = true
     await (await this.#contentMaking?.catch(() => null))?.close()
     this.#sandbox.dispose()
+    await this.#ownedReducerHost?.close()
     this.#emitStatus()
   }
 }

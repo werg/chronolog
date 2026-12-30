@@ -14,12 +14,13 @@
  */
 import { utf8 } from '@chronolog/canonical'
 import { QUICKJS_INTERPRETER_REF } from '../../materializer/src/quickjs-interpreter-artifact.js'
+import { SQLITE_BUILTIN_REF } from '../../materializer/src/sqlite-builtin-artifact.js'
 import { WASM_NATIVE_CHECKER_CAS_REF } from '../../materializer/src/wasm-native-checker-artifact.js'
 import { ANCHOR_QUORUM_PROGRAM_REF, SEQUENCE_PROGRAM_REF } from './finality-programs.generated.js'
 import { programRef } from './program-bodies.js'
 import { SEQUENCE_KINDS, type SequenceKind } from './settled-sequence.js'
 
-export type RegistryKind = 'interpreter' | 'proof' | 'finality'
+export type RegistryKind = 'interpreter' | 'proof' | 'finality' | 'builtin'
 
 /** One registry entry from `from` on. */
 export interface RegistrySegment {
@@ -49,6 +50,13 @@ export const DEFAULT_INTERPRETER = 'quickjs'
 
 /** The interpreter this client was built with, by the hash of its body. Another one is fetched like any program a registry names. */
 export { QUICKJS_INTERPRETER_REF }
+
+/** The default `chronolog:sqlite` builtin entry name in a log's registry. */
+export const DEFAULT_SQLITE_BUILTIN = 'sqlite'
+/** The byte ABI of a log-carried `chronolog:sqlite` builtin module (`sqlite-cas.wasm` + `chronolog.builtin` shim section). */
+export const SQLITE_BUILTIN_PROFILE = 'sqlite-cas/v1'
+/** The `chronolog:sqlite` builtin this client was built with, by the hash of its body. Another one is fetched like any program a registry names. */
+export { SQLITE_BUILTIN_REF }
 
 /** The interpreter of batch programs (docs/BATCH_PROGRAMS.md): its name in a binding. */
 export const BATCH_INTERPRETER = 'batch'
@@ -82,7 +90,7 @@ export const SEQUENCE_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'
 )
 
 /** The names a domain uses when it lists none: every entry a log starts with, ascending. */
-export const STANDARD_USES: readonly string[] = Object.freeze([...STANDARD_REGISTRY.keys(), DEFAULT_INTERPRETER].sort())
+export const STANDARD_USES: readonly string[] = Object.freeze([...STANDARD_REGISTRY.keys(), DEFAULT_INTERPRETER, DEFAULT_SQLITE_BUILTIN].sort())
 
 /** The entry `name` has at `position`: the log's segment starting at or before it, else undefined. */
 export function registryEntryAt(registry: ReadonlyMap<string, readonly RegistrySegment[]>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {

@@ -10,7 +10,7 @@ import { commandOfUpdate, forkStateDigest, type LogBranch, type LogBranchEntry, 
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 import { SessionError } from './operation-error.js'
-import { DEFAULT_INTERPRETER, REDUCER_SANDBOX_PROFILE } from './program-registry.js'
+import { DEFAULT_INTERPRETER, DEFAULT_SQLITE_BUILTIN, REDUCER_SANDBOX_PROFILE, SQLITE_BUILTIN_PROFILE } from './program-registry.js'
 
 export interface SharedBranchParent {
   readonly app: LogApplicationSession
@@ -44,7 +44,7 @@ export async function openSharedBranch(parent: SharedBranchParent, domain: strin
         interpreter: await interpreterIn(child.session, b),
         exportName: b.exportName,
         imports: b.imports,
-        builtins: b.builtins,
+        builtins: await builtinsIn(child.session, b),
         initialState: state === undefined ? b.initialState : structuredClone(state),
         ...(b.config !== undefined ? { config: b.config } : {}),
       })
@@ -73,6 +73,26 @@ async function interpreterIn(session: LogSession, { interpreter, interpreterRef,
     if (!uses.includes(interpreter)) await must({ relation: 'settings', topic, allows: [...uses, interpreter].sort() })
   }
   return interpreter
+}
+
+/** Ensure any custom `chronolog:sqlite` builtin ref of `b` is registered in the branch's log before binding. */
+async function builtinsIn(session: LogSession, { builtins, domain }: BindRegister): Promise<Readonly<Record<string, string>>> {
+  const sqliteRef = builtins['chronolog:sqlite']
+  if (sqliteRef === undefined || !/^cas:sha256-[0-9a-f]{64}$/u.test(sqliteRef)) return builtins
+  const now = () => session.authority!.latest().registers, last = Number.MAX_SAFE_INTEGER
+  const existing = [...now().registry.entries()].find(([, segs]) => segs.at(-1)?.registry === 'builtin' && segs.at(-1)?.ref === sqliteRef)?.[0]
+  if (existing !== undefined) return { ...builtins, 'chronolog:sqlite': existing }
+  const name = DEFAULT_SQLITE_BUILTIN
+  const must = async (...says: Parameters<LogSession['submitAuthority']>[0]) => {
+    const said = await session.submitAuthority(says)
+    if (!said.ok) throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${name}:${said.code}`)
+  }
+  await must({ relation: 'registry_entry', registry: 'builtin', name, ref: sqliteRef, profile: SQLITE_BUILTIN_PROFILE })
+  for (const topic of new Set([ROOT_TOPIC, domain])) {
+    const uses = domainUsesAt(now(), topic, last) ?? []
+    if (!uses.includes(name)) await must({ relation: 'settings', topic, allows: [...uses, name].sort() })
+  }
+  return { ...builtins, 'chronolog:sqlite': name }
 }
 
 /** `LogApplicationSession.joinBranch`. */

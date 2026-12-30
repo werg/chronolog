@@ -132,6 +132,7 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     rights: genesis.rights,
     roles: genesis.roles,
     interpreter: genesis.interpreter,
+    builtins: genesis.builtins,
     grants: genesis.grants,
     signers: genesis.signers,
     trustedIssuers: genesis.trustedIssuers,

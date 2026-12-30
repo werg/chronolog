@@ -1,5 +1,5 @@
 // Heavy builtins load lazily: providers, the device runtime, their state and progress
-export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'
+export { createBuiltinRuntime, fetchWasmModule, instantiateSqliteBuiltin, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'
 export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin } from '@chronolog/materializer/builtin-runtime'
 export {
   getDefaultVerifierJetRegistry, VerifierJetRegistry, setDefaultVerifierJetRegistry,
@@ -19,6 +19,7 @@ export * from '@chronolog/kernel'
 export { perfCounters, resetPerfCounters, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 export {
   bytesToHex,
+  canonicalJson,
   hexToBytes,
   normalizeJsonValue,
   DEFAULT_RUNTIME_MANIFEST,
@@ -49,7 +50,9 @@ export { createWorkerReducerHost, WorkerReducerHost, HOST_READS, type HostRead, 
 export { defaultReducerHost, setDefaultReducerHost } from './reducer-host-default.js'
 export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
 export * from './live-view.js'
+export { openPictures, pictureView, picturesInOrder, takePictures, PICTURE_FORMAT, PICTURE_MAX_BYTES, type Picture, type PictureAnswer, type PictureGap, type PictureQuestion, type PictureSet } from './picture.js'
 export * from './view-store.js'
+export { provideQuickJsWasm } from '../../materializer/src/quickjs-source.js'
 export { VOTES_TOPICS, votesBinding } from './votes-binding.js'
 export * from './tools.js'
 export type * from './content.js'
@@ -97,6 +100,29 @@ export {
 export { installMLDSA65Module, preloadMLDSA65 } from '@chronolog/protocol'
 export { stateRootOf, type StateRef } from './domain-tree.js'
 export { installStateTree, preloadStateTree } from '@chronolog/state-tree'
+/**
+ * Install every static `WebAssembly.Module` a host that cannot compile WebAssembly at run time
+ * (such as Cloudflare Workers) needs in one call, replacing separate `installMLDSA65Module`,
+ * `installStateTree`, `installRights`, and `provideQuickJsWasm` calls.
+ */
+export function installWorkerdWasm(modules: {
+  readonly mldsa65?: WebAssembly.Module
+  readonly stateTree?: WebAssembly.Module
+  readonly rights?: WebAssembly.Module
+  readonly quickjs?: WebAssembly.Module | (() => WebAssembly.Module | Promise<WebAssembly.Module>)
+}): void {
+  if (modules.mldsa65 !== undefined) installMLDSA65ModuleForWorkerd(modules.mldsa65)
+  if (modules.stateTree !== undefined) installStateTreeForWorkerd(modules.stateTree)
+  if (modules.rights !== undefined) installRightsForWorkerd(modules.rights)
+  if (modules.quickjs !== undefined) {
+    const qjs = modules.quickjs
+    provideQuickJsWasmForWorkerd(typeof qjs === 'function' ? () => Promise.resolve(qjs()) : () => Promise.resolve(qjs))
+  }
+}
+import { installMLDSA65Module as installMLDSA65ModuleForWorkerd } from '@chronolog/protocol'
+import { installStateTree as installStateTreeForWorkerd } from '@chronolog/state-tree'
+import { installRights as installRightsForWorkerd } from '@chronolog/authority/rights'
+import { provideQuickJsWasm as provideQuickJsWasmForWorkerd } from '../../materializer/src/quickjs-source.js'
 /** The module that says who may do what (`rights.wasm`): installed the same way. */
 export { installRights, preloadRights } from '@chronolog/authority/rights'
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
@@ -259,14 +285,6 @@ export type { HeaderCheck, SequenceConflict, SequenceWait } from './sequence-run
 import type { checkSequenceHeader as checkHeader } from './sequence-runtime.js'
 /** Whether a proof certifies a batch's header, from these bytes alone (docs/SOVEREIGN_DOMAINS.md §7). */
 export const checkSequenceHeader = async (...args: Parameters<typeof checkHeader>): ReturnType<typeof checkHeader> => (await import('./sequence-runtime.js')).checkSequenceHeader(...args)
-export {
-  BACKUP_RESTORE_EQUIVOCATION_WARNING, IndexedDbStepJournal, MemoryStrictStepJournal, SeatKeyVault, StrictIndexedDbBytesStore, StrictMemoryBytesStore,
-  acquireSingleTabSeatLock, checkPersistentSeatStorage, createMemorySeatLockProvider, seatLockName,
-  type AcquireSingleTabSeatLockOptions, type IndexedDbStepJournalOpenOptions, type MemoryStrictStepJournalOpenOptions, type PersistentSeatStorageReport,
-  type ProtocolStepJournalLike, type SeatKeyVaultOpenOptions, type SeatLockProvider, type SeatStorageManagerLike, type SeatStorageWarning,
-  type SeatTabLockResult, type StrictIdbDatabaseLike, type StrictIdbFactoryLike, type StrictIdbObjectStoreLike, type StrictIdbOpenRequestLike,
-  type StrictIdbRequestLike, type StrictIdbTransactionLike,
-} from './browser-seat.js'
 // How an authority fact names a policy (the `order` of `settings`)
 export { finalityBinding } from './domain-records.js'
 // The votes of this device's key on a domain, one chain

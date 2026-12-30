@@ -1,6 +1,6 @@
 /**
  * Pinned programs for the domain fold: a topic's on-log `bind` register names a content-addressed
- * ES module (QuickJS, with `chronolog:sqlite`, `chronolog:wasm`, `chronolog:cas` builtins and the
+ * ES module (QuickJS, with `chronolog:sqlite`, `chronolog:cas`, `chronolog:crypto` builtins and the
  * standard library) and the fold runs it through the reducer sandbox. Reducers keep their
  * contract: `reduce(state, tx, ctx)` gets the command's input as `tx.payload` and answers
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
@@ -15,7 +15,7 @@ import type { BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import type { BatchBinding, BatchModules } from './batch-binding.js'
 import { isBatch, type BatchAccess } from './batch-config.js'
-import { BATCH_INTERPRETER_REF, QUICKJS_INTERPRETER_REF } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, QUICKJS_INTERPRETER_REF, SQLITE_BUILTIN_REF } from './program-registry.js'
 
 /** Default memory ceiling for one reducer call. */
 export const PROGRAM_MAX_MEMORY_BYTES = 256 * 1024 * 1024
@@ -169,7 +169,7 @@ function namedValues({ commands = [], says = [] }: Says): unknown[] {
   return [
     ...commands.map(c => c.input),
     ...says.flatMap(s => s.relation === 'bind' || s.relation === 'rebind' ? [...fields(s, 'module', 'imports', 'config', 'state'), ...fields({ value: fields(s, 'release')[0] ?? null }, 'converter')]
-      : s.relation === 'registry_entry' && fields(s, 'registry')[0] === 'interpreter' && fields(s, 'body')[0] === null ? fields(s, 'ref').filter(ref => ref !== BATCH_INTERPRETER_REF) : []),
+      : s.relation === 'registry_entry' && (fields(s, 'registry')[0] === 'interpreter' || fields(s, 'registry')[0] === 'builtin') && fields(s, 'body')[0] === null ? fields(s, 'ref').filter(ref => ref !== BATCH_INTERPRETER_REF) : []),
   ]
 }
 
@@ -220,7 +220,7 @@ function bindingStart(binding: NamedProgram, label: string, options: { readonly 
   return {
     ...(options.derives === true ? { derives: true } : {}),
     imports: binding.imports,
-    builtins: Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS,
+    builtins: Object.keys(binding.builtins).length > 0 ? { ...DEFAULT_PROGRAM_BUILTINS, ...binding.builtins } : DEFAULT_PROGRAM_BUILTINS,
     moduleSpecifier: binding.module,
     exportName: binding.exportName,
     cas: options.cas,
@@ -272,6 +272,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       ...interpreterOf(b),
       ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
       ...(b.imports !== run!.imports && JSON.stringify(b.imports) !== JSON.stringify(run!.imports) ? { imports: b.imports } : {}),
+      ...(Object.keys(b.builtins).length > 0 ? { builtins: { ...DEFAULT_PROGRAM_BUILTINS, ...b.builtins } } : {}),
     }
     nestedOf.set(hash, made)
     return made
@@ -562,6 +563,7 @@ export class ModulePrograms {
           ...interpreterOf(b),
           ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
           imports: b.imports,
+          ...(Object.keys(b.builtins).length > 0 ? { builtins: { ...DEFAULT_PROGRAM_BUILTINS, ...b.builtins } } : {}),
         }
         cache.set(hash, known)
       }
@@ -572,9 +574,11 @@ export class ModulePrograms {
 
   /** Interpreters that the CAS has whole. */
   readonly #interpretersHere = new Set<string>()
+  /** Foreign heavy builtins that the CAS has whole. */
+  readonly #builtinsHere = new Set<string>()
 
   /**
-   * Content hashes of the binding's module, import targets and interpreter absent from the CAS. `begins`: and of what a batch program begins with, for whoever fetches all of it at once.
+   * Content hashes of the binding's module, import targets, interpreter and any foreign builtins absent from the CAS. `begins`: and of what a batch program begins with, for whoever fetches all of it at once.
    * Nobody else waits for that: where a state is there already, nothing begins (`BatchBinding.first` asks for it where something does).
    */
   async missing(binding: BindRegister, begins = false): Promise<readonly string[]> {
@@ -592,6 +596,11 @@ export class ModulePrograms {
     if (interpreter !== undefined && !this.#interpretersHere.has(interpreter)) {
       if (await (await import('./interpreter-in-log.js')).interpreterIsHere(this.options.cas, interpreter)) this.#interpretersHere.add(interpreter)
       else absent.push(parseCasRef(interpreter))
+    }
+    const sqliteRef = binding.builtins['chronolog:sqlite']
+    if (sqliteRef !== undefined && sqliteRef !== SQLITE_BUILTIN_REF && /^cas:sha256-[0-9a-f]{64}$/u.test(sqliteRef) && !this.#builtinsHere.has(sqliteRef)) {
+      if (await (await import('./builtin-in-log.js')).builtinIsHere(this.options.cas, sqliteRef)) this.#builtinsHere.add(sqliteRef)
+      else absent.push(parseCasRef(sqliteRef))
     }
     return absent
   }

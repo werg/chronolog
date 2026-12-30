@@ -1,4 +1,4 @@
-import { compileWasm, instantiateWasm } from '@chronolog/canonical'
+import { bytesToHex, compileWasm, instantiateWasm } from '@chronolog/canonical'
 import createSqliteCasWasm from '../wasm/sqlite-cas.mjs'
 // The narrow subpaths, not the package index: the driver needs the fuel meter and the driver
 // contract, never the sandbox, compiler or standard programs the index loads
@@ -13,7 +13,7 @@ import type {
   SqliteQueryResult,
 } from '@chronolog/materializer/sqlite-driver'
 
-export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-48fc5b2872687de2f2b34c871ba55e3109fd122ca261b29fda380bb8f9f78493'
+export const SQLITE_CAS_BUILTIN_ID = 'cas:sha256-9fd2e546ed882cfd65962c5fdbfecb33fd6ceffea7c3ee25c8343213496e22bd'
 import type { JsonValue } from '@chronolog/protocol'
 import { MerklePageFile } from '@chronolog/records'
 
@@ -96,6 +96,10 @@ interface EmscriptenSqliteModule {
 export interface CreateSqliteCasDriverOptions {
   /** Optional static pre-compiled WebAssembly.Module (for Cloudflare Workers / strict CSP). */
   readonly wasmModule?: WebAssembly.Module
+  /** Pinned builtin identity when instantiating a carried module from the log. */
+  readonly builtinId?: string
+  /** Module source shim carried alongside a foreign builtin wasm. */
+  readonly shim?: string
 }
 
 function allocCString(mod: EmscriptenSqliteModule, text: string): number {
@@ -124,20 +128,27 @@ let defaultDriverPromise: Promise<SqliteBuiltinDriver> | null = null
  * Node path. Callers that bundle hand in `wasmModule`; an unbundled install whose wasm sits on
  * disk (Node, Deno, Bun) is read here; anywhere else the glue fetches it through `locateFile`.
  */
-async function fileWasmModule(): Promise<WebAssembly.Module | undefined> {
+/** Raw bytes of this build's bundled `sqlite-cas.wasm` when sitting on disk (Node/Deno/Bun); null otherwise. */
+export async function ownSqliteWasmBytes(): Promise<Uint8Array<ArrayBuffer> | null> {
   let url: URL
-  try { url = new URL('../wasm/sqlite-cas.wasm', import.meta.url) } catch { return undefined }
-  if (url.protocol !== 'file:') return undefined
+  try { url = new URL('../wasm/sqlite-cas.wasm', import.meta.url) } catch { return null }
+  if (url.protocol !== 'file:') return null
   const { readFile } = await import(['node:fs', 'promises'].join('/')) as { readFile: (path: URL) => Promise<Uint8Array<ArrayBuffer>> }
-  return compileWasm(await readFile(url), 'sqlite-cas', { cacheCode: true })
+  return readFile(url)
+}
+
+async function fileWasmModule(): Promise<WebAssembly.Module | undefined> {
+  const bytes = await ownSqliteWasmBytes()
+  return bytes === null ? undefined : compileWasm(bytes, 'sqlite-cas', { cacheCode: true })
 }
 
 export async function createSqliteCasDriver(options: CreateSqliteCasDriverOptions = {}): Promise<SqliteBuiltinDriver> {
-  if (options.wasmModule === undefined && defaultDriverPromise !== null) {
+  const isDefault = options.wasmModule === undefined && options.builtinId === undefined && options.shim === undefined
+  if (isDefault && defaultDriverPromise !== null) {
     return defaultDriverPromise
   }
   const init = async (): Promise<SqliteBuiltinDriver> => {
-    const manifestMod = { default: { builtinId: SQLITE_CAS_BUILTIN_ID } }
+    const builtinId = options.builtinId ?? SQLITE_CAS_BUILTIN_ID
     const wasmConfig: Record<string, unknown> = {
       locateFile: (path: string) => new URL(`../wasm/${path}`, import.meta.url).href,
     }
@@ -258,7 +269,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         return 0
       },
       topicJson(name) {
-        return activeIntrospection?.topicJson?.(name) ?? null
+        return readIntrospection(() => activeIntrospection?.topicJson?.(name) ?? null, null)
       },
       topicLastOpId(name) {
         return readIntrospection(() => activeIntrospection?.topicLastOpId?.(name) ?? null, null)
@@ -380,17 +391,15 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         else if (type === SQLITE_BLOB) {
           const len = mod._chronolog_column_bytes(stmt, i)
           const ptr = mod._chronolog_column_blob(stmt, i)
-          const bytes = mod.HEAPU8.slice(ptr, ptr + len)
-          let hex = ''
-          for (const b of bytes) hex += b.toString(16).padStart(2, '0')
-          row.push(hex)
+          row.push(bytesToHex(mod.HEAPU8.subarray(ptr, ptr + len)))
         } else row.push(null)
       }
       return row
     }
 
     return {
-      builtinId: manifestMod.default.builtinId,
+      builtinId,
+      ...(options.shim === undefined ? {} : { shim: options.shim }),
       ...(staticMod === undefined ? {} : { wasmModule: staticMod }),
       openDb(openOpts): SqliteDbHandle {
         missingCasError = null
@@ -438,7 +447,16 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         setContext()
 
         const db = mod._chronolog_open()
-        throwIfMissing()
+        if (missingCasError !== null || activeFuel?.meter.exhausted === true) {
+          if (db !== 0) mod._chronolog_close(db)
+          if (activeFile === pageFile) {
+            activeFile = null
+            activeIntrospection = undefined
+            activeFuel = null
+            activeRestore = null
+          }
+          throwIfMissing()
+        }
         if (db === 0) throw new Error('SQLITE_CAS_OPEN_FAILED')
 
         let closed = false
@@ -605,10 +623,19 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
             ensureOpen()
             if (openOpts.readOnly) throw new Error('SQLITE_READ_ONLY')
             // Closing flushes SQLite's page cache cleanly to our MerklePageFile before computing dbRoot
-            mod._chronolog_close(db)
-            closed = true
-            throwIfMissing()
-            return pageFile.commit()
+            try {
+              mod._chronolog_close(db)
+              closed = true
+              throwIfMissing()
+              return pageFile.commit()
+            } finally {
+              if (activeFile === pageFile) {
+                activeFile = null
+                activeIntrospection = undefined
+                activeFuel = null
+                activeRestore = null
+              }
+            }
           },
           close(): void {
             if (!closed) {
@@ -620,6 +647,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
               activeFile = null
               activeIntrospection = undefined
               activeFuel = null
+              activeRestore = null
             }
           },
         }
@@ -627,7 +655,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
     }
   }
 
-  if (options.wasmModule === undefined) {
+  if (isDefault) {
     defaultDriverPromise = init().catch(err => { defaultDriverPromise = null; throw err })
     return defaultDriverPromise
   }

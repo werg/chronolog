@@ -2,6 +2,9 @@
   "name": "@chronolog/materializer",
   "version": "0.19.0",
   "type": "module",
+  "sideEffects": [
+    "./src/reducer-host-local.ts"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./std-modules": "./src/std-modules.ts",
@@ -35,6 +38,7 @@
     "./fuel": "./src/fuel.ts",
     "./native-prover": "./src/native-process-prover.ts",
     "./sqlite-driver": "./src/sqlite-driver.ts",
+    "./sqlite-builtin": "./src/sqlite-builtin.ts",
     "./engine.wasm": "./wasm/engine.wasm",
     "./quickjs.wasm": "./wasm/quickjs.wasm",
     "./wasm-passes.wasm": "./assets/wasm-passes.wasm",

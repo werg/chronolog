@@ -10,7 +10,7 @@ import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import { genesisBytes, readGenesis } from './genesis-parts.js'
-import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
+import { DEFAULT_SQLITE_BUILTIN, QUICKJS_INTERPRETER_REF, SQLITE_BUILTIN_REF } from './program-registry.js'
 
 async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
   return authorTimeMs ?? (await service.info()).nowMs
@@ -35,7 +35,7 @@ async function settleAuthority(
  * entries over the peer fabric (`ingestPeerEntries`), or open it on a service (`openLog`).
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
-  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'settings', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
+  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'settings', 'builtins', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'signers',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
@@ -65,6 +65,7 @@ export function buildLogGenesis(
     rights: RIGHTS_REF,
     roles: STANDARD_ROLES_REF,
     interpreter: QUICKJS_INTERPRETER_REF,
+    builtins: options.builtins ? { ...options.builtins } : { [DEFAULT_SQLITE_BUILTIN]: SQLITE_BUILTIN_REF },
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
     signers: genesisSigners(options.creator.publicKeyHex, info.voterId, options.signers),
     settings: settingsOf(options.settings ?? {}, options.finality ?? DEFAULT_SETTLEMENT),

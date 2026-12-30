@@ -60,6 +60,8 @@ export interface BuiltinProvider<B extends ProvidedBuiltin = ProvidedBuiltin> {
   /** Expected download size in bytes, when known. */
   readonly sizeHint?: number
   load(context: BuiltinLoadContext): Promise<ProvidedDrivers[B]>
+  /** Raw wasm bytes of this build's own builtin, when accessible (used to carry the builtin into a log). */
+  bytes?(): Promise<Uint8Array | null>
 }
 
 export interface RuntimeLoadState {
@@ -281,6 +283,11 @@ export class BuiltinRuntime {
   /** Builtins invocations on `logId` used since this runtime started. */
   usedBy(logId: string): readonly ProvidedBuiltin[] {
     return [...this.#used.get(logId) ?? []]
+  }
+
+  /** Raw wasm bytes of the provider for `builtin`, when the provider can supply them without compiling. */
+  async bytes(builtin: ProvidedBuiltin): Promise<Uint8Array | null> {
+    return (await this.#providers.get(builtin)?.bytes?.()) ?? null
   }
 
   onUse(listener: (builtin: ProvidedBuiltin, logId: string | null) => void): () => void {

@@ -29,9 +29,9 @@ export function serveReducerWorkerPort(port: ReducerWorkerPort, lane?: string, a
   }
   serveReducerWorker(port, {
     ...(processWorkers === undefined ? {} : { processWorkers }),
-    async loadSqliteDriver(module) {
+    async loadSqliteDriver(module, extra) {
       const { createSqliteCasDriver } = await import(/*! @chronolog-lazy */ 'chronolog-db')
-      return createSqliteCasDriver(module === null ? {} : { wasmModule: module })
+      return createSqliteCasDriver({ ...(module === null ? {} : { wasmModule: module }), ...extra })
     },
   })
 }

@@ -63,8 +63,13 @@ import {
   withSegment,
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, REDUCER_SANDBOX_PROFILE, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
-import { type SequenceChain, isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
+import {
+  BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, DEFAULT_SQLITE_BUILTIN, REDUCER_SANDBOX_PROFILE, REGISTRY_NAME,
+  registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, SQLITE_BUILTIN_PROFILE, SQLITE_BUILTIN_REF, STANDARD_REGISTRY,
+  type RegistryKind, type RegistrySegment,
+} from './program-registry.js'
+import type { SequenceChain } from './settled-sequence.js'
+import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './sequence-policies.js'
 import { workerOf, nextMembers, personOf, type MemberRegisters  } from './authority-members.js'
 import { DEFAULT_GUEST_LIMITS, deviceSubjectOf, isSetting, kindsOf, principalOfSubject, validSeal, type SettingName } from './authority-values.js'
 import { credential, guestName, keyLimit, isWritten, readStatement, writeStatement, type Said } from './authority-relations.js'
@@ -203,6 +208,8 @@ export interface AuthorityGenesis {
   readonly roles: string
   /** The interpreter of JavaScript reducers the log starts with (a CAS ref). */
   readonly interpreter: string
+  /** Heavy builtin modules the log starts with (name -> CAS ref; defaults to `{ sqlite: SQLITE_BUILTIN_REF }`). */
+  readonly builtins?: Readonly<Record<string, string>>
   /**
    * What the page grants from its start, besides the creator's `owner` grant on the page (to its
    * account when it has one, else to its key): a signed-in page grants `@signed-in`, an open page
@@ -2787,6 +2794,9 @@ export class AuthorityRegisters {
     }
     for (const [name, entry] of STANDARD_REGISTRY) r.registry.set(name, [{ from: GENESIS_POSITION, ...entry }])
     r.registry.set(DEFAULT_INTERPRETER, [{ from: GENESIS_POSITION, registry: 'interpreter', ref: genesis.interpreter, profile: REDUCER_SANDBOX_PROFILE }])
+    for (const [name, ref] of Object.entries(genesis.builtins ?? { [DEFAULT_SQLITE_BUILTIN]: SQLITE_BUILTIN_REF })) {
+      r.registry.set(name, [{ from: GENESIS_POSITION, registry: 'builtin', ref, profile: SQLITE_BUILTIN_PROFILE }])
+    }
     // A sequence verifier only where a domain starts under it
     for (const d of domains) {
       const entry = isSequencePolicy(d.finality.policy) ? SEQUENCE_REGISTRY.get(d.finality.verifier) : undefined
@@ -3106,6 +3116,39 @@ function registryNameRefusal(regs: AuthorityRegisters, name: string, kind: Regis
  */
 export function interpreterRefusal(regs: AuthorityRegisters, name: string, domain: string, position: number): AuthorityRejected | null {
   return registryNameRefusal(regs, name, 'interpreter', position) ?? usesRefusal(domainUsesAt(regs, domain, position), name, domain)
+}
+
+/**
+ * Why a binding in `domain` cannot run under builtin entry `name` at `position`, or null: it must be
+ * a `'builtin'` entry (`REGISTRY_NAME_UNKNOWN`) the domain lists (`REGISTRY_NAME_UNLISTED`).
+ */
+export function builtinRefusal(regs: AuthorityRegisters, name: string, domain: string, position: number): AuthorityRejected | null {
+  return registryNameRefusal(regs, name, 'builtin', position) ?? usesRefusal(domainUsesAt(regs, domain, position), name, domain)
+}
+
+/**
+ * Resolve any `'builtin'` registry name in a binding's `builtins` map to its content-addressed ref
+ * at `position`, and inherit a rotated/custom default `'sqlite'` entry when `'chronolog:sqlite'` is omitted.
+ */
+function resolveBindingBuiltins(
+  regs: AuthorityRegisters,
+  raw: Readonly<Record<string, string>>,
+  domain: string,
+  position: number,
+): { readonly builtins: Readonly<Record<string, string>>; readonly refused?: undefined } | { readonly refused: AuthorityRejected } {
+  const sqlite = raw['chronolog:sqlite']
+  if (sqlite !== undefined && REGISTRY_NAME.test(sqlite)) {
+    const refused = builtinRefusal(regs, sqlite, domain, position)
+    if (refused !== null) return { refused }
+    return { builtins: { ...raw, 'chronolog:sqlite': registryAt(regs, sqlite, position)!.ref } }
+  }
+  if (sqlite === undefined) {
+    const def = registryAt(regs, DEFAULT_SQLITE_BUILTIN, position)
+    if (def !== undefined && def.registry === 'builtin' && def.ref !== SQLITE_BUILTIN_REF) {
+      return { builtins: { ...raw, 'chronolog:sqlite': def.ref } }
+    }
+  }
+  return { builtins: raw }
 }
 
 /** Why a domain whose listed names are `uses` cannot name `name` (`REGISTRY_NAME_UNLISTED`), or null. */
@@ -4276,16 +4319,18 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (elsewhere !== undefined) return reject('AUTHORITY_MALFORMED', `${a.topics[0]!} is in the domain ${domain}, and ${elsewhere} in ${domainOf(elsewhere)}`)
           const none = a.topics.find(t => isTemplate(t) && templateOf(t.replaceAll('*', '_'), domain) !== t)
           if (none !== undefined) return reject('AUTHORITY_MALFORMED', `no topic of ${domain} fits ${none}`)
-          // The interpreter as its name resolves here: its ref is part of the program hash
+          // The interpreter and any registry-named builtins resolve here: their refs are part of the program hash
           const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
           const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
-          const programHash = bindingProgramHash({ ...a, interpreterRef })
+          const resolvedBuiltins = resolveBindingBuiltins(next, a.builtins, domain, nowMs + 1)
+          const builtins = 'refused' in resolvedBuiltins ? a.builtins : resolvedBuiltins.builtins
+          const programHash = bindingProgramHash({ ...a, builtins, interpreterRef })
           // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
           if (held.length === 1 && sameNames(held[0]!.topics, a.topics) && held[0]!.programHash === programHash && sameValue(held[0]!.initialState, a.initialState) && sameLine(held[0]!, a) && sameNames(held[0]!.laws ?? [], a.laws ?? [])) break
           if (held.length > 0) return reject('AUTHORITY_BIND_EXISTS', `${held.flatMap(b => b.topics).join(', ')} is already bound; change its program with rebind`)
           const made = madeByTemplate(a.topics)
           if (made !== null) return made
-          const named = interpreterRefusal(next, interpreter, domain, nowMs + 1) ?? unknownLine(a)
+          const named = interpreterRefusal(next, interpreter, domain, nowMs + 1) ?? ('refused' in resolvedBuiltins ? resolvedBuiltins.refused : null) ?? unknownLine(a)
           if (named !== null) return named
           const unshown = unshownLaw(programHash, a.laws)
           if (unshown !== null) return unshown
@@ -4295,7 +4340,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
             module: a.module,
             exportName: a.exportName,
             imports: a.imports,
-            builtins: a.builtins,
+            builtins,
             initialState: a.initialState,
             ...(a.config === undefined || a.config === null ? {} : { config: a.config }),
             interpreter,
@@ -4319,7 +4364,9 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (held.length > 1) return reject('AUTHORITY_BIND_EXISTS', `${held.map(b => b.topics.join(', ')).join(' and ')} are bound apart from each other`)
           const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
           const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
-          const programHash = bindingProgramHash({ ...a, interpreterRef })
+          const resolvedBuiltins = resolveBindingBuiltins(next, a.builtins, bound.domain, nowMs + 1)
+          const builtins = 'refused' in resolvedBuiltins ? a.builtins : resolvedBuiltins.builtins
+          const programHash = bindingProgramHash({ ...a, builtins, interpreterRef })
           // What a topic is held to stays: a rebind can only add to it
           const laws = [...new Set([...bound.laws ?? [], ...a.laws ?? []])].sort()
           if (laws.length > MAX_BIND_LAWS) return reject('AUTHORITY_MALFORMED', `a topic has at most ${MAX_BIND_LAWS} laws`)
@@ -4332,7 +4379,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (left.length > 0) return reject('AUTHORITY_MALFORMED', `what is bound together stays together: name ${left.join(', ')} too`)
           const made = madeByTemplate(added)
           if (made !== null) return made
-          const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1) ?? unknownLine(a)
+          const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1) ?? ('refused' in resolvedBuiltins ? resolvedBuiltins.refused : null) ?? unknownLine(a)
           if (named !== null) return named
           const unshown = unshownLaw(programHash, laws)
           if (unshown !== null) return unshown
@@ -4343,7 +4390,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
             module: a.module,
             exportName: a.exportName,
             imports: a.imports,
-            builtins: a.builtins,
+            builtins,
             initialState: a.initialState === undefined ? bound.initialState : a.initialState,
             ...beganWith(bound, a),
             ...(a.config === undefined || a.config === null ? {} : { config: a.config }),

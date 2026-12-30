@@ -1,7 +1,7 @@
 import type { verifyP256Sync } from '@chronolog/crypto/standards'
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule } from 'quickjs-emscripten-core'
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, setOwn, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { effectId } from '@chronolog/kernel'
 import { isCircle, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
@@ -46,7 +46,6 @@ import {
   HOST_CALL_FUEL,
   hostBytesFuel,
 } from './fuel.js'
-import type { WasmSandbox } from './wasm-sandbox.js'
 import type { ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, UsageVector } from '@chronolog/kernel'
 import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { CommandDeadlines } from './command-deadlines.js'
@@ -58,6 +57,7 @@ import { moduleBuiltins } from './builtin-need.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { InterpreterRejectedError, isOwnInterpreter, keptInterpreter, loadInterpreter, ownEngine, QUICKJS_MEMORY, type QuickJsEngine } from './quickjs-engine.js'
+import { BuiltinRejectedError, isOwnSqliteBuiltin, keptSqliteBuiltin, loadSqliteBuiltin, SQLITE_MODULE_SHIM, type SqliteBuiltinInstantiator } from './sqlite-builtin.js'
 import { endTopCall, prepareVmSlots, retainVmImage, touchVmImage, vmImageSlot, vmMemoryShows, vmSlotsReady } from './quickjs-images.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError, isHostStackOverflow, ReducerStuckError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
@@ -144,7 +144,6 @@ function watchGrowth(qjs: QuickJSWASMModule): GrowthWatch {
 
 /** Fuel per ML-DSA-65 verification (P-256 costs twice this), on top of the per-call/byte cost. */
 export const SIGNATURE_VERIFY_FUEL = 20
-export const WASM_BUILTIN_ID = 'wasm@1'
 
 /** Demand-page faults on nodes already loaded once in the same invocation (cache thrash) before it gives up. */
 const MAX_REPEAT_FAULTS = 256
@@ -236,6 +235,8 @@ export interface QuickJsSandboxOptions {
    * invocation runs again from the start (same result, fuel and usage as with it preloaded).
    */
   readonly builtins?: BuiltinRuntime
+  /** Instantiate a foreign `chronolog:sqlite` WebAssembly module carried in a log's public CAS. */
+  readonly loadSqliteBuiltin?: SqliteBuiltinInstantiator
   /** Wall-clock budget for `local: true` invocations only (default 2000 ms). */
   readonly watchdogMs?: number
   /** LOCAL wall-clock watchdog of unmetered consensus invocations (default 30 s); see `ReducerStuckError`. */
@@ -341,7 +342,7 @@ export interface ReducerInvocationInput {
    * nested invocations never inherit it.
    */
   readonly derive?: DeriveHost | undefined
-  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean; readonly imports?: Readonly<Record<string, string>>; readonly interpreter?: string }>>
+  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean; readonly imports?: Readonly<Record<string, string>>; readonly builtins?: Readonly<Record<string, string>>; readonly interpreter?: string }>>
   readonly moduleSpecifier: string
   /**
    * The build of the interpreter that runs it (`cas:sha256-…` of its body, `quickjs-interpreter.ts`), read from the public part of
@@ -486,57 +487,11 @@ export function size(ref) { return _size(ref); }
 export function read(ref, offset, length) { return new _U8(_read(ref, _Num(offset), _Num(length))); }
 `
 
-const WASM_MODULE_SHIM = `
-const _h = globalThis.__chronologHost;
-const _wasmInvoke = _h.wasmInvoke, _wasmInvokeJson = _h.wasmInvokeJson, _parse = JSON.parse, _stringify = JSON.stringify, _Str = String;
-delete _h.wasmInvoke; delete _h.wasmInvokeJson;
-export function invoke(wasmHashOrRef, exportName, args = []) {
-  return _parse(_wasmInvoke(_Str(wasmHashOrRef), _Str(exportName), _stringify(args ?? [])));
-}
-export function invokeJson(wasmHashOrRef, exportName, input = null) {
-  return _parse(_wasmInvokeJson(_Str(wasmHashOrRef), _Str(exportName), _stringify(input === undefined ? null : input)));
-}
-`
-
-const SQLITE_MODULE_SHIM = `
-const _h = globalThis.__chronologHost;
-const _sqlOpen = _h.sqlOpen, _sqlExec = _h.sqlExec, _sqlQuery = _h.sqlQuery, _sqlValidateExpr = _h.sqlValidateExpr, _sqlCommit = _h.sqlCommit, _sqlClose = _h.sqlClose;
-const _parse = JSON.parse, _stringify = JSON.stringify, _Str = String;
-delete _h.sqlOpen; delete _h.sqlExec; delete _h.sqlQuery; delete _h.sqlValidateExpr; delete _h.sqlCommit; delete _h.sqlClose;
-export function openDb(dbRoot = null) {
-  const handleId = _sqlOpen(dbRoot);
-  return {
-    exec(sql, params = [], options = {}) {
-      return _parse(_sqlExec(handleId, _Str(sql), _stringify(params ?? []), _stringify(options ?? {})));
-    },
-    query(sql, params = []) {
-      return _parse(_sqlQuery(handleId, _Str(sql), _stringify(params ?? [])));
-    },
-    validateExpr(table, sqlOp, expr) {
-      _sqlValidateExpr(handleId, _Str(table), _Str(sqlOp), _Str(expr));
-    },
-    commit() {
-      return _sqlCommit(handleId);
-    },
-    close() {
-      _sqlClose(handleId);
-    },
-  };
-}
-`
-
 /**
  * Whether `actor` holds `capability` on the log: what `ctx.can` and SQL `chronolog_can()` answer. A
  * name that is neither a standard word (`LOG_PROGRAM_CAPABILITY_NAMES`), nor one the log declares, nor a circle's is a
  * program error, not a no.
  */
-/** The states of the topics `names` lists that are there. Only these are read. */
-function statesOf(topics: Readonly<Record<string, JsonValue>>, names: readonly string[] = []): Record<string, JsonValue> {
-  const out: Record<string, JsonValue> = {}
-  for (const name of names) if (Object.hasOwn(topics, name)) setOwn(out, name, topics[name]!)
-  return out
-}
-
 function programCan(input: ReducerInvocationInput, capability: string, actor: string): boolean {
   const { authorityGrants: grants, declaredCapabilities: declared = [] } = input
   if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability) && !declared.includes(capability) && !isCircle(capability)) {
@@ -611,7 +566,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
     : `import { ${exportName} as __target } from ${JSON.stringify(moduleSpecifier)};\nexport default __target;`
 }
 
-type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:derive'
+type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
 const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'lawShown', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
@@ -687,7 +642,6 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
   'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson'],
   'chronolog:cas': ['casPut', 'casGet'],
   'chronolog:blob': ['blobSize', 'blobRead'],
-  'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
   'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesPageSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
   'chronolog:prolly': ['prollyEmpty', 'prollyGet', 'prollyMutate', 'prollyRange', 'prollyCount', 'prollySpliceTree', 'prollyChangedKeys'],
@@ -716,6 +670,8 @@ interface StackLatch {
   corrupted: boolean
   /** An interpreter ended its run itself (`EngineWatch.broke`): the whole invocation is refused, whatever the program that asked it made of the error. */
   stopped: boolean
+  /** A log-carried builtin body was rejected deterministically: the whole invocation ends `vm:module_rejected`. */
+  rejectedBuiltin: BuiltinRejectedError | null
   /**
    * The device failed under the invocation (storage, memory growth, a host allocation): latched by
    * every host bridge and by the guarded CAS at the fault's source, shared with nested queries, and
@@ -729,7 +685,7 @@ interface StackLatch {
 }
 
 function newStackLatch(): StackLatch {
-  return { exhausted: false, corrupted: false, stopped: false, hostFault: null, undeclaredContent: undefined, stackBytes: 0 }
+  return { exhausted: false, corrupted: false, stopped: false, rejectedBuiltin: null, hostFault: null, undeclaredContent: undefined, stackBytes: 0 }
 }
 
 /** Uncatchable host-level signal that the invocation's stack is exhausted (see `QUICKJS_STACK_BYTES`). */
@@ -764,6 +720,7 @@ export class QuickJsSandbox {
   readonly #own: QuickJsEngine
   #sqliteDriver: SqliteBuiltinDriver | undefined
   readonly #builtins: BuiltinRuntime | undefined
+  readonly #loadSqliteBuiltin: SqliteBuiltinInstantiator | undefined
   readonly #watchdogMs: number
   readonly #unmeteredWatchdogMs: number
   /**
@@ -777,8 +734,6 @@ export class QuickJsSandbox {
   readonly #nestedQueryMemo = new Map<string, { readonly value: JsonValue; readonly charges: FuelRecording }>()
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
-  /** Runs the WebAssembly of programs. Few have any, so its code comes with the first call that does. */
-  #wasmSandbox: WasmSandbox | null = null
   /** The invocation tree running now: where the guarded CAS reports a host fault (`#guardCas`). */
   #faultLatch: StackLatch | null = null
   readonly #faultSink = { fault: (err: HostFaultError): void => { if (this.#faultLatch !== null) this.#faultLatch.hostFault ??= err } }
@@ -794,6 +749,7 @@ export class QuickJsSandbox {
     prepareVmSlots(this.#own).catch(() => { /* surfaced by the first invocation */ })
     this.#sqliteDriver = options.sqliteDriver
     this.#builtins = options.builtins
+    this.#loadSqliteBuiltin = options.loadSqliteBuiltin
     this.#watchdogMs = options.watchdogMs ?? 2_000
     this.#unmeteredWatchdogMs = options.unmeteredWatchdogMs ?? 30_000
     this.#vmImages = options.vmImages !== false
@@ -896,20 +852,6 @@ export class QuickJsSandbox {
     return true
   }
 
-  /** Null until a program had some to run. */
-  get wasmSandbox(): WasmSandbox | null {
-    return this.#wasmSandbox
-  }
-
-  /** Where it isn't here yet, the call waits for it and runs again, as for a module that has to be compiled. */
-  #wasm(): WasmSandbox {
-    if (this.#wasmSandbox !== null) return this.#wasmSandbox
-    throw new PendingWasmCompileError(async () => {
-      const { WasmSandbox } = await import('./wasm-sandbox.js').catch((cause: unknown) => { throw new HostFaultError('wasm: its runtime did not load', { cause }) })
-      this.#wasmSandbox ??= new WasmSandbox()
-    }, () => { throw new HostFaultError('wasm: its runtime is not loaded') })
-  }
-
   #disposed = false
 
   get disposed(): boolean { return this.#disposed }
@@ -919,7 +861,6 @@ export class QuickJsSandbox {
     this.#disposed = true
     this.#moduleCache.clear()
     this.#nestedQueryMemo.clear()
-    this.#wasmSandbox?.clearCache()
   }
 
   /**
@@ -1027,42 +968,6 @@ export class QuickJsSandbox {
         const fuel = this.#meterFor(input)
         meters.push(fuel)
         try {
-          // Check if target module is a standalone pure-WASM package (chronolog-pkg/v1 with runtime: 'wasm-pure')
-          const targetRef = tryParseCasRef(input.moduleSpecifier) !== null
-            ? input.moduleSpecifier
-            : getOwn(input.imports, input.moduleSpecifier)
-          const targetHash = targetRef !== undefined ? tryParseCasRef(targetRef) : null
-          if (targetHash !== null && input.method !== 'derive') {
-            const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'module') }
-            const inspected = this.#inspectCasModuleSync(targetHash, input.cas, readPartition, onMissing)
-            if (inspected.kind === 'package' && inspected.pkg.runtime === 'wasm-pure' && inspected.pkg.wasm !== undefined) {
-              if (input.startOnly === true) return { ok: true, value: null }
-              const wasmFileRef = getOwn(inspected.pkg.files, inspected.pkg.wasm.entry)
-              if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
-              const wasmHash = parseCasRef(wasmFileRef)
-              const wasmResult = this.#wasm().invokeReducer({
-                wasmHash,
-                method: input.method,
-                logId: input.logId ?? '',
-                state: input.state,
-                payload: input.payload,
-                ...(input.tx === undefined ? {} : { tx: input.tx }),
-                topics: statesOf(input.topics, input.named),
-                ...(input.config === undefined ? {} : { config: input.config }),
-                host: {
-                  cas: this.#guardCas(input.cas),
-                  readPartition,
-                  writePartition: input.casPartition,
-                  readOnly: input.readOnly,
-                  maxMemoryBytes: input.maxMemoryBytes,
-                  fuel,
-                  onMissingCas: (h) => { throw new MissingDependencyError(h, 'cas') },
-                },
-              })
-              if (fuel.stuck) throw new ReducerStuckError()
-              return wasmResult
-            }
-          }
           const engine = this.#keptEngine(input.interpreter) ?? await loadInterpreter(input.interpreter!, input.cas)
           if (engine instanceof InterpreterRejectedError) return withUsage(input, { ok: false, code: 'vm:module_rejected', detail: engine.message }, fuel)
           if (Object.hasOwn(input.builtins, 'chronolog:pages') && merklePagesModule === null) {
@@ -1150,6 +1055,14 @@ export class QuickJsSandbox {
     return isOwnInterpreter(interpreter) ? this.#own : keptInterpreter(interpreter!)
   }
 
+  /** The `chronolog:sqlite` driver for `ref` (own build or a loaded foreign body), its deterministic rejection, or undefined while unloaded. */
+  #sqliteDriverFor(ref: string | undefined): SqliteBuiltinDriver | BuiltinRejectedError | undefined {
+    if (ref === undefined) return undefined
+    if (this.#sqliteDriver !== undefined && this.#sqliteDriver.builtinId === ref) return this.#sqliteDriver
+    if (!isOwnSqliteBuiltin(ref) && tryParseCasRef(ref) !== null) return keptSqliteBuiltin(ref)
+    return undefined
+  }
+
   /**
    * A nested `query()` on a visible topic from an invocation at `depth` (VM `ctx.query()` /
    * `ctx.can()`); the result is a host value (shared, immutable).
@@ -1165,7 +1078,7 @@ export class QuickJsSandbox {
     }
     const nestedInput: ReducerInvocationInput = {
       imports: binding.imports ?? input.imports,
-      builtins: input.builtins,
+      builtins: binding.builtins ?? input.builtins,
       ...(input.topicBindings === undefined ? {} : { topicBindings: input.topicBindings }),
       moduleSpecifier: binding.module,
       ...(binding.interpreter === undefined ? {} : { interpreter: binding.interpreter }),
@@ -1240,6 +1153,7 @@ export class QuickJsSandbox {
       // A host fault decides the invocation whatever the program made of the error it saw
       if (stack.hostFault !== null) throw stack.hostFault
       if (stack.stopped) return { ok: false, code: 'vm:module_rejected', detail: 'interpreter_stopped' }
+      if (stack.rejectedBuiltin !== null) return { ok: false, code: 'vm:module_rejected', detail: stack.rejectedBuiltin.message }
       if (!stack.exhausted) return result
       // A nested query or host bridge exhausted the stack; the reducer may have caught the error.
       if (depth > 0) throw new StackExhaustedSignal()
@@ -1270,7 +1184,10 @@ export class QuickJsSandbox {
    */
   #invokeContext(engine: QuickJsEngine, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity?: PurityProbe): ReducerInvocationResult {
     const local = input.local === true
-    const imageKey = this.#vmImages && !vmMemoryShows() ? vmImageKey(input, depth, this.#sqliteDriver?.builtinId ?? null, stack.stackBytes) : null
+    const requestedSqlite = input.builtins['chronolog:sqlite']
+    const activeSqliteEntry = this.#sqliteDriverFor(requestedSqlite)
+    const activeSqlite = activeSqliteEntry instanceof BuiltinRejectedError ? undefined : activeSqliteEntry
+    const imageKey = this.#vmImages && !vmMemoryShows() ? vmImageKey(input, depth, activeSqlite?.builtinId ?? null, stack.stackBytes) : null
     const slot = vmImageSlot(engine, depth)
     // The first query this deep, or an instance that a call broke: it is made, and the call runs again
     if (slot === undefined) throw new HostReadPendingError('interpreter', () => prepareVmSlots(engine, depth))
@@ -1470,7 +1387,7 @@ export class QuickJsSandbox {
       // before. Wall clock only for local reads.
       const interrupt = (): boolean => {
           settleGrowth()
-          if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || stack.stopped || memoryExceeded || stack.undeclaredContent !== undefined) return true
+          if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || stack.stopped || stack.rejectedBuiltin !== null || memoryExceeded || stack.undeclaredContent !== undefined) return true
           try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
           const n = ++ticks
           if ((n <= MEMORY_CHECK_TICKS ? (n & (n - 1)) === 0 : n % MEMORY_CHECK_TICKS === 0) &&
@@ -1506,30 +1423,37 @@ export class QuickJsSandbox {
             installHost('chronolog:blob')
             return BLOB_MODULE_SHIM
           }
-          if (moduleName === 'chronolog:wasm') {
-            if (!Object.hasOwn(input.builtins, 'chronolog:wasm')) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:wasm') }
-            installHost('chronolog:wasm')
-            return WASM_MODULE_SHIM
-          }
           if (moduleName === 'chronolog:sqlite') {
             if (!Object.hasOwn(input.builtins, 'chronolog:sqlite')) {
               return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:sqlite') }
+            }
+            if (activeSqliteEntry instanceof BuiltinRejectedError) {
+              stack.rejectedBuiltin ??= activeSqliteEntry
+              return { error: activeSqliteEntry }
+            }
+            if (activeSqlite === undefined && requestedSqlite !== undefined && !isOwnSqliteBuiltin(requestedSqlite) && tryParseCasRef(requestedSqlite) !== null && this.#loadSqliteBuiltin !== undefined) {
+              const instantiate = this.#loadSqliteBuiltin
+              const pending = new HostReadPendingError('builtin:sqlite', async () => {
+                await loadSqliteBuiltin(requestedSqlite, input.cas, instantiate)
+              })
+              latchInterruption(pending)
+              return { error: pending }
             }
             // A declared capability that this host cannot provide is unavailable execution,
             // not a reproducible program failure. Latch it outside the VM so nested queries
             // and reducer catch blocks cannot turn it into a complete alternative result.
             const compatibility = checkRuntimeManifestCompatibility(
               { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:sqlite': input.builtins['chronolog:sqlite']! } },
-              { js: QUICKJS_RUNTIME_ID, builtins: this.#sqliteDriver === undefined ? {} : { 'chronolog:sqlite': this.#sqliteDriver.builtinId } },
+              { js: QUICKJS_RUNTIME_ID, builtins: activeSqlite === undefined ? {} : { 'chronolog:sqlite': activeSqlite.builtinId } },
             )
             if (!compatibility.ok) {
               const error = new UnsupportedReducerRuntimeError(compatibility.reason, compatibility.required, compatibility.supported)
               latchInterruption(error)
               return { error }
             }
-            this.#builtins?.noteUse('chronolog:sqlite', input.logId ?? null)
+            if (isOwnSqliteBuiltin(requestedSqlite)) this.#builtins?.noteUse('chronolog:sqlite', input.logId ?? null)
             installHost('chronolog:sqlite')
-            return SQLITE_MODULE_SHIM
+            return activeSqlite?.shim ?? SQLITE_MODULE_SHIM
           }
           if (moduleName === 'chronolog:pages') {
             if (!Object.hasOwn(input.builtins, 'chronolog:pages')) {
@@ -1913,55 +1837,10 @@ export class QuickJsSandbox {
             })
             return
           }
-          if (builtin === 'chronolog:wasm') {
-            if ((registeredBuiltins & 4) !== 0) return
-            registeredBuiltins |= 4
-            bindFn('wasmInvoke', (refH, exportH, argsJsonH) => {
-              const rawRef = exactString(refH)
-              const hash = tryParseCasRef(rawRef) ?? rawRef
-              if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
-              admitContent(hash)
-              const exportName = exactString(exportH)
-              const args = JSON.parse(exactString(argsJsonH)) as number[]
-              if (!Array.isArray(args) || !args.every(n => typeof n === 'number' && Number.isFinite(n))) {
-                throw new Error('WASM_ARGS_INVALID')
-              }
-              const result = this.#wasm().invokeNumeric(hash, exportName, args, {
-                cas,
-                readPartition,
-                writePartition,
-                readOnly: input.readOnly,
-                maxMemoryBytes: input.maxMemoryBytes,
-                fuel,
-                onMissingCas: (h) => tripMissing(h, 'cas'),
-              })
-              return ctx.newString(JSON.stringify(result))
-            })
-
-            bindFn('wasmInvokeJson', (refH, exportH, inputJsonH) => {
-              const rawRef = exactString(refH)
-              const hash = tryParseCasRef(rawRef) ?? rawRef
-              if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
-              admitContent(hash)
-              const exportName = exactString(exportH)
-              const parsedInput = normalizeJsonValue(JSON.parse(exactString(inputJsonH)) as unknown)
-              const result = this.#wasm().invokeJson(hash, exportName, parsedInput, {
-                cas,
-                readPartition,
-                writePartition,
-                readOnly: input.readOnly,
-                maxMemoryBytes: input.maxMemoryBytes,
-                fuel,
-                onMissingCas: (h) => tripMissing(h, 'cas'),
-              })
-              return ctx.newString(JSON.stringify(result))
-            })
-            return
-          }
           if (builtin === 'chronolog:sqlite') {
-            if ((registeredBuiltins & 8) !== 0 || this.#sqliteDriver === undefined) return
+            if ((registeredBuiltins & 8) !== 0 || activeSqlite === undefined) return
             registeredBuiltins |= 8
-            const driver = this.#sqliteDriver
+            const driver = activeSqlite
             let cachedTopicsList: readonly { readonly topic: string; readonly lastOpId: string | null; readonly stateJson: string }[] | undefined
             const introspection: SqliteIntrospectionHooks = {
               ...(input.tx?.operationId === undefined ? {} : { operationId: input.tx.operationId }),

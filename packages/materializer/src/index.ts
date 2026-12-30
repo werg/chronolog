@@ -20,17 +20,24 @@ export * from './wasm-native-prover.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'
 export * from './derivation-job.js'
-export {
-  CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, CONTINUATION_OUTPUT_FORMAT, CONTINUATION_STEP_FORMAT,
-  MAX_CONTINUATION_STEPS_PER_CALL, ContinuationChain, advanceContinuationRound, continuationDefinitionRef,
-  continuationRequest, putContinuationDefinition, putContinuationSeed, validateContinuationDefinition,
-  type ContinuationDefinition, type ContinuationFrontier, type ContinuationOutput, type ContinuationSeed,
-  type ContinuationStatus, type ContinuationStep, type ContinuationView,
-} from './continuation-chain.js'
 export * from './job-slices.js'
 export * from './quickjs-interpreter-artifact.js'
+export * from './sqlite-builtin-artifact.js'
+export {
+  BuiltinRejectedError, isOwnSqliteBuiltin, keptSqliteBuiltin, loadSqliteBuiltin, readSqliteBuiltin,
+  SQLITE_MODULE_SHIM, sqliteBuiltinBody, type SqliteBuiltinInstantiator,
+} from './sqlite-builtin.js'
 export { moduleRoots, parseModuleRoots, type ModuleRoots, type RunModule } from './module-roots.js'
-export * from './wasm-sandbox.js'
+export { FuelExhaustedError, FuelMeter, HOST_BYTES_PER_FUEL, HOST_CALL_FUEL, hostBytesFuel, type FuelRecording, UNMETERED_FUEL } from './fuel.js'
+export { WASM_INSTRUCTIONS_PER_FUEL } from '@chronolog/kernel'
+export { isHostStackOverflow, ReducerStuckError, WasmMemoryLimitError, WasmStackExhaustedError } from './sandbox-errors.js'
+export {
+  instrumentWasmModule, WasmModuleRejectedError,
+  PROCESS_MAX_CALL_DEPTH, WASM_MAX_CALL_DEPTH, WASM_LOCALS_PER_DEPTH_UNIT,
+  WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
+  WASM_OUT_OF_FRAMES_EXPORT, validateWasmModule,
+  type WasmInstrumentationOptions, type InstrumentWasmOptions, type InstrumentedWasm,
+} from './wasm-instrumentation.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 export { lowerWasmThreads } from './wasm-threads-lowering.js'
 export { offersCall } from './wasm-call-types.js'
@@ -38,7 +45,6 @@ export * from './wasm-continuation-compiler.js'
 export { WASM_REPLAY_CHECKPOINT_FORMAT } from './wasm-replay-checkpoint.js'
 export { compileDeepCalls, type DeepCallModule, type DeepCallOptions } from './wasm-deep-calls.js'
 export { assertImageable } from './wasm-image.js'
-export { WASM_OUT_OF_FRAMES_EXPORT, validateWasmModule } from './wasm-instrumentation.js'
 export * from './wasm-rules.js'
 export * from './program-builds.js'
 export * from './prebuilt-programs.js'

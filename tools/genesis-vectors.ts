@@ -13,9 +13,9 @@ const who = (n: number) => createLogIdentity({ signingSeed: fill(n), wrapSeed: f
 const ada = who(0x41), phone = who(0x42), code = who(0x43), host = who(0x44), ben = who(0x45), cleo = who(0x46)
 const json = (value: unknown) => JSON.stringify(value, (_, v: unknown) => v instanceof Uint8Array ? { hex: hex(v) } : v)
 
-/** The interpreter is that of no version, so a new one leaves the vectors as they are. */
+/** The interpreter and builtins are those of no version, so a new one leaves the vectors as they are. */
 const withSeed = (genesis: Omit<DomainLogGenesis, 'logId'>, seed: number): DomainLogGenesis => {
-  const body = { ...genesis, interpreter: casRef(hex(fill(0x51))), seed: hex(fill(seed)) }
+  const body = { ...genesis, interpreter: casRef(hex(fill(0x51))), builtins: { sqlite: casRef(hex(fill(0x52))) }, seed: hex(fill(seed)) }
   return { ...body, logId: genesisLogId(body) }
 }
 const made = (seed: number, options: Partial<CreateDomainLogOptions>) =>

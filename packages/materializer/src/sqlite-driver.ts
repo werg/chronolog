@@ -56,6 +56,8 @@ export interface SqliteIntrospectionHooks {
 
 export interface SqliteBuiltinDriver {
   readonly builtinId: string
+  /** Optional QuickJS ES module shim carried in a log-pinned builtin body (`chronolog.builtin`). */
+  readonly shim?: string
   /** The compiled SQLite-CAS module the driver runs: a reducer worker instantiates the same one (never a second download). */
   readonly wasmModule?: WebAssembly.Module
   openDb(options: {

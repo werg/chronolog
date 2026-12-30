@@ -390,7 +390,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     rulesMs: may('rulesMs', orBack(setting<number>('rulesMs'))),
   }),
   registry_entry: record({
-    registry: must('registry', one('interpreter', 'proof', 'finality')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),
+    registry: must('registry', one('interpreter', 'proof', 'finality', 'builtin')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),
     body: may('body', of((v): v is Uint8Array => v instanceof Uint8Array)),
   }),
   law_policy: record({

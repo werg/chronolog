@@ -5,6 +5,7 @@
  */
 import { assertKnownOptions, compileWasm, optionKeys } from '@chronolog/canonical'
 import { BuiltinRuntime, type BuiltinLoadContext, type BuiltinProvider, type BuiltinRuntimeOptions } from '@chronolog/materializer/builtin-runtime'
+import type { SqliteBuiltinInstantiator } from '@chronolog/materializer/sqlite-builtin'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 
 /** The `chronolog:sqlite` id this package's SQLite-CAS build supplies. */
@@ -70,7 +71,25 @@ export function sqliteProvider(source: SqliteProviderSource = {}): BuiltinProvid
       const { createSqliteCasDriver } = await import(/*! @chronolog-lazy */ 'chronolog-db')
       return createSqliteCasDriver(wasmModule === undefined ? {} : { wasmModule })
     },
+    async bytes() {
+      if ('module' in source && source.module !== undefined) return null
+      if ('load' in source && source.load !== undefined) return null
+      if ('url' in source && source.url !== undefined) {
+        const fetchImpl = 'fetch' in source && source.fetch !== undefined ? source.fetch : fetch
+        const res = await fetchImpl(source.url)
+        if (!res.ok) return null
+        return new Uint8Array(await res.arrayBuffer())
+      }
+      const { ownSqliteWasmBytes } = await import(/*! @chronolog-lazy */ 'chronolog-db')
+      return ownSqliteWasmBytes()
+    },
   }
+}
+
+/** Instantiate a foreign `chronolog:sqlite` WebAssembly module carried in a log's public CAS. */
+export const instantiateSqliteBuiltin: SqliteBuiltinInstantiator = async ({ wasmModule, builtinId, shim }) => {
+  const { createSqliteCasDriver } = await import(/*! @chronolog-lazy */ 'chronolog-db')
+  return createSqliteCasDriver({ wasmModule, builtinId, shim })
 }
 
 export interface CreateBuiltinRuntimeOptions extends Omit<BuiltinRuntimeOptions, 'providers'> {
