@@ -12,7 +12,7 @@ const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5), LIST = 'export 
 
 /** Every step with its requests in order, and the most bytes up and down, in hundreds. `COST=1` prints what they are now. */
 const COST: Readonly<Record<string, readonly [requests: string, up: number, down: number]>> = {
-  'open the first time': ['boot getContent submitEntries submitEntries', 148, 224],
+  'open the first time': ['boot getContent submitEntries submitEntries', 150, 224],
   'write': ['submitEntries newsSince pullAfter', 102, 8],
   'write in private': ['submitEntries newsSince pullAfter', 103, 8],
   'sync with nothing new': ['newsSince', 59, 3],

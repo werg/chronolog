@@ -18,6 +18,7 @@ class FakeDatabase {
   onversionchange: (() => void) | null = null
   closed = false
   constructor(readonly name: string, readonly stores: Map<string, Map<string, unknown>>) {}
+  get objectStoreNames() { return { contains: (store: string) => this.stores.has(store) } }
   createObjectStore(store: string) { this.stores.set(store, new Map<string, unknown>()) }
   close() { this.closed = true; openConnections.get(this.name)?.delete(this) }
   transaction(store: string) {
