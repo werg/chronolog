@@ -195,9 +195,16 @@ describe('where nobody answers', () => {
     // An answer is for the request that it was given to: one that says another time by now is the same, and another address is not
     expect(await run({ ...one, digest: 'f'.repeat(64) })).toEqual({ asks: second })
     expect(await run({ ...one, digest: 'f'.repeat(64), url: `${URL}/3` })).toEqual({ rejected: 'wasi:asked_otherwise' })
-    for (const parts of [[], [END], [head()], [head(), { data: '!', size: 1 }, END], [head(), { data: 'aGk=', size: 3 }, END], [{ error: 'denied' }, END]]) {
+    for (const parts of [[], [END], [head()], [head(), { data: '!', size: 1 }, END], [head(), { data: 'aGk=', size: 3 }, END], [{ error: 'denied' }, END], [head(), { ...END, data: null } as never], [{ ...head(), end: true } as never, END]]) {
       expect(await run(given(first, ...parts))).toEqual({ rejected: 'wasi:invalid_input' })
     }
+  })
+  it('a one-shot run may be given 64 MiB of answers by reference', async () => {
+    const bytes = new Uint8Array(5 * 1024 * 1024).fill(7), bodyRef = casRef(computeBlobDagHash(bytes)), digest = requestDigest({ method: 'GET', url: URL, headers: [] }, null)
+    const run = (parts: number) => oneShot(program(`${open()} ${put(m, GET)}`), undefined, async cas => { await putBlobDag(cas, bytes, 'public'); return {} },
+      { answers: [{ digest, method: 'GET', url: URL, parts: [head(), ...Array.from({ length: parts }, () => ({ data: { bodyRef }, size: bytes.length })), END] }] as unknown as JsonValue })
+    expect(await run(12)).toMatchObject({ exitCode: 0 })
+    expect(await run(13)).toEqual({ rejected: 'wasi:invalid_input' })
   })
   it('a proof is refused', async () => {
     await expect(proves(body)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:/dev/http')

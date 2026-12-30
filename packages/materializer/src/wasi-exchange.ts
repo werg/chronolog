@@ -18,7 +18,9 @@ import type { PipeBytes, ProcessSchedule } from './process-schedule.js'
 export const HTTP_DEVICE = '/dev/http'
 /** The exchanges that a job may have open. */
 export const MAX_EXCHANGES = 256
-const MAX_LINE_BYTES = 65_536, MAX_BODY_BYTES = 64 * 1024 * 1024, MAX_URL_CHARACTERS = 8192, MAX_HEADERS = 256
+const MAX_LINE_BYTES = 65_536, MAX_URL_CHARACTERS = 8192, MAX_HEADERS = 256
+/** What the body of a request may have, and what the answers that a one-shot run is given may have together. */
+export const MAX_BODY_BYTES = 64 * 1024 * 1024
 /** A body is in blobs of this size, since a page reads and stores none of over 16 MiB (`MAX_BLOB_BYTES`). */
 const BODY_PART_BYTES = 4 * 1024 * 1024
 /** Headers that take more than this in a process's record are a blob. */
@@ -86,16 +88,17 @@ export function readAnswers(value: JsonValue | undefined): readonly GivenAnswer[
   const object = (at: JsonValue | undefined): Record<string, JsonValue> | null => at !== null && typeof at === 'object' && !Array.isArray(at) ? at as Record<string, JsonValue> : null
   const isPart = (value: JsonValue, i: number, all: readonly JsonValue[]): boolean => {
     const part = object(value), last = i === all.length - 1
-    if (part === null || Object.keys(part).some(key => !['head', 'data', 'size', 'end', 'error', 'detail'].includes(key))) return false
+    const only = (...keys: string[]) => part !== null && Object.keys(part).every(key => keys.includes(key))
+    if (part === null) return false
     if (part.head !== undefined) {
       const head = object(part.head)
-      return i === 0 && !last && head !== null && Number.isSafeInteger(head.status) && isText(head.url) && Array.isArray(head.headers) &&
+      return only('head') && i === 0 && !last && head !== null && Number.isSafeInteger(head.status) && isText(head.url) && Array.isArray(head.headers) &&
         head.headers.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(isText))
     }
-    if (part.end !== undefined) return last && i > 0 && part.end === true
-    if (part.error !== undefined) return last && isText(part.error) && (part.detail === undefined || isText(part.detail))
+    if (part.end !== undefined) return only('end') && last && i > 0 && part.end === true
+    if (part.error !== undefined) return only('error', 'detail') && last && isText(part.error) && (part.detail === undefined || isText(part.detail))
     const { data, size } = part, ref = isText(data) ? null : object(data)
-    if (i === 0 || last || !Number.isSafeInteger(size) || (size as number) < 0) return false
+    if (!only('data', 'size') || i === 0 || last || !Number.isSafeInteger(size) || (size as number) < 0) return false
     if (!isText(data)) return isText(ref?.bodyRef) && /^cas:sha256-[0-9a-f]{64}$/u.test(ref.bodyRef)
     try { return base64ToBytes(data).byteLength === size } catch { return false }
   }

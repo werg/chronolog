@@ -348,7 +348,7 @@ export interface LogTrial extends LogSimulation {
   /** The caller's, or one chosen for it. */
   readonly operationId: string
   readonly authorTimeMs: number
-  /** Whether it changed nothing: submitted with `mayOnlyRead`, it would go to nobody. */
+  /** Whether it changed nothing. Then there is nothing to submit: `submit` with this operation id is a write all the same. */
   readonly onlyRead: boolean
 }
 

@@ -1,4 +1,4 @@
-import { AskedOtherwiseError, AsksOutsideError, givenAnswers, readAnswers, type ExchangeHost } from './wasi-exchange.js'
+import { AskedOtherwiseError, AsksOutsideError, givenAnswers, MAX_BODY_BYTES, readAnswers, type ExchangeHost } from './wasi-exchange.js'
 import type { WorkingSet } from './hot-pages.js'
 import { pushAll } from './push-all.js'
 import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
@@ -4395,11 +4395,16 @@ export async function wasiProcV3Stdin(cas: ContentAddressedStore, inputs: Readon
     }
   }
   if (typeof inputs.stdinRef !== 'string' || !CAS_REF_RE.test(inputs.stdinRef)) return null
-  const root = parseCasRef(inputs.stdinRef)
+  return readStored(cas, inputs.stdinRef, partition, MAX_STDIO_BYTES)
+}
+
+/** The bytes of the blob `ref`, or null for none of at most `maxBytes`. */
+async function readStored(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any', maxBytes: number): Promise<Uint8Array | null> {
+  const root = parseCasRef(ref)
   try {
     const size = await statBlobDag(cas, root, partition)
     if (size === null) throw new MissingDependencyError(root, 'cas')
-    return size.bytes > MAX_STDIO_BYTES ? null : await readBlobDag(cas, root, partition, { maxBytes: MAX_STDIO_BYTES, canonical: true })
+    return size.bytes > maxBytes ? null : await readBlobDag(cas, root, partition, { maxBytes, canonical: true })
   } catch (error) {
     if (error instanceof CasMissingNodeError) throw new MissingDependencyError(error.hash, 'cas', root)
     if (error instanceof CasContentInvalidError) return null
@@ -4531,14 +4536,13 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   if (stdin === null) return unusable
   const answers = inputs.answers === undefined ? undefined : readAnswers(inputs.answers)
   if (answers === null) return unusable
-  const stored = new Map<string, Uint8Array>()
-  for (const { parts } of answers ?? []) {
-    for (const part of parts) {
-      if (!('data' in part) || typeof part.data === 'string' || stored.has(part.data.bodyRef)) continue
-      const bytes = await wasiProcV3Stdin(cas, { stdinRef: part.data.bodyRef }, readPart)
-      if (bytes?.byteLength !== part.size) return unusable
-      stored.set(part.data.bodyRef, bytes)
-    }
+  const stored = new Map<string, Uint8Array>(), bodies = (answers ?? []).flatMap(({ parts }) => parts.flatMap(part => 'data' in part ? [part] : []))
+  if (bodies.reduce((sum, { size }) => sum + size, 0) > MAX_BODY_BYTES) return unusable
+  for (const { data, size } of bodies) {
+    if (typeof data === 'string') continue
+    const bytes = stored.get(data.bodyRef) ?? await readStored(cas, data.bodyRef, readPart, MAX_BODY_BYTES)
+    if (bytes?.byteLength !== size) return unusable
+    stored.set(data.bodyRef, bytes)
   }
   const timeMs = typeof inputs.timeMs === 'number' && Number.isSafeInteger(inputs.timeMs) ? inputs.timeMs : 0
   const intentId = typeof inputs.intentId === 'string' ? inputs.intentId : '0'.repeat(64)
