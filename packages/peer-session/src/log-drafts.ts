@@ -12,7 +12,8 @@ import type { BytesStore } from '@chronolog/records'
 import { domainLabel } from './domain-records.js'
 import type { LogApplicationSession, LogOperation } from './log-application.js'
 import { commandOfUpdate } from './log-branch.js'
-import { LOG_DRAFTS_TOPIC, type LogSignals } from './log-signals.js'
+import { LOG_DRAFTS_TOPIC } from './log-signal-constants.js'
+import type { LogSignals } from './log-signals.js'
 
 /** It is signed once nobody has changed it for this long... */
 export const DRAFT_QUIET_MS = 1_500

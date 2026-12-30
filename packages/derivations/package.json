@@ -2,6 +2,7 @@
   "name": "@chronolog/derivations",
   "version": "0.19.0",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./clean-fork": "./src/clean-fork.ts"

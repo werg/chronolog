@@ -2,7 +2,7 @@
  * Who may do what in a log, as rows and the questions about them (docs/AUTHORITY_MODEL.md §5). The rules are in the module (`rights-module.ts`); this gives it people, words and
  * places as it has them, and keeps its answers. A `Rights` never changes: a change of rights makes another one.
  */
-import { blake3Sync, hexToBytes, utf8 } from '@chronolog/canonical'
+import { blake3Sync, hexToBytes, takeOldest, utf8 } from '@chronolog/canonical'
 import { accountSubject, NOT_HELD, PAGE, RUNTIME_CAPABILITIES } from './model.js'
 import { askRights, latin, type RightsEdits, type RightsRows } from './rights-module.js'
 
@@ -34,7 +34,7 @@ export const personParty = (account: string): Party => `\x02${personId(account)}
 export function personId(account: string): string {
   let id = people.get(account)
   if (id === undefined) {
-    if (people.size >= 1 << 16) people.clear()
+    if (people.size >= 1 << 16) takeOldest(people)
     people.set(account, id = latin(blake3Sync(utf8(accountSubject(account)))))
   }
   return id
@@ -61,7 +61,11 @@ export class Pack {
   raw(s: string): this { this.#out += s; return this }
   name(s: string): this { return this.u16(s.length).raw(s) }
   text(): string { return this.#out }
-  bytes(): Uint8Array { return Uint8Array.from(this.#out, c => c.charCodeAt(0)) }
+  bytes(): Uint8Array {
+    const s = this.#out, out = new Uint8Array(s.length)
+    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i)
+    return out
+  }
 }
 class Unpack {
   readonly #view: DataView
@@ -174,7 +178,7 @@ export class Rights {
     const key = question.text()
     if (this.#known.has(key)) return this.#known.get(key) as T
     const answer = read(new Unpack(askRights(this.rows, question.bytes()).said))
-    if (this.#known.size >= 1 << 16) this.#known.clear()
+    if (this.#known.size >= 1 << 16) takeOldest(this.#known)
     this.#known.set(key, answer)
     return answer
   }
@@ -205,6 +209,13 @@ export class Rights {
   /** Who may do this there at a time, and until when: people, keys that are nobody's or work for somebody, and sets that nobody lists. */
   holders(word: number, place: string, at: number): ReadonlyMap<Party, number> {
     return this.#ask(new Pack().u8(2).u32(word).u64(at).name(place), said => { const out = new Map<Party, number>(); while (said.more) out.set(said.party(), said.i64()); return out })
+  }
+  /** Whether a change is allowed, without computing derived index writes (`kind = 3`). */
+  check(change: RightsChange): RightsRefusal | null {
+    const { said } = askRights(this.rows, packChange(change, false)), r = new Unpack(said), why = WHY[r.u8()]!
+    if (why === 'ok') return null
+    const party = r.raw(r.u8()), word = r.u32()
+    return { why, party: party === '' ? null : party, word, place: r.raw(said.length - r.at) }
   }
   /** Whether a change is allowed, and the rows that it writes. */
   change(change: RightsChange): { readonly refused: RightsRefusal } | { readonly wrote: RightsEdits } {

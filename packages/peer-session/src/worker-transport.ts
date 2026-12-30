@@ -8,7 +8,7 @@ import type {
 import { isPrincipalId } from '@chronolog/canonical'
 import type { FramedPeerConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { awaitOwnedTask } from './lifetime.js'
-import { sealStreams, type LinkLaneKeys } from './log-link.js'
+import { sealStreams, type LinkLaneKeys } from './link-records.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
 import { workerRtcLanes, type Lane } from './worker-transport-lanes.js'
 
@@ -116,7 +116,6 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
   const peerListeners = new Set<(event: { readonly type: 'connected' | 'disconnected'; readonly peer: PagePeerHandle }) => void>()
   let closing: Promise<void> | undefined, closed = false
   const post = (id: string, value: Wire) => endpoint.postMessage({ ...value, type: PROTOCOL, id, from: 'page' })
-  void connections().catch(() => undefined)
 
   const notifyPeer = (type: 'connected' | 'disconnected', peer: PagePeerHandle) => {
     for (const listener of peerListeners) {

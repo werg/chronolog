@@ -3,6 +3,7 @@
   "version": "0.19.0",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./witnesses": "./src/seats-witness.ts",

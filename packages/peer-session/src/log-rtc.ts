@@ -25,7 +25,7 @@ import type { LiveMessageConnection, PeerFrameLane, PeerLiveLane } from '@chrono
 import type { LogApplicationSession } from './log-application.js'
 import { openWorkerWebRtcConnection, type ApplicationWorkerEndpoint, type WorkerWebRtcConnection } from './worker-transport.js'
 
-import { LOG_RTC_SIGNAL_TOPIC } from './log-signals.js'
+import { LOG_RTC_SIGNAL_TOPIC } from './log-signal-constants.js'
 import { LinkError, LinkKemOffer, answerLinkKem, sealFrameLane, sealLiveLane, sealStreams, type LinkKeys, type LinkLaneKeys } from './log-link.js'
 import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
 import { PEER_LIVE_MESSAGE_LIMITS } from '@chronolog/records'

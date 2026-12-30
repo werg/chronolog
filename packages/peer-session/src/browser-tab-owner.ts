@@ -1,5 +1,5 @@
 import { SessionError } from './operation-error.js'
-import { connectLogApplication, type RemoteLogApplication } from './log-owner.js'
+import { connectLogApplication, type RemoteLogApplication } from './log-owner-client.js'
 import type { PictureSet } from './picture.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
 

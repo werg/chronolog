@@ -14,7 +14,6 @@
     "./link-stream": "./src/link-stream.ts",
     "./entrance": "./src/entrance.ts",
     "./passkey": "./src/passkey.ts",
-    "./sandbox": "./src/sandbox.ts",
     "./short-number": "./src/short-number.ts",
     "./approval": "./src/approval.ts",
     "./approval-window": "./src/approval-page.ts",

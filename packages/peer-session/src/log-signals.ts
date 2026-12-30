@@ -48,26 +48,32 @@ import {
   type DecodedLogSignalFrame, type SignalChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
 } from './log-signal-frame.js'
 
-/** The live-signal topic page-log WebRTC signalling uses (the rendezvous: always through the relay). */
-export const LOG_RTC_SIGNAL_TOPIC = 'rtc'
-/** The reserved presence topic. */
-export const LOG_PRESENCE_TOPIC = 'chronolog:presence'
-/** The topic under which the relay hands out votes by tag (tag-mail.ts). */
-export const LOG_VOTES_TOPIC = 'chronolog:votes'
-/** Its sender waits for claims of what the others ran (`claims-needed.ts`). It says nothing else, and nobody has to do anything about it. */
-export const LOG_CLAIMS_TOPIC = 'chronolog:claims'
-/** Writes that are still open (log-drafts.ts), sealed for the readers of their domain. */
-export const LOG_DRAFTS_TOPIC = 'chronolog:drafts'
-/** Topics under this prefix are the fabric's own: applications cannot send on them. */
-export const LOG_RESERVED_TOPIC_PREFIX = 'chronolog:'
-/** Joining this topic receives every topic. */
-export const LOG_ALL_TOPICS = '*'
-export const DEFAULT_SIGNAL_TTL_MS = 30_000
-export const DEFAULT_PRESENCE_TTL_MS = 30_000
-
-/** How long presence waits for a burst of link changes to settle before it republishes them. */
-export const PRESENCE_LINKS_COALESCE_MS = 2_000
-export const MAX_PRESENCE_STATE_BYTES = 1024
+import {
+  DEFAULT_PRESENCE_TTL_MS,
+  DEFAULT_SIGNAL_TTL_MS,
+  LOG_ALL_TOPICS,
+  LOG_CLAIMS_TOPIC,
+  LOG_DRAFTS_TOPIC,
+  LOG_PRESENCE_TOPIC,
+  LOG_RESERVED_TOPIC_PREFIX,
+  LOG_RTC_SIGNAL_TOPIC,
+  LOG_VOTES_TOPIC,
+  MAX_PRESENCE_STATE_BYTES,
+  PRESENCE_LINKS_COALESCE_MS,
+} from './log-signal-constants.js'
+export {
+  DEFAULT_PRESENCE_TTL_MS,
+  DEFAULT_SIGNAL_TTL_MS,
+  LOG_ALL_TOPICS,
+  LOG_CLAIMS_TOPIC,
+  LOG_DRAFTS_TOPIC,
+  LOG_PRESENCE_TOPIC,
+  LOG_RESERVED_TOPIC_PREFIX,
+  LOG_RTC_SIGNAL_TOPIC,
+  LOG_VOTES_TOPIC,
+  MAX_PRESENCE_STATE_BYTES,
+  PRESENCE_LINKS_COALESCE_MS,
+}
 const MAX_PRESENCE_TOPICS = 64
 const MAX_PRESENCE_LINKS = 64
 /** Above this many unreachable group members, a sender's relay copy is one broadcast instead of one per member. */
@@ -271,7 +277,7 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] extends object ? Mutable<T[K]
 /** The signal and presence engine behind `app.signals` and `app.presence`. */
 export class LogSignals {
   readonly #host: LogSignalsHost
-  readonly #session = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+  readonly #session: string
   readonly #self: PrincipalId
   #seq = 0
   /** The replay cache, by session (`#remember`). */
@@ -302,8 +308,9 @@ export class LogSignals {
   #paused = false
 
   /** `siblings`: the channel to this device's other sessions on this machine (default `broadcastSiblings`; null: none). */
-  constructor(host: LogSignalsHost, options: { readonly presenceTtlMs?: number; readonly siblings?: LogSignalSiblingsFactory | null } = {}) {
+  constructor(host: LogSignalsHost, options: { readonly presenceTtlMs?: number; readonly siblings?: LogSignalSiblingsFactory | null; readonly session?: string } = {}) {
     this.#host = host
+    this.#session = options.session ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
     this.#self = host.id
     this.presence = new LogPresence(this, host, options.presenceTtlMs ?? DEFAULT_PRESENCE_TTL_MS)
     const siblings = options.siblings === undefined ? broadcastSiblings : options.siblings

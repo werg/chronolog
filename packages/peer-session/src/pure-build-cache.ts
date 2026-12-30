@@ -1,5 +1,6 @@
 import { decodeCasNode, decodeDerivationNode, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
-import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
+import type { CasMirrorClient } from './cas-mirror.js'
+import { normalizeVerifiedCasNode, type MirrorCasNode } from './cas-node-normalize.js'
 
 export interface PureBuildPin {
   readonly pure: true

@@ -16,7 +16,7 @@ import { assertSettlementOptions, DEFAULT_SETTLEMENT, resolveSettlement, settlem
 import type { AnchorBinding, DomainPrivacy, DomainRecord, LogSettings, OrderingLane, TopicLimits, TopicOptions, TopicSettings, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { genesisSignersProblem, type GenesisSigners } from './authority-signers.js'
-import { isSequencePolicy, sequenceMembers, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
+import { isSequencePolicy, sequenceMembers, sequencePolicyProblem, type SequencePolicy } from './sequence-policies.js'
 
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
 export const GENESIS_POSITION = 0

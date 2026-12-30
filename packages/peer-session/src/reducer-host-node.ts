@@ -6,10 +6,10 @@ import { createProcessWorkers, type ProcessWorkers, type ProcessWorkersOptions }
 import { createWasiRunLane, type WasiRunLane } from '@chronolog/materializer'
 import { nodeReducerEndpoint } from './reducer-endpoints.js'
 
-/** The pool's size and timing (`WorkerReducerHostOptions`) pass through unchanged. */
-export interface NodeReducerHostOptions extends Pick<WorkerReducerHostOptions, 'maxWorkers' | 'nestedWorkers' | 'agingMs' | 'startupTimeoutMs' | 'idleMs' | 'spareAfterMs'> {
-  /** The reducer worker module (`@chronolog/peer-session/reducer-worker`), or with `eval`, script source starting it. */
-  readonly workerUrl: URL | string
+/** The pool's size, engine limits and timing (`WorkerReducerHostOptions`) pass through unchanged. */
+export interface NodeReducerHostOptions extends Pick<WorkerReducerHostOptions, 'engine' | 'maxWorkers' | 'nestedWorkers' | 'agingMs' | 'startupTimeoutMs' | 'idleMs' | 'spareAfterMs'> {
+  /** The reducer worker module (`@chronolog/peer-session/reducer-worker`), or with `eval`, script source starting it. Defaults to this package's reducer worker. */
+  readonly workerUrl?: URL | string
   readonly eval?: boolean
   /** Extra Node flags of the worker threads (e.g. a TypeScript loader when running from source). */
   readonly execArgv?: readonly string[]
@@ -23,19 +23,38 @@ export interface NodeReducerHostOptions extends Pick<WorkerReducerHostOptions, '
 }
 
 const NODE_REDUCER_HOST_OPTIONS = optionKeys<NodeReducerHostOptions>()([
-  'workerUrl', 'eval', 'execArgv', 'sqliteWasmModule', 'deferStart', 'maxWorkers', 'nestedWorkers', 'agingMs', 'startupTimeoutMs', 'idleMs', 'spareAfterMs',
+  'workerUrl', 'eval', 'execArgv', 'sqliteWasmModule', 'deferStart', 'engine', 'maxWorkers', 'nestedWorkers', 'agingMs', 'startupTimeoutMs', 'idleMs', 'spareAfterMs',
 ])
 
-export function createNodeReducerHostAt(options: NodeReducerHostOptions): WorkerReducerHost {
+function resolveNodeWorker(options: Pick<NodeReducerHostOptions, 'workerUrl' | 'execArgv'>): { readonly workerUrl: URL | string; readonly execArgv: readonly string[] | undefined } {
+  let workerUrl = options.workerUrl
+  if (workerUrl === undefined) {
+    if (import.meta.url.endsWith('.ts')) {
+      workerUrl = new URL('./reducer-worker.ts', import.meta.url)
+    } else {
+      try {
+        workerUrl = new URL(import.meta.resolve('@chronolog/peer-session/reducer-worker'))
+      } catch {
+        workerUrl = new URL(import.meta.url.endsWith('.mjs') ? './reducer-worker.mjs' : './reducer-worker.js', import.meta.url)
+      }
+    }
+  }
+  const execArgv = options.execArgv ?? (options.workerUrl === undefined && import.meta.url.endsWith('.ts') ? process.execArgv : undefined)
+  return { workerUrl, execArgv }
+}
+
+export function createNodeReducerHostAt(options: NodeReducerHostOptions = {}): WorkerReducerHost {
   assertKnownOptions(options, NODE_REDUCER_HOST_OPTIONS, 'createNodeReducerHostAt')
+  const { workerUrl, execArgv } = resolveNodeWorker(options)
   return createWorkerReducerHost({
-    spawn: (index: number) => nodeReducerEndpoint(new Worker(options.workerUrl, {
+    spawn: (index: number) => nodeReducerEndpoint(new Worker(workerUrl, {
       name: `chronolog-reducer:${index}`,
       ...(options.eval === true ? { eval: true } : {}),
-      ...(options.execArgv === undefined ? {} : { execArgv: [...options.execArgv] }),
+      ...(execArgv === undefined ? {} : { execArgv: [...execArgv] }),
     })),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
+    ...(options.engine === undefined ? {} : { engine: options.engine }),
     ...(options.maxWorkers === undefined ? {} : { maxWorkers: options.maxWorkers }),
     ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
     ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
@@ -45,16 +64,20 @@ export function createNodeReducerHostAt(options: NodeReducerHostOptions): Worker
   })
 }
 
+/** Convenience alias for `createNodeReducerHostAt` when using this package's built-in reducer worker. */
+export const createNodeReducerHost = createNodeReducerHostAt
+
 /**
  * A run lane on `worker_threads` (`modules.derive.runLane`): each abortable one-shot run gets a
  * fresh worker of the reducer worker module, terminated when the run ends or is aborted.
  */
-export function createNodeWasiRunLane(options: Pick<NodeReducerHostOptions, 'workerUrl' | 'eval' | 'execArgv'>): WasiRunLane {
-  return createWasiRunLane(() => nodeReducerEndpoint(new Worker(options.workerUrl, {
+export function createNodeWasiRunLane(options: Pick<NodeReducerHostOptions, 'workerUrl' | 'eval' | 'execArgv'> = {}): WasiRunLane {
+  const { workerUrl, execArgv } = resolveNodeWorker(options)
+  return createWasiRunLane(() => nodeReducerEndpoint(new Worker(workerUrl, {
     name: 'chronolog-reducer:run',
     workerData: { lane: 'run' },
     ...(options.eval === true ? { eval: true } : {}),
-    ...(options.execArgv === undefined ? {} : { execArgv: [...options.execArgv] }),
+    ...(execArgv === undefined ? {} : { execArgv: [...execArgv] }),
   })))
 }
 
@@ -63,20 +86,9 @@ export function createNodeWasiRunLane(options: Pick<NodeReducerHostOptions, 'wor
  * compression, and module emission (`FASTER_STARTS.md` Part C).
  */
 export function createNodeProcessWorkers(
-  options: Partial<Pick<NodeReducerHostOptions, 'workerUrl' | 'eval' | 'execArgv'>> & ProcessWorkersOptions = {},
+  options: Pick<NodeReducerHostOptions, 'workerUrl' | 'eval' | 'execArgv'> & ProcessWorkersOptions = {},
 ): ProcessWorkers {
-  let defaultUrl: URL
-  if (import.meta.url.endsWith('.ts')) {
-    defaultUrl = new URL('./reducer-worker.ts', import.meta.url)
-  } else {
-    try {
-      defaultUrl = new URL(import.meta.resolve('@chronolog/peer-session/reducer-worker'))
-    } catch {
-      defaultUrl = new URL(import.meta.url.endsWith('.mjs') ? './reducer-worker.mjs' : './reducer-worker.js', import.meta.url)
-    }
-  }
-  const workerUrl = options.workerUrl ?? defaultUrl
-  const execArgv = options.execArgv ?? (options.workerUrl === undefined && import.meta.url.endsWith('.ts') ? process.execArgv : undefined)
+  const { workerUrl, execArgv } = resolveNodeWorker(options)
   return createProcessWorkers(() => nodeReducerEndpoint(new Worker(workerUrl, {
     name: 'chronolog-reducer:process',
     workerData: { lane: 'process' },

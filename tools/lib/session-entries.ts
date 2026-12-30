@@ -49,25 +49,39 @@ export function portableEntries(root: string): Record<string, string> {
 }
 
 /**
- * Defer the embedded `tree.wasm` base64 payload (~189 KB raw / ~105 KB br) out of the static
- * startup closure of portable `@chronolog/peer-session` bundles: callers that stream
- * `state-tree.wasm` and call `installStateTree(module)` never download or parse the base64 chunk,
- * while callers that rely on `await preloadStateTree()` load it transparently on demand.
+ * Defer embedded base64 WASM payloads (`tree.wasm` ~189 KB, `rights.wasm` ~105 KB) out of the
+ * static startup closure of portable `@chronolog/peer-session` bundles: callers that stream the
+ * `.wasm` assets and call `installStateTree(module)` / `installRights(module)` never download or
+ * parse the base64 chunks, while callers that rely on `await preloadStateTree()` /
+ * `await preloadRights()` load them transparently on demand.
  */
-const lazyStateTreeWasm = (root: string): Plugin => ({
-  name: 'lazy-state-tree-wasm',
+const lazyEmbeddedWasm = (root: string): Plugin => ({
+  name: 'lazy-embedded-wasm',
   setup(b) {
     const stateTreeIndex = join(root, 'packages/state-tree/src/index.ts')
     const treeWasmPath = join(root, 'packages/state-tree/src/tree-wasm.ts')
-    b.onResolve({ filter: /^\.\/tree-wasm\.js$/ }, args => {
-      if (args.importer === stateTreeIndex) {
-        return { path: 'lazy-tree-wasm', namespace: 'chronolog-lazy-state-tree' }
+    const rightsDir = join(root, 'packages/authority/src')
+    const rightsWasmPath = join(rightsDir, 'rights-wasm.ts')
+    const rightsRefMatch = readFileSync(rightsWasmPath, 'utf8').match(/export const RIGHTS_REF = '([^']+)'/u)
+    if (rightsRefMatch === null) throw new Error('Missing RIGHTS_REF in packages/authority/src/rights-wasm.ts')
+    const rightsRef = rightsRefMatch[1]!
+    b.onResolve({ filter: /^\.\/(?:tree|rights)-wasm\.js$/ }, args => {
+      if (args.path === './tree-wasm.js' && args.importer === stateTreeIndex) {
+        return { path: 'lazy-tree-wasm', namespace: 'chronolog-lazy-wasm' }
+      }
+      if (args.path === './rights-wasm.js' && (args.importer === join(rightsDir, 'rights-module.ts') || args.importer === join(rightsDir, 'rights.ts'))) {
+        return { path: 'lazy-rights-wasm', namespace: 'chronolog-lazy-wasm' }
       }
       return undefined
     })
-    b.onLoad({ filter: /^lazy-tree-wasm$/, namespace: 'chronolog-lazy-state-tree' }, () => ({
+    b.onLoad({ filter: /^lazy-tree-wasm$/, namespace: 'chronolog-lazy-wasm' }, () => ({
       contents: `export const TREE_WASM = { async: () => import(${JSON.stringify(treeWasmPath)}).then(m => m.TREE_WASM) };`,
       resolveDir: join(root, 'packages/state-tree/src'),
+      loader: 'js',
+    }))
+    b.onLoad({ filter: /^lazy-rights-wasm$/, namespace: 'chronolog-lazy-wasm' }, () => ({
+      contents: `export const RIGHTS_REF = ${JSON.stringify(rightsRef)};\nexport const RIGHTS_WASM = { async: () => import(${JSON.stringify(rightsWasmPath)}).then(m => m.RIGHTS_WASM) };`,
+      resolveDir: rightsDir,
       loader: 'js',
     }))
   },
@@ -83,7 +97,7 @@ export async function bundlePortableEntries(
   outdir: string,
 ): Promise<{ readonly bundled: PortableBundleResult; readonly browserBundled: PortableBundleResult }> {
   const entries = Object.entries(portableEntries(root))
-  const lazyWasm = lazyStateTreeWasm(root)
+  const lazyWasm = lazyEmbeddedWasm(root)
   const bundle = (browserThread: boolean): Promise<PortableBundleResult> => build({
     entryPoints: Object.fromEntries(entries.filter(([name]) => browserThreadNames.has(name) === browserThread)),
     outdir,
@@ -133,15 +147,27 @@ const later = [
     inputs: /^packages\/sqlite-cas\//u,
   },
   {
-    // Browser/Worker client (`log-client`) never loads server hosting (`LogService`, HTTP handler,
-    // host copies, R2 object store), main-thread UI views (`live-view`, `view-store`, `tools`),
-    // or the embedded base64 `tree-wasm.ts` binary.
+    // Browser/Worker client (`log-client`, `worker`) never loads server hosting (`LogService`, HTTP
+    // handler, host copies, R2 object store), main-thread UI views (`live-view`, `view-store`,
+    // `tools`), or the embedded base64 `tree-wasm.ts` / `rights-wasm.ts` binaries.
+    entries: ['log-client', 'worker'],
+    inputs: /^(?:packages\/peer-session\/src\/(?:log-service-runtime|log-service-handler|log-host-copies|object-bytes-store|live-view|view-store|application-binding|tools)\.ts|packages\/state-tree\/src\/tree-wasm\.ts|packages\/authority\/src\/rights-wasm\.ts)$/u,
+  },
+  {
+    // `log-client` and `worker` stay free of live signals (`log-signals.ts`, `log-signal-frame.ts`),
+    // which load lazily on first `signals`, `presence`, `peers` or `drafts` use.
+    entries: ['log-client', 'worker'],
+    inputs: /^packages\/peer-session\/src\/(?:log-signals|log-signal-frame)\.ts$/u,
+  },
+  {
+    // `log-client` also stays free of the nested reducer worker host (`reducer-host.ts`), which
+    // loads lazily on first reducer call or post-open worker startup.
     entries: ['log-client'],
-    inputs: /^(?:packages\/peer-session\/src\/(?:log-service-runtime|log-service-handler|log-host-copies|object-bytes-store|live-view|view-store|application-binding|tools)\.ts|packages\/state-tree\/src\/tree-wasm\.ts)$/u,
+    inputs: /^packages\/materializer\/src\/reducer-host\.ts$/u,
   },
   {
     // What runs processes, and the standard programs' texts
-    entries: ['index', 'worker', 'log-service', 'effects', 'sandbox'],
+    entries: ['index', 'worker', 'log-service', 'effects'],
     inputs: /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u,
   },
   {

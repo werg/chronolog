@@ -1,4 +1,4 @@
-import { PEER_LIVE_MESSAGE_LIMITS, PEER_MESSAGE_LIMITS } from '@chronolog/records'
+import { PEER_LIVE_MESSAGE_LIMITS, PEER_MESSAGE_LIMITS } from '@chronolog/records/peer-limits'
 import { awaitOwnedTask } from './lifetime.js'
 
 export type Lane = 'reliable' | 'live' | 'data'

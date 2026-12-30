@@ -1,9 +1,12 @@
-import type { ReducerHost, WorkerReducerHost } from '@chronolog/materializer/reducer-host'
-import { createBrowserReducerHost, isReducerWorkerScope } from './reducer-host-browser.js'
-import { setDefaultReducerHost } from './reducer-host-default.js'
+import type { ReducerHost, ReducerSandbox, WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import type { QuickJsSandboxOptions } from '@chronolog/materializer/quickjs-sandbox'
+import { isReducerWorkerScope } from './reducer-worker-scope.js'
+import { setDefaultReducerHost } from './reducer-host-registry.js'
 import type { ReducerWorkerScope } from './reducer-worker-serve.js'
 import type { LogApplicationSession, LogChange } from './log-application.js'
-import { serveLogApplication, type LogOwnerAccess, type LogOwnerExtensions } from './log-owner.js'
+import type { LogOwnerAccess, LogOwnerExtensions } from './log-owner-protocol.js'
+import { serveLogApplication } from './log-owner-server.js'
+import type { PictureSet } from './picture.js'
 import { TAB_OWNER_PROTOCOL } from './browser-tab-owner.js'
 import { otherBuild } from './port-protocol.js'
 
@@ -33,19 +36,75 @@ export interface TabWorkerScope {
 /**
  * Context passed to `openSession`: owner basics plus whatever `services` contributed.
  * `reducerHost` is the owner's reducer worker pool (absent where nested Workers cannot start); page
- * logs opened without a `sandbox` or `reducerHost` use it by default (`defaultReducerHost`).
+ * logs opened without a `reducerHost` use it by default (`defaultReducerHost`). Pass `onPictures`
+ * straight to `LogApplicationSession.open({ onPictures })` so the tab can draw early while the log opens.
  */
-export type TabWorkerOpenContext<C extends object = object> = C & { readonly signal: AbortSignal; readonly reducerHost?: ReducerHost }
+export type TabWorkerOpenContext<C extends object = object> = C & {
+  readonly signal: AbortSignal
+  readonly reducerHost?: ReducerHost
+  /** Posts published pictures to the owning tab (`ConnectTabWorkerOwnerOptions.onPictures`). */
+  readonly onPictures: (set: PictureSet) => void
+}
+
+interface DeferredOwnerReducerHost extends ReducerHost {
+  start(): void
+}
 
 /**
  * The owner's reducer worker pool (docs/KERNEL_WORKER.md): nested dedicated Workers started from
- * this script. Deferred: no worker starts before the session is open, so their module loads never
- * compete with its boot (calls run in process until one listens).
+ * this script. Deferred: neither the worker pool code nor any nested worker loads before the first
+ * reducer call or post-open `start()`, so their module loads never compete with session boot.
  */
-function ownerReducerHost(scope: unknown): WorkerReducerHost | undefined {
+function ownerReducerHost(scope: unknown): DeferredOwnerReducerHost | undefined {
   const href = (scope as { readonly location?: { readonly href?: unknown } } | null)?.location?.href
   if (typeof (globalThis as { readonly Worker?: unknown }).Worker !== 'function' || typeof href !== 'string') return undefined
-  try { return createBrowserReducerHost({ url: href, deferStart: true }) } catch { return undefined }
+  let started = false
+  let closed = false
+  let sqliteWasm: WebAssembly.Module | undefined
+  const continuations: Array<readonly [string, WebAssembly.Module]> = []
+  const memories: Array<readonly [string, Uint8Array, readonly (readonly [string, number])[] | undefined]> = []
+  let loading: Promise<WorkerReducerHost> | null = null
+  const ensure = (): Promise<WorkerReducerHost> => {
+    if (loading !== null) return loading
+    loading = import('./reducer-host-browser.js').then(({ createBrowserReducerHost }) => {
+      const host = createBrowserReducerHost({ url: href, deferStart: true })
+      if (sqliteWasm !== undefined) host.useSqliteWasm(sqliteWasm)
+      for (const [hash, mod] of continuations) host.useWasmContinuation(hash, mod)
+      for (const [hash, bytes, pages] of memories) host.useMerkleMemory(hash, bytes, pages)
+      if (closed) { void host.close(); return host }
+      if (started) host.start()
+      return host
+    })
+    return loading
+  }
+  return {
+    sandbox(options: QuickJsSandboxOptions): ReducerSandbox {
+      let inner: Promise<ReducerSandbox> | null = null
+      let disposed = false
+      let aborted = false
+      const open = (): Promise<ReducerSandbox> => inner ??= ensure().then(host => {
+        const sb = host.sandbox(options)
+        if (aborted) sb.abort?.()
+        if (disposed) sb.dispose()
+        return sb
+      })
+      return {
+        get sqliteBuiltinId() { return options.sqliteDriver?.builtinId ?? options.builtins?.ready('chronolog:sqlite')?.builtinId ?? null },
+        get disposed() { return disposed },
+        invoke: input => open().then(sb => sb.invoke(input)),
+        runJob: (job, env) => open().then(sb => sb.runJob(job, env)),
+        useWasmContinuation: (hash, mod) => { continuations.push([hash, mod]); inner?.then(sb => sb.useWasmContinuation?.(hash, mod), () => undefined) },
+        useMerkleMemory: (hash, bytes, pages) => { memories.push([hash, bytes, pages]); inner?.then(sb => sb.useMerkleMemory?.(hash, bytes, pages), () => undefined) },
+        abort: () => { aborted = true; inner?.then(sb => sb.abort?.(), () => undefined) },
+        dispose: () => { disposed = true; inner?.then(sb => sb.dispose(), () => undefined) },
+      }
+    },
+    useSqliteWasm(module) { sqliteWasm = module; loading?.then(h => h.useSqliteWasm(module), () => undefined) },
+    useWasmContinuation(hash, mod) { continuations.push([hash, mod]); loading?.then(h => h.useWasmContinuation(hash, mod), () => undefined) },
+    useMerkleMemory(hash, bytes, pages) { memories.push([hash, bytes, pages]); loading?.then(h => h.useMerkleMemory(hash, bytes, pages), () => undefined) },
+    start() { started = true; if (!closed) void ensure().then(h => { if (!closed) h.start() }, () => undefined) },
+    close() { closed = true; return loading === null ? Promise.resolve() : loading.then(h => h.close(), () => undefined) },
+  }
 }
 
 
@@ -191,6 +250,7 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
         owned = await config.openSession({
           ...(services?.context ?? {} as C),
           signal: lifetime.signal,
+          onPictures: (set: PictureSet) => { post({ protocol, type: 'pictures', set }) },
           ...(reducerHost !== undefined ? { reducerHost } : {}),
         })
         lifetime.signal.throwIfAborted()

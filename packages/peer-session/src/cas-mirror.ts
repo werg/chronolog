@@ -3,20 +3,15 @@ import {
   assertKnownOptions,
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
-  equalBytes,
   optionKeys,
   type CborMapKey,
   type CborValue,
 } from '@chronolog/canonical'
 import {
   casRef,
-  computeCasHash,
-  CAS_TRANSFER_MAX_INFLATED_BYTES,
-  decodeCasBody,
   decodeCasNode,
   decodeTreeNode,
   encodeCasBody,
-  encodeCasNode,
   hashCasNode,
   isCompressedCasBody,
   type CasCompression,
@@ -26,6 +21,8 @@ import {
   type BytesStore,
   type ContentAddressedStore,
 } from '@chronolog/records'
+import { normalizeVerifiedCasNode, type MirrorCasNode } from './cas-node-normalize.js'
+export { normalizeVerifiedCasNode, type MirrorCasNode } from './cas-node-normalize.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
 
@@ -39,50 +36,10 @@ export const CAS_SUBGRAPH_MEDIA_TYPE = 'application/vnd.chronolog.cas-subgraph+c
  */
 export const CAS_BODY_ENCODING_HEADER = 'Chronolog-Cas-Encoding'
 
-export interface MirrorCasNode {
-  readonly hash: string
-  readonly bytes: Uint8Array
-}
-
 export interface CasMirrorStore {
   getNode(hash: string): Promise<Uint8Array | null>
   hasNode?(hash: string): Promise<boolean>
   putNode?(hash: string, encodedNode: Uint8Array): Promise<void>
-}
-
-/**
- * Verify raw, pre-encoded or compressed (`encodeCasBody`) CAS node bytes against expectedHash and
- * return canonical CasNode bytes. A compressed body is inflated within `maxBytes` and checked by
- * the hash of what it inflates to; `budget.inflated` totals one transfer's inflated bytes.
- */
-export function normalizeVerifiedCasNode(
-  expectedHash: string, raw: Uint8Array, maxBytes = 4 * 1024 * 1024,
-  budget: { inflated: number; readonly max?: number } = { inflated: 0 },
-): Uint8Array | null {
-  if (!HEX32.test(expectedHash)) return null
-  if (raw.byteLength > maxBytes + 65_536) return null
-  if (isCompressedCasBody(raw)) {
-    let plain: Uint8Array | null = null
-    try { plain = decodeCasBody(raw, maxBytes + 65_536) } catch { /* maybe a bare leaf that looks like a frame */ }
-    if (plain !== null) {
-      budget.inflated += plain.byteLength
-      if (budget.inflated > (budget.max ?? CAS_TRANSFER_MAX_INFLATED_BYTES)) return null
-      if (hashCasNode(plain) === expectedHash) return normalizeVerifiedCasNode(expectedHash, plain, maxBytes)
-    }
-  }
-  if (hashCasNode(raw) === expectedHash) {
-    try {
-      const node = decodeCasNode(raw)
-      if (!equalBytes(encodeCasNode(node.bytes, node.links), raw)) return null
-      return raw.slice()
-    } catch {
-      return null
-    }
-  }
-  if (raw.byteLength <= maxBytes && computeCasHash(raw, []) === expectedHash) {
-    return encodeCasNode(raw, [])
-  }
-  return null
 }
 
 /** Encode a CAS subgraph response/batch payload as canonical CBOR. */

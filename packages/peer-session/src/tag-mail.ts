@@ -9,7 +9,7 @@ import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, isPri
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 import type { ConfirmStatus, ConfirmVote, HereMail, LastVote, PairHalf, TaggedVote } from './log-session-tags.js'
 import { createSignalChain, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, MAX_CHAIN_STEPS, signLogSignalFrame } from './log-signal-frame.js'
-import { LOG_VOTES_TOPIC } from './log-signals.js'
+import { LOG_VOTES_TOPIC } from './log-signal-constants.js'
 
 // What the service needs of tags stands here: it loads nothing that only voters use
 /** A tag's length: whoever can't look into it has to try, and each try is a message that a device sees fail. */

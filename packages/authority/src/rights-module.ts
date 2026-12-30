@@ -2,8 +2,11 @@
  * The module that says who may do what in a log (`rust/core/rights`), and its runner. It gets the state by the words that every program has (docs/BATCH_PROGRAMS.md, "The
  * words"), and begins each call with the memory that it was compiled with: so nothing but the rows and the question makes an answer.
  */
-import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm, unpack, unpackAhead } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm, unpack, unpackAhead, type PackedBytes } from '@chronolog/canonical'
 import { RIGHTS_WASM } from './rights-wasm.js'
+
+type LazyWasmSource = PackedBytes | { readonly async: () => Promise<PackedBytes> }
+const wasmSource: LazyWasmSource = RIGHTS_WASM
 
 /** The rows by their key: the table's number, then what is in it, a character for each byte. Values are as the module writes them, in CBOR. */
 export interface RightsRows {
@@ -94,18 +97,29 @@ class Runner {
 }
 
 let compiled: WebAssembly.Module | undefined, runner: Runner | undefined
+let preloading: Promise<void> | undefined
 /** Takes `rights.wasm` ready compiled, for a runtime that compiles none itself (workerd). */
 export const installRights = (module: WebAssembly.Module): void => { compiled ??= module }
 /** Compiles the module before its first use, without blocking. */
-export async function preloadRights(): Promise<void> {
-  if (compiled !== undefined) return
-  const ready = await compileWasm(await unpackAhead(RIGHTS_WASM), 'rights', { cacheCode: true })
-  compiled ??= ready
+export function preloadRights(): Promise<void> {
+  if (compiled !== undefined) return Promise.resolve()
+  preloading ??= (async () => {
+    const packed = 'async' in wasmSource ? await wasmSource.async() : wasmSource
+    const ready = await compileWasm(await unpackAhead(packed), 'rights', { cacheCode: true })
+    compiled ??= ready
+  })().finally(() => { preloading = undefined })
+  return preloading
 }
 /** Ask the module over these rows. The rows are never changed: what a change writes is told. */
 export function askRights(rows: RightsRows, question: Uint8Array): { readonly said: Uint8Array; readonly wrote: RightsEdits } {
   try {
-    if (runner === undefined || runner.spent) runner = new Runner(compiled ??= compileWasmSync(unpack(RIGHTS_WASM), 'rights'))
+    if (runner === undefined || runner.spent) {
+      if (compiled === undefined) {
+        if ('async' in wasmSource) throw new HostFaultError('RIGHTS_NOT_LOADED: call preloadRights() or installRights() before evaluating rights')
+        compiled = compileWasmSync(unpack(wasmSource), 'rights')
+      }
+      runner = new Runner(compiled)
+    }
     return runner.call(rows, question)
   } catch (error) {
     // Every row is the module's own, and every question this package's: a call that breaks off is no answer about anybody's rights
