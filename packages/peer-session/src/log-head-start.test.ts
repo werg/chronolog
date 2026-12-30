@@ -100,6 +100,17 @@ it('a look that takes a while goes out while it runs, and doesn\'t begin again',
   expect([run.count, await a.query('proc', null), await b.query('proc', null)]).toEqual([2, [], []])
 })
 
+it('a simulation says whether it only read, and what it did is sent without another run', async () => {
+  const { a, run, written } = await page(), of = (command: string) => ({ updates: [{ topic: 'proc', command, input: 'it' }] })
+  expect(await a.simulate(of('look'))).toMatchObject({ onlyRead: true, outcomes: [{ outcome: 'accepted', result: { out: OUT } }] })
+  for (const [i, command] of ['make', 'tell'].entries()) {
+    const trial = await a.simulate(of(command))
+    expect([trial.onlyRead, run.count, written(a)]).toEqual([false, 2 * i + 2, i])
+    const op = await a.submit({ ...of(command), operationId: trial.operationId })
+    expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
+  }
+})
+
 it('one that is stopped before it goes out leaves nothing behind, and one that is out stays', async () => {
   const { a, b, run, ask, written } = await page(), early = new AbortController(), late = new AbortController()
   let end = (): void => undefined

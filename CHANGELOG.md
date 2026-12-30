@@ -19,6 +19,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   now names whoever typed it (`account`) where that is not the job's owner, and only a device of theirs may answer.
 - A one-shot run can ask too: with `answers` in its inputs it ends at the first request without one (`{ asks }`), and is made again
   with the answer. Until now every request in one was `offline`.
+- `app.simulate` says whether what it tried only read (`onlyRead`), so that a run can be looked at to its end before anybody hears of it.
 
 ### On-log modules
 

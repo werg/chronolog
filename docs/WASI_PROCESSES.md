@@ -66,7 +66,7 @@ doesn't hold up the others in the same write. Only if it runs something itself t
 - With it such a run is made once, however long the person looked at the simulation (`submit({ ...asked, operationId: trial.operationId })`) or the write waited. It runs again only if somebody changed what it read.
 - **A run that perhaps only reads** is asked for with `app.submit({ updates, mayOnlyRead: true })`. It begins at once. If it ends within a moment (`HEAD_START_MS`) and each command answered
   with `keep: true`, its `result` comes back (`stored: false`) and nobody is sent anything. Otherwise the write goes out while the same run goes on. A `signal` stops it until then. Nothing
-  takes back what went out: what may take long and be stopped is a [process](#stopping-a-runaway-program).
+  takes back what went out: to know before anything does, `app.simulate` it and then submit that (`onlyRead` says that there is no need to). What may take long and be stopped is a [process](#stopping-a-runaway-program).
 - `timeMs: tx.authorTimestampMs` makes the date part of what the run asks for, and each new date another run. Take `tx.clockMs`.
 - **Rules go by the date**, never by the clock, since the author picks the clock: `ctx.before(until)`, not `tx.clockMs < until`. A topic whose binding allows nothing gets the date as its
   `tx.clockMs`, also from a program that has an older one.
