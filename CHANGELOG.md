@@ -21,11 +21,18 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   went out only once that had downloaded, so a new device saw the log's data a download later. `sync()` still waits for it.
 - The SQLite module is compiled for size (`-Os`, linked at `-O2`): 346 KB compressed instead of 422 KB, with queries and writes
   1 to 3% slower. Same SQLite, same features.
+- **Breaking: what a process asks of the outside is answered by the account it asks for** ([PROC_HTTP.md](docs/PROC_HTTP.md)). In a
+  shared terminal the starter's device sent whatever anybody typed, with the starter's approvals and keys. An exchange of `/dev/http`
+  now names whoever typed it (`account`) where that is not the job's owner, and only a device of theirs may answer.
+- A one-shot run can ask too: with `answers` in its inputs it ends at the first request without one (`{ asks }`), and is made again
+  with the answer. Until now every request in one was `offline`.
+- `app.simulate` says whether what it tried only read (`onlyRead`), so that a run can be looked at to its end before anybody hears of it.
 
 ### On-log modules
 
 - Protocol 9. `chronolog:sqlite` has a new built-in id (`sqlite-cas@1#sha256-48fc5b28…`), since its module's bytes changed: a
   build of this release reads nothing that was stored under protocol 8, and speaks with no build of it.
+- `chronolog/proc-tree` (release 23) takes the answers of an exchange from the account that asks, and names the `device` that account last typed on.
 
 ## [0.17.4] - 2026-12-30
 

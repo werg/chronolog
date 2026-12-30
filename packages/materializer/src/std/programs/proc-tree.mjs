@@ -79,8 +79,13 @@ const PERMISSION_KINDS = ['compute', 'deliver', 'signal', 'fork'];
 // may type into a process may send them, as the line discipline does for its own ISIG characters.
 const TERMINAL_SIGNALS = new Set(['SIGINT', 'SIGQUIT']);
 
-/** The process with `tx`'s input last in its stream (`lastInput`). */
-const withInput = (proc, tx) => ({ ...proc, lastInput: tx.opId });
+/** Accounts whose last device a process knows (`typedOn`). */
+const MAX_TYPISTS = 64;
+/** The process with `tx`'s input last in its stream (`lastInput`), and the device that its account typed it on. */
+const withInput = (proc, tx) => {
+  const { [principalOf(tx)]: _before, ...others } = proc.typedOn ?? {};
+  return { ...proc, lastInput: tx.opId, typedOn: { ...Object.fromEntries(Object.entries(others).slice(1 - MAX_TYPISTS)), [principalOf(tx)]: String(tx.author) } };
+};
 
 const SIGNAL_NUMBERS = {
   SIGHUP: 1,
@@ -463,6 +468,7 @@ function takeAnswers(proc, answers, tx) {
     // One head before all else, and nothing after the end
     if (parts.some((part, i) => (part.head !== undefined && n + i > 0) || ((part.end !== undefined || part.error !== undefined) && i < parts.length - 1))) return invalid;
     const x = { ...exchanges[at] };
+    if (principalOf(tx) !== (x.account ?? proc.owner)) return { code: 'proc:http_owner_required' };
     if (x.over) continue;
     if (n > x.n) return { code: 'proc:http_gap' };
     const rest = parts.slice(x.n - n);
@@ -482,9 +488,16 @@ function takeAnswers(proc, answers, tx) {
   return { exchanges, fresh, content };
 }
 
-/** The exchanges that a step says its job has, with the parts that still wait in `inbox`. */
-function withWaitingAnswers(exchanges, inbox) {
-  const byId = new Map(exchanges.map(x => [x.id, { ...x }]));
+/**
+ * The exchanges that a step says the job of `proc` has, with the parts that still wait in `inbox`, and each with the `device` that is to answer it where
+ * that is not the one that started the job: the one its account last typed on as it was asked.
+ */
+function withWaitingAnswers(exchanges, inbox, proc) {
+  const deviceOf = x => {
+    const known = proc.exchanges?.find(({ id }) => id === x.id), device = known === undefined ? proc.typedOn?.[x.account ?? proc.owner] : known.device;
+    return device === undefined || (x.account === undefined && device === proc.ownerKey) ? {} : { device };
+  };
+  const byId = new Map(exchanges.map(x => [x.id, { ...x, ...deviceOf(x) }]));
   for (const d of inbox) {
     if (d.kind !== 'http' || d.requestId !== undefined) continue;
     for (const { id, parts } of JSON.parse(d.data)) {
@@ -755,7 +768,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     next.waitReason = waitReason;
     if (Array.isArray(out.processes)) next.processes = out.processes;
     if (out.leader !== undefined) next.leader = out.leader;
-    if (Array.isArray(out.exchanges)) next.exchanges = withWaitingAnswers(out.exchanges, left);
+    if (Array.isArray(out.exchanges)) next.exchanges = withWaitingAnswers(out.exchanges, left, proc);
     if (out.watching !== undefined) next.watching = out.watching;
     if (Array.isArray(out.waitsFor)) next.waitsFor = out.waitsFor;
     next.checkpointRoot = out.checkpointRoot;
@@ -1016,7 +1029,6 @@ export const procTreeComponent = {
     }
 
     if (action === 'deliver' && input.kind === 'http' && Array.isArray(input.answers)) {
-      if (principalOf(tx) !== existing.owner) return { ok: false, code: 'proc:http_owner_required' };
       const ignored = { ok: true, state, events: [{ type: 'proc.ignored', payload: { pid, kind: 'http' } }] };
       if (ended(existing) || input.incarnation !== existing.incarnation || !existing.exchanges) return ignored;
       const taken = takeAnswers(existing, input.answers, tx);

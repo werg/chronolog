@@ -1,7 +1,7 @@
 # HTTP in the process tree
 
-A program reaches the world outside through the device of the person who runs it. A run by itself reaches nobody: it is the same for everybody who repeats it. Its job says in its record what it asks, the owner's device asks the owner, fetches, and
-delivers what comes as ordinary commands, which every replica then has.
+A program reaches the world outside through the device of the person it runs for. A run by itself reaches nobody: it is the same for everybody who repeats it. A job says in its record what it asks and for whom, that person's device asks them, fetches, and
+delivers what comes as ordinary commands, which every replica then has. A [one-shot run](#in-a-one-shot-run) says it to whoever makes it, and is made again with the answer.
 
 - [`/dev/http`](#exchanges-through-devhttp) is a descriptor for one exchange, whose answer the program reads as it comes. Many can be out at once.
 - [`await_http`](#one-request-at-a-time) waits for one request and gets the whole answer in one receipt. `/dev/http` replaces it.
@@ -29,14 +29,14 @@ cat <&3
 | `blocked` | the site doesn't answer pages, or the device doesn't go there |
 | `network`, `timeout` | nothing came |
 | `too_large` | more than is taken: here a body of over 64 MiB, or the bodies of all open exchanges over the memory of a process |
-| `offline` | nobody is there who could ask, as in a one-shot run |
+| `offline` | nobody is there who could ask, as in a one-shot run whose inputs have no `answers` |
 | `uncertain` | it may have been sent, and nobody knows how it ended |
 | `invalid` | the request is none |
 
 It is a stream socket for all else: `fstat` says so (`stat` of the path: a character device), it blocks or answers `AGAIN` (`NONBLOCK`), works with `poll` (a write never waits), `dup`, `fork`, spawn actions and `SCM_RIGHTS`, and
 `sock_recv` and `sock_send`. `sock_shutdown` for writing ends a request that is not whole, which is `invalid`. When the last descriptor is closed the exchange is over: it leaves the record, and the device stops.
 
-- **Where.** In long-running jobs, and in one-shot runs with `posix-processes-v1`, where every request is `offline` at once. In others the path is `NOENT`. A run that opens it or finds it in `/dev` can't be proved (`WASI_PROCESS_NOT_PROVABLE`). An open that isn't for both
+- **Where.** In long-running jobs, and in [one-shot runs](#in-a-one-shot-run) with `posix-processes-v1`. In others the path is `NOENT`. A run that opens it or finds it in `/dev` can't be proved (`WASI_PROCESS_NOT_PROVABLE`). An open that isn't for both
   reading and writing is `ACCES`.
 - **Limits.** The first line 64 KiB, a URL 8,192 characters, 256 headers; 256 exchanges open in a job, then `MFILE`.
 - **What is refused** (`invalid`, with a `detail` that says what): another scheme than `http` and `https` (whether `http` goes out is up to the device), a user in the URL, characters outside ASCII there, `CONNECT`, `TRACE` and `TRACK`, a body with `GET` or `HEAD`, fields that the line doesn't have, line breaks
@@ -57,6 +57,9 @@ The record of the process lists what is out, first by number: up to 64 exchanges
 
 - `id` counts up from 1 in the life of a process. `body` is `null` without one. Else its bytes are those of the blobs `refs`, one after the other: 4 MiB each and the rest in the last, in the process topic's partition. (A page reads and stores no blob of over 16 MiB, and a body has up to 64.)
 - `headers` with more than 2 KiB of JSON are one blob, `{ "ref", "size" }`: the same array, never over 64 KiB, since the first line isn't.
+- `account` is whose process asks, where that is not the job's owner: in a shared terminal, whoever typed the line ([whose writes a step sends](WASI_PROCESSES.md#whose-writes-a-step-sends)). It stays that of the process when the last byte of the request was written. Their
+  device asks them, fetches and delivers. No other can, so nobody lends their rights, keys or address to what another typed.
+- `device` is the one that account last typed on, where that is not the one that started the job. Of several devices that show the terminal this one does it, so that a request goes out once. The reducer takes an answer from any device of the account, as it does from the owner's: another one may go on where this one is gone.
 - `digest` is the SHA-256 (hex) of `chronolog/http/request/v3:` and the canonical JSON of `{ method, url, headers, body }`, with the headers themselves and `body` as `{ sha256, size }`, of all its bytes, or `null`.
 - `n` parts of the answer have come, with `got` bytes of the body, of which the program has read `taken`.
 
@@ -82,7 +85,7 @@ that has ended or for another `incarnation` is accepted and changes nothing. Ref
 
 | code | |
 | --- | --- |
-| `proc:http_owner_required` | the device isn't one of the account that owns the process |
+| `proc:http_owner_required` | the device isn't one of the account that asks: `account` of the exchange, or else the owner of the process |
 | `proc:http_gap` | parts before `n` haven't come |
 | `proc:http_window` | 1 MiB of the answer is unread (`got - taken`): wait until the program has read |
 | `proc:invalid_receipt` | another `digest`, or not of this form |
@@ -90,6 +93,18 @@ that has ended or for another `incarnation` is accepted and changes nothing. Ref
 
 The bounded model [ProcExchange](../specs/tla/ProcExchange.tla) checks that the program reads each part once and in order whatever is delivered, that no more than the window waits, and that a job that waits can always be given the next part. Tests: `wasi-proc-v3-exchange.test.ts`
 and `proc-tree-http.test.ts`.
+
+### In a one-shot run
+
+A one-shot run cannot wait. With `answers` in its inputs it ends at the first request that has none, and its output is `{ "asks": … }` with what the record of a job says of an exchange (`digest`, `method`, `url`, `headers`, `body`), and nothing else: it wrote nothing. Whoever
+made the run does what it asks, and makes it again with the answer added.
+
+```js
+inputs.answers = [{ digest, method: 'GET', url, parts: [{ head: { status: 200, headers: [], url } }, { data: 'aGVsbG8=', size: 5 }, { end: true }] }]
+```
+
+The answers are whole, their `parts` are those of a delivery with bodies by reference as `{ bodyRef }`, up to 64 MiB in all, and `answers: []` begins. The requests of a run get them one after the other. Up to the first that has none the run is the one that asked, so each is for the request it was given to:
+one with another `digest` at the same `method` and `url` takes it too, since a program may say what time it is, and one for something else refuses the run (`wasi:asked_otherwise`), as when the drive has changed what the program does. So nothing is asked twice.
 
 ## One request at a time
 

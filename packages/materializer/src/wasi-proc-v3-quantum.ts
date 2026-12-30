@@ -3356,7 +3356,10 @@ function buildQuantumWasiHost(init: {
       findFrom: (base, path) => foundAt(resolveFrom(base, path)),
       place: ({ path, kind, name }) => ({ kind: 'place', of: kind!, path, ...(name === undefined ? {} : { name }), data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false }),
       nameOf: directory => nameOf(directory) ?? null,
-      memory: u8, dataView: dv, charge: chargeCall, flush, nextSignal, exchanges: { file: emptyFile, room: init.tmpCap },
+      memory: u8, dataView: dv, charge: chargeCall, flush, nextSignal, exchanges: {
+        file: emptyFile, room: init.tmpCap,
+        account: () => { const account = accountOf(me); return account === init.owner ? undefined : account },
+      },
       terminal: file => tty !== undefined && isStdio(file) ? outside : undefined,
       stream(file) {
         if (!isStdio(file)) return undefined

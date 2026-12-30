@@ -2,8 +2,9 @@
  * `/dev/http`: exchanges with the world outside, each a descriptor (docs/PROC_HTTP.md). A program writes a line that says what it
  * asks for and then the body, and reads a line with the answer and then what comes of that, as it comes.
  *
- * A run reaches nobody by itself. A long-running job says what it asks (`listed`), the device of its owner asks for it, and what came is delivered in
- * numbered parts (`arrive`). In a one-shot run nobody answers: there every exchange is `offline`.
+ * A run reaches nobody by itself. A long-running job says what it asks (`listed`), a device of the account that asks (`ListedExchange.account`) does it, and
+ * what came is delivered in numbered parts (`arrive`). A one-shot run cannot wait: it has the answers from its start (`givenAnswers`), and ends at the first
+ * request that has none (`AsksOutsideError`), to be made again with that. Without any `answers` in its inputs, every exchange is `offline`.
  */
 import { bytesToBase64, bytesToHex, base64ToBytes, CanonicalError, decodeUtf8, joinBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -17,7 +18,9 @@ import type { PipeBytes, ProcessSchedule } from './process-schedule.js'
 export const HTTP_DEVICE = '/dev/http'
 /** The exchanges that a job may have open. */
 export const MAX_EXCHANGES = 256
-const MAX_LINE_BYTES = 65_536, MAX_BODY_BYTES = 64 * 1024 * 1024, MAX_URL_CHARACTERS = 8192, MAX_HEADERS = 256
+const MAX_LINE_BYTES = 65_536, MAX_URL_CHARACTERS = 8192, MAX_HEADERS = 256
+/** What the body of a request may have, and what the answers that a one-shot run is given may have together. */
+export const MAX_BODY_BYTES = 64 * 1024 * 1024
 /** A body is in blobs of this size, since a page reads and stores none of over 16 MiB (`MAX_BLOB_BYTES`). */
 const BODY_PART_BYTES = 4 * 1024 * 1024
 /** Headers that take more than this in a process's record are a blob. */
@@ -29,6 +32,8 @@ const LINE_LIMITS = { maxBytes: 4 * MAX_LINE_BYTES, maxNodes: 4 * MAX_HEADERS, m
 /** What is asked for, as the process's record has it. `digest` is of the request with the headers themselves and the SHA-256 and size of its body. */
 export interface ExchangeRequest {
   readonly digest: string
+  /** Whose process asks, where that is not the account that started the job: only a device of theirs answers. */
+  readonly account?: string
   readonly method: string
   readonly url: string
   readonly headers: readonly (readonly [string, string])[] | { readonly ref: string; readonly size: number }
@@ -52,6 +57,69 @@ export interface ExchangeHost {
   readonly file: () => PagedFile
   /** The bytes that the bodies of its exchanges may have together. */
   readonly room: number
+  /** The account of the process that runs, where that did not start the job. */
+  readonly account?: () => string | undefined
+  /** Of a one-shot run: the answer to its next request, which it has already. */
+  readonly given?: (request: ExchangeRequest, blobs: readonly Uint8Array[]) => readonly AnswerPart[]
+  /** The bytes of a blob that such an answer names. */
+  readonly stored?: (ref: string) => PipeBytes
+}
+
+/** A one-shot run asked for something that its inputs have no answer to. `blobs`: what the request names by reference. */
+export class AsksOutsideError extends Error {
+  readonly request: ExchangeRequest
+  readonly blobs: readonly Uint8Array[]
+  constructor(request: ExchangeRequest, blobs: readonly Uint8Array[]) {
+    super('WASI_ASKS_OUTSIDE')
+    this.request = request
+    this.blobs = blobs
+  }
+}
+/** A one-shot run that is made again asks for something else than the answer it has is for. */
+export class AskedOtherwiseError extends Error {
+  constructor() { super('WASI_ASKED_OTHERWISE') }
+}
+
+/** The whole answer to one request of a one-shot run, as its inputs have it (`answers`). */
+export interface GivenAnswer { readonly digest: string; readonly method: string; readonly url: string; readonly parts: readonly AnswerPart[] }
+/** The answers that a run's inputs give, or null where they are none. */
+export function readAnswers(value: JsonValue | undefined): readonly GivenAnswer[] | null {
+  const isText = (text: unknown): text is string => typeof text === 'string'
+  const object = (at: JsonValue | undefined): Record<string, JsonValue> | null => at !== null && typeof at === 'object' && !Array.isArray(at) ? at as Record<string, JsonValue> : null
+  const isPart = (value: JsonValue, i: number, all: readonly JsonValue[]): boolean => {
+    const part = object(value), last = i === all.length - 1
+    const only = (...keys: string[]) => part !== null && Object.keys(part).every(key => keys.includes(key))
+    if (part === null) return false
+    if (part.head !== undefined) {
+      const head = object(part.head)
+      return only('head') && i === 0 && !last && head !== null && Number.isSafeInteger(head.status) && isText(head.url) && Array.isArray(head.headers) &&
+        head.headers.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(isText))
+    }
+    if (part.end !== undefined) return only('end') && last && i > 0 && part.end === true
+    if (part.error !== undefined) return only('error', 'detail') && last && isText(part.error) && (part.detail === undefined || isText(part.detail))
+    const { data, size } = part, ref = isText(data) ? null : object(data)
+    if (!only('data', 'size') || i === 0 || last || !Number.isSafeInteger(size) || (size as number) < 0) return false
+    if (!isText(data)) return isText(ref?.bodyRef) && /^cas:sha256-[0-9a-f]{64}$/u.test(ref.bodyRef)
+    try { return base64ToBytes(data).byteLength === size } catch { return false }
+  }
+  if (!Array.isArray(value)) return null
+  return value.every((at: JsonValue) => {
+    const answer = object(at)
+    return answer !== null && [answer.digest, answer.method, answer.url].every(isText) && Array.isArray(answer.parts) && answer.parts.length > 0 && answer.parts.every(isPart)
+  }) ? value : null
+}
+/**
+ * What a run asks gets its `answers` one after the other: up to the first request that has none it is the run that asked for them. A request may say another
+ * time or number than then: what counts is its method and address.
+ */
+export function givenAnswers(answers: readonly GivenAnswer[]): NonNullable<ExchangeHost['given']> {
+  let next = 0
+  return (request, blobs) => {
+    const answer = answers[next++]
+    if (answer === undefined) throw new AsksOutsideError(request, blobs)
+    if (answer.digest !== request.digest && (answer.method !== request.method || answer.url !== request.url)) throw new AskedOtherwiseError()
+    return answer.parts
+  }
 }
 
 interface Request { readonly method: string; readonly url: string; readonly headers: readonly (readonly [string, string])[]; readonly length: number }
@@ -191,7 +259,7 @@ export class Exchanges {
     }
     const { request, body } = writes, part = bytes.subarray(at, at + request.length - body.byteLength)
     at += part.byteLength
-    if (body.byteLength + part.byteLength === request.length) this.#send(x, request, joinBytes([body.bytes(), part]), schedule)
+    if (body.byteLength + part.byteLength === request.length) this.#send(x, request, joinBytes([body.bytes(), part]), schedule, host!)
     else {
       body.write(body.byteLength, part)
       x.line = { parts: [], size: 0 }
@@ -202,7 +270,7 @@ export class Exchanges {
   /** The bytes of all bodies that a request has here or asks for with. */
   #bodies(): number { return [...this.#open.values()].reduce((sum, { writes, asks }) => sum + (writes?.request.length ?? asks?.body?.bytes ?? 0), 0) }
 
-  #send(x: Exchange, { method, url, headers }: Request, bytes: Uint8Array, schedule: ProcessSchedule): void {
+  #send(x: Exchange, { method, url, headers }: Request, bytes: Uint8Array, schedule: ProcessSchedule, host: ExchangeHost): void {
     const unstored: Uint8Array[] = []
     const store = (blob: Uint8Array): { readonly ref: string; readonly size: number } => {
       unstored.push(blob)
@@ -211,12 +279,14 @@ export class Exchanges {
     const size = bytes.byteLength, parts = Array.from({ length: Math.ceil(size / BODY_PART_BYTES) }, (_, i) => bytes.subarray(i * BODY_PART_BYTES, (i + 1) * BODY_PART_BYTES))
     const body = size === 0 ? null : { refs: parts.map(part => store(part).ref), bytes: size }
     const text = utf8(canonicalJson(headers, LINE_LIMITS))
-    const asks = { digest: requestDigest({ method, url, headers }, body && { sha256: bytesToHex(sha256Sync(bytes)), size }), method, url, headers: text.byteLength > INLINE_HEADERS_BYTES ? store(text) : headers, body }
+    const account = host.account?.()
+    const asks = { digest: requestDigest({ method, url, headers }, body && { sha256: bytesToHex(sha256Sync(bytes)), size }), method, url, headers: text.byteLength > INLINE_HEADERS_BYTES ? store(text) : headers, body, ...(account === undefined ? {} : { account }) }
     x.line = { parts: [], size: 0 }
     delete x.writes
     Object.assign(x, { sent: true, asks })
     this.#unstored.set(x.id, unstored)
     schedule.feed(x.pipe, true)
+    if (host.given !== undefined) this.arrive([{ id: x.id, n: 0, parts: host.given(asks, unstored) }], schedule, host.stored!)
   }
 
   /** Answers the program itself. */

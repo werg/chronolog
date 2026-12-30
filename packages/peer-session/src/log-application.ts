@@ -348,10 +348,12 @@ export interface LogTrial extends LogSimulation {
   /** The caller's, or one chosen for it. */
   readonly operationId: string
   readonly authorTimeMs: number
+  /** Whether it changed nothing. Then there is nothing to submit: `submit` with this operation id is a write all the same. */
+  readonly onlyRead: boolean
 }
 
 /** What a submission answered that changed nothing (`LogAsking`): nobody was sent anything. Each command's answer is its outcome's `result`. */
-export interface LogAnswer extends Omit<LogTrial, 'states'> {
+export interface LogAnswer extends Omit<LogTrial, 'states' | 'onlyRead'> {
   readonly stored: false
 }
 
@@ -2910,7 +2912,7 @@ export class LogApplicationSession {
     const request = this.#requestOf(submission)
     const operationId = request?.id ?? `sim.${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)))}`
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
-    const { outcomes, topicStates } = await this.session.simulateCommand({
+    const { outcomes, topicStates, onlyRead } = await this.session.simulateCommand({
       parts, request: request ?? { id: operationId }, authorTimeMs,
       ...(this.#writeTarget === 'family' && domainLabel(this.session.peerDomain(domain)) === 'public'
         ? { family: familyRootOf(this.genesis) } : {}),
@@ -2926,6 +2928,7 @@ export class LogApplicationSession {
       operationId, authorTimeMs,
       outcomes: mapBranchOutcomes(parts, outcomes),
       states: topicStates,
+      onlyRead,
     }
   }
 
