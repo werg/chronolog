@@ -358,27 +358,29 @@ function main(argv: string[]): number {
   }
 
   const tmp = ownedTempDir('chronolog-inc-vitest-')
-  const jsonOut = join(tmp, 'vitest-results.json')
   try {
-    const vitestBin = resolve(base, 'node_modules/.bin', process.platform === 'win32' ? 'vitest.cmd' : 'vitest')
-    const args = ['run', '--no-file-parallelism', '--reporter=default', '--reporter=json', `--outputFile=${jsonOut}`, ...extraArgs, ...toRun.map(t => t.file)]
-    const res = spawnSync(vitestBin, args, {
-      cwd: base,
-      stdio: 'inherit',
-      shell: process.platform === 'win32',
-    })
-
+    const vitestEntry = resolve(base, 'node_modules/vitest/vitest.mjs')
     const digestByFile = new Map(toRun.map(t => [t.file, t.digest]))
+    // Chunk files so argv stays well below Windows CreateProcessW limits on every OS (no shell needed).
+    const CHUNK_SIZE = 60
     let savedCount = 0
-    if (enabled && existsSync(jsonOut)) {
-      const report = JSON.parse(readFileSync(jsonOut, 'utf8')) as { testResults?: Array<{ name?: string; status?: string }> }
-      for (const item of report.testResults ?? []) {
-        if (item.status !== 'passed' || !item.name) continue
-        const rel = normRel(base, item.name)
-        const digest = digestByFile.get(rel)
-        if (digest) {
-          saveEntry(cacheDir, rel, digest, commit)
-          savedCount += 1
+    let exitCode = 0
+    for (let offset = 0; offset < toRun.length; offset += CHUNK_SIZE) {
+      const chunk = toRun.slice(offset, offset + CHUNK_SIZE)
+      const jsonOut = join(tmp, `vitest-results-${offset}.json`)
+      const args = [vitestEntry, 'run', '--no-file-parallelism', '--reporter=default', '--reporter=json', `--outputFile=${jsonOut}`, ...extraArgs, ...chunk.map(t => t.file)]
+      const res = spawnSync(process.execPath, args, { cwd: base, stdio: 'inherit', shell: false })
+      if ((res.status ?? 1) !== 0) exitCode = res.status ?? 1
+      if (enabled && existsSync(jsonOut)) {
+        const report = JSON.parse(readFileSync(jsonOut, 'utf8')) as { testResults?: Array<{ name?: string; status?: string }> }
+        for (const item of report.testResults ?? []) {
+          if (item.status !== 'passed' || !item.name) continue
+          const rel = normRel(base, item.name)
+          const digest = digestByFile.get(rel)
+          if (digest) {
+            saveEntry(cacheDir, rel, digest, commit)
+            savedCount += 1
+          }
         }
       }
     }
@@ -386,7 +388,7 @@ function main(argv: string[]): number {
     if (summaryPath) {
       appendFileSync(summaryPath, `- **vitest (${label})**: ran ${toRun.length}, reused ${reused.length}, cached ${savedCount} new pass(es)\n`)
     }
-    return res.status ?? 1
+    return exitCode
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
