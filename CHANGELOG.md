@@ -11,15 +11,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - A join or boot answer carries no standard program: a device lists those of its build in `has`, the answer names what it left
   out in the new `omitted`, and the device takes them from its own code, as any later content read does. A new device's join
   downloads about 110 KB less on a page that uses them.
-- The SQLite module is compiled for size (`-Os`, linked at `-O2`): 346 KB compressed instead of 422 KB, with queries and writes
-  1 to 3% slower. Same SQLite, same features.
 - A sync no longer stops for the code that works out `status.confirm` on a device that is only signed in: the pulls after it
   went out only once that had downloaded, so a new device saw the log's data a download later. `sync()` still waits for it.
 
 ### On-log modules
-
-- `chronolog:sqlite` has a new built-in id (`sqlite-cas@1#sha256-48fc5b28…`), since its module's bytes changed. A log that pins
-  the old id needs the old runtime.
 
 ## [0.17.4] - 2026-12-30
 

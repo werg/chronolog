@@ -1,8 +1,8 @@
 {
   "format": 2,
-  "builtinId": "sqlite-cas@1#sha256-48fc5b2872687de2f2b34c871ba55e3109fd122ca261b29fda380bb8f9f78493",
-  "wasmSha256": "48fc5b2872687de2f2b34c871ba55e3109fd122ca261b29fda380bb8f9f78493",
-  "wasmBytes": 899134,
+  "builtinId": "sqlite-cas@1#sha256-e0ef8e77c18dac39329ea9fc5f80ae37f2a25a4106515ee66cf739398db34b60",
+  "wasmSha256": "e0ef8e77c18dac39329ea9fc5f80ae37f2a25a4106515ee66cf739398db34b60",
+  "wasmBytes": 1326686,
   "mjsSha256": "16c41417d54a920ca883e1921e5b9b9cffe5f3faa6ba4023f892e1788477d148",
   "imports": [
     "env.js_chronolog_topic_json",
@@ -65,5 +65,5 @@
       "archiveSha256": "3acd67cb4aff080c7050926fd3cf8227905fe5b7ee3829d8ee5024ab1283cf61"
     }
   },
-  "sourceSha256": "20a989072acbcb1b5c8ab20af1ce8ab9fe84dd6201afe7d8c9622622f829eff5"
+  "sourceSha256": "c6c36393df81e8f0de5347111992556e6970dc539ebbb3cd9ccaea4c91c87a7d"
 }
