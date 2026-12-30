@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.17.0] - 2026-12-30
+
+### Outer shell
+
 - **Breaking: a page log no longer takes a `sandbox`; every reducer call and derivation run goes through a reducer host.** A sandbox of the caller's own ran everything on the session's thread, so a long run held up writes and queries, and it took its own code path. Leave `sandbox` out, or pass `reducerHost`. Where a caller hands a `LogSession` or a `DerivationTable` a sandbox, it takes one from a host (`createInProcessSandbox()`, `host.sandbox()`), which has `runJob`. A bundle that serves QuickJS elsewhere says where with `provideQuickJsWasm(load)`, and a host made with `engine` sets the time limits (`watchdogMs`).
 - **A thread starts fewer helper workers.** A batch of writes of 8 parts or 32 KB started another one, about 25 MB each, in every reducer worker: a desktop page on a reducer host held 8 before its first command, and holds 3 now (13 with a terminal open, now 6). One starts for hashing or compression from 2 MB on; those there still take smaller batches.
 - **A device keeps the modules it emitted again, and a step no longer waits while they are stored.** Their names were dropped on the way to the session, so every page load emitted them anew, while a step on a reducer worker still spent about half a second storing them (26 MB for CPython) before it answered. They are stored after the answer now, and taken after a reload.
