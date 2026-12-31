@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.21.5] - 2026-12-31
+
+### Outer shell
+
 - Forwarded `idleMs` from `createBrowserWasiRunLane` to `createWasiRunLane` so browser pages can configure idle run-lane worker retention.
 
 ### On-log modules
