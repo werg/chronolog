@@ -22,7 +22,7 @@ import { seedStandardModules } from '@chronolog/materializer/std-modules'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, plainCasTransferBodies, putBlobDag, readBlobDag } from '@chronolog/records'
 import { ownSqliteWasmBytes } from 'chronolog-db'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
-import { instantiateSqliteBuiltin } from './builtin-providers.js'
+import { instantiateSqliteBuiltin, sqliteProvider } from './builtin-providers.js'
 import { ownSqliteBody } from './builtin-in-log.js'
 import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -222,5 +222,43 @@ describe('built-in modules carried in the log (chronolog:sqlite)', () => {
     const w = await reader.write('db', 'migrate', { command: 'migrate', arguments: { statements: ['CREATE TABLE t (x INTEGER)'] } })
     expect(await w.materialized()).toMatchObject({ outcome: 'accepted' })
     expect(asked).not.toContain(parseCasRef(SQLITE_BUILTIN_REF))
+  })
+
+  it('sqliteProvider supports custom bytes() for load/module sources, caches url bytes, and carryBuiltins retries after a null-bytes attempt', { timeout: 60_000 }, async (context: TestContext) => {
+    const rawWasm = await ownSqliteWasmBytes()
+    expect(rawWasm).not.toBeNull()
+    const wasmBytes = rawWasm!
+    const mod = await WebAssembly.compile(new Uint8Array(wasmBytes))
+    const byModule = sqliteProvider({ module: mod, bytes: async () => wasmBytes })
+    expect(await byModule.bytes?.()).toBe(wasmBytes)
+
+    let fetches = 0
+    const fakeFetch: typeof fetch = async () => {
+      fetches++
+      return new Response(new Uint8Array(wasmBytes), { status: 200, headers: { 'content-type': 'application/wasm' } })
+    }
+    const byUrl = sqliteProvider({ url: 'https://example.invalid/sqlite-cas.wasm', fetch: fakeFetch })
+    await byUrl.load({ priority: 'high', signal: new AbortController().signal, progress: () => {} })
+    const cached = await byUrl.bytes?.()
+    expect(cached?.byteLength).toBe(wasmBytes.byteLength)
+    expect(fetches).toBe(1)
+
+    // carryBuiltins must not latch permanently when an earlier attempt had no bytes available
+    const notary = createLogIdentity(), owner = createLogIdentity()
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore() })
+    const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }) })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    const sqlImports = await seedStandardModules(app.cas, ['chronolog/sql'])
+    expect((await app.session.bindTopic({ topic: 'db', module: sqlImports['chronolog/sql']!, imports: sqlImports })).ok).toBe(true)
+
+    await app.session.carryBuiltins({ getWasmBytes: async () => null })
+    expect(app.session.owesBuiltins).toBe(true)
+    expect((await host.getContent(genesis.logId, [parseCasRef(SQLITE_BUILTIN_REF)])).nodes).toEqual([])
+
+    await app.session.carryBuiltins({ getWasmBytes: async () => rawWasm })
+    expect(app.session.owesBuiltins).toBe(false)
+    expect((await host.getContent(genesis.logId, [parseCasRef(SQLITE_BUILTIN_REF)])).nodes.length).toBeGreaterThan(0)
   })
 })

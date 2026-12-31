@@ -2,7 +2,7 @@ import { perfCounters, type PrincipalId } from '@chronolog/canonical'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { openWebRtcConnection } from '@chronolog/transport-webrtc'
 import { describe, expect, it, vi } from 'vitest'
-import { LinkKemOffer, LinkOpener, LinkSealer, answerLinkKem, sealFrameLane, sealLiveLane, type LinkCarrier, type LinkKeys, type LinkParty } from './log-link.js'
+import { createMediaFrameCipher, LinkKemOffer, LinkOpener, LinkSealer, answerLinkKem, sealFrameLane, sealLiveLane, sealStreams, type LinkCarrier, type LinkKeys, type LinkParty } from './log-link.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 import { connectLogPeer, logPeerSignaling } from './log-rtc.js'
 import { encodeLinkSignalFrame, isLinkSignalFrame, signLogSignalFrame } from './log-signal-frame.js'
@@ -392,5 +392,56 @@ describe('link frames and sibling tabs', () => {
     await expect.poll(() => heard.map(s => [s.payload, s.via]), { timeout: 2_000 }).toEqual([['to the room', 'tab']])
     expect(second.diagnostics().dropped.forged).toBe(0)
     lifetime.abort()
+  })
+
+  it('forged first packet on an app:* stream does not DoS-lock the receiver, and PQ media frames authenticate with replay protection', async () => {
+    const { offerer, answerer } = handshake()
+    const inbox: (string | Uint8Array)[] = []
+    let wake: (() => void) | null = null
+    const stop = new AbortController()
+    const rawStream = {
+      label: 'app:test',
+      ordered: true,
+      readyState: 'open' as const,
+      bufferedAmount: 0,
+      signal: stop.signal,
+      send(data: string | Uint8Array) { inbox.push(data); wake?.() },
+      async *messages() {
+        for (;;) {
+          while (inbox.length > 0) yield inbox.shift()!
+          if (stop.signal.aborted) return
+          await new Promise<void>(resolve => { wake = resolve })
+        }
+      },
+      close() { stop.abort(); wake?.() },
+    }
+    const tx = sealStreams({ available: true, open: () => rawStream, onStream: () => () => {} }, offerer.lane('app')).open('app:test')
+    const rx = sealStreams({ available: true, open: () => rawStream, onStream: () => () => {} }, answerer.lane('app')).open('app:test')
+    // Inject a bogus first packet with a random peerInstance before any real message
+    const bogus = new Uint8Array(64)
+    bogus[0] = 2
+    bogus.fill(0xaa, 1)
+    inbox.push(bogus)
+    tx.send('genuine-after-bogus')
+    const iter = rx.messages()[Symbol.asyncIterator]()
+    const first = await iter.next()
+    expect(first.value).toBe('genuine-after-bogus')
+    tx.close(); rx.close()
+
+    // PQ media lane: seals & opens unordered frames, rejects forged/replayed frames without DoS-locking on forged first frame
+    const sender = createMediaFrameCipher(offerer.lane('media'))
+    const receiver = createMediaFrameCipher(answerer.lane('media'))
+    const badMedia = new Uint8Array(48)
+    badMedia[0] = 3
+    badMedia.fill(0x55, 1)
+    expect(await receiver.openFrame(badMedia)).toBeNull()
+    const f1 = await sender.sealFrame(new Uint8Array([1, 2, 3, 4]))
+    const f2 = await sender.sealFrame(new Uint8Array([5, 6, 7, 8]))
+    expect(await receiver.openFrame(f2)).toEqual(new Uint8Array([5, 6, 7, 8]))
+    expect(await receiver.openFrame(f1)).toEqual(new Uint8Array([1, 2, 3, 4]))
+    expect(await receiver.openFrame(f1)).toBeNull() // replay rejected
+    const tampered = f2.slice(); tampered[tampered.length - 1]! ^= 1
+    expect(await receiver.openFrame(tampered)).toBeNull()
+    sender.erase(); receiver.erase()
   })
 })

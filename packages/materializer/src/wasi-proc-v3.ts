@@ -1,4 +1,5 @@
 import { AskedOtherwiseError, AsksOutsideError, givenAnswers, MAX_BODY_BYTES, readAnswers, type ExchangeHost } from './wasi-exchange.js'
+import { emptyTmp, readProcTmp, TMP_FIRST_INO, writeProcTmp, type ProcTmp } from './wasi-proc-tmp.js'
 import type { WorkingSet } from './hot-pages.js'
 import { pushAll } from './push-all.js'
 import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
@@ -171,6 +172,8 @@ export interface WasiProcV3Output {
   readonly stderrRef?: string
   /** The directory that the first process was in when it ended. Without one it was `/`, where every run begins, or one that is gone. */
   readonly cwd?: string
+  /** The persisted `/tmp` snapshot (`chronolog-proc-tmp/v4`) when `persistTmp` or `tmpRoot` was requested and `/tmp` is non-empty. */
+  readonly tmpRoot?: string
   readonly commands: readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
   readonly writes: Readonly<Record<string, readonly { readonly command: string; readonly arguments: JsonValue }[]>>
   readonly usage: UsageVector
@@ -1461,6 +1464,8 @@ export class DemandVfs {
     readonly timeMs: number
     /** The nanoseconds since the run began. */
     readonly passed?: () => bigint
+    /** Optional hydrated `/tmp` snapshot (`chronolog-proc-tmp/v4`) for runs that persist `/tmp`. */
+    readonly initialTmp?: ProcTmp | null
     readonly onMissing: (hash: string) => never
   }) {
     this.#posix = options.posix === true
@@ -1474,6 +1479,59 @@ export class DemandVfs {
     this.#store = { cas: options.cas, partition: options.partition, onMissingCas: options.onMissing }
     this.tmpNodes.set('/tmp', { kind: 'dir', ino: 2, mode: 0o777, updatedAtMs: options.timeMs })
     if (this.#posix) this.tmpNodes.set('/nix', { kind: 'dir', ino: 23, mode: 0o755, updatedAtMs: options.timeMs })
+    if (options.initialTmp) {
+      this.#nextIno = Math.max(this.#nextIno, options.initialTmp.nextIno)
+      for (const [sub, dir] of options.initialTmp.dirs) {
+        if (!sub.startsWith('/')) continue
+        this.tmpNodes.set(`/tmp${sub}`, { kind: 'dir', ino: dir.ino, mode: dir.mode, updatedAtMs: Number(dir.mtimeNs / 1_000_000n), mtimeNs: dir.mtimeNs })
+      }
+      for (const [sub, file] of options.initialTmp.files) {
+        if (!sub.startsWith('/')) continue
+        this.tmpNodes.set(`/tmp${sub}`, {
+          kind: 'file', ino: file.ino, mode: file.mode ?? (file.file.isProgram ? 0o755 : 0o644),
+          ...(file.mode === null ? { unset: true } : {}),
+          file: file.file, updatedAtMs: Number(file.mtimeNs / 1_000_000n), mtimeNs: file.mtimeNs,
+        })
+      }
+      for (const [sub, link] of options.initialTmp.symlinks) {
+        if (!sub.startsWith('/')) continue
+        this.tmpNodes.set(`/tmp${sub}`, { kind: 'symlink', ino: link.ino, mode: 0o777, target: link.target, updatedAtMs: Number(link.mtimeNs / 1_000_000n), mtimeNs: link.mtimeNs })
+      }
+    }
+  }
+
+  /** Export `/tmp` contents in canonical `chronolog-proc-tmp/v4` form, or `null` if file bytes exceed `maxBytes`. */
+  exportTmp(maxBytes: number): ProcTmp | null {
+    const tmp = emptyTmp()
+    const entries = [...this.tmpNodes.entries()]
+      .filter(([path]) => path.startsWith('/tmp/'))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    if (entries.length === 0) return tmp
+    let maxIno = TMP_FIRST_INO - 1
+    for (const [, node] of entries) {
+      if (node.ino >= TMP_FIRST_INO && node.ino > maxIno) maxIno = node.ino
+    }
+    let nextIno = Math.max(TMP_FIRST_INO, maxIno + 1)
+    const assigned = new Set<number>()
+    let total = 0
+    for (const [path, node] of entries) {
+      const sub = path.slice('/tmp'.length)
+      const ino = node.ino >= TMP_FIRST_INO && !assigned.has(node.ino) ? node.ino : nextIno++
+      assigned.add(ino)
+      const mtimeNs = node.mtimeNs ?? BigInt(Math.max(0, Math.floor(node.updatedAtMs))) * 1_000_000n
+      if (node.kind === 'dir') {
+        tmp.dirs.set(sub, { ino, mode: node.mode, mtimeNs })
+      } else if (node.kind === 'file') {
+        const file = node.file ?? this.file(new Uint8Array(0))
+        const stored = file.stored()
+        if ((total += stored) > maxBytes) return null
+        tmp.files.set(sub, { file, stored, ino, mode: node.unset === true ? null : node.mode, mtimeNs })
+      } else {
+        tmp.symlinks.set(sub, { ino, target: node.target ?? '', mtimeNs })
+      }
+    }
+    tmp.nextIno = nextIno
+    return tmp
   }
 
   #prollyGet(vfsPath: string): VfsEntry | null {
@@ -4529,6 +4587,10 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     if (!(error instanceof CanonicalError)) throw error
     return unusable
   }
+  if (inputs.tmpRoot !== undefined && (typeof inputs.tmpRoot !== 'string' || !CAS_REF_RE.test(inputs.tmpRoot))) return unusable
+  if (inputs.persistTmp !== undefined && typeof inputs.persistTmp !== 'boolean') return unusable
+  const inputTmpRoot = typeof inputs.tmpRoot === 'string' ? inputs.tmpRoot : undefined
+  const persistTmp = inputs.persistTmp === true || inputTmpRoot !== undefined
   const stdin = await wasiProcV3Stdin(cas, inputs, readPart)
   if (stdin === null) return unusable
   const answers = inputs.answers === undefined ? undefined : readAnswers(inputs.answers)
@@ -4664,8 +4726,14 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         })
         const admittedCas = new Set<string>()
         const time = new RunTime(() => fuel.used)
+        const filesCas = options.observer?.filesFrom?.(cas) ?? cas
+        let initialTmp: ProcTmp | null = null
+        if (inputTmpRoot !== undefined) {
+          initialTmp = await readProcTmp({ cas: filesCas, partition: readPart, onMissingCas: onMissing }, inputTmpRoot, descriptor.maxMemoryBytes)
+          if (initialTmp === null) return unusable
+        }
         const vfs = new DemandVfs({
-          cas: options.observer?.filesFrom?.(cas) ?? cas,
+          cas: filesCas,
           partition: readPart,
           treeRoot,
           packages: effectivePackages,
@@ -4673,6 +4741,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           posix: descriptor.processes === WASI_PROC_V3_PROCESSES_V1,
           timeMs,
           passed: () => time.ns,
+          initialTmp,
           onMissing,
         })
         const shared: SharedProcState = {
@@ -4805,11 +4874,20 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const commands = vfs.stagedVfsCommands(drive)
           vfs.flushChronologWrites(blobs)
           const reads = readsSoFar(vfs, shared)
+          let tmpRoot: string | undefined
+          if (persistTmp) {
+            const exportedTmp = vfs.exportTmp(descriptor.maxMemoryBytes)
+            if (exportedTmp === null) return { output: { rejected: 'wasi:output_too_large' }, reads }
+            const writtenTmp = await writeProcTmp(cas, exportedTmp, partition)
+            if (writtenTmp === null) return { output: { rejected: 'wasi:output_too_large' }, reads }
+            tmpRoot = writtenTmp
+          }
           let output: WasiProcV3Output = {
             ...(res.signal === null ? { exitCode: res.exitCode } : { exitCode: 128 + res.signal, signal: res.signal }),
             stdout: recordedText(res.stdout) ?? '',
             stderr: recordedText(res.stderr) ?? '',
             ...(res.cwd === undefined ? {} : { cwd: res.cwd }),
+            ...(tmpRoot === undefined ? {} : { tmpRoot }),
             commands,
             writes: shared.stagedWrites,
             usage: fuel.usage(),
@@ -4834,7 +4912,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const result = { output: output as unknown as JsonValue, reads }
           // A candidate must never enter the shared cache before audit. For private groups, memoize only
           // blob-free pure runs so a cache hit never references uncopied private CAS nodes.
-          if (memoKey !== undefined && instantiate === undefined && readsNoMoreThanRoot(reads) && (partition === 'public' || blobs.length === 0)) {
+          if (memoKey !== undefined && instantiate === undefined && readsNoMoreThanRoot(reads) && (partition === 'public' || (blobs.length === 0 && tmpRoot === undefined))) {
             await storePureWasiProcV3Memo(memoKey, result, cas, partition, writes)
           }
           return result

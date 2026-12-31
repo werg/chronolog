@@ -26,7 +26,7 @@ import type { LogApplicationSession } from './log-application.js'
 import { openWorkerWebRtcConnection, type ApplicationWorkerEndpoint, type WorkerWebRtcConnection } from './worker-transport.js'
 
 import { LOG_RTC_SIGNAL_TOPIC } from './log-signal-constants.js'
-import { LinkError, LinkKemOffer, answerLinkKem, sealFrameLane, sealLiveLane, sealStreams, type LinkKeys, type LinkLaneKeys } from './log-link.js'
+import { LinkError, LinkKemOffer, answerLinkKem, sealFrameLane, sealLiveLane, sealMedia, sealStreams, type LinkKeys, type LinkLaneKeys } from './log-link.js'
 import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
 import { PEER_LIVE_MESSAGE_LIMITS } from '@chronolog/records'
 
@@ -185,7 +185,8 @@ export function logPeerSignaling(app: LogApplicationSession, peer: PrincipalId, 
       return true
     }
     // A description of the wrong kind for this side's role
-    return true
+    refuse('LINK_KEM_INVALID')
+    return false
   }
   /** When the peer signed the latest message this attempt took from it. */
   let lastHeardAt = -Infinity
@@ -305,9 +306,9 @@ export interface LogPeerSignaling extends PeerSignaling {
 }
 
 /** The keys of every lane of a link, exported once and the link secret erased. */
-function linkLanes(keys: LinkKeys): { readonly facts: LinkLaneKeys; readonly live: LinkLaneKeys; readonly reliable: LinkLaneKeys; readonly app: LinkLaneKeys } {
+function linkLanes(keys: LinkKeys): { readonly facts: LinkLaneKeys; readonly live: LinkLaneKeys; readonly reliable: LinkLaneKeys; readonly app: LinkLaneKeys; readonly media: LinkLaneKeys } {
   try {
-    return { facts: keys.lane('facts'), live: keys.lane('live'), reliable: keys.lane('reliable'), app: keys.lane('app') }
+    return { facts: keys.lane('facts'), live: keys.lane('live'), reliable: keys.lane('reliable'), app: keys.lane('app'), media: keys.lane('media') }
   } finally { keys.erase() }
 }
 
@@ -373,7 +374,7 @@ export function sealDirectLogConnection(
   return {
     peer,
     peerSession,
-    session: { ...connection.session, streams: sealStreams(connection.session.streams, lanes.app) },
+    session: { ...connection.session, media: sealMedia(connection.session.media, lanes.media), streams: sealStreams(connection.session.streams, lanes.app) },
     facts: sealFrameLane(connection.data, lanes.facts),
     live: sealLiveLane(connection.live, lanes.live, { maxFrameBytes: PEER_LIVE_MESSAGE_LIMITS.frameBytes }),
     signal: connection.signal,

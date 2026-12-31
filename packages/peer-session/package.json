@@ -19,6 +19,7 @@
     "./approval-window": "./src/approval-page.ts",
     "./webrtc-native": "./src/webrtc-native.ts",
     "./kernel": "./src/kernel.ts",
+    "./sandbox": "./src/sandbox.ts",
     "./mirror": "./src/mirror.ts",
     "./workerd-plugin": "./src/workerd-plugin.ts",
     "./reducer-worker": "./src/reducer-worker.ts",

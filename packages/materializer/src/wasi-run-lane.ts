@@ -12,6 +12,7 @@
  * checked: the worker's runs share one store while the session's store is the same and has deleted
  * nothing, so a program or package one run loaded is neither fetched nor checked again.
  */
+import { perfCount } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casTransferBatches, type BytesStoreEntry, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { fromWireError, parseCasStoreKey, toWireError, type ReducerWorkerEndpoint, type WireError } from './reducer-host.js'
@@ -101,7 +102,10 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: W
       idleTimer = null
       const worker = idle
       idle = null
-      if (worker !== null) end(worker)
+      if (worker !== null) {
+        perfCount('wasi-run-lane.idle-evict')
+        end(worker)
+      }
     }, idleMs)
     if (typeof (idleTimer as { unref?: () => void }).unref === 'function') {
       (idleTimer as { unref: () => void }).unref()
@@ -119,6 +123,7 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: W
     return id
   }
   const start = (): LaneWorker => {
+    perfCount('wasi-run-lane.spawn')
     const endpoint = spawn()
     let ready!: () => void
     let rejectStartup!: (error: Error) => void
@@ -209,7 +214,10 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: W
           outcome()
         }
         // The run stops where it is: its worker ends, and with it all the run computed.
-        const onAbort = (): void => { settle(() => { reject(signal.reason) }, false) }
+        const onAbort = (): void => {
+          perfCount('wasi-run-lane.abort-evict')
+          settle(() => { reject(signal.reason) }, false)
+        }
         signal.addEventListener('abort', onAbort, { once: true })
         const fail = (error: unknown): void => { settle(() => { reject(error) }, false) }
         worker.fail = fail
@@ -273,7 +281,10 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: W
       clearIdleTimer()
       const worker = idle
       idle = null
-      if (worker !== null) end(worker)
+      if (worker !== null) {
+        perfCount('wasi-run-lane.trim-idle')
+        end(worker)
+      }
     },
     close() {
       generation++

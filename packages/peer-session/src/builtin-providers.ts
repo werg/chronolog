@@ -21,13 +21,18 @@ export const SQLITE_PROVIDER_ID: string = DEFAULT_RUNTIME_MANIFEST.builtins['chr
  * - `{ load }`: the caller compiles it (say, from a module the page compiled while it booted).
  */
 export type SqliteProviderSource =
-  | { readonly url?: undefined; readonly module?: undefined; readonly load?: undefined }
-  | { readonly url: string | URL; readonly fetch?: typeof fetch }
-  | { readonly module: WebAssembly.Module }
-  | { readonly load: (context: BuiltinLoadContext) => Promise<WebAssembly.Module> }
+  | { readonly url?: undefined; readonly module?: undefined; readonly load?: undefined; readonly bytes?: () => Promise<Uint8Array | null> }
+  | { readonly url: string | URL; readonly fetch?: typeof fetch; readonly bytes?: () => Promise<Uint8Array | null> }
+  | { readonly module: WebAssembly.Module; readonly bytes?: () => Promise<Uint8Array | null> }
+  | { readonly load: (context: BuiltinLoadContext) => Promise<WebAssembly.Module>; readonly bytes?: () => Promise<Uint8Array | null> }
 
 /** Fetch a WebAssembly module, reporting bytes as they arrive, then compile it. */
-export async function fetchWasmModule(url: string | URL, context: BuiltinLoadContext, fetchImpl: typeof fetch = fetch): Promise<WebAssembly.Module> {
+export async function fetchWasmModule(
+  url: string | URL,
+  context: BuiltinLoadContext,
+  fetchImpl: typeof fetch = fetch,
+  onBytes?: (bytes: Uint8Array) => void,
+): Promise<WebAssembly.Module> {
   const init: RequestInit & { priority?: 'high' | 'low' } = { signal: context.signal, priority: context.priority }
   const response = await fetchImpl(url, init)
   if (!response.ok) throw new Error(`BUILTIN_FETCH_FAILED:${response.status}`)
@@ -52,12 +57,14 @@ export async function fetchWasmModule(url: string | URL, context: BuiltinLoadCon
     let at = 0
     for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength }
   }
+  onBytes?.(bytes)
   context.progress({ phase: 'compiling', loadedBytes: bytes.byteLength, totalBytes: bytes.byteLength })
   return compileWasm(bytes, 'builtin-provider', { cacheCode: true })
 }
 
 /** The `chronolog:sqlite` provider: SQLite-CAS, loaded when a program first needs it (or a hint asks). */
 export function sqliteProvider(source: SqliteProviderSource = {}): BuiltinProvider<'chronolog:sqlite'> {
+  let cachedBytes: Uint8Array | null = null
   return {
     builtin: 'chronolog:sqlite',
     id: SQLITE_PROVIDER_ID,
@@ -66,19 +73,33 @@ export function sqliteProvider(source: SqliteProviderSource = {}): BuiltinProvid
       let wasmModule: WebAssembly.Module | undefined
       if ('module' in source && source.module !== undefined) wasmModule = source.module
       else if ('load' in source && source.load !== undefined) wasmModule = await source.load(context)
-      else if ('url' in source && source.url !== undefined) wasmModule = await fetchWasmModule(source.url, context, 'fetch' in source && source.fetch !== undefined ? source.fetch : fetch)
+      else if ('url' in source && source.url !== undefined) {
+        wasmModule = await fetchWasmModule(
+          source.url,
+          context,
+          'fetch' in source && source.fetch !== undefined ? source.fetch : fetch,
+          bytes => { cachedBytes = bytes },
+        )
+      }
       context.progress({ phase: 'compiling' })
       const { createSqliteCasDriver } = await import(/*! @chronolog-lazy */ 'chronolog-db')
       return createSqliteCasDriver(wasmModule === undefined ? {} : { wasmModule })
     },
     async bytes() {
+      if (cachedBytes !== null) return cachedBytes
+      if (source.bytes !== undefined) {
+        const provided = await source.bytes()
+        if (provided !== null) cachedBytes = provided
+        return provided
+      }
       if ('module' in source && source.module !== undefined) return null
       if ('load' in source && source.load !== undefined) return null
       if ('url' in source && source.url !== undefined) {
         const fetchImpl = 'fetch' in source && source.fetch !== undefined ? source.fetch : fetch
         const res = await fetchImpl(source.url)
         if (!res.ok) return null
-        return new Uint8Array(await res.arrayBuffer())
+        cachedBytes = new Uint8Array(await res.arrayBuffer())
+        return cachedBytes
       }
       const { ownSqliteWasmBytes } = await import(/*! @chronolog-lazy */ 'chronolog-db')
       return ownSqliteWasmBytes()

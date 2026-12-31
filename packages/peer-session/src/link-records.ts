@@ -2,7 +2,7 @@ import { perfCount, utf8 } from '@chronolog/canonical'
 import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256 } from '@chronolog/crypto'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import type { LiveMessageConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
-import type { PeerDataStream, PeerDataStreamOptions, PeerStreamsController } from '@chronolog/transport-webrtc'
+import type { PeerDataStream, PeerDataStreamOptions, PeerMediaController, PeerStreamsController } from '@chronolog/transport-webrtc'
 
 /** Builds that speak different protocols derive different keys, so nothing one sends opens at the other. */
 export const LINK_SUITE = `chronolog/link/${CHRONOLOG_PROTOCOL}`
@@ -349,13 +349,19 @@ function sealStream(raw: PeerDataStream, keys: LinkLaneKeys, options: LinkCipher
         for await (const message of raw.messages(signal)) {
           // Nothing unsealed is taken
           if (!(message instanceof Uint8Array) || message.length < STREAM_HEADER + TAG_BYTES || message[0] !== 2) continue
-          if (opener === null) {
+          let candidate = opener
+          if (candidate === null) {
             const peerInstance = message.slice(1, 1 + STREAM_INSTANCE_BYTES)
-            opener = new LinkOpener(streamKey(keys.receive, raw.label, peerInstance), raw.ordered ? 'monotonic' : 'window', Uint8Array.of(2, ...peerInstance))
+            candidate = new LinkOpener(streamKey(keys.receive, raw.label, peerInstance), raw.ordered ? 'monotonic' : 'window', Uint8Array.of(2, ...peerInstance))
           }
           let plaintext: Uint8Array | null
-          try { plaintext = await opener.open(message) } catch { plaintext = null }
-          if (plaintext === null || plaintext.length < 1) continue
+          try { plaintext = await candidate.open(message) } catch { plaintext = null }
+          if (plaintext === null || plaintext.length < 1) {
+            // Do not lock onto an unauthenticated peerInstance from a bogus first message
+            if (opener === null) candidate.erase()
+            continue
+          }
+          if (opener === null) opener = candidate
           if (plaintext[0] === STREAM_TEXT) yield decoder.decode(plaintext.subarray(1))
           else if (plaintext[0] === STREAM_BYTES) yield plaintext.slice(1)
         }
@@ -376,5 +382,117 @@ export function sealStreams(raw: PeerStreamsController, keys: LinkLaneKeys, opti
     get unavailableReason() { return raw.unavailableReason },
     open: (label: string, streamOptions?: PeerDataStreamOptions) => sealStream(raw.open(label, streamOptions), keys, options),
     onStream: listener => raw.onStream(stream => listener(sealStream(stream, keys, options))),
+  }
+}
+
+const MEDIA_PREFIX = 3
+
+function mediaKey(key: Uint8Array, instance: Uint8Array): Uint8Array {
+  const info = new Uint8Array(utf8(`${LINK_SUITE}/media/`).length + instance.length)
+  info.set(utf8(`${LINK_SUITE}/media/`))
+  info.set(instance, info.length - instance.length)
+  return hkdfSha256(key, new Uint8Array(0), info, LINK_KEY_BYTES)
+}
+
+/**
+ * Post-quantum SFrame-style AES-256-GCM cipher for individual RTP encoded media frames (`media`
+ * lane exported from the ML-KEM-768 link secret). Uses a replay window for unordered RTP frames
+ * and verifies every frame before accepting a sender instance id.
+ */
+export interface MediaFrameCipher {
+  sealFrame(plaintext: Uint8Array): Promise<Uint8Array>
+  openFrame(ciphertext: Uint8Array): Promise<Uint8Array | null>
+  erase(): void
+}
+
+export function createMediaFrameCipher(keys: LinkLaneKeys, options: LinkCipherOptions = {}): MediaFrameCipher {
+  const instance = globalThis.crypto.getRandomValues(new Uint8Array(STREAM_INSTANCE_BYTES))
+  const sealer = new LinkSealer(mediaKey(keys.send, instance), { inline: true, ...options }, Uint8Array.of(MEDIA_PREFIX, ...instance))
+  let opener: LinkOpener | null = null
+  return {
+    sealFrame: plaintext => sealer.seal(plaintext),
+    async openFrame(ciphertext) {
+      if (ciphertext.length < STREAM_HEADER + TAG_BYTES || ciphertext[0] !== MEDIA_PREFIX) return null
+      let candidate = opener
+      if (candidate === null) {
+        const peerInstance = ciphertext.slice(1, 1 + STREAM_INSTANCE_BYTES)
+        candidate = new LinkOpener(mediaKey(keys.receive, peerInstance), 'window', Uint8Array.of(MEDIA_PREFIX, ...peerInstance))
+      }
+      let plaintext: Uint8Array | null
+      try { plaintext = await candidate.open(ciphertext) } catch { plaintext = null }
+      if (plaintext === null) {
+        if (opener === null) candidate.erase()
+        return null
+      }
+      if (opener === null) opener = candidate
+      return plaintext
+    },
+    erase() {
+      sealer.erase()
+      opener?.erase()
+    },
+  }
+}
+
+interface EncodedFrameLike { data: ArrayBuffer }
+interface EncodedStreamsHost {
+  createEncodedStreams?: () => { readonly readable: ReadableStream<EncodedFrameLike>; readonly writable: WritableStream<EncodedFrameLike> }
+}
+
+function attachMediaTransform(target: unknown, direction: 'send' | 'receive', keys: LinkLaneKeys, options: LinkCipherOptions): void {
+  const host = target as EncodedStreamsHost | null | undefined
+  if (typeof host?.createEncodedStreams !== 'function' || typeof TransformStream === 'undefined') return
+  try {
+    const { readable, writable } = host.createEncodedStreams()
+    const cipher = createMediaFrameCipher(keys, options)
+    const transform = new TransformStream<EncodedFrameLike, EncodedFrameLike>({
+      async transform(frame, controller) {
+        const input = new Uint8Array(frame.data)
+        if (direction === 'send') {
+          const sealed = await cipher.sealFrame(input)
+          frame.data = sealed.buffer.slice(sealed.byteOffset, sealed.byteOffset + sealed.byteLength) as ArrayBuffer
+          controller.enqueue(frame)
+        } else {
+          const opened = await cipher.openFrame(input)
+          if (opened !== null) {
+            frame.data = opened.buffer.slice(opened.byteOffset, opened.byteOffset + opened.byteLength) as ArrayBuffer
+            controller.enqueue(frame)
+          }
+        }
+      },
+      flush() { cipher.erase() },
+    })
+    void readable.pipeThrough(transform).pipeTo(writable).catch(() => { cipher.erase() })
+  } catch { /* streams already attached or unsupported by this runtime */ }
+}
+
+/**
+ * Wraps a WebRTC `PeerMediaController` to seal outgoing and open incoming RTP media frames under
+ * the ML-KEM-768 link's `media` lane via WebRTC Encoded Streams when the runtime supports them.
+ */
+export function sealMedia(raw: PeerMediaController, keys: LinkLaneKeys, options: LinkCipherOptions = {}): PeerMediaController {
+  return {
+    get available() { return raw.available },
+    get unavailableReason() { return raw.unavailableReason },
+    addTrack(track, ...streams) {
+      const sender = raw.addTrack(track, ...streams)
+      attachMediaTransform(sender, 'send', keys, options)
+      return sender
+    },
+    removeTrack: sender => raw.removeTrack(sender),
+    addTransceiver(kindOrTrack, init) {
+      const transceiver = raw.addTransceiver(kindOrTrack, init) as { sender?: unknown; receiver?: unknown } | null | undefined
+      attachMediaTransform(transceiver?.sender, 'send', keys, options)
+      attachMediaTransform(transceiver?.receiver, 'receive', keys, options)
+      return transceiver
+    },
+    getTransceivers: () => raw.getTransceivers(),
+    onTrack: listener => raw.onTrack(event => {
+      const receiver = (event as { readonly receiver?: unknown }).receiver ?? (event.transceiver as { readonly receiver?: unknown } | undefined)?.receiver
+      attachMediaTransform(receiver, 'receive', keys, options)
+      listener(event)
+    }),
+    restartIce: () => raw.restartIce(),
+    onNegotiationFailed: listener => raw.onNegotiationFailed(listener),
   }
 }

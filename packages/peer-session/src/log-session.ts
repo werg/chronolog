@@ -7917,6 +7917,7 @@ export class LogSession {
   /** The service holds this build's heavy builtins (`chronolog:sqlite`). Kept over a restart, so a device asks once. */
   #builtinsThere = false
   #carriedBuiltins = false
+  #carryingBuiltins = false
 
   /** Whether this device should see to it that the log has the interpreter its genesis names (`carryInterpreter`). */
   get owesInterpreter(): boolean {
@@ -7951,7 +7952,7 @@ export class LogSession {
    * while SQL pages carry their exact SQLite wasm + shim for future/divergent builds.
    */
   async carryBuiltins(options?: { readonly getWasmBytes?: () => Promise<Uint8Array | null>; readonly force?: boolean }): Promise<void> {
-    if (!this.owesBuiltins || this.#savesData() || this.foregroundBusy || this.#pendingOutbox.length > 0) return
+    if (!this.owesBuiltins || this.#carryingBuiltins || this.#savesData() || this.foregroundBusy || this.#pendingOutbox.length > 0) return
     if (options?.force !== true) {
       const cas = this.#modulePrograms?.options.cas
       const bindings = this.#authorityView?.latest().registers.bindings
@@ -7967,18 +7968,23 @@ export class LogSession {
       }
       if (!usesSqlite) return
     }
-    this.#carriedBuiltins = true
-    await this.#whileOpen(async () => {
-      const host = this.host!, { carryBuiltin, ownSqliteBody } = await import('./builtin-in-log.js')
-      const getBody = async (): Promise<Uint8Array | null> => {
-        const raw = options?.getWasmBytes !== undefined ? await options.getWasmBytes() : undefined
-        return ownSqliteBody(raw)
-      }
-      if (!await carryBuiltin(SQLITE_BUILTIN_REF, getBody, this.#contentProbe(host), (cas, hashes, root) => this.#requested(() => this.#putNodes(cas, host, hashes, [root])))) return
-      this.#at.holds.add(parseCasRef(SQLITE_BUILTIN_REF))
-      this.#builtinsThere = true
-      this.#store?.putBuiltinsThere(true)
-    })
+    this.#carryingBuiltins = true
+    try {
+      await this.#whileOpen(async () => {
+        const host = this.host!, { carryBuiltin, ownSqliteBody } = await import('./builtin-in-log.js')
+        const getBody = async (): Promise<Uint8Array | null> => {
+          const raw = options?.getWasmBytes !== undefined ? await options.getWasmBytes() : undefined
+          return ownSqliteBody(raw)
+        }
+        if (!await carryBuiltin(SQLITE_BUILTIN_REF, getBody, this.#contentProbe(host), (cas, hashes, root) => this.#requested(() => this.#putNodes(cas, host, hashes, [root])))) return
+        this.#carriedBuiltins = true
+        this.#at.holds.add(parseCasRef(SQLITE_BUILTIN_REF))
+        this.#builtinsThere = true
+        this.#store?.putBuiltinsThere(true)
+      })
+    } finally {
+      this.#carryingBuiltins = false
+    }
   }
 
   /**

@@ -3,6 +3,8 @@ import { copyFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, extname, isAbsolute, join, resolve } from 'node:path'
 
+export type WorkerdOmittedEmbeddedWasm = 'wasm-native' | 'tree' | 'rights' | 'mldsa65'
+
 export interface WorkerdWasmPluginOptions {
   /** Directory where `.wasm` assets will be copied alongside the Worker bundle. */
   readonly outDir: string
@@ -10,17 +12,47 @@ export interface WorkerdWasmPluginOptions {
   readonly rootDir?: string
   /** Optional callback notified whenever a `.wasm` asset is copied. */
   readonly onAsset?: (fileName: string, sourcePath: string) => void
+  /**
+   * Embedded base64 WASM fallback modules to stub out in single-file Worker bundles.
+   * Defaults to `['wasm-native']` (the ~3.8 MB native proof prover/checker modules cannot run
+   * dynamically on workerd). Callers that statically install `state-tree.wasm`, `rights.wasm`,
+   * or `mldsa65.wasm` can also include `'tree'`, `'rights'`, or `'mldsa65'`.
+   */
+  readonly omitEmbeddedWasm?: readonly WorkerdOmittedEmbeddedWasm[]
 }
 
 interface EsbuildPluginBuildLike {
   onResolve(
     options: { readonly filter: RegExp },
-    callback: (args: { readonly path: string; readonly resolveDir: string }) => { readonly path: string; readonly external?: boolean; readonly namespace?: string },
+    callback: (args: { readonly path: string; readonly resolveDir: string }) => { readonly path: string; readonly external?: boolean; readonly namespace?: string } | undefined,
   ): void
   onLoad(
     options: { readonly filter: RegExp; readonly namespace?: string },
-    callback: () => { readonly contents: string; readonly loader: 'js' },
+    callback: (args: { readonly path: string }) => { readonly contents: string; readonly loader: 'js' },
   ): void
+}
+
+function readRightsRef(resolveDir: string, root: string): string {
+  const candidates = [
+    join(resolveDir, 'rights-wasm.ts'),
+    join(root, 'packages/authority/src/rights-wasm.ts'),
+    join(root, 'node_modules/@chronolog/peer-session/rights-wasm.mjs'),
+  ]
+  for (const file of candidates) {
+    try {
+      const m = readFileSync(file, 'utf8').match(/RIGHTS_REF\s*=\s*['"](cas:sha256-[0-9a-f]{64})['"]/u)
+      if (m?.[1]) return m[1]
+    } catch { /* try next */ }
+  }
+  return ''
+}
+
+const EMBEDDED_WASM_STUBS: Readonly<Record<string, (rightsRef: string) => string>> = {
+  'wasm-native-prover-wasm': () => 'export const WASM_NATIVE_PROVER_WASM = { bytes: () => { throw new Error("WASM_NATIVE_PROVER_UNAVAILABLE_ON_WORKERD"); } };',
+  'wasm-native-checker-wasm': () => 'export const WASM_NATIVE_CHECKER_WASM = { bytes: () => { throw new Error("WASM_NATIVE_CHECKER_UNAVAILABLE_ON_WORKERD"); } };',
+  'tree-wasm': () => 'export const TREE_WASM = { base64: "" };',
+  'rights-wasm': rightsRef => `export const RIGHTS_REF = ${JSON.stringify(rightsRef)};\nexport const RIGHTS_WASM = { base64: "" };`,
+  'mldsa65-wasm': () => 'export const MLDSA65_WASM = { base64: "" };',
 }
 
 /**
@@ -47,6 +79,7 @@ function locateWasm(specifier: string, resolveDir: string, root: string): string
  *   resolution, never a hardcoded `node_modules` path, and output names carry a content hash so
  *   same-named files from different packages cannot collide.
  * - Stubs `node:module` / `module` (`createRequire`) cleanly for workerd compatibility.
+ * - Omits dead embedded base64 WASM modules (`omitEmbeddedWasm`, defaulting to `['wasm-native']`).
  */
 export function createWorkerdWasmPlugin(options: WorkerdWasmPluginOptions): {
   readonly name: string
@@ -54,6 +87,15 @@ export function createWorkerdWasmPlugin(options: WorkerdWasmPluginOptions): {
 } {
   const root = resolve(options.rootDir ?? process.cwd())
   const outDir = resolve(options.outDir)
+  const omit = new Set<WorkerdOmittedEmbeddedWasm>(options.omitEmbeddedWasm ?? ['wasm-native'])
+  const omittedStems = new Set<string>()
+  if (omit.has('wasm-native')) {
+    omittedStems.add('wasm-native-prover-wasm')
+    omittedStems.add('wasm-native-checker-wasm')
+  }
+  if (omit.has('tree')) omittedStems.add('tree-wasm')
+  if (omit.has('rights')) omittedStems.add('rights-wasm')
+  if (omit.has('mldsa65')) omittedStems.add('mldsa65-wasm')
 
   return {
     name: 'chronolog-workerd-wasm',
@@ -72,6 +114,25 @@ export function createWorkerdWasmPlugin(options: WorkerdWasmPluginOptions): {
           return { path: `./${name}`, external: true }
         },
       )
+      if (omittedStems.size > 0) {
+        builder.onResolve(
+          { filter: /(?:wasm-native-(?:prover|checker)-wasm|tree-wasm|rights-wasm|mldsa65-wasm)(?:-[A-Za-z0-9_]+)?\.(?:m?js|ts)$/u },
+          args => {
+            const match = /(wasm-native-prover-wasm|wasm-native-checker-wasm|tree-wasm|rights-wasm|mldsa65-wasm)/u.exec(args.path)
+            if (!match || !omittedStems.has(match[1]!)) return undefined
+            const stem = match[1]!
+            const suffix = stem === 'rights-wasm' ? `:${readRightsRef(args.resolveDir, root)}` : ''
+            return { path: `${stem}${suffix}`, namespace: 'chronolog-workerd-embedded-wasm-stub' }
+          },
+        )
+        builder.onLoad({ filter: /.*/, namespace: 'chronolog-workerd-embedded-wasm-stub' }, args => {
+          const sep = args.path.indexOf(':')
+          const stem = sep < 0 ? args.path : args.path.slice(0, sep)
+          const rightsRef = sep < 0 ? '' : args.path.slice(sep + 1)
+          const make = EMBEDDED_WASM_STUBS[stem]
+          return { contents: make ? make(rightsRef) : 'export {};', loader: 'js' }
+        })
+      }
       builder.onResolve({ filter: /^(?:node:)?module$/ }, () => ({
         path: 'chronolog-workerd-empty-module',
         namespace: 'chronolog-workerd-stub',

@@ -25,12 +25,15 @@ import {
   LinkError,
   LinkOpener,
   LinkSealer,
+  createMediaFrameCipher,
   sealFrameLane,
   sealLiveLane,
+  sealMedia,
   sealStreams,
   type LinkCipherOptions,
   type LinkLaneKeys,
   type LinkOrder,
+  type MediaFrameCipher,
 } from './link-records.js'
 
 export {
@@ -42,12 +45,15 @@ export {
   LinkError,
   LinkOpener,
   LinkSealer,
+  createMediaFrameCipher,
   sealFrameLane,
   sealLiveLane,
+  sealMedia,
   sealStreams,
   type LinkCipherOptions,
   type LinkLaneKeys,
   type LinkOrder,
+  type MediaFrameCipher,
 }
 
 export type LinkRole = 'offerer' | 'answerer'

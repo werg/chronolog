@@ -1,0 +1,115 @@
+import { describe, expect, it } from 'vitest'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
+import {
+  executeWasiProcV3,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT,
+  WASI_PROC_V3_PROCESSES_V1,
+  WASI_PROC_V3_PROFILE,
+  type WasiProcV3Descriptor,
+  type WasiProcV3Output,
+} from './wasi-proc-v3.js'
+import { wat } from './wasi-proc-v3-test-fixture.js'
+
+const WRITER_WAT = `(module
+  (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "tmp/sub")
+  (data (i32.const 32) "tmp/sub/hello.txt")
+  (data (i32.const 64) "persisted-tmp-ok")
+  (func (export "_start")
+    (drop (call $mkdir (i32.const 3) (i32.const 16) (i32.const 7)))
+    ;; open tmp/sub/hello.txt with O_CREAT|O_TRUNC (1|8 = 9)
+    (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 32) (i32.const 17) (i32.const 9) (i64.const 64) (i64.const 64) (i32.const 0) (i32.const 100)) (i32.const 0))
+      (then (call $exit (i32.const 11))))
+    (i32.store (i32.const 112) (i32.const 64))
+    (i32.store (i32.const 116) (i32.const 16))
+    (drop (call $write (i32.load (i32.const 100)) (i32.const 112) (i32.const 1) (i32.const 120)))
+    (drop (call $close (i32.load (i32.const 100))))
+    (call $exit (i32.const 0))
+  )
+)`
+
+const READER_WAT = `(module
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_remove_directory" (func $rmdir (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "tmp/sub")
+  (data (i32.const 32) "tmp/sub/hello.txt")
+  (func (export "_start")
+    (local $fd i32)
+    (local $n i32)
+    (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 32) (i32.const 17) (i32.const 0) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 100)) (i32.const 0))
+      (then (call $exit (i32.const 21))))
+    (local.set $fd (i32.load (i32.const 100)))
+    (i32.store (i32.const 112) (i32.const 200))
+    (i32.store (i32.const 116) (i32.const 64))
+    (drop (call $read (local.get $fd) (i32.const 112) (i32.const 1) (i32.const 120)))
+    (local.set $n (i32.load (i32.const 120)))
+    (drop (call $close (local.get $fd)))
+    (i32.store (i32.const 112) (i32.const 200))
+    (i32.store (i32.const 116) (local.get $n))
+    (drop (call $write (i32.const 1) (i32.const 112) (i32.const 1) (i32.const 124)))
+    (drop (call $unlink (i32.const 3) (i32.const 32) (i32.const 17)))
+    (drop (call $rmdir (i32.const 3) (i32.const 16) (i32.const 7)))
+    (call $exit (i32.const 0))
+  )
+)`
+
+describe('wasi-proc-v3 persistent /tmp snapshots', () => {
+  it('persists /tmp across one-shot runs via chronolog-proc-tmp/v4 and omits tmpRoot once empty', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const writerRef = casRef((await putBlobDag(cas, wat(WRITER_WAT), 'public')).hash)
+    const readerRef = casRef((await putBlobDag(cas, wat(READER_WAT), 'public')).hash)
+    const baseDescriptor = (program: string): WasiProcV3Descriptor => ({
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      processes: WASI_PROC_V3_PROCESSES_V1,
+      program,
+      maxMemoryBytes: 8 * 1024 * 1024,
+      maxFuel: 50_000_000,
+    })
+
+    // Without persistTmp, tmpRoot is omitted (default ephemeral behavior)
+    const ephem = await executeWasiProcV3({
+      cas, partition: 'public', descriptor: baseDescriptor(writerRef),
+      inputs: { args: ['writer'], timeMs: 1_700_000_000_000 }, context: null,
+    })
+    expect((ephem.output as unknown as WasiProcV3Output).exitCode).toBe(0)
+    expect((ephem.output as unknown as WasiProcV3Output).tmpRoot).toBeUndefined()
+
+    // With persistTmp: true, /tmp/sub/hello.txt is persisted into tmpRoot
+    const written = await executeWasiProcV3({
+      cas, partition: 'public', descriptor: baseDescriptor(writerRef),
+      inputs: { args: ['writer'], timeMs: 1_700_000_000_000, persistTmp: true }, context: null,
+    })
+    const writeOut = written.output as unknown as WasiProcV3Output
+    expect(writeOut.exitCode).toBe(0)
+    expect(writeOut.tmpRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
+
+    // Second run hydrates /tmp from tmpRoot, reads the file, removes it, and returns no tmpRoot
+    const read = await executeWasiProcV3({
+      cas, partition: 'public', descriptor: baseDescriptor(readerRef),
+      inputs: { args: ['reader'], timeMs: 1_700_000_001_000, tmpRoot: writeOut.tmpRoot! }, context: null,
+    })
+    const readOut = read.output as unknown as WasiProcV3Output
+    expect(readOut.exitCode).toBe(0)
+    expect(readOut.stdout).toBe('persisted-tmp-ok')
+    expect(readOut.tmpRoot).toBeUndefined()
+
+    // Invalid tmpRoot input is rejected deterministically
+    const bad = await executeWasiProcV3({
+      cas, partition: 'public', descriptor: baseDescriptor(readerRef),
+      inputs: { args: ['reader'], tmpRoot: 'not-a-ref' }, context: null,
+    })
+    expect(bad.output).toEqual({ rejected: 'wasi:invalid_input' })
+  })
+})

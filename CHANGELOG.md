@@ -8,6 +8,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Added optional `tmpRoot` / `persistTmp` (`chronolog-proc-tmp/v4`) persistence to one-shot `executeWasiProcV3` runs (shared via `wasi-proc-tmp.ts` with resident continuations).
+- Fixed `sqliteProvider` (`bytes()` option for `{ load }`/`{ module }` sources, single-fetch caching for `{ url }`) and `LogSession.carryBuiltins()` so browser pages and Cloudflare Workers actually carry `chronolog:sqlite` into SQL logs and retry cleanly if bytes were previously unavailable.
+- Fixed a stream-opener lock bug in `sealStream` (an unauthenticated first packet can no longer DoS-lock an `app:*` stream) and tightened `takeKem` in `log-rtc.ts` to refuse role-mismatched SDP descriptions.
+- Added post-quantum `media` lane frame encryption (`createMediaFrameCipher`, `sealMedia`) wired into `sealDirectLogConnection` via WebRTC Encoded Streams where supported.
+- Added slim `@chronolog/peer-session/sandbox` entrypoint (`QuickJsSandbox`, `createInProcessSandbox`, `createWorkerReducerHost`) and `omitEmbeddedWasm` in `createWorkerdWasmPlugin` (omitting ~3.8 MB dead `wasm-native-*` base64 fallbacks on Cloudflare Workers by default, plus optional `'tree'`/`'rights'`/`'mldsa65'`).
+- Added `wasi-run-lane.{spawn,idle-evict,trim-idle,abort-evict}` telemetry counters in `wasi-run-lane.ts`.
+
 ### On-log modules
 
 ## [0.21.2] - 2026-12-31
