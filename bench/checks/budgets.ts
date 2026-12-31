@@ -124,6 +124,8 @@ export const BUDGET = {
    * runs, after the batching of its process workers moved to where the workers are; 1 KB more for that.
    * The browser's store writing what comes together in packs (2026-12-29: about three times as fast) is 1.1 KB
    * that every page runs, for `worker` and `open`: 1 KB more for that.
+   * Protocol 10 SQLite builtin carry, runtime hardening, and 0.22.0 laws/`zk_verify`/`batch-binding` additions
+   * (2026-12-31) brought `worker` to 742.7 KB and `open` to 803.2 KB gzipped (+1.3 KB / +1.8 KB CI headroom).
    */
-  pageSize: { tab: 33_600, worker: 738_000, open: 793_500 },
+  pageSize: { tab: 33_600, worker: 744_000, open: 805_000 },
 } as const

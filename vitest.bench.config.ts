@@ -18,11 +18,14 @@ function signatureTrace(): Plugin {
     transform(code, id) {
       if (!id.replace(/\\/gu, '/').endsWith('packages/protocol/src/primitives.ts')) return null
       // Both signing paths count each signature once, after it is made
-      const signed = "finally { countMLDSA65('sign', message, start) }"
-      const signs = code.split(signed).length - 1
-      if (signs !== 2 || !code.includes(verifyHead)) throw new Error('signatureTrace: primitives.ts changed shape; update vitest.bench.config.ts')
+      const signHandle = "finally { countMLDSA65('sign', message, start) }"
+      const signSeed = "finally { tag = countMLDSA65('sign', message, start) }"
+      const handleCount = code.split(signHandle).length - 1
+      const seedCount = code.split(signSeed).length - 1
+      if (handleCount !== 1 || seedCount !== 1 || !code.includes(verifyHead)) throw new Error('signatureTrace: primitives.ts changed shape; update vitest.bench.config.ts')
       const out = code
-        .replaceAll(signed, "finally { __traceSign(message); countMLDSA65('sign', message, start) }")
+        .replace(signHandle, "finally { __traceSign(message); countMLDSA65('sign', message, start) }")
+        .replace(signSeed, "finally { __traceSign(message); tag = countMLDSA65('sign', message, start) }")
         .replace(verifyHead, `${verifyHead}\n  const __t = (globalThis as { __chronologSigTrace?: { verify(p: Uint8Array, m: Uint8Array, s: Uint8Array): () => void } }).__chronologSigTrace?.verify(publicKey, message, signature)\n  try { return __verifyInner(publicKey, message, signature) } finally { __t?.() }\n}\nfunction __verifyInner(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {`)
       return `${out}\n;(globalThis as { __chronologSigTraceInstalled?: boolean }).__chronologSigTraceInstalled = true\nfunction __traceSign(message: Uint8Array): void {\n  (globalThis as { __chronologSigTrace?: { sign(m: Uint8Array): void } }).__chronologSigTrace?.sign(message)\n}\n`
     },
