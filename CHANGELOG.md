@@ -10,6 +10,21 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.22.0] - 2026-12-31
+
+### Outer shell
+
+- Exported Wasm-native proving, running, bundling, and sync verification helpers (`runWasiProcessForProof`, `proveWasmNative`, `wasmNativeAsk`, `checkWasmNative`, `putWasiProcessProof`, `wasiProcessProofBundle`, `showWasiProcessRun`, `verifyHandedWasiProcessProofSync`, `processProofVerifier`, `slicesHold`) from `@chronolog/peer-session/proofs` and `@chronolog/materializer/process-proof-verifier`.
+- Added `shownLaws` and `lawCommits` discovery methods on `LogSession`, and forwarded `shownLaws`, `lawCommits`, and `programToBind` on `LogApplicationSession`.
+
+### On-log modules
+
+- Batch programs (`batch-below`, `batch-messages`, `batch-program`, `batch-state`, `batch-words`, `domain-fold`):
+  - C10: `ask.begins` emits `{ how: 'write', spends: true, turn: after }`.
+  - C11: `judged.over = true` drops the program row on an empty child topic (refused on root or non-empty topics).
+  - C5 parts 2 & 3: persistent child-topic `laws` enforced on `enter`/`change` (`program:unshown`) with `state.law_shown(program, law)`, and runtime-`tested` `'answer'` checker modules (`program:law_failed`) skipped at zero fuel when already shown.
+  - Serialized `GivenZk` (`zk`) in `batch-messages.ts` `shownOf`, and added synchronous on-chain `state.zk_verify(certHash, place, program, flags)` with lazy CAS blob and `wasm-native-checker.wasm` loading in `BatchBinding`.
+
 ## [0.21.6] - 2026-12-31
 
 ### Outer shell
