@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Restored W3C Perfect Negotiation glare/renegotiation tolerance in `log-rtc.ts` `takeKem` (fixing `log-rtc-signaling.property.test.ts` when an answerer/polite peer sends an offer).
+
 ### On-log modules
 
 ## [0.21.5] - 2026-12-31

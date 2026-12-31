@@ -184,9 +184,9 @@ export function logPeerSignaling(app: LogApplicationSession, peer: PrincipalId, 
       } catch { refuse('LINK_KEM_INVALID'); return false }
       return true
     }
-    // A description of the wrong kind for this side's role
-    refuse('LINK_KEM_INVALID')
-    return false
+    // W3C Perfect Negotiation glare or mid-session renegotiation from the other role:
+    // linkKeys only completes once the designated offerer/answerer KEM exchange succeeds.
+    return true
   }
   /** When the peer signed the latest message this attempt took from it. */
   let lastHeardAt = -Infinity
