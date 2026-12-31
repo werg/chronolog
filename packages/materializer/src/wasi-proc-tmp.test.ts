@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
+import { MissingDependencyError } from './sandbox-errors.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
+import { normalizeWasiProcessInvocation } from './wasi-process-statement.js'
 import { putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import {
   executeWasiProcV3,
@@ -276,8 +278,41 @@ describe('wasi-proc-v3 persistent /tmp snapshots', () => {
       const exitedProc = (treeState as unknown as { procs: Record<string, { tmpRoot: string | null }> }).procs.job1
       expect(exitedProc?.tmpRoot).toBe(out2.tmpRoot)
       expect(finished.events?.find(e => e.type === 'proc.exited')?.payload.tmpRoot).toBe(out2.tmpRoot)
+
+      // Historical fork of an exited process resets tmpRoot to null on the yielded child
+      const forked = await runTree('fork', { pid: 'job1', childPid: 'job1-fork', fromCheckpointRoot: ckpt })
+      expect(forked.ok).toBe(true)
+      const childProc = (treeState as unknown as { procs: Record<string, { tmpRoot: string | null; status: string }> }).procs['job1-fork']
+      expect(childProc?.status).toBe('yielded')
+      expect(childProc?.tmpRoot).toBeNull()
     } finally {
       sandbox.dispose()
     }
+
+    // 7) Process proof normalization refuses unmodeled tmpRoot / persistTmp inputs
+    expect(() => normalizeWasiProcessInvocation(
+      baseDescriptor(oneShotReaderRef),
+      { args: ['reader'], tmpRoot: initialTmpRoot! },
+      new Uint8Array(0),
+    )).toThrow('WASI_PROCESS_NOT_PROVABLE:tmp')
+    expect(() => normalizeWasiProcessInvocation(
+      baseDescriptor(oneShotReaderRef),
+      { args: ['reader'], persistTmp: true },
+      new Uint8Array(0),
+    )).toThrow('WASI_PROCESS_NOT_PROVABLE:tmp')
+
+    // 8) Global public pureMemoCache never returns a hit when inputs.tmpRoot is absent from caller's CAS
+    const drvHash = 'c'.repeat(64)
+    const memoRun = await executeWasiProcV3({
+      cas, partition: 'public', descriptor: baseDescriptor(oneShotReaderRef), drvHash,
+      inputs: { args: ['reader'], timeMs: 1_700_000_004_000, tmpRoot: initialTmpRoot! }, context: null,
+    })
+    expect((memoRun.output as unknown as WasiProcV3Output).exitCode).toBe(0)
+    const emptyCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    await putBlobDag(emptyCas, wat(READER_WAT), 'public')
+    await expect(executeWasiProcV3({
+      cas: emptyCas, partition: 'public', descriptor: baseDescriptor(oneShotReaderRef), drvHash,
+      inputs: { args: ['reader'], timeMs: 1_700_000_004_000, tmpRoot: initialTmpRoot! }, context: null,
+    })).rejects.toThrow(MissingDependencyError)
   })
 })

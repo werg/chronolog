@@ -1097,7 +1097,7 @@ export const procTreeComponent = {
             frame: selected.frame, stdout: typeof selected.stdout === 'string' ? selected.stdout : '',
             ...(selected.stdoutBytes === undefined ? {} : { stdoutBytes: selected.stdoutBytes }),
             status: 'yielded', waitReason: null, nextDeadlineMs: null,
-            openFds: [], stdoutDelta: '', resultValue: null, exitCode: null, lastSignal: null };
+            openFds: [], stdoutDelta: '', resultValue: null, exitCode: null, lastSignal: null, tmpRoot: null };
         }
       }
       const childPid = typeof input.childPid === 'string' && PID_RE.test(input.childPid)

@@ -112,8 +112,11 @@ async function openLocalBranch(engine: SessionBranchEngine, parent: LocalBranchP
   }
   const persistState = async (): Promise<void> => {
     // A failed save must never expose an uncommitted fold as the branch head.
-    try { await journal?.save(pending, engine.exportState()) }
-    catch (error) { invalidate(error) }
+    // Flush staged `{ soon: true }` overlay CAS nodes (e.g. suspended checkpoint/tmp roots) first.
+    try {
+      await engine.cas?.assertStored()
+      await journal?.save(pending, engine.exportState())
+    } catch (error) { invalidate(error) }
   }
   const doRebase = async (): Promise<LogBranchRebaseResult> => {
     await engine.resetToParent()

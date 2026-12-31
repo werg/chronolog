@@ -4499,8 +4499,11 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     : options.drvHash
 
   // Group-scoped pure-derivation RAM memoization (public stays unprefixed by drvHash; private groups isolate by scope prefix).
+  // Skip memoization whenever `inputs.tmpRoot` (or `inputs.quantum.tmpRoot`) is supplied so a hit
+  // can never bypass CAS presence verification for the caller's `/tmp` snapshot across branches/resets.
+  const hasInputTmp = isRecord(inputs) && (typeof inputs.tmpRoot === 'string' || (isRecord(inputs.quantum) && typeof inputs.quantum.tmpRoot === 'string'))
   const memoScope = options.memoScope ?? (partition === 'public' ? 'public' : undefined)
-  const memoKey = drvHash !== undefined && memoScope !== undefined
+  const memoKey = !hasInputTmp && drvHash !== undefined && memoScope !== undefined
     ? (memoScope === 'public' ? drvHash : `${memoScope}:${drvHash}`)
     : undefined
   if (memoKey !== undefined) {

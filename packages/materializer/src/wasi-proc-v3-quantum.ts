@@ -6975,6 +6975,7 @@ async function runStep(
     const refuse = (what: string): never => { throw new LiveProcessRefusedError(what) }, proc = live.get(1), res = proc?.result
     const stdout = host!.streams(!jobGoesOn).texts.stdoutDelta.text, shown = host!.presented() ? { frame: host!.latestFrame() } : {}
     if (!jobGoesOn) {
+      host!.endAll()
       const exitTmpRoot = persistTmp ? await writeProcTmpBase(cas, host!.tmp(), partition) : undefined
       if (exitTmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
       slot.said({ status: 'exited', exitCode: leader!.exitCode, stdoutDelta: stdout, fuelUsed: stepUsed, ...(exitTmpRoot === undefined ? {} : { tmpRoot: exitTmpRoot }), ...shown })

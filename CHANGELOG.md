@@ -8,7 +8,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Bypassed global `pureMemoCache` when `inputs.tmpRoot` (or `inputs.quantum.tmpRoot`) is set so missing `/tmp` CAS nodes can never get phantom memo hits across branches or resets.
+- Rejected unmodeled `tmpRoot` / `persistTmp` inputs in `normalizeWasiProcessInvocation` (`WASI_PROCESS_NOT_PROVABLE:tmp`).
+- Called `host.endAll()` before exporting `tmpRoot` on live-slot exits in `wasi-proc-v3-quantum.ts`, and flushed staged overlay CAS nodes (`engine.cas.assertStored()`) before `BranchJournal.save()` in `local-branch.ts`.
+
 ### On-log modules
+
+- `chronolog/proc-tree` (release 26): reset `tmpRoot: null` on historical `fork` of an exited process so yielded children never inherit their parent's exit `/tmp`.
 
 ## [0.22.1] - 2026-12-31
 
