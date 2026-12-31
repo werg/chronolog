@@ -112,6 +112,7 @@ export function replayLinks(note: ReplayCheckpoint): string[] {
   for (const step of note.steps) {
     if (step.rest.context !== undefined) collectCasRefs(step.rest.context, links)
     if (step.quantum.deliveries !== undefined) collectCasRefs(step.quantum.deliveries, links)
+    if (step.quantum.tmpRoot !== undefined) collectCasRefs(step.quantum.tmpRoot, links)
     if (step.effectRefs !== undefined) for (const hash of step.effectRefs) if (HEX64.test(hash)) links.add(hash)
   }
   return [...links].sort()

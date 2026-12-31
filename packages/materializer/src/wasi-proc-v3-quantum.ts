@@ -607,6 +607,8 @@ export interface WasiProcV3QuantumOutput {
   readonly checkpointRoot?: string
   /** Its memory, where the step saved it: one that `checkpointRoot` only names with what it was given has none. */
   readonly memoryRoot?: string
+  /** The job's persisted `/tmp` snapshot (`chronolog-proc-tmp/v4`) on exit when `persistTmp` or `tmpRoot` was requested and `/tmp` is non-empty. */
+  readonly tmpRoot?: string
   readonly stepIndex: number
   readonly cumulativeFuelUsed: string
   readonly quantumFuelUsed: number
@@ -5190,6 +5192,7 @@ export interface LiveOutput {
   /** `exited`: it has ended in this step, which left the live process where it was before: the end is for an ordinary step. */
   readonly status: 'suspended' | 'exited'
   readonly exitCode?: number
+  readonly tmpRoot?: string
   readonly waitReason?: WasiProcV3QuantumOutput['waitReason'] | undefined
   readonly waitTimeoutMs?: number | null | undefined
   /** All that the step wrote, of more than 4 MiB the last part. */
@@ -6491,8 +6494,22 @@ async function runStep(
   const { index: stepIndex, used: usedFirst, childFuel: childFuelBefore, state } = at ?? { index: 0, used: 0n, childFuel: 0n }
   let childFuel = childFuelBefore
   const usedBefore = usedFirst + childFuel
-  const tmp = at?.tmpRoot === undefined ? undefined
-    : await readProcTmp({ cas, partition: readPart, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }, at.tmpRoot, options.descriptorMaxMemoryBytes) ?? invalid()
+  if (quantum.tmpRoot !== undefined && (typeof quantum.tmpRoot !== 'string' || !CAS_REF_RE.test(quantum.tmpRoot))) {
+    return { output: { rejected: 'wasi:invalid_input' }, reads }
+  }
+  if (quantum.persistTmp !== undefined && typeof quantum.persistTmp !== 'boolean') {
+    return { output: { rejected: 'wasi:invalid_input' }, reads }
+  }
+  const inputTmpRoot = at === undefined && typeof quantum.tmpRoot === 'string' ? quantum.tmpRoot : undefined
+  const persistTmp = quantum.persistTmp === true || typeof quantum.tmpRoot === 'string'
+  let tmp: ProcTmp | undefined
+  if (at?.tmpRoot !== undefined) {
+    tmp = await readProcTmp({ cas, partition: readPart, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }, at.tmpRoot, options.descriptorMaxMemoryBytes) ?? invalid()
+  } else if (inputTmpRoot !== undefined) {
+    const loadedTmp = await readProcTmp({ cas, partition: readPart, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }, inputTmpRoot, options.descriptorMaxMemoryBytes)
+    if (loadedTmp === null) return { output: { rejected: 'wasi:invalid_input' }, reads }
+    tmp = loadedTmp
+  }
   const wasPlain = state?.job === undefined
 
   // --- The host of its processes, with what was delivered since ---
@@ -6958,7 +6975,9 @@ async function runStep(
     const refuse = (what: string): never => { throw new LiveProcessRefusedError(what) }, proc = live.get(1), res = proc?.result
     const stdout = host!.streams(!jobGoesOn).texts.stdoutDelta.text, shown = host!.presented() ? { frame: host!.latestFrame() } : {}
     if (!jobGoesOn) {
-      slot.said({ status: 'exited', exitCode: leader!.exitCode, stdoutDelta: stdout, fuelUsed: stepUsed, ...shown })
+      const exitTmpRoot = persistTmp ? await writeProcTmpBase(cas, host!.tmp(), partition) : undefined
+      if (exitTmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
+      slot.said({ status: 'exited', exitCode: leader!.exitCode, stdoutDelta: stdout, fuelUsed: stepUsed, ...(exitTmpRoot === undefined ? {} : { tmpRoot: exitTmpRoot }), ...shown })
       return { output: null, reads }
     }
     // What goes outside goes there once, in the log
@@ -6987,6 +7006,8 @@ async function runStep(
 
   if (!jobGoesOn) {
     host?.endAll()
+    const exitTmpRoot = host !== null && persistTmp ? await writeProcTmpBase(cas, host.tmp(), partition) : undefined
+    if (exitTmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
     const source: StagedContent[] = []
     host?.commitSource(source)
     const staged = host?.stagedCommands(source), { exitCode, signal, value, memoryRoot } = leader!
@@ -6996,6 +7017,7 @@ async function runStep(
       ...(signal !== undefined ? { signal } : {}),
       value,
       ...(memoryRoot !== undefined ? { memoryRoot } : {}),
+      ...(exitTmpRoot !== undefined ? { tmpRoot: exitTmpRoot } : {}),
       stepIndex: stepIndex + 1,
       cumulativeFuelUsed: used.toString(),
       quantumFuelUsed: stepUsed,

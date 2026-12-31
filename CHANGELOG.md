@@ -10,6 +10,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.22.1] - 2026-12-31
+
+### Outer shell
+
+- Added `tmpRoot` / `persistTmp` support to `wasi-proc-v3-quantum` (`executeWasiProcV3Quantum`, `WasiProcV3QuantumOutput`, `LiveOutput`) and linked initial `quantum.tmpRoot` in `replayLinks`, allowing resident/quantum WASI jobs to hydrate `/tmp` from and persist `/tmp` back to `chronolog-proc-tmp/v4` snapshots shared with one-shot runs.
+
+### On-log modules
+
+- `chronolog/proc-tree` (release 25): added optional `tmpRoot` and `persistTmp` on `spawn`, threaded them into quantum inputs, and recorded exited `tmpRoot` on the process snapshot and `proc.exited` event.
+
 ## [0.22.0] - 2026-12-31
 
 ### Outer shell

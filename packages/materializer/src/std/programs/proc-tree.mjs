@@ -313,6 +313,7 @@ function computeProcRoot(p) {
     ...(p.exchanges ? { exchanges: p.exchanges } : {}),
     ...(p.watching ? { watching: p.watching } : {}),
     ...(p.waitsFor ? { waitsFor: p.waitsFor } : {}),
+    ...(p.tmpRoot ? { tmpRoot: p.tmpRoot } : {}),
     capabilities: p.capabilities,
     ...(p.packages ? { packages: p.packages } : {}),
   }));
@@ -596,7 +597,13 @@ function stepInputs(cur, proc, quantumFuel, tx) {
       ...(capabilities.topicWrites ? { topicWrites: capabilities.topicWrites.filter(t => t !== cur.drive && t !== tx.updates?.[tx.updateIndex]?.topic) } : {}),
       entry: proc.entry,
       args: proc.args,
-      ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.checkpointRoot === null && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
+      ...(proc.wasi ? {
+        wasi: true, argv: proc.argv, env: proc.env,
+        ...(proc.tty ? { tty: proc.tty } : {}),
+        ...(proc.checkpointRoot === null && proc.initialStdin ? { stdin: proc.initialStdin } : {}),
+        ...(proc.checkpointRoot === null && proc.initialTmpRoot ? { tmpRoot: proc.initialTmpRoot } : {}),
+        ...(proc.persistTmp ? { persistTmp: true } : {}),
+      } : {}),
       fuelPolicy: proc.halt.fuelPolicy,
       maxFuel: proc.halt.maxFuel,
       quantumFuel,
@@ -725,6 +732,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   // Ended by a signal's default action (WIFSIGNALED), with `exitCode` 128 + it.
   next.signal = Number.isSafeInteger(out.signal) ? out.signal : null;
   next.resultValue = out.value ?? null;
+  next.tmpRoot = typeof out.tmpRoot === 'string' && CHECKPOINT_REF.test(out.tmpRoot) ? out.tmpRoot : null;
   next.pendingContinuation = null;
   next.nextDeadlineMs = null;
   if (next.lifecycle === 'ephemeral') {
@@ -741,7 +749,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     proc: next,
     driveCommands,
     writes: out.writes,
-    event: { type: 'proc.exited', payload: { pid: next.pid, exitCode: next.exitCode, value: next.resultValue, ramRoot: next.ramRoot } },
+    event: { type: 'proc.exited', payload: { pid: next.pid, exitCode: next.exitCode, value: next.resultValue, ramRoot: next.ramRoot, ...(next.tmpRoot !== null ? { tmpRoot: next.tmpRoot } : {}) } },
   };
 }
 
@@ -797,10 +805,13 @@ export const procTreeComponent = {
         halt.fuelPolicy = 'lifetime';
       }
 
-      for (const root of [input.initialCheckpointRoot, input.initialRamRoot]) {
+      for (const root of [input.initialCheckpointRoot, input.initialRamRoot, input.tmpRoot]) {
         if (root !== undefined && root !== null && (typeof root !== 'string' || !CHECKPOINT_REF.test(root))) {
           return { ok: false, code: 'proc:invalid_initial_root' };
         }
+      }
+      if (input.persistTmp !== undefined && typeof input.persistTmp !== 'boolean') {
+        return { ok: false, code: 'proc:invalid_initial_root' };
       }
       // The checkpoint of a job that had run for so long: what it waits for goes on from there
       const initialElapsedMs = input.initialElapsedMs ?? 0;
@@ -833,6 +844,9 @@ export const procTreeComponent = {
         env: input.env && typeof input.env === 'object' && !Array.isArray(input.env) ? input.env : {},
         tty: parseTty(input.tty),
         initialStdin: typeof input.stdin === 'string' ? input.stdin : '',
+        ...(typeof input.tmpRoot === 'string' ? { initialTmpRoot: input.tmpRoot } : {}),
+        ...(input.persistTmp === true || typeof input.tmpRoot === 'string' ? { persistTmp: true } : {}),
+        tmpRoot: null,
         status: 'running',
         waitReason: null,
         fuelUsed: '0',
@@ -1155,6 +1169,7 @@ export const procTreeComponent = {
         ...(p.leader ? { leader: p.leader } : {}),
         ...(p.waitsFor ? { waitsFor: p.waitsFor } : {}),
         ...(p.signal != null ? { signal: p.signal } : {}),
+        ...(p.tmpRoot ? { tmpRoot: p.tmpRoot } : {}),
         step: p.step,
         exitCode: p.exitCode,
         nextDeadlineMs: p.nextDeadlineMs,
