@@ -1878,6 +1878,7 @@ export class LogService {
     const known = showing.length === 0 ? new Map<PrincipalId, { readonly key: Uint8Array }>() : await this.#keysOf(logId, [...new Set(showing.flatMap(e => signersIn(e).map(id => bytesToHex(id) as PrincipalId)))])
     const beside = keysBeside(keys)
     const hasPrivate = (this.#logs.get(logId)?.authority.groups.size ?? 0) > 0
+    const uncheckable = new Set<string>()
     if (proving) {
       for (const e of entries) {
         for (const s of e.says) {
@@ -1887,7 +1888,16 @@ export class LogService {
           const asked = { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, ...(a.bound === undefined ? {} : { bound: a.bound }) }, key = lawProofKey(asked)
           if (this.#lawProofCache.has(key) || (hasPrivate && await this.#cas.getRaw(a.from, 'public') === null)) continue
           const { runLawProofCheck } = await import('./law-proof-runner.js')
-          const verdict = await runLawProofCheck(asked, { cas: this.#cas, partition: 'public' })
+          let verdict: LawProofCheckResult
+          try {
+            verdict = await runLawProofCheck(asked, { cas: this.#cas, partition: 'public' })
+          } catch (error) {
+            if (error instanceof Error && error.name === 'HostFaultError' && /Wasm code generation disallowed/iu.test(error.message)) {
+              uncheckable.add(key)
+              continue
+            }
+            throw error
+          }
           // What is missing may be here next time
           if (verdict !== 'pending' && verdict !== 'sealed') this.#lawProofCache.set(key, verdict)
         }
@@ -1897,7 +1907,10 @@ export class LogService {
       ...shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null),
       decides: Decides,
       ...(proving ? {
-        lawProof: input => this.#lawProofCache.get(lawProofKey(input)) ?? (hasPrivate ? 'sealed' : 'pending'),
+        lawProof: input => {
+          const key = lawProofKey(input)
+          return this.#lawProofCache.get(key) ?? (uncheckable.has(key) || hasPrivate ? 'sealed' : 'pending')
+        },
       } : {}),
     }
   }

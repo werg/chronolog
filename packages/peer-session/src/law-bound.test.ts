@@ -1,7 +1,7 @@
 /** What a law asks of a topic holds as long as the topic runs, and is about all that decides what its program does. */
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, HostFaultError, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { admitAs } from './index.js'
 import { putHashChecker } from './law-checker.fixture.js'
 import { runLawProofCheck } from './law-proof-runner.js'
@@ -137,4 +137,28 @@ it('a program that has a say in what is written below its topic has none once it
   await convict(program)
   expect(await write('gate/below')).toBe('NOT_ADMITTED:gate: PROGRAM_NOT_SHOWN:gate')
   expect([await both('gate'), await both('gate/below')]).toEqual([[1, 1], [1, 1]])
+}, 60_000)
+
+it('treats disallowed Wasm codegen during relay proof check as sealed without poisoning the cache', async () => {
+  const { mine } = await log(), { hash: checker, content } = await putHashChecker(mine.cas), module = await mine.cas.put(utf8(COUNTS), [], 'public')
+  const lawSpec = { checker, asks: ['keeps(', ')'], shell: null, of: 'answer' } as const, { program, bound } = mine.session.programToBind({ module: casRef(module) })
+  const [proof, what] = (await Promise.all([utf8(program), bound].map(b => putBlobDag(mine.cas, b, 'public')))).map(b => b.hash) as [string, string]
+  await mine.session.publishContent([...content, module, proof, what])
+  const runner = await import('./law-proof-runner.js')
+  const real = runner.runLawProofCheck
+  let calls = 0
+  const spy = vi.spyOn(runner, 'runLawProofCheck').mockImplementation(async (input, opts) => {
+    calls++
+    // First call checks locally on the client session; second call runs on the relay (LogService), simulating workerd.
+    if (calls === 2) throw new HostFaultError('CompileError: WebAssembly.Module(): Wasm code generation disallowed by embedder')
+    return real(input, opts)
+  })
+  try {
+    const says = { relation: 'law_show', by: 'proof', program, law: lawId(lawSpec), lawSpec, from: proof, bound: what } as const
+    expect(await mine.session.submitAuthority([says])).toMatchObject({ ok: true })
+    expect(mine.session.isLawShown(program, says.law)).toBe(true)
+    expect(calls).toBeGreaterThanOrEqual(2)
+  } finally {
+    spy.mockRestore()
+  }
 }, 60_000)

@@ -20,8 +20,11 @@ export class HostFaultError extends Error {
 /** The fault of this device that an error stands for, or null: also a full stack (in Firefox an `InternalError`) and an allocation that failed. */
 export function hostFaultIn(error: unknown): HostFaultError | null {
   if (error instanceof HostFaultError) return error
-  const device = error instanceof Error && (error.name === 'InternalError' ||
-    (error instanceof RangeError && /call stack|too much recursion|allocation failed|could not allocate|cannot allocate|out of memory/iu.test(error.message)))
+  const device = error instanceof Error && (
+    error.name === 'InternalError' ||
+    (error.name === 'CompileError' && /Wasm code generation disallowed/iu.test(error.message)) ||
+    (error instanceof RangeError && /call stack|too much recursion|allocation failed|could not allocate|cannot allocate|out of memory/iu.test(error.message))
+  )
   return device ? new HostFaultError(String(error), { cause: error }) : null
 }
 
