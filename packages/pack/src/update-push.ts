@@ -242,23 +242,23 @@ export function isInstalledAffected(
       const hash = hashes[k]
       const seq = seqs[k]
       if (ver === undefined && hash === undefined && seq === undefined) continue
+      const hasVersions = Boolean(aff?.versions && aff.versions.length > 0)
+      const hasHashes = Boolean(aff?.hashes && aff.hashes.length > 0)
+      const hasSeqRange = aff?.minSeq !== undefined || aff?.maxSeq !== undefined
+      const hasConstraint = hasVersions || hasHashes || hasSeqRange
       let matched = true
-      let hasConstraint = false
-      if (aff?.versions && aff.versions.length > 0) {
-        hasConstraint = true
-        if (ver === undefined || !aff.versions.includes(ver)) matched = false
+      if (hasVersions || hasHashes) {
+        const versionMatch = hasVersions && ver !== undefined && aff!.versions!.includes(ver)
+        const hashMatch = hasHashes && hash !== undefined && aff!.hashes!.includes(hash)
+        if (!versionMatch && !hashMatch) matched = false
       }
-      if (aff?.hashes && aff.hashes.length > 0) {
-        hasConstraint = true
-        if (hash === undefined || !aff.hashes.includes(hash)) matched = false
-      }
-      if (aff?.minSeq !== undefined) {
-        hasConstraint = true
-        if (seq === undefined || seq < aff.minSeq) matched = false
-      }
-      if (aff?.maxSeq !== undefined) {
-        hasConstraint = true
-        if (seq === undefined || seq > aff.maxSeq) matched = false
+      if (hasSeqRange) {
+        if (seq === undefined) {
+          if (!hasVersions && !hasHashes) matched = false
+        } else {
+          if (aff?.minSeq !== undefined && seq < aff.minSeq) matched = false
+          if (aff?.maxSeq !== undefined && seq > aff.maxSeq) matched = false
+        }
       }
       if (matched && (hasConstraint || targetKey === k)) {
         return { affected: true, installedVersion: ver ?? null }

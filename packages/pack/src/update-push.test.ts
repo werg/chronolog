@@ -210,6 +210,48 @@ describe('Pushing updates, proof-carrying advisories, and agentic upgrades (issu
         { cwd: tmpDir, stdout: () => {}, stderr: () => {} },
       )
       expect(badExit).toBe(1)
+
+      // 5b. CLI `chronolog release plan-push` verifies multiple bundles and emits agentic plan JSON
+      const advFile = join(tmpDir, 'adv.cbor')
+      const instFile = join(tmpDir, 'installed.json')
+      await writeFile(advFile, encodedAdv)
+      await writeFile(instFile, JSON.stringify({
+        versions: { [key]: '1.1.0' },
+        seqs: { [key]: 2 },
+        schemaVersions: { [key]: '1' },
+      }))
+      let planOut = ''
+      const planExit = await runCli(
+        ['release', 'plan-push', '--bundle', bundleFile, '--bundle', advFile, '--channel-log-id', ch.genesis.logId, '--stream', stream, '--installed', instFile, '--allow-auto-apply'],
+        { cwd: tmpDir, stdout: s => { planOut += s }, stderr: () => {} },
+      )
+      expect(planExit).toBe(0)
+      const planJson = JSON.parse(planOut) as { ok: boolean; plan: { summary: { autoApplySafe: number; haltedYanked: number; hasActionable: boolean }; notifications: Array<{ classification: string; isYankRollback: boolean; autoApplyPermitted: boolean }> } }
+      expect(planJson.ok).toBe(true)
+      expect(planJson.plan.summary.autoApplySafe).toBe(1)
+      expect(planJson.plan.summary.hasActionable).toBe(true)
+      expect(planJson.plan.notifications[0]).toMatchObject({
+        classification: 'auto-apply-safe',
+        isYankRollback: true,
+        autoApplyPermitted: true,
+      })
+
+      // Advisory-only bundle with no safe rollback target exits 2 (halted-yanked)
+      let haltOut = ''
+      const haltExit = await runCli(
+        ['release', 'plan-push', '--bundle', advFile, '--channel-log-id', ch.genesis.logId, '--stream', stream, '--installed', instFile],
+        { cwd: tmpDir, stdout: s => { haltOut += s }, stderr: () => {} },
+      )
+      expect(haltExit).toBe(2)
+      const haltJson = JSON.parse(haltOut) as { ok: boolean; plan: { summary: { haltedYanked: number } } }
+      expect(haltJson.ok).toBe(true)
+      expect(haltJson.plan.summary.haltedYanked).toBe(1)
+
+      const planBadExit = await runCli(
+        ['release', 'plan-push', '--bundle', bundleFile, '--channel-log-id', 'f'.repeat(64)],
+        { cwd: tmpDir, stdout: () => {}, stderr: () => {} },
+      )
+      expect(planBadExit).toBe(1)
     } finally {
       await rm(tmpDir, { force: true, recursive: true })
     }
