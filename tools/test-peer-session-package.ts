@@ -95,9 +95,11 @@ const definesLiveView = Object.keys(both.metafile.inputs).filter(path => path.en
 assert.ok(definesLiveView.some(path => path.endsWith('/live-view.mjs')), '`./browser` and `./live-view` were not both bundled')
 assert.equal(both.outputFiles[0]!.text.match(/\bfunction createLiveView\d*\(/gu)?.length, 1, `A page holds the live view twice: ${definesLiveView.join(', ')}`)
 assert.match(await readFile(join(packageRoot, 'browser.mjs'), 'utf8'), /from ["']\.\/live-view\.mjs["']/u)
-// The connections come later, from a file of their own that needs no other
+// The connections come later, from a file of their own that needs no other (and never self-imports)
+const rtcConnections = await readFile(join(packageRoot, 'rtc-connections.mjs'), 'utf8')
 assert.match(await readFile(join(packageRoot, 'browser.mjs'), 'utf8'), /import\(["']\.\/rtc-connections\.mjs["']\)/u)
-assert.doesNotMatch(await readFile(join(packageRoot, 'rtc-connections.mjs'), 'utf8'), /^\s*import\b/mu)
+assert.doesNotMatch(rtcConnections, /^\s*import\b/mu)
+assert.doesNotMatch(rtcConnections, /import\(["']\.\/rtc-connections\.mjs["']\)/u)
 
 // One that only asks for a passkey loads one small file too
 const passkey = await readFile(join(packageRoot, 'passkey.mjs'), 'utf8')

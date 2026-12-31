@@ -131,6 +131,36 @@ describe('a service that lost a log', () => {
     expect((await p.votes(p.ada)).length).toBe(p.before.length)
   }, 120_000)
 
+  it('replenishes declared module content on addToRestored even when the restoring device already sent the authority bind entry', async () => {
+    const p = await page()
+    await p.write(p.agent, 'agent, before')
+    // Ada opens, is confirmed as owner, and caches the log; then loses the bound module body from her local CAS before restoring the host
+    const adaStore = new MemoryBytesStore(), ada = await p.signIn(ADA, adaStore)
+    await p.agent.sync()
+    await p.agent.confirmDevice(ada.id)
+    await ada.sync()
+    await p.write(ada, 'ada, before')
+    await p.agent.sync()
+    const modHash = p.agent.session.bindings().find(b => b.topics.includes('book'))!.module.slice('cas:sha256-'.length)
+    for (const key of await adaStore.keys()) if (key.includes(modHash)) await adaStore.delete(key)
+    await ada.close()
+    // Reopen Ada without the bound module body in local CAS, then lose the host
+    const again = await p.open(ada.who, adaStore)
+    p.lose()
+    await again.sync()
+    expect(again.status.hostMissing).toBe(true)
+    await again.addHost()
+    expect(again.status.hostRestored).toBe(true)
+    // Agent reconnects via addToRestored: host already has all authority entries, yet agent still uploads the missing module body
+    await p.agent.sync()
+    expect(p.agent.status).toMatchObject({ syncError: null, hostRestored: true, onlyHere: 0 })
+    // A fresh device opens cleanly and folds the book topic without BIND_CONTENT_MISSING
+    const fresh = await p.signIn(BO)
+    expect(fresh.status.syncError).toBeNull()
+    expect(fresh.status.interruptedFolds).toEqual([])
+    expect(fresh.topic('book')).toEqual(['agent, before', 'ada, before'])
+  }, 120_000)
+
   it('takes nothing from a stranger', async () => {
     const p = await givenBack(), stranger = createLogIdentity(), { logId } = p.genesis
     const give = (domain: string) => p.service.giveCopy(logId, { domain, entries: [], keys: [] }, signHostRequest({ logId, to: HERE, action: 'give_copy', body: { domain, end: 'log' }, signer: stranger, issuedAtMs: Date.now() }))

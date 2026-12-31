@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Fixed circular self-import in `@chronolog/peer-session/rtc-connections` (`worker-transport.ts` → `rtc-open.ts`) that broke downstream code-split browser WebRTC connections (`require_rtc_connections is not defined`).
+- Fixed `addToRestored()` in `log-session-recovery.ts` so reconnecting devices replenish missing declared CAS content (such as bound program modules) on a restored host even when the restoring device already uploaded the authority bind entries.
+
 ### On-log modules
 
 ## [0.21.1] - 2026-12-30

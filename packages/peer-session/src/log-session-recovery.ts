@@ -338,7 +338,11 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
     await offerStart(session, registers, domain, loaded.votes.get(domain) ?? [])
   }
   if (missing !== null) await session.withHostClock(() => endCopy(host, logId, sign))
-  if (added.length > 0) await restoreDeclaredContent(session, added, gone)
+  // On `addToRestored` (`missing === null`), check all held entries' declared content too: the device
+  // that restored the log may have held every authority bind entry without holding a bound module's
+  // CAS body locally (e.g. a topic it never folded), whereas this device holds it and can replenish it.
+  const contentEntries = missing === null ? loaded.entries : added
+  if (contentEntries.length > 0) await restoreDeclaredContent(session, contentEntries, gone)
   // The service lost the keys sealed to this device too
   const lockboxes = await storeOwnKeys(session, registers)
   note()
