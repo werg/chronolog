@@ -15,13 +15,16 @@ export function isReducerWorkerScope(scope: unknown = globalThis): boolean {
  * gets a fresh worker of this Worker's own script, named `chronolog-reducer:run`, terminated when
  * the run ends or is aborted. The lane's own code loads with its first use: most pages never run one.
  */
-export function createBrowserWasiRunLane(options: { readonly url?: string | URL } = {}): WasiRunLane {
+export function createBrowserWasiRunLane(options: { readonly url?: string | URL; readonly idleMs?: number } = {}): WasiRunLane {
   const url = options.url ?? (globalThis as { readonly location?: { readonly href: string } }).location?.href
   if (url === undefined) throw new Error('REDUCER_WORKER_URL_REQUIRED')
   let lane: Promise<WasiRunLane> | null = null
   const loaded = (): Promise<WasiRunLane> => {
     lane ??= import('../../materializer/src/wasi-run-lane.js').then(({ createWasiRunLane }) =>
-      createWasiRunLane(() => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}run` }))))
+      createWasiRunLane(
+        () => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}run` })),
+        options.idleMs === undefined ? undefined : { idleMs: options.idleMs },
+      ))
     lane.catch(() => { lane = null })
     return lane
   }
