@@ -6,7 +6,8 @@ import { parseArgs } from 'node:util'
 import type { BindRegister } from '@chronolog/peer-session'
 import { parseChronologGitUrl, parseGitRemotePushOptions, planGitMirror } from './git-remote-chronolog.js'
 import { parseReleaseChannelEntry, verifyOuterShellArtifact } from './release-channel-client.js'
-import { verifyUpdatePushBundle } from './update-push.js'
+import { verifyUpdatePushBundle, type VerifiedUpdatePush } from './update-push.js'
+import { buildAgenticUpgradePlan } from './agentic-upgrade.js'
 import { CHRONOLOG_VERSION } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, decodeDerivationNode, parseCasRef } from '@chronolog/records'
 import {
@@ -78,9 +79,10 @@ Usage:
 
   chronolog release verify-shell --file <path> --entry <entry.json>
   chronolog release verify-push --bundle <bundle.cbor> --channel-log-id <64-hex> [--stream <stream>] [--last-seq <n>]
+  chronolog release plan-push --bundle <bundle.cbor> [--bundle ...] --channel-log-id <64-hex> [--installed <state.json>] [--allow-auto-apply]
   chronolog release push-options <opt...>
-      Verify an outer-shell archive or a proof-carrying UpdatePushBundle against a pinned
-      Release Channel genesis logId, and parse Chronolog-as-Git push options.
+      Verify an outer-shell archive or proof-carrying UpdatePushBundle(s) against a pinned
+      Release Channel genesis logId, emit an agentic upgrade plan, and parse push options.
 
   chronolog git-remote parse-url <chronolog://...>
   chronolog git-remote mirror-plan <canonical-refs.json> <mirror-refs.json> [--prune]
@@ -1031,6 +1033,7 @@ async function cmdRelease(
       'Usage: chronolog release <subcommand>\n'
       + '  verify-shell --file <path> --entry <json-path>                   Verify outer-shell archive against a release entry\n'
       + '  verify-push --bundle <cbor> --channel-log-id <hex> [--stream s]  Verify a proof-carrying UpdatePushBundle\n'
+      + '  plan-push --bundle <cbor> --channel-log-id <hex> [--installed f] Verify push bundle(s) and emit an agentic upgrade plan\n'
       + '  push-options <opt...>                                            Parse git push -o options for channel staging\n',
     )
     return 0
@@ -1066,6 +1069,95 @@ async function cmdRelease(
     }
     out(JSON.stringify(checked, null, 2) + '\n')
     return 1
+  }
+  if (sub === 'plan-push') {
+    const parsed = parseArgs({
+      args: [...rest],
+      allowPositionals: false,
+      options: {
+        bundle: { type: 'string', multiple: true },
+        'channel-log-id': { type: 'string' },
+        stream: { type: 'string' },
+        installed: { type: 'string' },
+        'allow-auto-apply': { type: 'boolean', default: false },
+        'allow-expired': { type: 'boolean', default: false },
+      },
+    })
+    const bundles = parsed.values.bundle ?? []
+    if (bundles.length === 0 || !parsed.values['channel-log-id']) {
+      err('Usage: chronolog release plan-push --bundle <bundle.cbor> [--bundle ...] --channel-log-id <64-hex> [--stream <stream>] [--installed <state.json>] [--allow-auto-apply]\n')
+      return 1
+    }
+    const verifiedUpdates: VerifiedUpdatePush[] = []
+    for (const bundlePath of bundles) {
+      const bytes = await readFile(resolve(cwd, bundlePath))
+      const checked = await verifyUpdatePushBundle(bytes, {
+        channelLogId: parsed.values['channel-log-id'],
+        ...(parsed.values.stream !== undefined ? { allowedStreams: [parsed.values.stream] } : {}),
+        allowExpired: parsed.values['allow-expired'],
+      })
+      if (!checked.ok) {
+        out(JSON.stringify({ ...checked, bundle: bundlePath }, null, 2) + '\n')
+        return 1
+      }
+      verifiedUpdates.push(checked.verified)
+    }
+    let installedVersions: Record<string, string> | undefined
+    let installedHashes: Record<string, string> | undefined
+    let activeSeqs: Record<string, number> | undefined
+    let schemaVersions: Record<string, string> | undefined
+    let shellProduct: string | undefined
+    let shellPlatform: string | undefined
+    let installedShellVersion: string | undefined
+    if (parsed.values.installed !== undefined) {
+      const rawInstalled: unknown = JSON.parse(await readFile(resolve(cwd, parsed.values.installed), 'utf8'))
+      if (rawInstalled === null || typeof rawInstalled !== 'object' || Array.isArray(rawInstalled)) {
+        err('Invalid --installed JSON: expected an object\n')
+        return 1
+      }
+      const inst = rawInstalled as Record<string, unknown>
+      if (inst['versions'] !== undefined && typeof inst['versions'] === 'object' && inst['versions'] !== null) {
+        installedVersions = inst['versions'] as Record<string, string>
+      }
+      if (inst['hashes'] !== undefined && typeof inst['hashes'] === 'object' && inst['hashes'] !== null) {
+        installedHashes = inst['hashes'] as Record<string, string>
+      }
+      if (inst['seqs'] !== undefined && typeof inst['seqs'] === 'object' && inst['seqs'] !== null) {
+        activeSeqs = inst['seqs'] as Record<string, number>
+      }
+      if (inst['schemaVersions'] !== undefined && typeof inst['schemaVersions'] === 'object' && inst['schemaVersions'] !== null) {
+        schemaVersions = inst['schemaVersions'] as Record<string, string>
+      }
+      if (typeof inst['shellProduct'] === 'string') shellProduct = inst['shellProduct']
+      if (typeof inst['shellPlatform'] === 'string') shellPlatform = inst['shellPlatform']
+      if (typeof inst['installedShellVersion'] === 'string') installedShellVersion = inst['installedShellVersion']
+    }
+    const plan = buildAgenticUpgradePlan({
+      verifiedUpdates,
+      channelLogId: parsed.values['channel-log-id'],
+      ...(parsed.values.stream !== undefined ? { stream: parsed.values.stream } : {}),
+      ...(installedVersions !== undefined ? { installedVersions } : {}),
+      ...(installedHashes !== undefined ? { installedHashes } : {}),
+      ...(activeSeqs !== undefined ? { activeSeqs } : {}),
+      ...(schemaVersions !== undefined ? { schemaVersions } : {}),
+      ...(shellProduct !== undefined ? { shellProduct } : {}),
+      ...(shellPlatform !== undefined ? { shellPlatform } : {}),
+      ...(installedShellVersion !== undefined ? { installedShellVersion } : {}),
+      policy: { allowAutoApply: parsed.values['allow-auto-apply'] },
+    })
+    out(JSON.stringify({
+      ok: true,
+      plan: {
+        generatedAtMs: plan.generatedAtMs,
+        channelLogId: plan.channelLogId,
+        stream: plan.stream,
+        summary: plan.summary,
+        notifications: plan.notifications,
+        shellUpdate: plan.shellUpdate,
+        nextActions: plan.nextActions,
+      },
+    }, null, 2) + '\n')
+    return plan.summary.haltedYanked > 0 ? 2 : 0
   }
   if (sub === 'verify-shell') {
     const fileIdx = rest.indexOf('--file')

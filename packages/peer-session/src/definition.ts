@@ -11,6 +11,13 @@ import {
 } from '@chronolog/authority'
 
 export { parseApplicationInput, type ApplicationDescription, type ApplicationInput, type ApplicationInputSchema } from '@chronolog/authority'
+export {
+  describeApplicationRoute,
+  exampleFromInputSchema,
+  introspectApplication,
+  type ApplicationIntrospection,
+  type ApplicationRouteDoc,
+} from './application-introspect.js'
 
 /** A serializable invocation of code pinned by the topic's authenticated definition. */
 export interface ApplicationCommand<Input = never> {
