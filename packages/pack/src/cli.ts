@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util'
 import type { BindRegister } from '@chronolog/peer-session'
 import { parseChronologGitUrl, parseGitRemotePushOptions, planGitMirror } from './git-remote-chronolog.js'
 import { parseReleaseChannelEntry, verifyOuterShellArtifact } from './release-channel-client.js'
+import { verifyUpdatePushBundle } from './update-push.js'
 import { CHRONOLOG_VERSION } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, decodeDerivationNode, parseCasRef } from '@chronolog/records'
 import {
@@ -76,10 +77,10 @@ Usage:
       Inspect a lockfile, bundle, encoded log genesis, or local SQLite log store.
 
   chronolog release verify-shell --file <path> --entry <entry.json>
+  chronolog release verify-push --bundle <bundle.cbor> --channel-log-id <64-hex> [--stream <stream>] [--last-seq <n>]
   chronolog release push-options <opt...>
-      Check an outer-shell archive's SHA-256 against a Release Channel entry file
-      (the entry itself is not checked: take it from a quorum-verified stream read)
-      and parse Chronolog-as-Git push options (-o ci, -o propose, -o stage=...).
+      Verify an outer-shell archive or a proof-carrying UpdatePushBundle against a pinned
+      Release Channel genesis logId, and parse Chronolog-as-Git push options.
 
   chronolog git-remote parse-url <chronolog://...>
   chronolog git-remote mirror-plan <canonical-refs.json> <mirror-refs.json> [--prune]
@@ -1028,10 +1029,43 @@ async function cmdRelease(
   if (!sub || sub === '--help' || sub === '-h') {
     out(
       'Usage: chronolog release <subcommand>\n'
-      + '  verify-shell --file <path> --entry <json-path>   Verify outer-shell archive against a release entry\n'
-      + '  push-options <opt...>                            Parse git push -o options for channel staging\n',
+      + '  verify-shell --file <path> --entry <json-path>                   Verify outer-shell archive against a release entry\n'
+      + '  verify-push --bundle <cbor> --channel-log-id <hex> [--stream s]  Verify a proof-carrying UpdatePushBundle\n'
+      + '  push-options <opt...>                                            Parse git push -o options for channel staging\n',
     )
     return 0
+  }
+  if (sub === 'verify-push') {
+    const parsed = parseArgs({
+      args: [...rest],
+      allowPositionals: false,
+      options: {
+        bundle: { type: 'string' },
+        'channel-log-id': { type: 'string' },
+        stream: { type: 'string' },
+        'last-seq': { type: 'string' },
+        'allow-expired': { type: 'boolean', default: false },
+      },
+    })
+    if (!parsed.values.bundle || !parsed.values['channel-log-id']) {
+      err('Usage: chronolog release verify-push --bundle <bundle.cbor> --channel-log-id <64-hex> [--stream <stream>] [--last-seq <n>]\n')
+      return 1
+    }
+    const bytes = await readFile(resolve(cwd, parsed.values.bundle))
+    const lastSeenSeq = parsed.values['last-seq'] !== undefined ? Number(parsed.values['last-seq']) : undefined
+    const checked = await verifyUpdatePushBundle(bytes, {
+      channelLogId: parsed.values['channel-log-id'],
+      ...(parsed.values.stream !== undefined ? { allowedStreams: [parsed.values.stream] } : {}),
+      ...(lastSeenSeq !== undefined && Number.isSafeInteger(lastSeenSeq) ? { lastSeenSeq } : {}),
+      allowExpired: parsed.values['allow-expired'],
+    })
+    if (checked.ok) {
+      const { bundle: _, casNodes, ...summary } = checked.verified
+      out(JSON.stringify({ ok: true, ...summary, casNodeCount: casNodes.length }, null, 2) + '\n')
+      return 0
+    }
+    out(JSON.stringify(checked, null, 2) + '\n')
+    return 1
   }
   if (sub === 'verify-shell') {
     const fileIdx = rest.indexOf('--file')

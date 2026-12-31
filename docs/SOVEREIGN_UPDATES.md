@@ -141,3 +141,51 @@ settled fact, so the three never disagree.
      verdicts); production Tendriller hosts track `channel/production`.
    * `home-bundle` automatic updates verify against `template/home`'s `manifestHash` and `treeRoot`
      from the Release Channel Log.
+
+## Pushing Updates, Proof-Carrying Advisories, and Agentic Upgrades
+
+Pulling from a release log alone is not enough when a flawed or vulnerable build is already deployed across installed replicas: a replica may not keep the release channel log open, may sit behind a peer mesh without direct release-server contact, or may be operated by an autonomous agent that needs structured machine-actionable instructions before changing live state.
+
+### Proof-carrying update push envelopes (`chronolog-update-push/v1`)
+
+Every release entry on `chronolog/release-channel` carries a canonical `entryHash`, and every advisory published via `publishAdvisory` carries a canonical `advisoryHash` alongside structured fields (`severity: 'critical' | 'security' | 'recommended' | 'info'`, `kind: 'release' | 'yank' | 'security-advisory' | 'rollback' | 'deprecation'`, `targetKey`, `affected: { key, versions, hashes, minSeq, maxSeq }`, `targetVersion`, `targetRef`, `rollbackTo`, `requiresMigration`, `actionHint`, `expiresAtMs`, `supersedes`).
+
+Any device or tool with the release log open exports a compact, portable `UpdatePushBundle` (`ReleaseChannelClient.exportPushBundle` or `createUpdatePushBundle`):
+
+```ts
+const bundle = await channel.exportPushBundle({
+  stream: 'channel/production',
+  key: 'pkg/notes',
+  includeCas: true, // optional inline CAS artifact closure for offline/P2P delivery
+})
+const wireBytes = await encodeUpdatePushBundle(bundle!)
+```
+
+The bundle pairs the structured release/advisory payload with one self-introducing `shown` proof from the release log's root domain `/` (covering `seq`, `revoked`, `security`, `publishedAtMs`, and `entryHash` or `advisoryHash`, plus `code`/`reason` for followed bindings). **There is zero trust in the courier**: any peer, relay, host, webhook, or agent can push `wireBytes` to an installed replica, and `verifyUpdatePushBundle(wireBytes, { channelLogId })` checks the quorum-signed proof directly against the pinned Release Channel genesis `logId`, verifies `entryHash`/`advisoryHash`, verifies every inline CAS node hash, and deterministically rejects forged, wrong-channel, unquorumed, expired, or stale/replayed (`seq <= lastSeenSeq`) bundles (`PUSH_CHANNEL_MISMATCH`, `PUSH_PROOF_INVALID`, `PUSH_QUORUM_INSUFFICIENT`, `PUSH_PAYLOAD_MISMATCH`, `PUSH_STALE_SEQ`, `PUSH_EXPIRED`, `PUSH_CAS_HASH_MISMATCH`). The CLI exposes the same verifier via `chronolog release verify-push --bundle <file.cbor> --channel-log-id <64-hex>`.
+
+### Active push delivery, peer gossip, and `watchUpdates`
+
+Installed replicas and agents subscribe to one or more pinned release channels with `watchUpdates()` backed by a persistent `UpdateInbox`:
+
+- **Live release channel sync (`releaseSessions`):** exports and ingests newly signed releases and advisories as soon as quorum signs them.
+- **Peer-to-peer signal push (`signalSessions` + `pushUpdateOverSignals`):** receives proof-carrying `UpdatePushBundle`s pushed over `app.signals` (automatically chunking bundles larger than 32 KiB) so replicas with zero direct contact to the release server still learn of critical yanks and rollbacks immediately from any peer. Setting `gossip: true` forwards verified critical advisories and yanks across the peer mesh.
+- **HTTP / custom poll fallback (`pollFetch` + `pollIntervalMs`)** and **direct injection (`watcher.ingest`)** for webhooks, host headers, and MCP tools.
+
+`UpdateInbox` persists verified entries, bundles, monotonic per-key `seq` high-water marks, and `SourceRecord` signer-step state in a `BytesStore`, emitting typed `UpdateNotification` events tagged with `affectedInstalled` and `receivedVia`.
+
+### Agentic upgrade planning and safe execution loop
+
+`buildAgenticUpgradePlan()` connects verified `UpdateInbox` entries and advisories to a live `LogApplicationSession`'s bindings, seals, schemas, and `AgenticUpgradePolicy`:
+
+| Classification | Meaning |
+| --- | --- |
+| `auto-apply-safe` | Compatible schema (or verified `migrationProgram`), unsealed, not detached, non-breaking or critical yank rollback. |
+| `needs-approval` | Major version bump, custom/detached template needing 3-way merge, extra builtins required, or soaking release. |
+| `blocked` | Sealed binding (`TRACK_BLOCKED_BY_SEAL`), missing schema migration, or interpreter mismatch. |
+| `halted-yanked` | Installed build matches a revoked release or critical yank advisory with no safe automated replacement. |
+
+Each plan includes structured `notifications` JSON (exact severity, urgency, verification root/entry/code hashes, `autoApplyPermitted`, and `nextCommands`) designed for coding and autonomous agents. `applyAgenticUpgrade()` enforces policy and runs a safe three-step execution loop:
+
+1. **Isolated snapshot dry-run (`dryRunAgenticUpgrade`):** hydrates CAS artifacts into an ephemeral in-memory CAS, runs any `migrationProgram` (and `testPkgRef`) on the live topic's current state, binds the candidate reducer in an isolated in-memory log, and executes an optional `dryRunProbe`. Any failure aborts with `outcome: 'refused-dry-run'` while leaving the live log untouched.
+2. **Atomic apply:** hydrates and publishes verified CAS artifacts and applies the upgrade (preferring the log's own `follows` + `shown` release-line rebind when applicable so non-admin writers and deterministic on-log state conversion work identically on every replica).
+3. **Post-upgrade verification & automatic rollback:** runs `verifyPostUpgrade`; if it fails, automatically restores the pre-upgrade binding and records the entire lifecycle as a persisted `UpgradeAuditRecord` (`readUpgradeAuditTrail`).
