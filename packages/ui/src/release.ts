@@ -42,10 +42,12 @@ export function released(topic: string, module: string, load: (code: string) => 
     try { return await made } catch (error) { if (last?.made === made) last = null; throw error }
   } }
 }
-/** In a private log it is found by what the log's state says of it. */
-const bytesOf = (app: LogApplicationSession, topic: string, ref: string): Promise<Uint8Array | null> => {
+/** In a private log it is found by what the log's state says of it, or locally in public when the release itself was checked openly. */
+const bytesOf = async (app: LogApplicationSession, topic: string, ref: string): Promise<Uint8Array | null> => {
   const hash = parseCasRef(ref)
-  return app.content.get(app.content.visibilityFor(app.session.domainOf(topic)) === 'public' ? hash : { hash, visibility: 'private' } as unknown as Parameters<typeof app.content.get>[0])
+  if (app.content.visibilityFor(app.session.domainOf(topic)) === 'public') return app.content.get(hash)
+  return (await app.content.get({ hash, visibility: 'private' } as unknown as Parameters<typeof app.content.get>[0]))
+    ?? (await app.content.get(hash, { localOnly: true }))
 }
 /** A module of text that was made here. */
 export async function loadApp(code: string): Promise<AppModule> {
