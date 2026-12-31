@@ -32,8 +32,9 @@ interface EsbuildPluginBuildLike {
   ): void
 }
 
-function readRightsRef(resolveDir: string, root: string): string {
+function readRightsRef(importPath: string, resolveDir: string, root: string): string {
   const candidates = [
+    resolve(resolveDir, importPath),
     join(resolveDir, 'rights-wasm.ts'),
     join(root, 'packages/authority/src/rights-wasm.ts'),
     join(root, 'node_modules/@chronolog/peer-session/rights-wasm.mjs'),
@@ -48,11 +49,11 @@ function readRightsRef(resolveDir: string, root: string): string {
 }
 
 const EMBEDDED_WASM_STUBS: Readonly<Record<string, (rightsRef: string) => string>> = {
-  'wasm-native-prover-wasm': () => 'export const WASM_NATIVE_PROVER_WASM = { bytes: () => { throw new Error("WASM_NATIVE_PROVER_UNAVAILABLE_ON_WORKERD"); } };',
-  'wasm-native-checker-wasm': () => 'export const WASM_NATIVE_CHECKER_WASM = { bytes: () => { throw new Error("WASM_NATIVE_CHECKER_UNAVAILABLE_ON_WORKERD"); } };',
-  'tree-wasm': () => 'export const TREE_WASM = { base64: "" };',
-  'rights-wasm': rightsRef => `export const RIGHTS_REF = ${JSON.stringify(rightsRef)};\nexport const RIGHTS_WASM = { base64: "" };`,
-  'mldsa65-wasm': () => 'export const MLDSA65_WASM = { base64: "" };',
+  'wasm-native-prover-wasm': () => 'export const WASM_NATIVE_PROVER_WASM = { size: 0, base64: "" };',
+  'wasm-native-checker-wasm': () => 'export const WASM_NATIVE_CHECKER_WASM = { size: 0, base64: "" };',
+  'tree-wasm': () => 'export const TREE_WASM = { size: 0, base64: "" };',
+  'rights-wasm': rightsRef => `export const RIGHTS_REF = ${JSON.stringify(rightsRef)};\nexport const RIGHTS_WASM = { size: 0, base64: "" };`,
+  'mldsa65-wasm': () => 'export const MLDSA65_WASM = { size: 0, base64: "" };',
 }
 
 /**
@@ -116,12 +117,13 @@ export function createWorkerdWasmPlugin(options: WorkerdWasmPluginOptions): {
       )
       if (omittedStems.size > 0) {
         builder.onResolve(
-          { filter: /(?:wasm-native-(?:prover|checker)-wasm|tree-wasm|rights-wasm|mldsa65-wasm)(?:-[A-Za-z0-9_]+)?\.(?:m?js|ts)$/u },
+          // esbuild translates JS RegExp filters to Go RE2, which does not accept the `/u` flag
+          { filter: /(?:wasm-native-(?:prover|checker)-wasm|tree-wasm|rights-wasm|mldsa65-wasm)(?:-[A-Za-z0-9_]+)?\.(?:m?js|ts)$/ },
           args => {
             const match = /(wasm-native-prover-wasm|wasm-native-checker-wasm|tree-wasm|rights-wasm|mldsa65-wasm)/u.exec(args.path)
             if (!match || !omittedStems.has(match[1]!)) return undefined
             const stem = match[1]!
-            const suffix = stem === 'rights-wasm' ? `:${readRightsRef(args.resolveDir, root)}` : ''
+            const suffix = stem === 'rights-wasm' ? `:${readRightsRef(args.path, args.resolveDir, root)}` : ''
             return { path: `${stem}${suffix}`, namespace: 'chronolog-workerd-embedded-wasm-stub' }
           },
         )

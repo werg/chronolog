@@ -65,4 +65,35 @@ describe('createWorkerdWasmPlugin', () => {
     expect(bundle).toContain('node:module is unavailable in Cloudflare Workers')
   })
 
+  it('stubs omitted embedded base64 WASM chunks while preserving RIGHTS_REF', async () => {
+    const rightsRef = `cas:sha256-${'ab'.repeat(32)}`
+    write('src/chunks/wasm-native-prover-wasm-UNMVPHGY.mjs', 'export const WASM_NATIVE_PROVER_WASM = { size: 999, base64: "PROVER_BIG_PAYLOAD" };')
+    write('src/chunks/tree-wasm-BW7J6ERJ.mjs', 'export const TREE_WASM = { size: 999, base64: "TREE_BIG_PAYLOAD" };')
+    write('src/chunks/rights-wasm-JSQLGWPS.mjs', `export const RIGHTS_REF = ${JSON.stringify(rightsRef)};\nexport const RIGHTS_WASM = { size: 999, base64: "RIGHTS_BIG_PAYLOAD" };`)
+    write('src/entry.js', `
+      import { WASM_NATIVE_PROVER_WASM } from './chunks/wasm-native-prover-wasm-UNMVPHGY.mjs'
+      import { TREE_WASM } from './chunks/tree-wasm-BW7J6ERJ.mjs'
+      import { RIGHTS_REF, RIGHTS_WASM } from './chunks/rights-wasm-JSQLGWPS.mjs'
+      export { WASM_NATIVE_PROVER_WASM, TREE_WASM, RIGHTS_REF, RIGHTS_WASM }
+    `)
+
+    const outDir = join(dir, 'out/omit')
+    const result = await build({
+      entryPoints: [join(dir, 'src/entry.js')],
+      outfile: join(outDir, 'worker.mjs'),
+      bundle: true,
+      platform: 'browser',
+      format: 'esm',
+      write: true,
+      logLevel: 'silent',
+      plugins: [createWorkerdWasmPlugin({ outDir, rootDir: dir, omitEmbeddedWasm: ['wasm-native', 'tree', 'rights'] })],
+    })
+    expect(result.errors).toEqual([])
+    const bundle = readFileSync(join(outDir, 'worker.mjs'), 'utf8')
+    expect(bundle).not.toContain('PROVER_BIG_PAYLOAD')
+    expect(bundle).not.toContain('TREE_BIG_PAYLOAD')
+    expect(bundle).not.toContain('RIGHTS_BIG_PAYLOAD')
+    expect(bundle).toContain(rightsRef)
+  })
+
 })

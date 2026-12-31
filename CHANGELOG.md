@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Fixed `createWorkerdWasmPlugin` `omitEmbeddedWasm` esbuild `onResolve` filter for Go RE2 compatibility (removed unsupported `/u` flag), preserved `RIGHTS_REF` from hashed chunk filenames, and matched `{ size, base64 }` stub shapes.
+
 ### On-log modules
 
 ## [0.21.3] - 2026-12-31
