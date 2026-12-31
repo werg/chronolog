@@ -23,7 +23,7 @@ export async function tell({ topic, releases, theme }: Verified & { readonly the
   return {
     bind: {
       sources: { 'verified/rules': rules, 'verified/releases': RELEASE_REDUCER },
-      packages: [await content('verified/checker-spec', asks.checkerSpec), await content('verified/checker', asks.derive.descriptors[0]), await content('verified/second', asks.derive.descriptors[1]), await content('verified/spec', asks.spec), await content('verified/app', app), ...await Promise.all(Object.entries(more).map(async ([specifier, bytes]) => content(specifier, await store(bytes))))],
+      packages: [await content('verified/checker-spec', casRef(asks.checkerSpec)), await content('verified/checker', asks.derive.descriptors[0]), await content('verified/second', asks.derive.descriptors[1]), await content('verified/spec', asks.spec), await content('verified/app', app), ...await Promise.all(Object.entries(more).map(async ([specifier, bytes]) => content(specifier, await store(bytes))))],
       topics: { [topic]: { module: 'verified/rules', config: { approves: true } }, [releases]: { module: 'verified/releases', config: asks } },
     },
     release: { topic: releases, command: 'release', input: { release: app } },
