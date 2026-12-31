@@ -10,6 +10,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.22.3] - 2026-12-31
+
+### Outer shell
+
+- Recognized disallowed dynamic Wasm code generation (`CompileError: Wasm code generation disallowed`) as a `HostFaultError` in `hostFaultIn`, and treated uncheckable `law_show` proofs on the relay (`LogService.#checkOfShown`) as `sealed` without poisoning `#lawProofCache`, so Cloudflare `workerd` admits proofs that verifying clients check locally.
+
 ## [0.22.2] - 2026-12-31
 
 ### Outer shell
