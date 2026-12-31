@@ -9,12 +9,14 @@ import { bytesToHex, sha256Sync, principalOf } from '@chronolog/canonical'
 import type {
   LogOperation,
   DomainLogGenesis,
+  GenesisSigners,
   LogApplicationSession,
   LogPrincipalIdentity,
   LogServiceApi,
   MigrationProgramSpec,
   SettlementPolicy,
 } from '@chronolog/peer-session'
+import type { UpdatePushBundle } from './update-push.js'
 
 export const RELEASE_STREAMS = Object.freeze({
   dev: 'channel/dev',
@@ -30,6 +32,8 @@ async function stdImports(cas: LogApplicationSession['cas']) {
 export interface CreateReleaseChannelLogOptions {
   readonly creator: LogPrincipalIdentity
   readonly finality?: SettlementPolicy
+  /** Optional signer roster & quorum for signing state roots (`shown` proofs, e.g. 2-of-2 maintainers). */
+  readonly signers?: Partial<GenesisSigners>
   /** Optional private key-group label for an encrypted org Release Channel Log. */
   readonly privateGroup?: string
 }
@@ -43,6 +47,7 @@ export async function createReleaseChannelLog(
   return createLog(service, {
     creator: options.creator,
     finality: options.finality ?? { signers: { roles: ['owner', 'admin'] }, quorum: 'majority' },
+    ...(options.signers !== undefined ? { signers: options.signers } : {}),
     ...(options.privateGroup !== undefined ? { settings: { '/': { readers: { group: options.privateGroup } } } } : {}),
   })
 }
@@ -77,9 +82,81 @@ export interface ReleaseChannelEntry {
   readonly revoked: boolean
   /** Why it was taken back. */
   readonly reason?: string
+  /** Previous version that was yanked when this entry is a monotonic roll-forward rollback. */
+  readonly yankedVersion?: string
+  /** Target known-good version for a roll-forward rollback. */
+  readonly rollbackToVersion?: string
   /** The hash of all that a log takes from it (`releaseCode`). */
   readonly code?: string
+  /** Canonical SHA-256 digest of the full release entry body (proven in compact `shown` push bundles). */
+  readonly entryHash?: string
   readonly mirrorHints?: readonly string[]
+}
+
+export type AdvisorySeverity = 'critical' | 'security' | 'recommended' | 'info'
+export type UpdatePushKind = 'release' | 'yank' | 'security-advisory' | 'rollback' | 'deprecation'
+
+export interface AdvisoryAffected {
+  readonly key?: string
+  readonly versions?: readonly string[]
+  readonly hashes?: readonly string[]
+  readonly minSeq?: number
+  readonly maxSeq?: number
+}
+
+export interface ReleaseAdvisory {
+  readonly id: string
+  readonly version: string
+  readonly seq: number
+  readonly kind: string
+  readonly severity: string
+  readonly audiences: readonly string[]
+  readonly title: string
+  readonly summary: string
+  readonly body: string
+  readonly docsPath: string | null
+  readonly targetKey?: string | null
+  readonly affected?: AdvisoryAffected | null
+  readonly targetVersion?: string | null
+  readonly targetRef?: string | null
+  readonly rollbackTo?: string | null
+  readonly requiresMigration?: boolean
+  readonly actionHint?: string | null
+  readonly match: unknown
+  readonly action: unknown
+  readonly sunsetAtMs: number | null
+  readonly supersedes: string | null
+  readonly expiresAtMs: number | null
+  readonly security: 'normal' | 'critical'
+  readonly publishedAtMs: number
+  readonly revoked: boolean
+  /** Canonical SHA-256 digest of the full advisory body (proven in compact `shown` push bundles). */
+  readonly advisoryHash?: string
+}
+
+export interface PublishAdvisoryInput {
+  readonly id: string
+  readonly stream?: string
+  readonly kind?: UpdatePushKind | 'upgrade' | 'security' | 'notice' | (string & {})
+  readonly severity?: AdvisorySeverity | (string & {})
+  readonly audiences?: readonly string[]
+  readonly title: string
+  readonly summary?: string
+  readonly body?: string
+  readonly docsPath?: string
+  readonly targetKey?: string
+  readonly affected?: AdvisoryAffected
+  readonly targetVersion?: string
+  readonly targetRef?: string
+  readonly rollbackTo?: string
+  readonly requiresMigration?: boolean
+  readonly actionHint?: string
+  readonly match?: unknown
+  readonly action?: unknown
+  readonly sunsetAtMs?: number
+  readonly supersedes?: string
+  readonly expiresAtMs?: number
+  readonly revoked?: boolean
 }
 
 export interface StageEntryInput {
@@ -258,24 +335,8 @@ export class ReleaseChannelClient {
     return this.candidateStatus(input.commitSha, input.toStream ?? RELEASE_STREAMS.production)
   }
 
-  async publishAdvisory(advisory: {
-    readonly id: string
-    readonly stream?: string
-    readonly kind?: string
-    readonly severity?: string
-    readonly audiences?: readonly string[]
-    readonly title: string
-    readonly summary?: string
-    readonly body?: string
-    readonly docsPath?: string
-    readonly match?: unknown
-    readonly action?: unknown
-    readonly sunsetAtMs?: number
-    readonly supersedes?: string
-    readonly expiresAtMs?: number
-    readonly revoked?: boolean
-  }): Promise<void> {
-    await this.#write('publishAdvisory', advisory)
+  async publishAdvisory(advisory: PublishAdvisoryInput): Promise<void> {
+    await this.#write('publishAdvisory', advisory as unknown as Record<string, unknown>)
   }
 
   async yank(input: {
@@ -298,8 +359,53 @@ export class ReleaseChannelClient {
     return res.entries
   }
 
-  async advisories(stream: string = RELEASE_STREAMS.production): Promise<readonly Record<string, unknown>[]> {
-    return this.session.query<readonly Record<string, unknown>[]>('releases', { kind: 'advisories', stream })
+  async advisories(stream: string = RELEASE_STREAMS.production): Promise<readonly ReleaseAdvisory[]> {
+    return this.session.query<readonly ReleaseAdvisory[]>('releases', { kind: 'advisories', stream })
+  }
+
+  /**
+   * Export a compact, self-verifying `UpdatePushBundle` for a single release key or advisory
+   * (`advisory/<id>`). Returns `null` if the release log has not signed the current `seq` yet.
+   */
+  async exportPushBundle(options: {
+    readonly stream?: string
+    readonly key: string
+    readonly includeCas?: boolean
+    readonly pushedAtMs?: number
+  }): Promise<UpdatePushBundle | null> {
+    const { createUpdatePushBundle } = await import('./update-push.js')
+    return createUpdatePushBundle(this.session, {
+      stream: options.stream ?? RELEASE_STREAMS.production,
+      key: options.key,
+      ...(options.includeCas !== undefined ? { includeCas: options.includeCas } : {}),
+      ...(options.pushedAtMs !== undefined ? { pushedAtMs: options.pushedAtMs } : {}),
+    })
+  }
+
+  /** Export `UpdatePushBundle`s for every signed entry and advisory on a stream (optionally filtered by keys or `sinceSeq`). */
+  async exportStreamPushBundles(
+    stream: string = RELEASE_STREAMS.production,
+    options: {
+      readonly keys?: readonly string[]
+      readonly sinceSeq?: Readonly<Record<string, number>>
+      readonly includeCas?: boolean
+    } = {},
+  ): Promise<readonly UpdatePushBundle[]> {
+    const { createUpdatePushBundle } = await import('./update-push.js')
+    const entries = await this.streamEntries(stream)
+    const bundles: UpdatePushBundle[] = []
+    for (const [key, entry] of entries) {
+      if (options.keys !== undefined && !options.keys.includes(key)) continue
+      const minSeq = options.sinceSeq?.[key] ?? 0
+      if (entry.seq <= minSeq) continue
+      const bundle = await createUpdatePushBundle(this.session, {
+        stream,
+        key,
+        ...(options.includeCas !== undefined ? { includeCas: options.includeCas } : {}),
+      })
+      if (bundle !== null) bundles.push(bundle)
+    }
+    return bundles
   }
 }
 

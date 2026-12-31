@@ -80,6 +80,33 @@ function installable(release) {
 }
 const CONVERTER = ['pkgRef', 'exportName', 'profile', 'maxFuel', 'maxMemoryBytes', 'testPkgRef', 'fromSchemaVersions', 'toSchemaVersion'];
 
+function withEntryHash(record) {
+  const { entryHash: _, ...body } = record;
+  return { ...body, entryHash: sha256(canonicalJson(body)) };
+}
+
+function withAdvisoryHash(record) {
+  const { advisoryHash: _, ...body } = record;
+  return { ...body, advisoryHash: sha256(canonicalJson(body)) };
+}
+
+function normalizeAffected(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  if (typeof raw.key === 'string' && KEY_RE.test(raw.key)) out.key = raw.key;
+  if (Array.isArray(raw.versions)) {
+    const versions = [...new Set(raw.versions.filter(v => typeof v === 'string' && v.length > 0 && v.length <= 64))].sort();
+    if (versions.length > 0) out.versions = versions;
+  }
+  if (Array.isArray(raw.hashes)) {
+    const hashes = [...new Set(raw.hashes.filter(h => typeof h === 'string' && h.length >= 16 && h.length <= 128))].sort();
+    if (hashes.length > 0) out.hashes = hashes;
+  }
+  if (typeof raw.minSeq === 'number' && Number.isSafeInteger(raw.minSeq) && raw.minSeq >= 0) out.minSeq = raw.minSeq;
+  if (typeof raw.maxSeq === 'number' && Number.isSafeInteger(raw.maxSeq) && raw.maxSeq >= 0) out.maxSeq = raw.maxSeq;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function artifactHash(key, value) {
   const id = key.startsWith('shell/') ? value.sha256 : key.startsWith('template/') ? value.treeRoot :
     key.startsWith('verifier/') ? value.ref : value.pkgRef;
@@ -158,13 +185,13 @@ function maybeAutoPromote(state, commitSha, fromStream, toStream, atMs) {
   for (const key of matchingKeys.sort()) {
     const seq = nextSeqFor(nextCounters, toStream, key);
     nextCounters[toStream + '|' + key] = seq;
-    const promoted = {
+    const promoted = withEntryHash({
       ...srcMap[key],
       seq,
       sourceSeq: srcMap[key].seq,
       promotedFrom: fromStream,
       publishedAtMs: atMs,
-    };
+    });
     dstMap[key] = promoted;
     const hk = toStream + '|' + key;
     const prevHist = Array.isArray(nextHistory[hk]) ? nextHistory[hk] : [];
@@ -301,15 +328,14 @@ export const releaseChannel = {
         }
         const seq = nextSeqFor(nextCounters, stream, item.key);
         nextCounters[stream + '|' + item.key] = seq;
-        const { reason: _, ...said } = item;
-        const record = {
+        const { reason: _, key: _k, entryHash: _eh, ...said } = item;
+        const record = withEntryHash({
           ...installable(said),
           seq,
           security: item.security === 'critical' ? 'critical' : 'normal',
           publishedAtMs: tx.authorTimestampMs,
           revoked: false,
-        };
-        delete record.key;
+        });
         streamMap[item.key] = record;
         const hk = stream + '|' + item.key;
         const prevHist = Array.isArray(nextHistory[hk]) ? nextHistory[hk] : [];
@@ -356,26 +382,49 @@ export const releaseChannel = {
       const nextCounters = { ...s.seqCounters };
       const seq = nextSeqFor(nextCounters, stream, key);
       nextCounters[stream + '|' + key] = seq;
-      const record = {
+      const kind = typeof p.kind === 'string' && p.kind.length > 0 ? p.kind : 'upgrade';
+      const severity = typeof p.severity === 'string' && p.severity.length > 0 ? p.severity : 'info';
+      const affected = normalizeAffected(p.affected);
+      const targetKey = typeof p.targetKey === 'string' && KEY_RE.test(p.targetKey)
+        ? p.targetKey
+        : (affected && typeof affected.key === 'string' ? affected.key : null);
+      const expiresAtMs = typeof p.expiresAtMs === 'number'
+        ? p.expiresAtMs
+        : (typeof p.expiresAt === 'number' ? p.expiresAt : null);
+      const rollbackTo = typeof p.rollbackTo === 'string' && p.rollbackTo.length > 0
+        ? p.rollbackTo
+        : (typeof p.rollbackToVersion === 'string' && p.rollbackToVersion.length > 0 ? p.rollbackToVersion : null);
+      const actionHint = typeof p.actionHint === 'string' && p.actionHint.length > 0
+        ? p.actionHint.slice(0, 512)
+        : (typeof p.action === 'string' && p.action.length > 0 ? p.action.slice(0, 512) : null);
+      const isCritical = severity === 'critical' || severity === 'security' || kind === 'security' || kind === 'security-advisory' || kind === 'yank' || kind === 'rollback';
+      const record = withAdvisoryHash({
         id: p.id,
         version: typeof p.version === 'string' ? p.version : String(seq),
         seq,
-        kind: typeof p.kind === 'string' ? p.kind : 'upgrade',
-        severity: typeof p.severity === 'string' ? p.severity : 'info',
+        kind,
+        severity,
         audiences: Array.isArray(p.audiences) ? p.audiences : ['agents', 'mcp'],
         title: String(p.title || p.id),
         summary: String(p.summary || ''),
         body: String(p.body || ''),
         docsPath: typeof p.docsPath === 'string' ? p.docsPath : null,
+        targetKey,
+        affected,
+        targetVersion: typeof p.targetVersion === 'string' && p.targetVersion.length > 0 ? p.targetVersion : null,
+        targetRef: typeof p.targetRef === 'string' && p.targetRef.length > 0 ? p.targetRef : null,
+        rollbackTo,
+        requiresMigration: p.requiresMigration === true,
+        actionHint,
         match: p.match || null,
         action: p.action || null,
         sunsetAtMs: typeof p.sunsetAtMs === 'number' ? p.sunsetAtMs : null,
-        supersedes: typeof p.supersedes === 'string' ? p.supersedes : null,
-        expiresAtMs: typeof p.expiresAtMs === 'number' ? p.expiresAtMs : null,
-        security: p.severity === 'critical' || p.kind === 'security' ? 'critical' : 'normal',
+        supersedes: typeof p.supersedes === 'string' && p.supersedes.length > 0 ? p.supersedes : null,
+        expiresAtMs,
+        security: isCritical ? 'critical' : 'normal',
         publishedAtMs: tx.authorTimestampMs,
         revoked: p.revoked === true,
-      };
+      });
       const streamMap = { ...(s.streams[stream] || {}), [key]: record };
       return { ok: true, state: { ...s, streams: { ...s.streams, [stream]: streamMap }, seqCounters: nextCounters } };
     }
@@ -396,24 +445,30 @@ export const releaseChannel = {
       // Monotonic roll-forward rollback: find known-good target version or revoke in place
       const targetVersion = typeof p.rollbackToVersion === 'string' ? p.rollbackToVersion : null;
       const targetEntry = targetVersion !== null ? hist.slice().reverse().find(h => h.version === targetVersion && !h.revoked) : null;
+      if (targetVersion !== null && !targetEntry) {
+        return { ok: false, code: 'release:rollback_target_not_found' };
+      }
+      const reason = typeof p.reason === 'string' && p.reason ? p.reason.slice(0, 512) : undefined;
       const rolledForward = targetEntry
-        ? installable({
+        ? withEntryHash(installable({
             ...targetEntry,
             seq,
             security: 'critical',
             publishedAtMs: tx.authorTimestampMs,
             revoked: false,
             yankedVersion: cur.version,
+            rollbackToVersion: targetEntry.version,
+            ...(reason !== undefined ? { reason } : {}),
             ...(p.reverseMigrationProgram ? { migration: 'auto-drv', migrationProgram: p.reverseMigrationProgram } : {}),
-          })
-        : {
+          }))
+        : withEntryHash({
             ...cur,
             seq,
             security: 'critical',
             publishedAtMs: tx.authorTimestampMs,
             revoked: true,
-            ...(typeof p.reason === 'string' && p.reason ? { reason: p.reason.slice(0, 512) } : {}),
-          };
+            ...(reason !== undefined ? { reason } : {}),
+          });
       const updatedHist = hist.map(h => (h.seq === cur.seq ? { ...h, revoked: true } : h));
       updatedHist.push(rolledForward);
       const streamMap = { ...(s.streams[stream] || {}), [key]: rolledForward };
