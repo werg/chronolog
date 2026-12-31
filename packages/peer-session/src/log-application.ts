@@ -2476,6 +2476,12 @@ export class LogApplicationSession {
   shownLaw(program: string, law: string): ReturnType<LogSession['shownLaw']> { return this.session.shownLaw(program, law) }
   /** Whether `program` is currently shown to keep `law` (`LogSession.isLawShown`). */
   isLawShown(program: string, law: string): boolean { return this.session.isLawShown(program, law) }
+  /** Enumerate authority `shown` law rows (`LogSession.shownLaws`). */
+  shownLaws(...args: Parameters<LogSession['shownLaws']>): ReturnType<LogSession['shownLaws']> { return this.session.shownLaws(...args) }
+  /** Enumerate phase-1 anti-copying law commitments (`LogSession.lawCommits`). */
+  lawCommits(...args: Parameters<LogSession['lawCommits']>): ReturnType<LogSession['lawCommits']> { return this.session.lawCommits(...args) }
+  /** Compute binding program identity `(program, bound)` before binding (`LogSession.programToBind`). */
+  programToBind(...args: Parameters<LogSession['programToBind']>): ReturnType<LogSession['programToBind']> { return this.session.programToBind(...args) }
   /** Set or clear enrolled law checkers and liar bound `L` (`LogSession.setLawPolicy`). */
   setLawPolicy(...args: Parameters<LogSession['setLawPolicy']>): ReturnType<LogSession['setLawPolicy']> { return this.session.setLawPolicy(...args) }
   /** Phase-1 anti-copying commitment by an enrolled checker (`LogSession.commitLawCheck`). */

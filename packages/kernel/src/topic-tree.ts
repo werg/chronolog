@@ -98,6 +98,8 @@ export interface BatchCommand {
   readonly placeMs: number
   /** What the entry showed of other logs, already checked against the domain's sources and proofs. */
   readonly shown?: readonly Given[]
+  /** Whether `program` is shown to keep `law` at this command's authority position (`LogRules.lawShown`). */
+  readonly lawShown?: (program: string, law: string) => boolean
 }
 /** What came of one command: a refused one may have changed topics too (a fee). */
 export interface BatchCommandDone {

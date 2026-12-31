@@ -133,6 +133,9 @@
       "@chronolog/materializer/batch-program": [
         "./packages/materializer/src/batch-program.ts"
       ],
+      "@chronolog/materializer/process-proof-verifier": [
+        "./packages/materializer/src/process-proof-verifier.ts"
+      ],
       "@chronolog/materializer/state-node": [
         "./packages/materializer/src/state-node.ts"
       ],

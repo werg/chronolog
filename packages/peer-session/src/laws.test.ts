@@ -334,6 +334,9 @@ describe('laws of programs', () => {
     await syncAll()
     expect(sOwner.isLawShown(contractQ, lawB)).toBe(false)
     expect(sOwner.isLawShown(contractP, lawB)).toBe(true)
+    expect(sOwner.shownLaws({ program: contractP, standingOnly: true }).some(r => r.law === lawB)).toBe(true)
+    expect(sOwner.shownLaws({ program: contractQ, standingOnly: true }).some(r => r.law === lawB)).toBe(false)
+    expect(sOwner.lawCommits({ program: contractP, law: lawA }).length).toBeGreaterThanOrEqual(2)
   })
 
   it('evaluates diamond lemma DAGs without false-negative cycle rejection', async () => {

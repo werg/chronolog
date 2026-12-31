@@ -29,6 +29,8 @@ export const PRICE = {
   evidence: 125,
   /** To start a program that is asked, and to take it in, for each of its bytes. */
   instance: 250_000, moduleByte: 400,
+  /** Verifying one `wasm-native/v1` ZK proof via `state.zk_verify` (~440k verifier fuel). */
+  zkVerify: 4_400_000_000,
 } as const
 
 /** The most names that one `list` gives. */
@@ -69,6 +71,10 @@ export interface WordHost {
   /** What a verdict costs. */
   readonly verdictPrice: number
   verdict(module: Uint8Array, message: Uint8Array): Uint8Array | null
+  /** Whether `program` is currently shown to keep `law` in the log's authority (`AuthorityRegisters.shown`). */
+  lawShown(program: Uint8Array, law: Uint8Array): boolean
+  /** Verifies a declared `wasm-native/v1` proof bundle (`certHash`) for `(place, program, flags)` and returns canonical CBOR or null. */
+  zkVerify(certHash: Uint8Array, place: Uint8Array, program: Uint8Array, flags: number): Uint8Array | null
 }
 
 /** What the words need of the instance that says them. */
@@ -271,6 +277,14 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
   verdict: [[I32, I32, I32], [I32], (speaker, host, module, message, size) => {
     speaker.pay(host.verdictPrice + PRICE.byte * (size >>> 0))
     return say(speaker, host.verdict(speaker.bytes(module, 32), speaker.bytes(message, size)))
+  }],
+  law_shown: [[I32, I32], [I32], (speaker, host, program, law) => {
+    speaker.pay(PRICE.word)
+    return host.lawShown(speaker.bytes(program, 32), speaker.bytes(law, 32)) ? 1 : 0
+  }],
+  zk_verify: [[I32, I32, I32, I32], [I32], (speaker, host, certHash, place, program, flags) => {
+    speaker.pay(PRICE.zkVerify)
+    return say(speaker, host.zkVerify(speaker.bytes(certHash, 32), speaker.bytes(place, 32), speaker.bytes(program, 32), flags))
   }],
 }
 

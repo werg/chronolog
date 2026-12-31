@@ -12,7 +12,7 @@
 import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, joinBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits, type Step } from '@chronolog/canonical'
 import type { Given } from '@chronolog/kernel'
 import {
-  MAX_ADOPT_STEPS, MAX_BATCH_ASKS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, MAX_BELOW_CONFIG_BYTES, type BatchAbout, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBegins, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason, type BatchFunction, type BatchNext, type BatchStartBelow, type GivenBelow,
+  MAX_ADOPT_STEPS, MAX_BATCH_ASKS, MAX_BATCH_LAWS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, MAX_BELOW_CONFIG_BYTES, type BatchAbout, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBegins, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason, type BatchFunction, type BatchNext, type BatchStartBelow, type BatchTestedLaw, type GivenBelow,
   type BatchOutcome, type BatchPlaceToGoOn, type BatchSignature, type BatchStep, type BatchUse, type BatchVerdict,
 } from './batch-types.js'
 
@@ -86,6 +86,22 @@ const shownOf = (shown: readonly Given[] | undefined): CborValue | undefined => 
     value: cborOfShownValue(r.value),
     taken: r.taken === null ? null : r.taken.map(stepOfPath),
   })),
+  zk: s.zk === undefined ? undefined : record({
+    verifier: s.zk.verifier,
+    shape: s.zk.shape,
+    anchorPath: s.zk.anchorPath.map(stepOfPath),
+    depth: BigInt(s.zk.depth),
+    listRoot: s.zk.listRoot,
+    mark: s.zk.mark,
+    scope: s.zk.scope,
+    cohortsMask: s.zk.cohortsMask,
+    validAtMinute: BigInt(s.zk.validAtMinute),
+    least: s.zk.least,
+    msgKind: BigInt(s.zk.msgKind),
+    to: BigInt(s.zk.to),
+    purpose: s.zk.purpose,
+    taken: s.zk.taken === null ? null : s.zk.taken.map(stepOfPath),
+  }),
 }))
 const factOf = (fact: BatchFact): CborValue =>
   record({ id: fact.id, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact), shown: shownOf(fact.shown) })
@@ -193,6 +209,8 @@ export interface SaidOutcome extends Omit<BatchOutcome, 'fuel' | 'at'> {
   /** What it has to say to the one above. */
   readonly up?: Uint8Array
   readonly changes?: readonly BatchChange[]
+  /** A child program declares it is finished so the runner reclaims its topic row (C11). */
+  readonly over?: true
 }
 /** What a program says of a topic below it that has one of its own. */
 export type BatchChange = { readonly topic: string } & (
@@ -352,7 +370,33 @@ function signersOf(r: Reader, optional = false): Uint8Array[] {
 }
 /** More than any limit, whatever it is. */
 const fuelOf = (r: Reader): number => Math.min(r.whole('fuel', Infinity), Number.MAX_SAFE_INTEGER)
-const beginsOf = (r: Reader): BatchBegins => ({ config: r.bytes('config', MAX_BELOW_CONFIG_BYTES), notice: r.whole('notice') })
+function lawsOf(r: Reader): readonly string[] | undefined {
+  if (!r.has('laws')) return undefined
+  const raw = r.list('laws', (value, what) => {
+    if (!(value instanceof Uint8Array) || value.length !== 32) throw new BatchMessageError(what)
+    return value
+  }, { max: MAX_BATCH_LAWS })
+  if (raw.length === 0) throw new BatchMessageError(`${r.what}.laws`)
+  if (raw.some((id, i) => i > 0 && compareBytes(raw[i - 1]!, id) >= 0)) throw new BatchMessageError(`${r.what}.laws are not in order`)
+  return raw.map(bytesToHex)
+}
+function testedOf(r: Reader): readonly BatchTestedLaw[] | undefined {
+  if (!r.has('tested')) return undefined
+  const list = r.maps('tested', t => ({
+    ...(t.has('law') ? { law: t.hex('law') } : {}),
+    module: t.hex('module'),
+  }), { max: MAX_BATCH_LAWS })
+  if (list.length === 0) throw new BatchMessageError(`${r.what}.tested`)
+  inOrder(list.map(t => t.module), `${r.what}.tested`)
+  return list
+}
+const beginsOf = (r: Reader): BatchBegins => {
+  const laws = lawsOf(r), tested = testedOf(r)
+  return {
+    config: r.bytes('config', MAX_BELOW_CONFIG_BYTES), notice: r.whole('notice'),
+    ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }),
+  }
+}
 /** Without `uses` it writes its own topic. */
 const WRITES_ITSELF: readonly BatchUse[] = [{ name: '', how: 'write' }]
 const askOf = (r: Reader): BatchAsk => ({
@@ -369,9 +413,10 @@ function changeOf(r: Reader): BatchChange {
   const topic = nameOf(r.text('topic'), r.what)
   if (r.has('stays')) { r.only('stays', true); return { topic, stays: true } }
   if (!r.has('from')) return { topic, notice: r.whole('notice') }
+  const laws = lawsOf(r), tested = testedOf(r)
   const next: BatchNext = {
     fromMs: r.whole('from'), ...(r.has('program') ? { program: r.hex('program') } : {}), ...(r.has('config') ? { config: r.bytes('config', MAX_BELOW_CONFIG_BYTES) } : {}),
-    ...(r.has('notice') ? { notice: r.whole('notice') } : {}), ...(r.has('end') ? { end: r.only('end', true) } : {}),
+    ...(r.has('notice') ? { notice: r.whole('notice') } : {}), ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }), ...(r.has('end') ? { end: r.only('end', true) } : {}),
   }
   if (Object.keys(next).length === 1) throw new BatchMessageError(`${r.what} changes nothing`)
   return { topic, next }
@@ -434,6 +479,7 @@ function body(r: Reader): BatchAnswer {
     case 'admitted': return { kind, admitted: admittedOf(r) }
     case 'judged': return { kind, outcome: {
       ...outcomeOf(r), ...(r.has('lasts') ? { lasts: r.only('lasts', true) } : {}), ...(r.has('up') ? { up: r.bytes('up', MAX_SAID_BYTES) } : {}),
+      ...(r.has('over') ? { over: r.only('over', true) } : {}),
       ...(r.has('changes') ? { changes: r.maps('changes', changeOf, { max: MAX_BATCH_ASKS, optional: true }) } : {}),
     } }
     case 'adopted': return { kind, next: r.has('next') ? r.map('next', nextOf) : null }

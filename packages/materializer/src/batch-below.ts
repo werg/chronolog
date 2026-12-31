@@ -6,7 +6,7 @@ import { bytesToHex, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hex
 import { MESSAGE_LIMITS } from './batch-messages.js'
 import type { TopicNow } from './batch-state.js'
 import { Stopped } from './batch-stopped.js'
-import { MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, type BatchAsk, type BatchBound, type BatchHeld, type BatchNext, type BatchUse } from './batch-types.js'
+import { MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, type BatchAsk, type BatchBound, type BatchHeld, type BatchNext, type BatchTestedLaw, type BatchUse } from './batch-types.js'
 
 const wrong = (what: string): Stopped => new Stopped('message', what)
 
@@ -67,7 +67,7 @@ export function withAsks(own: BatchBound, below: readonly string[], at: string |
     if (placeIn(below, ask.topic) !== 'is') throw wrong(`it asks ${ask.topic}, where it does not say that it keeps programs`)
     for (const use of ask.uses) add({ ...use, name: nameAt(ask.topic, use.name), turn: after + (use.turn ?? 0) })
     // The runner looks at its row, or writes one. Nothing that is added there changes that
-    if (ask.begins !== undefined || uses.get(ask.topic)?.how !== 'write') add({ name: ask.topic, ...(ask.begins === undefined ? { how: 'read', row: true } : { how: 'write' }), turn: after })
+    if (ask.begins !== undefined || uses.get(ask.topic)?.how !== 'write') add({ name: ask.topic, ...(ask.begins === undefined ? { how: 'read', row: true } : { how: 'write', spends: true }), turn: after })
     for (const id of ask.signers) signers.set(bytesToHex(id), id)
     fuel += ask.fuel
   }
@@ -86,11 +86,16 @@ export function allows(ask: BatchAsk, bound: BatchBound): boolean {
 // ---- the row ----
 
 const record = (fields: Readonly<Record<string, CborValue | undefined>>): CborValue => new Map<CborMapKey, CborValue>(Object.entries(fields).filter((f): f is [string, CborValue] => f[1] !== undefined))
+const encodeLaws = (laws: readonly string[] | undefined): CborValue | undefined => laws === undefined || laws.length === 0 ? undefined : laws.map(hexToBytes)
+const encodeTested = (tested: readonly BatchTestedLaw[] | undefined): CborValue | undefined => tested === undefined || tested.length === 0 ? undefined : tested.map(t => record({
+  law: t.law === undefined ? undefined : hexToBytes(t.law), module: hexToBytes(t.module),
+}))
 /** `next` also if it holds by now: what a row says at a time follows from that time. */
-interface Row { readonly program: string; readonly config: Uint8Array; readonly notice: number; readonly next?: BatchNext }
-export const rowBytes = ({ program, config, notice, next }: Row): Uint8Array => encodeCanonicalCbor(record({
-  program: hexToBytes(program), config, notice: BigInt(notice), next: next && record({
-    from: BigInt(next.fromMs), program: next.program === undefined ? undefined : hexToBytes(next.program), config: next.config, notice: next.notice === undefined ? undefined : BigInt(next.notice), end: next.end,
+interface Row { readonly program: string; readonly config: Uint8Array; readonly notice: number; readonly laws?: readonly string[]; readonly tested?: readonly BatchTestedLaw[]; readonly next?: BatchNext }
+export const rowBytes = ({ program, config, notice, laws, tested, next }: Row): Uint8Array => encodeCanonicalCbor(record({
+  program: hexToBytes(program), config, notice: BigInt(notice), laws: encodeLaws(laws), tested: encodeTested(tested), next: next && record({
+    from: BigInt(next.fromMs), program: next.program === undefined ? undefined : hexToBytes(next.program), config: next.config, notice: next.notice === undefined ? undefined : BigInt(next.notice),
+    laws: encodeLaws(next.laws), tested: encodeTested(next.tested), end: next.end,
   }),
 }))
 /** Only the runner writes there, so it has this form. In evidence that somebody else made it may have another one, and then the step is none. */
@@ -99,12 +104,29 @@ function readRow(bytes: Uint8Array): Row {
   const row = map(decodeCanonicalCbor(bytes, MESSAGE_LIMITS)), next = row.get('next'), n = next === undefined ? undefined : map(next)
   const blob = (value: CborValue | undefined): Uint8Array => { if (!(value instanceof Uint8Array)) throw wrong('a row that is none'); return value }
   const whole = (value: CborValue | undefined): number => { if (typeof value !== 'bigint') throw wrong('a row that is none'); return Number(value) }
+  const readLaws = (value: CborValue | undefined): readonly string[] | undefined => {
+    if (value === undefined) return undefined
+    if (!Array.isArray(value)) throw wrong('a row that is none')
+    return (value as readonly CborValue[]).map(v => bytesToHex(blob(v)))
+  }
+  const readTested = (value: CborValue | undefined): readonly BatchTestedLaw[] | undefined => {
+    if (value === undefined) return undefined
+    if (!Array.isArray(value)) throw wrong('a row that is none')
+    return (value as readonly CborValue[]).map(v => {
+      const m = map(v)
+      return { ...(m.has('law') ? { law: bytesToHex(blob(m.get('law'))) } : {}), module: bytesToHex(blob(m.get('module'))) }
+    })
+  }
   const some = <T>(name: string, read: (value: CborValue | undefined) => T): T | undefined => n?.has(name) === true ? read(n.get(name)) : undefined
   const [program, config, notice] = [some('program', blob), some('config', blob), some('notice', whole)]
+  const laws = readLaws(row.get('laws')), tested = readTested(row.get('tested'))
+  const nextLaws = some('laws', readLaws), nextTested = some('tested', readTested)
   return {
     program: bytesToHex(blob(row.get('program'))), config: blob(row.get('config')), notice: whole(row.get('notice')),
+    ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }),
     ...(n === undefined ? {} : { next: {
       fromMs: whole(n.get('from')), ...(program === undefined ? {} : { program: bytesToHex(program) }), ...(config === undefined ? {} : { config }), ...(notice === undefined ? {} : { notice }),
+      ...(nextLaws === undefined ? {} : { laws: nextLaws }), ...(nextTested === undefined ? {} : { tested: nextTested }),
       ...(n.get('end') === true ? { end: true as const } : {}),
     } }),
   }
@@ -113,8 +135,15 @@ function readRow(bytes: Uint8Array): Row {
 export function heldAt(topic: TopicNow, atMs: number): BatchHeld | null {
   const bytes = topic.row()
   if (bytes === null) return null
-  const { program, config, notice, next } = readRow(bytes)
-  if (next === undefined) return { program, config, notice, ended: false }
-  if (next.fromMs > atMs) return { program, config, notice, ended: false, next }
-  return { program: next.program ?? program, config: next.config ?? config, notice: next.notice ?? notice, ended: next.end === true }
+  const { program, config, notice, laws, tested, next } = readRow(bytes)
+  const base = { ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }) }
+  if (next === undefined) return { program, config, notice, ...base, ended: false }
+  if (next.fromMs > atMs) return { program, config, notice, ...base, ended: false, next }
+  const mergedLaws = laws === undefined && next.laws === undefined ? undefined : [...new Set([...(laws ?? []), ...(next.laws ?? [])])].sort()
+  const mergedTested = next.tested ?? tested
+  return {
+    program: next.program ?? program, config: next.config ?? config, notice: next.notice ?? notice,
+    ...(mergedLaws === undefined ? {} : { laws: mergedLaws }), ...(mergedTested === undefined ? {} : { tested: mergedTested }),
+    ended: next.end === true,
+  }
 }

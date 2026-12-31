@@ -33,6 +33,7 @@
     "./pinned-wasm-compile": "./src/pinned-wasm-compile.ts",
     "./batch-program": "./src/batch-program.ts",
     "./batch-messages": "./src/batch-messages.ts",
+    "./process-proof-verifier": "./src/process-proof-verifier.ts",
     "./state-node": "./src/state-node.ts",
     "./named-content": "./src/named-content.ts",
     "./fuel": "./src/fuel.ts",

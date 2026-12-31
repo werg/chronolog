@@ -24,6 +24,7 @@
  */
 import type { Given } from '@chronolog/kernel'
 import type { CasNode, PreparedCasNode } from '@chronolog/records'
+import type { ProcessProofVerifier } from './process-proof-verifier.js'
 import { MissingContentNodesError } from './sandbox-errors.js'
 import type { StatePart } from './state-node.js'
 
@@ -172,11 +173,24 @@ export interface BatchAsk {
   /** The topic begins with this fact. */
   readonly begins?: BatchBegins
 }
+/** A runtime-tested `'answer'` law on a child topic (Spec 17 §13, Spec 28 §4.2 part 3). Skipped when `law` is already shown (`lawShown`). */
+export interface BatchTestedLaw {
+  /** Optional 32-byte hex law id: if already shown of the child program, the runtime test is skipped. */
+  readonly law?: string
+  /** 32-byte hex content hash of the deterministic Wasm checker module (declared in `fact.content`). */
+  readonly module: string
+}
 export interface BatchBegins {
   readonly config: Uint8Array
   /** So long before it holds has a change to be announced (ms). */
   readonly notice: number
+  /** Proved laws required of this child topic's program (Spec 28 §4.2 part 2: C5 `kind`). Monotonic on exchange. */
+  readonly laws?: readonly string[]
+  /** Runtime-tested `'answer'` laws run against each child answer unless already proved (Spec 28 §4.2 part 3). */
+  readonly tested?: readonly BatchTestedLaw[]
 }
+/** Maximum proved or tested laws declared on a single child topic. */
+export const MAX_BATCH_LAWS = 16
 /** A topic below another program that begins during `start`. */
 export interface BatchStartBelow extends BatchBegins {
   /** As the one above names it. */
@@ -222,6 +236,8 @@ export interface BatchFact extends BatchBytes {
   readonly content?: readonly string[]
   /** Checked rows of other logs carried by this entry (`docs/SHOWN.md`). Omitted when none. */
   readonly shown?: readonly Given[]
+  /** Whether `program` is shown to keep `law` at this fact's authority position (`AuthorityRegisters.shown`). */
+  readonly lawShown?: (program: string, law: string) => boolean
 }
 
 /** What came of a fact: the same on every device, and what is recorded. */
@@ -445,6 +461,15 @@ export interface BatchHost {
    * device, so nothing is judged.
    */
   program?(module: string): BatchProgram | null
+  /** Whether `program` (hex) is currently shown to keep `law` (hex) in the log's authority (`AuthorityRegisters.shown`). */
+  lawShown?(program: string, law: string): boolean
+  /**
+   * A raw declared content blob of the log by its 32-byte hex hash (e.g. a runtime-tested law module or a `wasm-native/v1` proof bundle).
+   * Throws `MissingContentNodesError` while not yet loaded; returns null if the content is invalid or unavailable.
+   */
+  blob?(hash: string): Uint8Array | null
+  /** Pinned synchronous `wasm-native/v1` proof verifier (`wasm-native-checker.wasm`) for `state.zk_verify`. Throws `MissingContentNodesError` until loaded. */
+  zkVerifier?(): ProcessProofVerifier
 }
 
 /**

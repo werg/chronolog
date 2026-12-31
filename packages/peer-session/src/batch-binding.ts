@@ -10,6 +10,7 @@ import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type B
 import type { StatePart } from '@chronolog/materializer'
 import type * as BatchHostModule from '@chronolog/materializer/batch-program'
 import type { BatchAbout, BatchAdopted, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchFact, BatchHeld, BatchHost, BatchLimits, BatchPlace, BatchProgram, BatchRefused, BatchResult, BatchState, BatchTopic } from '@chronolog/materializer/batch-program'
+import type { ProcessProofVerifier } from '@chronolog/materializer/process-proof-verifier'
 import { CasContentInvalidError, CasMissingNodeError, readBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './datalog-authority.js'
 import { BatchInterfaceUnknownError, type BatchAccess, type BatchBindingConfig, type BatchQuery, type PlaceBelow } from './batch-config.js'
@@ -68,17 +69,24 @@ const waitsFor = (hash: string, cause: unknown, detail?: string): FoldInterrupte
 
 const bare = (state: TreeState | null): BatchState | null => state as BatchState | null
 
+/** Sentinel missing hash triggering lazy loading of `wasm-native-checker.wasm` when a batch program invokes `state.zk_verify`. */
+const ZK_VERIFIER_SENTINEL = '__chronolog_zk_verifier__'
+
 /** Compiled modules, by hash and limits. A binding that differs in its config alone runs the same one. */
 export class BatchModules {
   readonly #cas: ContentAddressedStore
   readonly access: BatchAccess
   readonly #compiled = new Map<string, Promise<BatchProgram | null>>()
   readonly #ready = new Map<string, BatchProgram | null>()
+  readonly #blobs = new Map<string, Uint8Array | null>()
+  #zkVerifier: ProcessProofVerifier | null = null
 
   constructor(cas: ContentAddressedStore, access: BatchAccess) { this.#cas = cas; this.access = access }
 
   /** The file with this hash, for a program of `domain`, or null: this content is no file of a size that is allowed, on any device. What this one lacks says nothing about that, and whoever asked waits for it (`detail`: what that is, for people). */
   async blob(domain: string, hash: string, detail?: string): Promise<Uint8Array | null> {
+    const cached = this.#blobs.get(hash)
+    if (cached !== undefined) return cached
     const asked = new Set<string>()
     for (let lacks = hash;;) {
       try { await this.access.content(domain, lacks) } catch (cause) { throw cause instanceof FoldInterruptedError ? cause : waitsFor(lacks, cause, detail) }
@@ -86,15 +94,29 @@ export class BatchModules {
       try {
         const bytes = await readBlobDag(this.#cas, hash, 'any', { canonical: true, maxBytes: MAX_CONTENT_BYTES })
         if (bytes === null) throw new CasMissingNodeError(hash, 'any')
+        this.#blobs.set(hash, bytes)
         return bytes
       } catch (error) {
-        if (error instanceof CasContentInvalidError || error instanceof Error && error.message === 'CAS_BLOB_READ_LIMIT_EXCEEDED') return null
+        if (error instanceof CasContentInvalidError || error instanceof Error && error.message === 'CAS_BLOB_READ_LIMIT_EXCEEDED') {
+          this.#blobs.set(hash, null)
+          return null
+        }
         if (!(error instanceof CasMissingNodeError)) throw error
         if (asked.has(error.hash)) throw waitsFor(error.hash, error, detail)
         lacks = error.hash
       }
     }
   }
+  /** Undefined while this raw content blob has not been loaded into memory yet. */
+  loadedBlob(hash: string): Uint8Array | null | undefined { return this.#blobs.get(hash) }
+  /** Lazily loads the pinned synchronous `wasm-native/v1` verifier (`wasm-native-checker.wasm`). */
+  async loadZkVerifier(): Promise<ProcessProofVerifier> {
+    if (this.#zkVerifier !== null) return this.#zkVerifier
+    const { processProofVerifier } = await import('@chronolog/materializer/process-proof-verifier')
+    return (this.#zkVerifier = await processProofVerifier())
+  }
+  /** Returns the loaded verifier, or `null` if not yet loaded. */
+  zkVerifier(): ProcessProofVerifier | null { return this.#zkVerifier }
 
   /** The program with this content, or null: it is none that can run, on any device. */
   load(domain: string, hash: string, limits: BatchLimits): Promise<BatchProgram | null> {
@@ -145,6 +167,16 @@ class Call implements BatchHost {
     const program = this.#of.modules.loaded(module, this.#of.limits)
     if (program === undefined) throw this.#of.missing(module)
     return program
+  }
+  blob(hash: string): Uint8Array | null {
+    const bytes = this.#of.modules.loadedBlob(hash)
+    if (bytes === undefined) throw this.#of.missing(hash)
+    return bytes
+  }
+  zkVerifier(): ProcessProofVerifier {
+    const verifier = this.#of.modules.zkVerifier()
+    if (verifier === null) throw this.#of.missing(ZK_VERIFIER_SENTINEL)
+    return verifier
   }
 }
 
@@ -335,9 +367,10 @@ export class BatchBinding implements BatchDomainProgram {
     if (ready === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_UNRUNNABLE:${this.hash}` })
     const { program, host: { BatchInterruptedError } } = ready, nodes = this.#access.topics(this.#domain)
     const bounds = this.#boundsOf(commands.map(c => c.input)), now = new Map<string, TreeState | null>(topics)
-    const facts = await Promise.all(commands.map(async ({ entry, input, atMs, placeMs, shown }): Promise<BatchFact> => ({
+    const facts = await Promise.all(commands.map(async ({ entry, input, atMs, placeMs, shown, lawShown }): Promise<BatchFact> => ({
       id: hexToBytes(entry.id), author: hexToBytes(entry.by), atMs, payload: input, seal: NOTHING, content: await this.#declared(entry, placeMs),
       ...(shown !== undefined && shown.length > 0 ? { shown } : {}),
+      ...(lawShown === undefined ? {} : { lawShown }),
     })))
     const call = this.#newCall(ready)
     for (let at = 0; at < facts.length;) {
@@ -537,7 +570,16 @@ export class BatchBinding implements BatchDomainProgram {
     if (!(error instanceof MissingContentNodesError)) throw this.#fault(error)
     const parts = (error as { readonly parts?: readonly unknown[] }).parts, hashes = [...new Set(error.nodes)]
     try {
-      if (parts === undefined || parts.length === 0) { for (const module of hashes) await this.#modules.load(this.#domain, module, limits); return }
+      if (parts === undefined || parts.length === 0) {
+        for (const module of hashes) {
+          if (module === ZK_VERIFIER_SENTINEL) await this.#modules.loadZkVerifier()
+          else {
+            await this.#modules.blob(this.#domain, module)
+            await this.#modules.load(this.#domain, module, limits)
+          }
+        }
+        return
+      }
       const nodes = await topics.read(hashes, places => this.#access.parts(this.#domain, places))
       hashes.forEach((hash, i) => { call.read.set(hash, nodes[i]!) })
     } catch (cause) {

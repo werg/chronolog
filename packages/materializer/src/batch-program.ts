@@ -33,7 +33,7 @@ import { Stopped } from './batch-stopped.js'
 import {
   ASKED_MEMORY_BYTES, MAX_BATCH_LAYERS, MAX_BATCH_NAME_BYTES, BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ASKED_ANSWER_BYTES, MAX_ADOPT_STEPS, MissingPartsError, PROGRAM_FAILED, WORK_LIMIT, WORK_LIMIT_STAGE,
   type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchFact, type BatchFunction, type BatchHeld, type BatchHost, type BatchHow, type BatchKey, type BatchLimits, type BatchMerged, type BatchNode, type BatchOutcome,
-  type BatchPlaceToGoOn, type BatchProgram, type BatchRefused, type BatchResult, type BatchRun, type BatchStarted, type BatchState, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchVerdict, type GivenBelow,
+  type BatchPlaceToGoOn, type BatchProgram, type BatchRefused, type BatchResult, type BatchRun, type BatchStarted, type BatchState, type BatchStep, type BatchTestedLaw, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchVerdict, type GivenBelow,
 } from './batch-types.js'
 import { BATCH_WORDS, PRICE, type WordHost } from './batch-words.js'
 import { compilePinnedWasm } from './pinned-wasm-compile.js'
@@ -41,6 +41,7 @@ import { compilePinnedWasmAsync, PinnedWasmRejectedError, type PinnedWasm } from
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
 import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
+import { verifyHandedWasiProcessProofSync } from './wasi-process-proof.js'
 
 export * from './batch-types.js'
 export { placeIn } from './batch-below.js'
@@ -131,6 +132,8 @@ class Asking implements WordHost {
   signed(): boolean { throw new Stopped('message', 'only a fact asks about signatures') }
   ask(): Uint8Array | null { throw new Stopped('message', 'only a fact asks other programs') }
   verdict(): Uint8Array | null { throw new Stopped('message', 'only a fact asks for a verdict') }
+  lawShown(): boolean { throw new Stopped('message', 'only a fact asks about shown laws') }
+  zkVerify(): Uint8Array | null { throw new Stopped('message', 'only a fact checks a proof') }
 }
 const NO_NAMES = (): number => { throw new Stopped('message', 'this call is about one topic') }
 
@@ -152,7 +155,7 @@ class Deciding implements WordHost {
   readonly added: Added[] = []
   readonly tables: ReadonlySet<string>
   readonly leaving = null
-  constructor({ tables }: Tables, uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly elsewhere: Elsewhere | undefined, readonly shown: Set<string>) {
+  constructor({ tables }: Tables, uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly elsewhere: Elsewhere | undefined, readonly shown: Set<string>, readonly checkLawShown?: (program: string, law: string) => boolean) {
     this.tables = tables
     this.#uses = uses
     this.#list = [...uses.values()]
@@ -205,6 +208,34 @@ class Deciding implements WordHost {
     if (this.judge.verdict === null) throw new NoVerdict()
     const name = bytesToHex(module)
     return this.behind.declared.includes(name) ? this.judge.verdict(name, message) : null
+  }
+  lawShown(program: Uint8Array, law: Uint8Array): boolean {
+    const p = bytesToHex(program), l = bytesToHex(law)
+    return this.checkLawShown !== undefined ? this.checkLawShown(p, l) : this.host.lawShown?.(p, l) === true
+  }
+  zkVerify(certHash: Uint8Array, place: Uint8Array, program: Uint8Array, flags: number): Uint8Array | null {
+    const certHex = bytesToHex(certHash)
+    if (!this.behind.declared.includes(certHex)) return null
+    const bundle = this.host.blob?.(certHex)
+    if (bundle == null) return null
+    const verifier = this.host.zkVerifier?.()
+    if (verifier === undefined) return null
+    const anyProgram = program.every(b => b === 0)
+    const verified = verifyHandedWasiProcessProofSync(verifier, bundle, {
+      place,
+      ...(anyProgram ? {} : { program }),
+      allowNonZeroExit: (flags & 1) !== 0,
+    })
+    if (verified === null) return null
+    return encodeCanonicalCbor(new Map<string, CborValue>([
+      ['run', verified.run],
+      ['place', verified.place],
+      ['stdout', verified.stdout],
+      ['stderr', verified.stderr],
+      ['program', verified.program],
+      ['exitCode', BigInt(verified.exitCode)],
+      ['fuelUsed', verified.fuelUsed],
+    ]))
   }
 }
 
@@ -448,7 +479,7 @@ interface Part {
   /** What it has paid the evidence for: once for all of its calls, as the evidence has it once. */
   readonly shown: Set<string>
   /** Where it stands, for one below another, with the notice in force there and what the one above gave it. */
-  readonly under?: { readonly at: string; readonly ask: BatchAsk; readonly notice: number; readonly given: GivenBelow }
+  readonly under?: { readonly at: string; readonly ask: BatchAsk; readonly notice: number; readonly given: GivenBelow; readonly laws?: readonly string[]; readonly tested?: readonly BatchTestedLaw[] }
   gave?: Admitted
   said?: SaidOutcome
   readonly parts: Part[]
@@ -619,9 +650,10 @@ class Program implements BatchProgram {
         throw error
       }
     }
+    const isLawShown = (program: string, law: string): boolean => fact.lawShown !== undefined ? fact.lawShown(program, law) : host.lawShown?.(program, law) === true
     /** Calls one program, and takes what it wrote. */
     const call = (part: Part, kind: BatchFunction, more: FactParts = {}): BatchAnswer => {
-      const { program, under } = part, words = new Deciding(program.#tables, part.uses, part.behind, host, judges(part.behind), elsewhere, part.shown), given = under?.given ?? alone?.given
+      const { program, under } = part, words = new Deciding(program.#tables, part.uses, part.behind, host, judges(part.behind), elsewhere, part.shown, fact.lawShown), given = under?.given ?? alone?.given
       const { answer, instructions } = working(part.left, most => program.#ask(
         part === root && kind === 'run' && given === undefined ? this.#messagesFor(context).run(fact, elsewhere?.as) : partMessage(kind, program.module, part.context, part.fact, { ...(given === undefined ? {} : { given }), ...more }, part === root ? elsewhere?.as : factBelow(part.fact, elsewhere?.as)),
         most, words,
@@ -649,16 +681,19 @@ class Program implements BatchProgram {
         if (layer >= MAX_BATCH_LAYERS) throw new Stopped('message', 'too many programs one below another')
         const program = this.#declared(ask.program, behind, host, elsewhere), { config, notice } = begins ?? held!
         if (program === null) { refuse(ofRunner('program:none'), at); return }
-        const theirs: BatchFact = { id: fact.id, atMs: fact.atMs, payload: ask.input, seal: NOTHING, ...(fact.author === undefined ? {} : { author: fact.author }), ...(fact.shown === undefined ? {} : { shown: fact.shown }) }
+        const laws = begins !== undefined ? begins.laws : held!.laws
+        const tested = begins !== undefined ? begins.tested : held!.tested
+        if (laws !== undefined && laws.some(law => !isLawShown(ask.program, law))) { refuse(ofRunner('program:unshown'), at); return }
+        const theirs: BatchFact = { id: fact.id, atMs: fact.atMs, payload: ask.input, seal: NOTHING, ...(fact.author === undefined ? {} : { author: fact.author }), ...(fact.shown === undefined ? {} : { shown: fact.shown }), ...(fact.lawShown === undefined ? {} : { lawShown: fact.lawShown }) }
         const below = { config, place: context.place }, { bound: says, instructions: calling } = working(ask.fuel * WASM_INSTRUCTIONS_PER_FUEL, most => program.#needs(below, theirs, at, most)), asks = says.asks ?? []
         if (!allows(ask, says)) throw new Stopped('message', 'it would touch more than the ask says')
         const left = program.#budgetBelow(says, calling, ask.fuel), { all, each } = above.gave ?? {}, mine = each?.get(ask.topic)
         part = {
           program, context: below, fact: theirs, asks, uses: usesOf(program, (says.own ?? says).uses, at), left, shown: new Set(), parts: [],
           behind: { declared: behind.declared, signers: new Set([...says.signers, ...fact.author === undefined ? [] : [fact.author]].map(bytesToHex)) },
-          under: { at, ask, notice: Math.min(notice, above.under?.notice ?? Infinity), given: { ...(all === undefined ? {} : { all }), ...(mine === undefined ? {} : { each: mine }), fuel: ask.fuel } },
+          under: { at, ask, notice: Math.min(notice, above.under?.notice ?? Infinity), given: { ...(all === undefined ? {} : { all }), ...(mine === undefined ? {} : { each: mine }), fuel: ask.fuel }, ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }) },
         }
-        if (begins !== undefined) { topic.setRow(rowBytes({ program: ask.program, config, notice })); topic.prepare(now) }
+        if (begins !== undefined) { topic.setRow(rowBytes({ program: ask.program, config, notice, ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }) })); topic.prepare(now) }
         above.parts.push(part)
       })
       return part
@@ -692,7 +727,7 @@ class Program implements BatchProgram {
       if (use?.how !== 'write' || use.row !== true) throw new Stopped('message', 'it changes which program a topic has without saying so')
       const held = heldAt(use.now!, fact.atMs)
       if (held === null || held.ended) { code('program:other'); return }
-      const { program, config, notice, next } = held, row = { program, config, notice }
+      const { program, config, notice, laws, tested, next } = held, row = { program, config, notice, ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }) }
       let to: Parameters<typeof rowBytes>[0]
       if ('stays' in change) to = row
       else if ('notice' in change) {
@@ -700,12 +735,15 @@ class Program implements BatchProgram {
         to = { ...row, notice: change.notice, ...(next === undefined ? {} : { next }) }
       } else {
         if (change.next.fromMs < fact.atMs + Math.max(LEAST_NOTICE_MS, Math.min(notice, (part.under ?? alone)?.notice ?? Infinity))) { code('program:early'); return }
+        const mergedLaws = laws === undefined && change.next.laws === undefined ? undefined : [...new Set([...(laws ?? []), ...(change.next.laws ?? [])])].sort()
+        const targetProgram = change.next.program ?? program
+        if (mergedLaws !== undefined && mergedLaws.some(law => !isLawShown(targetProgram, law))) { code('program:unshown'); return }
         if (change.next.program !== undefined) {
           const [was, then] = [program, change.next.program].map(module => this.#declared(module, behind, host, elsewhere))
           if (was == null || then == null) { code('program:none'); return }
           if (typeof then.#goesOn(was.module, was.about) !== 'string' || then.#goesOn(was.module, was.about) === 'converts') { code('program:follows'); return }
         }
-        to = { ...row, next: change.next }
+        to = { ...row, next: { ...change.next, ...(mergedLaws === undefined ? {} : { laws: mergedLaws }) } }
       }
       use.now!.setRow(rowBytes(to))
       use.now!.prepare(now)
@@ -722,11 +760,50 @@ class Program implements BatchProgram {
         if (no !== undefined) break
         layer = layer.flatMap(part => part.asks.flatMap(ask => enter(part, ask, number) ?? []))
       }
+      /** Runs any runtime-tested `'answer'` laws (`tested`) on a finished child, skipping laws already proved (`isLawShown`), and enforces `over: true` (C11). */
+      const finishPart = (part: Part): void => {
+        if (no !== undefined || part.said === undefined) return
+        if (part.under?.tested !== undefined && part.under.tested.length > 0) {
+          for (const check of part.under.tested) {
+            if (check.law !== undefined && isLawShown(part.program.module, check.law)) continue
+            if (!behind.declared.includes(check.module)) { refuse(ofRunner('program:none'), part.under.at); return }
+            const checkerBytes = host.blob?.(check.module)
+            if (checkerBytes == null) { refuse(ofRunner('program:none'), part.under.at); return }
+            let checker: PinnedWasm
+            try { checker = compilePinnedWasm(check.module, checkerBytes, { memoryMaxBytes: ASKED_MEMORY_BYTES, exports: ['call'], words: BATCH_WORDS }) } catch (error) {
+              if (error instanceof PinnedWasmRejectedError) { refuse(ofRunner('program:law_failed'), part.under.at); return }
+              throw error
+            }
+            const msg = encodeCanonicalCbor(new Map<string, CborValue>([
+              ['input', part.fact.payload],
+              ['answer', part.said.answer],
+              ...(part.under.given.each === undefined ? [] : [['given', part.under.given.each] as const]),
+            ]))
+            const overhead = PRICE.instance + PRICE.moduleByte * checkerBytes.length + PRICE.byte * msg.length
+            if (part.left < overhead) { refuse(ofRunner(WORK_LIMIT), part.under.at); return }
+            part.left -= overhead
+            spent += overhead
+            const verdict = answerOf(checker, msg, part.left)
+            if (verdict === null || verdict.length !== 1 || (verdict[0] !== 1 && verdict[0] !== 0xf5)) {
+              refuse(ofRunner('program:law_failed'), part.under.at)
+              return
+            }
+          }
+        }
+        if (part.said.over === true) {
+          if (part.under === undefined) throw new Stopped('message', 'only a program below can say that it is over')
+          const topic = used.get(part.under.at)!.now!
+          if (topic.place(ROOT_PATH).kind !== 'nothing') throw new Stopped('message', 'a topic that still holds rows cannot be over')
+          topic.dropRow()
+          topic.prepare(now)
+        }
+      }
       for (const part of all) {
         if (no !== undefined) break
         if (part.program.about.functions.includes('run')) sure(part.under?.at, () => {
           part.said = judged(call(part, 'run'), part.under?.at)
           if (part.said.changes !== undefined) throw new Stopped('message', 'only settle changes which program a topic has')
+          if (!part.program.about.functions.includes('settle')) finishPart(part)
         })
       }
       for (const part of all.reverse()) {
@@ -736,7 +813,10 @@ class Program implements BatchProgram {
           part.said = judged(call(part, 'settle', {
             ...(gave?.note === undefined ? {} : { note: gave.note }), ...(said === undefined ? {} : { ran: { answer: said.answer, ...(said.up === undefined ? {} : { up: said.up }) } }), below,
           }), part.under?.at)
-          if (no === undefined) for (const c of part.said.changes ?? []) change(part, c)
+          if (no === undefined) {
+            for (const c of part.said.changes ?? []) change(part, c)
+            finishPart(part)
+          }
         })
       }
       // Where nobody else was asked there is no work of others to undo: what the program wrote counts, whatever it says

@@ -408,6 +408,8 @@ export class TopicNow {
 
   row(): Uint8Array | null { return this.#value(ROW_PATH) }
   setRow(row: Uint8Array): void { this.set(ROW_PATH, row) }
+  /** Drops the runner's row when a child program declares `over: true` (C11). */
+  dropRow(): void { this.set(ROW_PATH, null) }
   /** Whether nothing is in it, no row either. */
   get empty(): boolean { return this.#at(ROOT_PATH) === null }
 

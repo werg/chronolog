@@ -1796,8 +1796,12 @@ export class DomainFoldEngine {
       const states = new Map<string, TreeState | null>()
       for (const [topic, tree] of group.topics) states.set(topic, await this.#merged(topic, tree))
       const commands = group.jobs.map(({ row, plan }, i) => {
-        const shown = group.shown[i]?.given
-        return { entry: row.entry, input: plan!.batch!.input, atMs: clockOf(row), placeMs: placeOf(row), ...(shown !== undefined && shown.length > 0 ? { shown } : {}) }
+        const shown = group.shown[i]?.given, { rules } = row
+        return {
+          entry: row.entry, input: plan!.batch!.input, atMs: clockOf(row), placeMs: placeOf(row),
+          ...(shown !== undefined && shown.length > 0 ? { shown } : {}),
+          ...(rules.lawShown === undefined ? {} : { lawShown: (program: string, law: string) => rules.lawShown!(program, law) !== null }),
+        }
       })
       // One that may not run ends the run before it
       let held: { readonly error: unknown } | null = null

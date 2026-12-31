@@ -3677,6 +3677,38 @@ export class LogSession {
     return shown !== undefined && lawShownIn(shown, program, law)
   }
 
+  /** Enumerate authority `shown` law rows, optionally filtered by `program`, `law`, and/or `standingOnly`. */
+  shownLaws(filter: { readonly program?: string; readonly law?: string; readonly standingOnly?: boolean } = {}): readonly ShownRecord[] {
+    this.#assertOpen()
+    const shown = this.#authorityView?.latest().registers.shown
+    if (shown === undefined) return []
+    const out: ShownRecord[] = []
+    for (const record of shown.values()) {
+      if (filter.program !== undefined && record.program !== filter.program) continue
+      if (filter.law !== undefined && record.law !== filter.law) continue
+      if (filter.standingOnly === true && !lawShownIn(shown, record.program, record.law)) continue
+      out.push(record)
+    }
+    return out
+  }
+
+  /** Enumerate phase-1 anti-copying commitments (`law_commit`), optionally filtered by `(program, law)`. */
+  lawCommits(filter: { readonly program?: string; readonly law?: string } = {}): readonly { readonly shownKey: string; readonly checker: string; readonly commit: string }[] {
+    this.#assertOpen()
+    const commits = this.#authorityView?.latest().registers.lawCommits
+    if (commits === undefined) return []
+    const wantKey = filter.program !== undefined && filter.law !== undefined ? shownId(filter.program, filter.law) : undefined
+    const out: { readonly shownKey: string; readonly checker: string; readonly commit: string }[] = []
+    for (const [key, commit] of commits.entries()) {
+      const sep = key.indexOf(':')
+      if (sep < 0) continue
+      const shownKey = key.slice(0, sep), checker = key.slice(sep + 1)
+      if (wantKey !== undefined && shownKey !== wantKey) continue
+      out.push({ shownKey, checker, commit })
+    }
+    return out
+  }
+
   /** Set or clear enrolled law checkers and liar bound `L` (`law_policy`). */
   async setLawPolicy(policy: LawPolicy | null, options?: SubmitAuthorityOptions): Promise<AuthorityFactResult | BatchBindRefused> {
     return this.submitAuthority([{ relation: 'law_policy', policy }], options)

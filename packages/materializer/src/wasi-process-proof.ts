@@ -1,15 +1,15 @@
-import { assertKnownOptions, bytesToBase64, bytesToHex, decodeUtf8, handOverRun, hexToBytes, optionKeys, PUBLIC_RUN, runKey, PROCESS_RULES, RUN_FIELDS, stateRun, takeRun, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
+import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, handOverRun, hexToBytes, optionKeys, PUBLIC_RUN, runKey, PROCESS_RULES, RUN_FIELDS, stateRun, takeRun, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, putBlobDag, readBlobDag, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
 import { moduleKnownBy, type ModuleRoots, moduleRoots, type RunModule } from './module-roots.js'
-import { batchLists, besideOfProof, MAX_PROCESS_PROOF_BYTES, processProofVerifier, WASM_NATIVE_MAX_MODULE_BYTES } from './process-proof-verifier.js'
+import { batchLists, besideOfProof, MAX_PROCESS_PROOF_BYTES, processProofVerifier, type ProcessProofVerifier, WASM_NATIVE_MAX_MODULE_BYTES } from './process-proof-verifier.js'
 import { WASM_NATIVE_CHECKER_CAS_REF } from './wasm-native-checker-artifact.js'
 import { fitsWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, wasiRunCommand, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { FuelMeter } from './fuel.js'
 import {
-  CAS_REF_RE, HEX64, isRecord, limitsDoc, normalizeWasiProcessInvocation, wasiProcessOutput, wasiProcessQuestion, wasiProcessReads, wasiProcessStreams, type OpenFields, type WasiProcessExecutable, type WasiProcessStreams,
+  CAS_REF_RE, HEX64, isRecord, limitsDoc, normalizeWasiProcessInvocation, wasiProcessFuel, wasiProcessOutput, wasiProcessQuestion, wasiProcessReads, wasiProcessStreams, type OpenFields, type WasiProcessExecutable, type WasiProcessStreams,
 } from './wasi-process-statement.js'
 import { wasiProcessProofModule, type WasiProcessRun } from './wasi-process-run.js'
 
@@ -206,6 +206,94 @@ export async function verifyWasiProcessProof(cas: ContentAddressedStore, certifi
     verified?.add(batch)
   }
   return { run, open }
+}
+
+/** Verified summary returned by synchronous on-chain `verifyHandedWasiProcessProofSync`. */
+export interface VerifiedHandedRun {
+  readonly run: Uint8Array
+  readonly program: Uint8Array
+  readonly place: Uint8Array
+  readonly exitCode: number
+  readonly fuelUsed: bigint
+  readonly stdout: Uint8Array
+  readonly stderr: Uint8Array
+}
+
+const ZERO_BYTES = new Uint8Array()
+/**
+ * Synchronously verifies a self-contained `HandedProof` JSON bundle (`{ certificate, blobs }`, as produced by `wasiProcessProofBundle`)
+ * using a preloaded `ProcessProofVerifier`, checking every blob against its exact CAS SHA-256 reference.
+ * Designed for deterministic synchronous execution inside batch programs (`state.zk_verify`).
+ */
+export function verifyHandedWasiProcessProofSync(
+  verifier: ProcessProofVerifier,
+  bundleBytes: Uint8Array,
+  options: { readonly place: Uint8Array; readonly program?: Uint8Array; readonly allowNonZeroExit?: boolean; readonly fuel?: FuelMeter },
+): VerifiedHandedRun | null {
+  try {
+    const parsed: unknown = JSON.parse(decodeUtf8(bundleBytes))
+    if (!isRecord(parsed) || !isRecord(parsed.certificate) || !isRecord(parsed.blobs)) return null
+    const certificate = parsed.certificate as unknown as WasiProcessProof
+    const { format, proof: said, runRef } = certificate
+    if (format !== WASI_PROCESS_PROOF_FORMAT || !isRecord(said) || said.profile !== 'wasm-native/v1' || said.verifierRef !== WASM_NATIVE_CHECKER_CAS_REF) return null
+    const blobMap = new Map<string, Uint8Array>()
+    for (const [ref, b64] of Object.entries(parsed.blobs)) {
+      if (typeof b64 !== 'string' || !CAS_REF_RE.test(ref)) return null
+      const bytes = base64ToBytes(b64)
+      if (casRef(computeBlobDagHash(bytes)) !== ref) return null
+      blobMap.set(ref, bytes)
+    }
+    const readBlob = (ref: string, max: number): Uint8Array => {
+      const bytes = blobMap.get(ref)
+      if (bytes === undefined || bytes.length > max) throw new Error('WASI_PROCESS_PROOF_BLOB_MISSING')
+      return bytes
+    }
+    const run = takeRun(readBlob(runRef, MAX_RUN_BYTES))
+    if (run === null) return null
+    const open: OpenFields = Object.fromEntries(Object.entries(run.open).map(([field, { bytes }]) => [field, bytes]))
+    if (open.place === undefined || !equal(open.place, options.place)) return null
+    if (!has(run, { rules: utf8(PROCESS_RULES) })) return null
+    const expect: OpenFields = {
+      grants: ZERO_BYTES,
+      reads: ZERO_BYTES,
+      ...(options.program !== undefined ? { program: options.program } : {}),
+    }
+    if (!has(run, expect)) return null
+    const by = provedPrograms(said, run, undefined)
+    if (!('modules' in by) || by.modules.length !== 1) return null
+    const fuel = options.fuel ?? new FuelMeter(CHECK_FUEL)
+    const proofBytes = readBlob(said.receiptRef, MAX_PROCESS_PROOF_BYTES)
+    const moduleBytes = readBlob(by.modules[0]!.module, WASM_NATIVE_MAX_MODULE_BYTES)
+    if (said.batchRef === undefined) {
+      const beside = besideOfProof(proofBytes)
+      if (beside === undefined) {
+        verifier.verify({ proof: proofBytes, run: run.run, module: moduleBytes }, fuel)
+      } else {
+        const roots = verifier.root({ module: moduleBytes, beside }, fuel)
+        verifier.verify({ proof: proofBytes, run: run.run, roots }, fuel)
+      }
+    } else {
+      const list = readBlob(said.batchRef, MAX_BATCH_BYTES)
+      const knownBy = verifier.knownBy(moduleBytes, fuel)
+      if (!batchLists(list, run.run, knownBy)) return null
+      verifier.verifyBatch(proofBytes, list, fuel)
+    }
+    const { exitCode, stdout, stderr } = wasiProcessOutput(open) as { readonly exitCode?: number; readonly stdout?: string; readonly stderr?: string }
+    if (exitCode === undefined || stdout === undefined || (!options.allowNonZeroExit && exitCode !== 0)) return null
+    const program = open.program
+    if (program === undefined || program.length !== 32) return null
+    return {
+      run: run.run,
+      program,
+      place: open.place,
+      exitCode,
+      fuelUsed: BigInt(wasiProcessFuel(open).used),
+      stdout: utf8(stdout),
+      stderr: utf8(stderr ?? ''),
+    }
+  } catch {
+    return null
+  }
 }
 
 /** The note of a log entry that gives a proof for the derivation `drvHash`. */
