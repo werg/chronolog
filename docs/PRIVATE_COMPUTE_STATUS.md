@@ -21,17 +21,17 @@ The system is to be opened for review as one whole (owner, 2027-01-01). This fil
 
 | Item | Where | State |
 |---|---|---|
-| Phase 1 A: run requests and sealing | Chronolog `derivations` | being built |
-| Phase 1 B: execution claims | `$builders` | being built |
-| Phase 1 C: executor and sandbox | chronolog-os | being built |
+| Phase 1 A: run requests and sealing | Chronolog `derivations` | built, tests and ProVerif pass; not reviewed |
+| Phase 1 B: execution claims | `$builders` | written, 43 tests pass; property test and models wait for the rights rewrite to compile |
+| Phase 1 C: executor and sandbox | chronolog-os | written, not yet built or tested |
 | Phase 1 D: commands, `--on` | chronolog-os | after A |
 | Phase 1 E, F: one compute contract, kit | ledger | after ledger 0.17.0 |
 | Phase 1 G, H: agent subtasks, one paid run end to end | ledger | after E, F |
-| Relay, with other relays and Tor as settings | `packages/relay`, tendriller | being built |
-| Phases 2 to 4: standing tasks, split, drawn groups | `PRIVATE_COMPUTE_PHASE2-4.md` | being planned |
+| Relay, with other relays and Tor as settings | `packages/relay`, tendriller | built in both, tests pass; a replay fault its model found is fixed. Open: tendriller dependency line, full tendriller suite, keys and deploy; laws of `rules.ts` unproved |
+| Phases 2 to 4: standing tasks, split, drawn groups | `PRIVATE_COMPUTE_PHASE2-4.md` | planned; own engine recommended |
 | Hidden payments and unlinkable names for commissioners | ledger Spec 13, 28 §6 and §7 | in the phase plan |
-| Phase 5: matching and scoring under one's own key | `rust/he`, `packages/he` | being built |
-| Phase 6: secret programs, circuit compiler | new crates | being built |
+| Phase 5: matching and scoring under one's own key | `rust/he`, `packages/he` | built, tests pass; laws tested not proved; two-party transport and command not built; not reviewed |
+| Phase 6: secret programs, circuit compiler | `rust/secret` | written, not yet compiled |
 | Phase 7: logic on encrypted data | not started | after phase 6 |
 | Phase 8: hiding the collusion tolerance | not started | after phase 4 |
 | Cheaper proofs | `PROOF_COSTS.md` | studied, M2 run. To build: larger tables (4.1a, needs new pins), disputes by one proved step (4.2), a BLAKE3 call (4.3). To measure: M3 on a large machine |
