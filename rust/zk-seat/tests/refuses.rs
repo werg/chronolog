@@ -1,5 +1,5 @@
 //! What a forger may try. Each statement is false in one way; the prover fills the table as well as it can, and the checker must refuse.
-//! `mutations` changes single cells of a good table. Run at full speed: `cargo test --profile forge`.
+//! `mutations` changes single cells of a good table. Run at full speed: `cargo test --profile forge --features trial`.
 use p3_field::PrimeCharacteristicRing;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use chronolog_zk_seat::list::*;

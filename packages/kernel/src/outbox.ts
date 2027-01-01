@@ -5,10 +5,12 @@
  * Reducers emit `outbox` messages; the fold assigns deterministic `<id> = effectId(factId, index, slot)`,
  * commits `{ head (64B K_record), entry, source, payload, ends }` under `out/<receiver>/<id>`, and
  * receiving domains deliver them at-most-once via verified `shown` + `taker` (`applyOutbox`), with
- * verified GC cleanup via `ackOutbox`.
+ * verified GC cleanup via `ackOutbox`. What is here decides; the fold only asks (`domain-fold.ts`).
  */
-import { blake3Sync, nameInKey } from '@chronolog/canonical'
+import { blake3Sync, bytesToHex, equalBytes, hexToBytes, nameInKey } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
+import { effectId, onceMark } from './entry.js'
+import { isSelfSource, type Given, type GivenRow } from './shown.js'
 
 /** Reserved fold-validated command that delivers verified outbox messages to a topic. */
 export const APPLY_OUTBOX = 'applyOutbox'
@@ -24,6 +26,8 @@ export const MAX_OUTBOX_DELIVER_BATCH = 16
 
 /** `ends` value in the 64-byte head when a message has no expiry (`u32::MAX`). */
 export const OUTBOX_NO_END = 0xffff_ffff
+
+const HEX64 = /^[0-9a-f]{64}$/u
 
 /** Milliseconds per minute (outbox head stores end time in whole minutes). */
 const MINUTE_MS = 60_000
@@ -83,7 +87,7 @@ export function parseOutboxReceiverKey(key: string): OutboxTarget | null {
   let domain: string
   try { domain = decodeURIComponent(rest.slice(0, slash)) } catch { return null }
   if (scope === 'self') return { domain, topic }
-  if (!/^[0-9a-f]{64}$/u.test(scope)) return null
+  if (!HEX64.test(scope)) return null
   return { logId: scope, domain, topic }
 }
 
@@ -101,8 +105,11 @@ export function encodeOutboxHead(emission: Pick<OutboxEmission, 'payload' | 'amo
   const head = new Uint8Array(64)
   const view = new DataView(head.buffer, head.byteOffset, 64)
   head.set(blake3Sync(encodeKernelCbor(emission.payload ?? null)), 0)
-  let amt = typeof emission.amount === 'bigint' ? emission.amount : BigInt(Math.trunc(emission.amount ?? 0))
+  if (typeof emission.amount === 'number' && !Number.isSafeInteger(emission.amount)) throw new Error('OUTBOX_AMOUNT_INVALID')
+  let amt = BigInt(emission.amount ?? 0)
   if (amt < 0n || amt >= (1n << 96n)) throw new Error('OUTBOX_AMOUNT_INVALID')
+  // A number that doesn't fit would be another seat's or another asset's
+  const u32 = (n = 0): number => { if (!Number.isInteger(n) || n < 0 || n > 0xffff_ffff) throw new Error('OUTBOX_NUMBER_INVALID'); return n }
   for (let i = 0; i < 12; i++) {
     head[32 + i] = Number(amt & 0xffn)
     amt >>= 8n
@@ -110,11 +117,11 @@ export function encodeOutboxHead(emission: Pick<OutboxEmission, 'payload' | 'amo
   const endsMin = emission.ends === undefined || emission.ends === null
     ? OUTBOX_NO_END
     : Math.min(OUTBOX_NO_END - 1, Math.max(0, Math.floor(emission.ends / MINUTE_MS)))
-  view.setUint32(44, endsMin >>> 0, true)
-  view.setUint32(48, (emission.kind ?? 0) >>> 0, true)
-  view.setUint32(52, (emission.asset ?? 0) >>> 0, true)
-  view.setUint32(56, (emission.sender ?? 0) >>> 0, true)
-  view.setUint32(60, (emission.receiver ?? 0) >>> 0, true)
+  view.setUint32(44, endsMin, true)
+  view.setUint32(48, u32(emission.kind), true)
+  view.setUint32(52, u32(emission.asset), true)
+  view.setUint32(56, u32(emission.sender), true)
+  view.setUint32(60, u32(emission.receiver), true)
   return head
 }
 
@@ -154,4 +161,152 @@ export function outboxSenderAllowed(allowlist: readonly string[] | undefined, lo
     if (rule === exact || rule === wildTopic || (shortExact !== null && (rule === shortExact || rule === shortWild))) return true
   }
   return false
+}
+
+/** Who emits rows, and how the fold keeps what a program returns (it throws where it can't be kept). */
+export interface OutboxSender {
+  readonly factId: string
+  /** Which of its entry's commands emits them. */
+  readonly command: number
+  readonly topic: string
+  readonly author: string
+  readonly logId: string
+  readonly kept: (value: unknown) => unknown
+}
+
+/** The rows of what a program returned as its `outbox`, or null where that is none: whatever a program returns, every device says the same of it. */
+export function outboxRows(raw: unknown, { factId, command, topic, author, logId, kept }: OutboxSender): readonly OutboxRow[] | null {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw) || raw.length > MAX_OUTBOX_PER_PART) return null
+  const entry = hexToBytes(factId), slots = new Set<string>(), rows: OutboxRow[] = []
+  for (const item of raw as readonly unknown[]) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return null
+    // An amount may be larger than any number of a state; it goes into the head alone
+    const { amount, ...rest } = item as Omit<Partial<OutboxEmission>, 'amount'> & { readonly amount?: unknown }
+    const { to, slot, payload = null, ends = null, kind, asset, sender, receiver } = kept(rest) as Omit<Partial<OutboxEmission>, 'amount'>
+    if (to === null || typeof to !== 'object' || typeof to.domain !== 'string' || to.domain.length === 0 || typeof to.topic !== 'string' || to.topic.length === 0) return null
+    if (to.logId !== undefined && (typeof to.logId !== 'string' || !HEX64.test(to.logId))) return null
+    if (typeof slot !== 'string' || slot.length === 0 || slot.length > 128 || slots.has(slot)) return null
+    if (ends !== null && !(Number.isSafeInteger(ends) && ends >= 0)) return null
+    slots.add(slot)
+    let head: Uint8Array
+    try {
+      if (amount !== undefined && typeof amount !== 'number' && typeof amount !== 'bigint' && typeof amount !== 'string') return null
+      head = encodeOutboxHead({
+        payload, ends, ...(amount !== undefined ? { amount: typeof amount === 'string' ? BigInt(amount) : amount } : {}),
+        ...(kind !== undefined ? { kind } : {}), ...(asset !== undefined ? { asset } : {}), ...(sender !== undefined ? { sender } : {}), ...(receiver !== undefined ? { receiver } : {}),
+      })
+    } catch { return null }
+    rows.push({
+      id: bytesToHex(effectId(entry, command, slot)),
+      // Its own log, named in full, is this log all the same: a sibling shows itself as `self`
+      receiver: outboxReceiverKey(to.logId === logId ? { domain: to.domain, topic: to.topic } : to),
+      head, entry: { id: factId, command, slot }, source: topic, author, payload, ends,
+    })
+  }
+  return rows
+}
+
+/** The domain that checked rows are of: `self` for this log, or the log's id. */
+export interface OutboxOrigin { readonly scope: string; readonly domain: string }
+export interface ShownFrom { readonly from: OutboxOrigin | null; readonly rows: readonly GivenRow[] }
+
+/** Whose rows these are: a sibling's, those of a log that introduces itself, or of a source by the rule in its record. Null: nobody's. */
+export function outboxOrigin(of: Given['of'], record: (source: string) => unknown): OutboxOrigin | null {
+  if (of === null) return null
+  if (isSelfSource(of)) return { scope: 'self', domain: of[1] }
+  if (typeof of !== 'string') return { scope: bytesToHex(of[0]), domain: of[1] }
+  const rule = (record(of) as { readonly rule?: { readonly of?: unknown } } | undefined)?.rule?.of
+  if (!Array.isArray(rule) || rule.length !== 2 || typeof rule[1] !== 'string') return null
+  const log: unknown = rule[0], domain: string = rule[1], scope = log instanceof Uint8Array ? bytesToHex(log) : log
+  return typeof scope === 'string' ? { scope, domain } : null
+}
+
+/**
+ * Why a topic can't take these items as messages (`applyOutbox`), or null: each has to be one that the entry shows and takes for this very topic, from a topic that
+ * this one takes messages from. All that an item says is checked against the row, so the program may go by it: its payload by the head's digest, its `entry`
+ * by the id, its `source` by the row's own.
+ */
+export function refusedDelivery({ items, shown, topic, domain, logId, takes }: {
+  readonly items: unknown
+  readonly shown: readonly ShownFrom[]
+  readonly topic: string
+  readonly domain: string
+  readonly logId: string
+  readonly takes: readonly string[] | undefined
+}): { readonly code: string; readonly detail?: string } | null {
+  const no = (code: string, detail?: string) => ({ code: `${code}:${topic}`, ...(detail === undefined ? {} : { detail }) })
+  if (!Array.isArray(items) || items.length === 0 || items.length > MAX_OUTBOX_DELIVER_BATCH) return no('OUTBOX_UNVERIFIED')
+  const verified = new Map<string, { readonly digest: Uint8Array; readonly source: string }>()
+  for (const { from, rows } of shown) {
+    for (const { path, taken } of rows) {
+      if (taken?.length !== 2 || taken[0] !== 'topic' || taken[1] !== topic) continue
+      const [table, receiver, id] = path
+      if (path.length !== 3 || table !== 'out' || typeof receiver !== 'string' || typeof id !== 'string') continue
+      if (from === null) return no('OUTBOX_NOT_TAKEN')
+      const target = parseOutboxReceiverKey(receiver)
+      if (target === null || target.domain !== domain || target.topic !== topic || target.logId !== (from.scope === 'self' ? undefined : logId)) return no('OUTBOX_TARGET_MISMATCH', receiver)
+      const part = (name: string): GivenRow | undefined => rows.find(({ path: p }) => p.length === 4 && p[0] === 'out' && p[1] === receiver && p[2] === id && p[3] === name)
+      const said = part('source')?.value, source = typeof said === 'string' ? said : ''
+      if (!outboxSenderAllowed(takes, from.scope, from.domain, source)) return no('OUTBOX_NOT_TAKEN', `from ${from.scope}:${from.domain}/${source}`)
+      const head = part('head')
+      if (head?.found !== 'record' || !(head.value instanceof Uint8Array) || head.value.length !== 64) return no('OUTBOX_HEAD_MISSING', id)
+      verified.set(id, { digest: head.value.subarray(0, 32), source })
+    }
+  }
+  if (verified.size === 0) return no('OUTBOX_UNVERIFIED')
+  if (verified.size !== items.length) return no('OUTBOX_UNVERIFIED', `${verified.size} verified vs ${items.length} items`)
+  const seen = new Set<string>()
+  for (const item of items as readonly unknown[]) {
+    if (item === null || typeof item !== 'object') return no('OUTBOX_PAYLOAD_MISMATCH')
+    const { id, payload = null, source, entry, ...more } = item as Readonly<Record<string, unknown>>
+    if (typeof id !== 'string' || seen.has(id)) return no('OUTBOX_PAYLOAD_MISMATCH')
+    seen.add(id)
+    const row = verified.get(id)
+    if (row === undefined || !equalBytes(blake3Sync(encodeKernelCbor(payload)), row.digest)) return no('OUTBOX_PAYLOAD_MISMATCH', id)
+    if (Object.keys(more).length > 0 || (source !== undefined && source !== row.source) || (entry !== undefined && !namesEffect(entry, id))) return no('OUTBOX_ITEM_MISMATCH', id)
+  }
+  return null
+}
+
+/** Whether the message with this id is what `entry` says it is: that command of that entry sent it from that slot. */
+function namesEffect(entry: unknown, id: string): boolean {
+  if (entry === null || typeof entry !== 'object') return false
+  const { id: fact, command, slot, ...more } = entry as Readonly<Record<string, unknown>>
+  return typeof fact === 'string' && HEX64.test(fact) && typeof command === 'number' && typeof slot === 'string' && Object.keys(more).length === 0
+    && bytesToHex(effectId(hexToBytes(fact), command, slot)) === id
+}
+
+/**
+ * The rows that an `ackOutbox` takes out: those whose receiver is shown to have taken them, and those that nobody can take any more, their end being past. Without the
+ * second a message that nobody took in time would stay for good.
+ */
+export function ackedRows({ items, shown, domain, log, atMs, rowAt, privateMarks }: {
+  readonly items: unknown
+  readonly shown: readonly ShownFrom[]
+  /** The domain that the rows wait in, and its log. */
+  readonly domain: string
+  readonly log: Uint8Array
+  readonly atMs: number
+  readonly rowAt: (receiver: string, id: string) => OutboxRow | undefined
+  /** In a domain that isn't public the mark hides whose it is: what it may be. */
+  readonly privateMarks?: (receiver: string, id: string, row: OutboxRow, targetTopic: string, ownLog: Uint8Array) => readonly Uint8Array[]
+}): { readonly rows: readonly { readonly receiver: string; readonly id: string }[] } | { readonly refused: string } {
+  if (!Array.isArray(items) || items.length === 0 || items.length > MAX_OUTBOX_PER_PART) return { refused: 'OUTBOX_ACK_INVALID' }
+  const rows: { readonly receiver: string; readonly id: string }[] = [], place = `${bytesToHex(log)}/${domain}`
+  for (const item of items as readonly unknown[]) {
+    const { receiver, id } = (item ?? {}) as { readonly receiver?: unknown; readonly id?: unknown }
+    const target = typeof receiver === 'string' ? parseOutboxReceiverKey(receiver) : null
+    if (typeof receiver !== 'string' || typeof id !== 'string' || target === null) return { refused: 'OUTBOX_ACK_INVALID' }
+    const row = rowAt(receiver, id)
+    if (row === undefined || row.ends === null || atMs <= row.ends) {
+      const marks = privateMarks === undefined ? [onceMark(['topic', target.topic], { log, domain, map: ['out', receiver], key: id })] : row === undefined ? [] : privateMarks(receiver, id, row, target.topic, log)
+      const names = new Set(marks.map(bytesToHex))
+      const taken = shown.some(({ from, rows }) => from !== null && from.domain === target.domain && from.scope === (target.logId ?? 'self')
+        && rows.some(({ found, path }) => found === 'value' && path.length === 4 && path[0] === 'once' && path[2] === place && names.has(path[3] instanceof Uint8Array ? bytesToHex(path[3]) : String(path[3]))))
+      if (!taken) return { refused: 'OUTBOX_ACK_UNVERIFIED' }
+    }
+    rows.push({ receiver, id })
+  }
+  return { rows }
 }

@@ -411,8 +411,11 @@ export class MembershipRoll {
     const check = verifyRollLog(entries, options?.trustedSignerPublicKeyHex)
     if (!check.ok) throw new Error(`ROLL_LOG_INVALID:${check.reason}`)
     const rollLogId = entries[0]!.rollLogId
-    const signerSeed = options?.signerSeed ?? globalThis.crypto.getRandomValues(new Uint8Array(32))
-    const roll = MembershipRoll.create(rollLogId, signerSeed)
+    // Without the seed the Roll is there to be audited: its points are signed by a key that nobody trusts
+    const roll = MembershipRoll.create(rollLogId, options?.signerSeed)
+    if (options?.signerSeed && roll.signerPublicKeyHex !== entries[0]!.signerPublicKeyHex) {
+      throw new Error('ROLL_LOG_SIGNER_MISMATCH: signerSeed is not the key that signed this log')
+    }
     for (const entry of entries) {
       roll.#applyActionNoLog(entry.action, entry.atMs)
       const pt = roll.latestPoint
@@ -483,66 +486,32 @@ export class MembershipRoll {
     const existing = this.findMemberByAccount(params.accountId)
     if (existing) throw new Error(`ROLL_MEMBER_EXISTS: account ${params.accountId} already holds seat ${existing.seat}`)
     const nowMs = params.atMs ?? Date.now()
-    const seat = this.#members.length
-    this.#epoch += 1
-    this.#placeMs = Math.max(nowMs, this.#placeMs + 1)
-    const fact = nextFactHash(this.rollLogId, this.#epoch, `admit:${seat}:${params.accountId}`)
-    const commitment = memberCommitment(params.changingDigest, params.lastingDigest)
-    const nowMin = startMinute(nowMs)
-    const handle = params.handle ?? null
-    const record: RollMemberRecord = {
-      seat,
+    return this.#commit({
+      kind: 'admit',
+      seat: this.#members.length,
       accountId: params.accountId,
-      ...(handle !== null ? { handle } : {}),
+      ...(params.handle ? { handle: params.handle } : {}),
       homeLogId: params.homeLogId ?? null,
-      devices: [params.deviceKeyIdHex],
+      deviceKeyIdHex: params.deviceKeyIdHex,
       changingDigestHex: bytesToHex(params.changingDigest),
       lastingDigestHex: bytesToHex(params.lastingDigest),
-      seatCommitmentHex: bytesToHex(commitment),
-      verifiedHuman: !(params.isAgent ?? false),
       paidUntilMs: params.paidUntilMs,
       standing: params.standing ?? false,
       isAgent: params.isAgent ?? false,
-      secretSinceMin: Math.max(1, nowMin - 1),
-      memberSinceMin: Math.max(1, nowMin - 1),
-      lastFactHex: bytesToHex(fact),
-      revoked: false,
-    }
-    this.#members.push(record)
-    this.#rebuildTree(nowMs)
-    this.#appendLogEntry(
-      {
-        kind: 'admit',
-        seat,
-        accountId: record.accountId,
-        ...(handle !== null ? { handle } : {}),
-        homeLogId: record.homeLogId,
-        deviceKeyIdHex: params.deviceKeyIdHex,
-        changingDigestHex: bytesToHex(params.changingDigest),
-        lastingDigestHex: bytesToHex(params.lastingDigest),
-        paidUntilMs: record.paidUntilMs,
-        standing: record.standing,
-        isAgent: record.isAgent,
-      },
-      nowMs,
-    )
-    return record
+    }, nowMs)
   }
 
   /** Extend or update a member's paid-through current-member timestamp (called on Stripe or Ku fee payment). */
   renewMembership(seat: number, paidUntilMs: number | null, atMs = Date.now()): RollMemberRecord {
-    const updated = this.#applyRenew(seat, paidUntilMs, atMs)
-    this.#appendLogEntry({ kind: 'renew', seat, paidUntilMs }, atMs)
-    return updated
+    this.#requireHeld(seat)
+    return this.#commit({ kind: 'renew', seat, paidUntilMs }, atMs)
   }
 
   /** Add an authorized Home device keyId to a member's seat (for Named proofs). */
   addDevice(seat: number, deviceKeyIdHex: string, atMs = Date.now()): RollMemberRecord {
-    const m = this.#requireSeat(seat)
+    const m = this.#requireHeld(seat)
     if (m.devices.includes(deviceKeyIdHex)) return m
-    const updated = this.#applyAddDevice(seat, deviceKeyIdHex, atMs)
-    this.#appendLogEntry({ kind: 'add_device', seat, deviceKeyIdHex }, atMs)
-    return updated
+    return this.#commit({ kind: 'add_device', seat, deviceKeyIdHex }, atMs)
   }
 
   /**
@@ -556,17 +525,13 @@ export class MembershipRoll {
     removeDeviceKeyIdHex?: string,
     atMs = Date.now(),
   ): RollMemberRecord {
-    const updated = this.#applyRotateChanging(seat, newChangingDigest, removeDeviceKeyIdHex, atMs)
-    this.#appendLogEntry(
-      {
-        kind: 'rotate_changing',
-        seat,
-        newChangingDigestHex: bytesToHex(newChangingDigest),
-        removeDeviceKeyIdHex: removeDeviceKeyIdHex ?? null,
-      },
-      atMs,
-    )
-    return updated
+    this.#requireHeld(seat)
+    return this.#commit({
+      kind: 'rotate_changing',
+      seat,
+      newChangingDigestHex: bytesToHex(newChangingDigest),
+      removeDeviceKeyIdHex: removeDeviceKeyIdHex ?? null,
+    }, atMs)
   }
 
   /**
@@ -581,25 +546,20 @@ export class MembershipRoll {
     removeDeviceKeyIdHex?: string,
     atMs = Date.now(),
   ): RollMemberRecord {
-    const updated = this.#applyRotateLasting(seat, newChangingDigest, newLastingDigest, removeDeviceKeyIdHex, atMs)
-    this.#appendLogEntry(
-      {
-        kind: 'rotate_lasting',
-        seat,
-        newChangingDigestHex: bytesToHex(newChangingDigest),
-        newLastingDigestHex: bytesToHex(newLastingDigest),
-        removeDeviceKeyIdHex: removeDeviceKeyIdHex ?? null,
-      },
-      atMs,
-    )
-    return updated
+    this.#requireHeld(seat)
+    return this.#commit({
+      kind: 'rotate_lasting',
+      seat,
+      newChangingDigestHex: bytesToHex(newChangingDigest),
+      newLastingDigestHex: bytesToHex(newLastingDigest),
+      removeDeviceKeyIdHex: removeDeviceKeyIdHex ?? null,
+    }, atMs)
   }
 
   /** Revoke a member's seat completely (empties commitment to `vacantSeat` and clears cohorts/devices). */
   revokeMember(seat: number, atMs = Date.now()): RollMemberRecord {
-    const updated = this.#applyRevoke(seat, atMs)
-    this.#appendLogEntry({ kind: 'revoke', seat }, atMs)
-    return updated
+    const m = this.#requireSeat(seat)
+    return m.revoked ? m : this.#commit({ kind: 'revoke', seat }, atMs)
   }
 
   /** Publish a synchronized seasonal anonymity roll snapshot (e.g. weekly roll for ZK proofs). */
@@ -757,6 +717,13 @@ export class MembershipRoll {
     const entry: RollLogEntry = { ...body, entryHashHex, signatureHex: bytesToHex(sig) }
     this.#log.push(entry)
     return entry
+  }
+
+  /** The one way that the Roll changes: as `fromLog` replays it, then written down. */
+  #commit(action: Exclude<RollLogAction, { readonly kind: 'weekly_snapshot' }>, atMs: number): RollMemberRecord {
+    this.#applyActionNoLog(action, atMs)
+    this.#appendLogEntry(action, atMs)
+    return this.#members[action.seat]!
   }
 
   #applyActionNoLog(action: RollLogAction, atMs: number): void {
@@ -929,6 +896,13 @@ export class MembershipRoll {
   #requireSeat(seat: number): RollMemberRecord {
     const m = this.#members[seat]
     if (!m) throw new Error(`ROLL_SEAT_UNKNOWN: no seat ${seat}`)
+    return m
+  }
+
+  /** A revoked seat stays empty: it can't be paid for, get a device or a new secret. Replay doesn't ask, for what older logs hold. */
+  #requireHeld(seat: number): RollMemberRecord {
+    const m = this.#requireSeat(seat)
+    if (m.revoked) throw new Error(`ROLL_SEAT_REVOKED: seat ${seat} is revoked`)
     return m
   }
 

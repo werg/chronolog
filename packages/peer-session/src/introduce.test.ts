@@ -199,8 +199,10 @@ describe('a writer gives a new topic a reducer of its own', () => {
   }, 120_000)
 
   it('that says it takes commands only of topics which are there, or below it', async () => {
-    const { a } = await setup()
+    const { o, a } = await setup()
     expect(await a.set('bank', 1, { config: { takesFrom: ['shop'] } })).toBe('REDUCER_TAKES_UNKNOWN:bank')
+    // Who may bind names any, as a binding does
+    expect(await o.set('vault', 1, { config: { takesFrom: ['shop'] } })).toBe('accepted')
     expect(await a.set('shop', 1)).toBe('accepted')
     expect(await a.set('bank', 1, { config: { takesFrom: ['shop', 'bank/till'] } })).toBe('accepted')
   }, 120_000)

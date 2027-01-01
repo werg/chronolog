@@ -297,6 +297,9 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
+      '@chronolog/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       fflate:
         specifier: 0.8.3
         version: 0.8.3

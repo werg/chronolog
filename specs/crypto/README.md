@@ -18,9 +18,7 @@ Partial, duplicate or unrelated results fail the run.
 `pnpm verify:crypto --allow-missing-tools` is an explicit partial diagnostic. It
 prints `INCOMPLETE` if any tool is missing and is unsuitable for a verification
 gate. The [native CI job](../../.github/workflows/crypto-verification.yml) always
-requires every tool and retains the complete checker output. The runner's unit
-tests exercise zero-exit counterexamples, inconclusive and missing results,
-warnings on stdout and stderr, checker failure and absent tools.
+requires every tool and retains the complete checker output.
 
 ## Pinned tool installation
 
@@ -51,50 +49,45 @@ using their upstream instructions, then place `tamarin-prover`, `maude` and
 ## Coverage
 
 When changing a model, update the per-file obligation counts in
-[`verify-crypto.mjs`](../../tools/verify-crypto.mjs) and this table.
+[`verify-crypto.ts`](../../tools/verify-crypto.ts) and this table.
 The runner checks the inventory against every `.spthy` and `.pv` file under
 this directory, even in diagnostic mode. Use one obligation per ProVerif
 `query` declaration, or a `choice` process for observational equivalence.
 Extend the parser before introducing additional syntax.
 
-The pinned native tools verified `branch_scope_isolation.spthy`, `anonymous_envelopes.pv`,
-`mlkem_secrecy.pv` and `opaque_partition_settlement.pv` on 2026-12-11, with the expected
-refutations of both negative controls. `group_lockbox.spthy` (four lemmas) and `link_key.pv`,
-each with its own negative control, await their first native run. The CI log records the results
-for each revision.
+The pinned native tools verified `mlkem_secrecy.pv` and `opaque_partition_settlement.pv` on
+2026-12-11, the latter with its negative control. `group_lockbox.spthy` (four lemmas, changed to
+the v5 format on 2027-01-01), `hidden_authors.pv` (written 2027-01-01) and `link_key.pv` await
+their first native run. The CI log records the results for each revision.
 
 | Model | Verified obligations | Scope |
 | --- | --- | --- |
-| `group_lockbox.spthy` | Four: epoch-key secrecy, only the committed key opens, sole ML-KEM-768 suite, and a recipient decryption witness | Page-log lockboxes (`chronolog/lockbox/v4`): suite, log, group, epoch, recipient and key commitment bound into the box; any number of devices, epochs and re-seals; a compromised member may build boxes. Keyrings are ordinary recipients (who receives a lockbox is an authority rule). The pseudonym seed is not modelled |
-| `branch_scope_isolation.spthy` | Two: parent-content secrecy and child-epoch decryption witness | Distinct parent-member and child-only key roles; compromising child-only members does not reveal parent content while parent members remain uncompromised |
-| `anonymous_envelopes.pv` | Observational equivalence | One padded envelope, two possible authors and an honest-but-curious observer without the epoch key; the content the envelope declares in clear is the same in both worlds (it is what the observer learns) |
+| `group_lockbox.spthy` | Four: epoch-key secrecy, only the committed key opens, sole ML-KEM-768 suite, and a recipient decryption witness | Page-log lockboxes (`chronolog/lockbox/v5`): an epoch is named by the commitment to its key, and suite, log, group, epoch and recipient are bound into the box; any number of devices, epochs and re-seals; a compromised member may build boxes. Keyrings are ordinary recipients (who receives a lockbox is an authority rule). The pseudonym seed is not modelled here |
+| `hidden_authors.pv` | Observational equivalence | One write of a hidden-sender epoch, two members with their lockboxes and pseudonym seeds, and an observer who has no epoch key: which of the two wrote stays hidden. Sizes, timing, the submitting connection and the linking of one pseudonym's entries are not modelled |
 | `mlkem_secrecy.pv` | Epoch-key secrecy under a pure ideal KEM | The recipient secret remains uncompromised |
-| `link_key.pv` | Link-data secrecy, offerer-to-answerer agreement on transcript and key, answerer key confirmation | Peer link keys (`log-link.ts`): an ML-KEM-768 exchange inside the ML-DSA-signed offer and answer, the key bound to the log, both device keys, both nonces, both SDPs and the KEM messages; any number of attempts, with the honest peer and with attacker devices, over an attacker-owned relay. Its negative control confirms without opening the first record. Added 2026-12-14; awaits its first native run |
+| `link_key.pv` | Link-data secrecy, offerer-to-answerer agreement on transcript and key, answerer key confirmation | Peer link keys (`log-link.ts`): an ML-KEM-768 exchange inside the ML-DSA-signed offer and answer, the key bound to the log, both device keys, both nonces, both SDPs and the KEM messages; any number of attempts, with the honest peer and with attacker devices, over an attacker-owned relay. Its negative control confirms without opening the first record |
 | `opaque_partition_settlement.pv` | Payload secrecy, exact settlement correspondence and message origin | A blind validator signs a digest of group and ciphertext. Every accepted pair must match a settlement, even before the recipient attempts decryption. The epoch key stays private. |
 
-The branch model's decryption witness requires a trace where the child recipient alone loses its
-key after the grant; the lockbox model's one opens a lockbox with no device compromised. The
-secrecy proofs require prior compromise of an actual holder of the relevant key to explain its
-disclosure.
+The lockbox model's decryption witness opens a lockbox with no device compromised. Its secrecy
+proof requires prior compromise of an actual holder of the key to explain its disclosure.
 
 ## Negative controls
 
-Every native run also checks three temporary copies. One grants the parent epoch
-to a child-only member. Tamarin must refute
-`child_grant_never_leaks_parent_content`. One drops the lockbox suite check
-(`LOCKBOX_SUITE_UNSUPPORTED`). Tamarin must refute
-`lockbox_sole_post_quantum_suite` while the other lockbox lemmas still hold. The
-other omits the settlement digest comparison. ProVerif must refute the `DigestAccepted` correspondence while the
-payload secrecy and origin queries remain true. A process error, inconclusive
-answer or unrelated refutation fails the control.
+Every native run also checks temporary copies with one check removed. One drops the lockbox suite
+check (`LOCKBOX_SUITE_UNSUPPORTED`). Tamarin must refute `lockbox_sole_post_quantum_suite` while
+the other lockbox lemmas still hold. One omits the settlement digest comparison. ProVerif must
+refute the `DigestAccepted` correspondence while the payload secrecy and origin queries remain
+true. One lets the link answerer confirm without opening the first record. ProVerif must refute
+`AnswererConfirms ==> OffererAccepts`. A process error, inconclusive answer or unrelated
+refutation fails the control.
 
 ## Model fidelity and limits
 
-The models keep distinct role keys and separate parent and child key facts. A model counterexample
+A model counterexample
 alone is not evidence of an exploitable TypeScript implementation defect.
 
 The encryption and signature constructors are ideal primitives. The lockbox
-and branch models interpret asymmetric encryption as the sole ML-KEM-768
+model interprets asymmetric encryption as the sole ML-KEM-768
 suite. The signature models assume ideal ML-DSA authentication and domain
 separation. `mlkem_secrecy.pv` models a single pure recipient KEM, with no
 classical component. It does not prove ML-KEM or ML-DSA computationally secure.

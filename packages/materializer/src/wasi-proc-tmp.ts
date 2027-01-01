@@ -27,7 +27,6 @@ export const TMP_FIRST_INO = 2 ** 30
 const FILE_MODE = 0o644
 const MAX_LINK_TARGET = 4095
 
-const normVfsPath = (raw: string): string | null => normalizePosixPath(raw, { rejectBackslash: true })
 const isMode = (mode: unknown): mode is number => typeof mode === 'number' && Number.isInteger(mode) && mode >= 0 && mode <= 0o777
 const isFileMode = (mode: unknown): mode is number => typeof mode === 'number' && isMode(mode >= MODE_FIFO ? mode - MODE_FIFO : mode)
 const isFileTime = (time: unknown): time is string => typeof time === 'string' && /^(?:0|[1-9][0-9]{0,18})$/u.test(time)
@@ -67,7 +66,7 @@ export async function readProcTmp(store: PagedFileStore, ref: string, cap: numbe
   tmp.nextIno = parsed.nextIno
   const links = new Set(node.links)
   const inodes = new Set<number>()
-  const entry = (path: unknown, ino: unknown, prev: string): path is string => typeof path === 'string' && path !== '/' && normVfsPath(path.replace(PRIVATE_ROOT, '/tmpfs')) === path.replace(PRIVATE_ROOT, '/tmpfs') && path > prev &&
+  const entry = (path: unknown, ino: unknown, prev: string): path is string => typeof path === 'string' && path !== '/' && normalizePosixPath(path.replace(PRIVATE_ROOT, '/tmpfs')) === path.replace(PRIVATE_ROOT, '/tmpfs') && path > prev &&
     typeof ino === 'number' && Number.isSafeInteger(ino) && ino >= TMP_FIRST_INO && ino < tmp.nextIno && !inodes.has(ino) &&
     (isPrivateRoot(path) || tmpParent(path) === '/' || tmp.dirs.has(tmpParent(path)))
   let prev = ''

@@ -143,6 +143,9 @@ export interface GivenZk {
   readonly scope: Uint8Array
   readonly cohortsMask: bigint
   readonly validAtMinute: number
+  /** Of a seat: its secret counts since before the first minute, and its member has been one since the second or longer. `0xffff_ffff` where that was not asked, and 0 in all other shapes. */
+  readonly secretBeforeMinute: number
+  readonly memberSinceMaxMinute: number
   readonly least: bigint
   readonly msgKind: number
   readonly to: number

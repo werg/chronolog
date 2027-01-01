@@ -234,7 +234,14 @@ export class LogDrafts<Operation> implements LogDraftsApi {
         close()
         const made = host.write(says)
         // Whoever sees it as a draft sees it until the entry is there. One that couldn't be made is no draft either
-        made.then(kept, () => { kept(); this.#close(host.id, operationId); version += 1; show() })
+        made.then(kept, () => {
+          this.#close(host.id, operationId)
+          // The session was cut off under it: what was typed stays in the store, and the next one writes it
+          if (host.lifetime.aborted) return
+          kept()
+          version += 1
+          show()
+        })
         settle(made)
       }
       return ended.then(made => { if (made === null) throw Object.assign(new Error('DRAFT_DROPPED'), { code: 'DRAFT_DROPPED' }); return made })

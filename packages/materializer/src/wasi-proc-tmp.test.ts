@@ -72,6 +72,24 @@ const READER_WAT = `(module
 )`
 
 describe('wasi-proc-v3 persistent /tmp snapshots', () => {
+  it('takes again whatever a run could leave there: a name with a backslash, and a time before 1970', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const odd = (source: string): string => source.replaceAll('hello.txt', 'he\\5clo.txt')
+    const early = WRITER_WAT.replace('(memory (export', '(import "wasi_snapshot_preview1" "path_filestat_set_times" (func $times (param i32 i32 i32 i32 i64 i64 i32) (result i32)))\n  (memory (export')
+      .replace('    (call $exit (i32.const 0))', `    (if (call $times (i32.const 3) (i32.const 0) (i32.const 32) (i32.const 17) (i64.const 0) (i64.const -1000000000) (i32.const 4)) (then (call $exit (i32.const 12))))
+    (call $exit (i32.const 0))`)
+    const run = async (source: string, inputs: Record<string, string | boolean>): Promise<WasiProcV3Output> => (await executeWasiProcV3({
+      cas, partition: 'public', context: null, inputs: { args: ['odd'], timeMs: 1_700_000_000_000, ...inputs },
+      descriptor: {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1,
+        program: casRef((await putBlobDag(cas, wat(odd(source)), 'public')).hash), maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 50_000_000,
+      },
+    })).output as unknown as WasiProcV3Output
+    const written = await run(early, { persistTmp: true })
+    expect(written.exitCode).toBe(0)
+    expect(await run(READER_WAT, { tmpRoot: written.tmpRoot! })).toMatchObject({ exitCode: 0, stdout: 'persisted-tmp-ok' })
+  })
+
   it('persists /tmp across one-shot runs via chronolog-proc-tmp/v4 and omits tmpRoot once empty', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const writerRef = casRef((await putBlobDag(cas, wat(WRITER_WAT), 'public')).hash)

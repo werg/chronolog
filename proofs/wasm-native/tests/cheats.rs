@@ -115,7 +115,6 @@ fn an_honest_run_holds_and_shows_only_what_it_did() {
     assert_eq!(
         run.shown,
         Shown {
-            listed: None,
             values: vec![(0, 5)]
         }
     );
@@ -124,7 +123,6 @@ fn an_honest_run_holds_and_shows_only_what_it_did() {
         &p,
         &run,
         &Shown {
-            listed: None,
             values: vec![(0, 4)]
         }
     ));
@@ -132,7 +130,6 @@ fn an_honest_run_holds_and_shows_only_what_it_did() {
         &p,
         &run,
         &Shown {
-            listed: None,
             values: vec![]
         }
     ));
@@ -161,7 +158,6 @@ fn fuel_is_in_the_time() {
     let p = program(lines.clone(), 0);
     let run = p.run(&[], 10).unwrap();
     let says = |fuel: u64| Shown {
-        listed: None,
         values: vec![(1000, fuel << FUEL_BIT)],
     };
     assert_eq!(run.shown, says(1216));
@@ -222,7 +218,6 @@ fn a_cell_has_one_history() {
             &p,
             &run,
             &Shown {
-                listed: None,
                 values: vec![(0, 0)],
                 ..run.shown.clone()
             }
@@ -260,7 +255,6 @@ fn what_is_drawn_depends_on_what_is_shown() {
     assert!(
         proof
             != prove(&Shown {
-                listed: None,
                 values: vec![(0, 6)],
                 ..run.shown.clone()
             })
@@ -650,7 +644,7 @@ fn the_chain_of_cells_does_not_go_back() {
         let after = cells.chunks(CELL).position(|r| r[3] == slot(4)).unwrap() * CELL;
         (cells[after + 4], cells[after + 8]) = (slot(1), 1);
         cells.extend([1, 1, 0, slot(1), slot(0), 0, 0, time, 1]);
-        let shown = Shown { values: vec![(0, 0)], listed: None };
+        let shown = Shown { values: vec![(0, 0)] };
         // All fits but for the one row
         for ((chip, _), table) in used(&run).iter().zip(run.columns()) {
             assert_eq!(chip.check(&table).is_err(), chip.name == "rest", "{}", chip.name);

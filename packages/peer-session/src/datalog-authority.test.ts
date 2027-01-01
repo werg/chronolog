@@ -25,6 +25,7 @@ import {
   opensWrites,
   pageOpensTo,
   pageRoleOf,
+  registryAt,
   replayAuthority,
   inviteIdOf,
   signInviteRedeem,
@@ -46,7 +47,8 @@ import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecover
 import type { DomainProgram } from '@chronolog/kernel'
 import { recoveryOf, type StandingRecovery } from './authority-standing.js'
 import { newestNo, keyNo, keptLockbox } from './log-testing.js'
-import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
+import { QUICKJS_INTERPRETER_REF, REGISTRY_0_22_4, SEQUENCE_REGISTRY, STANDARD_REGISTRY, ZK_SHOWN_VERIFIER_NAME, ZK_SHOWN_VERIFIER_REF, type RegistrySegment } from './program-registry.js'
+import { AuthorityRoots, authorityRoot } from './authority-roots.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 
 const LOG = 'f'.repeat(64)
@@ -235,6 +237,28 @@ describe('authority as signed facts', () => {
     expect(s.can(other, 'write')).toBe(true)
     expect(s.submit(guest, redeem(guest), 6_000).ok).toBe(true)
     expect(s.can(guest, 'write')).toBe(false)
+    expectReplayAgrees(s)
+  })
+
+  it('keeps nothing of a redemption that was declined: the next one needs an invitation in force, with a use left', () => {
+    const s = setup({ grants: [] }), key = createLogIdentity(), inviteId = inviteIdOf(key.publicKeyHex)
+    const redeem = (who: LogPrincipalIdentity): AuthorityAssertion[] => [{
+      relation: 'redeem', inviteId, signatureHex: signInviteRedeem(key.signingSeed, { logId: LOG, inviteId, deviceHex: who.publicKeyHex }),
+    }]
+    const [again, late] = [createLogIdentity(), createLogIdentity()]
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'invite', publicKeyHex: key.publicKeyHex, role: 'writer', maxUses: 3, expiresAtMs: 5_000 }], 1_000).ok).toBe(true)
+    for (const who of [again, late]) {
+      expect(s.submit(who, redeem(who), 1_100).ok).toBe(true)
+      expect(s.submit(s.owner, [{ relation: 'decline_join', principalHex: who.id }], 1_200).ok).toBe(true)
+    }
+    expect(s.regs().invites.get(inviteId)).toMatchObject({ uses: 2, waiting: [] })
+    // While it is in force it may ask again, for another use
+    expect(s.submit(again, redeem(again), 1_300).ok).toBe(true)
+    expect(s.regs().invites.get(inviteId)?.uses).toBe(3)
+    expect(s.submit(late, redeem(late), 1_400)).toMatchObject({ ok: false, code: 'AUTHORITY_INVITE_EXHAUSTED' })
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'attested' }], 5_500).ok).toBe(true)
+    expect(s.submit(late, redeem(late), 6_000)).toMatchObject({ ok: false, code: 'AUTHORITY_INVITE_EXPIRED' })
+    expect(s.can(late, 'write')).toBe(false)
     expectReplayAgrees(s)
   })
 
@@ -457,6 +481,49 @@ describe('authority as signed facts', () => {
     const visitor = createLogIdentity()
     expect(submit(visitor, [{ relation: 'open_join' }]).ok).toBe(true)
     expect([member(visitor), can(visitor, 'write'), can(visitor, 'admit')]).toEqual([true, true, false])
+  })
+
+  it('tells a banned key that it is banned when it joins an open page', () => {
+    const s = setup({ grants: OPEN }), visitor = createLogIdentity()
+    expect(s.submit(s.owner, [{ relation: 'ban', subject: pidOf(visitor), banned: true }]).ok).toBe(true)
+    expect(s.submit(visitor, [{ relation: 'open_join' }])).toMatchObject({ ok: false, code: 'AUTHORITY_BANNED' })
+  })
+
+  it('takes nothing out of the rules: neither a withdrawal nor a hiding may name the authority', () => {
+    const s = setup()
+    for (const a of [{ relation: 'withdraw', domain: 'authority', factIds: ['b'.repeat(64)] }, { relation: 'hide', domain: 'authority', height: 1, factIds: ['b'.repeat(64)] }] as AuthorityAssertion[])
+      expect(s.submit(s.owner, [a])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+  })
+
+  it('has no program of this build in its registers, and knows the standard names all the same', () => {
+    const regs = setup().regs(), refs = [...STANDARD_REGISTRY, ...SEQUENCE_REGISTRY].map(([, { ref }]) => ref)
+    expect([...regs.registry.values()].flat().map(s => s.ref).filter(ref => refs.includes(ref))).toEqual([])
+    for (const [name, entry] of STANDARD_REGISTRY) expect(registryAt(regs, name, 1)).toEqual(entry)
+    // No domain begins under one, and no entry named it
+    expect(registryAt(regs, 'sequencer', 1)).toBeUndefined()
+  })
+
+  it('reads registers of release 0.22.4, and roots signed of them, as what they were', () => {
+    const s = setup(), rotated = `cas:sha256-${'1'.repeat(64)}`, roots = new AuthorityRoots()
+    expect(s.regs().inThisForm()).toBe(s.regs())
+    for (const regs of [s.regs(), (() => {
+      expect(s.submit(s.owner, [{ relation: 'registry_entry', name: ZK_SHOWN_VERIFIER_NAME, ...STANDARD_REGISTRY.get(ZK_SHOWN_VERIFIER_NAME)!, ref: rotated }], 5_000).ok).toBe(true)
+      return s.regs()
+    })()]) {
+      const record = regs.toRecord(), named = (of: ReadonlyMap<string, Omit<RegistrySegment, 'from'>>) =>
+        AuthorityRegisters.fromRecord({ ...record, registry: new Map([...record.registry, ...[...of].map(([name, entry]) => [name, [{ from: 0, ...entry }, ...record.registry.get(name) ?? []]] as const)]) })
+      const then = named(REGISTRY_0_22_4), root = authorityRoot(regs), signed = authorityRoot(then)
+      expect(signed).not.toBe(root)
+      expect(authorityRoot(then.inThisForm())).toBe(root)
+      // Whatever programs that build had
+      expect(authorityRoot(named(new Map([[ZK_SHOWN_VERIFIER_NAME, { registry: 'proof' as const, ref: `cas:sha256-${'0'.repeat(64)}`, profile: 'zk-shown/v1' }]])).inThisForm())).toBe(root)
+      expect(roots.signedAs(regs, root)).toBe(regs)
+      expect(authorityRoot(roots.signedAs(regs, signed)!)).toBe(signed)
+      expect(roots.signedAs(regs, '0'.repeat(64))).toBeNull()
+    }
+    // What the log named itself holds from then on
+    expect([4_000, 5_001].map(at => registryAt(s.regs(), ZK_SHOWN_VERIFIER_NAME, at)?.ref)).toEqual([ZK_SHOWN_VERIFIER_REF, rotated])
+    roots.close()
   })
 
   it('takes the joining device\'s wrap key in its join fact, and from a device waiting as a join request', () => {

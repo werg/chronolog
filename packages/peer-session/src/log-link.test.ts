@@ -2,7 +2,7 @@ import { perfCounters, type PrincipalId } from '@chronolog/canonical'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { openWebRtcConnection } from '@chronolog/transport-webrtc'
 import { describe, expect, it, vi } from 'vitest'
-import { createMediaFrameCipher, LinkKemOffer, LinkOpener, LinkSealer, answerLinkKem, sealFrameLane, sealLiveLane, sealStreams, type LinkCarrier, type LinkKeys, type LinkParty } from './log-link.js'
+import { LinkKemOffer, LinkOpener, LinkSealer, answerLinkKem, sealFrameLane, sealLiveLane, sealStreams, type LinkCarrier, type LinkKeys, type LinkParty } from './log-link.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 import { connectLogPeer, logPeerSignaling } from './log-rtc.js'
 import { encodeLinkSignalFrame, isLinkSignalFrame, signLogSignalFrame } from './log-signal-frame.js'
@@ -394,7 +394,22 @@ describe('link frames and sibling tabs', () => {
     lifetime.abort()
   })
 
-  it('forged first packet on an app:* stream does not DoS-lock the receiver, and PQ media frames authenticate with replay protection', async () => {
+  it('a closed lane seals nothing and opens nothing, though its erased key is one that anybody knows', async () => {
+    const { offerer, answerer } = handshake(), zeros = new Uint8Array(32)
+    const sealer = new LinkSealer(offerer.lane('facts').send), opener = new LinkOpener(answerer.lane('facts').receive, 'window')
+    sealer.erase(); opener.erase()
+    await expect(sealer.seal(bytes(1))).rejects.toMatchObject({ code: 'LINK_CLOSED' })
+    await expect(opener.open(await new LinkSealer(zeros).seal(bytes(1)))).rejects.toMatchObject({ code: 'LINK_CLOSED' })
+    // A record that was still on its way ends the reading and is no forgery of the peer's
+    const pipe = framePipe(), tx = sealFrameLane(pipe.a, offerer.lane('facts')), rx = sealFrameLane(pipe.b, answerer.lane('facts'))
+    await tx.send(bytes(2))
+    await rx.close()
+    expect(await read(rx, 1)).toEqual({ frames: [], error: null })
+    await tx.close()
+    await expect(tx.send(bytes(3))).rejects.toMatchObject({ code: 'LINK_CLOSED' })
+  })
+
+  it('forged first packet on an app:* stream does not DoS-lock the receiver', async () => {
     const { offerer, answerer } = handshake()
     const inbox: (string | Uint8Array)[] = []
     let wake: (() => void) | null = null
@@ -427,21 +442,5 @@ describe('link frames and sibling tabs', () => {
     const first = await iter.next()
     expect(first.value).toBe('genuine-after-bogus')
     tx.close(); rx.close()
-
-    // PQ media lane: seals & opens unordered frames, rejects forged/replayed frames without DoS-locking on forged first frame
-    const sender = createMediaFrameCipher(offerer.lane('media'))
-    const receiver = createMediaFrameCipher(answerer.lane('media'))
-    const badMedia = new Uint8Array(48)
-    badMedia[0] = 3
-    badMedia.fill(0x55, 1)
-    expect(await receiver.openFrame(badMedia)).toBeNull()
-    const f1 = await sender.sealFrame(new Uint8Array([1, 2, 3, 4]))
-    const f2 = await sender.sealFrame(new Uint8Array([5, 6, 7, 8]))
-    expect(await receiver.openFrame(f2)).toEqual(new Uint8Array([5, 6, 7, 8]))
-    expect(await receiver.openFrame(f1)).toEqual(new Uint8Array([1, 2, 3, 4]))
-    expect(await receiver.openFrame(f1)).toBeNull() // replay rejected
-    const tampered = f2.slice(); tampered[tampered.length - 1]! ^= 1
-    expect(await receiver.openFrame(tampered)).toBeNull()
-    sender.erase(); receiver.erase()
   })
 })

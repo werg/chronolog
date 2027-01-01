@@ -13,7 +13,7 @@ import { namedDescriptor } from './wasi-devices.js'
 import { NEWS_CONTINUED, NEWS_STOPPED, PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, SIGCONT, SIGTTIN, SIGTTOU, type OutsideWait, type PipeBell, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
-const ACCES = 2, ADDRINUSE = 3, AFNOSUPPORT = 5, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, CONNRESET = 15, SRCH = 71
+const ACCES = 2, ADDRINUSE = 3, AFNOSUPPORT = 5, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, CONNRESET = 15, EXIST = 20, SRCH = 71
 const FAULT = 21, INTR = 27, INVAL = 28, IO = 29, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44, NOTDIR = 54, RANGE = 68
 const NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, OPNOTSUPP = 58, DESTADDRREQ = 17, NOTTY = 59, NXIO = 60, PERM = 63, PIPE = 64
 const MAX_FDS = 1024
@@ -43,6 +43,8 @@ const EPOLL_ADD = 1, MAX_EPOLL_EVENTS = 4096
 /** The flag of a call that makes descriptors: a program that takes this one's place does not get them (Linux's `O_CLOEXEC`). `fd_flags` has it as 1. */
 export const CLOEXEC = 0x80000
 const FD_CLOEXEC = 1
+/** `dup2`: only onto a number that no descriptor has, else `EXIST`. So a thread that looks for a free one takes none that another has got meanwhile. */
+const ONLY_FREE = 2
 /** `path_hold`: a link at the end of the path is followed, and not held itself; and only a directory will do. */
 const HOLD_FOLLOWS = 1, HOLD_DIRECTORY = 2
 const FIRST_UMASK = 0o022
@@ -724,9 +726,11 @@ export class ExtDescriptors<F extends FileDescription> {
     return 0
   }
 
-  dup2(from: number, to: number): number {
+  /** `onlyFree`: nothing closes for it. 3 is never free (`free`). */
+  dup2(from: number, to: number, onlyFree = false): number {
     const file = this.files.get(from), id = this.handles.get(from)
     if (to < 0 || to >= MAX_FDS || (!file && id === undefined)) return BADF
+    if (onlyFree && this.free(to) !== to) return EXIST
     if (from === to) return 0
     this.close(to)
     if (file) this.files.set(to, file)
@@ -1603,14 +1607,6 @@ export class WasiExt<F extends FileDescription> {
   }
 
   /**
-   * Preview 1 `poll_oneoff` over ext endpoints and host descriptors. `ready(fd, write)` answers a
-   * non-ext descriptor's readiness (bytes readable) or an errno. Answers the events when any
-   * subscription is ready or a clock has expired; otherwise `block` holds the earliest clock
-   * deadline in nanoseconds from `now` (null when only descriptors could wake the caller), and
-   * the caller decides whether and how to wait. `elapse` lets that much time pass first, and `waited`
-   * is what has passed since the call was first made: a time limit counts from there.
-   */
-  /**
    * A poll that found nothing waits for the first of its pipes that changes. One with a time limit, as every sleep is, lets the
    * others go on: it elapses once the run's time has come there, which it does at once where none of them can go on
    * (`RunTime`). `limit`: what is left of it, in nanoseconds. Answers whether the process stops.
@@ -1720,6 +1716,14 @@ export class WasiExt<F extends FileDescription> {
     return 0
   }
 
+  /**
+   * Preview 1 `poll_oneoff` over ext endpoints and host descriptors. `ready(fd, write)` answers a
+   * non-ext descriptor's readiness (bytes readable) or an errno. Answers the events when any
+   * subscription is ready or a clock has expired; otherwise `block` holds the earliest clock
+   * deadline in nanoseconds from `now` (null when only descriptors could wake the caller), and
+   * the caller decides whether and how to wait. `elapse` lets that much time pass first, and `waited`
+   * is what has passed since the call was first made: a time limit counts from there.
+   */
   poll(inPtr: number, outPtr: number, count: number, neventsPtr: number,
     ready: (fd: number, write: boolean) => { readonly nbytes: number } | number | null,
     now: (clock: number) => bigint, elapse = 0n, waited = 0n): { readonly rc: number; readonly block?: bigint | null; readonly ends?: readonly PipeEnd[]; /** What it waits for outside the job. */ readonly outside?: OutsideWait } {
@@ -1821,9 +1825,10 @@ export class WasiExt<F extends FileDescription> {
     /** The new descriptor closes for a program that takes this one's place if `flags` say so, whatever `from` does. Onto itself nothing happens. */
     dup2: (from: number, to: number, flags: number) => {
       this.host.charge()
-      if ((flags & ~CLOEXEC) !== 0 || (flags !== 0 && from === to)) return INVAL
+      const onlyFree = (flags & ONLY_FREE) !== 0
+      if ((flags & ~(CLOEXEC | ONLY_FREE)) !== 0 || (!onlyFree && flags !== 0 && from === to)) return INVAL
       const old = this.table.files.get(to)
-      const rc = this.table.dup2(from, to)
+      const rc = this.table.dup2(from, to, onlyFree)
       if (rc === 0) this.made(to, flags)
       if (!rc && old && from !== to) this.host.flush?.(old)
       return this.settle(rc)

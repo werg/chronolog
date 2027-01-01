@@ -26,10 +26,14 @@ fork from a past moment instead (`LogSession.branchBaseAt`).
 
 A fork has a `forkMode`:
 
-- **`full-history`** (the default) inherits the parent's group keys for every epoch this device
-  holds (`inheritedGroupKeys`) and this member's pseudonym seeds for those epochs
-  (`inheritedPseudonymSeeds`). Each inherited group goes on under the parent's newest key with the
-  parent's pseudonym list, so members can keep writing under the seeds they hold.
+- **`full-history`** (the default) keeps all of the state. Where the fork becomes a log, each group
+  whose key this device holds goes on there under a **new key** (`groupKeys`, by group: pass each to the
+  child's `setGroupKey`, and seal it to whom you let in). So a member of the fork alone opens nothing
+  that the parent seals, before or after the fork, and the parent needs no new key. Where a group's
+  writers may hide their names, the creator gets a new pseudonym too (`pseudonymSeed`); the others get
+  theirs with the group's next epoch. Circles stay with the people of the parent. `inheritedGroupKeys`
+  are the parent's keys as this device holds them, for reading the parent's history: they are not for
+  the fork's members.
 - **`clean-fork`** inherits no keys. With `cleanForkSql` it rebuilds a `chronolog/sql` database
   from the parent's root, keeping only `permittedTables` and `permittedContentRefs`
   (`@chronolog/derivations`' disclosure-scoped reconstruction), and the fork starts from the clean
@@ -49,7 +53,7 @@ log (`createLog`). Its genesis:
   and its grants;
 - carries an `origin` naming the parent log, the parent's final cut, the bootstrap derivation, the
   fork mode and, for a full-history fork, the inherited groups;
-- opens the inherited groups under the parent's newest keys, with the numbers they had there (`initialGroups`);
+- opens the groups that go on under their new keys, each numbered one after the parent's newest (`initialGroups`);
 - asks the service to retain the shared state root (and a clean fork's permitted content), since
   retention follows references, not logs.
 - is dated after every fact of its base (`origin.base`), even one of the same millisecond or from a
@@ -124,3 +128,19 @@ import them. Importing syncs with the service; nothing waits for finality.
 
 For short-lived work over the real fold, `LogApplicationSession.branch()` opens a local or shared
 branch whose entries reach the parent only when `branch.publish()` promotes them.
+
+A shared branch is a log of its own. `branch.admit(key, role)` lets a member of the parent in, with the keys
+of its private domains, and then `joinBranch(branch.genesis)` opens it for them. Without a key they get
+`BRANCH_DOMAIN_LOCKED`. Whoever joins folds the base from the parent and compares it with what each topic
+of the branch begins with.
+
+- **Of a public domain** the branch's rules say what each topic begins with (`bind`).
+- **Of a private domain** the service reads those rules, so a sealed write says it first (`setReducer`), and
+  the `bind` after it takes the topic over with its state. The branch has group keys of its own. The
+  service learns the names of the topics, their programs and configs, as it does in the parent.
+- A private domain with a batch program can't be shared so: that program takes over no topic that has a
+  state already (`BRANCH_SHARED_PRIVATE`).
+- Attachments that the parent sealed open with the parent's keys alone: read them there (`app.content`).
+- Topics that members introduced come along with their reducers and owners, and those that a family
+  (`account/*`) made with the family's program. Each is a write of its own, so a branch of a domain with
+  thousands of them takes a while to open. Those that a batch program's family made stay behind.

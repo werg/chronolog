@@ -405,6 +405,10 @@ fn a_proof_in_another_form_is_not_read() {
     ] {
         assert!(wire::read(&[other, rest].concat()).is_none());
     }
+    // Nor one that says it is of a kind that there isn't, or isn't any more (3)
+    for kind in [3, 10, u8::MAX] {
+        assert!(wire::read(&[wire::FORMAT, &[kind], &rest[1..]].concat()).is_none(), "{kind}");
+    }
     // What is read is written in the same way: there is one form of each proof
     for name in ALL {
         let f = fixture(name);

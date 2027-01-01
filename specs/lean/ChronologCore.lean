@@ -4,17 +4,18 @@
   Machine-checked unbounded contracts over the abstract structures below; implementation
   correspondence is tested separately against production code. These are not a proof of all
   executable hosts or of cryptographic assumptions:
-  1. Strict total order of `(authorTimestampMs, author, opId)` (`OpKey.lt`: irreflexive,
-     transitive, trichotomous) -> canonical flat-op order uniqueness.
+  1. Strict total order of `(authorTime, factId)`, the order a domain folds in (`OpKey.Lt`:
+     irreflexive, transitive, trichotomous).
   2. Partition projection idempotence & foreign-group isolation (CRDT_CONTRACT.md §4):
-     inserting/interleaving operations from any foreign key group `q ≠ p, q ≠ pub` leaves
-     `projectPartition p` and the materialized partition fold byte-identical.
+     an operation of another key group `q ≠ p, q ≠ pub`, wherever it is inserted, changes
+     neither `projectPartition p` nor the fold over it.
   3. The seal ratchet over arbitrary finite fact sequences (`ratchetRun`): seals only accumulate,
      a sealed topic binding and a sealed registry entry never change, and a rebind whose `from`
      is not the current program hash and revision changes nothing (no stale rebind applies).
-  4. Independent snapshot computation (`SnapshotTrust.tla` lifted to arbitrary traces):
-     pending state cannot authorize cache/checkpoint outputs; only independent replay over
-     retained originals establishes correct state. Signatures and persisted memos do not.
+  4. Independent snapshot computation, the trust-off reader, over arbitrary traces: pending
+     state cannot authorize cache/checkpoint outputs; replay over retained originals
+     establishes correct state, signatures and persisted memos do not. Adopting a trusted
+     signer's checkpoint is not in this model (`SnapshotTrust.tla` has it).
 -/
 
 namespace Chronolog.Core
@@ -23,62 +24,40 @@ namespace Chronolog.Core
 
 structure OpKey where
   ts : Nat
-  author : Nat
-  opId : Nat
+  factId : Nat
   deriving DecidableEq, Repr
 
 def OpKey.Lt (a b : OpKey) : Prop :=
   a.ts < b.ts \/
-  (a.ts = b.ts /\ a.author < b.author) \/
-  (a.ts = b.ts /\ a.author = b.author /\ a.opId < b.opId)
+  (a.ts = b.ts /\ a.factId < b.factId)
 
 theorem opKey_lt_irrefl (a : OpKey) : ¬ OpKey.Lt a a := by
   intro h
-  rcases h with h1 | ⟨_, h2⟩ | ⟨_, _, h3⟩
+  rcases h with h1 | ⟨_, h2⟩
   · exact Nat.lt_irrefl _ h1
   · exact Nat.lt_irrefl _ h2
-  · exact Nat.lt_irrefl _ h3
 
 theorem opKey_lt_trans {a b c : OpKey} (hab : OpKey.Lt a b) (hbc : OpKey.Lt b c) : OpKey.Lt a c := by
   unfold OpKey.Lt at *
-  rcases hab with h1 | ⟨e1, h2⟩ | ⟨e1, e2, h3⟩
-  · rcases hbc with h4 | ⟨e4, _⟩ | ⟨e4, _, _⟩
-    · exact Or.inl (Nat.lt_trans h1 h4)
-    · rw [← e4]; exact Or.inl h1
-    · rw [← e4]; exact Or.inl h1
-  · rcases hbc with h4 | ⟨e4, h5⟩ | ⟨e4, e5, _⟩
-    · rw [e1]; exact Or.inl h4
-    · exact Or.inr (Or.inl ⟨e1.trans e4, Nat.lt_trans h2 h5⟩)
-    · rw [← e5]; exact Or.inr (Or.inl ⟨e1.trans e4, h2⟩)
-  · rcases hbc with h4 | ⟨e4, h5⟩ | ⟨e4, e5, h6⟩
-    · rw [e1]; exact Or.inl h4
-    · rw [e2]; exact Or.inr (Or.inl ⟨e1.trans e4, h5⟩)
-    · exact Or.inr (Or.inr ⟨e1.trans e4, e2.trans e5, Nat.lt_trans h3 h6⟩)
+  rcases hab with h1 | ⟨e1, h2⟩
+  · rcases hbc with h3 | ⟨e3, _⟩
+    · exact Or.inl (Nat.lt_trans h1 h3)
+    · rw [← e3]; exact Or.inl h1
+  · rcases hbc with h3 | ⟨e3, h4⟩
+    · rw [e1]; exact Or.inl h3
+    · exact Or.inr ⟨e1.trans e3, Nat.lt_trans h2 h4⟩
 
 theorem opKey_lt_trichotomy (a b : OpKey) : OpKey.Lt a b \/ a = b \/ OpKey.Lt b a := by
-  cases Nat.lt_trichotomy a.ts b.ts with
-  | inl h => exact Or.inl (Or.inl h)
-  | inr h =>
-    cases h with
-    | inl ets =>
-      cases Nat.lt_trichotomy a.author b.author with
-      | inl ha => exact Or.inl (Or.inr (Or.inl ⟨ets, ha⟩))
-      | inr ha =>
-        cases ha with
-        | inl eauth =>
-          cases Nat.lt_trichotomy a.opId b.opId with
-          | inl ho => exact Or.inl (Or.inr (Or.inr ⟨ets, eauth, ho⟩))
-          | inr ho =>
-            cases ho with
-            | inl eop =>
-              cases a; cases b
-              simp only at ets eauth eop
-              subst ets; subst eauth; subst eop
-              exact Or.inr (Or.inl rfl)
-            | inr ho =>
-              exact Or.inr (Or.inr (Or.inr (Or.inr ⟨ets.symm, eauth.symm, ho⟩)))
-        | inr ha => exact Or.inr (Or.inr (Or.inr (Or.inl ⟨ets.symm, ha⟩)))
-    | inr h => exact Or.inr (Or.inr (Or.inl h))
+  rcases Nat.lt_trichotomy a.ts b.ts with h | ets | h
+  · exact Or.inl (Or.inl h)
+  · rcases Nat.lt_trichotomy a.factId b.factId with h | eid | h
+    · exact Or.inl (Or.inr ⟨ets, h⟩)
+    · cases a; cases b
+      simp only at ets eid
+      subst ets; subst eid
+      exact Or.inr (Or.inl rfl)
+    · exact Or.inr (Or.inr (Or.inr ⟨ets.symm, h⟩))
+  · exact Or.inr (Or.inr (Or.inl h))
 
 /-! ## 2. Partition Projection Idempotence & Foreign-Group Isolation -/
 
@@ -120,12 +99,22 @@ theorem projectPartition_idem (p : Partition) (ops : List PartitionedOp) :
     · simp only [List.filter, h]
       exact congrArg (hd :: ·) ih
 
-theorem partition_projection_parity {S : Type}
-    (step : S -> PartitionedOp -> S) (init : S)
-    (p : Partition) (opsA opsB : List PartitionedOp)
-    (hProj : projectPartition p opsA = projectPartition p opsB) :
-    foldOps step init (projectPartition p opsA) = foldOps step init (projectPartition p opsB) := by
-  rw [hProj]
+/-- An operation of another key group, wherever it stands in the log, changes neither what `p` is
+shown nor what it folds to. With `p = pub` this is what a participant with no keys sees. -/
+theorem foreign_group_insert_preserves_fold {S : Type} (step : S -> PartitionedOp -> S) (init : S)
+    (p : Partition) (earlier later : List PartitionedOp) (op : PartitionedOp)
+    (hNotPub : op.part ≠ Partition.pub) (hNotP : op.part ≠ p) :
+    foldOps step init (projectPartition p (earlier ++ op :: later)) =
+      foldOps step init (projectPartition p (earlier ++ later)) := by
+  have same : projectPartition p (earlier ++ op :: later) = projectPartition p (earlier ++ later) := by
+    induction earlier with
+    | nil => exact projectPartition_cons_foreign p op later hNotPub hNotP
+    | cons head tail ih =>
+      simp only [List.cons_append, projectPartition, List.filter]
+      cases inPartition p head with
+      | true => exact congrArg (head :: ·) ih
+      | false => exact ih
+  rw [same]
 
 /-! ## 3. Seal ratchet: sealed bindings and registry entries never change (`SealRatchet.tla`)
 
@@ -365,36 +354,12 @@ theorem signed_provenance_cannot_authorize_pending {s : SnapshotState}
     rw [pending] at replayed
     contradiction
 
-/-! ## 5. Interpretation, Atomic Outcomes, and Request Continuation
+/-! ## 5. Checkpoint Continuation and Request Binding
 
 These are contracts over abstract deterministic functions, not a proof of the TypeScript or
 Rust implementation. Differential production tests establish the implementation correspondence.
 The chronological order above is one supplied interpreter; it is not an axiom for every program.
 -/
-
-structure ComputationRevision (Cut Plan Result : Type) where
-  cut : Cut
-  plan : Plan
-  result : Result
-  deriving DecidableEq
-
-def interpret {Cut Plan Result : Type} (derive : Cut → Plan) (execute : Plan → Result)
-    (cut : Cut) : ComputationRevision Cut Plan Result :=
-  ⟨cut, derive cut, execute (derive cut)⟩
-
-structure AcceptedComputation (Revision Evidence : Type) where
-  revision : Revision
-  predecessor : Option Revision
-  position : Nat
-  evidence : List Evidence
-
-theorem evidence_enrichment_preserves_computation {Revision Evidence : Type}
-    (accepted : AcceptedComputation Revision Evidence) (more : List Evidence) :
-    ({ accepted with evidence := accepted.evidence ++ more }).revision = accepted.revision := rfl
-
-theorem identical_cut_identical_revision {Cut Plan Result : Type}
-    (derive : Cut → Plan) (execute : Plan → Result) {a b : Cut} (same : a = b) :
-    interpret derive execute a = interpret derive execute b := by rw [same]
 
 -- A physical resumption point preserves semantics only under the SAME transition function.
 -- A changed interpretation context therefore requires a new proof of reusable work.
@@ -430,24 +395,6 @@ theorem later_authority_is_no_answer :
       foldOps (fun state command => step (held command) state command) 0 [()] ≠
       foldOps (fun state command => step (whole command) state command) 0 [()] :=
   ⟨fun member count _ => if member then count + 1 else count, fun _ => true, fun _ => false, by decide⟩
-
-inductive ApplicationDecision (State Effect : Type) where
-  | accepted (state : State) (effects : List Effect)
-  | rejected (code : Nat)
-
-def decisionState {State Effect : Type} (before : State) : ApplicationDecision State Effect → State
-  | .accepted state _ => state
-  | .rejected _ => before
-
-def decisionEffects {State Effect : Type} : ApplicationDecision State Effect → List Effect
-  | .accepted _ effects => effects
-  | .rejected _ => []
-
-theorem rejected_command_preserves_application {State Effect : Type} (before : State) (code : Nat) :
-    decisionState before (ApplicationDecision.rejected (Effect := Effect) code) = before := rfl
-
-theorem rejected_command_has_no_effects {State Effect : Type} (code : Nat) :
-    decisionEffects (ApplicationDecision.rejected (State := State) (Effect := Effect) code) = [] := rfl
 
 -- The receipt contains a semantic payload binding and its revision-relative outcome.
 abbrev RequestLedger := Nat → Option (Nat × Nat)
@@ -625,61 +572,7 @@ theorem atomic_publication_chain_fence_monotone {Owner Value : Type}
     subst published
     exact Nat.le_trans (atomic_publication_fence_monotone _ update) induction
 
-/-! ## 8. Public interpretation cannot depend on private inputs
-
-The public program receives an independently projected public cut/context. Private group inputs
-are arguments only to their own derivation. This property applies to arbitrary deterministic
-programs and arbitrary private values, rather than relying on a program's claimed access policy.
--/
-
-structure ScopedInterpretationInput (Public Private : Type) where
-  publicInput : Public
-  privateInput : Private
-
-def derivePublic {Public Private Plan : Type} (derive : Public → Plan)
-    (input : ScopedInterpretationInput Public Private) : Plan := derive input.publicInput
-
-theorem public_plan_independent_of_private_input {Public Private Plan : Type}
-    (derive : Public → Plan) (publicInput : Public) (left right : Private) :
-    derivePublic derive (ScopedInterpretationInput.mk publicInput left) =
-      derivePublic derive (ScopedInterpretationInput.mk publicInput right) := rfl
-
-theorem public_execution_independent_of_private_input {Public Private Plan State : Type}
-    (derive : Public → Plan) (execute : Plan → State) (publicInput : Public) (left right : Private) :
-    execute (derivePublic derive (ScopedInterpretationInput.mk publicInput left)) =
-      execute (derivePublic derive (ScopedInterpretationInput.mk publicInput right)) := rfl
-
-/-! ## 9. Epoch handover and closed-prefix stability
-
-Epoch handovers strictly advance the active epoch so retired signers cannot extend the
-frontier. Any closed settled prefix excludes late backdated operations absent from the
-settled cut, leaving the prefix invariant.
--/
-
-theorem epoch_handover_excludes_retired (retired active : Nat) (h : retired < active) :
-    retired ≠ active := Nat.ne_of_lt h
-
-def selectSettled {Op : Type} (throughMs : Nat) (ts : Op → Nat) (included : Op → Bool)
-    (ops : List Op) : List Op :=
-  ops.filter (fun op => decide (ts op ≤ throughMs) && included op)
-
-theorem closed_prefix_invariant_under_late_excluded {Op : Type}
-    (throughMs : Nat) (ts : Op → Nat) (included : Op → Bool)
-    (ops : List Op) (late : Op) (hLate : included late = false) :
-    selectSettled throughMs ts included (ops ++ [late]) =
-      selectSettled throughMs ts included ops := by
-  unfold selectSettled
-  induction ops with
-  | nil =>
-      simp only [List.nil_append, List.filter_cons, List.filter_nil, hLate, Bool.and_false]
-      rfl
-  | cons head tail ih =>
-      simp only [List.cons_append, List.filter_cons]
-      cases (decide (ts head ≤ throughMs) && included head) with
-      | true => exact congrArg (List.cons head) ih
-      | false => exact ih
-
-/-! ## 10. Effect release & delivery at-most-once safety over unbounded traces
+/-! ## 8. Effect release & delivery at-most-once safety over unbounded traces
 
 A durable delivery supervisor tracks whether a release has been attempted and whether a
 cooperative receiver holds a durable deduplication receipt. Across arbitrary interleavings
@@ -771,177 +664,7 @@ theorem delivery_trace_at_most_once (mode : SinkMode) :
       intro s hs
       exact ih (applyDeliveryStep s step) (delivery_step_preserves_invariant s step hs)
 
-/-! ## 11. Partition-Scoped Consensus & Structural Fast-Path Interpreters
-
-1. **Partition scope isolation**: ops outside a settled partition's scope never change that
-   partition's filtered input history.
-2. **Order-key primary monotonicity**: when an `order-key` interpreter has kernel-prepended
-   `primary: 'authorTimestampMs'`, every settled op with `ts ≤ bound` sorts strictly before
-   every future op with `ts > bound`, regardless of secondary key values.
-3. **Append-only SMR prefix invariance**: appending a newly settled height batch onto a
-   committed prefix never alters any element of the committed prefix.
--/
-
-def filterScope {Op : Type} (inScope : Op → Bool) : List Op → List Op
-  | [] => []
-  | op :: rest => if inScope op then op :: filterScope inScope rest else filterScope inScope rest
-
-theorem partition_scope_disjoint_isolation {Op : Type} (inScope : Op → Bool) (op : Op) (rest : List Op)
-    (hOut : inScope op = false) :
-    filterScope inScope (op :: rest) = filterScope inScope rest := by
-  simp [filterScope, hOut]
-
-structure PrimaryOrderKey where
-  authorTimestampMs : Nat
-  secondary : Nat
-  opId : Nat
-deriving DecidableEq
-
-def primaryKeyLt (a b : PrimaryOrderKey) : Prop :=
-  a.authorTimestampMs < b.authorTimestampMs ∨
-  (a.authorTimestampMs = b.authorTimestampMs ∧
-    (a.secondary < b.secondary ∨ (a.secondary = b.secondary ∧ a.opId < b.opId)))
-
-theorem order_key_primary_prefix_stable (bound : Nat) (settled future : PrimaryOrderKey)
-    (hSettled : settled.authorTimestampMs ≤ bound)
-    (hFuture : bound < future.authorTimestampMs) :
-    primaryKeyLt settled future := by
-  exact Or.inl (Nat.lt_of_le_of_lt hSettled hFuture)
-
-theorem append_only_prefix_preserved {Op : Type} (committed batch : List Op) (i : Nat)
-    (hLt : i < committed.length) :
-    (committed ++ batch)[i]? = committed[i]? := by
-  exact List.getElem?_append_left hLt
-
-/-! ## 12. Flow-Rule Non-Interference & Committed Dependency Cuts
-
-1. **Zero-key flow-rule non-interference**: a participant holding zero keys evaluates strictly
-   `projectPublicOnly`, which equals `projectPartition .pub` and is invariant under arbitrary
-   insertions or batches of labelled (encrypted) facts.
-2. **Committed dependency cut preservation**: appending newer source dependency activations
-   governs future settlements without ever mutating the committed dependency lookup for any
-   earlier settled height.
--/
-
-def isPublicOp (op : PartitionedOp) : Bool :=
-  op.part == Partition.pub
-
-def projectPublicOnly (ops : List PartitionedOp) : List PartitionedOp :=
-  ops.filter isPublicOp
-
-def mkLabelledOps (labelled : List (Nat × Nat)) : List PartitionedOp :=
-  labelled.map (fun pair => ⟨Partition.group pair.1, pair.2⟩)
-
-theorem inPartition_pub_eq_isPublic (op : PartitionedOp) :
-    inPartition Partition.pub op = isPublicOp op := by
-  cases op with
-  | mk part _ => cases part <;> rfl
-
-theorem projectPublicOnly_eq_projectPartition_pub (ops : List PartitionedOp) :
-    projectPublicOnly ops = projectPartition Partition.pub ops := by
-  induction ops with
-  | nil => rfl
-  | cons hd tl ih =>
-    simp only [projectPublicOnly, projectPartition, List.filter]
-    rw [inPartition_pub_eq_isPublic hd]
-    cases isPublicOp hd with
-    | true => exact congrArg (hd :: ·) ih
-    | false => exact ih
-
-theorem zero_key_flow_noninterference_cons (g payload : Nat) (ops : List PartitionedOp) :
-    projectPublicOnly (⟨Partition.group g, payload⟩ :: ops) = projectPublicOnly ops := rfl
-
-theorem zero_key_flow_noninterference_insert (prefixOps suffixOps : List PartitionedOp) (g payload : Nat) :
-    projectPublicOnly (prefixOps ++ ⟨Partition.group g, payload⟩ :: suffixOps) =
-      projectPublicOnly (prefixOps ++ suffixOps) := by
-  induction prefixOps with
-  | nil => rfl
-  | cons hd tl ih =>
-    simp only [List.cons_append, projectPublicOnly, List.filter]
-    cases isPublicOp hd with
-    | true => exact congrArg (hd :: ·) ih
-    | false => exact ih
-
-theorem zero_key_flow_noninterference_batch (prefixOps suffixOps : List PartitionedOp)
-    (labelled : List (Nat × Nat)) :
-    projectPublicOnly (prefixOps ++ mkLabelledOps labelled ++ suffixOps) =
-      projectPublicOnly (prefixOps ++ suffixOps) := by
-  induction labelled with
-  | nil => simp [mkLabelledOps]
-  | cons pair rest ih =>
-    have hAssoc :
-        prefixOps ++ mkLabelledOps (pair :: rest) ++ suffixOps =
-          prefixOps ++ ⟨Partition.group pair.1, pair.2⟩ :: (mkLabelledOps rest ++ suffixOps) := by
-      simp [mkLabelledOps, List.append_assoc]
-    rw [hAssoc]
-    rw [zero_key_flow_noninterference_insert prefixOps (mkLabelledOps rest ++ suffixOps) pair.1 pair.2]
-    simpa [List.append_assoc] using ih
-
-theorem zero_key_fold_noninterference {S : Type} (step : S → PartitionedOp → S) (init : S)
-    (prefixOps suffixOps : List PartitionedOp) (labelled : List (Nat × Nat)) :
-    foldOps step init (projectPublicOnly (prefixOps ++ mkLabelledOps labelled ++ suffixOps)) =
-      foldOps step init (projectPublicOnly (prefixOps ++ suffixOps)) := by
-  rw [zero_key_flow_noninterference_batch]
-
-structure DependencyCutState (Cut : Type) where
-  activeCut : Cut
-  committed : List Cut
-  deriving DecidableEq, Repr
-
-inductive DependencyCutStep (Cut : Type) where
-  | activateSource (nextCut : Cut)
-  | settleNext
-
-def applyDependencyCutStep {Cut : Type} (s : DependencyCutState Cut) :
-    DependencyCutStep Cut → DependencyCutState Cut
-  | .activateSource nextCut => { s with activeCut := nextCut }
-  | .settleNext => { s with committed := s.committed ++ [s.activeCut] }
-
-def committedCutAt {Cut : Type} (s : DependencyCutState Cut) (height : Nat) : Option Cut :=
-  s.committed[height]?
-
-theorem dependency_cut_step_preserves_settled {Cut : Type}
-    (s : DependencyCutState Cut) (step : DependencyCutStep Cut) (h : Nat)
-    (hSettled : h < s.committed.length) :
-    committedCutAt (applyDependencyCutStep s step) h = committedCutAt s h := by
-  cases step with
-  | activateSource _ => rfl
-  | settleNext =>
-    unfold committedCutAt applyDependencyCutStep
-    exact List.getElem?_append_left hSettled
-
-theorem dependency_cut_step_length_monotone {Cut : Type}
-    (s : DependencyCutState Cut) (step : DependencyCutStep Cut) :
-    s.committed.length ≤ (applyDependencyCutStep s step).committed.length := by
-  cases step with
-  | activateSource _ => exact Nat.le_refl _
-  | settleNext => simp [applyDependencyCutStep]
-
-theorem dependency_cut_trace_preserves_settled {Cut : Type}
-    (steps : List (DependencyCutStep Cut)) (s : DependencyCutState Cut) (h : Nat)
-    (hSettled : h < s.committed.length) :
-    committedCutAt (steps.foldl applyDependencyCutStep s) h = committedCutAt s h := by
-  induction steps generalizing s with
-  | nil => rfl
-  | cons step rest ih =>
-    have hLen : h < (applyDependencyCutStep s step).committed.length :=
-      Nat.lt_of_lt_of_le hSettled (dependency_cut_step_length_monotone s step)
-    rw [List.foldl_cons]
-    rw [ih (applyDependencyCutStep s step) hLen]
-    exact dependency_cut_step_preserves_settled s step h hSettled
-
-theorem dependency_cut_activation_governs_next_height {Cut : Type}
-    (s : DependencyCutState Cut) (nextCut : Cut) :
-    committedCutAt (applyDependencyCutStep (applyDependencyCutStep s (.activateSource nextCut)) .settleNext)
-      s.committed.length = some nextCut := by
-  unfold committedCutAt applyDependencyCutStep
-  cases s with
-  | mk _ committed =>
-    induction committed with
-    | nil => rfl
-    | cons _ tail ih => exact ih
-
-/-! ## 13. Interrupted page-log folds (PageLogFold.tla)
+/-! ## 9. Interrupted page-log folds (PageLogFold.tla)
 
 The settled order and transition function are fixed. State includes the outcomes of
 decided facts, including application refusals. Readiness captures a host fault or

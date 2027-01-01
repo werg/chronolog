@@ -7,9 +7,9 @@ import { settlingTimes } from './periods.js'
 import { openEnds } from './authority-ends.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, deadlineDates, keepDeadlines, type OpenDate, type Rush, rushed, type ToldDeadlines, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
-import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName, concatBytes, nameInKey, ROOT_TOPIC } from '@chronolog/canonical'
+import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName, concatBytes, nameInKey, ROOT_TOPIC, takeOldest, templateOf } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC } from './log-signal-constants.js'
-import { APPLY_OUTBOX, MAX_OUTBOX_DELIVER_BATCH, decodeAnyEntry, decodeEntry, encodeEntry, flowRulePermitsRead, markName, markPath, MAX_ENTRY_CONTENT, onceMark, parseOutboxReceiverKey, readEntry, signDrafts, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot, readVote, type ShownRows } from '@chronolog/kernel'
+import { APPLY_OUTBOX, MAX_OUTBOX_DELIVER_BATCH, decodeAnyEntry, decodeEntry, encodeEntry, flowRulePermitsRead, markName, markPath, MAX_ENTRY_CONTENT, onceMark, outboxSenderAllowed, parseOutboxReceiverKey, readEntry, signDrafts, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot, readVote, type ShownRows } from '@chronolog/kernel'
 import { preloadRights } from '@chronolog/authority/rights'
 import { preloadStateTree, stateParts, type Path, type PartsTree } from '@chronolog/state-tree'
 import { selfWordValues } from '@chronolog/state-tree/shown'
@@ -375,6 +375,8 @@ const READS: Readonly<Record<HostRequestAction, boolean>> = {
 
 /** How long another host of a log leaves it to the first to tell others of it (`tell`). */
 const OTHER_HOST_TELLS_MS = 10_000
+/** How many delivered outbox rows a service remembers. */
+const OUTBOX_SENT_KEPT = 16_384
 
 const MAY_NOT_GIVE = 'COPY_UNAUTHORIZED: a device that governs the log gives a copy, or a host that it lists'
 
@@ -929,7 +931,7 @@ export class LogService {
     if (last === undefined && later.length === 0) return null
     const fold = await this.#authorityFold(log), trees = this.#treesOf(logId)
     /** The registers these signed. Null: it says of the log what this service doesn't find in it: not all is here, or its signers lie. */
-    const signedOf = ({ through, root }: SignedRights): AuthorityRegisters | null => { const registers = this.#registersBeforeInFold(log, fold, through + 1); return trees.rootOf(registers) === root ? registers : null }
+    const signedOf = ({ through, root }: SignedRights): AuthorityRegisters | null => trees.signedAs(this.#registersBeforeInFold(log, fold, through + 1), root)
     const registers = last === undefined ? null : signedOf(last[0]!)
     const open = async (domain: string, ids: Iterable<string>) => (await Promise.all([...ids].map(id => this.#storedCopy(logId, domain, id)))).flatMap(row => row?.entry === undefined ? [] : [{ entry: row.entry, sealing: null }])
     const votesOf = (copies: readonly string[]) => open(votesDomain(AUTHORITY_DOMAIN), copies)
@@ -1135,7 +1137,8 @@ export class LogService {
     const log: HostLogState = {
       genesis,
       store: meta.store,
-      authority,
+      // The rows may be of an earlier form; the next change stores what differs
+      authority: authority.inThisForm(),
       fold: cachedFold,
       authorityVersion: auth.version,
       ingressEvents: ingress ?? [],
@@ -2997,6 +3000,12 @@ export class LogService {
   }
 
   /**
+   * The rows that this service delivered (`deliverPublicOutbox`), and the program of their receiver then. The published state shows a delivery only with the
+   * receiver's next checkpoint, and never one that its program refused: without this each checkpoint of the sender would bring another entry for it.
+   */
+  readonly #outboxSent = new Map<string, string>()
+
+  /**
    * Deliver pending `public → public` sibling-domain outbox rows directly from published public checkpoints
    * without running any reducer or holding any private keys (`docs/CROSS_DOMAIN.md §2.3`).
    */
@@ -3083,17 +3092,25 @@ export class LogService {
 
               const ids = await src.readAt(['out', receiverKey], 'keys') as string[] | null
               if (!Array.isArray(ids) || ids.length === 0) continue
+              // A topic that somebody introduced has no binding among the rules
+              const binding = log.authority.bindingOf(target.topic) ?? log.authority.bindingOf(templateOf(target.topic, target.domain) ?? target.topic)
+              const listed = (binding?.config as { readonly takesOutboxFrom?: unknown } | null | undefined)?.takesOutboxFrom, takes = Array.isArray(listed) ? listed as readonly string[] : [], program = binding?.programHash ?? ''
+              const sentAs = (id: string): string => JSON.stringify([logId, sourceDomain, receiverKey, id])
 
               const dst = await getTargetTree(target.domain)
               const pending: Array<{ readonly id: string; readonly source: string; readonly payload: unknown; readonly entry: unknown; readonly ends: number | null }> = []
               for (const id of ids) {
+                if (this.#outboxSent.get(sentAs(id)) === program) continue
                 const source = await src.readAt(['out', receiverKey, id, 'source'])
+                if (binding !== undefined && typeof source === 'string' && !outboxSenderAllowed(takes, 'self', sourceDomain, source)) continue
                 const payload = await src.readAt(['out', receiverKey, id, 'payload'])
                 const rawEntry = await src.readAt(['out', receiverKey, id, 'entry'], 'whole')
                 const ends = await src.readAt(['out', receiverKey, id, 'ends'])
                 const entry = rawEntry instanceof Uint8Array ? bytesToHex(rawEntry) : (rawEntry ?? '')
                 if (typeof source !== 'string') continue
                 const endsMs = typeof ends === 'number' ? ends : null
+                // Nobody can take it any more: who may write its topic takes it out
+                if (endsMs !== null && endsMs < this.#now()) continue
                 if (dst !== null) {
                   const mName = markName({
                     place: `${logId}/${sourceDomain}`,
@@ -3135,7 +3152,12 @@ export class LogService {
                   if (k !== null) keys.push([KEY_SCHEME, k])
                 }
                 const [res] = await this.#submitEntries(logId, target.domain, [{ entry: encodeEntry(signed!), keys }], [this.identity.id])
-                if (res?.ok) delivered += chunk.length
+                if (res?.ok !== true) continue
+                delivered += chunk.length
+                for (const { id } of chunk) {
+                  if (this.#outboxSent.size >= OUTBOX_SENT_KEPT) takeOldest(this.#outboxSent)
+                  this.#outboxSent.set(sentAs(id), program)
+                }
               }
             }
           } finally {

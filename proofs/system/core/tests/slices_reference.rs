@@ -105,7 +105,7 @@ fn reference_slices_match_whole_run_with_files_and_tmp() {
 #[test]
 fn host_state_restore_round_trips_and_refuses_tampering() {
     use chronolog_wasi_proof_core::cas::blob_dag_hash;
-    use chronolog_wasi_proof_core::host::{HostRestoreData, Launch, Process, Shared, TMP_FIRST_INO};
+    use chronolog_wasi_proof_core::host::{HostRestoreData, Launch, Process, Shared, TmpNodeKind, TMP_FIRST_INO};
     use chronolog_wasi_proof_core::shared_maps::{ProcessMaps, SharedMap, SharedTarget};
     use chronolog_wasi_proof_core::state_format::{HostProcessState, SignalsState};
     use chronolog_wasi_proof_core::vfs::{NodeKind, OverlayNode};
@@ -201,7 +201,8 @@ fn host_state_restore_round_trips_and_refuses_tampering() {
 
     // Tampering with a /tmp node must be refused
     let mut bad_tmp = decoded_data.clone();
-    bad_tmp.tmp_nodes.iter_mut().find(|n| n.path == "/hello.txt").unwrap().bytes[0] ^= 1;
+    let hello = bad_tmp.tmp_nodes.iter_mut().find(|n| n.path == "/hello.txt").unwrap();
+    hello.node = TmpNodeKind::File { bytes: b"tmp-secreT".to_vec(), mode: Some(0o600) };
     let err = proc2.restore_host_state(&mut sh2, &state_with_sig, &bad_tmp).unwrap_err();
     assert_eq!(err, "tmp_root_mismatch");
 
@@ -216,4 +217,73 @@ fn host_state_restore_round_trips_and_refuses_tampering() {
     // HostProcessState binary round-trip
     let enc = state_with_sig.encode();
     assert_eq!(HostProcessState::decode(&enc).unwrap(), state_with_sig);
+}
+
+/// Of `/tmp` a prover can bring only what the root in the state's name says.
+#[test]
+fn nothing_of_tmp_is_the_provers_to_choose() {
+    use chronolog_wasi_proof_core::host::{HostRestoreData, Launch, Process, Shared, TmpNodeKind, TMP_FIRST_INO};
+    use chronolog_wasi_proof_core::vfs::mode_of;
+
+    let fresh = || {
+        let mut sh = Shared::default();
+        sh.set_limit(1_000_000);
+        sh.vfs.tmp_next_ino = Some(TMP_FIRST_INO);
+        let mut proc = Process::root(&mut sh, Launch { args: vec!["p".into()], env: vec![] }, vec![]);
+        proc.runs_in_slices(&mut sh);
+        (sh, proc)
+    };
+
+    // A file was made and removed: no root says so, and the runtime counts from the first inode again
+    let (mut sh, proc) = fresh();
+    sh.vfs.tmp_next_ino = Some(TMP_FIRST_INO + 7);
+    let empty = proc.snapshot_host_state(&sh, None).expect("snapshot");
+    assert_eq!(empty.tmp_root, None);
+    let data = proc.snapshot_restore_data(&sh);
+    assert_eq!(data.tmp_next_ino, TMP_FIRST_INO);
+    let (mut sh, mut proc) = fresh();
+    proc.restore_host_state(&mut sh, &empty, &data).expect("restore");
+    assert_eq!(sh.vfs.tmp_next_ino, Some(TMP_FIRST_INO));
+    let chosen = HostRestoreData { tmp_next_ino: TMP_FIRST_INO + 7, ..data };
+    assert_eq!(proc.restore_host_state(&mut sh, &empty, &chosen).unwrap_err(), "tmp_next_ino_unbound");
+
+    // Files that nobody gave a mode, one of them a program; a folder; a link
+    let program = wat::parse_str(r#"(module (func (export "_start")))"#).expect("wat");
+    let (mut sh, proc) = fresh();
+    sh.vfs.write_file_shared("/tmp/plain", b"text".to_vec().into(), false, None).expect("write");
+    sh.vfs.write_file_shared("/tmp/tool", program.into(), false, None).expect("write");
+    sh.vfs.mkdir("/tmp/dir", 0o700).expect("mkdir");
+    sh.vfs.symlink("plain", "/tmp/link").expect("symlink");
+    let state = proc.snapshot_host_state(&sh, None).expect("snapshot");
+    let data = HostRestoreData::decode(&proc.snapshot_restore_data(&sh).encode()).expect("decode");
+    let (mut sh2, mut proc2) = fresh();
+    proc2.restore_host_state(&mut sh2, &state, &data).expect("restore");
+    for (path, mode) in [("/plain", 0o644), ("/tool", 0o755), ("/dir", 0o700), ("/link", 0o777)] {
+        assert_eq!(mode_of(&sh.vfs.tmp_nodes[path]), mode, "{path}");
+        assert_eq!(mode_of(&sh2.vfs.tmp_nodes[path]), mode, "{path} restored");
+    }
+    assert_eq!(proc2.snapshot_host_state(&sh2, None).expect("snapshot").digest(), state.digest());
+
+    // Every field that can be said otherwise is refused
+    let mut told = Vec::new();
+    for i in 0..data.tmp_nodes.len() {
+        let with = |f: &dyn Fn(&mut chronolog_wasi_proof_core::host::TmpNodeSnapshot)| {
+            let mut other = data.clone();
+            f(&mut other.tmp_nodes[i]);
+            other
+        };
+        told.push(with(&|n| n.ino += 100));
+        told.push(with(&|n| n.mtime_ns += 1));
+        told.push(with(&|n| {
+            n.node = match n.node.clone() {
+                TmpNodeKind::File { bytes, .. } => TmpNodeKind::File { bytes, mode: Some(0o600) },
+                TmpNodeKind::Dir { mode } => TmpNodeKind::Dir { mode: mode ^ 1 },
+                TmpNodeKind::Symlink { target } => TmpNodeKind::Symlink { target: target + "x" },
+            }
+        }));
+    }
+    told.push(HostRestoreData { tmp_next_ino: data.tmp_next_ino + 1, ..data.clone() });
+    for other in told {
+        assert_eq!(proc2.restore_host_state(&mut sh2, &state, &other).unwrap_err(), "tmp_root_mismatch");
+    }
 }

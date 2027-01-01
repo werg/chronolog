@@ -15,8 +15,6 @@ export const WASM_RULES_VERSION = 'chronolog-wasm-rules/v3' as const
  * Where it would be more, the stretch ends at one of them and the next begins there (docs/WASM_RULES.md, section 2).
  */
 export const WASM_STRETCH_OVERRUN = 16
-/** What an instruction outside SIMD costs: one, and nothing where it only marks a place (`nop`, `block`, `else`, `end`), for which no engine does anything. */
-export const opFuel = (op: number): number => op === 0x01 || op === 0x02 || op === 0x05 || op === 0x0b ? 0 : 1
 
 export const VAL_I32 = 0x7f as const
 export const VAL_I64 = 0x7e as const
@@ -248,27 +246,6 @@ export const SIMD_OPS: readonly (SimdOpInfo | undefined)[] = (() => {
 /** Look up a fixed-width SIMD sub-opcode (`0xfd` prefix). Returns `undefined` for unassigned/relaxed opcodes. */
 export function simdOpInfo(sub: number): SimdOpInfo | undefined {
   return sub >= 0 && sub < 256 ? SIMD_OPS[sub] : undefined
-}
-
-/** Whether a `0xfd` sub-opcode is a fixed-width memory load/store (can trap out of bounds). */
-export function isSimdMemoryOp(sub: number): boolean {
-  const info = simdOpInfo(sub)
-  return info !== undefined && info.memBytes > 0
-}
-
-/** Whether a `0xfd` sub-opcode is a vector store (`v128.store*`). */
-export function isSimdStoreOp(sub: number): boolean {
-  return sub === 0x0b || (sub >= 0x58 && sub <= 0x5b)
-}
-
-/** Whether a `0xfd` sub-opcode does not observe the payload bits of NaN lanes in its operands. */
-export function simdTakesAnyNan(sub: number, laneKind: 'f32x4' | 'f64x2'): boolean {
-  const info = simdOpInfo(sub)
-  if (info === undefined) return false
-  if (laneKind === 'f32x4') {
-    return info.nan === 'f32x4' || (sub >= 0x41 && sub <= 0x46) || sub === 0x5f || sub === 0xf8 || sub === 0xf9
-  }
-  return info.nan === 'f64x2' || (sub >= 0x47 && sub <= 0x4c) || sub === 0x5e || sub === 0xfc || sub === 0xfd
 }
 
 /** Canonical quiet NaN constants: f32 (0x7fc00000 x 4) and f64 (0x7ff8000000000000 x 2), little-endian. */

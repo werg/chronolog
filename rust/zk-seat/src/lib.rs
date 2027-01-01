@@ -3,9 +3,12 @@ pub mod circuit;
 pub mod ffi;
 pub mod list;
 pub mod plan;
+#[cfg(feature = "trial")]
 pub mod purse;
+#[cfg(feature = "trial")]
 pub mod sample;
 pub mod seat;
+#[cfg(feature = "trial")]
 pub mod thin;
 
 pub use circuit::{Opened, Secret, ShownAir, WIDTH, trace};

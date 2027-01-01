@@ -365,6 +365,9 @@ export function digestStr(s: string): string {
   return bytesToHex(sha256Sync(utf8(s)))
 }
 
+/** The digest of a run's whole context (`WasiProcV3Reads.context`). */
+export const wasiContextDigest = (context: JsonValue | undefined): string => digestStr(canonicalJson(context ?? null))
+
 /** The blob a file without pages is read from, if it names one. */
 function contentRef(e: VfsEntry): string | null {
   return !e.pageRoot && typeof e.ref === 'string' ? e.ref : null

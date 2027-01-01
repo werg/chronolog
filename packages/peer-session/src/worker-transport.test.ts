@@ -45,7 +45,7 @@ function rtc() {
     send: vi.fn(async () => {}), frames: () => reliable.frames(),
     live: { signal: lifetime.signal, close, trySend: vi.fn(async () => true), frames: () => live.frames() },
     data: { signal: lifetime.signal, close, send: vi.fn(async () => {}), frames: () => data.frames() },
-    session: { signal: lifetime.signal, close, getRoute: vi.fn(async () => ({ route: 'direct', localCandidateType: 'host', remoteCandidateType: 'host' })) },
+    session: { signal: lifetime.signal, close, connection: {}, streams: {}, media: { available: true, getTransceivers: () => [], onTrack: () => () => {} }, getRoute: vi.fn(async () => ({ route: 'direct', localCandidateType: 'host', remoteCandidateType: 'host' })) },
   } as unknown as Awaited<ReturnType<typeof openWebRtcConnection>>
   return { result, close, reliable, live, data }
 }
@@ -71,20 +71,28 @@ describe('portable Worker RTC endpoint', () => {
     const opened = await openWorkerWebRtcConnection(pair.worker, { role: 'offerer', signaling: signaling() })
     cleanup.push(() => opened.close())
     const peerId = 'ab'.repeat(32)
-    const streamKeys = { send: new Uint8Array(32).fill(1), receive: new Uint8Array(32).fill(2) }
+    const streamKeys = { send: new Uint8Array(32).fill(1), receive: new Uint8Array(32).fill(2) }, mediaKeys = { send: new Uint8Array(32).fill(3), receive: new Uint8Array(32).fill(4) }
     for (const bad of ['ab'.repeat(MLDSA65_PUBLIC_KEY_BYTES), peerId.slice(2), peerId + '00', peerId.toUpperCase(), 'zz' + peerId.slice(2)]) {
-      expect(() => opened.attachInBandSignaling({ peerId: bad, polite: true, streamKeys, send: async () => {} })).toThrow('APPLICATION_WORKER_MESSAGE_INVALID')
+      expect(() => opened.attachInBandSignaling({ peerId: bad, polite: true, streamKeys, mediaKeys, send: async () => {} })).toThrow('APPLICATION_WORKER_MESSAGE_INVALID')
     }
-    // No page lists a peer without the link's stream keys (its `app:*` streams would go unsealed)
+    // No page lists a peer without the link's keys (its `app:*` streams or its media would go unsealed)
     for (const keys of [undefined, { send: new Uint8Array(16), receive: new Uint8Array(32) }, { send: new Uint8Array(32) }]) {
-      expect(() => opened.attachInBandSignaling({ peerId, polite: true, streamKeys: keys as typeof streamKeys, send: async () => {} })).toThrow('APPLICATION_WORKER_MESSAGE_INVALID')
+      expect(() => opened.attachInBandSignaling({ peerId, polite: true, streamKeys: keys as typeof streamKeys, mediaKeys, send: async () => {} })).toThrow('APPLICATION_WORKER_MESSAGE_INVALID')
+      expect(() => opened.attachInBandSignaling({ peerId, polite: true, streamKeys, mediaKeys: keys as typeof mediaKeys, send: async () => {} })).toThrow('APPLICATION_WORKER_MESSAGE_INVALID')
     }
     expect(page.peers()).toEqual([])
-    opened.attachInBandSignaling({ peerId, polite: true, streamKeys, send: async () => {} })
+    opened.attachInBandSignaling({ peerId, polite: true, streamKeys, mediaKeys, send: async () => {} })
     await vi.waitFor(() => expect(page.getPeer(peerId)?.peerId).toBe(peerId))
     expect(page.peers()).toHaveLength(1)
     expect(attach).toHaveBeenCalledOnce()
     expect(page.getPeer(peerId.slice(0, 32))).toBeUndefined()
+    // Its media is the sealed one (there are no frames to reach here, so there is none), and it ends by the Worker's word
+    const { media } = page.getPeer(peerId)!
+    expect(media).toMatchObject({ available: false, unavailableReason: 'unsupported' })
+    opened.tellMedia('rotate')
+    opened.tellMedia('end')
+    await vi.waitFor(() => expect(media.unavailableReason).toBe('closed'))
+    expect(page.peers()).toHaveLength(1)
   })
 
   it('uses page raw framing, opaque bidirectional lanes and dispatch ACKs without any transfers', async () => {

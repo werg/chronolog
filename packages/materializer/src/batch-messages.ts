@@ -96,6 +96,8 @@ const shownOf = (shown: readonly Given[] | undefined): CborValue | undefined => 
     scope: s.zk.scope,
     cohortsMask: s.zk.cohortsMask,
     validAtMinute: BigInt(s.zk.validAtMinute),
+    secretBeforeMinute: BigInt(s.zk.secretBeforeMinute),
+    memberSinceMaxMinute: BigInt(s.zk.memberSinceMaxMinute),
     least: s.zk.least,
     msgKind: BigInt(s.zk.msgKind),
     to: BigInt(s.zk.to),
@@ -469,8 +471,7 @@ function body(r: Reader): BatchAnswer {
       const begins = r.maps('begins', b => ({
         topic: nameOf(b.text('topic'), b.what),
         program: b.hex('program'),
-        config: b.bytes('config', MAX_BELOW_CONFIG_BYTES),
-        notice: b.whole('notice'),
+        ...beginsOf(b),
         genesis: b.bytes('genesis'),
       }), { max: MAX_BATCH_USES, optional: true })
       inOrder(begins.map(b => b.topic), `${r.what}.begins`)

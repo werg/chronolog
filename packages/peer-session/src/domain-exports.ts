@@ -23,7 +23,7 @@ export interface ExportCacheStats {
 
 /** Bounded LRU cache of materialized exports keyed by `(topicStateKey, exportName)`. */
 export class ExportCache {
-  readonly #entries = new Map<string, ExportData>()
+  readonly #entries = new Map<string, ExportData | null>()
   readonly #objectKeys = new WeakMap<object, string>()
   #hits = 0
   #misses = 0
@@ -45,7 +45,8 @@ export class ExportCache {
     return bytesToHex(sha256Sync(encodeKernelCbor(state)))
   }
 
-  get(topicStateKey: string, exportName: string): ExportData | undefined {
+  /** Null: that state has too many rows for it (`materializeExportData`). Undefined: it isn't here. */
+  get(topicStateKey: string, exportName: string): ExportData | null | undefined {
     const key = `${topicStateKey}\0${exportName}`
     const found = this.#entries.get(key)
     if (found === undefined) {
@@ -61,7 +62,7 @@ export class ExportCache {
     return found
   }
 
-  set(topicStateKey: string, exportName: string, data: ExportData): void {
+  set(topicStateKey: string, exportName: string, data: ExportData | null): void {
     const key = `${topicStateKey}\0${exportName}`
     if (this.#entries.has(key)) this.#entries.delete(key)
     else if (this.#entries.size >= MAX_CACHE_ENTRIES) this.#entries.delete(this.#entries.keys().next().value!)
@@ -75,7 +76,7 @@ export class ExportCache {
 
 /**
  * Populate `rows.exports` for all topics in `domain` whose bound program declares `exports`.
- * Zero-cost fast path: when no topic declares exports, returns `rows` untouched.
+ * Zero-cost fast path: when no topic declares exports, returns `rows` untouched. One with too many rows is left out.
  */
 export async function materializeDomainExports(
   domain: string,
@@ -110,7 +111,7 @@ export async function materializeDomainExports(
       if (spec.query === undefined) {
         const cached = cache.get(stateKey, cacheScope)
         if (cached !== undefined) {
-          topicExports.set(exportName, cached)
+          if (cached !== null) topicExports.set(exportName, cached)
           continue
         }
       }
@@ -119,7 +120,8 @@ export async function materializeDomainExports(
         : state
       const materialized = materializeExportData(spec, source)
       if (spec.query === undefined) cache.set(stateKey, cacheScope, materialized)
-      topicExports.set(exportName, materialized)
+      if (materialized !== null) topicExports.set(exportName, materialized)
+      else perfCount('export.too-many-rows')
     }
     if (topicExports.size > 0) exportsMap.set(topic, topicExports)
   }

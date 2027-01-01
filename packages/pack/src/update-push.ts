@@ -8,12 +8,13 @@
  * - Every `UpdatePushBundle` carries a compact self-verifying `shown` proof from the pinned
  *   Release Channel Log's genesis `logId` (root domain `/`), checked directly via
  *   `@chronolog/peer-session/shown` (`takeShown` + `readWord` + `keysBeside`).
+ * - The proof covers the hash of the whole payload (`entryHash`, `advisoryHash`). A courier chooses which rows it shows, so a bundle without that row is refused.
  * - Monotonic per-(channel, stream, key) sequence high-water marks prevent replay and
  *   downgrade attacks; persisted `SourceRecord` state catches channel signer split-brain.
  * - Inline CAS closures (when present for offline/airgapped delivery) are verified hash-for-hash
  *   against `computeCasHash(bytes)`.
  */
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, equalBytes, sha256Sync, takeOldest, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   contentResourceHashes,
@@ -116,7 +117,8 @@ export interface VerifiedUpdatePush {
 
 export type VerifyUpdatePushResult =
   | { readonly ok: true; readonly verified: VerifiedUpdatePush; readonly nextSourceRecord: SourceRecord | null }
-  | { readonly ok: false; readonly code: UpdatePushRejectionCode; readonly reason: string }
+  /** `nextSourceRecord`: the record that the bundle ended (`PUSH_SOURCE_ENDED`). Who keeps records keeps this one, or the source would count again. */
+  | { readonly ok: false; readonly code: UpdatePushRejectionCode; readonly reason: string; readonly nextSourceRecord?: SourceRecord }
 
 export interface VerifyUpdatePushOptions {
   /** Pinned Release Channel Log genesis `logId` (64 lowercase hex). */
@@ -318,23 +320,12 @@ export async function createUpdatePushBundle(
 
   const basePath = ['topic', 'releases', 'streams', options.stream, options.key] as const
   const isAdv = isAdvisoryKey(options.key)
-  const fields: string[] = ['seq', 'revoked', 'security', 'publishedAtMs']
-  if (isAdv) {
-    if (typeof row['advisoryHash'] === 'string') {
-      fields.push('advisoryHash')
-    } else {
-      for (const f of ['id', 'kind', 'severity', 'title', 'summary', 'expiresAtMs', 'supersedes']) {
-        if (row[f] !== undefined) fields.push(f)
-      }
-    }
-  } else {
-    fields.push('version')
-    if (typeof row['entryHash'] === 'string') fields.push('entryHash')
-    if (typeof row['code'] === 'string') fields.push('code')
-    if (typeof row['reason'] === 'string') fields.push('reason')
-    if (typeof row['yankedVersion'] === 'string') fields.push('yankedVersion')
-    if (typeof row['sha256'] === 'string' && typeof row['entryHash'] !== 'string') fields.push('sha256')
-  }
+  const hash = isAdv ? 'advisoryHash' : 'entryHash'
+  // One of a release channel before these hashes: it has to be published again
+  if (typeof row[hash] !== 'string') return null
+  const fields: string[] = ['seq', 'revoked', 'security', 'publishedAtMs', hash]
+  // By these a log that follows the line takes the release (`buildFollowedRebindFromPush`)
+  if (!isAdv) for (const field of ['code', 'reason']) if (typeof row[field] === 'string') fields.push(field)
 
   const shown = await releaseSession.show('/', fields.map(field => ({ path: [...basePath, field], taker: null })))
   if (shown === null || shown.rows.length !== 1) return null
@@ -546,7 +537,7 @@ export async function verifyUpdatePushBundle(
   let taken: ReturnType<typeof takeShown>
   try {
     const checkPart = useRecord !== null ? { ...part, of: 'release-channel' } : part
-    taken = takeShown(checkPart, useRecord, options.nowMs ?? null, (of, root, word) => readWord(of, root, word, keyOf))
+    taken = takeShown(checkPart, useRecord, useRecord !== null && useRecord.rule.age !== null ? nowMs : options.nowMs ?? null, (of, root, word) => readWord(of, root, word, keyOf))
   } catch (error) {
     if (error instanceof ShownKeyMissing) {
       return fail('PUSH_PROOF_INVALID', `missing signer key: ${error.message}`)
@@ -562,7 +553,7 @@ export async function verifyUpdatePushBundle(
   }
 
   if (taken.record !== null && taken.record.ended !== null) {
-    return fail('PUSH_SOURCE_ENDED', 'release channel signers equivocated or violated stronger-step policy')
+    return { ok: false, code: 'PUSH_SOURCE_ENDED', reason: 'release channel signers equivocated or violated stronger-step policy', nextSourceRecord: taken.record }
   }
   const by = taken.given.by
   if (by === null) {
@@ -621,53 +612,19 @@ export async function verifyUpdatePushBundle(
   }
 
   const isAdv = isAdvisoryKey(bundle.key)
-  if (isAdv) {
-    if (typeof payload['id'] !== 'string' || `advisory/${payload['id']}` !== bundle.key) {
-      return fail('PUSH_PAYLOAD_MISMATCH', 'advisory id does not match stream key')
-    }
-    const provenAdvHash = proven.get('advisoryHash')
-    if (typeof provenAdvHash === 'string') {
-      const expected = computeAdvisoryHash(bundle.payload as ReleaseAdvisory)
-      if (expected !== provenAdvHash) {
-        return fail('PUSH_PAYLOAD_MISMATCH', `advisoryHash mismatch: payload hashes to ${expected}, proof says ${provenAdvHash}`)
-      }
-    } else {
-      for (const reqField of ['id', 'kind', 'severity', 'title']) {
-        if (!proven.has(reqField) || proven.get(reqField) !== payload[reqField]) {
-          return fail('PUSH_PAYLOAD_MISMATCH', `legacy advisory missing or mismatched proven field '${reqField}'`)
-        }
-      }
-    }
-  } else {
-    const provenEntryHash = proven.get('entryHash')
-    if (typeof provenEntryHash === 'string') {
-      const expected = computeReleaseEntryHash(bundle.payload)
-      if (expected !== provenEntryHash) {
-        return fail('PUSH_PAYLOAD_MISMATCH', `entryHash mismatch: payload hashes to ${expected}, proof says ${provenEntryHash}`)
-      }
-    } else {
-      if (proven.get('version') !== payload['version']) {
-        return fail('PUSH_PAYLOAD_MISMATCH', 'release version does not match proven row')
-      }
-      if (typeof payload['code'] === 'string' && proven.get('code') !== payload['code']) {
-        return fail('PUSH_PAYLOAD_MISMATCH', 'release code hash does not match proven row')
-      }
-      if (typeof payload['sha256'] === 'string' && proven.get('sha256') !== payload['sha256']) {
-        return fail('PUSH_PAYLOAD_MISMATCH', 'release sha256 does not match proven row')
-      }
-      if (typeof payload['reason'] === 'string' && proven.get('reason') !== payload['reason']) {
-        return fail('PUSH_PAYLOAD_MISMATCH', 'release reason does not match proven row')
-      }
-    }
+  if (isAdv && `advisory/${String(payload['id'])}` !== bundle.key) {
+    return fail('PUSH_PAYLOAD_MISMATCH', 'advisory id does not match stream key')
   }
-
-  // Validate declared kind against proven payload semantics
-  if (!isAdv && bundle.kind === 'yank' && provenRevoked !== true && typeof payload['yankedVersion'] !== 'string') {
-    return fail('PUSH_PAYLOAD_MISMATCH', 'yank push envelope must reference a revoked or yanked release entry')
+  // The courier brings the payload and picks the rows, so the hash of all of it has to be among them
+  const hashField = isAdv ? 'advisoryHash' : 'entryHash'
+  const provenHash = proven.get(hashField)
+  if (typeof provenHash !== 'string') return fail('PUSH_PATH_INVALID', `shown proof must prove ${hashField}`)
+  const actualHash = isAdv ? computeAdvisoryHash(bundle.payload as ReleaseAdvisory) : computeReleaseEntryHash(bundle.payload)
+  if (actualHash !== provenHash) {
+    return fail('PUSH_PAYLOAD_MISMATCH', `${hashField} mismatch: payload hashes to ${actualHash}, proof says ${provenHash}`)
   }
-  if (!isAdv && bundle.kind === 'rollback' && typeof payload['yankedVersion'] !== 'string' && typeof payload['rollbackToVersion'] !== 'string') {
-    return fail('PUSH_PAYLOAD_MISMATCH', 'rollback push envelope must reference a roll-forward rollback entry')
-  }
+  const kind = inferPushKind(bundle.key, bundle.payload)
+  if (bundle.kind !== kind) return fail('PUSH_PAYLOAD_MISMATCH', `a push of this payload is a ${kind}, not a ${bundle.kind}`)
 
   // Anti-replay / anti-downgrade check
   const seq = provenSeq as number
@@ -829,7 +786,8 @@ export class UpdateInbox {
   readonly #channels = new Map<string, PinnedReleaseChannel>()
   readonly #items = new Map<string, VerifiedUpdatePush>()
   readonly #sourceRecords = new Map<string, SourceRecord>()
-  #loaded = false
+  #loading: Promise<void> | null = null
+  #last: Promise<unknown> = Promise.resolve()
 
   constructor(options: {
     readonly channels: readonly PinnedReleaseChannel[]
@@ -843,9 +801,12 @@ export class UpdateInbox {
   }
 
   /** Hydrate persisted items, bundles, and `SourceRecord`s from the backing `BytesStore`. */
-  async load(): Promise<void> {
-    if (this.#loaded) return
-    this.#loaded = true
+  load(): Promise<void> {
+    // Whoever comes while it loads waits, too: without the high-water marks it would take an old push for a new one
+    return this.#loading ??= this.#load().catch((error: unknown) => { this.#loading = null; throw error })
+  }
+
+  async #load(): Promise<void> {
     const indexRaw = await this.#store.get(`${INBOX_PREFIX}/index`)
     if (indexRaw !== null) {
       const keys = JSON.parse(decodeUtf8(indexRaw)) as readonly string[]
@@ -879,7 +840,7 @@ export class UpdateInbox {
   }
 
   /** Verify an untrusted `UpdatePushBundle`, enforce anti-replay, persist locally, and return an `UpdateNotification`. */
-  async verifyAndIngest(
+  verifyAndIngest(
     bundleOrBytes: UpdatePushBundle | Uint8Array,
     options: {
       readonly via?: UpdateDeliveryVia
@@ -888,6 +849,13 @@ export class UpdateInbox {
       readonly installed?: InstalledStateSnapshot
     } = {},
   ): Promise<IngestUpdateResult> {
+    // One after another: each is judged by the marks that the one before it left
+    const mine = this.#last.then(() => this.#ingest(bundleOrBytes, options))
+    this.#last = mine.catch(() => {})
+    return mine
+  }
+
+  async #ingest(bundleOrBytes: UpdatePushBundle | Uint8Array, options: NonNullable<Parameters<UpdateInbox['verifyAndIngest']>[1]>): Promise<IngestUpdateResult> {
     await this.load()
 
     let bundle: UpdatePushBundle
@@ -910,22 +878,26 @@ export class UpdateInbox {
 
     const composite = itemKey(bundle.channelLogId, bundle.stream, bundle.key)
     const existing = this.#items.get(composite)
-    const existingSource = this.#sourceRecords.get(bundle.channelLogId) ?? null
-    const extraRule = existingSource === null
-      ? (pinned.extraRule ?? { need: null, who: null, old: null, age: null, stronger: 'follow' as const })
-      : undefined
+    const { firstRecord } = await import('@chronolog/peer-session/shown')
+    const seen = this.#sourceRecords.get(bundle.channelLogId)
+    const { need = null, who = null, old = null, age = null, stronger = 'follow' } = pinned.extraRule ?? {}
+    const rule: SourceRule = { of: [pinned.channelLogId, '/'], at: [['topic', 'releases']], need, who, sample: null, old, age, stronger, from: seen?.rule.from ?? null }
+    // The pin says by which rule the channel counts, now as when it was first seen here
+    const sourceRecord = seen === undefined ? firstRecord(rule) : { ...seen, rule }
 
     const checked = await verifyUpdatePushBundle(bundle, {
       channelLogId: pinned.channelLogId,
       ...(pinned.streams !== undefined ? { allowedStreams: pinned.streams } : {}),
-      sourceRecord: existingSource,
-      ...(extraRule !== undefined ? { extraRule } : {}),
+      sourceRecord,
       ...(pinned.minWeight !== undefined ? { minWeight: pinned.minWeight } : {}),
       ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
       ...(options.allowExpired !== undefined ? { allowExpired: options.allowExpired } : {}),
       ...(existing !== undefined ? { lastSeenSeq: existing.seq } : {}),
     })
-    if (!checked.ok) return checked
+    if (!checked.ok) {
+      if (checked.nextSourceRecord !== undefined) await this.#keepSource(pinned.channelLogId, checked.nextSourceRecord)
+      return { ok: false, code: checked.code, reason: checked.reason }
+    }
 
     const bytesToStore = encodedBytes ?? await encodeUpdatePushBundle(bundle)
     const meta: PersistedInboxItem = {
@@ -949,13 +921,36 @@ export class UpdateInbox {
     await this.#store.put(`${INBOX_PREFIX}/meta/${composite}`, utf8(JSON.stringify(meta)))
     await this.#store.put(`${INBOX_PREFIX}/bundle/${composite}`, bytesToStore)
     await this.#store.put(`${INBOX_PREFIX}/index`, utf8(JSON.stringify([...this.#items.keys()].sort())))
-    if (checked.nextSourceRecord !== null) {
-      this.#sourceRecords.set(bundle.channelLogId, checked.nextSourceRecord)
-      await this.#store.put(`${INBOX_PREFIX}/source/${bundle.channelLogId}`, utf8(JSON.stringify(checked.nextSourceRecord)))
-    }
+    if (checked.nextSourceRecord !== null) await this.#keepSource(pinned.channelLogId, checked.nextSourceRecord)
 
     const notification = buildNotification(checked.verified, options.via ?? 'direct-push', options.installed)
     return { ok: true, ingested: true, notification, verified: checked.verified }
+  }
+
+  async #keepSource(channelLogId: string, record: SourceRecord): Promise<void> {
+    this.#sourceRecords.set(channelLogId, record)
+    await this.#store.put(`${INBOX_PREFIX}/source/${channelLogId}`, utf8(JSON.stringify(record)))
+  }
+
+  /**
+   * Why a channel counts for nothing here any more (`PUSH_SOURCE_ENDED`): its signers signed two states for one time, or a step took the place of one that was seen,
+   * and the pin says `stronger: 'stop'`. Null: it counts.
+   */
+  async ended(channelLogId: string): Promise<SourceRecord['ended']> {
+    await this.load()
+    return this.#sourceRecords.get(channelLogId)?.ended ?? null
+  }
+
+  /** Somebody looked at why a channel ended and takes it again, from the last step that was seen. Its high-water marks stay. */
+  async trustAgain(channelLogId: string): Promise<void> {
+    await this.load()
+    const { firstRecord, goesOnFrom } = await import('@chronolog/peer-session/shown')
+    const mine = this.#last.then(async () => {
+      const record = this.#sourceRecords.get(channelLogId)
+      if (record !== undefined && record.ended !== null) await this.#keepSource(channelLogId, firstRecord({ ...record.rule, from: goesOnFrom(record, record.rule.of) }))
+    })
+    this.#last = mine.catch(() => {})
+    await mine
   }
 
   /** Highest verified sequence number persisted for `(channelLogId, stream, key)` (0 if unseen). */
@@ -991,12 +986,12 @@ export class UpdateInbox {
     const raw = this.allVerified(options)
       .filter(it => it.isAdvisory && !it.revoked)
       .map(it => it.payload as ReleaseAdvisory)
-      .filter(adv => typeof adv.expiresAtMs !== 'number' || nowMs <= adv.expiresAtMs)
     const superseded = new Set<string>()
     for (const adv of raw) {
       if (typeof adv.supersedes === 'string' && adv.supersedes.length > 0) superseded.add(adv.supersedes)
     }
-    return raw.filter(adv => !superseded.has(adv.id))
+    // What took another's place still has it when its own time is over
+    return raw.filter(adv => !superseded.has(adv.id) && (typeof adv.expiresAtMs !== 'number' || nowMs <= adv.expiresAtMs))
   }
 }
 
@@ -1136,6 +1131,13 @@ export function watchUpdates(options: WatchUpdatesOptions): UpdateWatcher {
     return res
   }
 
+  /** A bundle from a peer. Whatever it makes fail, here or in the caller's `onNotification`, the next one is still heard. */
+  const takePushed = async (bytes: Uint8Array, from: LogApplicationSession): Promise<void> => {
+    try { await handleIngest(bytes, 'peer-signal', from) } catch (error) {
+      options.onRejected?.({ code: 'PUSH_FORMAT_INVALID', reason: error instanceof Error ? error.message : String(error), via: 'peer-signal' })
+    }
+  }
+
   // 1. Live peer-to-peer signal push subscriptions
   for (const sigSession of options.signalSessions ?? []) {
     const loop = (async () => {
@@ -1154,16 +1156,13 @@ export function watchUpdates(options: WatchUpdatesOptions): UpdateWatcher {
             continue
           }
           if (sig.payload.total === 1) {
-            await handleIngest(chunkBytes, 'peer-signal', sigSession)
+            await takePushed(chunkBytes, sigSession)
             continue
           }
           const bufKey = `${sig.authorId}:${sig.payload.pushId}`
           let bucket = chunkBuffer.get(bufKey)
           if (bucket === undefined || bucket.total !== sig.payload.total) {
-            if (chunkBuffer.size >= MAX_PENDING_CHUNKS) {
-              const oldest = chunkBuffer.keys().next().value
-              if (oldest !== undefined) chunkBuffer.delete(oldest)
-            }
+            if (chunkBuffer.size >= MAX_PENDING_CHUNKS) takeOldest(chunkBuffer)
             bucket = { total: sig.payload.total, parts: new Map() }
             chunkBuffer.set(bufKey, bucket)
           }
@@ -1183,7 +1182,7 @@ export function watchUpdates(options: WatchUpdatesOptions): UpdateWatcher {
               joined.set(part, offset)
               offset += part.byteLength
             }
-            await handleIngest(joined, 'peer-signal', sigSession)
+            await takePushed(joined, sigSession)
           }
         }
       } catch {

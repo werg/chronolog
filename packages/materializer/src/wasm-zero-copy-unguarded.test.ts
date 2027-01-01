@@ -5,7 +5,10 @@ import { assemble } from './wasm-deep-calls-test-programs.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import {
   clearWarmContinuationInstances,
+  hydrateWarmContinuation,
   isUnguardedWorthMaking,
+  markWarmContinuationResident,
+  programCommitment,
   runContinuationParts,
   setSnapshotMemoryCapBytes,
   setWasmContinuationCompiledListener,
@@ -140,6 +143,32 @@ describe('a resident program goes over to the form without page checks', () => {
     expect(seenMemories[1]).toBe(seenMemories[0])
   })
 
+  it('what fills a kept instance in the background leaves the pages that were put there meanwhile', async () => {
+    const program = await compileWasmContinuation(LOOP_PROGRAM, { maxMemoryBytes: 4 * PAGE, allowWasi: false, polls: 'io+fuel', residency: true })
+    let memory: WebAssembly.Memory | undefined
+    const step = (over: Partial<Parameters<typeof runContinuationParts>[1]>, row?: Parameters<typeof runContinuationParts>[2]) =>
+      runContinuationParts(program, { entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel: 40, borrowMemory: true, onMemory: m => { memory = m }, ...over }, row)
+    const begun = await step({})
+    if (begun.status !== 'suspended') return expect.unreachable()
+    const image = begun.memory.slice(), row = begun.row.slice()
+    row[9] = new Uint8Array(0)
+    clearWarmContinuationInstances()
+    const lazyMemory = { byteLength: image.byteLength, read: (page: number, out: Uint8Array): boolean => { out.set(image.subarray(page * 4096, (page + 1) * 4096)); return true } }
+    // A few rounds of the loop: nothing has touched page 30
+    const next = await step({ lazyMemory }, row)
+    if (next.status !== 'suspended') return expect.unreachable()
+    next.parkWarmInstance!('kept')
+    const at = 30 * WASM_CONTINUATION_RESIDENT_PAGE
+    const fetch = (pages: readonly number[]): Promise<void> => {
+      expect(pages).toContain(30)
+      new Uint8Array(memory!.buffer)[at] = 7
+      markWarmContinuationResident(programCommitment(program), 'kept', [30])
+      return Promise.resolve()
+    }
+    expect(await hydrateWarmContinuation(program, 'kept', { ...lazyMemory, fetch })).toBe(true)
+    expect(new Uint8Array(memory!.buffer)[at]).toBe(7)
+  })
+
   it('ends a step where the checked form alone does, also at the place where it would go over', async () => {
     const program = await compileWasmContinuation(LOOP_PROGRAM, { maxMemoryBytes: 4 * PAGE, allowWasi: false, polls: 'io+fuel', residency: true })
     const step = (over: Partial<Parameters<typeof runContinuationParts>[1]>, row?: Parameters<typeof runContinuationParts>[2]) =>
@@ -165,6 +194,35 @@ describe('a resident program goes over to the form without page checks', () => {
       promoted = perfCounters()['wasm-continuation.mid-step-promote'] ?? 0
     }
     expect(promoted).toBeGreaterThan(0)
+  })
+
+  for (const polls of ['io', 'io+fuel'] as const) it(`goes on past the place where it goes over, as the checked form does, when a wait before it had nothing twice (${polls})`, async () => {
+    const source = LOOP_SOURCE.replace('(memory', '(import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))\n  (memory')
+      .replace('(local.set $acc (i32.load (i32.const 0)))', '(drop (call $wait (i32.const 0))) (local.set $acc (i32.load (i32.const 0)))')
+    const made = withoutPageChecks()
+    const program = await compileWasmContinuation(assemble(source), { maxMemoryBytes: 4 * PAGE, allowWasi: true, polls, residency: true })
+    // The host would end the step wherever it is asked. The form alone asks no more once the second call of `await_input` came back
+    const step = (over: Partial<Parameters<typeof runContinuationParts>[1]>, row?: Parameters<typeof runContinuationParts>[2]) => runContinuationParts(program, {
+      entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel: 5_000, borrowMemory: true, shouldYield: () => true,
+      extraImports: { chronolog_proc: { await_input: () => 0 } }, ...over,
+    }, row)
+    const begun = await step({ preferUnguardedWarm: true })
+    if (begun.status !== 'suspended') return expect.unreachable()
+    const image = begun.memory.slice(), row = begun.row.slice()
+    row[9] = new Uint8Array(0)
+    await made(20_000)
+    const lazyMemory = { byteLength: image.byteLength, read: (page: number, out: Uint8Array): boolean => { out.set(image.subarray(page * 4096, (page + 1) * 4096)); return true } }
+    const ended = async (preferUnguardedWarm: boolean) => {
+      clearWarmContinuationInstances()
+      const { status, quantumFuelUsed } = await step({ preferUnguardedWarm, lazyMemory }, row)
+      return { status, quantumFuelUsed }
+    }
+    const alone = await ended(false)
+    await expect.poll(async () => {
+      resetPerfCounters()
+      expect(await ended(true)).toEqual(alone)
+      return perfCounters()['wasm-continuation.mid-step-promote']
+    }, { timeout: 20_000 }).toBe(1)
   })
 
   it('goes on with its host calls in the form it went over to: they ask for no pages there', async () => {

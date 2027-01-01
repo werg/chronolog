@@ -475,6 +475,8 @@ function givenJson({ of, root, by, rows, zk }: Given): JsonValue {
         scope: bytesToHex(zk.scope),
         cohortsMask: String(zk.cohortsMask),
         validAtMinute: zk.validAtMinute,
+        secretBeforeMinute: zk.secretBeforeMinute,
+        memberSinceMaxMinute: zk.memberSinceMaxMinute,
         least: String(zk.least),
         msgKind: zk.msgKind,
         to: zk.to,
@@ -594,12 +596,12 @@ export class ModulePrograms {
     }
     const { interpreter } = binding.interpreterRef === BATCH_INTERPRETER_REF ? {} : interpreterOf(binding)
     if (interpreter !== undefined && !this.#interpretersHere.has(interpreter)) {
-      if (await (await import('./interpreter-in-log.js')).interpreterIsHere(this.options.cas, interpreter)) this.#interpretersHere.add(interpreter)
+      if (await (await import('./body-in-log.js')).bodyIsHere(this.options.cas, interpreter)) this.#interpretersHere.add(interpreter)
       else absent.push(parseCasRef(interpreter))
     }
     const sqliteRef = binding.builtins['chronolog:sqlite']
     if (sqliteRef !== undefined && sqliteRef !== SQLITE_BUILTIN_REF && /^cas:sha256-[0-9a-f]{64}$/u.test(sqliteRef) && !this.#builtinsHere.has(sqliteRef)) {
-      if (await (await import('./builtin-in-log.js')).builtinIsHere(this.options.cas, sqliteRef)) this.#builtinsHere.add(sqliteRef)
+      if (await (await import('./body-in-log.js')).bodyIsHere(this.options.cas, sqliteRef)) this.#builtinsHere.add(sqliteRef)
       else absent.push(parseCasRef(sqliteRef))
     }
     return absent

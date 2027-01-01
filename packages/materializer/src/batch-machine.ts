@@ -91,6 +91,7 @@ export class BatchMachine implements Speaker {
     if ((at >>> 0) + bytes.length > this.memoryBytes) throw new Stopped('trap', 'an answer that lies outside the memory')
     this.#bytes.set(bytes, at >>> 0)
   }
+  get left(): number { return Math.max(0, this.#left) }
   pay(instructions: number): void {
     const price = Math.ceil(instructions), held = this.#left
     batchCounters.charged += Math.min(price, held)

@@ -45,6 +45,7 @@ const MAX_SQL_JOIN_CACHE_ENTRIES = 8
  */
 export class SqlJoinCache {
   readonly #entries = new Map<string, CachedJoinDb>()
+  #closed = false
   #hits = 0
   #misses = 0
 
@@ -61,6 +62,8 @@ export class SqlJoinCache {
   }
 
   set(key: string, entry: CachedJoinDb): void {
+    // A join that was still loading when its session closed
+    if (this.#closed) { entry.db.close(); return }
     const prev = this.#entries.get(key)
     if (prev !== undefined) {
       this.#entries.delete(key)
@@ -75,6 +78,7 @@ export class SqlJoinCache {
   }
 
   close(): void {
+    this.#closed = true
     for (const entry of this.#entries.values()) {
       try { entry.db.close() } catch { /* ignore */ }
     }
@@ -93,7 +97,7 @@ function rewriteTableCreateSql(ddl: string, origTable: string, newTable: string)
 }
 
 /**
- * Rewrite `<alias>.<table>` references outside SQL single-quoted string literals and comments
+ * Rewrite `<alias>.<table>` references outside SQL string literals, quoted names and comments
  * into `"<alias>__<table>"` so callers can write natural schema-qualified SQL joins.
  */
 function rewriteQualifiedRefs(sql: string, pairs: ReadonlyMap<string, ReadonlySet<string>>): string {
@@ -101,12 +105,12 @@ function rewriteQualifiedRefs(sql: string, pairs: ReadonlyMap<string, ReadonlySe
   let i = 0
   while (i < sql.length) {
     const ch = sql[i]!
-    // Single-quoted string literal
-    if (ch === "'") {
+    // String literal or quoted name
+    if (ch === "'" || ch === '"' || ch === '`') {
       let j = i + 1
       while (j < sql.length) {
-        if (sql[j] === "'" && sql[j + 1] === "'") { j += 2; continue }
-        if (sql[j] === "'") { j++; break }
+        if (sql[j] === ch && sql[j + 1] === ch) { j += 2; continue }
+        if (sql[j] === ch) { j++; break }
         j++
       }
       out += sql.slice(i, j)

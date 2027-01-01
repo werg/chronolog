@@ -17,6 +17,7 @@ import { preloadTreeCheck } from '@chronolog/state-tree/check'
 import {
   facetPurposeHash,
   facetScopeHash,
+  loadZkSeat,
   markToUuid,
   MINUTE,
   verifySeatProof,
@@ -26,6 +27,7 @@ import { signBytes, verifyBytes, type MlDsaKeyPair } from './device-keys.js'
 import {
   facetCapsAttenuate,
   hashFacetCaps,
+  isFacetCaps,
   verifyFacetAgentDelegationLink,
   type FacetCaps,
   type SignedFacetAgentDelegation,
@@ -187,12 +189,21 @@ function namedChallengeBytes(
   handle: string | null,
   deviceKeyIdHex: string,
   capsHash: string,
+  forAgentKeyIdHex: string | null,
 ): Uint8Array {
-  return encodeCanonicalCbor(['named', place, audience, nonce, accountId, handle, deviceKeyIdHex, capsHash])
+  return encodeCanonicalCbor(['named', place, audience, nonce, accountId, handle, deviceKeyIdHex, capsHash, ...forAgent(forAgentKeyIdHex)])
 }
 
-function zkChallengeBytes(place: string, audience: string, nonce: string, markHex: string, deviceKeyIdHex: string, capsHash: string): Uint8Array {
-  return encodeCanonicalCbor(['zk_pseudonym', place, audience, nonce, markHex, deviceKeyIdHex, capsHash])
+function zkChallengeBytes(place: string, audience: string, nonce: string, markHex: string, deviceKeyIdHex: string, capsHash: string, forAgentKeyIdHex: string | null): Uint8Array {
+  return encodeCanonicalCbor(['zk_pseudonym', place, audience, nonce, markHex, deviceKeyIdHex, capsHash, ...forAgent(forAgentKeyIdHex)])
+}
+
+/**
+ * What a parent assertion signs besides its own sign-in: the agent that it stands behind. Without it, an agent could take the
+ * parent out of its own assertion and present it alone, as the person, with all of their caps.
+ */
+function forAgent(agentKeyIdHex: string | null): readonly (readonly [string, string])[] {
+  return agentKeyIdHex === null ? [] : [['for_agent', agentKeyIdHex]]
 }
 
 function agentChallengeBytes(place: string, audience: string, nonce: string, agentKeyIdHex: string, lastSigHex: string): Uint8Array {
@@ -208,6 +219,8 @@ export function signNamedSignIn(params: {
   readonly seatProof: NamedSeatProofPayload
   readonly deviceKey: MlDsaKeyPair
   readonly caps: FacetCaps
+  /** Key id of the agent this only stands behind (the first link of its chain). Such an assertion signs nobody in alone. */
+  readonly forAgentKeyIdHex?: string
 }): NamedSignInAssertion {
   const capsHash = hashFacetCaps(params.caps)
   const payload = namedChallengeBytes(
@@ -218,6 +231,7 @@ export function signNamedSignIn(params: {
     params.handle,
     params.deviceKey.keyIdHex,
     capsHash,
+    params.forAgentKeyIdHex ?? null,
   )
   const sig = signBytes(params.deviceKey, CHALLENGE_SIGN_DOMAIN, payload)
   return {
@@ -243,6 +257,8 @@ export function signZkPseudonymSignIn(params: {
   readonly credential: ZkFacetCredential
   readonly deviceFacetKey: MlDsaKeyPair
   readonly displayLabel?: string
+  /** Key id of the agent this only stands behind (the first link of its chain). Such an assertion signs nobody in alone. */
+  readonly forAgentKeyIdHex?: string
 }): ZkPseudonymSignInAssertion {
   if (params.deviceFacetKey.keyIdHex !== params.credential.deviceFacetKeyIdHex) {
     throw new Error('HOME_SIGNIN: deviceFacetKey does not match credential binding')
@@ -254,6 +270,7 @@ export function signZkPseudonymSignIn(params: {
     params.credential.markHex,
     params.deviceFacetKey.keyIdHex,
     params.credential.capsHash,
+    params.forAgentKeyIdHex ?? null,
   )
   const sig = signBytes(params.deviceFacetKey, CHALLENGE_SIGN_DOMAIN, payload)
   return {
@@ -266,7 +283,10 @@ export function signZkPseudonymSignIn(params: {
   }
 }
 
-/** Sign an Agent Facet "Sign in with Home" assertion backed by a Named OR ZK Pseudonym parent credential. */
+/**
+ * Sign an Agent Facet "Sign in with Home" assertion backed by a Named OR ZK Pseudonym parent credential.
+ * The parent has to be signed with `forAgentKeyIdHex: chain[0].agentKeyIdHex`.
+ */
 export function signAgentFacetSignIn(params: {
   readonly challenge: HomeSignInChallenge
   readonly parent: NamedSignInAssertion | ZkPseudonymSignInAssertion
@@ -300,6 +320,16 @@ export function signAgentFacetSignIn(params: {
   }
 }
 
+/**
+ * Whether the minute that a proof is about lies in the time that is accepted, at both ends: a statement has 32 bits for it, so a
+ * minute far ahead must never stand for one long ago.
+ */
+function provenRecently(minute: number, nowMs: number, maxAgeMs: number): boolean {
+  if (!Number.isSafeInteger(minute) || minute < 0) return false
+  const age = nowMs - minute * MINUTE
+  return age <= maxAgeMs + CLOCK_SKEW_MS && age >= -CLOCK_SKEW_MS
+}
+
 /** Verify a standalone `ZkFacetCredential` (Plonky3 STARK proof + Roll signature + expiry). */
 export async function verifyZkFacetCredential(
   credential: ZkFacetCredential,
@@ -317,6 +347,7 @@ export async function verifyZkFacetCredential(
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
   await preloadStateTree()
+  if (!isRecord(credential) || !isRecord(credential.rollPoint) || !isFacetCaps(credential.caps)) return { ok: false, reason: 'malformed_credential' }
   const nowMs = expected.nowMs ?? Date.now()
   if (credential.version !== 1) return { ok: false, reason: 'unsupported_version' }
   if (credential.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
@@ -334,7 +365,7 @@ export async function verifyZkFacetCredential(
   if (!Number.isInteger(credential.facetSlot) || credential.facetSlot < 0 || credential.facetSlot >= expected.maxPseudonymsPerHuman) {
     return { ok: false, reason: 'facet_slot_out_of_bounds' }
   }
-  if (!Number.isFinite(credential.seasonEndMs) || credential.seasonEndMs <= nowMs) {
+  if (!Number.isSafeInteger(credential.seasonEndMs) || credential.seasonEndMs <= nowMs) {
     return { ok: false, reason: 'season_expired' }
   }
   const maxSeasonDurationMs = expected.maxSeasonDurationMs ?? DEFAULT_MAX_SEASON_DURATION_MS
@@ -352,13 +383,7 @@ export async function verifyZkFacetCredential(
   if (nowMs - credential.rollPoint.atMs > maxRollAgeMs) {
     return { ok: false, reason: 'roll_point_stale' }
   }
-  if (!Number.isInteger(credential.validAtMinute) || credential.validAtMinute < 0) {
-    return { ok: false, reason: 'membership_proof_stale' }
-  }
-  const validAtMs = credential.validAtMinute * MINUTE
-  if (nowMs - validAtMs > maxRollAgeMs + CLOCK_SKEW_MS) {
-    return { ok: false, reason: 'membership_proof_stale' }
-  }
+  if (!provenRecently(credential.validAtMinute, nowMs, maxRollAgeMs)) return { ok: false, reason: 'membership_proof_stale' }
 
   const pubBytes = tryHexToBytes(credential.deviceFacetPublicKeyHex)
   if (!pubBytes) return { ok: false, reason: 'malformed_hex' }
@@ -386,6 +411,8 @@ export async function verifyZkFacetCredential(
     seasonEndMs: credential.seasonEndMs,
   })
 
+  // Outside the `try`: a verifier that can't load its module says so, and not that the proof is bad
+  const runtime = expected.runtime ?? await loadZkSeat()
   try {
     const verified = await verifySeatProof(
       {
@@ -401,7 +428,7 @@ export async function verifyZkFacetCredential(
         purpose,
       },
       proofBytes,
-      expected.runtime,
+      runtime,
     )
     return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_proof' }
   } catch {
@@ -425,6 +452,7 @@ export async function verifyZkDeviceRevocation(
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
   await preloadStateTree()
+  if (!isRecord(revocation) || !isRecord(revocation.rollPoint)) return { ok: false, reason: 'malformed_revocation' }
   const nowMs = expected.nowMs ?? Date.now()
   const audience = expected.audience ?? AUDIENCE_CURRENT_MEMBER
   if (revocation.version !== 1) return { ok: false, reason: 'unsupported_version' }
@@ -440,7 +468,7 @@ export async function verifyZkDeviceRevocation(
   if (expected.minRollEpoch !== undefined && revocation.rollPoint.epoch < expected.minRollEpoch) {
     return { ok: false, reason: 'roll_epoch_too_old' }
   }
-  if (!Number.isFinite(revocation.seasonEndMs) || revocation.seasonEndMs <= nowMs) {
+  if (!Number.isSafeInteger(revocation.seasonEndMs) || revocation.seasonEndMs <= nowMs) {
     return { ok: false, reason: 'season_expired' }
   }
   const maxSeasonDurationMs = expected.maxSeasonDurationMs ?? DEFAULT_MAX_SEASON_DURATION_MS
@@ -457,12 +485,7 @@ export async function verifyZkDeviceRevocation(
   if (nowMs - revocation.rollPoint.atMs > maxRollAgeMs) {
     return { ok: false, reason: 'roll_point_stale' }
   }
-  if (!Number.isInteger(revocation.validAtMinute) || revocation.validAtMinute < 0) {
-    return { ok: false, reason: 'membership_proof_stale' }
-  }
-  if (nowMs - revocation.validAtMinute * MINUTE > maxRollAgeMs + CLOCK_SKEW_MS) {
-    return { ok: false, reason: 'membership_proof_stale' }
-  }
+  if (!provenRecently(revocation.validAtMinute, nowMs, maxRollAgeMs)) return { ok: false, reason: 'membership_proof_stale' }
   const seatsRootBytes = tryHexToBytes(revocation.rollPoint.seatsRootHex)
   const markBytes = tryHexToBytes(revocation.markHex)
   const proofBytes = tryHexToBytes(revocation.proofHex)
@@ -482,6 +505,7 @@ export async function verifyZkDeviceRevocation(
     seasonEndMs: revocation.seasonEndMs,
     targetDeviceKeyHash: revocation.targetDeviceKeyIdHex,
   })
+  const runtime = expected.runtime ?? await loadZkSeat()
   try {
     const verified = await verifySeatProof(
       {
@@ -497,7 +521,7 @@ export async function verifyZkDeviceRevocation(
         purpose,
       },
       proofBytes,
-      expected.runtime,
+      runtime,
     )
     return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_revocation_proof' }
   } catch {
@@ -505,15 +529,42 @@ export async function verifyZkDeviceRevocation(
   }
 }
 
+type SignInVerdict = { readonly ok: true; readonly identity: VerifiedHomeIdentity } | { readonly ok: false; readonly reason: string }
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/** Whether what came over the wire has the parts that the checks read. A parent is never an agent itself. */
+function isWellFormed(assertion: unknown, asParent = false): boolean {
+  if (!isRecord(assertion)) return false
+  switch (assertion['kind']) {
+    case 'named': return isRecord(assertion['rollPoint']) && isRecord(assertion['seatProof']) && isFacetCaps(assertion['caps'])
+      && (assertion['handle'] === null || typeof assertion['handle'] === 'string')
+    case 'zk_pseudonym': return isRecord(assertion['credential'])
+    case 'agent': return !asParent && isWellFormed(assertion['parent'], true) && Array.isArray(assertion['chain']) && assertion['chain'].every(link => isRecord(link) && typeof link['agentKeyIdHex'] === 'string' && isFacetCaps(link['caps']))
+    default: return false
+  }
+}
+
 /**
  * Statelessly verify a "Sign in with Home" assertion against a challenge and Namlu's Roll signer key.
+ * That a challenge is used once is for the caller to see to: the same assertion verifies until the challenge expires.
  */
 export async function verifySignInWithHome(
   challenge: HomeSignInChallenge,
   assertion: HomeSignInAssertion,
   options: VerifySignInOptions = {},
-): Promise<{ readonly ok: true; readonly identity: VerifiedHomeIdentity } | { readonly ok: false; readonly reason: string }> {
+): Promise<SignInVerdict> {
+  if (!isWellFormed(assertion)) return { ok: false, reason: 'malformed_assertion' }
   await Promise.all([preloadStateTree(), preloadTreeCheck()])
+  return verifyAssertion(challenge, assertion, options, null)
+}
+
+async function verifyAssertion(
+  challenge: HomeSignInChallenge,
+  assertion: HomeSignInAssertion,
+  options: VerifySignInOptions,
+  forAgentKeyIdHex: string | null,
+): Promise<SignInVerdict> {
   const nowMs = options.nowMs ?? Date.now()
   if (!Number.isFinite(challenge.expiresAtMs) || challenge.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' }
   if (assertion.protocol !== SIGNIN_PROTOCOL) return { ok: false, reason: 'unsupported_protocol' }
@@ -567,6 +618,7 @@ export async function verifySignInWithHome(
       assertion.handle,
       assertion.deviceKeyIdHex,
       hashFacetCaps(assertion.caps),
+      forAgentKeyIdHex,
     )
     if (!verifyBytes(pub, CHALLENGE_SIGN_DOMAIN, payload, sig)) {
       return { ok: false, reason: 'invalid_device_signature' }
@@ -627,6 +679,7 @@ export async function verifySignInWithHome(
       cred.markHex,
       cred.deviceFacetKeyIdHex,
       cred.capsHash,
+      forAgentKeyIdHex,
     )
     const devicePub = tryHexToBytes(cred.deviceFacetPublicKeyHex)
     const sig = tryHexToBytes(assertion.signatureHex)
@@ -652,7 +705,8 @@ export async function verifySignInWithHome(
         agentKeyIdHex: null,
         spawnDepth: 0,
         caps: cred.caps,
-        membershipValidUntilMs: cred.seasonEndMs,
+        // The proof shows a membership as of its roll: past that roll's age it has to be proven again
+        membershipValidUntilMs: Math.min(cred.seasonEndMs, cred.rollPoint.atMs + (challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS)),
         rollEpoch: cred.rollPoint.epoch,
         rollRootHex: cred.rollPoint.seatsRootHex,
       },
@@ -663,7 +717,7 @@ export async function verifySignInWithHome(
   if (assertion.chain.length === 0 || assertion.chain.length > MAX_AGENT_DEPTH) {
     return { ok: false, reason: 'invalid_agent_chain_length' }
   }
-  const parentVerified = await verifySignInWithHome(challenge, assertion.parent, options)
+  const parentVerified = await verifyAssertion(challenge, assertion.parent, options, assertion.chain[0]!.agentKeyIdHex)
   if (!parentVerified.ok) return { ok: false, reason: `parent_${parentVerified.reason}` }
 
   const parentId = parentVerified.identity

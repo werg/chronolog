@@ -424,13 +424,16 @@ export class ApplicationContent {
     let detached = false
     return () => { if (!detached) { detached = true; this.#sources.delete(id) } }
   }
-  async stage(options: { readonly bytes: number; readonly mediaType?: string }): Promise<ContentUpload> {
+  async stage(options: { readonly bytes: number; readonly mediaType?: string; readonly group?: string }): Promise<ContentUpload> {
     this.#reader()
-    const id = crypto.randomUUID(), epoch = this.#options.authority.currentEpoch()
+    const { group } = options, id = crypto.randomUUID(), epoch = this.#options.authority.currentEpoch(group)
     check(epoch !== null, 'CONTENT_KEY_MISSING')
-    const reference = { profile: 'authored-content-v1' as const, applicationId: this.#options.authority.applicationId, epoch, bytes: options.bytes, mediaType: options.mediaType ?? 'application/octet-stream' }
+    const reference = {
+      profile: 'authored-content-v1' as const, applicationId: this.#options.authority.applicationId, epoch, bytes: options.bytes, mediaType: options.mediaType ?? 'application/octet-stream',
+      ...(group === undefined ? {} : { group }),
+    }
     assertReferenceBody(reference)
-    check(this.#options.authority.epochKey(epoch) !== null, 'CONTENT_KEY_MISSING')
+    check(this.#options.authority.epochKey(epoch, group) !== null, 'CONTENT_KEY_MISSING')
     await this.#serial(() => this.#options.store.put(`${this.#prefix}/stage/${id}`, encodeRecord({ stageId: id, reference, committed: null, discarded: false } satisfies Stage)))
     return this.resumeUpload(id)
   }
@@ -455,7 +458,7 @@ export class ApplicationContent {
         return this.#serial(async () => {
           const stage = await readStage()
           check(stage.committed === null && Number.isSafeInteger(index) && index >= 0 && index < count && bytes.length === Math.min(CONTENT_CHUNK_BYTES, stage.reference.bytes - index * CONTENT_CHUNK_BYTES), 'CONTENT_CHUNK_SIZE_INVALID')
-          const epochKey = this.#options.authority.epochKey(stage.reference.epoch); check(epochKey !== null, 'CONTENT_KEY_MISSING')
+          const epochKey = this.#options.authority.epochKey(stage.reference.epoch, stage.reference.group); check(epochKey !== null, 'CONTENT_KEY_MISSING')
           const aad = encodeRecord([this.#prefix, id, index]), existing = await this.#options.store.get(`${key}/chunk/${index}`)
           if (existing !== null) {
             const plaintext = await decryptEpochPayload(epochKey, envelope(existing, bytes.length), aad)
@@ -479,7 +482,7 @@ export class ApplicationContent {
         const stage = await readStage()
         if (stage.committed !== null) return structuredClone(stage.committed)
         const chunks: { hash: string; bytes: number }[] = []
-        const epochKey = this.#options.authority.epochKey(stage.reference.epoch); check(epochKey !== null, 'CONTENT_KEY_MISSING')
+        const epochKey = this.#options.authority.epochKey(stage.reference.epoch, stage.reference.group); check(epochKey !== null, 'CONTENT_KEY_MISSING')
         const publication = await this.#cas.beginPublication()
         try {
           for (let index = 0; index < count; index++) {
@@ -883,10 +886,10 @@ export class ApplicationContent {
     signal.throwIfAborted()
     if (visibility === 'private' && options.totalBytes !== undefined) {
       this.#reader()
-      return putContentChunks(this, chunks, options.totalBytes, { mediaType, signal })
+      return putContentChunks(this, chunks, options.totalBytes, { mediaType, signal, ...(options.group === undefined || options.group === 'default' ? {} : { group: options.group }) })
     }
     const assembled = await collectContentChunks(chunks, visibility === 'public' ? MAX_BLOB_BYTES : MAX_CONTENT_BYTES, signal)
-    return this.#putBuffer(assembled, { visibility, mediaType, ...(options.signal === undefined ? {} : { signal: options.signal }) })
+    return this.#putBuffer(assembled, { visibility, mediaType, ...(options.group === undefined ? {} : { group: options.group }), ...(options.signal === undefined ? {} : { signal: options.signal }) })
   }
   /** Stream verified chunks for either a private ContentReference or a public PublicBlobReference / SHA-256 hash. */
   async *#readStream(target: BlobReference | string, options: ContentGetOptions = {}): AsyncIterable<Uint8Array> {
@@ -1010,7 +1013,6 @@ export class ApplicationContent {
   put(input: ContentPutInput, options: ContentPutOptions = {}): Promise<BlobReference> {
     if (input instanceof Uint8Array) return this.#putBuffer(input, options)
     check(options.deduplicate !== true || options.visibility === 'public', 'CONTENT_DEDUPLICATE_REQUIRES_BYTES')
-    check(options.group === undefined || options.group === 'default', 'CONTENT_GROUP_REQUIRES_DEDUPLICATE')
     return this.#putStream(input, options)
   }
   async #putBuffer(bytes: Uint8Array, options: ContentPutOptions): Promise<BlobReference> {
@@ -1022,9 +1024,9 @@ export class ApplicationContent {
       const info = await this.#putBlob(bytes, options.signal === undefined ? {} : { signal: options.signal })
       return { profile: 'chronolog-blob-v2', visibility: 'public', hash: info.hash, bytes: info.bytes, mediaType }
     }
-    // A key group other than the default: convergent content only (its id commits to the group).
+    // The reference commits to a key group other than the default
     const group = options.group === 'default' ? undefined : options.group
-    check(group === undefined || (options.deduplicate === true && /^[0-9a-f]{64}$/u.test(group)), 'CONTENT_GROUP_REQUIRES_DEDUPLICATE')
+    check(group === undefined || digest(group), 'CONTENT_REFERENCE_INVALID')
     const putOpts: ContentPutBytesOptions = {
       mediaType,
       ...(options.releaseKey ? {releaseKey: options.releaseKey} : {}),

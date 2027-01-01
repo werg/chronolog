@@ -10,7 +10,7 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { afterEach, describe, expect, it } from 'vitest'
-import { bytesToHex, compileWasmSync, sha256Sync, unpack } from '@chronolog/canonical'
+import { bytesToHex, compileWasmSync, HostFaultError, sha256Sync, unpack } from '@chronolog/canonical'
 import { WASM_PASSES_WASM } from './wasm-passes-wasm.js'
 import {
   installWasmPasses,
@@ -100,7 +100,7 @@ describe('wasm-passes bridge: Workers install hook, trap isolation, and module p
     expect(rustSharedTagCode('b')).toBe(2)
 
     // 2. Trigger a Wasm trap inside a stateless pass (`lower_exceptions` -> unreachable)
-    expect(() => rustLowerWasmExceptions(new Uint8Array([0]), 'static', r => { throw new Error(r) })).toThrow(WebAssembly.RuntimeError)
+    expect(() => rustLowerWasmExceptions(new Uint8Array([0]), 'static', r => { throw new Error(r) })).toThrow(HostFaultError)
 
     // 3. The trapped passInstance MUST have been discarded (counter resets back to 1 in fresh instance!)
     expect(rustSharedTagCode('c')).toBe(1)
@@ -109,7 +109,7 @@ describe('wasm-passes bridge: Workers install hook, trap isolation, and module p
     expect(liveSched.size).toBeGreaterThan(0)
 
     // 5. Trigger a trap inside schedInstance (`holds` -> op 4 -> unreachable)
-    expect(() => liveSched.holds(1, 4096)).toThrow(WebAssembly.RuntimeError)
+    expect(() => liveSched.holds(1, 4096)).toThrow(HostFaultError)
 
     // 6. Stale handles from the trapped schedInstance epoch MUST be refused with PROCESS_SCHEDULE_TRAPPED
     expect(() => liveSched.size).toThrow('PROCESS_SCHEDULE_TRAPPED')

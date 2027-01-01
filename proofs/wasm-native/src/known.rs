@@ -81,7 +81,7 @@ impl Span {
     }
 }
 /// Every cell has one place in one chain. So no space is empty, and between any two there is a cell that neither has. Those of different modules lie apart by their numbers.
-pub(crate) fn lie_apart(spans: &[Span]) -> Result<(), Error> {
+fn lie_apart(spans: &[Span]) -> Result<(), Error> {
     if !spans.iter().all(Span::is_of_one_module) {
         return Err("a space that is empty or goes beyond its module".into());
     }

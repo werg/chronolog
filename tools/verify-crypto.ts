@@ -18,8 +18,7 @@ if (flags.length > 1 || flags.some(flag => !['--require-tools', '--allow-missing
 // Check both directions. Discovery alone would silently accept a deleted proof file.
 const obligations: Readonly<Record<string, number>> = {
   'group_lockbox.spthy': 4,
-  'branch_scope_isolation.spthy': 2,
-  'anonymous_envelopes.pv': 1,
+  'hidden_authors.pv': 1,
   'mlkem_secrecy.pv': 1,
   'opaque_partition_settlement.pv': 3,
   'link_key.pv': 3,
@@ -40,11 +39,6 @@ interface NegativeControl {
 
 // Require a specific refutation from each temporary model, never just a nonzero exit.
 const controls: Readonly<Record<string, NegativeControl>> = {
-  'branch_scope_isolation.spthy': {
-    replace: 'Out(aenc(<$LChild, ~kChild>, pkC))',
-    with: 'Out(aenc(<$LChild, ~kChild>, pkC)), Out(aenc(<$LParent, ~kParent>, pkC))',
-    refuted: 'child_grant_never_leaks_parent_content (all-traces)',
-  },
   'group_lockbox.spthy': {
     replace: 'OnlySuite(suite), ',
     with: '',

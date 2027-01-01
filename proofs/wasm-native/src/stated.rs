@@ -423,13 +423,6 @@ impl Words {
 /// What stands before the names of a module that is a library, among other bits.
 const LIBRARY: u64 = 1 << 8;
 
-/// What [`known`] says of a module, and its lines if there is a place for them: beside the system in the place with this number.
-pub(crate) fn described(module: &[u8], number: Option<u64>, exceptions: bool) -> Result<(Option<Unit>, Vec<u64>), Error> {
-    let mut words = Words::default();
-    let unit = known(module, number.map(Place::Beside), exceptions, &mut words)?;
-    Ok((unit, words.0))
-}
-
 /// What makes the lines of a program that runs in slices.
 type Lines<'a> = &'a dyn Fn(&CompiledModule) -> Result<Unit, String>;
 /// Where a program's lines are, and who makes them if it isn't [`lower::beside`].
@@ -711,11 +704,6 @@ struct Known {
 impl Known {
     fn of(program: &Program, log_inverse_rate: usize) -> Result<Self, Error> {
         Self::by(Modules::of(program)?, log_inverse_rate)
-    }
-    /// Of a run that names what it used of its programs' files (`opened`): no module has tables.
-    fn without_tables(program: &Program, log_inverse_rate: usize) -> Self {
-        let outline = Outline { modules: vec![], ..Outline::of(program) };
-        Self { checked: Checked { outline, roots: vec![] }, modules: vec![], log_inverse_rate }
     }
     fn by((outline, Modules(modules)): (Outline, Modules), log_inverse_rate: usize) -> Result<Self, Error> {
         let hash = |m: &Module| {
@@ -1013,10 +1001,7 @@ pub fn prove_run(
     most_words: usize,
     mut rng: impl CryptoRng,
 ) -> Result<Shards, Error> {
-    let known = match run.shown.listed {
-        Some(_) => Known::without_tables(program, RATE),
-        None => Known::of(program, RATE)?,
-    };
+    let known = Known::of(program, RATE)?;
     let outline = &known.checked.outline;
     let (kind, least) = (outline.kind(), least(outline));
     let (sizes, shards, system) = 'made: {
@@ -1047,10 +1032,7 @@ pub fn prove_run(
         let system = setup(&known.checked, &sizes, shards.count(), RATE, true)?;
         (sizes, shards, system)
     };
-    let boundary = match &run.shown.listed {
-        Some(listed) => modules::listed(program, listed, &run.shown),
-        None => outline.boundary(&run.shown),
-    };
+    let boundary = outline.boundary(&run.shown);
     let proofs = prove_shards(&system, &known, &boundary, run, &shards, rng);
     Ok(Shards { sizes, proofs })
 }

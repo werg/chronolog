@@ -1,0 +1,69 @@
+(*
+ * ProVerif observational-equivalence model: a hidden author on a page log
+ * (docs/ENTRY_FORMAT.md, "A hidden author"; `signOwn` and `hiddenAround` in
+ * packages/peer-session/src/log-session-authoring.ts).
+ *
+ * Every member of a hidden-sender epoch has a pseudonym key of that epoch. Its seed travels in the
+ * member's lockbox beside the epoch key, and `group_epoch` names the pseudonyms of the epoch in hash
+ * order. The author signs its own dated entry with its device key. That entry is sealed under the
+ * epoch key, and what is outside is signed by the pseudonym and carries no date.
+ *
+ * Whoever holds neither the epoch key nor a member's keys can't tell whether member A or member B
+ * wrote. The two worlds give the two members each other's pseudonym, so the entry outside is the
+ * pseudonym's `s1` in both.
+ *
+ * Not modelled: sizes, timing, who sends the entry to the service, and that the entries of one
+ * member in one epoch are signed by one pseudonym, so they can be told to belong together.
+ *
+ * Run with: proverif specs/crypto/hidden_authors.pv
+ *)
+
+free c : channel.
+
+type key.
+type skey.
+type pkey.
+type wsk.
+type wpkey.
+type coins.
+type nonce.
+
+(* ML-DSA-65: the members' device keys and the pseudonym keys *)
+fun spk(skey) : pkey.
+fun sign(bitstring, skey) : bitstring.
+reduc forall m : bitstring, k : skey; checksign(sign(m, k), spk(k)) = m.
+
+(* ML-KEM-768 lockboxes and AES-256-GCM sealing, both ideal *)
+fun wpk(wsk) : wpkey.
+fun kem_seal(bitstring, wpkey, coins) : bitstring.
+reduc forall m : bitstring, k : wsk, r : coins; kem_open(kem_seal(m, wpk(k), r), k) = m.
+fun aead_seal(bitstring, key, nonce, bitstring) : bitstring.
+reduc forall m : bitstring, k : key, n : nonce, aad : bitstring; aead_open(aead_seal(m, k, n, aad), k, n, aad) = m.
+
+free logId, groupId, epochId : bitstring.
+free memberA, memberB : bitstring.
+free authorTime, payload : bitstring.
+
+process
+  new epochKey : key;
+  new s1 : skey;
+  new s2 : skey;
+  new deviceA : skey;
+  new deviceB : skey;
+  new wrapA : wsk;
+  new wrapB : wsk;
+  out(c, (spk(deviceA), spk(deviceB), wpk(wrapA), wpk(wrapB)));
+  (* `group_epoch`: hash order says nothing about who holds which *)
+  out(c, (spk(s1), spk(s2)));
+  (* Each lockbox names its recipient and holds the epoch key and that member's pseudonym seed *)
+  new coinsA : coins;
+  new coinsB : coins;
+  out(c, (memberA, kem_seal((epochKey, choice[s1, s2]), wpk(wrapA), coinsA)));
+  out(c, (memberB, kem_seal((epochKey, choice[s2, s1]), wpk(wrapB), coinsB)));
+  (* One write *)
+  new n : nonce;
+  let inner = choice[
+    (memberA, authorTime, payload, sign((logId, memberA, authorTime, payload), deviceA)),
+    (memberB, authorTime, payload, sign((logId, memberB, authorTime, payload), deviceB))] in
+  let sealed = aead_seal(inner, epochKey, n, (logId, groupId)) in
+  out(c, (logId, groupId, epochId, n, sealed, sign((logId, groupId, epochId, n, sealed), s1)))

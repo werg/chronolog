@@ -22,5 +22,5 @@ private bytes. Reusing the same signed request handle in two logs gives two inde
 
 `page-log-declared-content.property.test.ts` checks that a fold reads only the content a fact declares.
 The Lean model (`ChronologCore.lean`) proves
-abstract partition disjointness and prefix-stability properties over arbitrary traces. These models
+abstract properties over arbitrary traces, among them that a write of another key group leaves a fold unchanged. These models
 are selected abstractions; they are not a whole-stack refinement proof of a filesystem or VM.

@@ -17,11 +17,9 @@ import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.
 import type { NewSeatSecret } from './seat-secrets.js'
 import type { SaidWithRows } from './seats-between-logs.js'
 import type { BootRequest, BootResponse, DomainLogGenesis, GivenEntry, SelfAdmitted, ShownWithKeys, SubmitRefusal } from './log-session-types.js'
-import { HAS_DIGITS } from './log-session-types.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { NumberAttempts } from './short-number.js'
 
-/** Hardly ever needed: no page starts with it. */
 /** How a device not yet a member joins a log. */
 export type LogJoin = (
   /** The page host's sign-in attestation for the device's account (attested admission). */
@@ -95,41 +93,9 @@ export class LogEntrance {
   }
 
   /**
-   * Build a `BootRequest` to piggyback onto `join(how, seat, boot)` so a private-log join returns
-   * the first boot answer (`LogEntered.boot`) in 1 RTT and can be handed straight to
-   * `LogApplicationSession.open({ preloadedBoot })`. Lists this build's standard programs in `has`
-   * so the host omits them from the join answer.
-   */
-  async prepareBootRequest(options?: {
-    readonly authenticated?: boolean
-    readonly checkpoints?: boolean
-    readonly pictures?: boolean
-  }): Promise<BootRequest> {
-    const wantAuth = options?.authenticated ?? true
-    let has: string[] = []
-    if (wantAuth) {
-      const [{ STANDARD_PROGRAMS }, { QUICKJS_INTERPRETER_REF }, { SQLITE_BUILTIN_REF }] = await Promise.all([
-        import('@chronolog/materializer/std-modules'),
-        import('../../materializer/src/quickjs-interpreter-artifact.js'),
-        import('../../materializer/src/sqlite-builtin-artifact.js'),
-      ])
-      const refs = [...Object.values(STANDARD_PROGRAMS).map(({ ref }) => ref), QUICKJS_INTERPRETER_REF, SQLITE_BUILTIN_REF]
-      has = [...new Set(refs.map(ref => ref.slice('cas:sha256-'.length, 'cas:sha256-'.length + HAS_DIGITS)))].sort()
-    }
-    const reader = wantAuth ? this.#request('read', null) : undefined
-    return {
-      logId: this.#o.logId,
-      ...(reader !== undefined ? { reader } : {}),
-      ...(options?.checkpoints === false ? { checkpoints: false } : {}),
-      ...(options?.pictures === true ? { pictures: true } : {}),
-      ...(has.length > 0 ? { has } : {}),
-      cursors: {},
-    }
-  }
-
-  /**
    * Join with the host's sign-in attestation, an invitation's token or an open role. The log decides. `seat` makes the
    * secrets for its person's seat, kept on the device before anybody hears of them: `seatSecretsIn` its store.
+   * `boot` (`LogSession.prepareBootRequest`): the answer brings the first boot answer too.
    */
   async join(how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }, seat: { make(): NewSeatSecret | Promise<NewSeatSecret> }, boot?: BootRequest): Promise<LogEntered> {
     if (how.displayName !== undefined && !validDisplayName(how.displayName)) throw refused('DISPLAY_NAME_INVALID')

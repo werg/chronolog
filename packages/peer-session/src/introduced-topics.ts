@@ -63,7 +63,7 @@ function readInput(v: unknown): SetReducerInput | null {
 
 /**
  * The topics whose commands a new reducer may say it takes (`config.takesFrom`): those that are there, whose reducers whoever introduces it can look at,
- * and those below its own. Else somebody could introduce a topic of that name later, and send some.
+ * and those below its own. Else somebody could introduce a topic of that name later, and send some. Who may `bind` names any, as a binding does.
  */
 const takesUnknown = ({ topic, has }: ReducerAsked, config: unknown): boolean => {
   const from = isRecord(config) ? config['takesFrom'] : undefined
@@ -73,9 +73,9 @@ const takesUnknown = ({ topic, has }: ReducerAsked, config: unknown): boolean =>
 export function decide(asked: ReducerAsked): ReducerDecision {
   const { topic, author, account, rules, was, above } = asked, input = readInput(asked.input)
   if (input === null || !isTopicName(topic) || isTemplate(topic)) return { refused: 'REDUCER_MALFORMED' }
-  // What the log bound by its authority changes there alone
-  if (rules.reserved?.(topic) === true) return { refused: 'REDUCER_IS_THE_LOGS' }
   const who = rules.introduces?.(author, account, topic)
+  // What the log bound by its authority changes there alone
+  if (rules.reserved?.(topic, who?.binds) === true) return { refused: 'REDUCER_IS_THE_LOGS' }
   if (who === undefined) return { refused: 'REDUCER_UNAUTHORIZED' }
   const mine = (own: OwnTopic): boolean => who.holds && ((who.trusted && own.owner === who.owner) || own.with === who.key || own.owner === who.key)
   let kept: KeptProgram | undefined, programHash = was?.programHash
@@ -83,7 +83,7 @@ export function decide(asked: ReducerAsked): ReducerDecision {
     const interpreterRef = rules.interpreter?.(input.program.interpreter) ?? null
     // A batch program needs all topics it may ever use bound to it, which is for the log to say
     if (interpreterRef === null || interpreterRef === BATCH_INTERPRETER_REF) return { refused: 'REDUCER_INTERPRETER' }
-    if (takesUnknown(asked, input.program.config)) return { refused: 'REDUCER_TAKES_UNKNOWN' }
+    if (!who.binds && takesUnknown(asked, input.program.config)) return { refused: 'REDUCER_TAKES_UNKNOWN' }
     kept = { ...input.program, interpreterHash: interpreterRef.slice('cas:sha256-'.length) }
     if (encodeKernelCbor(kept).length > MAX_PROGRAM_BYTES) return { refused: 'REDUCER_TOO_LARGE' }
     programHash = bindingProgramHash({ ...input.program, interpreterRef })

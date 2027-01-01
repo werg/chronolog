@@ -1,6 +1,6 @@
 /**
  * Chronolog's one ML-DSA-65 implementation (FIPS 204): RustCrypto `ml-dsa` 0.1.2 compiled to a
- * zero-import wasm module (`rust/mldsa-wasm`, built and pinned by `tools/build-mldsa-wasm.mjs`).
+ * zero-import wasm module (`rust/mldsa-wasm`, built and pinned by `tools/build-mldsa-wasm.ts`).
  * Every host, browser, worker and reducer signs and verifies with these exact bytes, synchronously.
  *
  * The module compiles from the embedded copy on first use. A runtime that refuses to compile wasm at
@@ -32,7 +32,7 @@ interface MLDSA65Exports {
   forget(): void
   key_expansions(): number
 }
-interface Loaded { readonly exports: MLDSA65Exports; readonly io: number; readonly chunk: number }
+interface Loaded { readonly exports: MLDSA65Exports; readonly io: number; readonly chunk: number; mem: Uint8Array }
 
 let installed: WebAssembly.Module | null = null
 let loaded: Loaded | null = null
@@ -56,7 +56,7 @@ function hostFault(error: unknown): HostFaultError {
 function instantiate(module: WebAssembly.Module): Loaded {
   compiled = module
   const exports = instantiateWasm(module).exports as unknown as MLDSA65Exports
-  return { exports, io: exports.io_ptr(), chunk: exports.chunk_ptr() }
+  return { exports, io: exports.io_ptr(), chunk: exports.chunk_ptr(), mem: new Uint8Array(exports.memory.buffer) }
 }
 
 let preloading: Promise<void> | null = null
@@ -123,7 +123,9 @@ function check(run: (m: Loaded) => boolean): boolean {
 }
 
 function memory(m: Loaded): Uint8Array {
-  return new Uint8Array(m.exports.memory.buffer)
+  const buf = m.exports.memory.buffer
+  if (m.mem.buffer !== buf) m.mem = new Uint8Array(buf)
+  return m.mem
 }
 
 function absorbMessage(m: Loaded, message: Uint8Array): void {

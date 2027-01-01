@@ -37,6 +37,7 @@ import { boundReduce, reducerProgram, type LiveProgram } from './live-topic-prog
 import { LiveClock, LiveRun, type LiveCounts, type LiveMay, type LiveReport, type LiveRunner, type LiveRunOptions, type LiveView } from './live-topic-run.js'
 import { connectLiveRun, type LivePort } from './live-topic-worker.js'
 import { topicPresenceViewers } from './log-topic-group.js'
+import { unknownTopic } from './operation-error.js'
 
 export { type LiveAsk, type LiveCommand, type LiveOut, type LiveProgram, type LiveRows, type LiveRuns, type LiveSum } from './live-topic-program.js'
 export type { LiveCounts, LiveFrame, LiveWatch } from './live-topic-run.js'
@@ -87,6 +88,8 @@ const FRAMES = 18, BURST = 3
 /** While others are there and nothing is new, so often. */
 const STILL_HERE_MS = 1000
 const WATCH_MS = 10_000
+/** So many frames wait for the next step. A page that isn't drawn takes none; the oldest go then, and the keeper sends what this device lacks. */
+const MAX_HEARD = 1024
 
 /** What was played is kept on this device so often, until the log has it (`LiveKept`). */
 const KEEP_MS = 250
@@ -98,7 +101,7 @@ const KEEP_MS = 250
 export async function openLiveTopic<P = unknown>(app: LogApplicationSession, options: LiveTopicOptions): Promise<LiveTopic<P>> {
   const { topic, command = 'live', named, hz = 30, worker, program: own, onFault, signal, ...rest } = options
   const { session } = app, domain = session.domainOf(topic)
-  if (!session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+  if (!session.hasTopic(topic)) throw unknownTopic(topic)
   await session.arrived([domain], signal)
   const maxFuel = session.factFuel(domain), segment = options.segment ?? 600
   const runOptions: LiveRunOptions = { ...rest, self: app.id }, now = (): number => performance.now()
@@ -151,9 +154,9 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
     run = here
     view = here.view()
   }
-  signal?.throwIfAborted()
-  signal?.addEventListener('abort', () => { stop.abort() }, { once: true, signal: stop.signal })
   stop.signal.addEventListener('abort', () => { run.close() }, { once: true })
+  if (signal?.aborted === true) { stop.abort(); signal.throwIfAborted() }
+  signal?.addEventListener('abort', () => { stop.abort() }, { once: true, signal: stop.signal })
 
   // What each may do, asked again whenever the log's authority changed
   let version = session.authority?.version
@@ -186,6 +189,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
       const may = mayOf(authorId)
       if (may.write && view.seats.includes(authorId)) clock.hear(authorId, live, now())
       heard.push([authorId, live, may])
+      if (heard.length > MAX_HEARD) heard.splice(0, MAX_HEARD / 2)
     }
   })().catch(fault)
 

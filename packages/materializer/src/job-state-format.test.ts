@@ -103,7 +103,8 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
           memoryBase: 65536,
           tableBase: 32,
           needed: [],
-          bindings: [['env.foo', -1], ['GOT.mem.x', 65600]],
+          // An older checkpoint has the calls that the runtime gives here as well
+          bindings: [['env.foo', -1], ['env.dlopen', -2], ['GOT.mem.x', 65600]],
         }],
         slots: [[63, 0, 'bar']],
       },
@@ -126,7 +127,7 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
         locks: [[5, true]],
         overlayFiles: { '/work/out.txt': { ref: blobRef, size: 9, stored: 9 } },
         deletedPaths: ['/work/old.txt'],
-        overlayDirs: ['/work'],
+        overlayDirs: ['/work', '/😀', '/\uFFFD'],
         flushedPaths: ['/work/out.txt'],
         modes: { '/work/out.txt': 0o600 },
         times: { '/work/out.txt': '1700000000000000000' },
@@ -169,6 +170,9 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
     expect(bytesToHex(rustName)).toBe(bytesToHex(encoded.stateName))
     const decodedRich = decodeHostProcessState(encoded.hostBytes)
     expect(decodedRich.link?.state.modules.length).toBe(1)
+    expect(decodedRich.link?.state.modules[0]!.bindings).toEqual([['env.foo', -1], ['GOT.mem.x', 65600]])
+    // In the order of their UTF-8, as Rust has them
+    expect(decodedRich.overlayDirs).toEqual(['/work', '/\uFFFD', '/😀'])
     expect(decodedRich.link?.state.errorBuffer).toBe(65500)
     expect(decodedRich.terminal).toBeDefined()
     expect(decodedRich.signals).toBeDefined()

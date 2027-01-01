@@ -130,12 +130,9 @@ pub extern "C" fn shown_prove() -> usize {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn shown_check() -> u32 { check(&BUFFER.take()) as u32 }
-/// Milliseconds to write `count` seats anew (seat.rs).
-#[unsafe(no_mangle)]
-pub extern "C" fn shown_bulk(count: u32, what: u32) -> f64 { crate::seat::bulk(count, what) }
-/// The measuring samples: writes what `shown_prove` takes. `kind` as above.
-#[unsafe(no_mangle)]
-pub extern "C" fn shown_sample(kind: u32, depth: usize, private: u32) -> usize {
+/// The measuring samples, for tests: writes what `shown_prove` takes. `kind` as above.
+#[cfg(feature = "trial")]
+pub fn shown_sample(kind: u32, depth: usize, private: u32) -> usize {
     let (shape, p, s) = crate::sample::sample(["seat", "message", "total", "lasting", "map_message", "balance"][kind as usize], depth, private == 1);
     let mut b = vec![kind as u8, depth as u8, shape.private() as u8];
     for d in [p.root, p.mark, p.context] { b.extend(d); }
@@ -182,21 +179,4 @@ pub extern "C" fn shown_sample(kind: u32, depth: usize, private: u32) -> usize {
     let size = b.len();
     BUFFER.set(b);
     size
-}
-
-thread_local!(static PURSE: RefCell<Option<(crate::purse::Form, crate::purse::Public, Vec<u8>)>> = const { RefCell::new(None) });
-/// Makes a made-up purse ready (purse.rs) and gives the proof's length.
-#[unsafe(no_mangle)]
-pub extern "C" fn purse_prove(coins: usize, seats: usize, small: usize, large: usize) -> usize {
-    let form = crate::purse::Form { coins, seats, small, large };
-    let (public, secret) = crate::purse::sample(form);
-    let proof = crate::purse::prove(form, &public, &secret);
-    let size = proof.len();
-    PURSE.set(Some((form, public, proof)));
-    size
-}
-/// Checks the last one: 1 if it holds, else 0.
-#[unsafe(no_mangle)]
-pub extern "C" fn purse_check() -> u32 {
-    PURSE.with_borrow(|c| { let (form, public, proof) = c.as_ref().unwrap(); crate::purse::verify(*form, public, proof) as u32 })
 }

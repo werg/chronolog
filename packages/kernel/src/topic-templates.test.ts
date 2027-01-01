@@ -5,6 +5,7 @@ import type { EntryDraft, LogEntry } from './log-entry.js'
 import { templateOf } from '@chronolog/canonical'
 import { DomainFoldEngine, ProgramRejectedError, type DomainProgram, type FoldRow } from './domain-fold.js'
 import type { LogRules } from './log-rules.js'
+import { SET_REDUCER } from './own-topics.js'
 
 const LOG_ID = 'a1'.repeat(32), OLD = 'b1'.repeat(32), NEW = 'b2'.repeat(32), PLAIN = 'b3'.repeat(32)
 const seed = new Uint8Array(32).fill(7)
@@ -57,6 +58,23 @@ describe('topics made by their first command', () => {
       'TOPIC_UNBOUND_AT_TIME:account/ada/eur', 'TOPIC_UNBOUND_AT_TIME:totals/ada', 'TOPIC_UNBOUND_AT_TIME:account/*', 'TOPIC_UNBOUND_AT_TIME:other',
     ])
     expect(e.topics.size).toBe(3)
+  })
+
+  it('are the family\'s from its first binding on where somebody introduced them before with the same program; with another they stay theirs', async () => {
+    const hashes: Readonly<Record<string, string>> = { 'account/ada': OLD, 'account/ben': NEW, 'account/cyd': OLD }, programs = [adds(OLD, 1, ['add']), adds(NEW, 100, ['add'])]
+    const e = new DomainFoldEngine({ domain: 'd', label: 'public', logId: LOG_ID, introducer: {
+      decide: ({ topic }) => ({ own: { programHash: hashes[topic]!, program: null, owner: 'pid:x', with: null, revision: 0, sealed: false, below: 'owner' }, state: { n: 5 } }),
+      program: own => programs.find(p => p.hash === own.programHash)!,
+    } })
+    for (const p of programs) e.registerProgram(p)
+    expect(await fold(e, ...Object.keys(hashes).map(topic => fact(topic, SET_REDUCER, {})))).toEqual(['accepted', 'accepted', 'accepted'])
+    // One that a binding names goes by that
+    e.bindTemplate('account/*', OLD, new Set(['account/cyd']))
+    expect([...e.ownTopics().keys()].sort()).toEqual(['account/ben', 'account/cyd'])
+    expect(['account/ada', 'account/ben'].map(topic => [e.getBinding(topic), e.getTopicState(topic)])).toEqual([[OLD, { n: 5 }], [NEW, { n: 5 }]])
+    // And follows it
+    e.bindTemplate('account/*', NEW)
+    expect(e.getBinding('account/ada')).toBe(NEW)
   })
 
   it('fit the template of the domain they are in, and are nowhere in another: before a domain began its names were in the one above, and from there on they are only in it', async () => {

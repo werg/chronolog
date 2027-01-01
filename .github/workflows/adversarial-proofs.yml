@@ -1,0 +1,56 @@
+# What tries to cheat our own proof circuits: rows that a prover makes up, statements that are false in one way, changed bytes. The committed
+# modules and proofs are checked on every push (wasm-native-proofs.yml, process-proof.yml). This takes too long for that: each try
+# proves or checks anew. So it runs once a week, and by hand before a circuit changes.
+name: Adversarial proof tests
+
+on:
+  schedule:
+    - cron: '10 3 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adversarial-proofs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  wasm-native:
+    name: Wasm-native (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false # one part that fails says nothing about the other
+      matrix:
+        include:
+          - part: circuits
+            tests: --test cheats --test attacks --test float_attacks --test limits --test bus --test record --test known
+          - part: slices
+            tests: --test slices
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' proofs/wasm-native/rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+      # One after the other: a proof takes 1 to 3 GB
+      - working-directory: proofs/wasm-native
+        run: cargo test --locked --release ${{ matrix.tests }} -- --test-threads=1
+
+  zk-seat:
+    name: Hidden proofs over seats
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+      - working-directory: rust/zk-seat
+        run: cargo test --locked --profile forge --features trial

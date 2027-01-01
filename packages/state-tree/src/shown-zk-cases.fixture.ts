@@ -23,7 +23,7 @@ export function zkOutcome(bytes: Uint8Array, at: number | null): string {
     zk = given.zk!
     marks = takes.map(t => bytesToHex(t.mark)).join()
   } catch (error) { if (!(error instanceof ShownError)) throw error; return error.code }
-  return [zk.verifier, SHAPES.indexOf(zk.shape), zk.depth, bytesToHex(encodeKernelCbor(zk.anchorPath)), ...[zk.listRoot, zk.mark, zk.scope].map(bytesToHex), zk.cohortsMask, zk.validAtMinute, zk.least, zk.msgKind, zk.to, bytesToHex(zk.purpose),
+  return [zk.verifier, SHAPES.indexOf(zk.shape), zk.depth, bytesToHex(encodeKernelCbor(zk.anchorPath)), ...[zk.listRoot, zk.mark, zk.scope].map(bytesToHex), zk.cohortsMask, zk.validAtMinute, zk.secretBeforeMinute, zk.memberSinceMaxMinute, zk.least, zk.msgKind, zk.to, bytesToHex(zk.purpose),
     zk.taken === null ? '-' : bytesToHex(encodeKernelCbor(zk.taken)), marks].join(' ')
 }
 
@@ -39,6 +39,8 @@ export function zkCases(): ZkCases {
     if (there === null || (there.kind !== 'list' && there.kind !== 'map')) throw new Error(name)
     const numbers = new Uint8Array(40), view = new DataView(numbers.buffer), code = SHAPES.indexOf(shape)
     view.setBigUint64(0, 5n, true); view.setUint32(8, minute, true); view.setUint32(20, 1_000, true); view.setUint32(28, 1, true); view.setUint32(32, 7, true); view.setUint32(36, 55, true)
+    // Only a seat says since when
+    if (code === 0 || code === 3) { view.setUint32(12, minute - 10, true); view.setUint32(16, 0xffff_ffff, true) }
     const statement = concatBytes(new Uint8Array([code, depth, code >= 4 ? 1 : 0]), root ?? there.innerRoot, fill(mark), scope, numbers, fill(9))
     const proof: ZkShownProof = ['zk', 'zk-shown', statement, fill(1), path, witness, there.salt]
     const shown = { ...signed, rows: taker === null ? [] : [{ path, taker }], proof }

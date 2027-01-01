@@ -4,7 +4,7 @@
 \*
 \* Every epoch's key is sealed to each member the group admits (a newcomer gets a lockbox for every
 \* epoch held so far), and a removal rotates to a fresh epoch sealed only to the survivors
-\* (removeMemberAndRotateGroup). A member reaches an epoch only through its own lockbox.
+\* (a `group_epoch` authority fact). A member reaches an epoch only through its own lockbox.
 
 EXTENDS Naturals, FiniteSets
 

@@ -1,7 +1,7 @@
 import os from 'node:os'
 import { syncBuiltinESMExports } from 'node:module'
 import { MemoryBytesStore } from '@chronolog/records'
-import { createNativePeerConnection } from '@chronolog/transport-webrtc/native'
+import { createNativeAudioTrack, createNativePeerConnection } from '@chronolog/transport-webrtc/native'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogPeer, connectWorkerLogPeer, LOG_RTC_SIGNAL_TOPIC } from './log-rtc.js'
@@ -79,6 +79,67 @@ describe('direct WebRTC between page-log members', () => {
       expect((await factsRead.next()).value).toEqual(new Uint8Array([7, 8]))
       expect((await factsRead.next()).value).toEqual(big)
     } finally {
+      await Promise.all([left.close(), right.close()])
+      await Promise.all([a.close(), b.close()])
+    }
+  }, 120_000)
+
+  it('a native track goes sealed under the link key, and ends with its member', async () => {
+    const { owner, writer, a, b } = await twoMembers()
+    /** What goes in and comes out of the transform of each packet. */
+    const packets: { readonly direction: string; readonly before: Uint8Array; readonly after: Uint8Array | null }[] = []
+    const watched = () => {
+      const made = loopback()
+      return Object.assign(made, { transformRtp: ((transform: NonNullable<typeof made.transformRtp>): typeof transform => (end, direction, run) => {
+        transform(end, direction, async payload => {
+          const before = payload.slice(), after = await run(payload)
+          packets.push({ direction, before, after })
+          return after
+        })
+      })(made.transformRtp!.bind(made)) })
+    }
+    const [left, right] = await onLoopback(() => Promise.all([
+      connectLogPeer(a, { peer: writer.id, createPeerConnection: watched }),
+      connectLogPeer(b, { peer: owner.id, createPeerConnection: watched }),
+    ]))
+    const track = createNativeAudioTrack()
+    let timer: ReturnType<typeof setInterval> | undefined
+    try {
+      expect('connection' in left.session).toBe(false)
+      expect(() => left.session.media.addTrack({ kind: 'video' })).toThrow('LINK_MEDIA_VIDEO_UNSEALED')
+      const heard: Uint8Array[] = []
+      right.session.media.onTrack(event => {
+        (event.track as { onReceiveRtp: { subscribe(run: (packet: { payload: Uint8Array }) => void): unknown } }).onReceiveRtp.subscribe(({ payload }) => { heard.push(new Uint8Array(payload)) })
+      })
+      left.session.media.addTrack(track.raw)
+      const payload = new Uint8Array(40).map((_, i) => i * 5 + 1)
+      let sequenceNumber = 0
+      timer = setInterval(() => {
+        sequenceNumber += 1
+        // (Version 2, payload type 96, number, time, source)
+        const packet = new Uint8Array(12 + payload.length), view = new DataView(packet.buffer)
+        view.setUint16(0, 0x8060)
+        view.setUint16(2, sequenceNumber)
+        view.setUint32(4, sequenceNumber * 960)
+        view.setUint32(8, 1234)
+        packet.set(payload, 12)
+        try { track.writeRtp(packet) } catch { /* not connected yet */ }
+      }, 20)
+      await vi.waitFor(() => expect(heard.length).toBeGreaterThan(3), { timeout: 20_000 })
+      expect(heard.every(got => Buffer.compare(got, payload) === 0)).toBe(true)
+      const wire = packets.filter(({ direction }) => direction === 'send').map(({ after }) => after!), came = packets.filter(({ direction }) => direction === 'receive')
+      expect(wire.length).toBeGreaterThan(3)
+      expect([...wire, ...came.map(({ before }) => before)].some(bytes => Buffer.from(bytes).includes(Buffer.from(payload.subarray(0, 8))))).toBe(false)
+      // The writer is out of the log: the owner sends nothing more, whatever becomes of the connection
+      await a.ban(writer.id)
+      await vi.waitFor(() => expect(left.session.media.unavailableReason).toBe('closed'), { timeout: 20_000 })
+      await new Promise(resolve => { setTimeout(resolve, 100) })
+      const sent = packets.filter(({ direction, after }) => direction === 'send' && after !== null).length
+      await new Promise(resolve => { setTimeout(resolve, 200) })
+      expect(packets.filter(({ direction, after }) => direction === 'send' && after !== null)).toHaveLength(sent)
+    } finally {
+      clearInterval(timer)
+      track.stop()
       await Promise.all([left.close(), right.close()])
       await Promise.all([a.close(), b.close()])
     }

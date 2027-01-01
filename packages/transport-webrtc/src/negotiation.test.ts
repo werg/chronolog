@@ -113,4 +113,18 @@ describe('bounded batch ICE gathering', () => {
     await vi.advanceTimersByTimeAsync(WEBRTC_LIMITS.gatheringMs); await rejected
     expect(value.sent).toHaveLength(0); expect(value.peer.closed).toBe(true); expect(value.closed()).toBe(true); expect(vi.getTimerCount()).toBe(0)
   })
+  it('early-settles batch ICE gathering shortly after a usable candidate arrives instead of waiting the full budget', async () => {
+    vi.useFakeTimers(); const value = gathering()
+    // Simulate a real browser/native peer whose localDescription starts without candidates until icecandidate fires.
+    value.peer.createOffer = async () => ({ type: 'offer', sdp: 'v=0\r\n' })
+    const opening = negotiateWebRtc({ ...value.options, onDataChannels() {} })
+    await vi.advanceTimersByTimeAsync(5)
+    value.peer.localDescription = { type: 'offer', sdp: `v=0\r\n${host}\r\n` }
+    value.peer.dispatchEvent(Object.assign(new Event('icecandidate'), { candidate: { candidate: host.slice(2) } }))
+    await vi.advanceTimersByTimeAsync(200)
+    const session = await opening
+    expect(value.sent).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+    await session.close()
+  })
 })

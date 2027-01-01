@@ -19,11 +19,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
@@ -59,7 +59,7 @@ jobs:
       - name: Qualify authored sessions over real browser and native WebRTC
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm test:session-webrtc
-      - name: Qualify portable SharedWorker and DedicatedWorker RTC endpoints
+      - name: Qualify portable SharedWorker and DedicatedWorker RTC endpoints, and sealed audio and video
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm exec tsx tools/test-worker-webrtc-endpoint.ts
       - name: Qualify Chromium record stores, pinned ownership and browser restart
@@ -78,7 +78,7 @@ jobs:
         env:
           CHRONOLOG_BROWSERS: chromium
         run: pnpm test:approval-window --package artifacts/session-relay/package
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: package-browser-${{ github.run_id }}-${{ github.run_attempt }}

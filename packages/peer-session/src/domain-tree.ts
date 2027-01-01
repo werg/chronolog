@@ -254,48 +254,16 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
   if (after.exports.size === 0) {
     if (before.exports.size > 0 || beforeHasExport) out.push({ path: ['export'], gone: true })
   } else {
-    const changedTopics = beforeHasExport && before.exports.size === 0
-      ? [...after.exports.keys()]
-      : [...after.exports.changedSince(before.exports)]
-    if (before.exports.size === 0 && !beforeHasExport) {
-      const full: Record<string, Record<string, unknown>> = {}
-      for (const [topic, topicExports] of after.exports) {
-        const obj: Record<string, unknown> = {}
-        for (const [name, data] of topicExports) {
-          if (data.layout === 'value') {
-            obj[name] = data.value
-          } else if (data.kind === 'list') {
-            obj[name] = []
-            data.records.forEach((rec, i) => { records.push({ path: ['export', topic, name, i], record: rec }) })
-          } else {
-            obj[name] = {}
-            for (const [k, rec] of data.records) records.push({ path: ['export', topic, name, k], record: rec })
-          }
-        }
-        full[topic] = obj
-      }
-      out.push({ path: ['export'], value: full })
-    } else {
-      for (const topic of changedTopics) {
-        const topicExports = after.exports.get(topic)
-        if (topicExports === undefined || topicExports.size === 0) {
-          out.push({ path: ['export', topic], gone: true })
-          continue
-        }
-        const obj: Record<string, unknown> = {}
-        for (const [name, data] of topicExports) {
-          if (data.layout === 'value') {
-            obj[name] = data.value
-          } else if (data.kind === 'list') {
-            obj[name] = []
-            data.records.forEach((rec, i) => { records.push({ path: ['export', topic, name, i], record: rec }) })
-          } else {
-            obj[name] = {}
-            for (const [k, rec] of data.records) records.push({ path: ['export', topic, name, k], record: rec })
-          }
-        }
-        out.push({ path: ['export', topic], value: obj })
-      }
+    // The records of an export are written into the empty list or map that stands for it
+    const exported = (topic: string): Record<string, unknown> => Object.fromEntries([...after.exports.get(topic) ?? []].map(([name, data]) => {
+      if (data.layout === 'value') return [name, data.value]
+      for (const [at, record] of data.records.entries()) records.push({ path: ['export', topic, name, at], record })
+      return [name, data.kind === 'list' ? [] : {}]
+    }))
+    // Of a state that was opened nobody knows what it exports (`beforeHasExport`), so all of it is written anew: also what is there no more has to go
+    if (before.exports.size === 0) out.push({ path: ['export'], value: Object.fromEntries([...after.exports.keys()].map(topic => [topic, exported(topic)])) })
+    else for (const topic of after.exports.changedSince(before.exports)) {
+      out.push((after.exports.get(topic)?.size ?? 0) === 0 ? { path: ['export', topic], gone: true } : { path: ['export', topic], value: exported(topic) })
     }
   }
   // Cross-domain / cross-log outbox (`out/<receiver>/<id>`): absent when empty so existing logs keep identical roots.

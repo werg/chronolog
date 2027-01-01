@@ -1,9 +1,10 @@
 import { stateRootOf } from './domain-tree.js'
-import { SessionError } from './operation-error.js'
+import { SessionError, unknownTopic } from './operation-error.js'
 import { exactNames, needsBindingSync, syncBinding } from './binding-sync.js'
 import { domainLabel, settingsOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
+import { isCircle } from '@chronolog/protocol/primitives'
 import { assertKnownOptions, bytesToHex, optionKeys, ROOT_TOPIC, setOwn, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import {
   reconstructCleanForkDb,
@@ -45,11 +46,13 @@ import type {
   DomainCandidate,
   StateSnapshot,
   LogSessionOptions,
+  ForkGroupKey,
   SessionForkOptions,
   SessionForkResult,
   SettledCommandRecord,
 } from './log-session-types.js'
 import { type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
+import { createPseudonym, generateEpochKey } from './log-session-identity.js'
 import { createLog } from './log-session-authority-commands.js'
 import { haveKeys, openOwn, refusePrivate } from './log-session-authoring.js'
 import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
@@ -124,7 +127,6 @@ export interface LogSessionBranchesAccess {
   /** Loads what the folds of these need (`LogSession.#readyFor`). */
   readyFor(entries: readonly LogEntry[]): Promise<void>
   readonly groupKeys: Map<string, Map<string, Uint8Array>>
-  readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly host: LogSession['host']
   noteHostHolds(hashes: readonly string[]): void
   familyRootIfCopy(): Promise<{ readonly familyRootLogId?: string }>
@@ -201,7 +203,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
   // Topics the caller runs under another program in this candidate only (their state as it is)
   const overrides = Object.entries(options.programs ?? {})
   for (const [topic, p] of overrides) {
-    if (session.domainOf(topic) !== domain || !session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+    if (session.domainOf(topic) !== domain || !session.hasTopic(topic)) throw unknownTopic(topic)
     if (session.modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
     // Under the interpreter that the topic has, or that it would get now
     const registers = session.authorityView?.latest().registers, bound = registers?.bindingOf(topic)
@@ -730,7 +732,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   const domainName = session.domainOf(options.topic ?? ROOT_TOPIC)
   await session.holdEarlier(domainName)
 
-  // From this device's current view (`full-history` O(1) inherited-epoch OR
+  // From this device's current view (`full-history`, all of its state, OR
   // `clean-fork` disclosure-scoped reconstruction). Its base is named (`ForkBase`): the final prefix
   // and the tail this fold holds beyond it, so every participant replays the same base. Never the
   // final cut alone, which trails what the creator sees by the settlement window (or forever).
@@ -760,28 +762,26 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
     sharedStateRoot = cleanForkResult.cleanDbRoot
   }
 
-  // Inherit parent epoch keys for O(1) full-history private forks (never for clean forks!)
+  const isLog = session.host !== null && session.host !== undefined && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')
+  // The parent's keys as this device holds them: with them it still reads what the parent sealed. They stay here (never with a clean fork)
   const inheritedGroupKeys = new Map<string, Map<string, Uint8Array>>()
-  if (forkMode === 'full-history') {
-    for (const [g, byEpoch] of session.groupKeys.entries()) {
-      inheritedGroupKeys.set(g, new Map([...byEpoch].map(([epoch, key]) => [epoch, Uint8Array.from(key)])))
-    }
-  }
-  // A full-history fork continues each inherited group at its parent's latest epoch, keeping the
-  // parent's pseudonym list so members can still write hidden with the seeds they hold
-  const inheritedGroupSpecs: GroupEpochSpec[] = []
-  const inheritedPseudonymSeeds = new Map<string, Uint8Array>()
-  for (const group of inheritedGroupKeys.keys()) {
-    const g = session.authorityView?.latest().registers.groups.get(group), held = session.getGroupKey(group)
-    if (g === undefined || held === null) throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}`)
-    const { epoch } = held, number = g.epochs.get(epoch)!
-    inheritedGroupSpecs.push({ ...groupEpoch(group, held.key), pseudonyms: [...g.pseudonyms.get(epoch) ?? []].sort(), ...(number > 1 ? { number } : {}) })
-    const seed = session.pseudonymSeeds.get(`${group}@${epoch}`)
-    if (seed !== undefined) inheritedPseudonymSeeds.set(`${group}@${epoch}`, Uint8Array.from(seed))
+  // A full-history fork that is a log goes on with each group under a key of its own. Under the parent's, whoever is let into the
+  // fork alone could open what the parent seals, before the fork and after it. A circle stays with the people of its log.
+  const groupSpecs: GroupEpochSpec[] = [], groupKeys = new Map<string, ForkGroupKey>()
+  if (forkMode === 'full-history') for (const [group, byEpoch] of session.groupKeys) {
+    inheritedGroupKeys.set(group, new Map([...byEpoch].map(([epoch, key]) => [epoch, Uint8Array.from(key)])))
+    if (!isLog || isCircle(group)) continue
+    const g = session.authorityView?.latest().registers.groups.get(group)
+    if (g === undefined) throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}`)
+    // Who may hide their name there gets a new one too, so nobody knows them by the old. The others get theirs with the group's next epoch
+    const key = generateEpochKey(), pseudonym = (g.pseudonyms.get(g.currentEpoch)?.size ?? 0) > 0 ? createPseudonym() : null
+    groupKeys.set(group, { key, ...(pseudonym === null ? {} : { pseudonymSeed: pseudonym.seed }) })
+    // States name a key by its number: the parent's numbers stay the parent's
+    groupSpecs.push({ ...groupEpoch(group, key, pseudonym === null ? [] : [pseudonym.publicKey]), number: g.epochs.get(g.currentEpoch)! + 1 })
   }
 
   let childGenesis: DomainLogGenesis | undefined
-  if (session.host && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')) {
+  if (isLog) {
     const parent = session.genesis
     // The child's creator is this device under the account the parent log knows it as, if any
     const account = session.authorityView?.latest().registers.accountOf(session.identity.id)
@@ -796,10 +796,10 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
         ...(await session.familyRootIfCopy()),
         parentThroughMs,
         forkMode,
-        ...(forkMode === 'full-history' ? { inheritedGroups: [...inheritedGroupKeys.keys()] } : {}),
+        ...(forkMode === 'full-history' ? { inheritedGroups: groupSpecs.map(({ group }) => group) } : {}),
         base,
       },
-      ...(inheritedGroupSpecs.length > 0 ? { initialGroups: inheritedGroupSpecs } : {}),
+      ...(groupSpecs.length > 0 ? { initialGroups: groupSpecs } : {}),
     })
   }
 
@@ -815,7 +815,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
     descriptor,
     engine: baseEngine,
     ...(childGenesis !== undefined ? { childLogId: childGenesis.logId, childGenesis } : {}),
-    ...(forkMode === 'full-history' ? { inheritedGroupKeys, inheritedPseudonymSeeds } : {}),
+    ...(forkMode === 'full-history' ? { inheritedGroupKeys, groupKeys } : {}),
     ...(cleanForkResult !== undefined ? { cleanForkResult } : {}),
   }
 }

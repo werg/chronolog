@@ -99,6 +99,14 @@ describe('what a log lets change only with an approval', () => {
     expect(await p.log.say(p.admin, release(2))).toBe('ok')
   })
 
+  it('is also the program of the template that a guarded topic is made from', async () => {
+    const p = await owned(['topic:account/7'])
+    expect(await p.log.say(p.owner, { relation: 'bind', topics: ['account/*'], ...program('one') })).toBe('ok')
+    expect(await p.log.say(p.owner, p.rule)).toBe('ok')
+    await onlyApproved(p, { relation: 'rebind', topics: ['account/*'], ...program('two'), from: { programHash: p.log.regs.bindingOf('account/*')!.programHash, revision: 0 } })
+    await onlyApproved(p, { relation: 'withdraw', domain: '/', factIds: [id(5)] })
+  })
+
   it('is a branch\'s release and who gets which branch, and no other branch', async () => {
     const p = await owned(['branch:main'])
     expect(await p.log.say(p.owner, p.rule)).toBe('ok')

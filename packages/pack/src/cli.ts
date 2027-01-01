@@ -1056,10 +1056,14 @@ async function cmdRelease(
     }
     const bytes = await readFile(resolve(cwd, parsed.values.bundle))
     const lastSeenSeq = parsed.values['last-seq'] !== undefined ? Number(parsed.values['last-seq']) : undefined
+    if (lastSeenSeq !== undefined && !Number.isSafeInteger(lastSeenSeq)) {
+      err('--last-seq takes a whole number\n')
+      return 1
+    }
     const checked = await verifyUpdatePushBundle(bytes, {
       channelLogId: parsed.values['channel-log-id'],
       ...(parsed.values.stream !== undefined ? { allowedStreams: [parsed.values.stream] } : {}),
-      ...(lastSeenSeq !== undefined && Number.isSafeInteger(lastSeenSeq) ? { lastSeenSeq } : {}),
+      ...(lastSeenSeq !== undefined ? { lastSeenSeq } : {}),
       allowExpired: parsed.values['allow-expired'],
     })
     if (checked.ok) {
@@ -1132,10 +1136,15 @@ async function cmdRelease(
       if (typeof inst['shellPlatform'] === 'string') shellPlatform = inst['shellPlatform']
       if (typeof inst['installedShellVersion'] === 'string') installedShellVersion = inst['installedShellVersion']
     }
+    const streams = new Set(verifiedUpdates.map(v => v.stream))
+    if (streams.size > 1) {
+      err(`The bundles are of several streams (${[...streams].join(', ')}): a plan is for one, so name it with --stream\n`)
+      return 1
+    }
     const plan = buildAgenticUpgradePlan({
       verifiedUpdates,
       channelLogId: parsed.values['channel-log-id'],
-      ...(parsed.values.stream !== undefined ? { stream: parsed.values.stream } : {}),
+      stream: verifiedUpdates[0]!.stream,
       ...(installedVersions !== undefined ? { installedVersions } : {}),
       ...(installedHashes !== undefined ? { installedHashes } : {}),
       ...(activeSeqs !== undefined ? { activeSeqs } : {}),

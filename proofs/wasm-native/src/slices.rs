@@ -35,6 +35,8 @@ const PAGE: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
     pub salt: Digest,
+    /// SHA-256 of the input that the job began with. No part of the state, but of what the job is ([`Asked::began`]).
+    pub began: Digest,
     /// Pages of 64 KiB, and those of 4 KiB that aren't zero.
     pub memory_pages: u32,
     pub memory: BTreeMap<u32, Vec<u8>>,
@@ -173,6 +175,7 @@ fn asked(of: &[u8], slice: &Slice, arrived: &[u8], looked: &BTreeSet<u32>) -> Re
     };
     out.extend(1u64.to_le_bytes());
     sized(&mut out, arrived);
+    out.extend(was.began);
     out.extend(was.salt);
     for word in [was.slices, was.fuel] {
         out.extend(word.to_le_bytes());
@@ -303,7 +306,8 @@ fn run_looking_with_arrived(
         .run_within(&given, max_steps, u64::MAX)
         .map_err(|e| format!("no proof: {e:?}"))?;
     let name: Digest = shown(&run)?[0..32].try_into().map_err(|_| "a slice without a name")?;
-    let kept = left(&run, who, slice, looked)?;
+    let began = slice.from.map_or_else(|| sha256(&[&of.stdin]), |was| was.began);
+    let kept = left(&run, who, slice, began, looked)?;
     let mut came = came(&run);
     came.state = kept.as_ref().map(Kept::name);
     Ok((run, name, came, kept))
@@ -343,7 +347,7 @@ fn came(run: &Run) -> Came {
 }
 
 /// What the system leaves of the state after the slice.
-fn left(run: &Run, who: u64, slice: &Slice, looked: &BTreeSet<u32>) -> Result<Option<Kept>, Error> {
+fn left(run: &Run, who: u64, slice: &Slice, began: Digest, looked: &BTreeSet<u32>) -> Result<Option<Kept>, Error> {
     let word = |i: usize| at_the_border(run, at_border::LEFT + i as u32);
     let [frames, n, globals, m, _unread, out, err, fuel, host_at, host_n, restore_at, restore_n] = std::array::from_fn(word);
     if n == 0 {
@@ -369,6 +373,7 @@ fn left(run: &Run, who: u64, slice: &Slice, looked: &BTreeSet<u32>) -> Result<Op
     let unread = host.unread.clone();
     Ok(Some(Kept {
         salt: slice.salt,
+        began,
         memory_pages: pages,
         memory,
         frames: own(frames, n),
@@ -435,6 +440,7 @@ fn told(module: &[u8], of: &Invocation, from: Digest, quantum: u64, at: &At, arr
         quantum,
         at: at.clone(),
         arrived,
+        began: sha256(&[&of.stdin]),
     };
     Ok((state_slice(&of.job_header_by(&by)?, &id, &asked, came), asked))
 }

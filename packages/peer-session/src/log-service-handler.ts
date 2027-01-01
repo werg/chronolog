@@ -62,9 +62,10 @@ function acceptsGzip(request: Request): boolean {
   return encoding !== null && /\bgzip\b/iu.test(encoding)
 }
 
-function reply(status: number, body: unknown, cache = 'no-store', compress = false): Response {
+/** `compress`: whether the caller takes gzip, where the answer goes by that. None: it is sent as it is to everybody. */
+function reply(status: number, body: unknown, cache = 'no-store', compress?: boolean): Response {
   const encoded = encodeLogValue(body)
-  if (compress && encoded.byteLength >= 1024 && typeof CompressionStream === 'function') {
+  if (compress === true && encoded.byteLength >= 1024 && typeof CompressionStream === 'function') {
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(encoded)
@@ -82,7 +83,7 @@ function reply(status: number, body: unknown, cache = 'no-store', compress = fal
       encodeBody: 'manual',
     } as ResponseInit)
   }
-  return new Response(encoded as BodyInit, { status, headers: { 'content-type': LOG_WIRE_TYPE, 'cache-control': cache } })
+  return new Response(encoded as BodyInit, { status, headers: { 'content-type': LOG_WIRE_TYPE, ...(compress === undefined ? {} : { 'vary': 'Accept-Encoding' }), 'cache-control': cache } })
 }
 
 /** `createLogServiceHandler(host, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
@@ -190,7 +191,8 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
       ? IMMUTABLE_CACHE : 'no-store'
-    return reply(200, { result }, cache, acceptsGzip(request))
+    // Who takes nodes compressed gets them so: once more would only take time
+    return reply(200, { result }, cache, args.length === 3 && args[2].encodings?.includes('deflate-raw') === true ? undefined : acceptsGzip(request))
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }

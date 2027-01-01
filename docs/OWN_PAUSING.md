@@ -121,7 +121,7 @@ goes on, the loop is entered again with its charge taken back and the mark set b
 where that may have changed: at the entry, after a call, and after a page that was missing. A NaN is made canonical on the way to the frame, for the locals of that stop only,
 and no longer in the loop. With both, OpenBLAS's `dgemm` takes 6.4 ms, against 5.8 ms as it is and 40 ms before (n2-standard-16, Node 24).
 
-**A loop whose rounds are known on entry pays for them at once** (`wasm-counted-loops.ts`). That is one straight piece of code, ending with its only
+**A loop whose rounds are known on entry pays for them at once** (`counted_loop` in `proofs/system/core/src/pausing.rs`). That is one straight piece of code, ending with its only
 `br_if`, which compares a local that each round adds a power of two to with a value the loop does not change. If the fuel for all
 rounds leaves the program above the mark, it is taken before the loop, which then runs as the source has it. Otherwise the ordinary loop runs. A loop has no such copy
 where a page may be missing in it, in the form that begins at a frame, or in the exact form. The fuel a program uses is the same.

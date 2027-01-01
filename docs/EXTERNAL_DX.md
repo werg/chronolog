@@ -21,7 +21,7 @@ npm start
 ```
 
 What `chronolog init` generates:
-- `tsconfig.json` pre-wired with `"types": ["@chronolog/pack/reducer-env"]` so TypeScript recognizes `chronolog:sqlite`, `chronolog:crypto`, `chronolog:cas`, `chronolog:wasm`, and every pinned `chronolog/*` standard module.
+- `tsconfig.json` pre-wired with `"types": ["@chronolog/pack/reducer-env"]` so TypeScript recognizes `chronolog:sqlite`, `chronolog:crypto`, `chronolog:cas`, and every pinned `chronolog/*` standard module.
 - `chronolog.config.json` declaring reducer entries, lockfile (`chronolog.lock.json`), and the generated bundle path (`src/generated/reducers.bundle.mjs`).
 - `src/reducers/main.ts` — a typed deterministic reducer.
 - `test/app.test.mjs` checks offline submission and retry with the same operation ID. The separate multi-peer harness is shown below.

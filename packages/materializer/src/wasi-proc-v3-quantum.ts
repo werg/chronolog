@@ -55,7 +55,7 @@ import {
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, driveTreeFile, DRIVE_INLINE_WRITE_FILES, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, countCommittedVfsBelow, getCommittedVfsChildren, getCommittedVfsEntry,
   inPackages, isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, SYSTEM_DIRS, type DriveCommand, type DriveMove,
-  isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot, type DriveTreeFile, type VfsEntry,
+  isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, timeCommands, treeTimed, vfsEntryDigest, wasiContextDigest, wasiDriveRoot, type DriveTreeFile, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredContent } from './paged-file.js'
 import { answering, eachCall, type GuestCallError, GuestMemory, guestObject, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
@@ -1861,6 +1861,8 @@ interface QuantumVfsReads {
   trees?: Record<string, string>
   readonly log: QuantumLogRead[]
   users?: Record<string, string>
+  /** `WasiProcV3Reads.context` */
+  context?: string
   pure: boolean
 }
 
@@ -7108,6 +7110,7 @@ async function runStep(
     const canParkNoted = options.memory !== 'eager' && proc.resident && (proc.lazy || proc.savedImage === undefined) && proc.result?.status === 'suspended' && proc.result.parkWarmInstance !== undefined && proc.bytes <= warmContinuationLimit()
     if (noteHash !== undefined && (options.expect === undefined || (options.skipSave === true && canParkNoted))) {
       checkpointRoot = casRef(noteHash)
+      reads.context = wasiContextDigest(options.context)
       if (content !== undefined) for (const blob of content.blobs) await putStagedContent(asMade(cas), blob, partition)
       const touched = proc.touchedNow(), savedImg = proc.savedImage, absent = proc.result!.absent, backingBytes = proc.backingImage?.memoryBytes
       assertStorable(snapshot!.state)
@@ -7168,6 +7171,7 @@ async function runStep(
     // Making steps again, the step is saved where its instances would not all be kept: making the next one would not find them
     if (noteHash !== undefined && (options.expect === undefined || (options.skipSave === true && (twice ? 2 : 1) * sinceBytes <= warmContinuationLimit() && [...live.values()].every(keepable)))) {
       checkpointRoot = casRef(noteHash)
+      reads.context = wasiContextDigest(options.context)
       for (const blob of content!.blobs) await putStagedContent(asMade(cas), blob, partition)
       assertStorable(snapshot.state)
       const key = `${partition}:${checkpointRoot}`, after = new Map(unsaved), parks: (() => void)[] = []

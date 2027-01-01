@@ -31,7 +31,7 @@ import { HostFaultError, MissingContentNodesError, MissingDependencyError, Pendi
 import type { FetchMissing } from './derivation-job.js'
 import {
   committedPathOf, listingDigest, vfsRegionDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault,
-  inPackages, missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, SYSTEM_DIRS, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot,
+  inPackages, missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, SYSTEM_DIRS, timeCommands, treeTimed, vfsEntryDigest, wasiContextDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
@@ -158,6 +158,12 @@ export interface WasiProcV3Reads {
   readonly users?: Readonly<Record<string, string>>
   /** Whether a drive was there, where the run went by that alone: it moved a directory in `/mnt`, or a step of it could have. Paths don't show it: none there may be on an empty drive too. */
   readonly mountedDrive?: boolean
+  /**
+   * Digest of the whole context (`wasiContextDigest`), where the output names it: the checkpoint of a noted step keeps what the
+   * step was given (`ReplayStep.rest`), so in another context the same step gives another checkpoint, also where it read the same.
+   * Null: it doesn't. Each step of a process says one or the other as it is stored, and a claim of one that doesn't counts for nothing.
+   */
+  readonly context?: string | null
   readonly pure: boolean
 }
 
@@ -468,8 +474,11 @@ function estimateMemoBytes(result: WasiProcV3RunResult, roots: readonly string[]
 export function lookupPureWasiProcV3Memo(drvHash: string): WasiProcV3RunResult | undefined {
   const result = pureMemo(drvHash)?.result
   // Only what holds wherever it is asked: whoever has more to check asks by running it
-  return result?.reads.pure === true ? result : undefined
+  return result !== undefined && holdsAnywhere(result.reads) ? result : undefined
 }
+
+/** Whether a run that read this gives the same in any context. */
+const holdsAnywhere = ({ pure, context }: WasiProcV3Reads): boolean => pure && (context ?? null) === null
 
 function pureMemo(drvHash: string): PureMemo | undefined {
   const hit = pureMemoCache.get(drvHash)
@@ -513,6 +522,13 @@ export function clearCompiledWasiProcV3Modules(): void {
 }
 
 /**
+ * Whether a run read nothing but its drive's root, if that: every run in a directory of a drive goes
+ * there, and drives are alike in it. Such a result is kept, and given where its reads hold.
+ */
+const readsNoMoreThanRoot = ({ entries, dirs, trees, log, users }: WasiProcV3Reads): boolean =>
+  Object.keys(entries).every(path => path === '/') && Object.keys(dirs).length === 0 && trees === undefined && log.length === 0 && users === undefined
+
+/**
  * Whether `cas` has the content a remembered answer names, once what it lacks is copied from the store
  * of the run: a log's store is its own, and may also have dropped a node since. Without the copy the
  * next step would look for content nobody can send it, since only that run made it. So every node the
@@ -520,13 +536,6 @@ export function clearCompiledWasiProcV3Modules(): void {
  * name (a page it never touched): the log has it or can fetch it, and it is copied only below a
  * node that is.
  */
-/**
- * Whether a run read nothing but its drive's root, if that: every run in a directory of a drive goes
- * there, and drives are alike in it. Such a result is kept, and given where its reads hold.
- */
-const readsNoMoreThanRoot = ({ entries, dirs, trees, log, users }: WasiProcV3Reads): boolean =>
-  Object.keys(entries).every(path => path === '/') && Object.keys(dirs).length === 0 && trees === undefined && log.length === 0 && users === undefined
-
 async function holdMemoContent(cas: ContentAddressedStore, memo: PureMemo): Promise<boolean> {
   const from = memo.from.deref(), store = cas.readCacheIdentity
   const known = memo.holders.has(store)
@@ -1518,7 +1527,8 @@ export class DemandVfs {
       const sub = path.slice('/tmp'.length)
       const ino = node.ino >= TMP_FIRST_INO && !assigned.has(node.ino) ? node.ino : nextIno++
       assigned.add(ino)
-      const mtimeNs = node.mtimeNs ?? BigInt(Math.max(0, Math.floor(node.updatedAtMs))) * 1_000_000n
+      // A program may set a time before 1970, which a snapshot has no place for
+      const changedNs = node.mtimeNs ?? BigInt(Math.floor(node.updatedAtMs)) * 1_000_000n, mtimeNs = changedNs < 0n ? 0n : changedNs
       if (node.kind === 'dir') {
         tmp.dirs.set(sub, { ino, mode: node.mode, mtimeNs })
       } else if (node.kind === 'file') {
@@ -2146,6 +2156,7 @@ export async function validateWasiProcV3Reads(
   } else if (!isRecord(r.entries) || !isRecord(r.dirs) || (r.trees !== undefined && !isRecord(r.trees))) return false
 
   if (r.mountedDrive !== undefined && r.mountedDrive !== (wasiDriveRoot(context) !== null)) return false
+  if ((r.context ?? null) !== null && r.context !== wasiContextDigest(context)) return false
 
   if (r.users !== undefined) {
     if (!isRecord(r.users)) return false
@@ -4508,7 +4519,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     : undefined
   if (memoKey !== undefined) {
     const memo = pureMemo(memoKey)
-    if (memo !== undefined && (memo.result.reads.pure || await validateWasiProcV3Reads(cas, readPart, context, memo.result.reads as unknown as JsonValue)) && await holdMemoContent(cas, memo)) { perfCount('wasi-proc-v3.memo-hit'); return memo.result }
+    if (memo !== undefined && (holdsAnywhere(memo.result.reads) || await validateWasiProcV3Reads(cas, readPart, context, memo.result.reads as unknown as JsonValue)) && await holdMemoContent(cas, memo)) { perfCount('wasi-proc-v3.memo-hit'); return memo.result }
   }
 
   if (!isRecord(inputs)) {

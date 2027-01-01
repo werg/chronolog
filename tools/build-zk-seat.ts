@@ -18,6 +18,7 @@ const wasmOut = join(root, 'packages/zk-seat/assets/zk-seat.wasm')
 const manifestPath = join(root, 'packages/zk-seat/assets/zk-seat.manifest.json')
 const TARGET = 'wasm32-wasip1'
 const FLAGS = '-C target-feature=+simd128'
+/** All that the module offers: nothing for trials or measuring (the feature `trial`) ships. */
 const EXPORTS = ['memory', 'shown_room', 'shown_at', 'shown_prove', 'shown_check'] as const
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
 
@@ -76,10 +77,8 @@ if (process.argv.includes('--check')) {
   const builtPath = join(targets, `${TARGET}/release/chronolog_zk_seat.wasm`)
   const bytes = await readFile(builtPath)
   const module = new globalThis.WebAssembly.Module(bytes)
-  const exported = new Set(globalThis.WebAssembly.Module.exports(module).map(e => e.name))
-  for (const name of EXPORTS) {
-    if (!exported.has(name)) throw new Error(`ZK_SEAT_WASM_EXPORT_MISSING: zk-seat.wasm has no ${name}`)
-  }
+  const exported = globalThis.WebAssembly.Module.exports(module).map(e => e.name)
+  if (exported.toSorted().join() !== EXPORTS.toSorted().join()) throw new Error(`ZK_SEAT_WASM_EXPORTS: zk-seat.wasm has ${exported.join(', ')} and not ${EXPORTS.join(', ')}`)
   await mkdir(dirname(wasmOut), { recursive: true })
   await writeFile(wasmOut, bytes)
   const src = await sourceDigest()

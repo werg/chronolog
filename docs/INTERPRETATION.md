@@ -11,10 +11,10 @@ From a checkout:
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm tsx examples/interpretation.mjs
+pnpm tsx examples/interpretation.ts
 ```
 
-The [complete executable example](../examples/interpretation.mjs) binds a `defineReducer` program
+The [complete executable example](../examples/interpretation.ts) binds a `defineReducer` program
 on a page log and reads a total and the commands that produced it from the same immutable view.
 Its `add` command and `total` query schemas execute inside the pinned program and in the SDK.
 There is no host-side command handler or query projection with independent application meaning.

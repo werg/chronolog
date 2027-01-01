@@ -31,7 +31,7 @@ use core::ops::Range;
 use sha2::Digest;
 
 pub const HOST_CALL_FUEL: u64 = 1;
-/// What `chronolog_proc.zk_verify` costs beside its bytes (`ZK_VERIFY_FUEL` of `wasi-process-verifier.ts`).
+/// What `chronolog_proc.zk_verify` costs beside its bytes (`ZK_VERIFY_FUEL` of `process-proof-verifier.ts`).
 const ZK_VERIFY_FUEL: u64 = 20_000_000;
 pub const HOST_BYTES_PER_FUEL: u64 = 32 * 1024;
 pub const MAX_STDIO_BYTES: u64 = 4 * 1024 * 1024;
@@ -322,6 +322,8 @@ pub(crate) struct Sink {
 const AT_FDCWD: i32 = -100;
 /// The descriptor is closed for a program that takes the place of the one that has it, or that is started.
 const CLOEXEC: i32 = 0x80000;
+/// `dup2`: only onto a number that no descriptor has.
+const ONLY_FREE: i32 = 2;
 /// The umask that every run begins with.
 const FIRST_UMASK: i32 = 0o022;
 /// `WASM_ENGINE_LIMITS.module_size`: no longer file starts anything.
@@ -1686,7 +1688,8 @@ pub fn compute_tmp_root(
                 let hash = blob_dag_hash(&bytes);
                 let len = bytes.len() as i64;
                 let mode_json = if node.unset {
-                    if node.program {
+                    // As `isProgram` there: from what the file holds, however it came here
+                    if vfs::holds_program(&node.bytes).map_err(|_| "tmp_file_read")? {
                         Json::Str(String::from("program"))
                     } else {
                         Json::Null
@@ -1736,21 +1739,26 @@ pub fn compute_tmp_root(
 }
 
 /// One `/tmp` node supplied by the prover to restore `Vfs::tmp_nodes`, verified against `tmp_root` (`chronolog-proc-tmp/v4`).
+/// It has the fields of a manifest's row and no others: what the root doesn't bind, the prover would be free to choose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TmpNodeSnapshot {
     pub path: String,
-    pub kind: u8,
     pub ino: i64,
-    pub mode: i64,
     pub mtime_ns: u64,
-    pub unset: bool,
-    pub program: bool,
-    pub bytes: Vec<u8>,
-    pub target: Option<String>,
+    pub node: TmpNodeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TmpNodeKind {
+    /// `mode` is none where nobody gave the file one (the manifest's `null` and `"program"`).
+    File { bytes: Vec<u8>, mode: Option<i64> },
+    Dir { mode: i64 },
+    Symlink { target: String },
 }
 
 /// Content blobs and `/tmp` nodes brought by the prover to restore a `HostProcessState`.
 /// Every content blob is verified against its `ContentRef.hash`, and `tmp_nodes` + `tmp_next_ino` against `tmp_root` (`chronolog-proc-tmp/v4`).
+/// An empty `/tmp` has no root, so nothing binds `tmp_next_ino` there: it has to be `TMP_FIRST_INO`, where the runtime begins again too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostRestoreData {
     pub blobs: BTreeMap<[u8; 32], Vec<u8>>,
@@ -1782,19 +1790,30 @@ impl HostRestoreData {
         for node in &self.tmp_nodes {
             out.extend_from_slice(&(node.path.len() as u32).to_le_bytes());
             out.extend_from_slice(node.path.as_bytes());
-            out.push(node.kind);
             out.extend_from_slice(&node.ino.to_le_bytes());
-            out.extend_from_slice(&node.mode.to_le_bytes());
             out.extend_from_slice(&node.mtime_ns.to_le_bytes());
-            out.push(u8::from(node.unset) | (u8::from(node.program) << 1));
-            out.extend_from_slice(&(node.bytes.len() as u32).to_le_bytes());
-            out.extend_from_slice(&node.bytes);
-            match &node.target {
-                None => out.push(0),
-                Some(t) => {
+            let mut text = |bytes: &[u8]| {
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+            };
+            match &node.node {
+                TmpNodeKind::File { bytes, mode: None } => {
+                    text(bytes);
+                    out.push(0);
+                }
+                TmpNodeKind::File { bytes, mode: Some(mode) } => {
+                    text(bytes);
                     out.push(1);
-                    out.extend_from_slice(&(t.len() as u32).to_le_bytes());
-                    out.extend_from_slice(t.as_bytes());
+                    out.extend_from_slice(&mode.to_le_bytes());
+                }
+                TmpNodeKind::Dir { mode } => {
+                    text(&[]);
+                    out.push(2);
+                    out.extend_from_slice(&mode.to_le_bytes());
+                }
+                TmpNodeKind::Symlink { target } => {
+                    text(target.as_bytes());
+                    out.push(3);
                 }
             }
         }
@@ -1830,35 +1849,18 @@ impl HostRestoreData {
         for _ in 0..n_tmp {
             let plen = u32_le(&mut bytes)? as usize;
             let path = String::from_utf8(take(&mut bytes, plen)?.to_vec()).map_err(|_| "host_restore_utf8")?;
-            let kind = take(&mut bytes, 1)?[0];
             let ino = i64_le(&mut bytes)?;
-            let mode = i64_le(&mut bytes)?;
             let mtime_ns = u64_le(&mut bytes)?;
-            let flags = take(&mut bytes, 1)?[0];
-            if flags & !3 != 0 {
-                return Err("host_restore_flags");
-            }
-            let blen = u32_le(&mut bytes)? as usize;
-            let data = take(&mut bytes, blen)?.to_vec();
-            let target = match take(&mut bytes, 1)?[0] {
-                0 => None,
-                1 => {
-                    let tlen = u32_le(&mut bytes)? as usize;
-                    Some(String::from_utf8(take(&mut bytes, tlen)?.to_vec()).map_err(|_| "host_restore_utf8")?)
-                }
+            let len = u32_le(&mut bytes)? as usize;
+            let data = take(&mut bytes, len)?.to_vec();
+            let node = match take(&mut bytes, 1)?[0] {
+                0 => TmpNodeKind::File { bytes: data, mode: None },
+                1 => TmpNodeKind::File { bytes: data, mode: Some(i64_le(&mut bytes)?) },
+                2 if data.is_empty() => TmpNodeKind::Dir { mode: i64_le(&mut bytes)? },
+                3 => TmpNodeKind::Symlink { target: String::from_utf8(data).map_err(|_| "host_restore_utf8")? },
                 _ => return Err("host_restore_tag"),
             };
-            tmp_nodes.push(TmpNodeSnapshot {
-                path,
-                kind,
-                ino,
-                mode,
-                mtime_ns,
-                unset: flags & 1 != 0,
-                program: flags & 2 != 0,
-                bytes: data,
-                target,
-            });
+            tmp_nodes.push(TmpNodeSnapshot { path, ino, mtime_ns, node });
         }
         if !bytes.is_empty() {
             return Err("host_restore_trailing");
@@ -1907,28 +1909,25 @@ impl Process {
             if path == "/" {
                 continue;
             }
-            let bytes = if node.kind == NodeKind::File {
-                node.bytes.start(u64::MAX).unwrap_or_default()
-            } else {
-                Vec::new()
+            let shown = match node.kind {
+                NodeKind::File => TmpNodeKind::File {
+                    bytes: node.bytes.start(u64::MAX).unwrap_or_default(),
+                    mode: (!node.unset).then_some(node.mode),
+                },
+                NodeKind::Dir => TmpNodeKind::Dir { mode: node.mode },
+                NodeKind::Symlink => TmpNodeKind::Symlink { target: node.target.clone().unwrap_or_default() },
+                // No state with one has a name (`compute_tmp_root`)
+                NodeKind::Device => continue,
             };
             tmp_nodes.push(TmpNodeSnapshot {
                 path: path.clone(),
-                kind: node.kind as u8,
                 ino: node.ino,
-                mode: node.mode,
                 mtime_ns: node.mtime_ns.unwrap_or_else(|| (i128::from(node.updated_at_ms) * 1_000_000) as u64),
-                unset: node.unset,
-                program: node.program,
-                bytes,
-                target: node.target.clone(),
+                node: shown,
             });
         }
-        HostRestoreData {
-            blobs,
-            tmp_next_ino: sh.vfs.tmp_next_ino.unwrap_or(TMP_FIRST_INO),
-            tmp_nodes,
-        }
+        let tmp_next_ino = if tmp_nodes.is_empty() { TMP_FIRST_INO } else { sh.vfs.tmp_next_ino.unwrap_or(TMP_FIRST_INO) };
+        HostRestoreData { blobs, tmp_next_ino, tmp_nodes }
     }
 
     /// The run is a slice of a long job, which the runtime's other engine runs (`wasi-proc-v3-quantum.ts`): it gives a new
@@ -1983,6 +1982,9 @@ impl Process {
                 phase: None,
             },
         );
+        if data.tmp_nodes.is_empty() && data.tmp_next_ino != TMP_FIRST_INO {
+            return Err("tmp_next_ino_unbound");
+        }
         sh.vfs.tmp_next_ino = Some(data.tmp_next_ino);
         let mut prev_path: Option<&str> = None;
         for node in &data.tmp_nodes {
@@ -1993,26 +1995,27 @@ impl Process {
                 return Err("tmp_nodes_unsorted");
             }
             prev_path = Some(&node.path);
-            let kind = match node.kind {
-                0 => NodeKind::File,
-                1 => NodeKind::Dir,
-                2 => NodeKind::Symlink,
-                _ => return Err("tmp_node_kind"),
+            // What the root doesn't say has the value that the file system gives it itself
+            let (kind, bytes, mode, target) = match &node.node {
+                TmpNodeKind::File { bytes, mode } => (NodeKind::File, bytes.clone(), *mode, None),
+                TmpNodeKind::Dir { mode } => (NodeKind::Dir, Vec::new(), Some(*mode), None),
+                TmpNodeKind::Symlink { target } => (NodeKind::Symlink, Vec::new(), Some(0o777), Some(target.clone())),
             };
             sh.vfs.tmp_nodes.insert(
                 node.path.clone(),
                 OverlayNode {
                     kind,
                     ino: node.ino,
-                    mode: node.mode,
-                    bytes: Content::from(node.bytes.clone()),
+                    mode: mode.unwrap_or(0o644),
+                    bytes: Content::from(bytes),
                     // As of every file that is reopened from a state: what stays of it is paid for again at its first change
                     base: kind == NodeKind::File,
-                    target: node.target.clone(),
+                    target,
                     updated_at_ms: sh.time_ms,
                     mtime_ns: Some(node.mtime_ns),
-                    unset: node.unset,
-                    program: node.program,
+                    unset: mode.is_none(),
+                    // Only of content by reference (`mode_of`)
+                    program: false,
                     phase: None,
                 },
             );
@@ -3598,8 +3601,14 @@ impl Process {
             }
             ("wasi_ext", "dup2") => {
                 sh.charge_host(inst, 0)?;
-                if s(2) & !CLOEXEC != 0 || s(2) != 0 && s(0) == s(1) {
+                let only_free = s(2) & ONLY_FREE != 0;
+                if s(2) & !(CLOEXEC | ONLY_FREE) != 0 || !only_free && s(2) != 0 && s(0) == s(1) {
                     return Ok(ERRNO_INVAL);
+                }
+                let has = |fd: i32| self.table.files.contains_key(&fd) || self.table.handles.contains_key(&fd);
+                // What `from` and `to` are is asked first, by `sh.dup2` otherwise
+                if only_free && has(s(0)) && (0..MAX_FDS).contains(&s(1)) && self.table.free(s(1)) != s(1) {
+                    return Ok(ERRNO_EXIST);
                 }
                 // No `flush` host hook in a run: the replaced description needs no write-back.
                 let rc = sh.dup2(&mut self.table, s(0), s(1));

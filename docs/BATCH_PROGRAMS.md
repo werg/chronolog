@@ -59,6 +59,7 @@ its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole 
 | `offer(path, value)` | A plain row where nobody looks what is there, for one that only one entry can make. If two make it, the greater bytes stay |
 | `signed(by, message, signature)` | [Signatures](#signatures) |
 | `ask(program, message, instructions)`, `verdict(module, message)` | [Asking another module](#asking-another-module) |
+| `zk_verify(proof, place, program, flags)` | What a run put out and how it ended, by a proof of it that the entry declares (its content's hash), or -1. `program` of zeros: any. `flags` 1: also a run that ended with another code than 0. A proof that goes by other proofs holds nowhere |
 | `differ(path, most, after)` | Only for `changes`: the keys under which the two states differ |
 
 - **What isn't at hand is never absent.** If a part of the tree is missing, the call ends at that word. Nothing that it had come to counts, not even a refusal. The runner
@@ -137,7 +138,8 @@ again, for a node that is missing or for a fact that is run ahead.
 **Which program a topic has stands in its own state,** under the empty text, a key that no word of a program takes and no list names: `{ program, config, notice, next? }`. So one witness shows the program with the state, and nowhere is there
 a second table. No row means that nothing began there. Who wants to know what stands below a topic asks the runner of this device, which looks at the rows.
 
-- *A topic begins* by an ask with `begins: { config, notice }`, and only where nothing stands: its row is written if the fact counts. Else the fact is refused (`program:begun`). Without `begins` there has to be a row with this program (`program:other`). A program's genesis `start` may also return `begins: [{ topic, program, config, notice, genesis }]` in its `done` answer; the runner writes each child's row and runs its `start` recursively up to 4 layers, aborting the whole start if any child refuses.
+- *A topic begins* by an ask with `begins: { config, notice }`, and only where nothing stands: its row is written if the fact counts. Else the fact is refused (`program:begun`). Without `begins` there has to be a row with this program (`program:other`). A program's genesis `start` may also return `begins: [{ topic, program, config, notice, laws?, tested?, genesis }]` in its `done` answer; the runner writes each child's row and runs its `start` recursively up to 4 layers, aborting the whole start if any child refuses. Its `laws` and `tested` count from the first ask on, as those of any topic.
+- *A tested law is paid by the topic it is for:* what its module computes goes off the fuel of the ask, as the program's own work does. If that runs out the fact is refused with `WORK_LIMIT`; a module that traps takes all that was left, and is a no (`program:law_failed`).
 - *Another program, another config, a shorter notice and the end* are for the one above to say, in `settle`: `changes: [{ topic, from, program?, config?, notice?, end? }]`. It names the topic in its `uses` as `write`, which gives it the row and nothing of the state.
   Each is announced first, as `next`. The runner takes none whose `from` is earlier than the fact's time and the notice in force (`program:early`). From `from` on it holds without anybody doing anything: whoever asks names the new program. What counts is the
   time of the fact that asks, never a clock. Another announcement takes the place of the one before and begins the time anew; `{ topic, stays: true }` takes it back; `{ topic, notice }` makes the notice longer at once.
@@ -343,6 +345,8 @@ if the content is no program.
 - *Signatures:* one by somebody whom the step's own `bound` doesn't name was none there, and is none here. For all others the `bound` of the asking fact has to name the signer too. If it doesn't, there is no verdict, and never the verdict that the signature is wrong.
 - *Programs below:* `content` in the `judge` message says what the step's entry declared, and whoever asks has to check that against the signed entry. A program that isn't in it was refused there (`program:none`), and so it is here.
   The asking fact has to declare the others too, or there is no verdict. A message without `content` says nothing about it, and there is none either.
+- *Other content:* the same holds for the modules of tested laws and for the proofs that `zk_verify` checks.
+- *Shown laws:* what was shown in the other log when it took the step nobody here knows, so there is no verdict of a step that asks for it (`law_shown`, `laws`, or a tested law with an id).
 - *Work:* `judgeFuel` is for all the programs of the step together.
 
 The suites of a program that asks play the log themselves: `other.verdict(message, host)` is what a log would have the asking one hear, with every signer taken for named.
@@ -418,6 +422,8 @@ All work is counted in instructions of the metered module. The runner's own work
 
 - **A fact** may take what `bound` says from its bytes, in units of 10,000 instructions (`fuel`), and at most `maxGuard`. That covers its message, the program's instructions, the words, and what it lets others take.
   Its outcome says how much it took (`fuel`). With exactly enough it goes through, and with one instruction less it is refused, on a warm device as on a cold one.
+- **Checking a proof** (`zk_verify`) costs 64 instructions for each byte of the declared content, and then what the metered verifier runs: usually some 500,000 units of fuel, and up to some 10 million more for a large
+  program. It gets what the fact has left, and never more than 40 million units: a proof that takes more holds nowhere, and what it took is paid. `bound` has to have room for it.
 - **A fact may use as much memory as `memoryBytes` allows,** each anew.
 - **What a log begins with** has to fit into one message and the module's memory. More comes in by entries.
 

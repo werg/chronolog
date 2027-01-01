@@ -7,11 +7,13 @@
  * - Stateless compilation passes (`passInstance`) and live process schedules (`schedInstance`) run in
  *   SEPARATE `WebAssembly.Instance`s so a trap or OOM while preparing an untrusted Wasm module can never
  *   corrupt or wipe any live `ProcessSchedule`.
- * - If any call traps (`WebAssembly.RuntimeError`), the trapped instance is immediately discarded and
- *   (for schedules) its epoch is incremented so stale handles from the trapped instance can never access
- *   a fresh instance's handle table.
+ * - If any call breaks off (a trap, a full stack), its instance is immediately discarded and
+ *   (for schedules) its epoch is incremented so stale handles from that instance can never access
+ *   a fresh instance's handle table. That is a fault of this device (`shippedFault`): these calls are made in the
+ *   middle of a program's run too, which would be recorded as crashed for it.
  */
-import { compileWasmSync, decodeUtf8, instantiateShipped, unpack, utf8 } from '@chronolog/canonical'
+import { compileWasmSync, decodeUtf8, HostFaultError, instantiateShipped, unpack, utf8 } from '@chronolog/canonical'
+import { shippedFault } from './shipped-exports.js'
 import { WASM_PASSES_WASM } from './wasm-passes-wasm.js'
 
 interface PassExports {
@@ -81,10 +83,10 @@ function withPassInstance<T>(fn: (p: PassExports) => T): T {
     if (passInstance === p && p.memory.buffer.byteLength > PASS_MEMORY_KEPT) releaseRustPasses()
     return made
   } catch (err) {
-    if (err instanceof WebAssembly.RuntimeError) {
-      passInstance = undefined
-    }
-    throw err
+    const fault = shippedFault('wasm-passes', err)
+    if (fault === null) throw err
+    passInstance = undefined
+    throw fault
   }
 }
 
@@ -107,23 +109,27 @@ function getSchedInstance(): { readonly p: PassExports; readonly epoch: number }
 
 function withSchedInstance<T>(epoch: number, fn: (p: PassExports) => T): T {
   if (epoch !== schedEpoch || schedInstance === undefined) {
-    throw new Error('PROCESS_SCHEDULE_TRAPPED')
+    throw new HostFaultError('PROCESS_SCHEDULE_TRAPPED')
   }
-  const p = schedInstance
+  return guardSched(schedInstance, fn)
+}
+
+/** Every call of the schedules' instance: one that breaks off ends all of them. */
+function guardSched<T>(p: PassExports, fn: (p: PassExports) => T): T {
   try {
     return fn(p)
   } catch (err) {
-    if (err instanceof WebAssembly.RuntimeError) {
-      schedInstance = undefined
-      schedEpoch++
-    }
-    throw err
+    const fault = shippedFault('process schedule', err)
+    if (fault === null) throw err
+    schedInstance = undefined
+    schedEpoch++
+    throw fault
   }
 }
 
 function writeInput(p: PassExports, bytes: Uint8Array): void {
   const ptr = p.input(bytes.byteLength) >>> 0
-  if (ptr === 0 && bytes.byteLength > 0) throw new Error('WASM_PASSES_OOM')
+  if (ptr === 0 && bytes.byteLength > 0) throw new HostFaultError('WASM_PASSES_OOM')
   if (bytes.byteLength > 0) new Uint8Array(p.memory.buffer, ptr, bytes.byteLength).set(bytes)
 }
 
@@ -260,7 +266,7 @@ export function rustMeterWasmModule(
       const extraLen = extParts.reduce((s, a) => s + a.byteLength, 0)
       payloadLen = 4 + extraLen + bytes.byteLength
       const ptr = p.input(payloadLen) >>> 0
-      if (ptr === 0) throw new Error('WASM_PASSES_OOM')
+      if (ptr === 0) throw new HostFaultError('WASM_PASSES_OOM')
       const dst = new Uint8Array(p.memory.buffer, ptr, payloadLen)
       new DataView(p.memory.buffer, ptr, 4).setUint32(0, extraLen, true)
       let off = 4
@@ -296,29 +302,12 @@ export interface RustSchedHandle {
 
 export function rustSchedNew(limitMem: number, limitProcs: number): RustSchedHandle {
   const { p, epoch } = getSchedInstance()
-  try {
-    const handle = p.sched_new(BigInt(limitMem), limitProcs >>> 0) >>> 0
-    return { handle, epoch }
-  } catch (err) {
-    if (err instanceof WebAssembly.RuntimeError) {
-      schedInstance = undefined
-      schedEpoch++
-    }
-    throw err
-  }
+  return guardSched(p, () => ({ handle: p.sched_new(BigInt(limitMem), limitProcs >>> 0) >>> 0, epoch }))
 }
 
 export function rustSchedDrop(ref: RustSchedHandle): void {
-  if (schedInstance !== undefined && ref.epoch === schedEpoch) {
-    try {
-      schedInstance.sched_drop(ref.handle >>> 0)
-    } catch (err) {
-      if (err instanceof WebAssembly.RuntimeError) {
-        schedInstance = undefined
-        schedEpoch++
-      }
-    }
-  }
+  if (schedInstance === undefined || ref.epoch !== schedEpoch) return
+  try { guardSched(schedInstance, p => { p.sched_drop(ref.handle >>> 0) }) } catch { /* Nobody has this one any more, and the rest hear of it at their next call */ }
 }
 
 export function rustSchedQuery(ref: RustSchedHandle, op: number, a = 0, b = 0, c = 0): bigint {
@@ -349,18 +338,12 @@ export function rustSchedBuf(ref: RustSchedHandle, op: number, input?: Uint8Arra
 
 export function rustSchedRestore(limitMem: number, limitProcs: number, input: Uint8Array): RustSchedHandle {
   const { p, epoch } = getSchedInstance()
-  try {
+  return guardSched(p, () => {
     writeInput(p, input)
     const rc = p.sched_restore(BigInt(limitMem), limitProcs >>> 0, input.byteLength)
     if (rc < 0) throw new Error(readError(p))
     return { handle: rc >>> 0, epoch }
-  } catch (err) {
-    if (err instanceof WebAssembly.RuntimeError) {
-      schedInstance = undefined
-      schedEpoch++
-    }
-    throw err
-  }
+  })
 }
 
 // --- Pausing pass FFI ---
@@ -588,7 +571,7 @@ export function rustPausingEmitPart(
   return withPassInstance(p => {
     const payloadLen = 4 + outline.byteLength + 4 + heights.length * 4 + 4 + 4 + lengths.length * 4 + 4 + bodies.byteLength
     const ptr = p.input(payloadLen) >>> 0
-    if (ptr === 0) throw new Error('WASM_PASSES_OOM')
+    if (ptr === 0) throw new HostFaultError('WASM_PASSES_OOM')
     const dv = new DataView(p.memory.buffer, ptr, payloadLen)
     const dst = new Uint8Array(p.memory.buffer, ptr, payloadLen)
     let o = 0

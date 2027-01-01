@@ -62,6 +62,7 @@ pub fn record(unnamed: &[u8; 64], shown: &Digest) -> [u8; 64] { block(&hash::nod
 
 /// The rows of `count` people, written into a tree that has them already, as when a big group gets its number (`what` 0: only the half without a name
 /// changes; 1: with 4 slots made anew; 2: with 8). Milliseconds, without the first building of the tree.
+#[cfg(feature = "trial")]
 pub fn bulk(count: u32, what: u32) -> f64 {
     use chronolog_tree::{Edit, Store, What};
     let fact = |n: u8| -> Digest { [n; 32] };

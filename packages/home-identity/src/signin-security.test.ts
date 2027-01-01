@@ -127,6 +127,7 @@ describe('Sign in with Home security regressions', () => {
       seatProof: opened.shown,
       deviceKey: aliceDev.homeSigning,
       caps: FULL_FACET_CAPS,
+      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
     })
 
     // 1. Forged link: attacker signs with their own public key while claiming Alice's issuerKeyIdHex
@@ -244,6 +245,7 @@ describe('Sign in with Home security regressions', () => {
       seatProof: opened.shown,
       deviceKey: aliceDev.homeSigning,
       caps: noActForCaps,
+      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
     })
     const link0 = signFacetAgentDelegation({
       issuerKey: aliceDev.homeSigning,
@@ -274,6 +276,7 @@ describe('Sign in with Home security regressions', () => {
       seatProof: opened.shown,
       deviceKey: aliceDev.homeSigning,
       caps: FULL_FACET_CAPS,
+      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
     })
     const agentLinkNoActFor = signFacetAgentDelegation({
       issuerKey: aliceDev.homeSigning,
@@ -648,6 +651,96 @@ describe('Sign in with Home security regressions', () => {
 
     roll.release()
   }, 30_000)
+
+  it('gives an agent nothing that signs the person in, and refuses malformed or nested assertions', async () => {
+    const now = Date.now()
+    const place = 'space:sec-unwrap'
+    const roll = MembershipRoll.create('roll-sec-unwrap')
+    const aliceDev = createDeviceIdentity('Laptop'), agentDev = createDeviceIdentity('Agent'), otherDev = createDeviceIdentity('Other')
+    const alice = HomeIdentity.create({ homeLogId: 'home-alice', accountId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', rollLogId: roll.rollLogId, seat: 0, primaryDevice: aliceDev, atMs: now })
+    roll.admitMember({ accountId: alice.home.accountId, deviceKeyIdHex: aliceDev.homeSigning.keyIdHex, changingDigest: alice.changingDigest, lastingDigest: alice.lastingDigest, paidUntilMs: now + 30 * DAY, atMs: now })
+    const challenge = createSignInChallenge({ place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+    const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const named = { challenge, accountId: alice.home.accountId, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: aliceDev.homeSigning, caps: FULL_FACET_CAPS }
+    const link = (agent: typeof agentDev, caps: FacetCaps = READ_ONLY_FACET_CAPS): SignedFacetAgentDelegation => signFacetAgentDelegation({
+      issuerKey: aliceDev.homeSigning, parentKind: 'human_facet', place, agentPublicKey: agent.homeSigning.publicKey, agentKeyIdHex: agent.homeSigning.keyIdHex,
+      label: 'Agent', depth: 0, caps, issuedAtMs: now, expiresAtMs: now + HOUR,
+    })
+    const check = async (assertion: unknown): Promise<string> => {
+      const said = await verifySignInWithHome(challenge, assertion as Parameters<typeof verifySignInWithHome>[1], { nowMs: now })
+      return said.ok ? said.identity.actorKind : said.reason
+    }
+
+    const parent = signNamedSignIn({ ...named, forAgentKeyIdHex: agentDev.homeSigning.keyIdHex })
+    const signedIn = signAgentFacetSignIn({ challenge, parent, chain: [link(agentDev)], agentKey: agentDev.homeSigning })
+    expect(await check(signedIn)).toBe('agent')
+    // The agent takes the parent out and presents it as the person
+    expect(await check(signedIn.parent)).toBe('invalid_device_signature')
+    // Another agent of hers stands behind nothing that was signed for this one, nor behind her own sign-in
+    expect(await check(signAgentFacetSignIn({ challenge, parent, chain: [link(otherDev)], agentKey: otherDev.homeSigning }))).toBe('parent_invalid_device_signature')
+    expect(await check(signNamedSignIn(named))).toBe('human')
+    expect(await check(signAgentFacetSignIn({ challenge, parent: signNamedSignIn(named), chain: [link(agentDev)], agentKey: agentDev.homeSigning }))).toBe('parent_invalid_device_signature')
+
+    // An agent is no parent, and what isn't an assertion is refused and doesn't throw
+    expect(await check({ ...signedIn, parent: signedIn })).toBe('malformed_assertion')
+    for (const broken of [null, {}, { ...parent, kind: 'other' }, { ...parent, caps: null }, { ...parent, rollPoint: undefined }, { ...signedIn, chain: [null] }]) {
+      expect(await check(broken)).toBe('malformed_assertion')
+    }
+    // NaN is over no limit, so it would be a way around one
+    const limited: FacetCaps = { ...FULL_FACET_CAPS, spendPerDayKu: 5 }
+    expect(verifyFacetAgentDelegationLink({ ...link(agentDev, limited), caps: { ...limited, spendPerDayKu: Number.NaN } }, now)).toBe(false)
+    expect(await check({ ...signedIn, chain: [{ ...signedIn.chain[0]!, caps: { ...limited, spendPerDayKu: Number.NaN } }] })).toBe('malformed_assertion')
+    roll.release()
+  })
+
+  it('takes no minute for another, and lets no credential outlast its grant', async () => {
+    const now = Date.now()
+    const place = 'space:sec-minutes'
+    const roll = MembershipRoll.create('roll-sec-minutes')
+    const dev = createDeviceIdentity('Laptop')
+    const alice = HomeIdentity.create({ homeLogId: 'home-alice', accountId: 'abababab-abab-4bab-8bab-abababababab', rollLogId: roll.rollLogId, seat: 0, primaryDevice: dev, atMs: now })
+    roll.admitMember({ accountId: alice.home.accountId, deviceKeyIdHex: dev.homeSigning.keyIdHex, changingDigest: alice.changingDigest, lastingDigest: alice.lastingDigest, paidUntilMs: now + 30 * DAY, atMs: now })
+    const facet = alice.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', atMs: now })
+    alice.home.grantDeviceFacet({ deviceId: dev.deviceId, facetId: 'anon', role: 'prover', expiresAtMs: now + DAY, atMs: now })
+    // A checker that believes every proof: what is refused here is refused before it
+    const runtime = { statementBytes: 171, proveRaw: () => new Uint8Array(1), checkRaw: () => true, memoryBytes: () => 0 }
+    const credential = await alice.home.mintZkFacetCredential({
+      facetId: 'anon',
+      targetDevice: { deviceId: dev.deviceId, facetKeyPair: deriveFacetDeviceKey(dev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season: 's' }) },
+      place, season: 's', seasonEndMs: now + 20 * DAY, publicSeatsBundle: roll.exportPublicSeatsBundle(), trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      secrets: alice.secrets, validAtMs: now, runtime,
+    })
+    expect(credential.seasonEndMs).toBe(now + DAY)
+
+    const expected = { rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, place, audience: AUDIENCE_CURRENT_MEMBER, maxPseudonymsPerHuman: 1, nowMs: now, runtime }
+    expect(await verifyZkFacetCredential(credential, expected)).toEqual({ ok: true })
+    // A statement holds 32 bits of a minute: this one would be checked as a minute long ago, when a lapsed member still was one
+    for (const validAtMinute of [credential.validAtMinute + 2 ** 32, credential.validAtMinute + 60, credential.validAtMinute + 0.5]) {
+      expect(await verifyZkFacetCredential({ ...credential, validAtMinute }, expected)).toEqual({ ok: false, reason: 'membership_proof_stale' })
+    }
+    roll.release()
+  })
+
+  it('keeps a revoked seat empty, and continues a roll log only with its own key', () => {
+    const now = Date.now()
+    const seed = new Uint8Array(32).fill(7)
+    const roll = MembershipRoll.create('roll-sec-revoked', seed)
+    const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
+    roll.admitMember({ accountId: 'a', deviceKeyIdHex: '11'.repeat(32), changingDigest: digest(1), lastingDigest: digest(2), paidUntilMs: now + DAY, atMs: now })
+    roll.revokeMember(0, now)
+    const entries = roll.log.length
+    expect(() => roll.renewMembership(0, now + DAY, now)).toThrow(/ROLL_SEAT_REVOKED/)
+    expect(() => roll.addDevice(0, '22'.repeat(32), now)).toThrow(/ROLL_SEAT_REVOKED/)
+    expect(() => roll.rotateChangingSecret(0, digest(3), undefined, now)).toThrow(/ROLL_SEAT_REVOKED/)
+    expect(() => roll.rotateLastingSecret(0, digest(3), digest(4), undefined, now)).toThrow(/ROLL_SEAT_REVOKED/)
+    expect(roll.log).toHaveLength(entries)
+
+    expect(() => MembershipRoll.fromLog(roll.log, { signerSeed: digest(9) })).toThrow(/ROLL_LOG_SIGNER_MISMATCH/)
+    const continued = MembershipRoll.fromLog(roll.log, { signerSeed: seed })
+    expect(continued.latestPoint.seatsRootHex).toBe(roll.latestPoint.seatsRootHex)
+    continued.release()
+    roll.release()
+  })
 
   it('rejects unrecognized audiences, missing trusted signer keys, and malformed hex without throwing', async () => {
     const now = Date.now()

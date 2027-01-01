@@ -88,6 +88,14 @@ describe('what an entry shows of another log', () => {
     expect(e.getTopicState('a')).toEqual([['z', '01']])
   })
 
+  it('counts for a guest also where it is refused, since somebody had to check it', async () => {
+    const limits = { windowMs: 1_000_000, perKey: 2, perAccount: 2, perDomain: 2, maxEntryBytes: 100_000, perNewKey: 2, newKeyMs: 0 }
+    const e = engine(), guests: LogRules = { ...oracle(), admit: () => ({ guest: { account: null, limits } }) }
+    const out = await e.fold(rows([rule(), ...[1, 2, 3].map(() => does('a', 'x', [show(1, false)]))], guests))
+    expect(said(out)).toEqual(['shown:root', 'shown:root', 'GUEST_LIMIT:1000000'])
+    expect(e.getTopicState('a')).toEqual([])
+  })
+
   it('brings a root alone only where its author may write', async () => {
     const e = engine(), only = oracle((action, resource) => action === 'write' && resource === 'a')
     const out = await e.fold(rows([rule(), fact({ commands: [], shown: [show(1, true)] }), does('a', 'x', [show(1, true)])], only))

@@ -341,7 +341,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       expiresAtMs: now + HOUR,
     })
 
-    const parentAssertion = signZkPseudonymSignIn({ challenge: challengeA, credential: laptopCredA, deviceFacetKey: laptopKeyA })
+    const parentAssertion = signZkPseudonymSignIn({ challenge: challengeA, credential: laptopCredA, deviceFacetKey: laptopKeyA, forAgentKeyIdHex: agentDev.homeSigning.keyIdHex })
     const helperVerified = await verifySignInWithHome(
       challengeA,
       signAgentFacetSignIn({ challenge: challengeA, parent: parentAssertion, chain: [link0, link1], agentKey: helperDev.homeSigning }),

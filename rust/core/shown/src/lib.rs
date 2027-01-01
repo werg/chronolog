@@ -118,6 +118,10 @@ pub struct GivenZk {
     pub cohorts_mask: u64,
     /// When what it says was so, in minutes since 1970.
     pub valid_at_minute: u32,
+    /// Of a seat: its secret counts since before this minute. `u32::MAX` where that was not asked, and 0 in all other shapes.
+    pub secret_before_minute: u32,
+    /// Of a seat: its member has been one since this minute or longer, with the same two values for nothing.
+    pub member_since_max_minute: u32,
     pub least: u128,
     pub msg_kind: u32,
     pub to: u32,
@@ -452,6 +456,8 @@ fn read_zk(
             scope,
             cohorts_mask: number(99, 8) as u64,
             valid_at_minute,
+            secret_before_minute: number(111, 4) as u32,
+            member_since_max_minute: number(115, 4) as u32,
             least: number(119, 12),
             msg_kind: number(131, 4) as u32,
             to: number(135, 4) as u32,

@@ -71,7 +71,7 @@ const READ_METHODS = new Set(['whoSigns', 'snapshot', 'query', 'readView.open', 
   'prefetch', 'prefetch.cancel', 'prefetch.wasi',
 ])
 /** What 'write' may call beyond that. Two plain lists: a bundler leaves them out of a page, which only calls. */
-const WRITE_METHODS = new Set(['submit', 'draft.open', 'draft.amend', 'draft.end', 'draft.drop', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'network.pause', 'network.resume', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
+const WRITE_METHODS = new Set(['submit', 'draft.open', 'draft.amend', 'draft.end', 'draft.drop', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'network.pause', 'network.resume', 'sqlBranch.merge', 'branch.join', 'branch.admit', 'branch.publish'])
 
 function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Record<string, string | null> {
   const out: Record<string, string | null> = {}
@@ -218,6 +218,11 @@ export function serveLogApplication(
   /** By branch, the last view of it that this client has, with the root of each topic there: the next one brings the others. */
   const shownOf = new Map<number, { readonly view: number; readonly roots: ReadonlyMap<string, string | null> }>()
   let nextViewId = 1
+  const openView = (id: number) => {
+    const found = openViews.get(id)
+    if (found === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
+    return found
+  }
   const branches = new Map<number, LogSqlBranch<LogOperation>>()
   let nextBranchId = 1
   const branch = (id: number) => {
@@ -389,24 +394,16 @@ export function serveLogApplication(
       }
     },
     'readView.query': async (viewId: number, topic: string, input: unknown) => {
-      const view = openViews.get(viewId)
-      if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
-      return view.query(topic, input)
+      return openView(viewId).query(topic, input)
     },
     'readView.queryMany': async (viewId: number, requests: readonly LogReadViewQuery[]) => {
-      const view = openViews.get(viewId)
-      if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
-      return view.queryMany(requests)
+      return openView(viewId).queryMany(requests)
     },
     'readView.sqlJoin': async (viewId: number, sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []) => {
-      const view = openViews.get(viewId)
-      if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
-      return view.sqlJoin(sources, sql, params)
+      return openView(viewId).sqlJoin(sources, sql, params)
     },
     'readView.readEvents': async (viewId: number, readOptions?: LogReadEventsOptions) => {
-      const view = openViews.get(viewId)
-      if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
-      return view.readEvents!(readOptions)
+      return openView(viewId).readEvents!(readOptions)
     },
     'readView.release': (viewId: number) => {
       const view = openViews.get(viewId)
@@ -483,6 +480,11 @@ export function serveLogApplication(
       const b = logBranch(id)
       const result = await b.rebase()
       return { result, pending: b.pending }
+    },
+    'branch.admit': async (id: number, principalHex: string, role?: string) => {
+      const b = logBranch(id)
+      if (b.admit === undefined) throw new SessionError('BRANCH_NOT_SHARED')
+      await b.admit(principalHex, role)
     },
     'branch.rollback': async (id: number, toIndex: number) => {
       const b = logBranch(id)
@@ -670,6 +672,7 @@ export function serveLogApplication(
       prefetches.delete(id)
     },
   }
+  let detached = false
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
     if (req === null || typeof req !== 'object') return
@@ -679,6 +682,8 @@ export function serveLogApplication(
       return
     }
     if (req.protocol !== LOG_OWNER_PROTOCOL || typeof req.id !== 'number' || typeof req.method !== 'string') return
+    // The client closed: nothing it holds here is held any longer, and nobody reads what is posted
+    if (req.method === 'detach') { detach(); return }
     const extension = req.method.startsWith('ext:') && extensions !== undefined && Object.hasOwn(extensions.methods, req.method.slice(4))
       ? extensions.methods[req.method.slice(4)]
       : undefined
@@ -693,9 +698,12 @@ export function serveLogApplication(
         const raw = await (fn as (...a: readonly unknown[]) => unknown)(...(args.some(asksSomebody) ? (await approverPort()).receiveApprover(args) : args))
         // A result that cannot be cloned must reject the call, not leave it pending.
         const { value, transfer } = isTransferReply(raw) ? raw : withTransfer(raw, [])
-        port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value } satisfies OwnerMessage, transfer)
+        if (!detached) port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value } satisfies OwnerMessage, transfer)
       } catch (err) {
         post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: false, code: codeOf(err), details: errorDetails(err), message: err instanceof Error ? err.message : String(err) })
+      } finally {
+        // What a call took that was still under way when the client left has nobody to release it
+        if (detached) releaseHeld()
       }
     })()
   }
@@ -725,15 +733,10 @@ export function serveLogApplication(
   const stopExtension = extensions?.subscribe?.(message => post({ protocol: LOG_OWNER_PROTOCOL, event: 'extension', message }))
   const stopPresence = session.presence.onChange(entries => post({ protocol: LOG_OWNER_PROTOCOL, event: 'presence', entries, members: session.presence.members(), state: session.presence.state }))
   const stopPeers = session.peers.onChange(peers => post({ protocol: LOG_OWNER_PROTOCOL, event: 'peers', enabled: session.peers.enabled, peers }))
-  return () => {
-    port.removeEventListener('message', onMessage)
+  /** Release everything this attachment holds. Called again for what came after (`onMessage`). */
+  const releaseHeld = (): void => {
     stopProgress?.()
-    stopChange()
-    stopStatus()
-    stopRefusals()
-    stopExtension?.()
-    stopPresence()
-    stopPeers()
+    stopProgress = undefined
     for (const [topic, count] of joins) for (let i = 0; i < count; i++) session.signals.leave(topic)
     joins.clear()
     for (const draft of unfinished) draft.drop()
@@ -754,6 +757,20 @@ export function serveLogApplication(
     leases.clear()
     for (const p of prefetches.values()) p.cancel()
     prefetches.clear()
+    shownOf.clear()
   }
+  const detach = (): void => {
+    if (detached) return
+    detached = true
+    port.removeEventListener('message', onMessage)
+    stopChange()
+    stopStatus()
+    stopRefusals()
+    stopExtension?.()
+    stopPresence()
+    stopPeers()
+    releaseHeld()
+  }
+  return detach
 }
 

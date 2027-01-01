@@ -60,6 +60,19 @@ describe('QuickJsSandbox out-of-memory: the program limit or the host', () => {
     expect(await sandbox.invoke(input({ payload: { chunks: 1, bytes: 64 * 1024 * 1024 } }))).toMatchObject({ ok: true, value: { ok: true, state: 'allocated' } })
   })
 
+  it('keeps nothing of a module that loaded while the host refused memory, whatever the module made of that', async () => {
+    const input = await setup(`
+      let got = 'all';
+      try { new ArrayBuffer(160 * 1024 * 1024); } catch { got = 'none'; }
+      export default { reduce() { return { ok: true, state: got }; } };
+    `)
+    const sandbox = new QuickJsSandbox()
+    // The interpreter is there; its memory has never been as large as this module wants it
+    await sandbox.invoke((await setup(ALLOCATE))({ payload: { chunks: 1, bytes: 1024 } }))
+    expect(await refusingGrowth(0, () => sandbox.invoke(input())).catch((e: unknown) => e)).toBeInstanceOf(HostFaultError)
+    for (let i = 0; i < 2; i++) expect(await sandbox.invoke(input())).toMatchObject({ ok: true, value: { ok: true, state: 'all' } })
+  })
+
   it('reports vm:limit when growth is refused with the heap at or over the limit of the program', async () => {
     const input = await setup(ALLOCATE)
     const sandbox = new QuickJsSandbox()

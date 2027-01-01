@@ -347,10 +347,10 @@ on that evidence.
 
 The standard verifier programs are compiled from one
 Rust crate (`rust/core/finality-verifiers`) with the pinned toolchain and recorded in a manifest of
-source and artifact hashes (`node tools/build-finality-verifiers.mjs --check`/`--update`), like `nanoda-lean4.wasm`.
+source and artifact hashes (`node tools/build-finality-verifiers.ts --check`/`--update`), like `nanoda-lean4.wasm`.
 They are built on **Linux on x64** (GitHub's `ubuntu-latest`, say): there everybody gets the same bytes, in any folder. On an ARM machine the
 same functions come out in another order, because Cargo puts the kind of machine into the names of some crates. `--check` says so there, and
-then only compares the committed files with each other. The state tree's modules (`tools/build-tree-wasm.mjs`) are built there too.
+then only compares the committed files with each other. The state tree's modules (`tools/build-tree-wasm.ts`) are built there too.
 
 | Program | For | Evidence |
 | --- | --- | --- |
@@ -361,8 +361,8 @@ then only compares the committed files with each other. The state tree's modules
 | `sequencer` | a single sequencer | a certified batch: its signature |
 
 The three `settled-sequence` verifiers are one program, `chronolog/finality/sequence`, under three
-registry entries whose profile names the kind (`finality-verifier-v1/sequence/<kind>`). A genesis
-seeds an entry only when one of its domains binds it (`SEQUENCE_REGISTRY`). There is no jet for it.
+registry entries whose profile names the kind (`finality-verifier-v1/sequence/<kind>`). A log
+knows one from its start only when one of its domains begins under it (`SEQUENCE_REGISTRY`). There is no jet for it.
 
 #### What the members sign
 
@@ -511,18 +511,20 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   Finality verifiers (zk validity, fraud proofs) and process proofs call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
-`finality`) for the log's whole life. The genesis seeds every log's registry with
-the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`) and its interpreter, at the genesis position and in
-the committed registers like any other entry:
+`finality`) for the log's whole life. The genesis names the log's interpreter and its builtins. Every log also knows
+the standard names (`STANDARD_REGISTRY` in `program-registry.ts`) from its start, as the programs of the build that reads
+it. They are not in the log's registers until an entry rotates one, so the signed root of the authority is the same
+whatever build made it:
 - `anchor-quorum` (finality);
 - `wasm-native` (proof, `WASM_NATIVE_CHECKER_CAS_REF`);
 - `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`);
 - `quickjs` (interpreter, the one that the genesis names itself);
 - `batch` (interpreter, `BATCH_INTERPRETER_REF`).
 
-There is no implicit fallback: `registryAt(registers, name, position)` answers only what the
-registry holds at that position. A `registry_entry` fact rotates an entry for the facts authored
-after it.
+`registryAt(registers, name, position)` answers what the log said of the name by that position, else
+this build's program for a standard name, else nothing. A `registry_entry` fact rotates an entry for the facts authored
+after it. Roots that releases up to 0.22.4 signed had their standard programs in them, and still count
+(`AuthorityRoots.signedAs`).
 
 Every domain has a list of the names it may use (`allows`, from the topic itself or the nearest above that has one), so a replica loads only those programs. `createLog` gives the root every
 standard name, ascending (`STANDARD_USES`), and each verifier that a domain of the log starts under. The authority domain has the root's list. A new entry is

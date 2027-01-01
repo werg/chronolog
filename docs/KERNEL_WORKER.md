@@ -26,7 +26,7 @@ the engine a host runs, also usable alone to run a program outside a session. A 
 The boundary is the reducer invocation (`ReducerSandbox.invoke`), not the domain fold (`DomainFoldEngine`).
 
 Measured against the code, everything that can run unboundedly long on a session thread is inside
-`QuickJsSandbox.invoke` (QuickJS, `chronolog:wasm`, the SQLite-CAS VM and every
+`QuickJsSandbox.invoke` (QuickJS, the SQLite-CAS VM and every
 nested `ctx.query()`).
 The fold's own work per fact (ordering, authority checks, state staging, checkpoints, commit) is
 small. On a worker host the fold's await of each call is a message round trip, so the session
@@ -300,8 +300,8 @@ a few named fixtures and prototypes excepted):
   again as `wasm.compile.sync-large`: every path with an async boundary compiles there first, so
   that counter stays at zero in normal operation.
 - `instantiateWasm` instantiates a compiled module: cheap, and a fresh instance per call stays
-  the contract for finality verifiers, receipt verifiers and `chronolog:wasm`
-  calls (their mutable globals are not all reachable from JavaScript, so a reused instance could
+  the contract for finality verifiers and receipt verifiers
+  (their mutable globals are not all reachable from JavaScript, so a reused instance could
   not be reset reliably). ML-DSA's one instance is reused by design (its key caches).
 
 A Cloudflare Worker compiles nothing at run time: its modules are part of its deployment. Such a host runs the
@@ -328,11 +328,11 @@ process, so later runs of those programs restart for none (`wasi-proc-v3.compile
 the restarts). An aborted attempt leaves nothing behind
 but content-addressed nodes its `cas_put` calls wrote (as after a missing node): its staged writes,
 reads, output and observer reports are dropped with it. ML-DSA's module compiles at session open
-and worker start (`preloadMLDSA65`, `preloadRights`). A reducer call that reaches a large module it has not compiled (a `chronolog:wasm` module or a pure-WASM reducer) throws
+and worker start (`preloadMLDSA65`, `preloadRights`). A reducer call that reaches a large module it has not compiled (a WASI module that `chronolog:derive` runs) throws
 `PendingWasmCompileError`. The program cannot catch it (it latches like a missing node). The
 sandbox compiles the module asynchronously and runs the call again from the start (`vm.compile-restart`,
 `MAX_COMPILES_PER_INVOCATION`, 16 per call; past it the module compiles synchronously, counted as
-`wasm.compile.sync-large`, and the call runs again); only the final attempt's meter and result count. A `chronolog:wasm` module
+`wasm.compile.sync-large`, and the call runs again); only the final attempt's meter and result count. A module
 whose asynchronous compile fails compiles synchronously on the next attempt, so its refusal reads the
 same as on the sync-only path.
 

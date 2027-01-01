@@ -15,7 +15,7 @@ describes their role, the drivers, the journal and lazy loading. This page cover
 | `tests/` | Stateright 0.31.0 | Finite exploration of the production cores and of the persistence and acknowledgment machine, plus step ABI tests. |
 
 `Cargo.lock` pins the dependency graph. The repository's [rust-toolchain.toml](../rust-toolchain.toml)
-pins the compiler and components, and [protocol-cargo.mjs](../tools/protocol-cargo.mjs) reads that
+pins the compiler and components, and [protocol-cargo.ts](../tools/protocol-cargo.ts) reads that
 pin and invokes rustup explicitly. The engine manifest binds the reactor's hash. A compiler pin
 alone does not make builds reproducible across platforms. The crate forbids unsafe code in its own
 modules; it makes no such claim for its dependencies.
@@ -67,10 +67,10 @@ signing state.
 Run from the repository root:
 
 ```sh
-node tools/protocol-cargo.mjs test --locked --manifest-path protocols/Cargo.toml
-node tools/protocol-cargo.mjs fmt --manifest-path protocols/Cargo.toml --all -- --check
-node tools/protocol-cargo.mjs clippy --locked --manifest-path protocols/Cargo.toml --all-targets -- -D warnings
-node tools/build-protocol-wasm.mjs
+node tools/protocol-cargo.ts test --locked --manifest-path protocols/Cargo.toml
+node tools/protocol-cargo.ts fmt --manifest-path protocols/Cargo.toml --all -- --check
+node tools/protocol-cargo.ts clippy --locked --manifest-path protocols/Cargo.toml --all-targets -- -D warnings
+node tools/build-protocol-wasm.ts
 ```
 
 `pnpm test:protocols` runs the first command. The last one rebuilds `engine.wasm`, both manifests

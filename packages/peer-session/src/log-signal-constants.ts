@@ -15,6 +15,6 @@ export const LOG_ALL_TOPICS = '*'
 export const DEFAULT_SIGNAL_TTL_MS = 30_000
 export const DEFAULT_PRESENCE_TTL_MS = 30_000
 
-/** How long presence waits for a burst of link changes to settle before it republishes them. */
-export const PRESENCE_LINKS_COALESCE_MS = 2_000
+/** How long presence waits for a burst of link changes to settle before it republishes them. The first link is told almost at once. */
+export const PRESENCE_LINKS_COALESCE_MS = 300
 export const MAX_PRESENCE_STATE_BYTES = 1024

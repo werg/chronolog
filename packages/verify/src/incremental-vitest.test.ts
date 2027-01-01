@@ -64,6 +64,32 @@ describe('incremental-vitest', () => {
     }
   })
 
+  it('runs a test again when something changes that its package only names in a string or imports without declaring it', () => {
+    const dir = ownedTempDir('chronolog-inc-vitest-outside-')
+    try {
+      scaffoldWorkspace(dir)
+      const write = (rel: string, body: string): void => { mkdirSync(join(dir, rel, '..'), { recursive: true }); writeFileSync(join(dir, rel), body) }
+      write('packages/ui/src/files.fixture.ts', "export const cases = new URL('../../../proofs/system/cases.json', import.meta.url)\nexport { help } from '../../../scripts/help.js'\n")
+      write('packages/ui/src/model.test.ts', "import '@chronolog/peer-session'\nconst spec = (name: string) => `${root}specs/tla/${name}.tla`\n")
+      write('proofs/system/cases.json', '[]')
+      write('scripts/help.ts', "export { more as help } from './more.ts'\n")
+      write('scripts/more.ts', 'export const more = 1\n')
+      write('specs/tla/Log.tla', '----')
+      const digest = (): string => createInputHasher(dir, { platform: 'linux', arch: 'x64', nodeVersion: '24.0.0' }).digestOf('packages/ui/src/view.test.ts')
+      let before = digest()
+      for (const named of ['proofs/system/cases.json', 'scripts/help.ts', 'scripts/more.ts', 'specs/tla/Log.tla', 'packages/peer-session/src/session.ts']) {
+        write(named, `${named} is another one`)
+        const after = digest()
+        expect(after, named).not.toBe(before)
+        before = after
+      }
+      write('notes/nobody-reads.md', 'x')
+      expect(digest()).toBe(before)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('partitions shards deterministically and validates saved cache entries and expiry', () => {
     const dir = ownedTempDir('chronolog-inc-vitest-shard-')
     try {

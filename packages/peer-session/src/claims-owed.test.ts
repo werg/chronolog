@@ -2,7 +2,7 @@
 import type { PrincipalId } from '@chronolog/canonical'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 import { expect, it } from 'vitest'
-import { ASKED_MS, CLAIM_TURN_MS, CLAIMS_LATEST_MS, CLAIMS_QUIET_MS, CLAIMS_TOGETHER_MS, MOST_CLAIMS, OwedClaims, type ClaimAsk } from './claims-needed.js'
+import { ASKED_MS, CLAIM_TURN_MS, CLAIMS_LATEST_MS, CLAIMS_QUIET_MS, CLAIMS_TOGETHER_MOST_MS, CLAIMS_TOGETHER_MS, MOST_CLAIMS, OwedClaims, type ClaimAsk } from './claims-needed.js'
 
 const [ADA, BEN, CAT, DAN] = ['a', 'b', 'c', 'd'] as unknown as [PrincipalId, PrincipalId, PrincipalId, PrincipalId]
 const ABLE: ClaimAsk = { runs: true, signers: 1, of: null }, RUNS_NOTHING: ClaimAsk = { runs: false, signers: 1, of: null }
@@ -155,4 +155,22 @@ it('one entry holds the newest runs, and whoever asks gets the others after it',
   ada.asked(DAN, ABLE)
   expect(ada.dueAt()).toBe(p.clock.t + CLAIMS_TOGETHER_MS)
   expect([...ada.take(ada.dueAt()).runs.keys()]).toEqual(['run 0'])
+})
+
+it('claims that keep following one another are further and further apart, and after a rest the next comes soon again', () => {
+  const p = devices([ADA]), ada = p.owed.get(ADA)!, gaps: number[] = []
+  const claim = (n: number): number => {
+    const before = p.clock.t
+    p.ran(ADA, `run ${n}`)
+    ada.asked(DAN, ABLE)
+    p.clock.t = Math.max(before, ada.dueAt())
+    expect(ada.take(p.clock.t).runs.size).toBe(1)
+    return p.clock.t - before
+  }
+  claim(0)
+  for (let n = 1; n <= 6; n++) gaps.push(claim(n))
+  expect(gaps).toEqual([1, 2, 4, 8, 16, 32].map(times => Math.min(times * CLAIMS_TOGETHER_MS, CLAIMS_TOGETHER_MOST_MS)))
+  p.clock.t += 2 * CLAIMS_TOGETHER_MOST_MS
+  expect(claim(7)).toBe(0)
+  expect(claim(8)).toBe(CLAIMS_TOGETHER_MS)
 })

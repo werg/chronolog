@@ -59,6 +59,11 @@ export interface RtcPeerConnection {
   getTransceivers?(): readonly unknown[]
   getSenders?(): readonly unknown[]
   getReceivers?(): readonly unknown[]
+  /**
+   * An adapter without encoded transforms (Node): from now on every RTP payload of `end`, a sender or a receiver of audio, goes through `transform`,
+   * in order, and one it answers null for goes nowhere. Throws for an end whose packets aren't whole frames (video).
+   */
+  transformRtp?(end: unknown, direction: 'send' | 'receive', transform: (payload: Uint8Array) => Promise<Uint8Array | null>): void
   close(): void | Promise<void>
   addEventListener(type: string, listener: EventListener): void
   removeEventListener(type: string, listener: EventListener): void

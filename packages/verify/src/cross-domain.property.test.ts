@@ -57,7 +57,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
         })
         expect(specs).not.toBeNull()
 
-        const ordered = materializeExportData(specs!['recent']!, { items: rows })
+        const ordered = materializeExportData(specs!['recent']!, { items: rows })!
         expect(ordered.layout).toBe('value')
         if (ordered.layout === 'value') {
           const list = ordered.value as Array<Record<string, unknown>>
@@ -68,7 +68,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
           }
         }
 
-        const keyed = materializeExportData(specs!['byId']!, { items: rows })
+        const keyed = materializeExportData(specs!['byId']!, { items: rows })!
         expect(keyed.layout).toBe('value')
         if (keyed.layout === 'value') {
           const obj = keyed.value as Record<string, Record<string, unknown>>

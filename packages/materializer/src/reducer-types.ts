@@ -76,6 +76,12 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
       readonly scope: string
       readonly cohortsMask: string
       readonly validAtMinute: number
+      /**
+       * Of a `seat` or `lasting`: its secret counts since before the first minute, and its member has been one since the second or longer. So a program that wants
+       * seats from before a minute `T` refuses where one is greater than `T`: `4294967295` says that it was not asked. In other shapes both are 0 and say nothing.
+       */
+      readonly secretBeforeMinute: number
+      readonly memberSinceMaxMinute: number
       readonly least: string
       readonly msgKind: number
       readonly to: number

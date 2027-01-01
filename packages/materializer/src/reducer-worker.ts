@@ -77,17 +77,6 @@ export class HostReads {
       if ('error' in answered) throw fromWireError(answered.error)
     })
   }
-
-  /** A topic's state. One the session cannot load ends the call, as in process: the program never sees why. */
-  topicState(name: string): unknown {
-    const read: HostRead = { kind: 'topicState', payload: { name } }
-    const reply = this.peek(read)
-    if (reply !== undefined && 'value' in reply) return reply.value
-    throw new HostReadPendingError(read.kind, async () => {
-      const answered = await this.load(read)
-      if ('error' in answered) throw fromWireError(answered.error)
-    })
-  }
 }
 
 /**
@@ -417,9 +406,9 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       [...puts.map(put => put.bytes.buffer as ArrayBuffer), ...durable.map(put => put.bytes.buffer as ArrayBuffer)])
   }
 
-  /** What runs a process loads with the first one. A worker tells its host of each program it compiled. */
   /** How long the host lets programs be kept after their last step, once it said so. */
   let keptIdleMs: number | undefined
+  /** What runs a process loads with the first one. A worker tells its host of each program it compiled. */
   let continuationModule: Promise<typeof Continuations> | undefined
   const continuations = (): Promise<typeof Continuations> => {
     const loading = continuationModule ??= import('./wasm-continuation-prototype.js').then(module => {

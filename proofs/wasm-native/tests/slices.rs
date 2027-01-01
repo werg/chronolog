@@ -612,6 +612,35 @@ fn a_hidden_slice_is_proved() {
     assert!(slices::verify(&program, &module, &asked(INPUT), &[told]).is_err());
 }
 
+/// What a job began with is part of what the job is, in every slice. The first makes it from the input that it sees. A later one can be made to say another, and is then of another job.
+#[test]
+fn every_slice_says_what_its_job_began_with() {
+    let module = wat::parse_str(JOB).unwrap();
+    let program = slices::program(&module).unwrap();
+    fn from(was: Option<&Kept>) -> Slice<'_> {
+        Slice { from: was, quantum: 1000, at: &AT, salt: [0; 32] }
+    }
+    let shows = |of: &[u8], was: Option<&Kept>, arrived: Option<&[u8]>, came: &Came| {
+        slices::shows(&module, &asked(of), was.map_or(slices::NOTHING, Kept::name), 1000, &AT, arrived, came).unwrap()
+    };
+    let (run, _, came, kept) = slices::run(&program, &module, asked(INPUT), &from(None), MOST).unwrap();
+    let (first, kept) = (slices::shown(&run).unwrap(), kept.unwrap());
+    assert_eq!(first, shows(INPUT, None, None, &came));
+    // Of a job with other input it isn't, nor if somebody tells what it really had
+    assert_ne!(first, shows(b"other input", None, None, &came));
+    assert_ne!(first, shows(b"other input", None, Some(INPUT), &came));
+    let second = |was: &Kept| {
+        let (run, _, came, _) = slices::run(&program, &module, asked(INPUT), &from(Some(was)), MOST).unwrap();
+        let shown = slices::shown(&run).unwrap();
+        assert_eq!(shown == shows(INPUT, Some(was), None, &came), was.began == kept.began);
+        shown
+    };
+    let (honest, lie) = (second(&kept), second(&Kept { began: [7; 32], ..kept.clone() }));
+    assert_eq!(honest[96..128], first[96..128], "one job");
+    assert_eq!(honest[..96], lie[..96], "the same run between the same states");
+    assert_ne!(honest[96..128], lie[96..128], "of another job");
+}
+
 /// A slice looks at the pages that it uses, and shows of all others that nobody opened them: of those that the module begins with in one chain, and of those that came later in the other.
 #[test]
 fn a_slice_shows_which_pages_it_leaves_alone() {

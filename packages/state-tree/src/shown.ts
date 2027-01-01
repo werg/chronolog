@@ -509,6 +509,8 @@ function decodeZkStmt(statement: Uint8Array): Omit<GivenZk, 'verifier' | 'anchor
     scope: statement.slice(67, 99),
     cohortsMask: view.getBigUint64(99, true),
     validAtMinute: view.getUint32(107, true),
+    secretBeforeMinute: view.getUint32(111, true),
+    memberSinceMaxMinute: view.getUint32(115, true),
     least,
     msgKind: view.getUint32(131, true),
     to: view.getUint32(135, true),

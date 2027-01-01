@@ -77,6 +77,19 @@ export const READ_ONLY_FACET_CAPS: FacetCaps = {
   push: false,
 }
 
+const FACET_RIGHTS = ['read', 'write', 'share', 'actFor', 'cas', 'push'] as const
+
+/** Whether caps that somebody else sent are caps: a limit that isn't a whole number compares as no limit at all. */
+export function isFacetCaps(value: unknown): value is FacetCaps {
+  if (typeof value !== 'object' || value === null) return false
+  const caps = value as Record<string, unknown>
+  const limit = (n: unknown): boolean => n === undefined || (Number.isSafeInteger(n) && (n as number) >= 0)
+  const tables = caps['allowedTables']
+  return FACET_RIGHTS.every(right => typeof caps[right] === 'boolean')
+    && limit(caps['spendPerPaymentKu']) && limit(caps['spendPerDayKu'])
+    && (tables === undefined || (Array.isArray(tables) && tables.every(table => typeof table === 'string')))
+}
+
 /** Canonical digest of a FacetCaps object (bound into ZK purpose hash & agent delegations). */
 export function hashFacetCaps(caps: FacetCaps): string {
   return bytesToHex(
@@ -101,12 +114,7 @@ export function hashFacetCaps(caps: FacetCaps): string {
 
 /** Check monotonic attenuation: child capabilities must be <= parent capabilities. */
 export function facetCapsAttenuate(parent: FacetCaps, child: FacetCaps): boolean {
-  if (child.read && !parent.read) return false
-  if (child.write && !parent.write) return false
-  if (child.share && !parent.share) return false
-  if (child.actFor && !parent.actFor) return false
-  if (child.cas && !parent.cas) return false
-  if (child.push && !parent.push) return false
+  if (FACET_RIGHTS.some(right => child[right] && !parent[right])) return false
   if (parent.spendPerPaymentKu !== undefined) {
     if (child.spendPerPaymentKu === undefined || child.spendPerPaymentKu > parent.spendPerPaymentKu) return false
   }
@@ -279,7 +287,7 @@ export function signFacetAgentDelegation(params: {
 
 /** Verify a single signed facet agent delegation link. */
 export function verifyFacetAgentDelegationLink(d: SignedFacetAgentDelegation, nowMs: number): boolean {
-  if (d.version !== 1) return false
+  if (d.version !== 1 || !isFacetCaps(d.caps)) return false
   if (!Number.isFinite(d.expiresAtMs) || d.expiresAtMs <= nowMs) return false
   if (d.capsHash !== hashFacetCaps(d.caps)) return false
   try {
@@ -293,6 +301,25 @@ export function verifyFacetAgentDelegationLink(d: SignedFacetAgentDelegation, no
   } catch {
     return false
   }
+}
+
+/** Where a prover has its seat's place in the Roll from: everybody's bundle, checked against the Roll's signer, or a witness it already has. */
+export interface SeatWitnessSource {
+  readonly publicSeatsBundle?: PublicSeatsBundle
+  readonly trustedRollSignerPublicKeyHex?: string
+  readonly rollPoint?: RollPoint
+  readonly unnamed?: UnnamedSeat
+  readonly listWitness?: SeatsListWitness
+}
+
+function seatWitness(source: SeatWitnessSource, seat: number): { readonly point: RollPoint; readonly unnamed: UnnamedSeat; readonly listWitness: SeatsListWitness } {
+  if (source.publicSeatsBundle) {
+    if (!source.trustedRollSignerPublicKeyHex) throw new Error('HOME_PROVE: trustedRollSignerPublicKeyHex is required when using publicSeatsBundle')
+    return openZkSeatWitnessFromPublicSeats(source.publicSeatsBundle, seat, source.trustedRollSignerPublicKeyHex)
+  }
+  const { rollPoint: point, unnamed, listWitness } = source
+  if (!point || !unnamed || !listWitness) throw new Error('HOME_PROVE: either publicSeatsBundle or (rollPoint, unnamed, listWitness) is required')
+  return { point, unnamed, listWitness }
 }
 
 export interface RollSecrets {
@@ -654,34 +681,18 @@ export class HomeIdentity {
     readonly season: string
     readonly seasonEndMs: number
     readonly audience?: string
-    readonly rollPoint?: RollPoint
-    readonly unnamed?: UnnamedSeat
-    readonly listWitness?: SeatsListWitness
-    readonly publicSeatsBundle?: PublicSeatsBundle
-    readonly trustedRollSignerPublicKeyHex?: string
     readonly secrets: RollSecrets
     readonly validAtMs?: number
     readonly runtime?: ZkSeatRuntime
-  }): Promise<ZkFacetCredential> {
+  } & SeatWitnessSource): Promise<ZkFacetCredential> {
     const nowMs = params.validAtMs ?? Date.now()
     const facet = this.getFacet(params.facetId)
     if (!facet || facet.kind !== 'zk_pseudonym') throw new Error(`HOME_FACET: ${params.facetId} is not a zk_pseudonym facet`)
     const grant = this.getActiveGrant(params.targetDevice.deviceId, params.facetId, nowMs)
     if (!grant) throw new Error(`HOME_GRANT: device ${params.targetDevice.deviceId} is not authorized for facet ${params.facetId}`)
-
-    let resolved: { readonly point: RollPoint; readonly unnamed: UnnamedSeat; readonly listWitness: SeatsListWitness }
-    if (params.publicSeatsBundle) {
-      if (!params.trustedRollSignerPublicKeyHex) {
-        throw new Error('HOME_PROVE: trustedRollSignerPublicKeyHex is required when using publicSeatsBundle')
-      }
-      resolved = openZkSeatWitnessFromPublicSeats(params.publicSeatsBundle, params.secrets.seat, params.trustedRollSignerPublicKeyHex)
-    } else {
-      resolved = { point: params.rollPoint!, unnamed: params.unnamed!, listWitness: params.listWitness! }
-    }
-    if (!resolved.point || !resolved.unnamed || !resolved.listWitness) {
-      throw new Error('HOME_PROVE: either publicSeatsBundle or (rollPoint, unnamed, listWitness) is required')
-    }
-
+    const resolved = seatWitness(params, params.secrets.seat)
+    // A relying party never sees the grant, so the credential ends with it
+    const seasonEndMs = Math.min(params.seasonEndMs, grant.expiresAtMs ?? params.seasonEndMs)
     const audience = params.audience ?? AUDIENCE_CURRENT_MEMBER
     const scope = facetScopeHash(this.rollLogId, params.place, facet.slot)
     const capsHash = hashFacetCaps(grant.caps)
@@ -691,7 +702,7 @@ export class HomeIdentity {
       facetSlot: facet.slot,
       devicePublicKeyHash: params.targetDevice.facetKeyPair.keyIdHex,
       capsHash,
-      seasonEndMs: params.seasonEndMs,
+      seasonEndMs,
     })
 
     const validAtMinute = Math.floor(nowMs / MINUTE)
@@ -720,7 +731,7 @@ export class HomeIdentity {
       place: params.place,
       facetSlot: facet.slot,
       season: params.season,
-      seasonEndMs: params.seasonEndMs,
+      seasonEndMs,
       markHex: bytesToHex(bundle.mark),
       pseudonymUuid: markToUuid(bundle.mark),
       deviceFacetPublicKeyHex: bytesToHex(params.targetDevice.facetKeyPair.publicKey),
@@ -746,36 +757,17 @@ export class HomeIdentity {
     readonly season: string
     readonly seasonEndMs: number
     readonly audience?: string
-    readonly rollPoint?: RollPoint
-    readonly unnamed?: UnnamedSeat
-    readonly listWitness?: SeatsListWitness
-    readonly publicSeatsBundle?: PublicSeatsBundle
-    readonly trustedRollSignerPublicKeyHex?: string
     readonly secrets: RollSecrets
     readonly validAtMs?: number
     readonly runtime?: ZkSeatRuntime
-  }): Promise<{ readonly credential: ZkFacetCredential; readonly envelope: SealedEnvelope }> {
+  } & SeatWitnessSource): Promise<{ readonly credential: ZkFacetCredential; readonly envelope: SealedEnvelope }> {
     const dev = this.#devices.find(d => d.deviceId === params.targetDeviceId && !d.revokedAtMs)
     if (!dev) throw new Error(`HOME_DELEGATE: unknown or revoked device ${params.targetDeviceId}`)
     const facet = this.getFacet(params.facetId)
     if (!facet) throw new Error(`HOME_DELEGATE: unknown facet ${params.facetId}`)
 
-    const credential = await this.mintZkFacetCredential({
-      facetId: params.facetId,
-      targetDevice: { deviceId: params.targetDeviceId, facetKeyPair: params.targetDeviceFacetKey },
-      place: params.place,
-      season: params.season,
-      seasonEndMs: params.seasonEndMs,
-      ...(params.audience !== undefined ? { audience: params.audience } : {}),
-      ...(params.rollPoint !== undefined ? { rollPoint: params.rollPoint } : {}),
-      ...(params.unnamed !== undefined ? { unnamed: params.unnamed } : {}),
-      ...(params.listWitness !== undefined ? { listWitness: params.listWitness } : {}),
-      ...(params.publicSeatsBundle !== undefined ? { publicSeatsBundle: params.publicSeatsBundle } : {}),
-      ...(params.trustedRollSignerPublicKeyHex !== undefined ? { trustedRollSignerPublicKeyHex: params.trustedRollSignerPublicKeyHex } : {}),
-      secrets: params.secrets,
-      ...(params.validAtMs !== undefined ? { validAtMs: params.validAtMs } : {}),
-      ...(params.runtime !== undefined ? { runtime: params.runtime } : {}),
-    })
+    const { targetDeviceId, targetDeviceFacetKey, ...mint } = params
+    const credential = await this.mintZkFacetCredential({ ...mint, targetDevice: { deviceId: targetDeviceId, facetKeyPair: targetDeviceFacetKey } })
 
     const pkg: DelegatedFacetBundle = {
       facetId: params.facetId,
@@ -821,30 +813,14 @@ export class HomeIdentity {
     readonly seasonEndMs: number
     readonly targetDeviceKeyIdHex: string
     readonly audience?: string
-    readonly rollPoint?: RollPoint
-    readonly unnamed?: UnnamedSeat
-    readonly listWitness?: SeatsListWitness
-    readonly publicSeatsBundle?: PublicSeatsBundle
-    readonly trustedRollSignerPublicKeyHex?: string
     readonly rotatedSecrets: RollSecrets
     readonly validAtMs?: number
     readonly runtime?: ZkSeatRuntime
-  }): Promise<ZkDeviceRevocationProof> {
+  } & SeatWitnessSource): Promise<ZkDeviceRevocationProof> {
     const nowMs = params.validAtMs ?? Date.now()
     const facet = this.getFacet(params.facetId)
     if (!facet || facet.kind !== 'zk_pseudonym') throw new Error(`HOME_FACET: ${params.facetId} is not a zk_pseudonym facet`)
-    let resolved: { readonly point: RollPoint; readonly unnamed: UnnamedSeat; readonly listWitness: SeatsListWitness }
-    if (params.publicSeatsBundle) {
-      if (!params.trustedRollSignerPublicKeyHex) {
-        throw new Error('HOME_REVOKE: trustedRollSignerPublicKeyHex is required when using publicSeatsBundle')
-      }
-      resolved = openZkSeatWitnessFromPublicSeats(params.publicSeatsBundle, params.rotatedSecrets.seat, params.trustedRollSignerPublicKeyHex)
-    } else {
-      resolved = { point: params.rollPoint!, unnamed: params.unnamed!, listWitness: params.listWitness! }
-    }
-    if (!resolved.point || !resolved.unnamed || !resolved.listWitness) {
-      throw new Error('HOME_REVOKE: either publicSeatsBundle or (rollPoint, unnamed, listWitness) is required')
-    }
+    const resolved = seatWitness(params, params.rotatedSecrets.seat)
     const audience = params.audience ?? AUDIENCE_CURRENT_MEMBER
     const scope = facetScopeHash(this.rollLogId, params.place, facet.slot)
     const purpose = facetPurposeHash({

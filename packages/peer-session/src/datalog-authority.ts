@@ -1110,9 +1110,18 @@ export function domainPrivacyAt(regs: Pick<AuthorityRegistersRecord, 'domainPriv
 export function domainUsesAt(regs: Pick<AuthorityRegistersRecord, 'domainUses'>, domain: string, position: number): readonly string[] | undefined {
   return segmentAt(regs.domainUses.get(domain), position)?.uses
 }
-/** The registry entry `name` has at `position` (the genesis seeds the standard entries). */
-export function registryAt(regs: Pick<AuthorityRegistersRecord, 'registry'>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {
-  return registryEntryAt(regs.registry, name, position)
+/** Whether a domain of the log begins under the sequence verifier `name` (`SEQUENCE_REGISTRY`). Else an entry of the log names it first. */
+export function beginsUnder(regs: Pick<AuthorityRegistersRecord, 'domainFinality'>, name: string): boolean {
+  for (const [first] of regs.domainFinality.values()) if (first?.from === GENESIS_POSITION && first.verifier.verifier === name && isSequencePolicy(first.verifier.policy)) return true
+  return false
+}
+
+/**
+ * The registry entry `name` has at `position`. What the log says of it is in its registers. Until it does, a standard name is the program that
+ * this build has: no entry of the log says which, so it is not among the registers, and what signers sign of them is the same whatever build they have.
+ */
+export function registryAt(regs: Pick<AuthorityRegistersRecord, 'registry' | 'domainFinality'>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {
+  return registryEntryAt(regs.registry, name, position) ?? STANDARD_REGISTRY.get(name) ?? (SEQUENCE_REGISTRY.has(name) && beginsUnder(regs, name) ? SEQUENCE_REGISTRY.get(name) : undefined)
 }
 
 /** Where a member's display name is kept: its account's, else its key's (`AuthorityRegisters.displayNames`). */
@@ -2792,15 +2801,9 @@ export class AuthorityRegisters {
       r.domainPrivacy.set(d.domain, [{ from: GENESIS_POSITION, privacy: d.privacy }])
       r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
     }
-    for (const [name, entry] of STANDARD_REGISTRY) r.registry.set(name, [{ from: GENESIS_POSITION, ...entry }])
     r.registry.set(DEFAULT_INTERPRETER, [{ from: GENESIS_POSITION, registry: 'interpreter', ref: genesis.interpreter, profile: REDUCER_SANDBOX_PROFILE }])
     for (const [name, ref] of Object.entries(genesis.builtins ?? { [DEFAULT_SQLITE_BUILTIN]: SQLITE_BUILTIN_REF })) {
       r.registry.set(name, [{ from: GENESIS_POSITION, registry: 'builtin', ref, profile: SQLITE_BUILTIN_PROFILE }])
-    }
-    // A sequence verifier only where a domain starts under it
-    for (const d of domains) {
-      const entry = isSequencePolicy(d.finality.policy) ? SEQUENCE_REGISTRY.get(d.finality.verifier) : undefined
-      if (entry !== undefined) r.registry.set(d.finality.verifier, [{ from: GENESIS_POSITION, ...entry }])
     }
     seedSigners(r, genesis)
     let first = FIRST_SEATS.get(genesis)
@@ -2973,6 +2976,24 @@ export class AuthorityRegisters {
     r.lawPolicy = record.lawPolicy
     for (const [k, v] of record.lawCommits) r.lawCommits.set(k, v)
     for (const [k, v] of record.shown) r.shown.set(k, v)
+    return r
+  }
+
+  /**
+   * These registers in the form they have now. Up to release 0.22.4 they held the standard programs of the build that made them, from the start
+   * of the log: those go, since no entry says them (`registryAt`), and what the log itself named stays. Check a signed root before, against the
+   * registers as they came.
+   */
+  inThisForm(): AuthorityRegisters {
+    const kept: [string, readonly RegistrySegment[]][] = []
+    for (const name of [...STANDARD_REGISTRY.keys(), ...SEQUENCE_REGISTRY.keys()]) {
+      const segments = this.registry.get(name), first = segments?.[0]
+      // A builtin there is the genesis's own word
+      if (first?.from === GENESIS_POSITION && first.registry !== 'builtin') kept.push([name, segments!.slice(1)])
+    }
+    if (kept.length === 0) return this
+    const r = this.clone()
+    for (const [name, segments] of kept) if (segments.length > 0) r.registry.set(name, segments); else r.registry.delete(name)
     return r
   }
 
@@ -3438,14 +3459,16 @@ function guardedChange(rule: ApprovalRule, regs: AuthorityRegisters, next: Autho
   if (next.approval !== rule) return 'what needs an approval'
   const topics = rule.on.filter(t => t.startsWith('topic:')).map(t => t.slice('topic:'.length)), branches = rule.on.filter(t => t.startsWith('branch:')).map(t => t.slice('branch:'.length))
   const released = says.length > 0 && says.every(({ relation, value }) => relation === 'rebind' && (value as { readonly release?: unknown }).release !== undefined)
+  // One that a command made runs what its template is bound to (`account/*`)
+  const programOf = (r: AuthorityRegisters, topic: string): BindRegister | undefined => r.bindingOf(topic) ?? r.bindingOf(r.templateOf(topic) ?? topic)
   for (const topic of topics) {
-    if (!released && next.bindingOf(topic) !== regs.bindingOf(topic)) return `the program of ${topic}`
+    if (!released && programOf(next, topic) !== programOf(regs, topic)) return `the program of ${topic}`
     // What a log's signers say moves the record too, but keeps its rule: that is a new one only once somebody here said it, whatever way it came
-    const line = regs.bindingOf(topic)?.follows?.source, ruleOf = (r: AuthorityRegisters) => (r.sources.get(line!)?.record as SourceRecord | undefined)?.rule
+    const line = programOf(regs, topic)?.follows?.source, ruleOf = (r: AuthorityRegisters) => (r.sources.get(line!)?.record as SourceRecord | undefined)?.rule
     if (line !== undefined && ruleOf(next) !== ruleOf(regs)) return `where the releases for ${topic} come from`
   }
   // What another log says is true for the programs that go by it
-  const readers = new Set(topics.flatMap(topic => regs.bindingOf(topic)?.domain ?? []))
+  const readers = new Set(topics.flatMap(topic => programOf(regs, topic)?.domain ?? []))
   for (const key of readers.size === 0 ? [] : keysChanged(regs.domainSources, next.domainSources)) {
     const domain = key.slice(key.indexOf('/') + 1)
     if (readers.has(domain)) return `which log ${key.slice(0, key.indexOf('/'))} is for ${domain}`
@@ -3455,7 +3478,7 @@ function guardedChange(rule: ApprovalRule, regs: AuthorityRegisters, next: Autho
   if (branches.length > 0 && [...keysChanged(regs.routes, next.routes)].some(key => next.routes.get(key) !== regs.routes.get(key))) return 'who gets which branch'
   // A withdrawn entry never happened: that would undo what was approved
   if (next.withdrawn.size > regs.withdrawn.size) {
-    const domains = new Set(topics.flatMap(topic => regs.bindingOf(topic)?.domain ?? []))
+    const domains = new Set(topics.flatMap(topic => programOf(regs, topic)?.domain ?? []))
     for (const key of keysChanged(regs.withdrawn, next.withdrawn)) for (const domain of domains) if (key.startsWith(domainFactKey(domain, ''))) return `an entry of ${domain}`
   }
   return null
@@ -4114,6 +4137,12 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
         case 'decline_join': {
           const refused = need('admit', PAGE, 'declining a join request')
           if (refused !== null) return refused
+          const asked = next.joinRequests.get(a.principalHex), invite = asked?.inviteId === undefined ? undefined : next.invites.get(asked.inviteId)
+          if (invite !== undefined) {
+            // Else its redemption would still stand: it could ask again, or walk in once the page admits by itself, without a use of the invitation that is in force
+            const left = new Set([deviceSubjectOf(a.principalHex), ...(asked!.accountId === undefined ? [] : [accountSubject(asked!.accountId)])])
+            next.invites.set(asked!.inviteId!, { ...invite, waiting: invite.waiting.filter(who => !left.has(who)) })
+          }
           next.joinRequests.delete(a.principalHex)
           break
         }
@@ -4237,7 +4266,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           break
         }
         case 'open_join': {
-          if (next.banned.has(author)) return reject('AUTHORITY_BANNED', 'this device is banned from the log')
+          if (next.banned.has(me)) return reject('AUTHORITY_BANNED', 'this device is banned from the log')
           if (next.revoked.has(author) || !can(before, me, 'read', PAGE, at)) {
             return reject('AUTHORITY_OPEN_ROLE_REJECTED', 'this page is not open to anyone, or the device was removed')
           }
@@ -4581,6 +4610,8 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
         case 'hide': {
           const refused = need('moderate', PAGE, a.relation === 'withdraw' ? 'withdrawing facts' : 'hiding content')
           if (refused !== null) return refused
+          // Who may do what comes of every entry here: a later one undoes an earlier, and none goes
+          if (a.domain === AUTHORITY_DOMAIN) return reject('AUTHORITY_MALFORMED', 'nobody takes an entry out of the rules')
           if (!next.domainFinality.has(a.domain)) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
           const ordered = hasOrder(next.domainFinality.get(a.domain))
           if (ordered && a.relation === 'withdraw') return reject('AUTHORITY_WITHDRAW_ORDERED', `${a.domain} has an order, and nobody takes a final fact out of it: hide its content, and undo its effect with a new fact`)
@@ -5067,7 +5098,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (current !== undefined && current.convicted !== null) return reject('AUTHORITY_LAW_CONVICTED', 'this program was permanently convicted under this law')
           if (isLawShown(next.shown, a.program, a.law)) return reject('AUTHORITY_LAW_ALREADY_SHOWN', 'this program is already shown under this law')
           if (a.by === 'proof') {
-            if (!holds('bind') && !holds('govern') && !holds('publisher')) return reject('AUTHORITY_UNAUTHORIZED', 'showing a law by direct proof requires bind, govern or publisher')
+            if (!holds('bind') && !holds('govern')) return reject('AUTHORITY_UNAUTHORIZED', 'showing a law by direct proof requires bind or govern')
             if (a.from === undefined || a.lawSpec === undefined || !isLaw(a.lawSpec)) {
               return reject('AUTHORITY_MALFORMED', 'showing a law by proof requires proof hash and lawSpec')
             }

@@ -113,7 +113,6 @@ async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting |
 /** Give the host what waits here. It takes all of it or nothing. */
 export async function giveTogether(session: LogSessionTogetherAccess): Promise<void> {
   const { host, begins, genesis, authoring } = session
-  if (begins === null && typeof host.submitTogether !== 'function') return
   const waiting = await waitingHere(session), sentMs = authoring.now()
   if (waiting === null || waiting.entries.length === 0 || session.session.closed) return
   const content = waiting.content === null ? {} : { content: waiting.content.request }

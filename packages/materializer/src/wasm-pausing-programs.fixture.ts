@@ -1,6 +1,16 @@
 /** Random modules, written byte by byte, for the tests of the pausing pass: operands that lie under calls and loops, blocks with parameters, traps, dead code. */
 import { VAL_F32 as F32, VAL_F64 as F64, VAL_I32 as I32, VAL_I64 as I64, type FunctionType, type NumericType } from './wasm-rules.js'
-import { encodeS64, encodeU32 } from './wasm-instrumentation.js'
+import { encodeU32 } from './wasm-instrumentation.js'
+
+function encodeS64(n: bigint): number[] {
+  const out: number[] = []
+  for (let v = n; ;) {
+    const b = Number(v & 0x7fn)
+    v >>= 7n
+    if ((v === 0n && (b & 0x40) === 0) || (v === -1n && (b & 0x40) !== 0)) return [...out, b]
+    out.push(b | 0x80)
+  }
+}
 
 const TYPES = [I32, I64, F32, F64] as const
 const bytesOf = (value: number, wide: boolean): number[] => { const b = new Uint8Array(8); if (wide) new DataView(b.buffer).setFloat64(0, value, true); else new DataView(b.buffer).setFloat32(0, value, true); return [...b.subarray(0, wide ? 8 : 4)] }

@@ -33,6 +33,25 @@ postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 
 [features]
 wasm-simd = ["p3-blake3/wasm32-simd"]
+# What nobody is given: the trial of a purse, made-up samples, and measuring. The module that ships has none of it (tools/build-zk-seat.ts).
+trial = []
+
+[[bin]]
+name = "chronolog-zk-seat"
+path = "src/main.rs"
+required-features = ["trial"]
+
+[[test]]
+name = "format"
+required-features = ["trial"]
+
+[[test]]
+name = "purse"
+required-features = ["trial"]
+
+[[test]]
+name = "refuses"
+required-features = ["trial"]
 
 [profile.release]
 opt-level = 3

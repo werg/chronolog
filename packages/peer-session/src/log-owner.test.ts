@@ -143,6 +143,15 @@ describe('log-owner MessagePort IPC optimizations', () => {
     expect(remote.isReader(bob.id)).toBe(true)
   })
 
+  it('a client that closes leaves nothing held at the owner, which goes on', async () => {
+    const { app, remote } = await openMultiTopicSession()
+    await remote.signals.join('alpha')
+    expect(app.signals.joined()).toContain('alpha')
+    remote.close()
+    await expect.poll(() => app.signals.joined()).not.toContain('alpha')
+    expect(await app.query('beta', null)).toEqual({ seed: 'beta' })
+  })
+
   it('a client hears of each refused write, and when somebody has seen it', async () => {
     const { app, remote } = await openMultiTopicSession(), told: unknown[] = []
     const off = remote.onRefusal(({ operationId, code, withdrawn }) => told.push([operationId, code, withdrawn ?? false]))

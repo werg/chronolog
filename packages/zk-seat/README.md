@@ -2,6 +2,8 @@
 
 Zero-knowledge Plonky3 BLAKE3 STARK prover and verifier for Chronolog seats and keyless ZK pseudonyms. Matches `@chronolog/crypto` (`memberChanging`, `memberLasting`, `memberCommitment`, `memberTag`) and `@chronolog/state-tree` (`seats` list layout) byte-for-byte.
 
+**Neither the circuit nor its hiding has had an outside review.** The circuit is our own (`rust/zk-seat/src/circuit.rs`): whoever takes such a proof trusts it and our code. `rust/zk-seat/tests/refuses.rs` has the false statements that were tried against it.
+
 Runs in Node.js, browsers, and edge workers (such as Cloudflare Workers) over one zero-filesystem WASI module (`assets/zk-seat.wasm`). External consumers import it via `@chronolog/peer-session/zk-seat` (and `@chronolog/peer-session/zk-seat.wasm` when pre-compiling the module).
 
 ## Exports

@@ -1962,7 +1962,8 @@ pub(crate) mod runtime {
                 Ok(v) => {
                     let _ = g.set(&mut *caller, Val::I32(v as i32));
                     let key = format!("{}.{}", imp.module.as_str(), imp.name);
-                    if let Some(entry) = dl.modules[index].bindings.iter_mut().find(|(k, _)| *k == key) {
+                    // A module may import one entry several times
+                    for entry in dl.modules[index].bindings.iter_mut().filter(|(k, _)| *k == key) {
                         entry.1 = v as i64;
                     }
                 }

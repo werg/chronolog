@@ -48,8 +48,6 @@
 - [Programs whose calls nest deeply](WASM_DEEP_CALLS.md): build-time `compileDeepCalls` transformation for compilers and proof checkers needing deeper stacks than `WASM_MAX_CALL_DEPTH`.
 - [Load once, start from there (`WASM_IMAGES`)](WASM_IMAGES.md): self-imaging Wasm modules (`guests/self-image`) that pre-load libraries once as ordinary `wasi-cas-v1` derivations.
 - [Portable Wasm continuation experiments](WASM_CONTINUATIONS.md): experimental automatic suspension inside guest control flow and Linux userspace boundaries.
-- [Shared work accounting for continuation experiments](WASM_SHARED_WORK.md): separating hard transition caps from soft pause allowances in multi-instance Wasm machines.
-- [Reentrant native scheduling work](NATIVE_INTERRUPT_WORK.md): interrupt-safe accounting across kernel → user → kernel continuation boundaries.
 
 ## Proofs and verification
 
@@ -90,7 +88,6 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/state-tree`](../packages/state-tree/README.md): binary Merkle state tree (`tree.wasm` / `tree-check.wasm`), seat and right proofs, cross-log `shown` verification and `StateParts`.
 - [`@chronolog/home-identity`](../packages/home-identity/README.md): Design S faceted identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll` and Sign in with Home.
 - [`@chronolog/zk-seat`](../packages/zk-seat/README.md): Plonky3 BLAKE3 STARK seat prover and verifier (`zk-seat.wasm`).
-- [`@chronolog/datalog`](../packages/datalog/src/index.ts): a rule language for derived tables, and its incremental engine.
 - [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`LogApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.

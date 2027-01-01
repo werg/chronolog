@@ -1,7 +1,8 @@
 /**
  * The program registries a log declares (docs/SOVEREIGN_DOMAINS.md §4): `name -> { registry, ref,
- * profile }`, in the authority domain. The genesis seeds the standard entries below into every
- * log's registry; a `registry_entry` fact names a new entry or rotates one from its position on. A
+ * profile }`, in the authority domain. A `registry_entry` fact names a new entry or rotates one from
+ * its position on. The standard names below are known in every log from its start, as the programs of
+ * whatever build reads it: they are not in the log's registers, and no root has them (`registryAt`). A
  * lookup is always at a position, so evidence decided under an entry keeps resolving to the ref that
  * held there after a rotation.
  *
@@ -65,10 +66,10 @@ export const BATCH_INTERPRETER_REF = programRef(utf8('chronolog/batch-program/v1
 
 /** The CAS ref of the Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`, docs/CROSS_DOMAIN.md §4). */
 export const ZK_SHOWN_VERIFIER_NAME = 'zk-shown'
-export const ZK_SHOWN_VERIFIER_REF = 'cas:sha256-e5bae1d533efebc288527fbf744a6393203ea211ccf7947de7d160eb011c1966'
+export const ZK_SHOWN_VERIFIER_REF = 'cas:sha256-6015016f904ed0e94f0ce9da391595f7e525f7d4864981c8df94c4bc519a8c24'
 export const ZK_SHOWN_PROFILE = 'zk-shown/v1'
 
-/** The entries every log's registry starts with, besides the interpreter that its genesis names (until a `registry_entry` fact rotates one). */
+/** The programs every log knows by name from its start, besides the interpreter and builtins that its genesis names (until a `registry_entry` fact rotates one). */
 export const STANDARD_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'>> = new Map([
   ['anchor-quorum', { registry: 'finality', ref: ANCHOR_QUORUM_PROGRAM_REF, profile: ANCHOR_QUORUM_PROFILE }],
   ['wasm-native', { registry: 'proof', ref: WASM_NATIVE_CHECKER_CAS_REF, profile: 'wasm-native/v1' }],
@@ -77,13 +78,27 @@ export const STANDARD_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'
   [BATCH_INTERPRETER, { registry: 'interpreter', ref: BATCH_INTERPRETER_REF, profile: 'batch-program/v1' }],
 ] as const)
 
+/**
+ * The standard programs of releases 0.21.1 to 0.22.4, which were under the root of a log's authority then. They only tell what was signed by then
+ * (`AuthorityRoots.signedAs`) and never change: this build's own are above.
+ */
+export const REGISTRY_0_22_4: ReadonlyMap<string, Omit<RegistrySegment, 'from'>> = new Map([
+  ['anchor-quorum', { registry: 'finality', ref: 'cas:sha256-ee300263b677e81be7fb7267c1523302c7f828705208f73d2fa100c134b604d3', profile: 'finality-verifier-v1/anchor-quorum' }],
+  ['wasm-native', { registry: 'proof', ref: 'cas:sha256-cfe7b6d370379c29e6c5807f04bd3adfb89bc788b2055370f3e6b9ce6cd78be8', profile: 'wasm-native/v1' }],
+  ['lean-kernel', { registry: 'proof', ref: 'cas:sha256-bd8900dfc7fb74dd94b8ad12dc5bd4aafdc538da05aabfc8a509a9faee897976', profile: 'lean4-kernel/v1' }],
+  ['zk-shown', { registry: 'proof', ref: 'cas:sha256-e5bae1d533efebc288527fbf744a6393203ea211ccf7947de7d160eb011c1966', profile: 'zk-shown/v1' }],
+  ['batch', { registry: 'interpreter', ref: BATCH_INTERPRETER_REF, profile: 'batch-program/v1' }],
+] as const)
+/** The sequence verifier of then (`SEQUENCE_REGISTRY`), which a log had that began under it. */
+export const SEQUENCE_REF_0_22_4 = 'cas:sha256-7cc16971a4548f5d6ed58392c9220e315202e20f80850d177163de6eed00f91a'
+
 /** The byte ABI of a `settled-sequence` verifier program for certificates of `kind`. */
 export const sequenceProfile = (kind: SequenceKind): string => `finality-verifier-v1/sequence/${kind}`
 
 /**
  * The `settled-sequence` verifiers this client embeds, by registry name (one program judges every
- * kind). A genesis seeds an entry only when one of its domains binds it, so a log in authored order
- * has the registry it always had; a log that rotates a domain to one names it first (`registry_entry`).
+ * kind). A log knows one from its start only where a domain of it begins under it (`beginsUnder`); a
+ * log that rotates a domain to one names it first (`registry_entry`).
  */
 export const SEQUENCE_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'>> = new Map(
   SEQUENCE_KINDS.map(kind => [kind, { registry: 'finality' as const, ref: SEQUENCE_PROGRAM_REF, profile: sequenceProfile(kind) }]),

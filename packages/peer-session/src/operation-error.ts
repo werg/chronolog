@@ -6,6 +6,10 @@ export class SessionError extends Error {
   }
 }
 
+export const unknownTopic = (topic: string): SessionError => new SessionError('UNKNOWN_TOPIC', `UNKNOWN_TOPIC:${topic}`)
+/** The topic is there, and its program can't be asked here: it has none, or that isn't loaded. */
+export const topicNotQueryable = (topic: string): SessionError => new SessionError('SESSION_TOPIC_NOT_QUERYABLE', `SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
+
 /** Only scalar diagnostic fields cross an owner port. No inputs, stack or nested causes. */
 export function errorDetails(error: unknown): Partial<Record<'operationId' | 'reason' | 'outcome' | 'phase', string>> {
   const details: ReturnType<typeof errorDetails> = {}

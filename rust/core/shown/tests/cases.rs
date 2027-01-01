@@ -73,6 +73,8 @@ fn says_the_same_of_every_part_with_a_proof_in_zero_knowledge() {
                     hex(&zk.scope),
                     zk.cohorts_mask.to_string(),
                     zk.valid_at_minute.to_string(),
+                    zk.secret_before_minute.to_string(),
+                    zk.member_since_max_minute.to_string(),
                     zk.least.to_string(),
                     zk.msg_kind.to_string(),
                     zk.to.to_string(),

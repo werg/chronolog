@@ -846,5 +846,26 @@ mod tests {
         let mut tampered = state.clone();
         tampered.host.umask ^= 1;
         assert_ne!(tampered.name(), state.name());
+        // Every other part is in the name too, and none can pass for the one beside it
+        let with = |f: &dyn Fn(&mut ProcessState)| {
+            let mut other = state.clone();
+            f(&mut other);
+            other.name()
+        };
+        let mut names = alloc::vec![
+            state.name(),
+            tampered.name(),
+            with(&|s| s.salt[0] ^= 1),
+            with(&|s| s.memory_name[31] ^= 1),
+            with(&|s| s.slices += 1),
+            with(&|s| s.fuel += 1),
+            with(&|s| core::mem::swap(&mut s.slices, &mut s.fuel)),
+            with(&|s| s.frames.push(s.globals.remove(0))),
+            with(&|s| s.globals.clear()),
+            with(&|s| s.host.tmp_root = None),
+        ];
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 10);
     }
 }

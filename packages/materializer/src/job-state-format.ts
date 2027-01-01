@@ -6,7 +6,7 @@
  * Any field present in a checkpoint that this binary format cannot represent MUST throw
  * `JOB_SLICE_UNSUPPORTED_FIELD:<name>`, refusing the proof by name.
  */
-import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeCanonicalCbor, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, compareCodePoints, concatBytes, decodeCanonicalCbor, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, computeCasHash, parseCasRef, readBlobDag, tryDecodeMerklePageManifest, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import type { StoredContent } from './paged-file.js'
 import type { StoredSignals } from './process-signals.js'
@@ -127,7 +127,6 @@ class BinWriter {
   finish(): Uint8Array { return this.#buf.slice(0, this.#len) }
 }
 
-const byUtf8 = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
 const byNum = (a: number, b: number): number => a - b
 
 export interface EncodedProcessState {
@@ -337,35 +336,35 @@ export async function encodeCheckpointProcessState(
     hw.optI32(f.contentOf)
   }
 
-  const overlayFiles = Object.entries(hostObj.overlayFiles).sort(([a], [b]) => byUtf8(a, b))
+  const overlayFiles = Object.entries(hostObj.overlayFiles).sort(([a], [b]) => compareCodePoints(a, b))
   hw.u32(overlayFiles.length)
   for (const [path, content] of overlayFiles) { hw.str(path); hw.contentRef(content) }
 
-  const deletedPaths = [...hostObj.deletedPaths].sort(byUtf8)
+  const deletedPaths = [...hostObj.deletedPaths].sort(compareCodePoints)
   hw.u32(deletedPaths.length)
   for (const p of deletedPaths) hw.str(p)
 
-  const overlayDirs = [...(hostObj.overlayDirs ?? [])].sort(byUtf8)
+  const overlayDirs = [...(hostObj.overlayDirs ?? [])].sort(compareCodePoints)
   hw.u32(overlayDirs.length)
   for (const p of overlayDirs) hw.str(p)
 
-  const flushedPaths = [...(hostObj.flushedPaths ?? [])].sort(byUtf8)
+  const flushedPaths = [...(hostObj.flushedPaths ?? [])].sort(compareCodePoints)
   hw.u32(flushedPaths.length)
   for (const p of flushedPaths) hw.str(p)
 
-  const modes = Object.entries(hostObj.modes ?? {}).sort(([a], [b]) => byUtf8(a, b))
+  const modes = Object.entries(hostObj.modes ?? {}).sort(([a], [b]) => compareCodePoints(a, b))
   hw.u32(modes.length)
   for (const [p, m] of modes) { hw.str(p); hw.u32(m) }
 
-  const times = Object.entries(hostObj.times ?? {}).sort(([a], [b]) => byUtf8(a, b))
+  const times = Object.entries(hostObj.times ?? {}).sort(([a], [b]) => compareCodePoints(a, b))
   hw.u32(times.length)
   for (const [p, t] of times) { hw.str(p); hw.u64(BigInt(t)) }
 
-  const symlinks = Object.entries(hostObj.symlinks ?? {}).sort(([a], [b]) => byUtf8(a, b))
+  const symlinks = Object.entries(hostObj.symlinks ?? {}).sort(([a], [b]) => compareCodePoints(a, b))
   hw.u32(symlinks.length)
   for (const [p, target] of symlinks) { hw.str(p); hw.str(target) }
 
-  const inodes = Object.entries(hostObj.inodes ?? {}).sort(([a], [b]) => byUtf8(a, b))
+  const inodes = Object.entries(hostObj.inodes ?? {}).sort(([a], [b]) => compareCodePoints(a, b))
   hw.u32(inodes.length)
   for (const [p, ino] of inodes) { hw.str(p); hw.u64(ino) }
   hw.u64(hostObj.inodesChosen ?? 0)

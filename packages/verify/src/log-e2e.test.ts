@@ -539,6 +539,10 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(persistentFork.descriptor.stateRoot).not.toBe(sharedCpRoot)
     expect(persistentFork.childLogId).toBeDefined()
     expect(persistentFork.inheritedGroupKeys?.get(groupId)?.get(epochKeyCommitment(epoch1Key))).toEqual(epoch1Key)
+    // The fork's own log goes on under a key of its own, which the parent never had
+    const forkKey = persistentFork.groupKeys!.get(groupId)!.key
+    expect(epochKeyCommitment(forkKey)).not.toBe(epochKeyCommitment(epoch1Key))
+    expect(parentSession.getGroupKey(groupId, epochKeyCommitment(forkKey))).toBeNull()
 
     // Deleting the parent takes its content; the child log in the same store goes on
     expect(await host.hasCasNode(parentOnlyBlob)).toBe(true)
@@ -591,6 +595,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(cleanFork.cleanForkResult?.tablesReconstructed).toEqual(['public_docs'])
     expect(cleanFork.cleanForkResult?.rowsCopied).toBe(1)
     expect(cleanFork.inheritedGroupKeys).toBeUndefined() // Clean forks NEVER inherit parent epoch keys!
+    expect(cleanFork.groupKeys).toBeUndefined()
     expect(cleanFork.childLogId).toBeDefined()
   })
 

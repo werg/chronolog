@@ -25,7 +25,7 @@ use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 #[cfg(feature = "slices")]
 use chronolog_wasi_proof_core::classify;
 use chronolog_wasi_proof_core::{conclude, fit, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINE_MASK, LINKER, MEMORY, MEMORY_MASK, MODULES, MOST_ARGUMENTS, NAMED, OWNER, OWNER_MASK};
+use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINE_MASK, LINKER, MEMORY, MEMORY_MASK, MODULES, MOST_ARGUMENTS, OWNER, OWNER_MASK};
 use linker::{File, Linkable, Linker};
 use runtime::{bear, bytes, claim, enter, give, must, no, number, refuse, room, say, see};
 
@@ -621,8 +621,6 @@ fn whole() {
     let (mut inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());
     inv.proven = Some(proven);
     drop(asked);
-    // A proof that shows which lines ran has nothing to hide
-    must(number(Space::Facts, 8 * NAMED as u32) == 0 || inv.salt == [0; 32]);
     // In place of a module stands its hash
     let root = |hash: &[u8]| Digest::try_from(hash).unwrap_or_else(|_| no());
     let id = ModuleIdentity { module: root(&module) };

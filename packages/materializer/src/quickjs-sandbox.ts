@@ -61,6 +61,7 @@ import { BuiltinRejectedError, isOwnSqliteBuiltin, keptSqliteBuiltin, loadSqlite
 import { endTopCall, prepareVmSlots, retainVmImage, touchVmImage, vmImageSlot, vmMemoryShows, vmSlotsReady } from './quickjs-images.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError, isHostStackOverflow, ReducerStuckError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
+import type { SqliteBuiltinDriver, SqliteDbHandle, SqliteExecOptions, SqliteIntrospectionHooks } from './sqlite-driver.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
 export const QUICKJS_RUNTIME_ID = DEFAULT_RUNTIME_MANIFEST.js
@@ -68,7 +69,6 @@ export const CRYPTO_BUILTIN_ID = 'crypto@6'
 
 /** Verified P-256 results the `chronolog:crypto` builtin remembers (ML-DSA-65 results live in `verifyMLDSA65Sync`). */
 const VERIFY_MEMO_ENTRIES = 8192
-const verifyMemo = new Map<string, boolean>()
 
 /**
  * A signature check is a pure function of (algorithm, public key, signature, message), so its
@@ -76,6 +76,7 @@ const verifyMemo = new Map<string, boolean>()
  * reduce and every nested query costs one verification. The caller charges fuel
  * before asking, so fuel and results never depend on a hit. Keyed by the message's SHA-256.
  */
+const verifyMemo = new Map<string, boolean>()
 
 function memoVerify(key: string, message: Uint8Array, verify: () => boolean): boolean {
   const full = `${key}:${bytesToHex(sha256Sync(message))}`
@@ -219,7 +220,6 @@ export function quickjsNestedStackBytes(sourceChars: number, enclosingBytes: num
 /** Matches QuickJS's own stack-limit errors (call recursion, parser, regexp compiler). */
 const QUICKJS_STACK_ERROR = /^(?:Maximum call stack size exceeded|stack overflow)$/u
 
-import type { SqliteBuiltinDriver, SqliteDbHandle, SqliteExecOptions, SqliteIntrospectionHooks } from './sqlite-driver.js'
 export type {
   SqliteBuiltinDriver, SqliteDbHandle, SqliteDdlAllowlist, SqliteExecOptions, SqliteExecResult, SqliteIntrospectionHooks, SqliteQueryResult,
 } from './sqlite-driver.js'
@@ -547,11 +547,23 @@ function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloa
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   // The enclosing runtimes' stack decides the nested one's (`quickjsNestedStackBytes`).
   // What `ctx.can()` answers from isn't in it: a query that asked is not remembered (`PurityProbe`).
+  // Nor is what content the call may name: `namesOwnContent`.
   return JSON.stringify([
-    depth, enclosingStackBytes, input.local === true, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
+    depth, enclosingStackBytes, input.local === true, input.domains !== undefined, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
     input.interpreter ?? null, input.maxMemoryBytes, jsonDigest(input.state).hash,
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) +
     '\u0000' + payloadJson
+}
+
+/**
+ * Whether the content that `value` names is all named by the query's own state or config, which its memo key holds. Any
+ * other is for the call to allow (`contentReads`, the topics): a call that doesn't must run the query, and fail.
+ */
+function namesOwnContent(value: JsonValue, input: ReducerInvocationInput): boolean {
+  const named = contentResourceHashes([value])
+  if (named.length === 0) return true
+  const own = new Set(contentResourceHashes([input.state, input.config ?? null]))
+  return named.every(hash => own.has(hash))
 }
 
 /** Per-invocation entry module name (also what a reducer resolves `__chronolog_entry__` to). */
@@ -660,6 +672,7 @@ function txJson(input: ReducerInvocationInput): JsonValue {
  * remains available to reducers, and lock out `Date`, `performance`, `Intl`, `WeakRef`, and
  * `FinalizationRegistry` in `DETERMINISM_PRELUDE` (`quickjs-prelude.ts`).
  */
+
 /**
  * Per-invocation-tree stack state shared with nested queries. `exhausted` latches any stack
  * exhaustion that must end the whole invocation; `corrupted` marks a host-native overflow that
@@ -770,19 +783,6 @@ export class QuickJsSandbox {
     }
   }
 
-  /**
-   * Whether this sandbox may run an image whose phase 1 imported `installed`, as a fresh phase 1
-   * would let it: images are shared per engine module, so another sandbox (another session, another
-   * runtime) may have built it. The import of a provided builtin goes through this sandbox's
-   * runtime, and every use is noted (prefetch hints read it).
-   */
-  #imageBuiltinsProvided(installed: readonly HostBuiltin[], logId: string | null): boolean {
-    const builtins = this.#builtins
-    if (builtins === undefined) return true
-    if (installed.includes('chronolog:sqlite')) builtins.noteUse('chronolog:sqlite', logId)
-    return true
-  }
-
   get sqliteBuiltinId(): string | null {
     return this.#sqliteDriver?.builtinId ?? null
   }
@@ -863,14 +863,12 @@ export class QuickJsSandbox {
     this.#nestedQueryMemo.clear()
   }
 
-  /**
-   * Inspect a module CAS node (demand-paging if needed) to check whether it is a pure-WASM package.
-   */
   #rememberNestedQuery(key: string, value: JsonValue, charges: FuelRecording): void {
     if (this.#nestedQueryMemo.size >= NESTED_QUERY_MEMO_MAX) this.#nestedQueryMemo.delete(this.#nestedQueryMemo.keys().next().value!)
     this.#nestedQueryMemo.set(key, { value, charges })
   }
 
+  /** What the module CAS node `hash` is: a package, or source text. */
   #inspectCasModuleSync(
     hash: string,
     cas: ContentAddressedStore,
@@ -906,9 +904,7 @@ export class QuickJsSandbox {
   }
 
   /**
-   * Execute one deterministic reduce/query/describe/derive call.
-   * Automatically dispatches runtime === 'wasm-pure' packages to WasmSandbox and
-   * JS/hybrid packages to a fresh isolated QuickJSContext with 2-arg scoped resolution.
+   * Execute one deterministic reduce/query/describe/derive call, in a context of its own.
    */
   async invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
     if (input.unmetered !== true && input.perfLabel === undefined) return this.#invokeTop(input)
@@ -943,7 +939,7 @@ export class QuickJsSandbox {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
 
-    // Demand-page loop for both pure-WASM and QuickJS invocations (each attempt starts a fresh
+    // Demand-page loop (each attempt starts a fresh
     // budget, so the outcome never depends on how many attempts a replica needed). A fault on a
     // node this store holds loads it (with its siblings and descendants) and retries: a node faulted
     // the first time is free, since each such fault loads a distinct node of a finite graph. Only
@@ -1088,13 +1084,15 @@ export class QuickJsSandbox {
       logId: input.logId,
       ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
       ...(input.declaredCapabilities === undefined ? {} : { declaredCapabilities: input.declaredCapabilities }),
+      ...(input.lawShown === undefined ? {} : { lawShown: input.lawShown }),
       ...(input.foldHeads === undefined ? {} : { foldHeads: input.foldHeads }),
       ...(input.contentReads === undefined ? {} : { contentReads: input.contentReads }),
       state: topicState,
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
       ...(input.domainLabel === undefined ? {} : { domainLabel: input.domainLabel }),
-      ...(input.domains === undefined ? {} : { domains: input.domains }),
+      // Never for a reduce, nor for what it asks
+      ...(input.domains === undefined || input.method !== 'query' ? {} : { domains: input.domains }),
       ...(input.onDomainRead === undefined ? {} : { onDomainRead: input.onDomainRead }),
       ...(binding.config === undefined ? {} : { config: binding.config }),
       cas: input.cas,
@@ -1132,7 +1130,7 @@ export class QuickJsSandbox {
       }
       throw new Error(`TOPIC_QUERY_FAILED:${nestedRes.code}:${nestedRes.detail ?? ''}`)
     }
-    if (charges !== null && !purity.touched && !stack.exhausted && !vmMemoryShows()) this.#rememberNestedQuery(memoKey, nestedRes.value, charges)
+    if (charges !== null && !purity.touched && !stack.exhausted && !vmMemoryShows() && namesOwnContent(nestedRes.value, nestedInput)) this.#rememberNestedQuery(memoKey, nestedRes.value, charges)
     return nestedRes.value
   }
 
@@ -1193,8 +1191,11 @@ export class QuickJsSandbox {
     if (slot === undefined) throw new HostReadPendingError('interpreter', () => prepareVmSlots(engine, depth))
     let image = imageKey === null ? undefined : touchVmImage<VmShell>(slot, imageKey)
     if (image !== undefined && !this.#imageModulesAvailable(image.shell.modules, input.cas, input.casPartition === 'public' ? 'public' : 'any')) image = undefined
-    if (image !== undefined && !this.#imageBuiltinsProvided(image.shell.installed, input.logId ?? null)) image = undefined
-    if (image !== undefined) perfCount('vm.image.restore')
+    if (image !== undefined) {
+      perfCount('vm.image.restore')
+      // Another sandbox's phase 1 may have built it: the use is noted here too (prefetch hints read it)
+      if (image.shell.installed.includes('chronolog:sqlite')) this.#builtins?.noteUse('chronolog:sqlite', input.logId ?? null)
+    }
     slot.begin(image)
     engine.watch?.begin(slot.qjs)
     const runtime = image !== undefined ? image.runtime : slot.qjs.newRuntime()
@@ -1289,11 +1290,6 @@ export class QuickJsSandbox {
     /** Roots this invocation produced or read out of a tree: reachable from its output or state, never an input. */
     const producedRoots = new Set<string>()
     let stateRoots: ReadonlySet<string> | null = null
-    /**
-     * A page or prolly root the reducer opened. A root reachable from the invocation's own state (or
-     * produced by it) is state, which GC already follows; any other root came from the operation (its
-     * payload or a foreign source), so it is a replay input and reported like `chronolog:cas` reads.
-     */
     /** Content an invocation under `contentReads` may open: see `ReducerInvocationInput.contentReads`. */
     const contentScope = input.contentReads
     let declaredContent: ReadonlySet<string> | null = null
@@ -1323,6 +1319,11 @@ export class QuickJsSandbox {
       stack.undeclaredContent ??= hash
       throw new Error(`CONTENT_UNDECLARED:${hash}`)
     }
+    /**
+     * A page or prolly root the reducer opened. A root reachable from the invocation's own state (or
+     * produced by it) is state, which GC already follows; any other root came from the operation (its
+     * payload or a foreign source), so it is a replay input and reported like `chronolog:cas` reads.
+     */
     const reportRootRead = (hash: string): void => {
       admitContent(hash)
       if (input.onCasRead === undefined || producedRoots.has(hash)) return
@@ -2568,7 +2569,8 @@ export class QuickJsSandbox {
         /** `ctx.dump`, with strings read exactly (objects already cross as well-formed JSON text). */
         const exactDump = (h: QuickJSHandle): unknown => ctx.typeof(h) === 'string' ? exactString(h) : ctx.dump(h)
         /** Host half of the JSON view bridge for this invocation (`vm-json-bridge.ts`). */
-        const bridge = new JsonBridge(units => fuel.charge(units))
+        // As ticks: the schedule has no counter for values that go in and out, and their work is not for nothing
+        const bridge = new JsonBridge(units => fuel.chargeResource('jsTicks', units, units))
         /** The VM view of a host JSON value; the result (or the VM exception) is owned by the caller. */
         const vmView = (value: JsonValue) => {
           const textH = ctx.newString(bridge.root(value))
@@ -2659,7 +2661,7 @@ export class QuickJsSandbox {
               const domainName = vmString(args[0])
               const topicName = vmString(args[1])
               const target = resolveSiblingDomain(domainName)
-              const { topicBindings: _omitTopicBindings, ...baseInput } = input
+              const { topicBindings: _omitTopicBindings, foldHeads: _omitFoldHeads, ...baseInput } = input
               const domainInput: ReducerInvocationInput = {
                 ...baseInput,
                 domainLabel: target.label,
@@ -2793,6 +2795,9 @@ export class QuickJsSandbox {
               return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? programErrorText(moduleLoadState.error) : formatJsError(dumped) }
             }
             entry = loadRes.value
+            // A program may catch what a refused growth threw: such an instance is never captured
+            settleGrowth()
+            if (stack.hostFault !== null) throw stack.hostFault
             if (interruption !== null) throw interruption as Error
             if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
             if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
@@ -2937,7 +2942,7 @@ export class QuickJsSandbox {
           const withUsage = input.costSchedule !== undefined || input.reportUsage === true ? { usage: fuel.usage() } : {}
           return { ok: false, code, detail, ...withUsage }
         }
-        const withUsage = input.costSchedule !== undefined || input.reportUsage === true ? { usage: fuel.usage() } : {}
+        let withUsage = input.costSchedule !== undefined || input.reportUsage === true ? { usage: fuel.usage() } : {}
         settleGrowth()
         if (stack.hostFault !== null) throw stack.hostFault
         if (interruption !== null) throw interruption as Error
@@ -2950,7 +2955,8 @@ export class QuickJsSandbox {
 
         let value: JsonValue
         try {
-          value = bridge.import(runResult.json)
+          // It pays for taking its result out, whether that is one or not
+          try { value = bridge.import(runResult.json) } finally { if ('usage' in withUsage) withUsage = { usage: fuel.usage() } }
         } catch (err) {
           if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted', ...withUsage }
           return { ok: false, code: 'vm:invalid_output', detail: programErrorText(err), ...withUsage }

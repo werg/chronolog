@@ -167,6 +167,11 @@ export interface LogBranch {
   /** Rebase a local branch onto the parent log's current state (or sync a shared branch). */
   rebase(): Promise<LogBranchRebaseResult>
   /**
+   * Shared only. Let a member of the parent into the branch (needs `admit` there, which whoever opened it has), with the keys of its private domains.
+   * Then `joinBranch(branch.genesis)` works for them.
+   */
+  admit?(principalHex: string, role?: string): Promise<void>
+  /**
    * Roll back a local branch to the first `toIndex` pending entries (`0 <= toIndex <= pending.length`),
    * refolding cleanly from the parent base and persisting the rolled-back state.
    */

@@ -4,7 +4,7 @@ import type { KeptProgram, SetReducerInput } from './introduced-topics.js'
 import { type DomainFoldHeads, type DomainRows, type SharedMap, TopicPageMiss, decodeAnyEntry, draftOf, flowRulePermitsRead, isZkShownProof } from '@chronolog/kernel'
 import type { ZkSeatRuntime } from '@chronolog/zk-seat'
 import type { DomainReadSnapshot } from '@chronolog/materializer'
-import { ASKED_MS, claimAsk, CLAIMS_LATEST_MS, CLAIMS_TOGETHER_MS, OwedClaims, waitsForClaim, type ClaimAsk, type ClaimPeers, type ClaimsTaken } from './claims-needed.js'
+import { ASKED_MS, claimAsk, CLAIMS_LATEST_MS, CLAIMS_TOGETHER_MOST_MS, OwedClaims, waitsForClaim, type ClaimAsk, type ClaimPeers, type ClaimsTaken } from './claims-needed.js'
 import { domainCut, DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateRef } from './domain-tree.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
@@ -14,6 +14,7 @@ import { exactNames, needsBindingSync, takesOver, syncBinding } from './binding-
 import { type EntryOffer, LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { HAS_DIGITS } from './log-session-types.js'
+import { topicNotQueryable, unknownTopic } from './operation-error.js'
 import { familyListing, authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
 import { domainLabel, domainsOf, domainWith, foldEngineOptionsOf, fuelOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
 import { AtHost, type HostWatch } from './at-host.js'
@@ -57,7 +58,7 @@ import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, D
 import type { OrderedRules } from './ordered-rules.js'
 import type { BootRequest, CertificatePage, DomainFinality, DomainReached, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, DEFAULT_SQLITE_BUILTIN, QUICKJS_INTERPRETER_REF, SQLITE_BUILTIN_REF, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF, type RegistryKind } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, DEFAULT_SQLITE_BUILTIN, QUICKJS_INTERPRETER_REF, SEQUENCE_REGISTRY, SQLITE_BUILTIN_REF, STANDARD_REGISTRY, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF, type RegistryKind } from './program-registry.js'
 import { PROGRAM_MAX_BYTES, programRef } from './program-bodies.js'
 import type { ExportCache, ExportCacheStats } from './domain-exports.js'
 
@@ -89,7 +90,7 @@ interface BodyPeer {
 import type { Approver } from './log-approver.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, reportFault, sha256Sync, principalOf, type PrincipalId, hexToBytes, ROOT_TOPIC, takeOldest, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
+import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, reportFault, sha256Sync, principalOf, type PrincipalId, hexToBytes, ROOT_TOPIC, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
 import { preloadRights } from '@chronolog/authority/rights'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
@@ -127,6 +128,7 @@ import type {
   DerivationAnswer,
   ProgramBuilds,
   ProgramBuildClaim,
+  SettledAnswer,
   WasmContinuationCompileOptions,
   DerivationStep,
   VerifyTally,
@@ -347,6 +349,8 @@ import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.
 
 /** So long after it folded or heard votes a session compares the roots that others signed with its own, and at most so many of a domain, the latest ones. */
 const COMPARE_AFTER_MS = 1_000, MAX_COMPARED = 16
+/** Of so many unknown domains at most this device remembers that it asked for their rules. */
+const MOST_RULES_ASKED = 256
 /** Where several write a topic, a voter waits so long past an entry's date before it names it: an earlier one may still be on its way. */
 const SHARED_TOPIC_WAIT_MS = 300
 /** How often work that needs a domain at rest lets writes go first. */
@@ -840,7 +844,7 @@ interface PackArrived { readonly newBytes: number; readonly nodes: readonly { re
 /** A pack on its way into `cas`. */
 interface PackComing { readonly cas: ContentAddressedStore; readonly host: LogServiceApi; readonly request: SharedRequest<PackFetched | null, PackArrived> }
 /** What a run computed, where it says so. */
-function fuelRun({ usage, output }: DerivationAnswer): number | undefined {
+function fuelRun({ usage, output }: SettledAnswer & { readonly output?: JsonValue }): number | undefined {
   const used = usage ?? (output as { readonly usage?: UsageVector } | null)?.usage
   return used === undefined ? undefined : computingFuel(meteredUsage(used), DEFAULT_COST_SCHEDULE)
 }
@@ -1247,7 +1251,7 @@ export class LogSession {
   }
 
   /** Every derivation answer this replica's folds learned, and how it knows it (`basis`: executed, claimed or proven). */
-  derivationAnswers(): readonly DerivationAnswer[] {
+  derivationAnswers(): readonly SettledAnswer[] {
     return [...this.#derivationAnswers.values()]
   }
 
@@ -1415,8 +1419,8 @@ export class LogSession {
     return ensureDerivations(this.#derivationAccess)
   }
   /** Derivation answers this session's folds learned, by execution key: how each is known (executed or claimed). */
-  readonly #derivationAnswers = new Map<string, DerivationAnswer>()
-  /** The latest of `#derivationAnswers` for each descriptor (`#latestAnswer`). */
+  readonly #derivationAnswers = new Map<string, SettledAnswer>()
+  /** The latest of them for each descriptor, whole (`#latestAnswer`). */
   readonly #latestAnswers = new Map<string, DerivationAnswer>()
   /** Writes this device prepares that an abort may stop, by entry id (`simulate`). */
   readonly #abortable = new Map<string, AbortSignal>()
@@ -1965,7 +1969,7 @@ export class LogSession {
             this.#costs.add(a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps')
             // A process this replica follows by claims: its program may come while idle
             if (!isPrivate && a.basis === 'claimed' && a.profile === 'wasi-proc-v3') this.#idleProgram(binding, a.request.fn)
-            this.#derivationAnswers.set(a.keys.execKey, a)
+            this.#derivationAnswers.set(a.keys.execKey, this.#derivations!.settledAnswer(a))
             // The latest is the last
             this.#latestAnswers.delete(a.request.fn)
             this.#latestAnswers.set(a.request.fn, a)
@@ -3354,8 +3358,8 @@ export class LogSession {
     const from = first !== null && sameStep(first.under, step) && first.cut.throughMs > (last?.through ?? Number.NEGATIVE_INFINITY) ? { throughMs: first.cut.throughMs, root: first.stateRoot } : null
     const at = from ?? (last === null ? null : { throughMs: last.through, root: last.root })
     if (at === null || at.throughMs < view.startsAtMs || at.throughMs > (this.#decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
-    const { registers } = view.atTime(at.throughMs)
-    if (this.#authorityRoots.rootOf(registers) !== at.root) return null
+    const registers = this.#authorityRoots.signedAs(view.atTime(at.throughMs).registers, at.root)
+    if (registers === null) return null
     const votes = offered !== null && from !== null ? offered.votes : (await this.#entries.opened(votesDomain(AUTHORITY_DOMAIN), new Set(last!.votes))).map(showRoot)
     return { throughMs: at.throughMs, votes, registers }
   }
@@ -3566,7 +3570,7 @@ export class LogSession {
     if (!captured) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const program = captured.programOf(topic)
     if (isBatch(program)) return (await this.#batchCalls()).ask(program, input as BatchQuery, captured.states, topic, this.#now())
-    if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
+    if (program === undefined) throw topicNotQueryable(topic)
     const read = new Set([topic])
     // Retry a cold read against the pinned cut. Even read-ahead must use
     // this cut's roots and label, never the current domain's replacements.
@@ -3899,6 +3903,12 @@ export class LogSession {
     const programs = hashes.filter(hash => this.#registryNames(casRef(hash), 'interpreter') || this.#registryNames(casRef(hash), 'builtin')), rest = hashes.filter(hash => !programs.includes(hash))
     const open = rest.filter(hash => !this.#behindCopies.has(hash)), others = rest.filter(hash => this.#behindCopies.has(hash))
     await Promise.all([...programs.map(hash => this.#interpreterHere(casRef(hash))), open.length > 0 && this.fetchContent(open, undefined, { isPublic: true }), others.length > 0 && this.fetchContent(others)])
+  }
+
+  /** `program` as `bindTopic` names it in the log: whoever names it so beforehand names the same program. */
+  asBound<T extends Omit<BindTopicParams, 'domain' | 'topic'>>(domain: string, program: T): Promise<T> {
+    this.#assertOpen()
+    return this.#nameable(domain, program)
   }
 
   /** `program` as a binding of `domain` may name it to anybody (`OwnContent.bound`). It throws where it names private content that would have to go out openly. */
@@ -5289,8 +5299,9 @@ export class LogSession {
       ...(module === undefined || was === undefined ? {} : { from: { programHash: was.programHash, revision: was.revision } }),
       ...(state === undefined ? {} : { state }), ...(sealed === undefined ? {} : { sealed }), ...(owner === undefined ? {} : { owner }), ...(below === undefined ? {} : { below }),
     }
-    const content = contentResourceHashes([input])
-    if (content.length > 0) await this.#contentAhead(content)
+    const content = contentResourceHashes([input]), isPrivate = this.#modulePrograms !== null && this.#states.epochs(this.domainOf(topic)) !== null
+    // In a private domain it goes out with the write, what is private of it as sealed copies (`authorCommand`)
+    if (content.length > 0 && !isPrivate) await this.#contentAhead(content)
     return { topic, command: SET_REDUCER, input, content }
   }
 
@@ -7256,7 +7267,7 @@ export class LogSession {
     const hash = engine.programAt(topic)
     const program = hash === undefined ? undefined : programs?.get(hash, engine.domain)
     if (isBatch(program)) return program.ask(input, name => engine.batchTopic(name), topic, this.#now())
-    if (program === undefined || engine.getBinding(topic) === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
+    if (program === undefined || engine.getBinding(topic) === undefined) throw topicNotQueryable(topic)
     const read = this.#programReadContext(engine, topic)
     return this.#faultingIn(read.source, () => program.query(engine.getTopicState(topic), input, read), read.read)
   }
@@ -7377,7 +7388,7 @@ export class LogSession {
   async results(topic: string, options: { readonly limit?: number } = {}): Promise<readonly WriteResult[]> {
     this.#assertOpen()
     const domain = this.readDomainOf(topic)
-    if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+    if (domain === undefined) throw unknownTopic(topic)
     if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1)) throw new Error('RESULTS_LIMIT_INVALID')
     await this.arrived([domain])
     if (this.#deferredFoldDomains.has(domain)) await this.flushDeferredFolds(domain)
@@ -7450,7 +7461,7 @@ export class LogSession {
         this.#claimsDue()
         // Where it fails they are owed on, and the next fold or sync tries again
       }, () => undefined)
-    }, { awaited: ms <= CLAIMS_TOGETHER_MS })
+    }, { awaited: ms <= CLAIMS_TOGETHER_MOST_MS })
   }
 
   /** `listener` hears each time claims went into the outbox by themselves: they go to the service with the next `publishPending` or sync. */
@@ -7735,7 +7746,8 @@ export class LogSession {
   #rulesOrdered(): boolean { return hasOrder(this.#finalityBindings(AUTHORITY_DOMAIN)) }
   /** The authority starts from this state. */
   #startAuthority(base: Parameters<LogAuthorityView['installBase']>[0]): void {
-    this.#ensureAuthorityView().installBase(base)
+    // Kept or signed by an earlier build: judged as if this device had folded every entry itself
+    this.#ensureAuthorityView().installBase({ ...base, registers: base.registers.inThisForm() })
     this.#heedDomains()
     const { order } = base.registers
     if (order === null) return
@@ -7970,8 +7982,8 @@ export class LogSession {
     if (!this.owesInterpreter || this.#savesData() || this.foregroundBusy || this.#pendingOutbox.length > 0) return
     this.#carried = true
     await this.#whileOpen(async () => {
-      const host = this.host!, { carryInterpreter } = await import('./interpreter-in-log.js')
-      if (!await carryInterpreter(this.#genesis.interpreter, this.#contentProbe(host), (cas, hashes, root) => this.#requested(() => this.#putNodes(cas, host, hashes, [root])))) return
+      const host = this.host!, [{ carryBody }, { ownBody }] = await Promise.all([import('./body-in-log.js'), import('./interpreter-in-log.js')])
+      if (!await carryBody(this.#genesis.interpreter, ownBody, this.#contentProbe(host), (cas, hashes, root) => this.#requested(() => this.#putNodes(cas, host, hashes, [root])))) return
       this.#at.holds.add(parseCasRef(this.#genesis.interpreter))
       this.#interpreterThere = true
       this.#store?.putInterpreterThere(true)
@@ -8003,12 +8015,12 @@ export class LogSession {
     this.#carryingBuiltins = true
     try {
       await this.#whileOpen(async () => {
-        const host = this.host!, { carryBuiltin, ownSqliteBody } = await import('./builtin-in-log.js')
+        const host = this.host!, [{ carryBody }, { ownSqliteBody }] = await Promise.all([import('./body-in-log.js'), import('./builtin-in-log.js')])
         const getBody = async (): Promise<Uint8Array | null> => {
           const raw = options?.getWasmBytes !== undefined ? await options.getWasmBytes() : undefined
           return ownSqliteBody(raw)
         }
-        if (!await carryBuiltin(SQLITE_BUILTIN_REF, getBody, this.#contentProbe(host), (cas, hashes, root) => this.#requested(() => this.#putNodes(cas, host, hashes, [root])))) return
+        if (!await carryBody(SQLITE_BUILTIN_REF, getBody, this.#contentProbe(host), (cas, hashes, root) => this.#requested(() => this.#putNodes(cas, host, hashes, [root])))) return
         this.#carriedBuiltins = true
         this.#at.holds.add(parseCasRef(SQLITE_BUILTIN_REF))
         this.#builtinsThere = true
@@ -8029,8 +8041,8 @@ export class LogSession {
 
   /** Whether an entry of the log's registry, at any position, names `ref` (as a program of `kind`). */
   #registryNames(ref: string, kind?: RegistryKind): boolean {
-    const registry = this.#authorityView?.latest().registers.registry
-    return [...(registry?.values() ?? [])].some(segments => segments.some(s => s.ref === ref && (kind === undefined || s.registry === kind)))
+    const registry = this.#authorityView?.latest().registers.registry, standard = [...STANDARD_REGISTRY.values(), ...SEQUENCE_REGISTRY.values()]
+    return [...(registry?.values() ?? []), standard].some(segments => segments.some(s => s.ref === ref && (kind === undefined || s.registry === kind)))
   }
 
   /** Put the interpreter `ref` where reducers read it, which is this device's CAS. One that can't be had stays missing, and what needs it waits. */
@@ -8177,6 +8189,7 @@ export class LogSession {
   /** Entries of `domain` came, and the rules held here name no such domain: they wait, and the service is asked for the rules once. */
   #askForRules(domain: string): void {
     if (this.#rulesAskedFor.has(domain) || this.host === null || !this.#online) return
+    if (this.#rulesAskedFor.size >= MOST_RULES_ASKED) this.#rulesAskedFor.clear()
     this.#rulesAskedFor.add(domain)
     void this.#refreshAuthority().catch(() => undefined)
   }
@@ -8596,10 +8609,9 @@ export class LogSession {
     return this.#readyFor([{ shown: shown?.rows ?? [], says }])
   }
 
-  /** Before these are folded, onto such registers: the code that judges them is here, which a fold can't wait for. */
   /** Lazily loaded Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`), null until an entry carries a `proof: ['zk', ...]` part. */
   #zkRuntime: ZkSeatRuntime | null = null
-  /** Deterministic verification cache for `law_show` (`by: 'proof'`), keyed by `lawProofKey(...)`. */
+  /** What each `law_show` (`by: 'proof'`) of the log came to, by `lawProofKey`. All stay: a fold of the rules that lacked one would wait for it, and it can't ask. */
   readonly #lawProofCache = new Map<string, Exclude<LawProofCheckResult, string>>()
 
   async #ensureLawProofCheck(): Promise<void> {
@@ -8614,6 +8626,7 @@ export class LogSession {
     }
   }
 
+  /** Before these are folded, onto such registers: the code that judges them is here, which a fold can't wait for. */
   async #readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[], registers?: FoldsOnto): Promise<void> {
     if (this.#laneRuntime === null && (this.#ordersCode !== null || entries.some(setsOrder) || (registers !== undefined && holdsOrder(registers)))) await this.#readyOrders()
     const decides = this.#shownCheck?.decides === undefined && ((registers !== undefined && needsMore(registers)) || entries.some(setsMore))
@@ -8637,10 +8650,7 @@ export class LogSession {
               { cas, fetchMissing: (hashes, isPublic) => this.fetchContent(hashes, undefined, { isPublic }).then(() => undefined) },
             )
             // What is missing may be here next time
-            if (verdict !== 'pending' && verdict !== 'sealed') {
-              if (this.#lawProofCache.size >= 2048) takeOldest(this.#lawProofCache)
-              this.#lawProofCache.set(cacheKey, verdict)
-            }
+            if (verdict !== 'pending' && verdict !== 'sealed') this.#lawProofCache.set(cacheKey, verdict)
           }
         }
       }
@@ -11921,7 +11931,7 @@ export class LogSession {
         else if (!this.#compared.has(key)) given.set(key, { at, by: [by] })
       }
       for (const [key, { at, by }] of [...given].sort(([, a], [, b]) => b.at.through - a.at.through || b.at.authority - a.at.authority).slice(0, MAX_COMPARED)) {
-        const own = await this.#rootAsOf(domain, at.through, at.authority)
+        const own = await this.#rootAsOf(domain, at.through, at.authority, at.root)
         if (own === 'later') continue
         if (this.#compared.size >= MAX_ROOTS) this.#compared.clear()
         this.#compared.add(key)
@@ -12096,12 +12106,13 @@ export class LogSession {
 
 
   /** What this device's own entries give as `domain`'s root at a cut. Null where they never will: they lie before what it started from, or what the state left out then is not known any more. `later`: not yet. */
-  async #rootAsOf(domain: string, throughMs: number, authorityMs: number): Promise<{ readonly root: string | null; readonly folded: boolean } | 'later'> {
+  async #rootAsOf(domain: string, throughMs: number, authorityMs: number, given: string): Promise<{ readonly root: string | null; readonly folded: boolean } | 'later'> {
     const view = this.#authorityView, decided = this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null, never = { root: null, folded: false }
+    const rights = () => { const { registers } = view!.atTime(throughMs); return this.#authorityRoots.signedAs(registers, given) === null ? this.#authorityRoots.rootOf(registers) : given }
     if (domain === AUTHORITY_DOMAIN) {
       if (view === null || decided === null || decided < authorityMs) return 'later'
       return authorityMs < view.startsAtMs || (this.#checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY) >= throughMs || throughMs !== authorityMs ? never
-        : { root: this.#authorityRoots.rootOf(view.atTime(throughMs).registers), folded: false }
+        : { root: rights(), folded: false }
     }
     const state = await this.#stateAsOf(domain, throughMs, authorityMs)
     if (state === 'later' || state === null) return state ?? never
@@ -12191,7 +12202,11 @@ export class LogSession {
     this.#assertOpen()
     if (!this.#votesRead) return null
     const vote = await this.#votes.vote(domain, atMs => {
-      const lists = this.#authorityView?.latest().registers.signerLists, signer = lists?.get(rootsList(lists, domain))?.signers[this.#votes.self]
+      const registers = this.#authorityView?.latest().registers, lists = registers?.signerLists, signer = lists?.get(rootsList(lists, domain))?.signers[this.#votes.self]
+      // One cut gets one root of a key (`TwoRoots`), also where a later build makes another of the same state
+      for (const r of this.#votes.held(domain)?.rootsBy(this.#votes.self) ?? []) {
+        if (r.through === root.through && r.authority === root.authority && sameStep(r.under, registers?.signers.step ?? NO_STEP) && r.root !== bytesToHex(root.root)) return null
+      }
       return signer !== undefined && Math.max(atMs, root.through) < signer.until * 60_000 ? { root } : null
     })
     if (vote !== null) this.#votesGoOut()
@@ -14522,7 +14537,6 @@ export class LogSession {
       provisionalFacts: domain => this.#shownFolds.get(domain)?.provisional ?? [],
       entriesOf: domain => this.#entries.known.get(domain) ?? new Map(),
       groupKeys: this.#groupKeys,
-      pseudonymSeeds: this.#pseudonymSeeds,
       get host() { return session.host },
       noteHostHolds: hashes => { for (const h of hashes) this.#at.holds.add(h) },
       familyRootIfCopy: (...args) => this.#familyRootIfCopy(...args),

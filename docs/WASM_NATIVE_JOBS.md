@@ -16,7 +16,7 @@ A long job runs in slices. Each goes on from the state that the last one saved. 
   - what the host keeps: arguments, unread input, the last 64 KiB of each output, open files, clocks, signals
 - **A job of several processes** has such an image for each, and a schedule, pipes, pending signals and budgets beside them.
 - **A small step saves no state.** Its checkpoint names the last saved one and what each step since was given: at most 32 steps and 500 million fuel. `quantum.save: true` saves. Only such a checkpoint has a root that a proof can start from or end at.
-- **`ContinuationChain`** moves a frontier forward by running each step through the `DerivationTable`. By proof it moves over slices (`advanceFromSlices`, [below](#what-is-built)).
+- **By proof** a device goes over slices without running them (`followJobSlices`, `followJobSliceChain`, [below](#what-is-built)).
 
 ### How large slices are
 
@@ -153,7 +153,8 @@ These are reckoned and not measured, without what pages add. A device runs 1 bil
 | a page written and not said to be | the trusted code compares all its bytes with those that were brought |
 | a page declared twice, with two contents | the numbers of the pages only rise |
 | a slice left out, twice, or out of order | index and state in the name |
-| other input | `input` is in the name |
+| other input | `input` is in the name. What a job begins with is in the digest of the job, which every slice shows (`jobDigest`): the first slice makes it from the input that it sees. Input that arrives later is refused (`JOB_SLICE_INPUT`) unless the follower says itself what arrived (`SliceInput`) |
+| another `/tmp` than the state's | what the prover brings has only the fields that `/tmp`'s root is made of, and an empty `/tmp` begins again at its first inode |
 | the last slice from an invented state, as if it were a whole run | its outcome is one that no whole run has |
 | a stop before the fuel is used, or a later one | the trusted code compares; each stop is a line |
 | frames of another site, or other values in them | they are made by the program's lines, from its slots |
@@ -169,7 +170,7 @@ Each has a test that tries it and has to fail, with a proof that holds next to i
 - **Lines for frames** (`lower/src/slices.rs`): for each stop some that write its frame as the runtime has it, and some that read it. A table of public cells (`Space::Sites`) says which lines belong to which stop. The system goes to them between slices, and they talk to it through a few cells (`Space::Border`).
 - **The system** (`seal/system/src/slices.rs`, built as `slices.wasm`): takes the state before in, runs the slice, hashes the state after it, and says the slice's name. It looks only at the pages that the prover names, and has a row for all others.
 - **The chain** (`src/slices.rs`): `follow` makes each name from the end of the slice before, so nothing that somebody hands in is compared with anything but a name.
-- **On a device** (`packages/materializer/src/job-slices.ts`): the same names in TypeScript, and from each slice the checkpoint that the runtime would have saved, to the byte. The runtime goes on from it, and `ContinuationChain.advanceFromSlices` moves a chain by it. Whether a slice is proved is asked of the caller, or of the checker (`slicesHold`).
+- **On a device** (`packages/materializer/src/job-slices.ts`): the same names in TypeScript, and from each slice the checkpoint that the runtime would have saved, to the byte. The runtime goes on from it (`putJobState`). Whether a slice is proved is asked of the caller, or of the checker (`slicesHold`).
 - **A mounted drive** isn't part of the state. A step has the drive as it then is, its writes are applied before the next one, and the saved state keeps of the drive only the files that are open and not written yet. An open file that didn't change is named by the drive's own reference, whatever its size. What the drive is told is what the runtime tells it: a file when it is closed or synced, a time only if it was set or the step had read the file, and inode numbers where a rename cuts the step's writes. A device that takes a step by its proof holds the drive against what the step states that it read and applies what it wrote (`SliceDrive`), so it has the same drive and the same checkpoint as one that ran it.
 - **Proving a recorded job** (`proveJobSlicesWith`, `packages/materializer/src/native-process-prover.ts`): from the job and the fuel of each step. A job that opened files of its packages needs their bytes, too: run every step of the job with the store `jobContent(cas).cas`, and give the prover that `content`. Of a job on a mounted drive, each step also needs what it saw there: `content.drive`, with the step's context and reads and the files that were open (`openFiles`). `checkJobSlicesWith` says, without proving, whether every step has a proof.
 
@@ -211,13 +212,13 @@ It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about 
 
 1. **The canonical stops in the lowering.** Built.
 2. **The state.** Built.
-3. **One process.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. A slice looks only at the pages that it uses: built. The pinned checker takes a slice by the root of the job's module, and `slicesHold` gives `ContinuationChain.advanceFromSlices` that check: built.
+3. **One process.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. A slice looks only at the pages that it uses: built. The pinned checker takes a slice by the root of the job's module, and `slicesHold` gives `followJobSlices` that check: built.
 4. **Files**: built, with the trusted system. **Processes**: not yet.
 5. **One proof for many slices** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)): built (`proofs/wasm-native/src/slice_chain.rs`, `followJobSliceChain`). Its statement is 128 bytes and the number of slices:
 
 | Bytes | What |
 | --- | --- |
-| the job | what all slices have in common: SHA-256 over `chronolog-wasm-job/v1\0` and the run statement's leaves of `program`, `rules`, `args`, `environment`, `grants`, `limits` and `place` |
+| the job | what all slices have in common: SHA-256 over `chronolog-wasm-job/v2\0`, the run statement's leaves of `program`, `rules`, `args`, `environment`, `grants`, `limits` and `place`, and the SHA-256 of the input that the job begins with |
 | the state before | zero for a job's beginning |
 | the state after | or, for a job that ended, SHA-256 over `chronolog-wasm-ended/v3\0` and the job |
 | what they were given and gave | the root (BLAKE3) of the list, in order, of each slice's SHA-256 over `chronolog-wasm-gave/v1\0`, `quantumFuel`, the step's two times, the hashes of its id and of the input that arrived, and the leaves of `outcome`, `stdout`, `stderr`, `effects`, `reads`, `fuel` and `given` |

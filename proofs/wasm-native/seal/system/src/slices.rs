@@ -321,17 +321,13 @@ pub fn main() {
     let at = At { time_ms: brought.word(), elapsed_ms: brought.word(), intent_id: String::from_utf8(brought.sized()).unwrap_or_else(|_| no()) };
     must(at.time_ms <= i64::MAX as u64 && !at.intent_id.contains('\0'));
     let begins = brought.word() == 0;
-    let arrived_extra = if begins { Vec::new() } else { brought.sized() };
+    // The first slice sees what the job begins with. A later one says what it's told, and only slices that say the same are of one job
+    let (arrived, began) = if begins { (inv.stdin.clone(), sha256(&[&inv.stdin])) } else { (brought.sized(), brought.digest()) };
 
     let root = |hash: &[u8]| Digest::try_from(hash).unwrap_or_else(|_| no());
     let id = ModuleIdentity { module: root(&module) };
     let most_memory = inv.program_memory();
-    let mut asked = Asked { from: NOTHING, quantum, at: at.clone(), arrived: vec![] };
-    if begins {
-        asked.arrived = inv.stdin.clone();
-    } else {
-        asked.arrived = arrived_extra;
-    }
+    let mut asked = Asked { from: NOTHING, quantum, at: at.clone(), arrived, began };
     common(&mut inv);
     let (header, mut sh, mut launch, stdin) = setup_by(inv, &root).unwrap_or_else(|why| refuse(&why));
     sh.step_at(&at);

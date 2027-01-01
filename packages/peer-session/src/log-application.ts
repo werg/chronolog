@@ -2,7 +2,7 @@ import { rootNamed, type WrongRoot } from './signed-root.js'
 import { SET_REDUCER } from '@chronolog/kernel'
 import type { AudienceQuestion } from './authority-seats.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
-import { operationError } from './operation-error.js'
+import { operationError, unknownTopic } from './operation-error.js'
 import { domainLabel, domainsOf, domainWith, topicSettingsOf } from './domain-records.js'
 import type { LogTopicInterestsApi, TopicAffinityOptions } from './log-topic-affinity.js'
 import { observeOperation } from './operation-observer.js'
@@ -318,6 +318,8 @@ export interface LogTopicUpdate {
 
 /** Whoever hears later that somebody waits for claims needn't act on it. */
 const CLAIMS_ASKED_TTL_MS = 10_000
+/** For so long the ICE configuration asked for ahead of the first dial serves it: a credential in it can be short-lived. */
+const ICE_AHEAD_MS = 30_000
 
 /** Simulations whose time `submit` still knows. */
 const SIMULATIONS_KEPT = 64
@@ -1382,6 +1384,8 @@ const STRICT_AGE_MS = 14 * 86_400_000
 const RIGHTS_TURN_MS = 1000, MAX_RIGHTS_TURNS = 5
 /** Within this time a device says what it has heard of another log, unless somebody else does. */
 const HEAR_SPREAD_MS = 2000
+/** When outbox rows are looked at again that could not go. */
+const OUTBOX_AGAIN_MS = 30_000
 /** When a release is looked at again that the line's signers haven't signed yet. */
 const RELEASE_AGAIN_MS = 30_000
 /** How long an empty domain waits for the service's checkpoint before it reads from its linked peers (`checkpoints.serviceWaitMs`). */
@@ -1478,7 +1482,10 @@ export interface LogContentGetOptions extends ContentGetOptions {
 }
 
 export interface LogContentPutOptions extends ContentPutOptions {
-  /** The topic it is for: without a `visibility` it is as public as what is written there. Without both it is private. */
+  /**
+   * The topic it is for: without a `visibility` it is as public as what is written there, and private content is for the readers of that topic's domain
+   * (unless `group` names others). Without a topic it is private, for the readers of the log's first private domain.
+   */
   readonly topic?: string
 }
 
@@ -1724,9 +1731,9 @@ export class LogApplicationSession {
     this.content = {
       visibilityFor,
       put: async (input, putOptions) => {
-        const resolved = putOptions?.visibility === undefined && putOptions?.topic !== undefined
-          ? { ...putOptions, visibility: visibilityFor(putOptions.topic) }
-          : putOptions
+        const { topic, ...given } = putOptions ?? {}, visibility = given.visibility ?? (topic === undefined ? 'private' : visibilityFor(topic))
+        const label = topic === undefined || visibility === 'public' || given.group !== undefined ? undefined : domainLabel(session.peerDomain(session.domainOf(topic)))
+        const resolved = { ...given, visibility, ...(label === undefined || label === 'public' || label === defaultGroup() ? {} : { group: label }) }
         const bytes = this.#contentMade === null && input instanceof Uint8Array ? input.slice() : input
         const ref = await inStore(store => store.put(bytes, resolved))
         if (putOptions?.publish === 'background') {
@@ -2043,6 +2050,33 @@ export class LogApplicationSession {
     return configuration
   }
 
+  /** The ICE configuration that was asked for before there was a dial: one dial takes it, soon and under the same `ice`. */
+  #iceAhead: { readonly ice: LogPeersIce | undefined; readonly untilMs: number; readonly configuration: Promise<RTCConfiguration | undefined> } | null = null
+
+  async #iceForDial(): Promise<RTCConfiguration | undefined> {
+    const ahead = this.#iceAhead
+    this.#iceAhead = null
+    if (ahead !== null && ahead.ice === this.#ice && performance.now() < ahead.untilMs) {
+      try { return await ahead.configuration } catch { /* The dial asks itself */ }
+    }
+    return this.#iceConfiguration()
+  }
+
+  /** Once presence shows somebody whom this device may link, what the first dial needs is fetched beside finding out whom to dial. Who is alone fetches none of it. */
+  #prepareFirstDial(signals: LogSignals): void {
+    const { presence } = signals
+    const prepare = (): void => {
+      if (this.#closed || this.#paused || !signals.canSend || !presence.members().some(m => m.online && m.device !== this.id && this.canPeerLink(m.device))) return
+      off()
+      void import('./log-rtc.js').catch(() => undefined)
+      const configuration = this.#iceConfiguration()
+      configuration.catch(() => undefined)
+      this.#iceAhead = { ice: this.#ice, untilMs: performance.now() + ICE_AHEAD_MS, configuration }
+    }
+    const off = presence.onChange(prepare)
+    prepare()
+  }
+
   #withPeers(options: LogPeersOptions): void {
     this.#peersOptions = options
     this.#ice = options.ice
@@ -2080,11 +2114,14 @@ export class LogApplicationSession {
         return label !== undefined && app.isReader(device) && app.holdsGroup(label, device)
       },
       selfReads: domain => app.#takes(domain) && !app.session.heldForCheckpoint(domain),
-      connect: async (peer, peerSession, signal) => {
-        const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
-        const configuration = await app.#iceConfiguration()
+      connect: async (peer, peerSession, signal, initialPeerNonce) => {
+        const [{ connectLogPeer, connectWorkerLogPeer }, configuration] = await Promise.all([
+          import('./log-rtc.js'),
+          app.#iceForDial(),
+        ])
         const common = {
           peer, peerSession, signal,
+          ...(initialPeerNonce !== undefined ? { initialPeerNonce } : {}),
           ...(configuration !== undefined ? { configuration } : {}),
           ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         }
@@ -2103,6 +2140,7 @@ export class LogApplicationSession {
       this.#emitStatus()
     })
     if (this.#paused) void mesh.pause()
+    this.#prepareFirstDial(signals)
     return mesh
   }
 
@@ -2259,7 +2297,7 @@ export class LogApplicationSession {
       },
       query: async <T = unknown>(topic: string, input: unknown = null): Promise<T> => {
         if (open.released) throw new Error('READ_VIEW_RELEASED')
-        if (capturedAt(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        if (capturedAt(topic) === undefined) throw unknownTopic(topic)
         return (await query(topic, input)) as T
       },
       queryMany: async (requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]> => {
@@ -2269,7 +2307,7 @@ export class LogApplicationSession {
         }
         return Promise.all(requests.map(async ({ topic, input = null }): Promise<LogReadViewQueryResult> => {
           try {
-            if (capturedAt(topic) === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
+            if (capturedAt(topic) === undefined) throw unknownTopic(topic)
             const value = await query(topic, input)
             return { ok: true, value }
           } catch (err) {
@@ -2299,7 +2337,7 @@ export class LogApplicationSession {
       topicLastOpId: (topic: string): string | null => {
         if (open.released) throw new Error('READ_VIEW_RELEASED')
         const here = capturedAt(topic)
-        if (here === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        if (here === undefined) throw unknownTopic(topic)
         return here.foldHeads.topics.get(topic) ?? null
       },
       topicSource: (topic: string): ReadTopicSource | null => {
@@ -2338,7 +2376,7 @@ export class LogApplicationSession {
 
   /** The fact id of `topic`'s last accepted write in the current state (`null`: none yet), for `LogSubmission.expects`. */
   topicLastOpId(topic: string): string | null {
-    if (!this.session.hasTopic(topic)) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
+    if (!this.session.hasTopic(topic)) throw unknownTopic(topic)
     return this.session.topicLastOp(topic)
   }
 
@@ -2448,7 +2486,7 @@ export class LogApplicationSession {
   }
 
   async query<T = unknown>(topic: string, input: unknown): Promise<T> {
-    if (this.session.readDomainOf(topic) === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
+    if (this.session.readDomainOf(topic) === undefined) throw unknownTopic(topic)
     return (await this.session.query(topic, input)) as T
   }
 
@@ -2459,8 +2497,7 @@ export class LogApplicationSession {
       return (await this.session.query(topic, input)) as T
     } catch (error) {
       const code = (error as { readonly code?: unknown } | null)?.code
-      const msg = error instanceof Error ? error.message : String(error)
-      if (code === 'UNKNOWN_TOPIC' || code === 'SESSION_TOPIC_NOT_QUERYABLE' || msg.startsWith('UNKNOWN_TOPIC:') || msg.startsWith('SESSION_TOPIC_NOT_QUERYABLE:')) return undefined
+      if (code === 'UNKNOWN_TOPIC' || code === 'SESSION_TOPIC_NOT_QUERYABLE') return undefined
       throw error
     }
   }
@@ -2999,7 +3036,7 @@ export class LogApplicationSession {
    */
   async forkSql(topic: string): Promise<LogSqlBranch<LogOperation>> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
-    if (!this.session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+    if (!this.session.hasTopic(topic)) throw unknownTopic(topic)
     return (await import('./log-sql-branch.js')).sqlBranchOf(this, topic)
   }
 
@@ -7120,10 +7157,10 @@ export class LogApplicationSession {
     for (const there of this.#beside.keys()) {
       await this.#hearReleases(there)
       if (!this.#closed && !there.#closed) {
-        const { ackCrossLogOutbox, deliverCrossLogOutbox } = await import('./outbox-courier.js')
-        const res = await deliverCrossLogOutbox(there, this).catch(() => ({ delivered: 0, batches: 0 }))
-        if (res.delivered > 0) this.#hearSoon()
-        await ackCrossLogOutbox(there, this).catch(() => ({ acked: 0 }))
+        const { ackDeliveredOutbox, deliverPendingOutbox } = await import('./outbox-courier.js'), fails = (): void => { perfCount('session.outbox.failed') }
+        const went = await deliverPendingOutbox(there, { to: this }).catch(fails)
+        if (went !== undefined && went.delivered > 0) this.#hearSoon()
+        await ackDeliveredOutbox(there, { to: this }).catch(fails)
       }
     }
   }
@@ -7140,18 +7177,21 @@ export class LogApplicationSession {
     if (this.#closed || this.#outboxRunning) return
     this.#outboxRunning = true
     const prevErr = this.#lastOutboxError
+    let moved = false
     try {
       const plan = hasPendingOutbox(this)
       const { ackDeliveredOutbox, deliverPendingOutbox } = await import('./outbox-courier.js')
-      if (plan.ownDue || plan.otherDelayMs !== null) await deliverPendingOutbox(this, { onlyOwn: plan.ownDue })
-      if (plan.ackDue) await ackDeliveredOutbox(this)
+      if (plan.ownDue || plan.otherDelayMs !== null) moved = (await deliverPendingOutbox(this, { onlyOwn: plan.ownDue })).delivered > 0
+      if (plan.ackDue) moved = (await ackDeliveredOutbox(this)).acked > 0 || moved
       this.#lastOutboxError = null
     } catch (err) {
       this.#lastOutboxError = err instanceof Error ? err.message : String(err)
     } finally {
       this.#outboxRunning = false
       if (this.#lastOutboxError !== prevErr) this.#emitStatus()
-      if (!this.#closed) this.#scheduleOutbox()
+      // Nothing went: no signed state shows the rows yet, or it failed. The next sync looks again, or this does where none comes
+      if (moved) this.#scheduleOutbox()
+      else this.#due.in('outbox', OUTBOX_AGAIN_MS, () => { this.#scheduleOutbox() })
     }
   }
 
@@ -7466,6 +7506,12 @@ export class LogApplicationSession {
     if ((this.#mesh?.list().length ?? 0) === 0) { this.#heardUnlinked(notice, named, about); return }
     // Lockboxes are on the service alone: a member that lacks a key fetches them now
     if (this.#bringsKeys(notice)) { this.session.mayLack(about ?? undefined); this.#moved(); return }
+    // Fast path: if links (or publicBatch) already delivered every named entry and no votes are
+    // flagged, skip the 400 ms grace timer completely.
+    if (!this.#due.has('change') && named !== null && named.length > 0 && !(isRecordLike(notice) && notice.votes === true) && named.every(([, tag]) => this.session.holdsTag(tag))) {
+      this.#movedLater()
+      return
+    }
     if (about === null) this.#changeAbout = null
     else for (const domain of about) this.#changeAbout?.add(domain)
     if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
@@ -7839,7 +7885,9 @@ export class LogApplicationSession {
     // What is still open is a write like any other. One that can't be made so soon stays in the store for the next session
     const drafts = this.#drafts?.then(all => all.endAll()).catch(() => undefined)
     if (drafts !== undefined) {
-      await Promise.race([drafts, new Promise(resolve => setTimeout(resolve, CLOSE_WAIT_MS))])
+      let waited: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([drafts, new Promise(resolve => { waited = setTimeout(resolve, CLOSE_WAIT_MS) })])
+      clearTimeout(waited)
       if (this.#closed) return
     }
     this.#closed = true

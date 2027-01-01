@@ -102,6 +102,18 @@ describe('another kernel', () => {
     own.pins[THEOREM] = 'x'
     await expect(looks(exported, new TextEncoder().encode(JSON.stringify(own)))).rejects.toThrow(`theorem_of_another_module:${THEOREM}`)
   }, 60_000)
+  it('tells a name from how it is written: one part with a dot in it is no axiom of the library', async () => {
+    // `«Classical.choice»`, a name of one part, is granted at the theorem's statement and proves it
+    const spoofed = forged((of, rows) => {
+      const theorem = of('thm', THEOREM), { type, levelParams } = theorem['thm'], name = names(rows).length
+      const ie = rows.reduce((most, r) => Math.max(most, (r['ie'] as number | undefined) ?? 0), 0) + 1
+      expect(levelParams).toEqual([])
+      rows.splice(rows.indexOf(theorem), 0, { in: name, str: { pre: 0, str: 'Classical.choice' } }, { axiom: { name, type, levelParams, isUnsafe: false } }, { const: { name, us: [] }, ie })
+      theorem['thm'].value = ie
+    })
+    await expect(looks(spoofed)).rejects.toThrow('axiom:«Classical.choice»')
+    await expect(check(spoofed)).rejects.toThrow('axiom:Classical.choice')
+  }, 60_000)
   it('takes for granted only what is pinned and left out', async () => {
     const { pins } = JSON.parse(new TextDecoder().decode(spec)) as { pins: Record<string, string | null> }
     const left = (which: (name: string) => boolean) => forged((_, all) => { const n = names(all); for (const r of all) if (r['thm'] && which(n[r['thm'].name]!)) r['thm'].value = r['thm'].type })

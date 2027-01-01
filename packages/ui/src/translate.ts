@@ -49,6 +49,11 @@ const NATS: Readonly<Record<string, string>> = {
 /** What Lean's own library says of these goes through each byte or element, one by one. The results are the same: a test computes them both ways. */
 export const QUICK: Record<string, string> = {
   'String.append': 'a=>b=>now(a)+now(b)', 'String.decEq': 'a=>b=>decided(now(a)===now(b))',
+  'String.length': 's=>BigInt([...now(s)].length)',
+  'String.startsWith': 's=>p=>bool(now(s).startsWith(now(p)))',
+  'String.endsWith': 's=>p=>bool(now(s).endsWith(now(p)))',
+  'String.contains': 's=>c=>bool(now(s).includes(String.fromCodePoint(Number(number(field(now(c),0))))))',
+  'String.toNat?': 's=>{const t=now(s);return /^[0-9]+$/.test(t)?{c:1,f:[BigInt(t)]}:{c:0,f:[]};}',
   'ByteArray.size': 'a=>BigInt(bytesOf(a).length)', 'ByteArray.append': 'a=>b=>joined(bytesOf(a),bytesOf(b))', 'ByteArray.push': 'a=>x=>joined(bytesOf(a),[Number(number(x))])',
   'ByteArray.toList': 'a=>now(list(Array.from(bytesOf(a),byte)))',
   // Lean's go into themselves for each element, and a browser's stack ends at some thousands

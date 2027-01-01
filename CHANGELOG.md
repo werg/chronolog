@@ -8,7 +8,49 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Private content that names a `topic` (`app.content.put(x, { topic })`) is sealed for the readers of that topic's own domain. In a log with several private domains it went to the readers of the first one. `group` no longer needs `deduplicate: true`.
+- A device's courier tries each outbox row on its own state first. A row that its receiver refuses rests (a minute, doubling to an hour) and is not written, and no longer holds up the rows beside it.
+- An outbox row whose end is past is no longer delivered. A device that may write its topic takes it out (`ackOutbox`), also one for a log that isn't linked. `app.status.outbox` counts it under `ackDue`, not `pending`.
+- **Security, media of a direct link (breaking):** each encoded audio and video frame is sealed with AES-256-GCM under keys of the link's ML-KEM-768 exchange, in both the direct and the Worker form. Senders go on to new keys whenever the log's authority changes, and media to a peer that is no longer admitted ends at once. There is no fallback: where frames can't be reached, `media.available` is false (`unsupported`).
+  - Both ends need this release.
+  - A page with a `worker-src` policy has to allow `blob:`.
+  - Video in browsers is VP8. Video in Node is refused (`LINK_MEDIA_VIDEO_UNSEALED`); Opus audio works.
+  - RTP headers (sizes, times, loudness of audio) and the first 3 or 10 bytes of a VP8 frame have DTLS-SRTP alone.
+  - `LogPeerConnection.session` has no `connection` and no `attachInBandSignaling`. `createMediaFrameCipher` is gone. `WorkerWebRtcConnection.attachInBandSignaling` takes `mediaKeys`.
+- `close()` of a log-owner client also ends the attachment at the owner (`detach`): views, leases, joined topics and drafts held there are released.
+- A draft whose session was cut off while it was being written stays in the store.
+- **Breaking: process proofs, proofs of slices and checker pins from before are not taken.** A job's digest has the input that the job begins with (`chronolog-wasm-job/v2`), so no proof of a job with other input passes for it. What a slice restores of `/tmp` has only what its root says. Proofs that list the parts of a program that they used (kind 3, `chronolog_zk_verify_file`, `chronolog_zk_file_hash`) are gone: module roots and folding took their place.
+- `followJobSlices` and `followJobSliceChain` refuse input that a later slice says arrived (`JOB_SLICE_INPUT`), unless `input` says the same.
+- `zk-seat.wasm` has only what its package calls: the trial of a purse and the measuring samples are behind the cargo feature `trial`. `ZK_SHOWN_VERIFIER_REF` is another one.
+- `wasi_ext.dup2` takes the flag 2: the copy gets its number only if no descriptor has it, else `EXIST` ([Local POSIX imports](docs/WASI_PROCESSES.md#local-posix-imports-in-wasi-proc-v3)). Programs made with the next `libchronolog-posix` need a runtime that has it for `dup` and `F_DUPFD`.
+- **Security, `@chronolog/pack` update pushes:** whoever carried a push could leave the entry's hash out of its proof and then name another package, migration program or summary. The hash row has to be there now, and a push's `kind` is the one its entry has. A release recorded without its hashes can't be pushed until it is recorded again.
+- **Security, Sign in with Home (breaking):** an agent's assertion could be passed on as its person's own. The person's part now names the agent (`['for_agent', <key id>]`): `signNamedSignIn` and `signZkPseudonymSignIn` take `forAgentKeyIdHex`. Sign-ins without an agent keep their bytes.
+- **Security, declared exports:** rows whose `by` or `groupBy` field was `__proto__` or `constructor` changed `Object.prototype` or were lost. `order` over values of several types is a total order now (none, numbers, texts).
+- **Declared exports (changes signed roots):** a row that doesn't fit its `layout` no longer keeps the domain from making checkpoints: it is left out. An export without `order` of more than 10,000 rows is left out as a whole. Rows with the same value of `order` stay in the order of their list (row 2 came after row 10), and two rows of an object under one `by` key no longer depend on how the object was made ([rules](docs/STATE_TREE.md)). An export that a binding no longer names also goes from a state that was opened.
+  - Checkpoints from before still open a page. A device that reads the entries under one and finds another root names it in `status.wrongRoots` and goes by the entries. Update all devices that sign a log's states together: for a log with such exports those of both releases sign different roots, and no checkpoint is made until enough agree.
+- `ctx.shownZk(...)`, a batch program's `shown` and `GivenZk` of Rust's `chronolog-shown` have `secretBeforeMinute` and `memberSinceMaxMinute` of the statement, so a program can refuse a seat that is too new ([example](docs/CROSS_DOMAIN.md)). The refs of `bound-code` and `root-follows` may change with it.
+- An upgrade by an agent is applied unattended only with a checked push. One that needs a migration is refused unless it goes through the release line that the topic follows.
+- `UpdateInbox` has `ended(channelLogId)` and `trustAgain(channelLogId)`. An ended channel stays ended after a restart, and pushes that arrive together are taken one after the other.
+- `chronolog plan-push` takes the stream from its bundles, and `--last-seq` refuses what is no number.
+- **Security, private full-history forks (breaking):** a fork that is a log went on under its parent's group keys, so whoever was let into the fork alone could open what the parent sealed. Each group gets a key of its own there: `LogSession.fork` returns `groupKeys` in place of `inheritedPseudonymSeeds`. Give the parent of an earlier such fork new keys (`rotateGroupEpoch`) if the fork has members that the parent hasn't.
+- **Security, shared branches of a private domain:** `app.branch({ shared: true })` wrote what the topics held into the branch's rules, which the service reads. Now a sealed write says it. `branch.admit(key, role)` lets a member of the parent into a shared branch with its keys. A private domain with a batch program is refused (`BRANCH_SHARED_PRIVATE`).
+- Shared branches, public and private, take along the topics that members introduced and those that a family (`account/*`) made. They were left out without a word.
+- **The root of a log's authority has no standard programs in it (changes signed roots once, breaking):** it is the same whatever build signs it, also after an update that changes one (`zk-shown`). `registryAt` answers a standard name with this build's program until the log rotates it. Roots, checkpoints and stored state of releases up to 0.22.4 still count. Update the service and all devices and agents of a log together: an older build takes the new roots for wrong, and one that starts from a new checkpoint finds no standard program.
+- No key signs two roots for one cut: `voteRoot` and `signCheckpoint` answer null where it gave another one.
+- A device or service that kept authority state of an older build goes on with this build's standard programs. It went on refusing proofs as `unlisted` after an update, where one that read the history took them.
+- A membership roll changes no revoked seat (`ROLL_SEAT_REVOKED`).
+- A saved local branch keeps the outbox rows of its domains.
+- A step of a pausing program ends at the same place on every device, also where it goes over to the form without page checks after an `await_input` that had nothing. It could end early there, and came to another result.
+- Claims for whoever asks follow one another after 0.15 seconds at first and up to 1.5 seconds where they keep coming. A device that is alone on a page no longer asks for its ICE configuration.
+- `UNKNOWN_TOPIC` and `SESSION_TOPIC_NOT_QUERYABLE` errors have a `code`. `LogEntrance.prepareBootRequest` is gone: `LogSession.prepareBootRequest` makes it.
+
 ### On-log modules
+
+- The fold judges outbox messages anew, so all devices of a log that uses them should have this release: an item of `applyOutbox` may hold `id`, `payload`, `source` and `entry`, and the last two have to be the row's (`OUTBOX_ITEM_MISMATCH`). `ackOutbox` takes an expired row without a mark. A number that doesn't fit into a message's head is refused (`OUTBOX_INVALID`) where it was cut off.
+- The fold judges these anew too, so all devices of a log should have this release: a batch command gets the same answer on a device that started from a checkpoint and had not loaded the program of a topic above it; a batch program asks `lawShown` of the law at the entry's place, not of what this device knows by now; a guest's entry for batch programs alone is never counted, and one whose `shown` is refused is; a batch command that only adds becomes its author's last one.
+
+- Whoever holds `bind` may introduce a topic (`setReducer`) whose name has settings in the genesis and no binding. It was `REDUCER_IS_THE_LOGS` for them too. Their `config.takesFrom` may name topics that aren't there. The first binding of a family takes over the topics of its names that were introduced with the same program. In a private domain `setReducer` may name private content.
+- The authority judges these anew, so all devices of a log should have this release: nothing in the domain `authority` can be withdrawn or hidden (`AUTHORITY_MALFORMED`), and a redemption that was declined leaves nothing behind, so the next one needs an invitation that is in force and has a use left. A banned key's `open_join` says `AUTHORITY_BANNED`. An approval rule on a topic that a command made (`topic:account/7`) also guards the program of its template (`account/*`), which anyone with `bind` could change.
 
 ## [0.22.4] - 2027-01-01
 
@@ -94,7 +136,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - Added optional `tmpRoot` / `persistTmp` (`chronolog-proc-tmp/v4`) persistence to one-shot `executeWasiProcV3` runs (shared via `wasi-proc-tmp.ts` with resident continuations).
 - Fixed `sqliteProvider` (`bytes()` option for `{ load }`/`{ module }` sources, single-fetch caching for `{ url }`) and `LogSession.carryBuiltins()` so browser pages and Cloudflare Workers actually carry `chronolog:sqlite` into SQL logs and retry cleanly if bytes were previously unavailable.
 - Fixed a stream-opener lock bug in `sealStream` (an unauthenticated first packet can no longer DoS-lock an `app:*` stream) and tightened `takeKem` in `log-rtc.ts` to refuse role-mismatched SDP descriptions.
-- Added post-quantum `media` lane frame encryption (`createMediaFrameCipher`, `sealMedia`) wired into `sealDirectLogConnection` via WebRTC Encoded Streams where supported.
+- Added post-quantum `media` lane frame encryption (`createMediaFrameCipher`, `sealMedia`) wired into `sealDirectLogConnection` via WebRTC Encoded Streams where supported. (Correction: it had no effect. Nothing turned encoded streams on, so media had DTLS-SRTP alone until the release after 0.22.4.)
 - Added slim `@chronolog/peer-session/sandbox` entrypoint (`QuickJsSandbox`, `createInProcessSandbox`, `createWorkerReducerHost`) and `omitEmbeddedWasm` in `createWorkerdWasmPlugin` (omitting ~3.8 MB dead `wasm-native-*` base64 fallbacks on Cloudflare Workers by default, plus optional `'tree'`/`'rights'`/`'mldsa65'`).
 - Added `wasi-run-lane.{spawn,idle-evict,trim-idle,abort-evict}` telemetry counters in `wasi-run-lane.ts`.
 

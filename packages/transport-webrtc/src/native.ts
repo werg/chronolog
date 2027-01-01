@@ -1,4 +1,4 @@
-import { MediaStreamTrack, RTCPeerConnection, RTCRtpCodecParameters } from 'werift'
+import { MediaStreamTrack, RTCPeerConnection, RTCRtpCodecParameters, RtpPacket } from 'werift'
 import { guarded } from './types.js'
 import type { MediaStream, RTCDataChannel, RTCRtpSender } from 'werift'
 
@@ -52,6 +52,42 @@ export interface NativeRtcOptions {
   readonly iceStunGatherTimeout?: number
   readonly iceTurnConnectTimeout?: number
   readonly turnUdpFamily?: 4 | 6
+}
+
+/** Packets of one track on their way through its transform. Beyond it they are dropped, as by a full network queue. */
+const MAX_TRANSFORMING = 512
+
+/**
+ * Werift (the exact version in package.json) has no encoded transforms. All a sender sends of its track goes through its `sendRtp`, and all a receiver gives to a track
+ * through `emitReceiveRtp`, so these are replaced on the one sender or receiver. Without them (another version) this throws, and there is no media.
+ */
+const transformRtp: NonNullable<RtcPeerConnection['transformRtp']> = (end, direction, transform) => {
+  const target = end as { readonly kind?: unknown; sendRtp?: (packet: Buffer | RtpPacket) => Promise<void>; emitReceiveRtp?: (track: unknown, packet: RtpPacket, ...rest: unknown[]) => void }
+  if (target.kind !== 'audio') throw new Error('WEBRTC_NATIVE_TRANSFORM_AUDIO_ONLY')
+  let tail: Promise<void> = Promise.resolve(), under = 0
+  const through = (packet: RtpPacket, give: (packet: RtpPacket) => unknown): Promise<void> => {
+    if (under >= MAX_TRANSFORMING) return Promise.resolve()
+    under += 1
+    // One that fails is lost, like one on the network
+    return tail = tail.then(async () => {
+      try {
+        const payload = await transform(packet.payload)
+        if (payload === null) return
+        packet.payload = Buffer.from(payload)
+        await give(packet)
+      } catch { /* lost */ } finally { under -= 1 }
+    })
+  }
+  if (direction === 'send') {
+    if (typeof target.sendRtp !== 'function') throw new Error('WEBRTC_NATIVE_TRANSFORM_UNSUPPORTED')
+    const send = target.sendRtp.bind(target)
+    // (Several senders may be given the same packet)
+    target.sendRtp = packet => through(Buffer.isBuffer(packet) ? RtpPacket.deSerialize(packet) : packet.clone(), send)
+    return
+  }
+  if (typeof target.emitReceiveRtp !== 'function') throw new Error('WEBRTC_NATIVE_TRANSFORM_UNSUPPORTED')
+  const emit = target.emitReceiveRtp.bind(target)
+  target.emitReceiveRtp = (track, packet, ...rest) => { void through(packet.clone(), opened => { emit(track, opened, ...rest) }) }
 }
 
 /** Explicit native entrypoint: no Node or Werift bytes enter browser bundles. */
@@ -144,6 +180,7 @@ export function createNativePeerConnection(configuration: RTCConfiguration = {},
     getTransceivers: () => peer.getTransceivers(),
     getSenders: () => peer.getSenders(),
     getReceivers: () => peer.getReceivers(),
+    transformRtp,
     addEventListener: (type, listener) => events.addEventListener(type, listener),
     removeEventListener: (type, listener) => events.removeEventListener(type, listener),
     async close() {

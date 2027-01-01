@@ -6,7 +6,7 @@
  *
  * None of it decides what a claim counts for. Whoever says something wrong costs the others an entry or a wait that has an end.
  */
-import type { PrincipalId } from '@chronolog/canonical'
+import { takeOldest, type PrincipalId } from '@chronolog/canonical'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 
 /** What a device that waits for claims says of itself. */
@@ -63,8 +63,12 @@ export function waitsForClaim(fuel: number, speed: number | null, cold: boolean)
   return cold || (slow && ms >= LONG_MS) ? Math.min(LONGEST_MS, PASSING_MS + ms) : 0
 }
 
-/** Runs of a while are claimed in one entry, also when somebody asks. */
-export const CLAIMS_TOGETHER_MS = 1_500
+/**
+ * Runs of a while are claimed in one entry, also when somebody asks. Each entry stays in the log for good: the next one after a claim comes soon, and where
+ * more and more follow, each waits twice as long as the one before, up to `CLAIMS_TOGETHER_MOST_MS`.
+ */
+export const CLAIMS_TOGETHER_MS = 150
+export const CLAIMS_TOGETHER_MOST_MS = 1_500
 /** Nothing ran for so long, and nobody came: whoever comes later finds all of it claimed. */
 export const CLAIMS_QUIET_MS = 15_000
 /** Where it never gets quiet. */
@@ -75,6 +79,8 @@ export const ASKED_MS = 60_000
 export const CLAIM_TURN_MS = 3_000
 /** An entry has at most so many claims. */
 export const MOST_CLAIMS = 256
+/** A device that stays while others are there claims nothing for hours: it remembers so many of its last runs. */
+const MOST_OWED = 4096
 
 /** A run that this device made for an entry, and that it could claim. */
 export interface OwedRun {
@@ -119,6 +125,8 @@ export class OwedClaims {
   #first: number | null = null
   #last = 0
   #sent = Number.NEGATIVE_INFINITY
+  /** How long after that the next claim may go. */
+  #together = CLAIMS_TOGETHER_MS
   #alone = true
 
   constructor(host: OwedClaimsHost) { this.#host = host }
@@ -131,6 +139,7 @@ export class OwedClaims {
     if (before !== undefined && run.by !== id) return
     if (run.by !== id && !this.#host.mayClaim(id)) return
     const now = this.#host.now()
+    if (before === undefined && this.#runs.size >= MOST_OWED) takeOldest(this.#runs)
     this.#runs.set(key, { ...run, forLater: run.forLater || before?.forLater === true, sinceMs: before?.sinceMs ?? now })
     if (before !== undefined) return
     if (run.forLater) { this.#first ??= now; this.#last = now }
@@ -179,7 +188,11 @@ export class OwedClaims {
     // A build goes along with runs, and never costs an entry; whoever waits for a run doesn't wait for that too
     const domains = new Set(quiet ? taken.map(([, run]) => run.domain) : []), builds = [...this.#builds].filter(([, build]) => all || domains.has(build.domain))
     for (const [key] of builds) this.#builds.delete(key)
-    if (taken.length > 0) this.#sent = this.#host.now()
+    if (taken.length > 0) {
+      const now = this.#host.now()
+      this.#together = now - this.#sent < 2 * CLAIMS_TOGETHER_MOST_MS ? Math.min(2 * this.#together, CLAIMS_TOGETHER_MOST_MS) : CLAIMS_TOGETHER_MS
+      this.#sent = now
+    }
     if (quiet || all) {
       this.#first = null
       for (const [key, run] of this.#runs) if (run.forLater) this.#runs.set(key, { ...run, forLater: false })
@@ -219,7 +232,7 @@ export class OwedClaims {
       if ((ask.of !== null && !ask.of.includes(id)) || (run.large === true && ask.runs)) continue
       by ??= this.#host.claimedBy(run)
       if (by.has(id) || [...by].filter(signer => ask.of === null || ask.of.includes(signer)).length >= ask.signers) continue
-      at = Math.min(at, Math.max(this.#sent + CLAIMS_TOGETHER_MS, Math.max(from, run.sinceMs) + this.#turn(run.by) * CLAIM_TURN_MS))
+      at = Math.min(at, Math.max(this.#sent + this.#together, Math.max(from, run.sinceMs) + this.#turn(run.by) * CLAIM_TURN_MS))
       anySize ||= !ask.runs
     }
     return { at, anySize }

@@ -126,7 +126,6 @@ Most applications need only `@chronolog/peer-session`. The other packages are it
 | [`@chronolog/ui`](packages/ui/README.md) | Apps written and proved in Lean, with Material UI and Radix UI, and a Guard beside the key ([what it is for](docs/PROVABLE_APPS.md)) |
 | [`chronolog-db`](packages/sqlite-cas/README.md) | Merkle-paged SQLite with full-text and vector search |
 | [`@chronolog/kernel`](packages/kernel/src/index.ts) | Signed entries, settlement clocks, fuel metering, Negentropy set reconciliation |
-| [`@chronolog/datalog`](packages/datalog/src/index.ts) | A rule language for derived tables ([what it can say](docs/DATALOG_SPEC.md)) |
 | [`@chronolog/prolly`](packages/prolly/src/index.ts) | Prolly trees with diffs and inclusion/absence proofs |
 | [`@chronolog/state-tree`](packages/state-tree/README.md) | Binary Merkle state tree (`tree.wasm`), single-place proofs, seats, `shown` and authority trees (not on npm; exported via `@chronolog/peer-session/shown`) |
 | [`@chronolog/home-identity`](packages/home-identity/README.md) | Faceted Home identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll`, and Sign in with Home (exported via `@chronolog/peer-session/home-identity`) |
@@ -153,7 +152,7 @@ From a checkout, with Node.js 24.5+ and pnpm 10.12.4:
 ```sh
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build
-pnpm exec tsx examples/walkthrough.mjs   # end-to-end walkthrough
+pnpm exec tsx examples/walkthrough.ts   # end-to-end walkthrough
 pnpm test:protocols                      # Rust Raft and Malachite cores and Stateright models
 pnpm package:session                     # standalone @chronolog/peer-session tarball
 ```

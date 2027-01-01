@@ -36,6 +36,7 @@ import {
   type BatchPlaceToGoOn, type BatchProgram, type BatchRefused, type BatchResult, type BatchRun, type BatchStarted, type BatchState, type BatchStep, type BatchTestedLaw, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchVerdict, type GivenBelow,
 } from './batch-types.js'
 import { BATCH_WORDS, PRICE, type WordHost } from './batch-words.js'
+import type { FuelMeter } from './fuel.js'
 import { compilePinnedWasm } from './pinned-wasm-compile.js'
 import { compilePinnedWasmAsync, PinnedWasmRejectedError, type PinnedWasm } from './pinned-wasm.js'
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
@@ -86,6 +87,23 @@ interface Verdict { readonly bytes: Uint8Array | null; readonly needed: Needed }
  * `told`: the message says what the step's entry declared. `most`: what all of it may take here, in instructions. Beyond that there is no verdict.
  */
 interface Elsewhere { readonly most: number; readonly by: Behind; readonly needed: Needed; readonly told: boolean; readonly as: CborValue | undefined }
+
+/**
+ * Whether the entry declares this content. Whoever has the fact that shows a step of another log has only what that one declares, so without it there is no verdict:
+ * nobody may look for it, and a no could convict somebody.
+ */
+function declares({ declared }: Behind, module: string, elsewhere: Elsewhere | undefined): boolean {
+  if (elsewhere?.told === false) throw new NoVerdict()
+  if (!declared.includes(module)) return false
+  elsewhere?.needed.modules.add(module)
+  if (elsewhere?.by.declared.includes(module) === false) throw new NoVerdict()
+  return true
+}
+/** Content that the entry declares. Null: it is none, on any device. */
+function contentOf(host: BatchHost, hash: string): Uint8Array | null {
+  if (host.blob === undefined) throw new HostFaultError('batch program: no content can be read here')
+  return host.blob(hash)
+}
 
 const unexpected = (answer: BatchAnswer): Stopped => new Stopped('message', answer.kind === 'fault' ? `it says ${answer.reason}` : `${answer.kind} is no answer here`)
 const sameRoot = (a: BatchState | null, b: PartsTree | null): boolean => a === null || b === null ? a === b : equalBytes(a.root, b.root)
@@ -155,7 +173,7 @@ class Deciding implements WordHost {
   readonly added: Added[] = []
   readonly tables: ReadonlySet<string>
   readonly leaving = null
-  constructor({ tables }: Tables, uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly elsewhere: Elsewhere | undefined, readonly shown: Set<string>, readonly checkLawShown?: (program: string, law: string) => boolean) {
+  constructor({ tables }: Tables, uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly elsewhere: Elsewhere | undefined, readonly shown: Set<string>, readonly isLawShown: (program: string, law: string) => boolean) {
     this.tables = tables
     this.#uses = uses
     this.#list = [...uses.values()]
@@ -210,21 +228,22 @@ class Deciding implements WordHost {
     return this.behind.declared.includes(name) ? this.judge.verdict(name, message) : null
   }
   lawShown(program: Uint8Array, law: Uint8Array): boolean {
-    const p = bytesToHex(program), l = bytesToHex(law)
-    return this.checkLawShown !== undefined ? this.checkLawShown(p, l) : this.host.lawShown?.(p, l) === true
+    return this.isLawShown(bytesToHex(program), bytesToHex(law))
   }
-  zkVerify(certHash: Uint8Array, place: Uint8Array, program: Uint8Array, flags: number): Uint8Array | null {
+  zkVerify(certHash: Uint8Array, place: Uint8Array, program: Uint8Array, flags: number, work: FuelMeter): Uint8Array | null {
     const certHex = bytesToHex(certHash)
-    if (!this.behind.declared.includes(certHex)) return null
-    const bundle = this.host.blob?.(certHex)
-    if (bundle == null) return null
-    const verifier = this.host.zkVerifier?.()
-    if (verifier === undefined) return null
+    if (!declares(this.behind, certHex, this.elsewhere)) return null
+    const bundle = contentOf(this.host, certHex)
+    if (bundle === null) return null
+    if (this.host.zkVerifier === undefined) throw new HostFaultError('batch program: no proof can be checked here')
+    const verifier = this.host.zkVerifier()
+    work.charge(wasmFuel(PRICE.proofByte * bundle.length))
     const anyProgram = program.every(b => b === 0)
     const verified = verifyHandedWasiProcessProofSync(verifier, bundle, {
       place,
       ...(anyProgram ? {} : { program }),
       allowNonZeroExit: (flags & 1) !== 0,
+      fuel: work,
     })
     if (verified === null) return null
     return encodeCanonicalCbor(new Map<string, CborValue>([
@@ -498,8 +517,8 @@ interface Taking {
   /** Whether it is only to be found out what is missing. */
   readonly ahead?: true
   readonly elsewhere?: Elsewhere | undefined
-  /** Where only what a program below did is taken: what it was given, and its notice. */
-  readonly under?: { readonly given: GivenBelow; readonly notice: number } | undefined
+  /** Where only what a program below did is taken: what it was given, its notice, the laws it is tested for, and the topic with its row. */
+  readonly under?: { readonly given: GivenBelow; readonly notice: number; readonly tested?: readonly BatchTestedLaw[] | undefined; readonly topic: TopicNow } | undefined
 }
 const ACCEPTED = 'accepted'
 /** A no of the runner's own. */
@@ -617,7 +636,7 @@ class Program implements BatchProgram {
    * is missing it throws, and then the topics are as they were. With `ahead` they are so in any case.
    */
   #take(context: Pick<BatchContext, 'config' | 'place'>, fact: BatchFact, bound: BatchBound, { host, used, most, judges, behind, now, ahead, elsewhere, under: alone }: Taking): Decided {
-    const nows = [...used.values()].flatMap(u => u.now ?? []), marks = new Map<TopicNow, PartsTree | null>()
+    const nows = [...new Set([...[...used.values()].flatMap(u => u.now ?? []), ...alone === undefined ? [] : [alone.topic]])], marks = new Map<TopicNow, PartsTree | null>()
     /** `kept` counts already, `open` if nobody says no. */
     const kept: Added[] = [], open: Added[] = []
     let spent = 0, stopped: Stopped | undefined, no: { readonly said: SaidOutcome; readonly at: string | undefined } | undefined
@@ -650,10 +669,11 @@ class Program implements BatchProgram {
         throw error
       }
     }
-    const isLawShown = (program: string, law: string): boolean => fact.lawShown !== undefined ? fact.lawShown(program, law) : host.lawShown?.(program, law) === true
+    /** What was shown in another log when it took the step, nobody here knows: there is no verdict that depends on it. */
+    const isLawShown = (program: string, law: string): boolean => { if (elsewhere !== undefined) throw new NoVerdict(); return fact.lawShown !== undefined ? fact.lawShown(program, law) : host.lawShown?.(program, law) === true }
     /** Calls one program, and takes what it wrote. */
     const call = (part: Part, kind: BatchFunction, more: FactParts = {}): BatchAnswer => {
-      const { program, under } = part, words = new Deciding(program.#tables, part.uses, part.behind, host, judges(part.behind), elsewhere, part.shown, fact.lawShown), given = under?.given ?? alone?.given
+      const { program, under } = part, words = new Deciding(program.#tables, part.uses, part.behind, host, judges(part.behind), elsewhere, part.shown, isLawShown), given = under?.given ?? alone?.given
       const { answer, instructions } = working(part.left, most => program.#ask(
         part === root && kind === 'run' && given === undefined ? this.#messagesFor(context).run(fact, elsewhere?.as) : partMessage(kind, program.module, part.context, part.fact, { ...(given === undefined ? {} : { given }), ...more }, part === root ? elsewhere?.as : factBelow(part.fact, elsewhere?.as)),
         most, words,
@@ -763,36 +783,43 @@ class Program implements BatchProgram {
       /** Runs any runtime-tested `'answer'` laws (`tested`) on a finished child, skipping laws already proved (`isLawShown`), and enforces `over: true` (C11). */
       const finishPart = (part: Part): void => {
         if (no !== undefined || part.said === undefined) return
-        if (part.under?.tested !== undefined && part.under.tested.length > 0) {
-          for (const check of part.under.tested) {
-            if (check.law !== undefined && isLawShown(part.program.module, check.law)) continue
-            if (!behind.declared.includes(check.module)) { refuse(ofRunner('program:none'), part.under.at); return }
-            const checkerBytes = host.blob?.(check.module)
-            if (checkerBytes == null) { refuse(ofRunner('program:none'), part.under.at); return }
-            let checker: PinnedWasm
-            try { checker = compilePinnedWasm(check.module, checkerBytes, { memoryMaxBytes: ASKED_MEMORY_BYTES, exports: ['call'], words: BATCH_WORDS }) } catch (error) {
-              if (error instanceof PinnedWasmRejectedError) { refuse(ofRunner('program:law_failed'), part.under.at); return }
-              throw error
-            }
-            const msg = encodeCanonicalCbor(new Map<string, CborValue>([
-              ['input', part.fact.payload],
-              ['answer', part.said.answer],
-              ...(part.under.given.each === undefined ? [] : [['given', part.under.given.each] as const]),
-            ]))
-            const overhead = PRICE.instance + PRICE.moduleByte * checkerBytes.length + PRICE.byte * msg.length
-            if (part.left < overhead) { refuse(ofRunner(WORK_LIMIT), part.under.at); return }
-            part.left -= overhead
-            spent += overhead
-            const verdict = answerOf(checker, msg, part.left)
-            if (verdict === null || verdict.length !== 1 || (verdict[0] !== 1 && verdict[0] !== 0xf5)) {
-              refuse(ofRunner('program:law_failed'), part.under.at)
-              return
-            }
+        const under = part.under ?? (part === root ? alone : undefined), at = part.under?.at
+        for (const check of under?.tested ?? []) {
+          if (check.law !== undefined && isLawShown(part.program.module, check.law)) continue
+          const bytes = declares(behind, check.module, elsewhere) ? contentOf(host, check.module) : null
+          if (bytes === null) { refuse(ofRunner('program:none'), at); return }
+          let checker: PinnedWasm
+          try { checker = compilePinnedWasm(check.module, bytes, { memoryMaxBytes: ASKED_MEMORY_BYTES, exports: ['call'], words: BATCH_WORDS }) } catch (error) {
+            if (error instanceof PinnedWasmRejectedError) { refuse(ofRunner('program:law_failed'), at); return }
+            throw error
           }
+          const each = under!.given.each, message = encodeCanonicalCbor(new Map<string, CborValue>([
+            ['input', part.fact.payload],
+            ['answer', part.said.answer],
+            ...(each === undefined ? [] : [['given', each] as const]),
+          ]))
+          const overhead = PRICE.instance + PRICE.moduleByte * bytes.length + PRICE.byte * message.length
+          if (part.left < overhead) { refuse(ofRunner(WORK_LIMIT), at); return }
+          part.left -= overhead
+          spent += overhead
+          let verdict: Uint8Array
+          try {
+            const ran = working(part.left, most => new BatchMachine(checker).say(message, most, MAX_ASKED_ANSWER_BYTES))
+            part.left -= ran.instructions
+            verdict = ran.said
+          } catch (error) {
+            if (!(error instanceof Stopped)) throw error
+            // One that breaks takes all that it could have
+            if (error.reason !== 'work') spent += part.left
+            part.left = 0
+            refuse(ofRunner(error.reason === 'work' ? WORK_LIMIT : 'program:law_failed'), at)
+            return
+          }
+          if (verdict.length !== 1 || (verdict[0] !== 1 && verdict[0] !== 0xf5)) { refuse(ofRunner('program:law_failed'), at); return }
         }
         if (part.said.over === true) {
-          if (part.under === undefined) throw new Stopped('message', 'only a program below can say that it is over')
-          const topic = used.get(part.under.at)!.now!
+          if (under === undefined) throw new Stopped('message', 'only a program below can say that it is over')
+          const topic = part.under === undefined ? alone!.topic : used.get(part.under.at)!.now!
           if (topic.place(ROOT_PATH).kind !== 'nothing') throw new Stopped('message', 'a topic that still holds rows cannot be over')
           topic.dropRow()
           topic.prepare(now)
@@ -838,12 +865,8 @@ class Program implements BatchProgram {
     }
   }
   /** A program that an entry declares. Null: it doesn't, or that content is none, on any device. */
-  #declared(module: string, { declared }: Behind, host: BatchHost, elsewhere: Elsewhere | undefined): Program | null {
-    if (elsewhere?.told === false) throw new NoVerdict()
-    if (!declared.includes(module)) return null
-    // Whoever has the fact that shows the step has only what that one declares
-    elsewhere?.needed.modules.add(module)
-    if (elsewhere?.by.declared.includes(module) === false) throw new NoVerdict()
+  #declared(module: string, behind: Behind, host: BatchHost, elsewhere: Elsewhere | undefined): Program | null {
+    if (!declares(behind, module, elsewhere)) return null
     if (host.program === undefined) throw new HostFaultError('batch program: no other module can be asked here')
     const program = host.program(module)
     if (program !== null && !(program instanceof Program)) throw new HostFaultError('batch program: another module of another host')
@@ -992,7 +1015,7 @@ class Program implements BatchProgram {
       const childNow = open.add({ name: full, state: null, ...(keysOf === undefined ? {} : { keys: keysOf(full) }) }, true)
       numbers.set(full, nows.length)
       nows.push(childNow)
-      childNow.setRow(rowBytes({ program: child.program, config: child.config, notice: child.notice }))
+      childNow.setRow(rowBytes(child))
       childNow.prepare(true)
       childNow.commit()
       const failed = program.#startAt({ ...context, config: child.config, at: full }, child.genesis, host, keysOf, open, nows, numbers, layer + 1)
@@ -1182,7 +1205,7 @@ class Program implements BatchProgram {
         if (bound === null) return limited
         const who = behind(bound, fact), used = new Map(bound.uses.map(({ name, how }): [string, Used] => { const number = numbers.get(name)!; return [name, { number, how, now: nows[number]! }] }))
         const { outcome } = this.#take(context, fact, bound, {
-          host, used, most: below?.most ?? this.#budget(bound), judges: by => other === null ? this.#judges(by, host) : { price: 0, verdict: null }, behind: who, now: true, elsewhere: other ?? undefined, under: given === undefined ? undefined : { given, notice: held!.notice },
+          host, used, most: below?.most ?? this.#budget(bound), judges: by => other === null ? this.#judges(by, host) : { price: 0, verdict: null }, behind: who, now: true, elsewhere: other ?? undefined, under: given === undefined ? undefined : { given, notice: held!.notice, tested: held!.tested, topic: nows[numbers.get('')!]! },
         })
         return { says: 'outcome', ...outcome, roots: nows.map(now => now.tree()?.root ?? null) }
       } finally { for (const now of nows) now.end() }

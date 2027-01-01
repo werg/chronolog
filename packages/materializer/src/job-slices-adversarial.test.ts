@@ -172,6 +172,14 @@ describe('real cryptographic cheating-prover tests against rebuilt wasm-native-c
     await expect(followJobSliceChain(cas, job, null, badFuel, chainProof, chainMeta.size)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     await expect(followJobSliceChain(cas, job, null, [{ ...s0, stdout: utf8('forged output') }, s1, s2], chainProof, chainMeta.size)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
 
+    // The same proofs for a job with other input, by telling what they were made with: the job's digest has its input, so none of them is of that job
+    const otherInput: SlicedJob = { ...job, of: { ...job.of, stdin: utf8('other input') } }
+    const saysInput = [{ ...s0, arrived: job.of.stdin }, s1, s2]
+    await expect(followJobSlices(otherInput, null, saysInput, slicesHold(cas, otherInput, sliceProofs))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    await expect(followJobSliceChain(cas, otherInput, null, saysInput, chainProof, chainMeta.size)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    await expect(followJobSliceChain(cas, otherInput, null, told, chainProof, chainMeta.size)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    await expect(followJobSliceChain(cas, job, null, [s0, { ...s1, arrived: utf8('more') }, s2], chainProof, chainMeta.size)).rejects.toThrow('JOB_SLICE_INPUT')
+
     // Attack 2 (wrong module / wrong module roots): REAL checker rejects BOTH With::Slice and SliceChain!
     const wrongModJob: SlicedJob = { ...job, module: otherModuleRef }
     await expect(followJobSlices(wrongModJob, null, told, slicesHold(cas, wrongModJob, sliceProofs))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')

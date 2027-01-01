@@ -11,7 +11,7 @@
  * - A caller may pass a bare `QuickJsSandbox` as `sandbox`.
  */
 import { CasMissingNodeError } from '@chronolog/records'
-import { assertKnownOptions, getOwn, optionKeys, perfCount } from '@chronolog/canonical'
+import { assertKnownOptions, getOwn, HostFaultError, optionKeys, perfCount } from '@chronolog/canonical'
 import { TopicPage, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type TopicSource } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
@@ -122,6 +122,8 @@ export function fromWireError(wire: WireError): Error {
     case 'stuck': return new ReducerStuckError()
     case 'timeout': return new OperationalTimeoutError(wire.message)
     case 'error': {
+      // Callers ask for it by its class: it is never an outcome
+      if (wire.code === 'HOST_FAULT') return Object.assign(new HostFaultError(wire.message.replace(/^HOST_FAULT: /u, '')), operationFields(wire))
       const error = new Error(wire.message)
       error.name = wire.name
       Object.assign(error, operationFields(wire))
@@ -764,11 +766,18 @@ class PoolWorker {
         if (id === undefined) continue
         const pending = this.#pending.get(id)
         this.#pending.delete(id)
+        if (pending !== undefined) this.#unsent(pending.sid)
         if (pending?.aborted === true) { this.draining--; this.#host.workerDrained(this) }
         if (this.#live() === 0) this.endpoint.setBusy?.(false)
         pending?.reject(error instanceof Error ? error : new Error(String(error)))
       }
     }
+  }
+
+  /** A call of the sandbox `sid` could not be posted. Its mirror counts the topics that went with it as sent, so the sandbox starts anew. */
+  #unsent(sid: number): void {
+    if (this.loopback || !this.opened.delete(sid)) return
+    try { this.#send({ t: 'close', sid }) } catch { /* the next `open` replaces it */ }
   }
 
   call(id: number, context: HostReadContext, cas: ContentAddressedStore | null, message: ToWorker, sid: number, options: { readonly transfer?: readonly ArrayBuffer[]; readonly topicsRead?: Pending['topicsRead'] } = {}): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
@@ -778,6 +787,7 @@ class PoolWorker {
       this.#pending.set(id, { context, cas, sid, resolve, reject, ...(options.topicsRead === undefined ? {} : { topicsRead: options.topicsRead }) })
       try { this.#send(message, id, this.loopback ? undefined : options.transfer) } catch (error) {
         this.#pending.delete(id)
+        this.#unsent(sid)
         if (this.#live() === 0) this.endpoint.setBusy?.(false)
         reject(error instanceof Error ? error : new Error(String(error)))
       }

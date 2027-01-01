@@ -27,6 +27,8 @@ const connection = await openWebRtcConnection({
 
 `./native` wraps `werift` (including `createNativeAudioTrack()` for outbound Opus RTP) and is excluded from browser bundles. No default STUN/TURN server is chosen implicitly.
 
+This package gives tracks DTLS-SRTP only. `@chronolog/peer-session` seals their frames under the link's post-quantum keys; in Node it uses `transformRtp(end, direction, transform)`, which puts a transform on every RTP payload of an audio sender or receiver and throws for video.
+
 ## Direct HTTP introductions
 
 A reachable native peer can accept SDP offers over HTTPS via `createWebRtcOfferHandler({ allowedOrigins, authorize, configuration, createPeerConnection, accept, onError })`; callers use `createHttpWebRtcSignaling({ url, headers, signal })`. Established RTC connections continue after signaling closes.

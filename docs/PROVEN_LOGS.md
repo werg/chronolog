@@ -237,7 +237,7 @@ They are a table of their own, with what remains after each answer: [Attacks, an
 
 | Stage | What | |
 |---|---|---|
-| 0 | Delete the ledger's `CertifiedExport` stack, then continuation chains | Open |
+| 0 | Delete the ledger's `CertifiedExport` stack, then continuation chains | Built |
 | 1 | The state tree, one Rust crate for pages, ledger and proofs | Built |
 | 2 | Steps from one list of signers to the next, and roots that are votes. One chain of headers for all domains | The first two are built |
 | 3 | A log keeps what it goes by, and is shown rows of others: roles, releases, numbers and receipts work one way | Built on pages |

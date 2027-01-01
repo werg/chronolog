@@ -5,7 +5,6 @@ use crate::{
     Error,
     bus::Boundary,
     known::{self, Cell, Module, Of, Span},
-    lower::open::Listed,
     lower::program::{FACTS_CELLS, LINKED, LINKED_ROOM, MEMORY_ROOM, MOST_MODULES, SYSTEM_MEMORY, WHERE_CELLS, memory_of, tables_of},
     machine::{
         ALONE, FIRST_GLOBAL, GLOBALS, GUEST_GLOBALS, GUEST_LINES, GUEST_ROOM, GUEST_STACK, MEMORY, MEMORY_MASK, NUMBERS, OWNER, OWNER_MASK, PLACE, Program, REGION, REGIONS, SLOTS, START, Shown,
@@ -64,7 +63,7 @@ impl Parts {
 }
 
 /// The spaces of a module whose ends only it knows, in place 0.
-pub(crate) fn spans(u: &Unit, n: u64) -> Vec<Span> {
+fn spans(u: &Unit, n: u64) -> Vec<Span> {
     let mut all = vec![];
     let mut span = |first: u64, cells: u64, of: Option<Of>| {
         // None is empty: it would be a link that opens nothing
@@ -132,31 +131,6 @@ fn places(program: &Program) -> u64 {
         Some(_) => program.facts.first().map_or(0, |(_, n)| *n),
         None => program.guest.is_some() as u64,
     }
-}
-
-/// The same ranges without the cells that `closed` names, each from one to the one after the last, in order and apart from each other. A space that was empty to begin
-/// with stays: its chain begins all the same, and its file ends it.
-pub(crate) fn open(ranges: impl IntoIterator<Item = Range>, closed: &[[u64; 2]]) -> Vec<Range> {
-    let mut all = vec![];
-    for s in ranges {
-        if s.start >= s.end {
-            all.push(s);
-            continue;
-        }
-        let mut open = |start: u64, end: u64| {
-            if start < end {
-                all.push(Range { start, end, ..s });
-            }
-        };
-        let mut start = s.start;
-        let first = closed.partition_point(|[_, to]| *to <= start);
-        for [from, to] in closed[first..].iter().take_while(|[from, _]| *from < s.end) {
-            open(start, *from);
-            start = *to;
-        }
-        open(start, s.end);
-    }
-    all
 }
 
 /// Whose runs they are.
@@ -280,7 +254,7 @@ impl Outline {
 
     /// What the verifier puts on the bus for a run that shows this.
     pub fn boundary(&self, shown: &Shown) -> Boundary {
-        let mut b = self.without_modules(shown, &[]);
+        let mut b = self.without_modules(shown);
         for (n, rows) in (0..).zip(&self.modules) {
             let [first, last] = known::ends(*rows, n);
             b.push.push(first);
@@ -288,8 +262,7 @@ impl Outline {
         }
         b
     }
-    /// `closed`: cells that no space of the run has ([`open`]).
-    fn without_modules(&self, shown: &Shown, closed: &[[u64; 2]]) -> Boundary {
+    fn without_modules(&self, shown: &Shown) -> Boundary {
         let mut b = Boundary::default();
         let [line, frame] = self.begins;
         b.push.push((tag::STATE, vec![line, frame, START]));
@@ -306,7 +279,7 @@ impl Outline {
             Whose::Hidden => told = crate::lower::facts(None),
             _ => (),
         }
-        for s in open(self.spaces(), closed) {
+        for s in self.spaces() {
             b.push.push((tag::CHAIN, vec![s.start - 1, 0, 0]));
             if !s.by_file {
                 b.pull.push((tag::CHAIN, vec![s.end, 0, 0]));
@@ -330,7 +303,7 @@ pub(crate) fn hidden_spaces() -> [u64; 5] {
 /// The boundary where the modules' tables are left out: the lines that this run reads, and all first cells and ends of spaces, are on the bus themselves. For whoever looks at a run without a proof.
 pub(crate) fn in_full(program: &Program, read: &[u64], shown: &Shown) -> Boundary {
     let parts = parts(program);
-    let mut b = Outline::with(program, &parts).without_modules(shown, &[]);
+    let mut b = Outline::with(program, &parts).without_modules(shown);
     let read: std::collections::BTreeSet<u64> = read.iter().copied().collect();
     for (n, p) in &parts {
         for line in read.iter().filter(|line| *line >> known::LINE_BITS == *n) {
@@ -346,28 +319,6 @@ pub(crate) fn in_full(program: &Program, read: &[u64], shown: &Shown) -> Boundar
             b.push.push((tag::CHAIN, vec![before, 0, 0]));
             b.pull.push((tag::CHAIN, vec![end, 0, 0]));
         }
-    }
-    b
-}
-
-/// The boundary of a run that names what it used of its programs' files (`opened`). No module has tables: the lines that it read and the first cells that it was shown are on the bus themselves, and no space has
-/// the cells for which chunks speak that it didn't name. All else goes by what the heads of the files say, which `program` has.
-pub(crate) fn listed(program: &Program, listed: &Listed, shown: &Shown) -> Boundary {
-    let parts = parts(program);
-    let mut b = Outline::with(program, &parts).without_modules(shown, &listed.closed);
-    for (line, i) in &listed.lines {
-        b.push.push((tag::ROM, i.tuple(*line, 0)));
-        b.pull.push((tag::ROM, i.tuple(*line, crate::machine::TAKEN)));
-    }
-    // How many modules there are is said already
-    let first = Space::Facts.first_cell();
-    let mut facts: Vec<(u64, u64)> = program.facts.iter().copied().filter(|(at, _)| *at != first).collect();
-    facts.sort_unstable();
-    b.push.extend(listed.cells.iter().chain(&facts).map(|(at, v)| (tag::IMAGE, vec![*at, *v])));
-    let own = parts.iter().flat_map(|(n, p)| p.spans.iter().map(|s| s.ends(*n)));
-    for s in open(own.map(|[before, end]| Range { start: before + 1, end, by_file: false }), &listed.closed) {
-        b.push.push((tag::CHAIN, vec![s.start - 1, 0, 0]));
-        b.pull.push((tag::CHAIN, vec![s.end, 0, 0]));
     }
     b
 }
@@ -422,21 +373,4 @@ impl Rooted {
 pub struct Checked {
     pub outline: Outline,
     pub roots: Vec<Root>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_empty_space_stays_and_a_closed_one_goes() {
-        let range = |start, end, by_file| Range { start, end, by_file };
-        let of = |closed: &[[u64; 2]]| {
-            let spaces = [range(4, 4, true), range(10, 12, false)];
-            open(spaces, closed).iter().map(|r| (r.start, r.end, r.by_file)).collect::<Vec<_>>()
-        };
-        assert_eq!(of(&[]), [(4, 4, true), (10, 12, false)]);
-        assert_eq!(of(&[[10, 12]]), [(4, 4, true)]);
-        assert_eq!(of(&[[11, 12]]), [(4, 4, true), (10, 11, false)]);
-    }
 }

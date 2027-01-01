@@ -16,7 +16,6 @@ use chronolog_wasm_compiler::{
 
 pub use chronolog_wasm_compiler::stops;
 mod float;
-pub mod open;
 mod linking;
 #[cfg(test)]
 mod passes;
@@ -2823,31 +2822,7 @@ pub fn beside(m: &CompiledModule, number: u64) -> Result<Unit, String> {
     build(m, None, Role::Run, BRIDGE, number, None)
 }
 
-/// What a file's head says of the module in this place, for a run that has no more of it than some of its lines and cells: all that its spaces go by.
-pub fn outline(head: &open::Head, number: u64) -> Unit {
-    let system = head.system;
-    let (place, stack) = match system {
-        Some(_) => (SYSTEM, SYSTEM_STACK),
-        None => (Place { who: who(number), ..GUEST }, GUEST_STACK),
-    };
-    let [of_memory, own] = head.globals.map(|n| n as usize);
-    Unit {
-        stack,
-        globals: vec![0; of_memory + own],
-        of_memory,
-        who: place.who,
-        first_global: place.globals,
-        own: system.is_some(),
-        system,
-        memory_pages: head.memory_pages,
-        max_pages: head.max_pages,
-        table_len: head.table_len,
-        links: head.linked.then(Links::default),
-        ..Default::default()
-    }
-}
-
-/// The same for a library. Its memory is what it has in its data segments, for the linker. Its lines are the same in every place, also where they have no number for its globals ([`MODULES`]): the linker takes none
+/// The same as [`beside`] for a library. Its memory is what it has in its data segments, for the linker. Its lines are the same in every place, also where they have no number for its globals ([`MODULES`]): the linker takes none
 /// from there.
 pub fn library(lib: &CompiledLibrary, number: u64) -> Result<Unit, String> {
     build(&lib.module, Some(lib), Role::Library, BRIDGE, number, None)
@@ -3586,7 +3561,7 @@ pub fn shown(said: &[u8]) -> Shown {
         w[..c.len()].copy_from_slice(c);
         values.push((SHOWN_OUTPUT[0] + i as u64, u64::from_le_bytes(w)));
     }
-    Shown { values, listed: None }
+    Shown { values }
 }
 
 /// The first values of what a run is given: its arguments and its standard input.

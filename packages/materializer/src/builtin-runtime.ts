@@ -198,6 +198,8 @@ export class BuiltinRuntime {
     if (this.#closed) return Promise.reject(new Error('BUILTIN_RUNTIME_CLOSED'))
     const entry = this.#entries.get(builtin)!
     if (reason === 'required') entry.demanded = true
+    // A cancelled prefetch is ending: this load is another
+    if (entry.controller?.signal.aborted === true) return entry.flight!.catch(() => undefined).then(() => this.load(builtin, options))
     if (entry.flight !== null) return entry.flight as Promise<ProvidedDrivers[B]>
     const controller = new AbortController()
     entry.controller = controller

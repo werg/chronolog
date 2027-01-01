@@ -17,6 +17,7 @@ import {
   LOG_RTC_GATHERING_MS,
   NONCE_RE,
   SESSION_RE,
+  mediaReady,
   randomNonce,
   sealDirectLogConnection,
   sealWorkerLogConnection,
@@ -342,7 +343,7 @@ function openManualRtcConnection(
       timeoutMs: ttlMs,
       gatheringTimeoutMs,
       trickle: false,
-      ...(options.configuration !== undefined ? { configuration: options.configuration } : {}),
+      ...mediaReady(options.configuration),
       ...(options.createPeerConnection !== undefined ? { createPeerConnection: options.createPeerConnection } : {}),
     })
   // Prevent unhandled rejection when a caller cancels or abandons a pending token.
@@ -351,6 +352,7 @@ function openManualRtcConnection(
 }
 
 function sealManualConnection(
+  app: LogApplicationSession,
   connection: RawWebRtcConnection,
   keys: LinkKeys,
   peer: PrincipalId,
@@ -360,8 +362,8 @@ function sealManualConnection(
 ): LogPeerConnection | WorkerLogPeerConnection {
   try {
     return isWorker
-      ? sealWorkerLogConnection(connection as WorkerWebRtcConnection, keys, peer, peerSession, isOfferer)
-      : sealDirectLogConnection(connection as Awaited<ReturnType<typeof openWebRtcConnection>>, keys, peer, peerSession, isOfferer)
+      ? sealWorkerLogConnection(app, connection as WorkerWebRtcConnection, keys, peer, peerSession, isOfferer)
+      : sealDirectLogConnection(app, connection as Awaited<ReturnType<typeof openWebRtcConnection>>, keys, peer, peerSession, isOfferer)
   } catch (error) {
     void connection.close().catch(() => undefined)
     throw error
@@ -478,7 +480,7 @@ export async function createManualPeerOffer(
       })
       channel.deliver({ type: 'answer', sdp: answer.sdp })
       const connection = await connPromise
-      return sealManualConnection(connection, keys, answererId, answer.answererSession, true, options.endpoint !== undefined)
+      return sealManualConnection(app, connection, keys, answererId, answer.answererSession, true, options.endpoint !== undefined)
     },
     async cancel() {
       consumed = true
@@ -572,7 +574,7 @@ export async function acceptManualPeerOffer(
   const signature = signMLDSA65Sync(app.identity.signingSeed, manualAnswerSignBytes(answerBody))
   const token = encodeManualToken({ protocol: CHRONOLOG_PROTOCOL, kind: 'answer', ...answerBody, signature })
   const connected = connPromise.then(connection =>
-    sealManualConnection(connection, keys, offererId, offer.offererSession, false, options.endpoint !== undefined),
+    sealManualConnection(app, connection, keys, offererId, offer.offererSession, false, options.endpoint !== undefined),
   )
   void connected.catch(() => undefined)
 

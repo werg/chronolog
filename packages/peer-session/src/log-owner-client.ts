@@ -1,7 +1,7 @@
 import type { WriteResult } from '@chronolog/kernel'
 import { branchWrite } from './branch-write.js'
 import type { LogDraft, LogDraftOptions, LogDraftsApi } from './log-drafts.js'
-import { errorDetails, operationError, SessionError } from './operation-error.js'
+import { errorDetails, operationError, SessionError, unknownTopic } from './operation-error.js'
 import { otherBuild } from './port-protocol.js'
 import { assertKnownOptions, bytesToHex, domainLookup, optionKeys, ROOT_TOPIC, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { grantsHeld } from './grants-held.js'
@@ -396,6 +396,14 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     })
   }
   const call = <T>(method: string, ...args: unknown[]): Promise<T> => callWithTransfer<T>(method, [], ...args)
+  /** Ends the attachment on both sides: the owner releases what this client holds there. No answer comes. */
+  const leave = (): void => {
+    lifetime.abort(new Error('LOG_OWNER_CLOSED'))
+    port.removeEventListener('message', onMessage)
+    try { port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: nextId++, method: 'detach', args: [] } satisfies Request) } catch { /* the owner is gone */ }
+    for (const p of pending.values()) p.reject(Object.assign(new Error('LOG_OWNER_CLOSED'), { code: 'LOG_OWNER_CLOSED' }))
+    pending.clear()
+  }
 
   /** What the owner gives one after the other for `method`, until `signal`. */
   async function* eachNext<T>(signal: AbortSignal | undefined, method: string, ...args: unknown[]): AsyncGenerator<T> {
@@ -449,7 +457,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(Object.assign(new Error('LOG_OWNER_UNREACHABLE'), { code: 'LOG_OWNER_UNREACHABLE' })), timeoutMs)
     }),
-  ]).finally(() => clearTimeout(timer))
+  ]).catch((error: unknown) => {
+    leave()
+    throw error
+  }).finally(() => clearTimeout(timer))
   topics = { ...first.topics }
   lastOps = { ...first.lastOps }
   grants = first.grants
@@ -567,6 +578,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
           }
         },
       }),
+      ...(opened.shared && { admit: (...who: [principalHex: string, role?: string]) => live<void>('branch.admit', ...who) }),
       query: <T>(topic: string, input: unknown = null) => live<T>('branch.query', topic, input),
       topic: <T>(name: string) => live<T | undefined>('branch.topic', name),
       readView: async () => {
@@ -667,7 +679,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
           : call<SqlJoinResult<T>>('readView.sqlJoin', opened.id, sources, sql, params),
       topicLastOpId: (topic: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        if (!Object.hasOwn(opened.sources, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        if (!Object.hasOwn(opened.sources, topic)) throw unknownTopic(topic)
         return opened.sources[topic]!.lastOpId
       },
       topicSource: (topic: string) => {
@@ -731,7 +743,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       return structuredClone(topics[name]) as T
     },
     topicLastOpId: (name: string) => {
-      if (!Object.hasOwn(lastOps, name)) throw new Error(`UNKNOWN_TOPIC:${name}`)
+      if (!Object.hasOwn(lastOps, name)) throw unknownTopic(name)
       return lastOps[name] ?? null
     },
     query,
@@ -999,10 +1011,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     },
     close() {
       if (lifetime.signal.aborted) return
-      lifetime.abort(new Error('LOG_OWNER_CLOSED'))
-      port.removeEventListener('message', onMessage)
-      for (const p of pending.values()) p.reject(Object.assign(new Error('LOG_OWNER_CLOSED'), { code: 'LOG_OWNER_CLOSED' }))
-      pending.clear()
+      leave()
       status = { ...status, phase: 'closed' }
       each(statusListeners, status)
     },

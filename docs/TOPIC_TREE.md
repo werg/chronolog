@@ -82,11 +82,11 @@ What stands beside an introduced topic (`OwnTopic`, under `own` in the domain's 
 
 - **Changing.** The owner, or whoever holds `bind`, sends `setReducer` again. It names the reducer that it replaces, so of two changes at once the second is refused (`REDUCER_STALE`).
 - **Below.** The nearest introduced topic above a name decides who may introduce there. Whoever does owns what they introduced.
-- **What nobody introduces.** A name that the log bound by its authority or gave settings in the genesis (one that a member began is theirs to introduce) (`REDUCER_IS_THE_LOGS`), one that is in another domain than the write (`TOPIC_IN_DOMAIN`), and names by which a binding knows whose commands it takes
+- **What nobody introduces.** A name that the log bound by its authority or gave settings in the genesis (one that a member began is theirs to introduce, and whoever holds `bind` may introduce any that only has settings) (`REDUCER_IS_THE_LOGS`), one that is in another domain than the write (`TOPIC_IN_DOMAIN`), and names by which a binding knows whose commands it takes
   (`takesFrom`, `takesOutboxFrom`), a bound family (`account/*`) or the log's votes. A family leaves its names free with `config.introduce: true`.
-- **`takesFrom` of an introduced reducer** names topics that are there or below it (`REDUCER_TAKES_UNKNOWN`). A topic that takes commands from a family takes those of an introduced one in it only for that one's owner.
+- **`takesFrom` of an introduced reducer** names topics that are there or below it (`REDUCER_TAKES_UNKNOWN`). Whoever holds `bind` may name any. A topic that takes commands from a family takes those of an introduced one in it only for that one's owner.
 - **Nobody introduces a topic above others that are there** (`REDUCER_ABOVE_OTHERS`), nor above a bound family, since it would have a say in all below it. Whoever holds `bind` may.
-- **`bind`** still belongs to the log's administrators. It may take over an introduced topic, whose state stays.
+- **`bind`** still belongs to the log's administrators. It may take over an introduced topic, whose state stays. The first binding of a family takes over those of its names that were introduced with the same program.
 
 A log that keeps reducers to its administrators redefines the `writer` role without `introduce`. What writers introduced before stays, and is no longer theirs to change.
 

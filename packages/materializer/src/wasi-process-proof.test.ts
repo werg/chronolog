@@ -14,8 +14,11 @@ import { lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-l
 import { lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
 import {
   adoptWasiProcessProof, checkProvedPrograms, putWasiProcessProof, runWasiProcessForProof, showWasiProcessRun, verifyWasiProcessProof, wasiProcessOutput, wasiProcessReads,
-  type WasiProcessProof, type WasiProcessRun,
+  verifyHandedWasiProcessProofSync, wasiProcessProofBundle, type WasiProcessProof, type WasiProcessRun,
 } from './wasi-process-proof.js'
+import type { ProcessProofVerifier } from './process-proof-verifier.js'
+import { FuelExhaustedError, FuelMeter } from './fuel.js'
+import { HostFaultError } from './sandbox-errors.js'
 import { jobsOnlySandbox } from './sandbox.fixture.js'
 
 /**
@@ -85,6 +88,34 @@ describe('wasi-proc-v3 process proof statements', () => {
     // Nor is a proof of the run without them an answer to whoever asked with them
     const proof = await putWasiProcessProof(st.cas, { proof: new Uint8Array([1]), run: await run(st.inputs) })
     await expect(adoptWasiProcessProof(st.cas, 'public', st.descriptor, inputs, proof)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronologFs')
+  }, 60_000)
+
+  it('a program is told of a handed run only if that went by nothing else, and of no fault of the device', async () => {
+    const st = await scenarioStore(scenario('filter-count'))
+    const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
+    const place = new Uint8Array(32).fill(7), empty = new Uint8Array()
+    const handed = async (change: Parameters<typeof restated>[1]) =>
+      await wasiProcessProofBundle(st.cas, await putWasiProcessProof(st.cas, { proof: new Uint8Array(32).fill(0xff), run: restated(run, { grants: empty, reads: empty, given: empty, place, ...change }) }))
+    // A checker that believes everything: what is refused here is refused for what the run says
+    const checker = (verify: ProcessProofVerifier['verify']): ProcessProofVerifier => ({
+      verify, verifyBatch: () => undefined, verifySliceChain: () => undefined, knownBy: () => new Uint8Array(32), root: () => new Uint8Array(32),
+    })
+    const check = (bundle: unknown, verify: ProcessProofVerifier['verify'] = () => undefined, fuel?: FuelMeter) =>
+      verifyHandedWasiProcessProofSync(checker(verify), utf8(JSON.stringify(bundle)), { place, ...(fuel === undefined ? {} : { fuel }) })
+    const good = await handed({})
+    expect(check(good)).toMatchObject({ exitCode: 0, place })
+    // It went by another proof, by a grant or by what it read, or is for somebody else
+    for (const change of [{ given: utf8('x') }, { grants: utf8('x') }, { reads: utf8('{}') }, { place: new Uint8Array(32) }]) expect(check(await handed(change))).toBeNull()
+
+    expect(check(good, () => { throw new Error('WASI_PROCESS_PROOF_INVALID') })).toBeNull()
+    expect(() => check(good, () => { throw new HostFaultError('no memory') })).toThrow(HostFaultError)
+    const work = new FuelMeter(10)
+    expect(() => check(good, (_, fuel) => { fuel!.charge(11) }, work)).toThrow(FuelExhaustedError)
+
+    const more = (n: number) => ({ ...good, blobs: { ...good.blobs, ...Object.fromEntries(Array.from({ length: n }, (_, i) => [casRef(computeBlobDagHash(new Uint8Array([i]))), bytesToBase64(new Uint8Array([i]))])) } })
+    expect(Object.keys(good.blobs)).toHaveLength(3)
+    expect(check(more(1))).not.toBeNull()
+    expect(check(more(2))).toBeNull()
   }, 60_000)
 
   it('proves no run with an unknown processes profile', async () => {

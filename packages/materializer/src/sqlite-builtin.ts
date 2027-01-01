@@ -9,7 +9,7 @@
  * the log's public CAS, checks its hash, bridge, imports, exports and memory bounds identically,
  * compiles it, and runs it with the carried shim (sovereign path).
  */
-import { compileWasm, decodeUtf8, perfCount, utf8 } from '@chronolog/canonical'
+import { compileWasm, decodeUtf8, perfCount, throwHostFault, utf8 } from '@chronolog/canonical'
 import {
   CasContentInvalidError,
   CasMissingNodeError,
@@ -242,7 +242,9 @@ async function makeSqliteBuiltin(
       if (res.rows.length !== 1 || res.rows[0]?.[0] !== 1) return rejected('builtin_start')
     } finally { db.close() }
   } catch (err) {
-    if (err instanceof HostFaultError || err instanceof UnsupportedReducerRuntimeError) throw err
+    // No memory for it here is no answer: a rejection is kept, and every other device would run it
+    throwHostFault(err)
+    if (err instanceof UnsupportedReducerRuntimeError) throw err
     return rejected('builtin_start')
   }
   return driver

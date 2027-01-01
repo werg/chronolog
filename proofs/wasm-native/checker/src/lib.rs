@@ -1,4 +1,4 @@
-//! Whether a program has a run with this name: the check of `chronolog_wasm_native::stated` with the interface that `packages/materializer/src/receipt-runtime.ts` expects of a checker, and no imports.
+//! Whether a program has a run with this name: the check of `chronolog_wasm_native::stated` with the interface that `packages/materializer/src/process-proof-verifier.ts` expects of a checker, and no imports.
 //!
 //! The program is one that the caller has, or one that is hidden and known by its commitment. That a commitment is of a real module is another proof, for which there is [`translated`].
 //! Whatever goes wrong inside is a panic, and that ends the module: a caller takes nothing but the answer 1 for a yes.
@@ -11,11 +11,9 @@ use chronolog_wasm_native::{
     listed::Beside,
     machine::MOST_MODULES,
     modules::Rooted,
-    opened,
     slice_chain,
     slices::SHOWS,
     stated::{self, Commitment, Proof, Shards},
-    used::Why,
 };
 use wire::{Read, With};
 
@@ -186,41 +184,6 @@ pub fn all_hold(proof: &[u8], list: &[u8]) -> bool {
     }
 }
 
-/// The most that the chunks of a run's files may have.
-pub const MAX_CHUNKS_BYTES: usize = 32 * 1024 * 1024;
-
-/// What [`chronolog_zk_verify_file`] says. A run without the content that its files' hashes name isn't refused: with it there may be another answer.
-pub const REFUSED: u32 = 0;
-pub const HOLDS: u32 = 1;
-pub const MISSING: u32 = 2;
-
-/// The hash of a module's open file, for who has the module. `exceptions`: for a library, the one for programs with exceptions.
-pub fn file_hash(module: &[u8], exceptions: bool) -> Option<[u8; 32]> {
-    if module.len() > MAX_MODULE_BYTES {
-        return None;
-    }
-    opened::file_of(module, exceptions).ok().map(|file| opened::hash_of(&file))
-}
-
-/// Whether the program of the first of these files has a run with this name, in which it may start those of the others. `files`: their hashes. `chunks`: what `opened::supply` gives of them.
-pub fn holds_by_files(proof: &[u8], run: &[u8], files: &[u8], chunks: &[u8]) -> u32 {
-    if chunks.len() > MAX_CHUNKS_BYTES || files.len() > wire::MAX_BYTES {
-        return REFUSED;
-    }
-    let (Ok(run), Some((shards, used))) = (run.try_into(), wire::read_opened(proof)) else {
-        return REFUSED;
-    };
-    let (files, []) = files.as_chunks::<32>() else {
-        return REFUSED;
-    };
-    let used = used.to_vec();
-    match opened::verify(&opened::SYSTEM, files, &opened::Proof { run, used, shards }, chunks) {
-        Ok(()) => HOLDS,
-        Err(Why::Missing) => MISSING,
-        Err(Why::Refused) => REFUSED,
-    }
-}
-
 /// Nothing here is random. Who asks for a number anyway gets none.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[unsafe(no_mangle)]
@@ -231,9 +194,10 @@ unsafe extern "Rust" fn __getrandom_v03_custom(
     Err(getrandom::Error::UNSUPPORTED)
 }
 
+/// Room for one thing that the checker is given: no proof, list or module that it takes is larger than [`wire::MAX_BYTES`].
 #[unsafe(no_mangle)]
 pub extern "C" fn chronolog_zk_alloc(len: usize) -> *mut u8 {
-    if len == 0 || len > MAX_CHUNKS_BYTES {
+    if len == 0 || len > wire::MAX_BYTES {
         return core::ptr::null_mut();
     }
     Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8
@@ -255,12 +219,6 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
         true => &[],
         false => unsafe { core::slice::from_raw_parts(ptr, len) },
     }
-}
-
-/// Every proof of this kind says by which program it is.
-#[unsafe(no_mangle)]
-pub extern "C" fn chronolog_zk_verify(_: *const u8, _: usize, _: *const u8, _: usize) -> u32 {
-    0
 }
 
 /// By a hidden program: `image` is what it is known by, 32 bytes.
@@ -416,49 +374,4 @@ pub unsafe extern "C" fn chronolog_zk_verify_module(
         )
     };
     u32::from(holds(proof, run, By::Module(module)))
-}
-
-/// Writes the hash by which [`chronolog_zk_verify_file`] knows this module, 32 bytes, and says 1. `exceptions`: 1 for a library of programs with exceptions, else 0. 0: it is no module by the rules, or too large to be
-/// lowered here.
-/// # Safety
-/// The pointers are to as many bytes as is said.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chronolog_zk_file_hash(
-    module: *const u8,
-    module_len: usize,
-    exceptions: u32,
-    out: *mut u8,
-) -> u32 {
-    if exceptions > 1 || module.is_null() || out.is_null() {
-        return 0;
-    }
-    let Some(hash) = file_hash(unsafe { bytes(module, module_len) }, exceptions == 1) else {
-        return 0;
-    };
-    unsafe { core::ptr::copy_nonoverlapping(hash.as_ptr(), out, hash.len()) };
-    1
-}
-
-/// By the hashes of files, 32 bytes for each. Another answer than 0 and 1: `chunks` isn't what those hashes name.
-/// # Safety
-/// The pointers are to as many bytes as is said.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chronolog_zk_verify_file(
-    proof: *const u8,
-    proof_len: usize,
-    run: *const u8,
-    run_len: usize,
-    files: *const u8,
-    files_len: usize,
-    chunks: *const u8,
-    chunks_len: usize,
-) -> u32 {
-    let [proof, run, files, chunks] = [
-        (proof, proof_len),
-        (run, run_len),
-        (files, files_len),
-        (chunks, chunks_len),
-    ]
-    .map(|(at, len)| unsafe { bytes(at, len) });
-    holds_by_files(proof, run, files, chunks)
 }

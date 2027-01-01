@@ -333,9 +333,14 @@ await app.bindTopic({
 - `by` keys the rows by a field. `groupBy` answers "all of June": a whole inner map, provably complete. `order` answers "the newest 20": a stretch
   of a list.
 - `fields` picks what outsiders see. A path into an export shows nothing of the topic behind it.
-- An `order` export is rewritten from the first changed place on, so it has a limit (10,000 rows).
+- An `order` export is rewritten from the first changed place on, so it has a limit (10,000 rows): without `last` it has the newest 10,000. Rows with the
+  same value of that field stay in the order of the list or query they come from, and those of an object in that of their names.
+- Nothing that somebody wrote keeps a domain from having a root. A row that doesn't fit the `layout` (no 64 bytes, no amount below 2^96) is left out,
+  as is one without the field that `by` or `groupBy` names. A list then has no gap: the rows after it move up. An export without `order` that would have more than 10,000 rows
+  is left out as a whole, so nobody can show from a part of it that a row isn't there. A query that fails still keeps the domain from making a
+  checkpoint, until it answers again: whether it failed by the state or on this device alone, a signer can't always tell.
 - An export has to exist before the question. A question nobody planned for gets the whole map or the error.
-- A `query` export runs that query once for each root that somebody signs. It has a limit on rows, as an `order` export does.
+- A `query` export runs that query once for each root that somebody signs. It has the same limit on rows.
 - That the rows are the right ones is part of what the rules say, so it is as *valid* as the root is.
 
 Tables in a Space, SQLite in a page and the authority's own queries are not affected. They keep their indexes.

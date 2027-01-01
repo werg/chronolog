@@ -19,7 +19,7 @@ Rules:
 Machine: Intel i7-1360P (4 P-cores, 8 E-cores, 16 threads), shared and busy (load average 33–48
 over 16 threads during every run; benchmarks ran under `nice -n 5`). Each runtime ran twice: 7
 rounds of at least 1.5 s, then 15 rounds of at least 0.6 s. `bench/mldsa.bench.ts` (Node) and
-`bench/mldsa-browser.mjs` (real browsers through Playwright) produce them; the JSON is in
+`bench/mldsa-browser.ts` (real browsers through Playwright) produce them; the JSON is in
 `bench/results/mldsa-*`.
 
 Milliseconds per operation: the range of the two runs' medians, then the fastest round of either
@@ -63,7 +63,7 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
   message, external µ, a fixed number of places for expanded signing keys and for verifying keys with
   their matrix Â, signing keys zeroized when dropped). It has no allocator, and its 9 MiB of memory
   are there from the start: a device that is short of memory cannot load it, and never fails in the
-  middle of a check. `tools/build-mldsa-wasm.mjs` builds it with the
+  middle of a check. `tools/build-mldsa-wasm.ts` builds it with the
   pinned toolchain (byte-identical on rebuild), records source and artifact hashes in
   `packages/protocol/wasm/mldsa65.manifest.json` and embeds the bytes in `mldsa65-wasm.ts`.
 - `packages/protocol/src/mldsa65.ts` loads it on first use. workerd compiles no wasm at run time:
@@ -107,7 +107,9 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
   instance key) with epoch and sequence numbers: exactly the next record on ordered lanes, a
   1,024-record window on the live lane and unordered streams, rekeying (`HKDF(key, 'rekey')`, the
   old key erased) after 2²⁴ records or 16 GiB. In a Worker the page receives only the `app` stream
-  keys. No fallback: a rendezvous without its KEM part is refused (`LINK_KEM_MISSING`).
+  and `media` keys. No fallback: a rendezvous without its KEM part is refused (`LINK_KEM_MISSING`).
+- `media-seal.ts`: encoded audio and video frames under the `media` lane's keys, with no fallback to DTLS-SRTP
+  alone ([what that leaves open](PAGE_PEERS.md)).
 - Signals and presence a device sends to members it links directly are **link frames**
   (`[2, 'chronolog/log-signal-link/v1', session, seq, …]`, no author key, no signature): the link
   authenticates them, they are never forwarded or re-shared, and a frame some recipient needs
@@ -234,7 +236,7 @@ Per device (D = distinct signed objects reaching a device):
 
 ```
 nice -n 5 pnpm tsx bench/mldsa.bench.ts [--json out.json]   # Node 24 for node:crypto rows
-nice -n 5 node bench/mldsa-browser.mjs --chrome-channel chrome
-node tools/build-mldsa-wasm.mjs [--check]                     # rebuild (or check) the pinned module
+nice -n 5 node bench/mldsa-browser.ts --chrome-channel chrome
+node tools/build-mldsa-wasm.ts [--check]                     # rebuild (or check) the pinned module
 pnpm tsx bench/pqc-bytes.bench.ts
 ```

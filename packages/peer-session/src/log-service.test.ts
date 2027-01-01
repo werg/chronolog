@@ -251,6 +251,18 @@ describe('hosted log service', () => {
     expect(call).toHaveBeenCalledWith('getContent', [null, [hash]])
   })
 
+  it('compresses content for who takes only gzip, not what comes compressed already, and tells caches what the answer went by', async () => {
+    const bytes = new Uint8Array(4096), hash = computeCasHash(bytes), node = { hash, encoded: encodeCasNode(bytes), partition: 'public' }
+    const handler = createLogServiceHandler({ call: async () => ({ nodes: [node], absent: [] }) })
+    const headersOf = async (gzip: boolean, options?: { encodings: string[] }) => {
+      const { headers } = (await handler(new Request(`https://host/log/getContent?protocol=${CHRONOLOG_PROTOCOL}&${encodeCompactContentQuery('log', [hash], options)}`, { headers: gzip ? { 'accept-encoding': 'gzip' } : {} })))!
+      return [headers.get('content-encoding'), headers.get('vary')]
+    }
+    expect(await headersOf(true)).toEqual(['gzip', 'Accept-Encoding'])
+    expect(await headersOf(false)).toEqual([null, 'Accept-Encoding'])
+    expect(await headersOf(true, { encodings: ['deflate-raw'] })).toEqual([null, null])
+  })
+
   it('always uses compact GET for getContent and auto-chunks >64 hashes into parallel cacheable GETs', async () => {
     const requests: Request[] = []
     const fetch = async (url: string, init: RequestInit) => {

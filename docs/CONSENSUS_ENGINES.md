@@ -269,8 +269,8 @@ the same bytes from a URL it controls, and persists through the journal's asynch
 
 ## Build and checks
 
-`node tools/build-protocol-wasm.mjs` builds the reactor with the pinned toolchain
-(`tools/protocol-cargo.mjs`). It writes `engine.wasm`, `raft.manifest.json`, `bft.manifest.json` and
+`node tools/build-protocol-wasm.ts` builds the reactor with the pinned toolchain
+(`tools/protocol-cargo.ts`). It writes `engine.wasm`, `raft.manifest.json`, `bft.manifest.json` and
 `protocol-artifacts.generated.ts`. Commit them with the Rust change that produced them.
 `pnpm test:protocols` runs the crate's tests, including the Stateright models.
 `protocol-runtime-journal.test.ts` checks the journal. [The protocol README](../protocols/README.md) lists the models and their bounds.

@@ -43,7 +43,7 @@ export interface ContentPutOptions {
   readonly totalBytes?: number
   /**
    * Private content only: the key group (64-hex id) whose current epoch key encrypts it (default:
-   * the default group). Requires `deduplicate: true`; readers need that group's epoch key.
+   * the default group). Readers need that group's epoch key.
    */
   readonly group?: string
   /**
@@ -98,7 +98,7 @@ export function isPrivateContentReference(value: unknown): value is ContentRefer
   return value !== null && typeof value === 'object' && (value as { profile?: unknown }).profile === 'authored-content-v1'
 }
 interface ByteContent {
-  stage(options: { readonly bytes: number; readonly mediaType?: string }): Promise<ContentUpload>
+  stage(options: { readonly bytes: number; readonly mediaType?: string; readonly group?: string }): Promise<ContentUpload>
   read(reference: ContentReference, options?: { readonly signal?: AbortSignal }): AsyncIterable<Uint8Array>
 }
 
@@ -108,7 +108,7 @@ export async function putContentBytes(content: Pick<ByteContent, 'stage'>, bytes
   const signal = options.signal ?? new AbortController().signal
   signal.throwIfAborted()
   // The caller owns the input until settlement. Copy only the next bounded chunk.
-  const staging = content.stage({ bytes: bytes.byteLength, ...(options.mediaType === undefined ? {} : { mediaType: options.mediaType }) })
+  const staging = content.stage({ bytes: bytes.byteLength, ...(options.mediaType === undefined ? {} : { mediaType: options.mediaType }), ...(options.group === undefined ? {} : { group: options.group }) })
   let upload: ContentUpload | undefined
   try {
     upload = await awaitOwnedTask(signal, () => staging)
@@ -184,7 +184,7 @@ export async function putContentChunks(
 ): Promise<ContentReference> {
   if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > MAX_CONTENT_BYTES) throw new Error('CONTENT_RANGE_INVALID')
   const signal = options.signal ?? new AbortController().signal
-  const upload = await content.stage({ bytes: totalBytes, ...(options.mediaType === undefined ? {} : { mediaType: options.mediaType }) })
+  const upload = await content.stage({ bytes: totalBytes, ...(options.mediaType === undefined ? {} : { mediaType: options.mediaType }), ...(options.group === undefined ? {} : { group: options.group }) })
   let written = 0, index = 0
   let buffer: Uint8Array = new Uint8Array(0)
   const flush = async (slice: Uint8Array): Promise<void> => { await upload.write(index++, Uint8Array.from(slice)); written += slice.byteLength }

@@ -4,6 +4,7 @@
  */
 import { compileWasmSync, instantiateShipped, unpack } from '@chronolog/canonical'
 import { KERNEL_PARTS_WASM } from './kernel-parts-wasm.js'
+import { shippedExports } from './shipped-exports.js'
 
 interface Exports {
   readonly memory: WebAssembly.Memory
@@ -111,7 +112,7 @@ const KINDS = ['directory', 'link', 'file'] as const
 
 /** The parts of one job's kernel: its epolls are in here. */
 export class KernelParts {
-  readonly #calls = instantiateShipped(compiled ??= compileWasmSync(unpack(KERNEL_PARTS_WASM), 'kernel-parts'), 'kernel-parts').exports as unknown as Exports
+  readonly #calls = shippedExports<Exports>('kernel-parts', instantiateShipped(compiled ??= compileWasmSync(unpack(KERNEL_PARTS_WASM), 'kernel-parts'), 'kernel-parts'))
   #room = 0
   #at = 0
   /** What the last epoll that was looked at has to know, until entries come or go. */

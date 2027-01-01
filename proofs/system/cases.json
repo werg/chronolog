@@ -29182,5 +29182,19 @@
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
   "hidden": "ff9bdbe581d8a28e6a15deba7650a7760e832206be32c09520062ca37bc36e73"
+ },
+ {
+  "name": "posix-dup-free",
+  "scenario": {
+   "module": "posix-v1/dup-free.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216
+  }
  }
 ]

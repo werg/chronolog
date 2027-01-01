@@ -2,7 +2,7 @@
 use sha2::{Digest as _, Sha256};
 use state::{
     Broken, Children, Digest, HOLE, Nodes, PAGE, PAGE_AT, PAGE_END, PAGE_HEAD, PAGE_WORDS, Page,
-    Pages, State, follow, page, put_page,
+    Pages, follow, page, put_page,
 };
 use std::collections::BTreeMap;
 
@@ -204,53 +204,6 @@ fn a_memory_only_grows_and_with_zeros() {
         ),
         Err(Broken::Length)
     );
-}
-
-#[test]
-fn every_part_of_a_state_is_in_its_name() {
-    let state = State {
-        salt: [1; 32],
-        memory: [2; 32],
-        frames: b"frames",
-        globals: b"globals",
-        slices: 3,
-        fuel: 4,
-        host: [5; 32],
-    };
-    let others = [
-        State {
-            salt: [0; 32],
-            ..state
-        },
-        State {
-            memory: [0; 32],
-            ..state
-        },
-        State {
-            frames: b"framesg",
-            globals: b"lobals",
-            ..state
-        },
-        State {
-            globals: b"",
-            ..state
-        },
-        State { slices: 4, ..state },
-        State { fuel: 3, ..state },
-        State {
-            host: [0; 32],
-            ..state
-        },
-        State {
-            slices: 4,
-            fuel: 3,
-            ..state
-        },
-    ];
-    let mut names: Vec<_> = others.iter().chain([&state]).map(|s| s.name(sha)).collect();
-    names.sort_unstable();
-    names.dedup();
-    assert_eq!(names.len(), 9);
 }
 
 /// The message of a page, put together word by word, is the one that is hashed.

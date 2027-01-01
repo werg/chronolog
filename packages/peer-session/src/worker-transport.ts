@@ -9,12 +9,23 @@ import { isPrincipalId } from '@chronolog/canonical'
 import type { FramedPeerConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { awaitOwnedTask } from './lifetime.js'
 import { sealStreams, type LinkLaneKeys } from './link-records.js'
+import { mediaConfiguration, sealMedia, type SealedMedia } from './media-seal.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
 import { workerRtcLanes, type Lane } from './worker-transport-lanes.js'
 
 const PROTOCOL = portProtocol('chronolog/peer-session/rtc-endpoint')
 const MAX_CONNECTIONS = 16
 const MAX_BOOTSTRAP_CANDIDATES = 40
+
+const canTransfer = (endpoint: ApplicationWorkerEndpoint): boolean =>
+  (typeof MessagePort !== 'undefined' && endpoint instanceof MessagePort) ||
+  (typeof Worker !== 'undefined' && endpoint instanceof Worker) ||
+  (typeof globalThis !== 'undefined' && endpoint === (globalThis as unknown) && typeof (globalThis as { importScripts?: unknown }).importScripts === 'function')
+
+const postTo = (endpoint: ApplicationWorkerEndpoint, message: Wire, transfer?: Transferable[]): void => {
+  if (transfer !== undefined && transfer.length > 0 && canTransfer(endpoint)) endpoint.postMessage(message, transfer)
+  else endpoint.postMessage(message)
+}
 
 /** Ordered, authenticated endpoint: Worker, dedicated port, or a virtual endpoint. */
 export interface ApplicationWorkerEndpoint {
@@ -31,10 +42,12 @@ export interface WorkerWebRtcConnection extends FramedPeerConnection {
   readonly data: PeerFrameLane
   getRoute(): Promise<WebRtcRoute>
   /**
-   * Names the authenticated peer to the page and hands it the link's `app:*` stream keys: the page
-   * seals the streams it holds under them (`log-link.ts`); the link secret stays in the Worker.
+   * Names the authenticated peer to the page and hands it the keys of the link's `app:*` streams and media: the page
+   * seals what it holds of both under them (`log-link.ts`, `media-seal.ts`); the link secret stays in the Worker.
    */
-  attachInBandSignaling(options: InBandSignalingOptions & { readonly peerId: string; readonly peerSession?: string; readonly streamKeys: LinkLaneKeys }): InBandSignalingHandle
+  attachInBandSignaling(options: InBandSignalingOptions & { readonly peerId: string; readonly peerSession?: string; readonly streamKeys: LinkLaneKeys; readonly mediaKeys: LinkLaneKeys }): InBandSignalingHandle
+  /** The page's media of this link goes on to new keys, or ends (`SealedMedia`). */
+  tellMedia(change: 'rotate' | 'end'): void
 }
 /**
  * A connection the page holds, listed once the Worker authenticated its peer: the device key and
@@ -115,7 +128,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
   const authenticatedPeers = new Map<string, PagePeerHandle>()
   const peerListeners = new Set<(event: { readonly type: 'connected' | 'disconnected'; readonly peer: PagePeerHandle }) => void>()
   let closing: Promise<void> | undefined, closed = false
-  const post = (id: string, value: Wire) => endpoint.postMessage({ ...value, type: PROTOCOL, id, from: 'page' })
+  const post = (id: string, value: Wire, transfer?: Transferable[]) => postTo(endpoint, { ...value, type: PROTOCOL, id, from: 'page' }, transfer)
 
   const notifyPeer = (type: 'connected' | 'disconnected', peer: PagePeerHandle) => {
     for (const listener of peerListeners) {
@@ -142,7 +155,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
     const lifetime = new AbortController(), incoming = signalingQueue(lifetime.signal)
     const sent = deferred<void>(), signalingClosed = deferred<void>()
     let rtc: WebRtcConnection | undefined, stopping: Promise<void> | undefined
-    let inBand: InBandSignalingHandle | undefined, peerHandle: PagePeerHandle | undefined
+    let inBand: InBandSignalingHandle | undefined, peerHandle: PagePeerHandle | undefined, sealedMedia: SealedMedia | undefined
     let remoteDescriptionSeen = false, remoteCandidates = 0, sendRequested = false, sendAcknowledged = false, closeRequested = false, closeAcknowledged = false
     let lastRoute = 0, routePending = false
     const end = (reason: unknown = new Error('APPLICATION_RTC_CLOSED')): Promise<void> => {
@@ -150,6 +163,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
       stopping = Promise.resolve().then(async () => { await rtc?.close() })
       void stopping.catch(() => undefined)
       inBand?.close(); inBand = undefined
+      sealedMedia?.end()
       if (peerHandle !== undefined) {
         const retired = peerHandle; peerHandle = undefined
         const key = peerKey(retired.peerId, retired.peerSession)
@@ -161,7 +175,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
       try { post(id, { action: 'ended', error: errorMessage(reason) }) } catch { /* Endpoint retired. */ }
       return stopping
     }
-    const lanes = workerRtcLanes(value => post(id, value), lifetime.signal, error => { void end(error) }, data.timeoutMs,
+    const lanes = workerRtcLanes((value, transfer) => post(id, value, transfer), lifetime.signal, error => { void end(error) }, data.timeoutMs,
       async (lane, bytes) => {
         if (rtc === undefined) throw new Error('APPLICATION_WORKER_NOT_READY')
         if (lane === 'live') return rtc.live.trySend(bytes, { signal: lifetime.signal })
@@ -184,9 +198,11 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
         }
         if (input.action === 'sent' && sendRequested && !sendAcknowledged) { sendAcknowledged = true; sent.resolve(); return }
         if (input.action === 'signaling-closed' && closeRequested && !closeAcknowledged) { closeAcknowledged = true; signalingClosed.resolve(); return }
-        if (input.action === 'authenticated' && rtc !== undefined && inBand === undefined && validPeerId(input.peerId) && validPeerSession(input.peerSession) && typeof input.polite === 'boolean' && validStreamKeys(input.streamKeys)) {
+        if (input.action === 'authenticated' && rtc !== undefined && inBand === undefined && validPeerId(input.peerId) && validPeerSession(input.peerSession) && typeof input.polite === 'boolean' && validLaneKeys(input.streamKeys) && validLaneKeys(input.mediaKeys)) {
           const peerId = input.peerId
           const peerSession = input.peerSession ?? null
+          // Before the in-band negotiation, which brings tracks
+          sealedMedia = sealMedia(rtc.session, input.mediaKeys)
           inBand = rtc.session.attachInBandSignaling({
             polite: input.polite,
             async send(rtcMessage) {
@@ -199,7 +215,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
             peerSession,
             connectionId: id,
             transportKind: 'direct' as const,
-            media: rtc.session.media,
+            media: sealedMedia.media,
             streams: sealStreams(rtc.session.streams, input.streamKeys),
             signal: lifetime.signal,
           })
@@ -207,6 +223,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
           notifyPeer('connected', peerHandle)
           return
         }
+        if (input.action === 'media' && sealedMedia !== undefined && (input.change === 'rotate' || input.change === 'end')) { sealedMedia[input.change](); return }
         if (input.action === 'rtc' && inBand !== undefined) {
           void inBand.receive(validateRtcSignalMessage(input.message)).catch(() => undefined)
           return
@@ -225,9 +242,10 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
     active.set(id, { receive: request, close: end })
     void (async () => {
       try {
+        const configuration = mediaConfiguration(data.configuration as RTCConfiguration | undefined)
         const candidate = await (await connections()).openWebRtcConnection({
           role: data.role as WebRtcOptions['role'],
-          ...(data.configuration === undefined ? {} : { configuration: data.configuration as RTCConfiguration }),
+          ...(configuration === undefined ? {} : { configuration }),
           ...(options.createPeerConnection === undefined ? {} : { createPeerConnection: options.createPeerConnection }),
           timeoutMs: data.timeoutMs as number,
           signal: lifetime.signal,
@@ -314,7 +332,7 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
   if (owned.size >= MAX_CONNECTIONS) throw new Error('APPLICATION_PEER_LIMIT')
   const id = crypto.randomUUID(), lifetime = new AbortController(), negotiated = deferred<void>()
   owned.add(id)
-  const post = (value: Wire) => endpoint.postMessage({ ...value, type: PROTOCOL, id, from: 'worker' })
+  const post = (value: Wire, transfer?: Transferable[]) => postTo(endpoint, { ...value, type: PROTOCOL, id, from: 'worker' }, transfer)
   let closing: Promise<void> | undefined, signalingClose: Promise<void> | undefined
   let sendSeen = false, closeSeen = false, readySeen = false, outgoingCandidates = 0
   let inBandSend: ((message: RtcSignalMessage) => Promise<void>) | undefined
@@ -441,9 +459,9 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
       },
       attachInBandSignaling(binding) {
         if (lifetime.signal.aborted) throw new Error('APPLICATION_RTC_CLOSED')
-        if (!validPeerId(binding.peerId) || !validPeerSession(binding.peerSession) || !validStreamKeys(binding.streamKeys)) throw new Error('APPLICATION_WORKER_MESSAGE_INVALID')
+        if (!validPeerId(binding.peerId) || !validPeerSession(binding.peerSession) || !validLaneKeys(binding.streamKeys) || !validLaneKeys(binding.mediaKeys)) throw new Error('APPLICATION_WORKER_MESSAGE_INVALID')
         inBandSend = binding.send
-        post({ action: 'authenticated', peerId: binding.peerId, ...(binding.peerSession !== undefined ? { peerSession: binding.peerSession } : {}), polite: binding.polite, streamKeys: { send: binding.streamKeys.send, receive: binding.streamKeys.receive } })
+        post({ action: 'authenticated', peerId: binding.peerId, ...(binding.peerSession !== undefined ? { peerSession: binding.peerSession } : {}), polite: binding.polite, streamKeys: { send: binding.streamKeys.send, receive: binding.streamKeys.receive }, mediaKeys: { send: binding.mediaKeys.send, receive: binding.mediaKeys.receive } })
         return {
           async receive(rtcMessage) {
             if (lifetime.signal.aborted) return
@@ -452,6 +470,7 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
           close() { inBandSend = undefined },
         }
       },
+      tellMedia(change) { if (!lifetime.signal.aborted) post({ action: 'media', change }) },
       getRoute() {
         lifetime.signal.throwIfAborted()
         if (routePending !== undefined) return routePending.result.promise
@@ -467,8 +486,8 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
   finally { void Promise.resolve().then(() => remoteMessages?.return?.()).catch(() => undefined) }
 }
 
-/** A link's `app:*` stream keys: no page lists a connection without them. */
-function validStreamKeys(value: unknown): value is LinkLaneKeys {
+/** The keys of a link's `app:*` streams or media: no page lists a connection without them. */
+function validLaneKeys(value: unknown): value is LinkLaneKeys {
   const keys = message(value)
   return keys !== null && keys.send instanceof Uint8Array && keys.send.length === 32 && keys.receive instanceof Uint8Array && keys.receive.length === 32
 }

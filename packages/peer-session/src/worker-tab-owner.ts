@@ -61,20 +61,26 @@ function ownerReducerHost(scope: unknown): DeferredOwnerReducerHost | undefined 
   let started = false
   let closed = false
   let sqliteWasm: WebAssembly.Module | undefined
-  const continuations: Array<readonly [string, WebAssembly.Module]> = []
-  const memories: Array<readonly [string, Uint8Array, readonly (readonly [string, number])[] | undefined]> = []
+  /** What the pool was given before its code was asked for. Afterwards it goes straight there: a program's memory is big, and only the pool may keep it. */
+  const early: ((host: WorkerReducerHost) => void)[] = []
   let loading: Promise<WorkerReducerHost> | null = null
+  const give = (to: (host: WorkerReducerHost) => void): void => {
+    if (closed) return
+    if (loading === null) early.push(to)
+    else void loading.then(to, () => undefined)
+  }
   const ensure = (): Promise<WorkerReducerHost> => {
     if (loading !== null) return loading
     loading = import('./reducer-host-browser.js').then(({ createBrowserReducerHost }) => {
       const host = createBrowserReducerHost({ url: href, deferStart: true })
       if (sqliteWasm !== undefined) host.useSqliteWasm(sqliteWasm)
-      for (const [hash, mod] of continuations) host.useWasmContinuation(hash, mod)
-      for (const [hash, bytes, pages] of memories) host.useMerkleMemory(hash, bytes, pages)
+      for (const to of early.splice(0)) to(host)
       if (closed) { void host.close(); return host }
       if (started) host.start()
       return host
     })
+    // A chunk that didn't load (offline, say) is asked for again by the next call
+    loading.catch(() => { loading = null })
     return loading
   }
   return {
@@ -87,23 +93,23 @@ function ownerReducerHost(scope: unknown): DeferredOwnerReducerHost | undefined 
         if (aborted) sb.abort?.()
         if (disposed) sb.dispose()
         return sb
-      })
+      }).catch((error: unknown) => { inner = null; throw error })
       return {
         get sqliteBuiltinId() { return options.sqliteDriver?.builtinId ?? options.builtins?.ready('chronolog:sqlite')?.builtinId ?? null },
         get disposed() { return disposed },
         invoke: input => open().then(sb => sb.invoke(input)),
         runJob: (job, env) => open().then(sb => sb.runJob(job, env)),
-        useWasmContinuation: (hash, mod) => { continuations.push([hash, mod]); inner?.then(sb => sb.useWasmContinuation?.(hash, mod), () => undefined) },
-        useMerkleMemory: (hash, bytes, pages) => { memories.push([hash, bytes, pages]); inner?.then(sb => sb.useMerkleMemory?.(hash, bytes, pages), () => undefined) },
+        useWasmContinuation: (hash, mod) => { give(host => { host.useWasmContinuation(hash, mod) }) },
+        useMerkleMemory: (hash, bytes, pages) => { give(host => { host.useMerkleMemory(hash, bytes, pages) }) },
         abort: () => { aborted = true; inner?.then(sb => sb.abort?.(), () => undefined) },
         dispose: () => { disposed = true; inner?.then(sb => sb.dispose(), () => undefined) },
       }
     },
     useSqliteWasm(module) { sqliteWasm = module; loading?.then(h => h.useSqliteWasm(module), () => undefined) },
-    useWasmContinuation(hash, mod) { continuations.push([hash, mod]); loading?.then(h => h.useWasmContinuation(hash, mod), () => undefined) },
-    useMerkleMemory(hash, bytes, pages) { memories.push([hash, bytes, pages]); loading?.then(h => h.useMerkleMemory(hash, bytes, pages), () => undefined) },
+    useWasmContinuation(hash, mod) { give(host => { host.useWasmContinuation(hash, mod) }) },
+    useMerkleMemory(hash, bytes, pages) { give(host => { host.useMerkleMemory(hash, bytes, pages) }) },
     start() { started = true; if (!closed) void ensure().then(h => { if (!closed) h.start() }, () => undefined) },
-    close() { closed = true; return loading === null ? Promise.resolve() : loading.then(h => h.close(), () => undefined) },
+    close() { closed = true; early.length = 0; return loading === null ? Promise.resolve() : loading.then(h => h.close(), () => undefined) },
   }
 }
 

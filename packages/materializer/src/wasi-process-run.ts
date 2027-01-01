@@ -158,11 +158,6 @@ function entryWitness(raw: Uint8Array): JsonValue {
   return out
 }
 
-/**
- * Run a process with the ordinary runtime and state it as a proof of this run must, with the
- * witness that the prover opens. Throws `WASI_PROCESS_NOT_PROVABLE` when the run used
- * the runtime outside the `posix/v1` profile.
- */
 /** Modules the proof runs instantiate, by metered-module hash (compiled once per process). */
 const PROOF_MODULES = new WasmModuleCache('wasi-process-proof')
 
@@ -261,6 +256,11 @@ export function jobContent(cas: ContentAddressedStore): JobContent {
   }
 }
 
+/**
+ * Run a process with the ordinary runtime and state it as a proof of this run must, with the
+ * witness that the prover opens. Throws `WASI_PROCESS_NOT_PROVABLE` when the run used
+ * the runtime outside the `posix/v1` profile.
+ */
 export async function runWasiProcessForProof(
   options: Omit<ExecuteWasiProcV3Options, 'instantiate' | 'drvHash' | 'observer'> & {
     /** 32 random bytes, new for each run, to hide it. */

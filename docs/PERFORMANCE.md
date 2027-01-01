@@ -10,7 +10,7 @@ pnpm bench --sizes 400,2000 --reducers sql --json bench/results/run.json
 BENCH_DEBUG=1 pnpm bench --sizes 50          # phase logging
 pnpm tsx bench/pagelog.bench.ts              # crypto, service time per submit call, cold readers
 pnpm tsx bench/vm.bench.ts                   # cost breakdown of one QuickJS reducer call
-node --import tsx bench/ordered-replay.mjs   # a late-authored fact: appended vs authored halfway
+node --import tsx bench/ordered-replay.ts   # a late-authored fact: appended vs authored halfway
 pnpm tsx bench/page-load.bench.ts --facts 2400 --gap 300 --json out.json [--profile dir]  # page load phases
 pnpm tsx bench/worker-memory.bench.ts        # RSS of a worker with QuickJS + SQLite-wasm loaded
 ```
@@ -77,7 +77,7 @@ observe. Session rematerialize reuses stable kernel inputs and diffs only the re
   filling a map of large records sends keys and links, not every record.
 - **Canonical CBOR** encodes ASCII text and small heads without TextEncoder or BigInt round trips.
 
-**Signature verification.** Every runtime signs and verifies ML-DSA-65 with one module, `packages/protocol/wasm/mldsa65.wasm` (RustCrypto `ml-dsa` 0.1.2, built by `tools/build-mldsa-wasm.mjs`), synchronously, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. It holds expanded signing keys and verifying keys (the matrix Â) in bounded caches. `mldsa65-noble.test.ts` checks it against noble and `pnpm test:mldsa65-differential` against native OpenSSL. Costs and the signature census of a page are in [PQC at scale](PQC_AT_SCALE.md); `bench/mldsa.bench.ts` re-measures them.
+**Signature verification.** Every runtime signs and verifies ML-DSA-65 with one module, `packages/protocol/wasm/mldsa65.wasm` (RustCrypto `ml-dsa` 0.1.2, built by `tools/build-mldsa-wasm.ts`), synchronously, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. It holds expanded signing keys and verifying keys (the matrix Â) in bounded caches. `mldsa65-noble.test.ts` checks it against noble and `pnpm test:mldsa65-differential` against native OpenSSL. Costs and the signature census of a page are in [PQC at scale](PQC_AT_SCALE.md); `bench/mldsa.bench.ts` re-measures them.
 
 **Host bridges are synchronous; `handleAsyncify` is the callback wrapper.** Chronolog loads the
 sync build of QuickJS-NG (`packages/materializer/wasm/quickjs.wasm`), so every host function (`ctx`
@@ -434,7 +434,7 @@ and module instances, see the CRDT contract). The work around that context is ke
   `ctx.mount()` keeps a JS body, compiled only on first use.
 - **Determinism prelude (preserving `BigInt`).** Contexts use `runtime.newContext()` (preserving `BigInt`) and strip `Date`, `performance`, `Math.random`, `Intl`, `WeakRef`, and `FinalizationRegistry` in the prelude.
 - **Builtin bridges on demand.** `globalThis.__chronologHost` methods for `chronolog:crypto`,
-  `chronolog:cas`, `chronolog:wasm` and `chronolog:sqlite` are created only when that builtin's shim
+  `chronolog:cas` and `chronolog:sqlite` are created only when that builtin's shim
   module is loaded (module loading finishes before any module body runs).
 
 `pnpm tsx bench/vm.bench.ts` (min-of-rounds) breaks the cost down. At load ~8: context creation
@@ -525,7 +525,7 @@ A public in-memory log held one schema migration and either 32 or 128 signed, ma
 | 128 | End | 0 | 20.6 ms | 17.0–29.5 ms |
 | 128 | Middle | 64 | 265.5 ms | 250.6–319.5 ms |
 
-Measured on a shared Linux development machine, Node 22.22.1, Intel Core i7-1360P. These are local latencies for this schema and machine. A reducer doing more work per operation, a different history length, or durable storage can change both figures. Reproduce with `pnpm tsx bench/ordered-replay.mjs 32 5`; the arguments select the number of prior inserts and repetitions. [Benchmark source](../bench/ordered-replay.mjs) · [Individual observations](../bench/results/ordered-replay.json)
+Measured on a shared Linux development machine, Node 22.22.1, Intel Core i7-1360P. These are local latencies for this schema and machine. A reducer doing more work per operation, a different history length, or durable storage can change both figures. Reproduce with `pnpm tsx bench/ordered-replay.ts 32 5`; the arguments select the number of prior inserts and repetitions. [Benchmark source](../bench/ordered-replay.ts) · [Individual observations](../bench/results/ordered-replay.json)
 
 ## CI replay-distance study
 

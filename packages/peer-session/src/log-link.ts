@@ -11,7 +11,7 @@
  * decapsulate, and one of the answerer cannot sign the answer that names the ciphertext.
  *
  * Every data-channel frame of the link is then an AES-256-GCM record under a key of its own
- * direction and lane, exported from the link secret (`link-records.ts`).
+ * direction and lane, exported from the link secret (`link-records.ts`), and so is every encoded frame of its media (`media-seal.ts`).
  */
 import { encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES, generateMlKemKeyPair, hkdfSha256, mlkemDecapsulate, mlkemEncapsulate } from '@chronolog/crypto'
@@ -25,15 +25,12 @@ import {
   LinkError,
   LinkOpener,
   LinkSealer,
-  createMediaFrameCipher,
   sealFrameLane,
   sealLiveLane,
-  sealMedia,
   sealStreams,
   type LinkCipherOptions,
   type LinkLaneKeys,
   type LinkOrder,
-  type MediaFrameCipher,
 } from './link-records.js'
 
 export {
@@ -45,15 +42,12 @@ export {
   LinkError,
   LinkOpener,
   LinkSealer,
-  createMediaFrameCipher,
   sealFrameLane,
   sealLiveLane,
-  sealMedia,
   sealStreams,
   type LinkCipherOptions,
   type LinkLaneKeys,
   type LinkOrder,
-  type MediaFrameCipher,
 }
 
 export type LinkRole = 'offerer' | 'answerer'
@@ -105,7 +99,7 @@ export class LinkKeys {
     sharedSecret.fill(0)
   }
 
-  /** The keys of one lane (`facts`, `live`, `reliable`, `app`), for this end's direction and the peer's. */
+  /** The keys of one lane (`facts`, `live`, `reliable`, `app`, `media`), for this end's direction and the peer's. */
   lane(name: string): LinkLaneKeys {
     if (this.#secret === null) throw new LinkError('LINK_CLOSED')
     const other: LinkRole = this.role === 'offerer' ? 'answerer' : 'offerer'

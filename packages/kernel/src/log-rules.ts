@@ -73,8 +73,11 @@ export interface LogRules {
   fuel(topic: string): number
   /** The domain that a name is in. What another domain has nothing here writes: it began since, or hadn't begun yet (docs/ONE_TREE.md). */
   domainOf?(name: string): string
-  /** Whether a binding or the genesis's settings name it exactly: then no template makes it, and nobody introduces it. */
-  reserved?(name: string): boolean
+  /**
+   * Whether a binding or the genesis's settings name it exactly: then no template makes it, and nobody introduces it. With `binds` whether that holds for
+   * who may bind it, too: the settings alone keep nobody from it who could.
+   */
+  reserved?(name: string, binds?: boolean): boolean
   /** What `author` may do with the reducer of `topic`. */
   introduces?(author: string, account: string | null, topic: string): Introducing
   /** The interpreter that the domain lists under this name. */

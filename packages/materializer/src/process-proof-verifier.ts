@@ -1,4 +1,4 @@
-import { bytesToHex, compileWasm, instantiateWasm, sha256Sync, unpackAhead } from '@chronolog/canonical'
+import { bytesToHex, compileWasm, instantiateShipped, sha256Sync, throwHostFault, unpackAhead } from '@chronolog/canonical'
 import { WASM_INSTRUCTIONS_PER_FUEL } from '@chronolog/kernel'
 import { FuelExhaustedError, FuelMeter, hostBytesFuel } from './fuel.js'
 import { HostFaultError, PendingWasmCompileError, WasmStackExhaustedError } from './sandbox-errors.js'
@@ -27,10 +27,7 @@ export const MAX_PROCESS_PROOF_BYTES = 2 * 1024 * 1024
 /** The largest program that the verifier takes (`MAX_MODULE_BYTES` in proofs/wasm-native/checker). */
 export const WASM_NATIVE_MAX_MODULE_BYTES = 1_000_000
 
-/**
- * The verifier of process proofs (docs/WASI_PROCESS_PROOFS.md): the pinned checker of proofs/wasm-native, metered. It says that a program had a run of this name; what the name says is the caller's to check.
- * What it takes is charged to `fuel`, and one that runs out is no verdict.
- */
+/** One proof for the steps of a job, in their order. */
 export interface ProvedSliceChain {
   readonly proof: Uint8Array
   /** 128 bytes: `[job(32), from_state(32), to_state(32), gave(32)]`. */
@@ -41,6 +38,10 @@ export interface ProvedSliceChain {
   readonly roots: Uint8Array
 }
 
+/**
+ * The verifier of process proofs (docs/WASI_PROCESS_PROOFS.md): the pinned checker of proofs/wasm-native, metered. It says that a program had a run of this name; what the name says is the caller's to check.
+ * What it takes is charged to `fuel`, and one that runs out is no verdict.
+ */
 export interface ProcessProofVerifier {
   verify(input: ProvedRun, fuel?: FuelMeter): void
   /** That everything in a list holds (`write_list` in proofs/wasm-native/checker/src/wire.rs). */
@@ -98,7 +99,7 @@ function createProcessProofVerifier(module: WebAssembly.Module): ProcessProofVer
   if (WebAssembly.Module.imports(module).length !== 0) throw new Error('WASI_PROCESS_PROOF_AMBIENT_IMPORTS')
   /** Each use gets a memory of its own, which the module bounds; a trap cannot poison the next one. */
   const once = <T>(fuel: FuelMeter, bytes: number, use: (exports: VerifierExports, put: (bytes: Uint8Array) => number) => T): T => {
-    const exports = instantiateWasm(module).exports as unknown as VerifierExports
+    const exports = instantiateShipped(module, 'wasm-native-checker').exports as unknown as VerifierExports
     const counter = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
     const depth = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
     fuel.charge(hostBytesFuel(bytes))
@@ -124,6 +125,7 @@ function createProcessProofVerifier(module: WebAssembly.Module): ProcessProofVer
     if ((depth.value as number) > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
     // The host, not the verifier, ran out of memory: never a verdict on the proof
     if (((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value as number) !== 0) throw new HostFaultError('WASI_PROCESS_PROOF: the host refused to grow memory')
+    throwHostFault(failure)
     if (failure !== undefined) throw failure instanceof Error ? failure : new Error('WASI_PROCESS_PROOF_TRAP', { cause: failure })
     return result as T
   }
@@ -155,7 +157,6 @@ function createProcessProofVerifier(module: WebAssembly.Module): ProcessProofVer
         throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
       }
       once(fuel, proof.length + statement.length + roots.length, (exports, put) => {
-        if (typeof exports.chronolog_zk_verify_slice_chain !== 'function') throw new Error('WASI_PROCESS_PROOF_ABI_INVALID')
         if (exports.chronolog_zk_verify_slice_chain(put(proof), proof.length, put(statement), statement.length, stepCount, size, put(roots), roots.length) !== 1) {
           throw new Error('WASI_PROCESS_PROOF_INVALID')
         }

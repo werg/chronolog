@@ -2,7 +2,7 @@
  * Slices of a long job that were proved (docs/WASM_NATIVE_JOBS.md): what a device makes of them without running anything. For now of one process, which may have a drive mounted.
  * `proofs/wasm-native/src/slices.rs` gives the same names. Whether a slice is true, `holds` says (`slicesHold`), for a name that is made here from the state that the device already has.
  */
-import { base64ToBytes, blake3Sync, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, RUN_FIELDS, runFuel, sha256Sync, type SLICE_ENDS, SLICE_RULES, sliceOutcome, type StatedRun, stateRun, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, blake3Sync, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, hexToBytes, RUN_FIELDS, runFuel, sha256Sync, type SLICE_ENDS, SLICE_RULES, sliceOutcome, type StatedRun, stateRun, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { type CasPartition, casRef, computeCasHash, ContentAddressedStore, decodeTreeNode, MemoryBytesStore, parseCasRef, readBlobDag, readMerklePageFile, tryDecodeMerklePageManifest } from '@chronolog/records'
 import { decodeHostProcessState, encodeCheckpointProcessState, encodePlainHostProcessState, processStateNameV2, putLinkRoot } from './job-state-format.js'
@@ -25,7 +25,7 @@ const NOTHING = new Uint8Array(32)
 const RUNTIME_GLOBALS = 16
 /** Domain separators matching `proofs/system/core/src/state_format.rs` (`ENDED_STATE_DOMAIN`) and `slices.rs` (`JOB_DOMAIN`, `GAVE_DOMAIN`). */
 const ENDED_STATE_DOMAIN = utf8('chronolog-wasm-ended/v3\0')
-const JOB_DOMAIN = utf8('chronolog-wasm-job/v1\0')
+const JOB_DOMAIN = utf8('chronolog-wasm-job/v2\0')
 const GAVE_DOMAIN = utf8('chronolog-wasm-gave/v1\0')
 /** Domain separator matching `proofs/wasm-native/src/slice_chain.rs` (`SLICE_GAVE_NODE_LABEL = 7`). */
 const SLICE_GAVE_NODE_LABEL = new Uint8Array([7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -116,7 +116,7 @@ export interface ToldSlice {
   /** What was written in this slice. */
   readonly stdout: Uint8Array
   readonly stderr: Uint8Array
-  /** Additional stdin/input that arrived for this slice (default: full job stdin on first slice, empty on later slices). */
+  /** Input that arrived with this slice (default: none). Whoever follows the job says what did arrive (`SliceInput`). A job's first slice has the job's own input, and no proof shows another. */
   readonly arrived?: Uint8Array
   /** Encoded `Field::Reads` of this slice (optional). */
   readonly reads?: Uint8Array
@@ -177,10 +177,10 @@ const answered = (told: ToldSlice) => ({
   ...(told.effects === undefined ? {} : { effects: told.effects }),
   fuel: runFuel(told.fuel, told.instructions),
 })
-/** What all slices of the job have in common (`core::slices::job_digest`). A chain of slices is of one job only. */
+/** What all slices of the job have in common, with the input that it begins with (`core::slices::job_digest`). A chain of slices is of one job only. */
 export function jobDigest(job: SlicedJob): Uint8Array {
   const { leaves } = stateRun(job.of.salt, asked(job))
-  return sha256Sync(concatBytes(JOB_DOMAIN, ...(['program', 'rules', 'args', 'environment', 'grants', 'limits', 'place'] as const).map(name => leaves[RUN_FIELDS.indexOf(name)]!)))
+  return sha256Sync(concatBytes(JOB_DOMAIN, ...(['program', 'rules', 'args', 'environment', 'grants', 'limits', 'place'] as const).map(name => leaves[RUN_FIELDS.indexOf(name)]!), sha256Sync(job.of.stdin)))
 }
 /** What one slice was given and gave, with its time and id, without the states that it went between (`core::slices::gave_digest`). `arrived`: the input that came with it. */
 function gaveDigest(job: SlicedJob, told: ToldSlice, arrived: Uint8Array): Uint8Array {
@@ -189,8 +189,14 @@ function gaveDigest(job: SlicedJob, told: ToldSlice, arrived: Uint8Array): Uint8
     ...(['outcome', 'stdout', 'stderr', 'effects', 'reads', 'fuel', 'given'] as const).map(name => leaves[RUN_FIELDS.indexOf(name)]!)))
 }
 
-/** The input that comes with a slice: a job's first has the input that the job begins with, and nobody has to say so. */
-const arrivedWith = (job: SlicedJob, begins: boolean, told: ToldSlice): Uint8Array => told.arrived ?? (begins ? job.of.stdin : NONE)
+/** The input that comes with a slice: a job's first has the input that the job begins with. No proof shows another for it, since `jobDigest` has that input. */
+const arrivedWith = (job: SlicedJob, begins: boolean, { arrived }: ToldSlice): Uint8Array => arrived ?? (begins ? job.of.stdin : NONE)
+/** What input arrived with the slice `index` of those that are followed, as the device knows it. It isn't asked for a job's first, which has the job's own. */
+export type SliceInput = (index: number) => Promise<Uint8Array> | Uint8Array
+/** Refuses a later slice that was given input which the device doesn't know of: the proof says what the program read, and not who wrote it. */
+async function arrivedAsTold(input: SliceInput | undefined, index: number, begins: boolean, told: ToldSlice): Promise<void> {
+  if (!begins && !equalBytes(told.arrived ?? NONE, await input?.(index) ?? NONE)) no('INPUT')
+}
 /** What a job has done before it began. */
 const beginning = (job: SlicedJob) => ({ slices: 0, fuel: 0, unread: job.of.stdin, stdout: { bytes: NONE, dropped: 0 }, stderr: { bytes: NONE, dropped: 0 } })
 const after = (before: JobDone, told: ToldSlice): JobDone =>
@@ -242,11 +248,12 @@ export async function onDrive(drive: SliceDrive | undefined, index: number, told
 /** Whether there is a proof of a slice that shows just these bytes. `run`: the first 32 of them. */
 export type SliceHolds = (run: Uint8Array, index: number, shows: Uint8Array) => Promise<void>
 
-/** Goes from `from` (null: from the beginning) through slices, each by what its proof has to show, which is made from the end of the one before. What the job goes on from then, or null if it ended. */
-export async function followJobSlices(job: SlicedJob, from: JobState | null, slices: readonly ToldSlice[], holds: SliceHolds, drive?: SliceDrive): Promise<JobState | null> {
+/** Goes from `from` (null: from the beginning) through slices, each by what its proof has to show, which is made from the end of the one before. What the job goes on from then, or null if it ended. Without `input` no slice may tell of input that arrived later. */
+export async function followJobSlices(job: SlicedJob, from: JobState | null, slices: readonly ToldSlice[], holds: SliceHolds, drive?: SliceDrive, input?: SliceInput): Promise<JobState | null> {
   let state = from
   for (const [i, told] of slices.entries()) {
     if (i > 0 && state === null) no('AFTER_THE_END')
+    await arrivedAsTold(input, i, state === null, told)
     const next = jobSlice(job, state, told)
     await holds(next.run.run, i, next.shows)
     await onDrive(drive, i, told)
@@ -276,7 +283,7 @@ export function slicesHold(cas: ContentAddressedStore, job: SlicedJob, proofs: r
 
 /**
  * Checks one `SliceChain` proof for all of `slices` from `from`, and returns what the job goes on from after them, or null if it ended. Of the states only the first (`from`) and the last one (the
- * `state` of the last slice) are needed: the others aren't looked at. Each slice tells what it was given and gave, from which the outputs are kept.
+ * `state` of the last slice) are needed: the others aren't looked at. Each slice tells what it was given and gave, from which the outputs are kept. `input` as for `followJobSlices`.
  */
 export async function followJobSliceChain(
   cas: ContentAddressedStore,
@@ -285,7 +292,7 @@ export async function followJobSliceChain(
   slices: readonly ToldSlice[],
   chainProof: Uint8Array,
   size: number,
-  options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter; readonly drive?: SliceDrive } = {},
+  options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter; readonly drive?: SliceDrive; readonly input?: SliceInput } = {},
 ): Promise<JobState | null> {
   if (slices.length === 0) return no('EMPTY_CHAIN')
   if (chainProof[15] !== 9) return no('PROOF')
@@ -295,7 +302,9 @@ export async function followJobSliceChain(
   let done: JobDone = before, available = before.unread
   for (const [i, told] of slices.entries()) {
     if (i < slices.length - 1 && told.end !== 'suspended') no('AFTER_THE_END')
-    const begins = i === 0 && from === null, arrived = arrivedWith(job, begins, told)
+    const begins = i === 0 && from === null
+    await arrivedAsTold(options.input, i, begins, told)
+    const arrived = arrivedWith(job, begins, told)
     gave.push(gaveDigest(job, told, arrived))
     done = after(done, told)
     if (!begins) available = concatBytes(available, arrived)

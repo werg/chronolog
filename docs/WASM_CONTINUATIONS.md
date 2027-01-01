@@ -18,7 +18,6 @@ From the repository root, with the pinned dependencies installed:
 corepack pnpm exec vitest run \
   packages/materializer/src/wasm-continuation-prototype.test.ts \
   packages/verify/src/wasm-continuation-prototype.test.ts \
-  packages/verify/src/native-wasm-metering.test.ts \
   packages/verify/src/tla-specs.test.ts \
   packages/verify/src/wasm-metering-vectors.test.ts
 
@@ -139,139 +138,6 @@ program at many depths, in random programs stopped anywhere, across a loaded lib
 replica that has only the checkpoint. This is a second way to nest deeply besides
 [`compileDeepCalls`](WASM_DEEP_CALLS.md), which makes one-shot programs that need no host for it.
 
-## Source-pinned native metering experiment
-
-The separate [native offline compiler](../tools/prototypes/compile-native-wasm-continuation.ts)
-prepares explicitly audited native kernel/user fixtures. It uses the same
-[bytecode meter](../packages/materializer/src/wasm-instrumentation.ts) through an internal
-admission policy. Production `instrumentWasmModule` keeps its previous admission, return shape
-and exact emitted bytecode. Independent [vectors](../packages/verify/src/wasm-metering-vectors.test.ts)
-pin those bytes, successful fuel/depth/results and one-unit-short failures, including WASI and
-page imports. They also retain the production rejection classes under every allowed option set.
-
-The native compiler handles audited fixtures. Its caller supplies the
-exact hash of the normalized source, a deterministic host adapter and the state audit. The original
-bytes are validated before synthetic controls are added. Admission is limited to Wasm32, one
-bounded memory (including imported shared memory), numeric values, static tables, a fixed list of
-integer/bitvector SIMD instructions and nonblocking atomic operations. Reference values, table
-mutation, vector floating-point arithmetic, exceptions, tail calls and memory64 remain rejected.
-Raw `memory.atomic.wait32`, `wait64` and `notify` are rejected too: a prior pinned transformation
-must replace them with the adapter's explicit logical wait/notification protocol.
-
-The compiler applies the existing hard-fuel, weighted-depth and scalar-NaN rules, inserts automatic
-soft polls, imports the synthetic ledgers, then runs Binaryen 123 Asyncify followed by
-`simplify-locals`, `reorder-locals` and `coalesce-locals`. These passes remove unused temporaries and
-reuse disjoint temporary-local lifetimes after Asyncify's flattening; they do not
-change the pre-Asyncify debit schedule. Native cost units are canonical charges on normalized guest
-bytecode, after the separately pinned wait/import normalization and Binaryen round-trip; they are
-not a claim that the original kernel artifact's instruction layout is unchanged. A v128 local or
-parameter counts as four scalar slots in the
-native depth weight. Polls follow successful hard checks, so a failed hard debit cannot become a
-successful soft checkpoint. Metering, compiler settings, transformed bytes and normalizer must all
-be pinned as part of the consuming experiment's identity.
-
-Preparation is trusted offline build work, outside guest fuel. Binaryen optimization can use
-nonlinear work in the number of transformed locals; simplifying and removing unused locals before
-coalescing avoids an observed resource explosion in the selected kernel. A source hash establishes
-identity, not a bound on compiler work. The native experiment consumes fixed audited artifacts and
-uses separate host limits for preparation; this API supplies no general untrusted compiler budget.
-
-Every module of a machine receives the same mutable i64 fuel global. Kernel and user instances
-belonging to one logical task also receive the same mutable i32 depth global. Different tasks retain
-their own depth ledger. Entering a foreign module, creating an instance or changing the CPU owner
-must not reset either applicable budget. The [native Layer 3 tests](../packages/verify/src/native-wasm-metering.test.ts)
-generate instance-switch schedules, recurse across alternating imports and resume live vector
-operands/locals in fresh shared-memory instances. Different quantum schedules preserve successful
-guest observations and cumulative fuel; repeating one schedule reproduces its checkpoint bytes.
-
-Original construction and checkpoint reconstruction have different accounting:
-
-- Creating a **new guest instance** spends the current transition's real fuel, additionally bounded
-  by `constructorFuelLimit`. Its original initialization is not free renewed credit.
-- Recreating an **existing checkpoint's instance** uses separately bounded normalization credit,
-  then restores the saved semantic fuel/depth, memories and globals. It must not add guest time,
-  output, notifications or other semantic effects during this verification overhead.
-
-Automatic polls remain disabled until an instance is registered. If the compiler proves the start
-function has no post-start entry through exports, direct calls or element references, it omits that
-function's impossible soft polls. All original hard/depth checks and imports remain. The proof
-depends on the native rejection of other function-reference paths; an exported, directly callable
-or table-referenced constructor keeps ordinary guarded polls. The result reports the normalized
-`unpolledStartFunctionIndex`, or `null`. This avoids thousands of suspension sites in linker memory
-initialization without exempting its work. Original constructor imports still undergo Asyncify;
-the adapter must reject any actual constructor blocking or unsupported host behavior.
-
-The prepared descriptor exports every original mutable global with an explicit semantic alias,
-all per-instance continuation globals, the private Asyncify memory and the ledger/import names.
-This native fixture codec currently requires i32 mutable globals; it does not silently serialize
-arbitrary float or reference state as JSON. Normalizers can supply existing exported aliases for
-original globals so semantic names such as `current_task` do not depend on debug sections. The
-compiler includes those names in its emitted export aliases and therefore its transformed hash.
-
-The native compiler returns two complementary inventories. `program.inventory` is the
-independent [emitted-byte audit](#checking-prepared-native-state-before-instantiation).
-`program.reconstructionInventory` is the compiler's
-[`chronolog-native-continuation-inventory/v1` inventory](../tools/prototypes/native-continuation-inventory.ts).
-It enumerates the guest and control memories, their sharing and bounds, every global and its
-separate-ledger or saved-image role, fixed tables, data and element segments, function exports,
-and host imports. It identifies the saved Asyncify-state and poll-enabled globals explicitly, so
-an adapter can refuse a received rewinding or polling-disabled image before creating an instance.
-The compiler compares the Asyncify state and polling control aliases from both inspections and
-rejects disagreement. The adapter must pin the reconstruction metadata alongside the code and
-compiler. Older experimental compilers that returned reconstruction metadata in `inventory`
-remain pinned to their original revisions. The two formats cannot be substituted for one another.
-
-This inventory makes unresolved obligations explicit. Passive data is labelled
-`audited-constructor-normalization` even after the emitted-byte check has proved that segment
-operations occur only in an unreachable-after-start constructor. The adapter still needs to
-establish that constructor normalization is safe and deterministic. Mutable
-tables, references and exceptions remain refused. The adapter must supply its complete host-frame,
-executable-generation and resource inventory; independent execution still establishes ancestry.
-The compiler rejects source inputs above 64 MiB before copying, hashing or decoding them, but this
-size ceiling is not a general bound on Binaryen's nonlinear transformation cost. Frozen earlier
-fixture compilers retain their original metadata and are not silently upgraded.
-
-The OS adapter checks the
-bounded received snapshot graph before allocating Wasm memories or running normalization imports.
-
-Memory maxima are clamped in the actual memory declaration, including imported shared memories.
-The existing production cost of `memory.grow` remains one opcode; the native adapter must check
-aggregate guest and private-stack capacity before allocation or restoration. Per-memory maxima
-are not a complete host-RAM or snapshot-copy bound. Host imports, passive segment normalization,
-runtime clocks/entropy, buffered effects and every active host frame still need the exact adapter's
-state codec and independent restoration checks. Shared memory here assumes one deterministic
-executor; it makes no claim about concurrent workers.
-
-### Checking prepared native state before instantiation
-
-The [source-only inventory reader](../tools/prototypes/native-program-inventory.mjs) inspects
-the **emitted bytes**, independently of Binaryen's symbol tables. The native compiler runs
-this check before returning a descriptor. A loader can call
-`validateNativeContinuationInventory(metadata, bytes)` after authenticating its pinned code
-and before allocating memories or running any constructor. It returns the reconstructed
-`chronolog-native-program-inventory/v1`, comparing the complete `program.inventory` when
-present. Older pinned descriptors without this field can be checked using the same function.
-Use the returned inventory for byte-level controls. The byte reader cannot independently
-verify the compiler's separate reconstruction obligations or authorize a checkpoint.
-
-The reader checks the guest and private memory declarations, the three shared-ledger/poll
-imports, control signatures, and one saved i32 slot per mutable global except the shared
-fuel/depth pair. It resolves semantic aliases and Asyncify state/data, poll-enabled and
-growth-refusal controls by their actual global indices. The numeric suffix of a saved
-export is **not** its Wasm global index. The module must import or export its guest memory.
-Static function tables and active element segments are reconstructible from the same
-pinned code. Table mutation, passive elements and unhandled instruction forms are refused.
-The reader admits `memory.init` and `data.drop` only inside a start function with no
-post-start path via direct calls, exports, or table elements. Thus no subsequently runnable
-code can observe a changed segment lifecycle; this is not a generic codec for dropped data.
-
-The parser takes at most 64 MiB of unshared Wasm32 bytes, with bounded section, vector,
-name, and aggregate ABI sizes. It neither constructs an instance nor calls guest code.
-This structural check does not authenticate the transform or prove its semantic costs:
-separately pin the code hash, normalization, compiler and approved host-import policy.
-Validate the enclosing snapshot and its resource limits before allocating or restoring it.
-Never infer an accepted derivation profile or verified ancestry from a valid inventory.
-
 ## Soft quanta and hard fuel
 
 The unpublished API makes the policy mandatory:
@@ -324,18 +190,6 @@ The transition index and cumulative work are BigInts. `maxCounterBytes` binds th
 size, defaults to 32 bytes, and accepts 8 through 1,024 bytes. Counter exhaustion fails atomically.
 This is an explicit resource bound; the prototype does not claim a mathematical infinity of
 representable prefixes.
-
-For a machine spanning multiple kernel/user instances, the source-only
-[shared work meter](WASM_SHARED_WORK.md) supplies one transition cap, a separate
-soft machine allowance and persistent per-task user slices. It charges restoration
-and snapshot work to the hard cap without letting that overhead force zero-work
-soft yields. This helper is not a new accepted profile or a replacement for the
-single-module experiment above; its adapter must supply complete state and pinned
-safe-point, host-work and failure semantics.
-
-For nested user callbacks, the [interrupt work meter](NATIVE_INTERRUPT_WORK.md)
-reserves each interrupted slice separately. A kernel return acknowledges only its
-own reservation; work already done in a signal handler survives the return.
 
 ## Checkpoint identity and trust
 

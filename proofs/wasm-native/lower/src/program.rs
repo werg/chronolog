@@ -595,9 +595,6 @@ pub mod blake {
 /// What a hidden program is known by: the SHA-256 of this, a salt, its module's hash, and the BLAKE3 of its file.
 pub const COMMITMENT: &[u8; 32] = b"chronolog-wasm-native/program/v1";
 
-/// A cell of [`Space::Facts`], so many after the first one and before those of the first module, that is 1 if the proof names the lines that the run read, so it can have no salt.
-pub const NAMED: u64 = 1;
-
 /// The salt of programs that nobody hides, so that everybody makes the same commitment from a module. Only their runs can be without a salt of their own: the answer to a derivation is.
 pub const OPEN: &[u8; 32] = b"a program that everybody may see";
 
@@ -613,8 +610,6 @@ pub struct Program {
     pub hidden: bool,
     /// What the verifier tells whoever closes the run: cells of [`Space::Facts`].
     pub facts: Vec<(u64, u64)>,
-    /// The open files of all modules by their places, the system's first, for a run that is to say what it used of them ([`Shown::listed`]).
-    pub files: std::sync::Arc<Vec<Vec<u8>>>,
 }
 impl Program {
     /// What a verifier has of it.
@@ -637,6 +632,4 @@ impl Program {
 pub struct Shown {
     /// What the program showed, by key.
     pub values: Vec<(u64, u64)>,
-    /// What it used of the programs' files, if it says so and the verifier has no more of them than that.
-    pub listed: Option<std::sync::Arc<crate::open::Listed>>,
 }

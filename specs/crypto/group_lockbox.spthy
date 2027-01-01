@@ -1,13 +1,13 @@
 /*
- * Tamarin Prover model: page-log group lockboxes, format chronolog/lockbox/v4
+ * Tamarin Prover model: page-log group lockboxes, format chronolog/lockbox/v5
  * (packages/peer-session/src/log-session-identity.ts, sealGroupLockbox/openGroupLockbox).
  *
  * A lockbox seals one epoch key of key group G on log L to one recipient device R under
- * ML-KEM-768. The HKDF info names the suite, log, group and epoch, and the AAD names the
- * suite, log, group, epoch, recipient and the key commitment, so all of them are bound into
- * the box (modelled as fields of the encrypted term). The log commits the key commitment
- * (the group_epoch register). Opening requires the recipient's own wrap key, the
- * ML-KEM-768 suite, and a key matching the committed commitment.
+ * ML-KEM-768. An epoch is named by the commitment to its key (epochKeyCommitment). The HKDF
+ * info names the suite, log, group and epoch, and the AAD names those and the recipient, so
+ * all of them are bound into the box (modelled as fields of the encrypted term). The log
+ * commits the epoch (the group_epoch register). Opening requires the recipient's own wrap
+ * key, the ML-KEM-768 suite, and a key matching the epoch's commitment.
  *
  * Keyrings (recovery, central, invite) are ordinary recipient devices here: which devices
  * receive a lockbox is the authority rule (read on keys:G, reached through pid: or
@@ -36,29 +36,29 @@ rule CompromiseDevice:
   --[ Compromised(D) ]->
   [ Out(~sk) ]
 
-/* A courier starts epoch $E of group $G on log $L, the log commits its key commitment,
- * and the first lockbox goes to recipient R */
+/* A courier starts an epoch of group $G on log $L, named by the commitment to its key, the log
+ * commits it, and the first lockbox goes to recipient R */
 rule NewEpoch:
   [ Fr(~k), !DevicePub(R, pkR) ]
-  --[ EpochKey($L, $G, $E, ~k), Sealed($L, $G, $E, R, ~k) ]->
-  [ !Epoch($L, $G, $E, ~k), !Committed($L, $G, $E, commit(~k)),
-    Out(<suite_mlkem, $L, $G, $E, R, commit(~k),
-         aenc(<'lockbox_v4', suite_mlkem, $L, $G, $E, R, commit(~k), ~k>, pkR)>) ]
+  --[ EpochKey($L, $G, commit(~k), ~k), Sealed($L, $G, commit(~k), R, ~k) ]->
+  [ !Epoch($L, $G, commit(~k), ~k), !Committed($L, $G, commit(~k)),
+    Out(<suite_mlkem, $L, $G, commit(~k), R,
+         aenc(<'lockbox_v5', suite_mlkem, $L, $G, commit(~k), R, ~k>, pkR)>) ]
 
 /* A holder of the epoch key seals it to a further member (admission, rewrap) */
 rule SealToMember:
   [ !Epoch(L, G, E, k), !DevicePub(R, pkR) ]
   --[ Sealed(L, G, E, R, k) ]->
-  [ Out(<suite_mlkem, L, G, E, R, commit(k),
-         aenc(<'lockbox_v4', suite_mlkem, L, G, E, R, commit(k), k>, pkR)>) ]
+  [ Out(<suite_mlkem, L, G, E, R,
+         aenc(<'lockbox_v5', suite_mlkem, L, G, E, R, k>, pkR)>) ]
 
 /* openGroupLockbox: the box names this device, the suite is ML-KEM-768
  * (LOCKBOX_SUITE_UNSUPPORTED), the box opens under the stated suite and context, and the
- * key matches the commitment the log holds for that context (LOCKBOX_COMMITMENT_MISMATCH) */
+ * key matches the epoch's commitment, which the log holds (LOCKBOX_COMMITMENT_MISMATCH) */
 rule OpenLockbox:
-  [ !DeviceKey(R, ~sk), !Committed(L, G, E, commit(k)),
-    In(<suite, L, G, E, R, commit(k), aenc(<'lockbox_v4', suite, L, G, E, R, commit(k), k>, pk(~sk))>) ]
-  --[ OnlySuite(suite), Opened(R, suite, L, G, E, k) ]->
+  [ !DeviceKey(R, ~sk), !Committed(L, G, commit(k)),
+    In(<suite, L, G, commit(k), R, aenc(<'lockbox_v5', suite, L, G, commit(k), R, k>, pk(~sk))>) ]
+  --[ OnlySuite(suite), Opened(R, suite, L, G, commit(k), k) ]->
   [ ]
 
 restriction only_post_quantum_suite:

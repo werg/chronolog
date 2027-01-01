@@ -12,8 +12,8 @@ import { createInProcessSandbox } from '@chronolog/materializer'
 export const TALLY = 'export default { reduce(state, tx) { const s = { ...state }; s[tx.payload] = (s[tx.payload] ?? 0) + 1; return { ok: true, state: s } }, query(state) { return state } }'
 export const SLACK = 1_000, GROUP = 'c4'.repeat(32)
 
-/** A page of a vote: its owner alone signs its states, and counts it. */
-export async function tallyPage(sealed = false) {
+/** A page of a vote: its owner alone signs its states, and counts it. `config`: that of its one topic. */
+export async function tallyPage(sealed = false, config?: unknown) {
   const clock = { t: 1_000_000 }, now = () => clock.t, owner = createLogIdentity(), voter = createLogIdentity(), key = generateEpochKey()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
@@ -26,7 +26,7 @@ export async function tallyPage(sealed = false) {
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   if (sealed) setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
-  expect((await setup.bindTopic({ topic: 'tally', module: `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`, initialState: {} })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'tally', module: `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`, initialState: {}, ...(config === undefined ? {} : { config }) })).ok).toBe(true)
   await setup.close()
   const open = async (identity: LogPrincipalIdentity, checkAfterMs = 0, store: BytesStore = new MemoryBytesStore(), options: Partial<OpenLogApplicationOptions> = {}) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store, now, syncIntervalMs: 0, ...options, checkpoints: { publishEvery: 0, checkAfterMs, ...options.checkpoints } })

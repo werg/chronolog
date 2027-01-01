@@ -3,7 +3,7 @@
  */
 import { perfCount } from '@chronolog/canonical'
 import { type CommandOutcomeRecord, type DomainFoldEngine, type FoldedEntry, type FoldedFact, FoldInterruptedError, type LogEntry, partOutcome } from '@chronolog/kernel'
-import type { DerivationAnswer, DerivationClaimIndex } from '@chronolog/materializer/derivation-table'
+import type { DerivationClaimIndex, SettledAnswer } from '@chronolog/materializer/derivation-table'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import type { StateRef } from './domain-tree.js'
@@ -32,7 +32,7 @@ export interface PastReadsAccess {
   readonly programs: ModulePrograms | null
   readonly derive: NonNullable<LogSessionOptions['modules']>['derive']
   /** What derivations came to here, by execution key. */
-  readonly answers: ReadonlyMap<string, DerivationAnswer>
+  readonly answers: ReadonlyMap<string, SettledAnswer>
   readonly specs: ReadonlyMap<string, DomainRecord>
   readonly engines: ReadonlyMap<string, DomainFoldEngine>
   /** What each domain started from, */

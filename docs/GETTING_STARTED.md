@@ -22,7 +22,7 @@ Run `pnpm demo:build` to generate the static site in `artifacts/playground`. Ser
 
 ## Write a reducer
 
-Run `pnpm tsx examples/reducer.mjs`. The example creates a log, adds this module to CAS, binds it to a topic with an initial value of zero, submits the number three, waits for materialization, and reads the resulting value.
+Run `pnpm tsx examples/reducer.ts`. The example creates a log, adds this module to CAS, binds it to a topic with an initial value of zero, submits the number three, waits for materialization, and reads the resulting value.
 
 ```js
 export default {
@@ -31,23 +31,23 @@ export default {
 }
 ```
 
-This code executes in the deterministic sandbox on each replica. The host chooses how to store bytes and when to submit or transmit an operation. To keep writes across restarts in Node, open a device with `openNativeDevice({ path, create: true })` from the native entrypoint. [Complete reducer example](../examples/reducer.mjs) · [Device and genesis setup](../examples/local-log.mjs)
+This code executes in the deterministic sandbox on each replica. The host chooses how to store bytes and when to submit or transmit an operation. To keep writes across restarts in Node, open a device with `openNativeDevice({ path, create: true })` from the native entrypoint. [Complete reducer example](../examples/reducer.ts) · [Device and genesis setup](../examples/local-log.ts)
 
 ## Compare history admission
 
-Run `pnpm tsx examples/admission-trace.mjs`. Alice's reservation reaches
+Run `pnpm tsx examples/admission-trace.ts`. Alice's reservation reaches
 the reader first. Bob's has an earlier signed time, so the reader replays
 the two facts and prints `open` with Bob holding the seat. Only Alice
 has delivered her reservation to the service when it votes on the log.
 After synchronization the reader prints `final` with Alice holding the
-seat and Bob's fact marked `refused`. The [trace](../examples/admission-trace.mjs)
+seat and Bob's fact marked `refused`. The [trace](../examples/admission-trace.ts)
 creates fresh identities on each run. Compare the outcomes and the
 matching Bob IDs within one run.
 
 ## Let one log go by another
 
-Run `pnpm tsx examples/people-from-home.mjs`: somebody comes into a page because of what they are in their team's log, and is out when that
-log lets them go. `examples/row-from-another-log.mjs` takes a payment of one log in another, once, and `examples/release-line.mjs` has a
+Run `pnpm tsx examples/people-from-home.ts`: somebody comes into a page because of what they are in their team's log, and is out when that
+log lets them go. `examples/row-from-another-log.ts` takes a payment of one log in another, once, and `examples/release-line.ts` has a
 page follow the releases of its program. [Going by another log](SHOWN.md) explains the three.
 
 ## Build a package from source

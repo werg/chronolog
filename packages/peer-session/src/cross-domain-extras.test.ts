@@ -224,6 +224,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       reduce(s, tx, ctx) {
         const zk = ctx.shownZk({ domain: 'members', shape: 'seat', verifier: 'zk-shown' })
         if (!zk || !zk.taken) ctx.reject('MISSING_ZK')
+        if (zk.secretBeforeMinute > tx.payload.from || zk.memberSinceMaxMinute > tx.payload.from) ctx.reject('NEW_SEAT')
         return { ok: true, state: { count: ((s && s.count) || 0) + 1, lastMark: zk.mark } }
       },
       query(s) { return s },
@@ -298,33 +299,18 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     const scope = blake3Sync(utf8('extras-ballot'))
     const purpose = blake3Sync(utf8('extras-purpose'))
     const zkRuntime = await loadZkSeat()
-    const seatBundle = await proveSeat({
-      mode: 'changing',
-      seat: 0,
-      unnamed: aliceUnnamed,
-      listWitness,
-      changingSecret: aliceChanging,
-      lastingSecret: aliceLasting,
-      scope,
-      cohortsMask: 1n,
-      validAtMinute: NOW_MIN,
-      purpose,
-    }, zkRuntime)
-    const statement = encodeSeatStatement({
-      mode: 'changing',
-      depth: seatBundle.depth,
-      seatsRoot: seatBundle.seatsRoot,
-      mark: seatBundle.mark,
-      scope,
-      cohortsMask: 1n,
-      validAtMinute: NOW_MIN,
-      purpose,
-    })
-
-    const voteOp = await app.submit({
-      updates: [{ topic: 'ballots', command: 'cast', input: { choice: 'yes' } }],
-      refs: [{ domain: 'members', path: ['export', 'members', 'seats'], zk: { statement, stark: seatBundle.proof }, once: ['topic', 'ballots'] }],
-    })
+    const vote = async (since: { secretBeforeMinute?: number; memberSinceMaxMinute?: number }) => {
+      const asked = { mode: 'changing' as const, scope, cohortsMask: 1n, validAtMinute: NOW_MIN, purpose, ...since }
+      const seat = await proveSeat({ ...asked, seat: 0, unnamed: aliceUnnamed, listWitness, changingSecret: aliceChanging, lastingSecret: aliceLasting }, zkRuntime)
+      const statement = encodeSeatStatement({ ...asked, depth: seat.depth, seatsRoot: seat.seatsRoot, mark: seat.mark })
+      return app.submit({
+        updates: [{ topic: 'ballots', command: 'cast', input: { choice: 'yes', from: 2 } }],
+        refs: [{ domain: 'members', path: ['export', 'members', 'seats'], zk: { statement, stark: seat.proof }, once: ['topic', 'ballots'] }],
+      })
+    }
+    // The program wants seats from before a minute: a proof that says nothing of it is not enough. A refused entry takes no mark
+    expect((await (await vote({ secretBeforeMinute: 2 })).materialized()).rejectionCode).toBe('NEW_SEAT')
+    const voteOp = await vote({ secretBeforeMinute: 2, memberSinceMaxMinute: 2 })
     expect((await voteOp.materialized()).outcome).toBe('accepted')
     const ballotState = await app.query<{ count: number; lastMark: string }>('ballots', null)
     expect(ballotState.count).toBe(1)

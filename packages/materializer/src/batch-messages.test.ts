@@ -57,6 +57,11 @@ describe('an answer of a module', () => {
     } })
     expect(read(rows)).toEqual({ kind: 'rows', part: { emptied: ['notes'], rows: [{ table: 'accounts', key: B, value: B, labels: new Map([['all', [B]]]) }] }, next: B })
     expect(read({ kind: 'rows', rows: [] })).toEqual({ kind: 'rows', part: { emptied: [], rows: [] }, next: null })
+    const begun = { topic: 'a', program: H, config: B, notice: 5n, genesis: B }
+    expect(read({ kind: 'done', begins: [{ ...begun, laws: [H], tested: [{ law: H, module: H }] }] })).toEqual({ kind: 'done', begins: [
+      { topic: 'a', program: HEX, config: B, notice: 5, genesis: B, laws: [HEX], tested: [{ law: HEX, module: HEX }] },
+    ] })
+    expect(read({ kind: 'done', begins: [begun] })).toEqual({ kind: 'done', begins: [{ topic: 'a', program: HEX, config: B, notice: 5, genesis: B }] })
     // More than a limit can ever be is more than any limit
     expect(read({ kind: 'bound', fuel: 2n ** 63n, uses: [], signers: [] })).toEqual({ kind: 'bound', bound: { fuel: Number.MAX_SAFE_INTEGER, uses: [], signers: [] } })
   })

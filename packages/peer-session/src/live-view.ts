@@ -1,4 +1,5 @@
 import type { EntryExpectation } from '@chronolog/kernel'
+import { unknownTopic } from './operation-error.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import type { LogApplicationStatus, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision, ReadTopicSource } from './log-application.js'
 import type { askedOf, Picture, PictureQuestion, PictureSet, pictureView, takePictures } from './picture.js'
@@ -429,7 +430,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
             values.set(key, cached.value)
             if (lastKeys.get(key)?.rev !== rev) { changedKeys.add(key); changedTopics.add(spec.topic) }
           } else {
-            const val = Object.hasOwn(spec, 'fallback') ? resolveFallback(spec, new Error(`UNKNOWN_TOPIC:${spec.topic}`)) : undefined
+            const val = Object.hasOwn(spec, 'fallback') ? resolveFallback(spec, unknownTopic(spec.topic)) : undefined
             staged.set(key, { rev, input: spec.input, value: val, topic: spec.topic })
             values.set(key, val)
             changedKeys.add(key)

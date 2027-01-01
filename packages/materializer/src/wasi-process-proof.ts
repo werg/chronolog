@@ -1,4 +1,4 @@
-import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, handOverRun, hexToBytes, optionKeys, PUBLIC_RUN, runKey, PROCESS_RULES, RUN_FIELDS, stateRun, takeRun, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
+import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, handOverRun, hexToBytes, optionKeys, PUBLIC_RUN, runKey, PROCESS_RULES, RUN_FIELDS, stateRun, takeRun, throwHostFault, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, putBlobDag, readBlobDag, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
@@ -7,7 +7,7 @@ import { batchLists, besideOfProof, MAX_PROCESS_PROOF_BYTES, processProofVerifie
 import { WASM_NATIVE_CHECKER_CAS_REF } from './wasm-native-checker-artifact.js'
 import { fitsWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, wasiRunCommand, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
-import { FuelMeter } from './fuel.js'
+import { FuelExhaustedError, FuelMeter } from './fuel.js'
 import {
   CAS_REF_RE, HEX64, isRecord, limitsDoc, normalizeWasiProcessInvocation, wasiProcessFuel, wasiProcessOutput, wasiProcessQuestion, wasiProcessReads, wasiProcessStreams, type OpenFields, type WasiProcessExecutable, type WasiProcessStreams,
 } from './wasi-process-statement.js'
@@ -220,15 +220,18 @@ export interface VerifiedHandedRun {
 }
 
 const ZERO_BYTES = new Uint8Array()
+/** The proof, the run, the program and the list: one that needs more, such as the modules of other programs, isn't checked in one piece. */
+const MOST_BUNDLED_BLOBS = 4
 /**
  * Synchronously verifies a self-contained `HandedProof` JSON bundle (`{ certificate, blobs }`, as produced by `wasiProcessProofBundle`)
  * using a preloaded `ProcessProofVerifier`, checking every blob against its exact CAS SHA-256 reference.
- * Designed for deterministic synchronous execution inside batch programs (`state.zk_verify`).
+ * Designed for deterministic synchronous execution inside batch programs (`state.zk_verify`). Null: the bundle shows no such run, on any device.
+ * A fault of this device and the end of `options.fuel` are thrown, since they say nothing of the proof.
  */
 export function verifyHandedWasiProcessProofSync(
   verifier: ProcessProofVerifier,
   bundleBytes: Uint8Array,
-  options: { readonly place: Uint8Array; readonly program?: Uint8Array; readonly allowNonZeroExit?: boolean; readonly fuel?: FuelMeter },
+  options: { readonly place: Uint8Array; readonly program?: Uint8Array; readonly allowNonZeroExit?: boolean; /** Pays for the verifier's work. Whoever gives it has paid for the bundle's bytes. */ readonly fuel?: FuelMeter },
 ): VerifiedHandedRun | null {
   try {
     const parsed: unknown = JSON.parse(decodeUtf8(bundleBytes))
@@ -237,7 +240,9 @@ export function verifyHandedWasiProcessProofSync(
     const { format, proof: said, runRef } = certificate
     if (format !== WASI_PROCESS_PROOF_FORMAT || !isRecord(said) || said.profile !== 'wasm-native/v1' || said.verifierRef !== WASM_NATIVE_CHECKER_CAS_REF) return null
     const blobMap = new Map<string, Uint8Array>()
-    for (const [ref, b64] of Object.entries(parsed.blobs)) {
+    const blobs = Object.entries(parsed.blobs)
+    if (blobs.length > MOST_BUNDLED_BLOBS) return null
+    for (const [ref, b64] of blobs) {
       if (typeof b64 !== 'string' || !CAS_REF_RE.test(ref)) return null
       const bytes = base64ToBytes(b64)
       if (casRef(computeBlobDagHash(bytes)) !== ref) return null
@@ -256,6 +261,8 @@ export function verifyHandedWasiProcessProofSync(
     const expect: OpenFields = {
       grants: ZERO_BYTES,
       reads: ZERO_BYTES,
+      // A run that went by other proofs says so here, and nobody has checked those
+      given: ZERO_BYTES,
       ...(options.program !== undefined ? { program: options.program } : {}),
     }
     if (!has(run, expect)) return null
@@ -291,7 +298,9 @@ export function verifyHandedWasiProcessProofSync(
       stdout: utf8(stdout),
       stderr: utf8(stderr ?? ''),
     }
-  } catch {
+  } catch (error) {
+    throwHostFault(error)
+    if (options.fuel !== undefined && error instanceof FuelExhaustedError) throw error
     return null
   }
 }

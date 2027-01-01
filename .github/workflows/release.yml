@@ -43,7 +43,7 @@ jobs:
       publish: ${{ steps.version.outputs.changed }}
       skip_portable_tests: ${{ steps.version.outputs.skip_portable_tests }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           fetch-depth: 0
@@ -102,9 +102,16 @@ jobs:
                 esac
               done <<< "$diff_files"
               if [[ "$pure_bump" == true ]]; then
-                parent_ok=$(gh api "/repos/${{ github.repository }}/actions/workflows/ci.yml/runs?branch=main&head_sha=$BEFORE&status=completed&per_page=5" \
-                  --jq '[.workflow_runs[] | select(.conclusion == "success")] | length' 2>/dev/null || echo 0)
-                if [[ "$parent_ok" -gt 0 ]]; then
+                # A run of ci.yml also succeeds where it left the test shards to this workflow (an unpublished
+                # version, a release commit): only shards that ran and passed count.
+                parent_ok=false
+                for run in $(gh api "/repos/${{ github.repository }}/actions/workflows/ci.yml/runs?branch=main&head_sha=$BEFORE&status=completed&per_page=5" \
+                  --jq '.workflow_runs[] | select(.conclusion == "success") | .id' 2>/dev/null || true); do
+                  passed=$(gh api "/repos/${{ github.repository }}/actions/runs/$run/jobs?per_page=100" \
+                    --jq '[.jobs[] | select(.name | startswith("fast-js")) | .conclusion] | length > 0 and all(. == "success")' 2>/dev/null || echo false)
+                  if [[ "$passed" == true ]]; then parent_ok=true; break; fi
+                done
+                if [[ "$parent_ok" == true ]]; then
                   echo "Pure version-bump commit on green parent $BEFORE: skipping redundant portable-tests matrix."
                   echo 'skip_portable_tests=true' >> "$GITHUB_OUTPUT"
                 fi
@@ -120,19 +127,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # The standard programs are compared with those of the parent commits
           fetch-depth: 2
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Restore ESLint and TypeScript incremental cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             node_modules/.cache/eslint
@@ -163,17 +170,17 @@ jobs:
     runs-on: ${{ matrix.os.runner }}
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Restore incremental Vitest cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/chronolog-vitest
           key: chronolog-vitest-v1-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of4-${{ github.sha }}
@@ -182,7 +189,7 @@ jobs:
       - run: node tools/incremental-vitest.ts --shard=${{ matrix.shard }}/4
       - name: Save incremental Vitest cache
         if: always() && !cancelled()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/chronolog-vitest
           key: chronolog-vitest-v1-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of4-${{ github.run_id }}-${{ github.run_attempt }}
@@ -199,17 +206,17 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Cache Cargo downloads for package provenance
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -251,14 +258,14 @@ jobs:
           test "${#archives[@]}" -eq 1
           node tools/test-peer-session-package.ts --artifact "${archives[0]}" --output "$RUNNER_TEMP/peer-session-check"
           node tools/test-external-dx.ts --standalone-dir artifacts/standalone --session-dir artifacts/peer-session --pack-dir artifacts/pack
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             artifacts/peer-session/*.tgz
             artifacts/peer-session-relay/*.tgz
             artifacts/pack/*.tgz
             artifacts/standalone/*/*.tgz
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-evidence-${{ github.sha }}
           path: |
@@ -291,11 +298,11 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-evidence-${{ github.sha }}
           path: evidence
@@ -389,7 +396,7 @@ jobs:
       PROLLY_VERSION: ${{ needs.publish-packages.outputs.prolly_version }}
       DB_VERSION: ${{ needs.publish-packages.outputs.db_version }}
     steps:
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
@@ -450,14 +457,14 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-evidence-${{ github.sha }}
           path: evidence
@@ -475,17 +482,17 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Restore ESLint and TypeScript incremental cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             node_modules/.cache/eslint
@@ -496,7 +503,7 @@ jobs:
             lint-tsc-${{ runner.os }}-
       - run: pnpm check:commit
       - name: Cache Cargo downloads for canary provenance
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index

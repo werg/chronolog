@@ -1,3 +1,4 @@
+//! Needs the feature `trial`.
 //! shown bench <seat|message|total|lasting> <depth> <public|private> <runs> [<log blowup> <queries> <work>]   measures; `sec` takes the three as well
 //! shown bulk                                                         writes many seats anew
 //! shown vectors                                                      the layout of a seat, as JSON

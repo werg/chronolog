@@ -30,8 +30,10 @@ const MAIN_HANDLE = 1
 const RESERVED_IMPORT = /^__chronolog_/u
 /** Process-wide names a compiled side module imports from the main: counters, exception. */
 const SHARED_IMPORT = RESERVED_IMPORT
-/** The binding of a side module's dl call to the host's loader, as for the main: one per process. */
+/** What provides a side module's dl calls: the host's loader, as for the main, one per process. Its name says so, and no record does. */
 const HOST_PROVIDER = -2
+const ofHost = ({ module, name, kind }: { readonly module: string; readonly name: string; readonly kind: string }): boolean =>
+  module === 'env' && kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)
 const MAX_NEEDED = 64
 const MAX_NAME_BYTES = 4096
 const MAX_ALIGN_LOG2 = 16
@@ -549,8 +551,9 @@ export interface LinkedModule {
   /**
    * How each import was bound, in import order, keyed `module.name`: the providing module (-1 for
    * the main) for a function or `env` global, the address for `GOT.mem`, the table slot for `GOT.func`.
+   * The dl calls are always the host's and aren't here, as in the states of the proof guest.
    */
-  bindings: (readonly [string, number])[]
+  readonly bindings: (readonly [string, number])[]
 }
 /** The loaded set of a process: plain data, restored by `DynamicLinker.restore`. */
 export interface DynamicLinkState {
@@ -836,7 +839,7 @@ export class DynamicLinker {
       const scope = providers(index)
       return p.side.imports.map(imp => {
         // A side module that loads libraries itself calls the same loader as the main.
-        if (imp.module === 'env' && imp.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, imp.name)) return HOST_PROVIDER
+        if (ofHost(imp)) return HOST_PROVIDER
         const want = imp.module === 'GOT.func' || imp.kind === 'function' ? 'function' : 'global'
         const provider = scope.find(i => i === -1
           ? this.#mainExport(imp.name, want)
@@ -881,35 +884,36 @@ export class DynamicLinker {
       return { memoryBase, tableBase }
     })
 
-    // Instantiate in dependency order, then fill the GOT, then relocate and construct.
-    const gots: { readonly index: number; readonly k: number; readonly global: WebAssembly.Global }[] = []
+    // Instantiate in dependency order, then fill the GOT, then relocate and construct. Where that fails halfway, the libraries that are there stay
+    // (`load` in proofs/system/core/src/dylink.rs, too). So a record says from the start what its library is bound to, as it is then: a process
+    // that goes on elsewhere is made from the records.
+    const gots: { readonly imp: SideImport; readonly provider: number; readonly global: WebAssembly.Global; readonly bound: (value: number) => void }[] = []
     plan.forEach((p, k) => {
       const index = first + k
       const bindings = new Map<string, number>()
       p.side.imports.forEach((imp, j) => bindings.set(`${imp.module}.${imp.name}`, resolved[k]![j]!))
       // The root counts one reference; a library loaded as a dependency counts none until opened.
+      const bound = p.side.imports.map((imp, j) => ({ imp, provider: resolved[k]![j]! })).filter(({ provider }) => provider !== HOST_PROVIDER)
       const record: LinkedModule = {
         path: p.path, hash: p.side.hash, global, refs: index === rootIndex ? 1 : 0,
-        memoryBase: bases[k]!.memoryBase, tableBase: bases[k]!.tableBase, needed: p.needed, bindings: [],
+        memoryBase: bases[k]!.memoryBase, tableBase: bases[k]!.tableBase, needed: p.needed,
+        bindings: bound.map(({ imp, provider }) => [`${imp.module}.${imp.name}`, imp.module === 'env' ? provider : 0] as const),
       }
       const got = new Map<string, WebAssembly.Global>()
       this.#instances.push(this.#instantiate(p.module!, record, bindings, got, p.side))
       this.state.modules.push(record)
-      for (const [key, g] of got) gots.push({ index, k: p.side.imports.findIndex(i => `${i.module}.${i.name}` === key), global: g })
+      // A module may import one entry several times
+      const places = new Map<string, number[]>()
+      record.bindings.forEach(([key], j) => { places.set(key, [...places.get(key) ?? [], j]) })
+      for (const [key, g] of got) {
+        const at = places.get(key)!
+        gots.push({ ...bound[at[0]!]!, global: g, bound: value => { for (const j of at) record.bindings[j] = [key, value] } })
+      }
     })
-    for (const { index, k, global: g } of gots) {
-      const imp = plan[index - first]!.side.imports[k]!
-      const provider = resolved[index - first]![k]!
+    for (const { imp, provider, global: g, bound } of gots) {
       g.value = imp.module === 'GOT.mem' ? this.#address(provider, imp.name) : this.#slot(provider, imp.name)
+      bound(g.value as number)
     }
-    plan.forEach((p, k) => {
-      const index = first + k
-      this.state.modules[index]!.bindings = p.side.imports.map((imp, j) => {
-        const key = `${imp.module}.${imp.name}`
-        const g = gots.find(x => x.index === index && x.k === j)
-        return [key, g === undefined ? resolved[k]![j]! : g.global.value as number] as const
-      })
-    })
     for (let k = 0; k < plan.length; k++) {
       const exports = this.#instances[first + k]!.exports as Record<string, unknown>
       for (const name of [APPLY_GLOBAL_RELOCS, '__wasm_apply_data_relocs', '__wasm_call_ctors']) {
@@ -935,11 +939,11 @@ export class DynamicLinker {
       if (imp.module === 'env') {
         if (imp.name in env) continue
         if (SHARED_IMPORT.test(imp.name)) { env[imp.name] = this.#main[imp.name]; continue }
+        if (ofHost(imp)) { env[imp.name] = (this.#host.loader ?? this.imports())[imp.name]; continue }
         const provider = bindings.get(key)
         // dlopen resolved every import before it changed anything; a restore replays those bindings.
         if (provider === undefined) throw new Error('WASM_DYNAMIC_LINK_BINDING')
-        env[imp.name] = provider === HOST_PROVIDER ? (this.#host.loader ?? this.imports())[imp.name]
-          : (provider === -1 ? this.#main : this.#instances[provider]!.exports)[imp.kind === 'function' ? this.#shared(imp.name) : imp.name]
+        env[imp.name] = (provider === -1 ? this.#main : this.#instances[provider]!.exports)[imp.kind === 'function' ? this.#shared(imp.name) : imp.name]
       } else if (imp.module === 'GOT.mem' || imp.module === 'GOT.func') {
         const value = got === undefined ? bindings.get(key) ?? 0 : 0
         const g = new WebAssembly.Global({ value: 'i32', mutable: true }, value)

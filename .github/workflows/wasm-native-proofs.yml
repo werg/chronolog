@@ -1,7 +1,7 @@
 # The trusted modules of the Wasm-native prover (seal, translate, system) are what their sources give. A verifier takes them in as they lie in
 # the repository, so a module that isn't its sources' would be trusted without anybody having read it. The same holds for the circuits that
-# check folded proofs (folded.pins). The prover's own tests need more memory
-# and time than this and run on our machines.
+# check folded proofs (folded.pins). The prover's own tests need more memory and time than this: those that try to cheat run once a week
+# (adversarial-proofs.yml), and the others on our machines.
 name: Wasm-native proofs
 
 on:
@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install the pinned Rust toolchains

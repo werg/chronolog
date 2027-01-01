@@ -13,7 +13,7 @@ import { MissingDependencyError } from './sandbox-errors.js'
 import { driveOf, MOUNTED_FILES, stepAt } from './job-slices-drive.fixture.js'
 import { stableJson } from './wasi-process-statement.js'
 import { jobContent } from './wasi-process-run.js'
-import { followJobSlices, jobSlice, type JobState, jobStateName, putJobState, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
+import { followJobSlices, jobDigest, jobSlice, type JobState, jobStateName, putJobState, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -132,6 +132,20 @@ it('no other slice has the name of one that was proved, and nothing is taken tha
   // Nor the slices of a job that was asked something else
   await expect(follow(told, null, { ...job, of: { ...job.of, stdin: utf8('other input for it') } })).rejects.toThrow('no proof')
   await expect(follow(told, null, { ...job, of: { ...job.of, args: ['job'] } })).rejects.toThrow('no proof')
+  // Nor one that says itself which input it had: a job begins with its own, and what arrives later is what the device knows of
+  await expect(follow([{ ...first, arrived: utf8('some input for it') }, ...told.slice(1)])).resolves.toBeNull()
+  await expect(follow([{ ...first, arrived: utf8('other input for it') }, ...told.slice(1)])).rejects.toThrow('no proof')
+  // In a job with other input no slice shows the same, whatever is told of it: what the job begins with is part of what all its slices say
+  const other = { ...job, of: { ...job.of, stdin: utf8('other input for it') } }
+  expect(jobDigest(other)).not.toEqual(jobDigest(job))
+  expect(jobSlice(other, null, { ...first, arrived: job.of.stdin }).shows.slice(96, 128)).toEqual(jobDigest(other))
+  const later = { ...second, arrived: utf8('more') }, any = () => Promise.resolve()
+  await expect(follow([first, later])).rejects.toThrow('JOB_SLICE_INPUT')
+  await expect(followJobSlices(job, null, [first, later], any, undefined, () => utf8('less'))).rejects.toThrow('JOB_SLICE_INPUT')
+  await expect(followJobSlices(job, null, [first, second], any, undefined, () => utf8('more'))).rejects.toThrow('JOB_SLICE_INPUT')
+  // Once it is the device's, the proof is asked, and the rest of it is unread in the state
+  const { hostState: _plain, ...rest } = state
+  await expect(followJobSlices(job, null, [first, { ...later, state: { ...rest, unread: rest.unread + 4 } }], run => proved.has(bytesToHex(run)) ? Promise.resolve() : Promise.reject(new Error('no proof')), undefined, () => utf8('more'))).rejects.toThrow('no proof')
   // A memory is as long as its root says: what is told is what the root is the hash of, and nothing else in its place
   const text = decodeUtf8(state.memory), longer = text.replace('"byteLength":131072', '"byteLength":131073')
   expect(longer).not.toBe(text)

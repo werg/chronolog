@@ -321,3 +321,63 @@ export interface RxLinkProps { href?: string; children?: ReactNode }
 export function RxLink({ href, children, ...rest }: RxLinkProps) {
   return <a {...rest} href={href} className="ui-rx-link">{children}</a>
 }
+
+export interface RxBadgeProps { tone?: 'neutral' | 'primary' | 'success' | 'warning' | 'error'; children?: ReactNode }
+export function RxBadge({ tone = 'neutral', children, ...rest }: RxBadgeProps) {
+  return <span {...rest} className={`ui-rx-badge ui-rx-badge-${tone}`}>{children}</span>
+}
+
+export interface RxChipProps { label?: ReactNode; tone?: 'neutral' | 'primary' | 'success' | 'warning' | 'error'; onDelete?: () => void }
+export function RxChip({ label, tone = 'neutral', onDelete, ...rest }: RxChipProps) {
+  return (
+    <span {...rest} className={`ui-rx-chip ui-rx-chip-${tone}`}>
+      <span>{label}</span>
+      {onDelete && <button type="button" className="ui-rx-chip-delete" aria-label="Remove" onClick={onDelete}>×</button>}
+    </span>
+  )
+}
+
+export interface RxProgressProps { value?: number; max?: number; label?: ReactNode }
+export function RxProgress({ value = 0, max = 100, label, ...rest }: RxProgressProps) {
+  const pct = max > 0 ? Math.max(0, Math.min(100, Math.round((value / max) * 100))) : 0
+  return (
+    <div {...rest} className="ui-rx-progress-wrap">
+      {label !== undefined && <span className="ui-rx-label">{label}</span>}
+      <div role="progressbar" aria-valuenow={value} aria-valuemin={0} aria-valuemax={max} className="ui-rx-progress-track">
+        <div className="ui-rx-progress-fill" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  )
+}
+
+export interface RxTableProps { children?: ReactNode }
+export function RxTable({ children, ...rest }: RxTableProps) {
+  return <table {...rest} className="ui-rx-table"><tbody>{children}</tbody></table>
+}
+
+export interface RxTableRowProps { children?: ReactNode }
+export function RxTableRow({ children, ...rest }: RxTableRowProps) {
+  return <tr {...rest} className="ui-rx-table-row">{children}</tr>
+}
+
+export interface RxTableCellProps { align?: 'left' | 'right' | 'center'; header?: boolean; children?: ReactNode }
+export function RxTableCell({ align = 'left', header = false, children, ...rest }: RxTableCellProps) {
+  return header
+    ? <th {...rest} style={{ textAlign: align }} className="ui-rx-table-cell ui-rx-table-header">{children}</th>
+    : <td {...rest} style={{ textAlign: align }} className="ui-rx-table-cell">{children}</td>
+}
+
+export interface RxAccordionProps { title?: ReactNode; open?: boolean; children?: ReactNode }
+export function RxAccordion({ title, open = false, children, ...rest }: RxAccordionProps) {
+  return (
+    <details {...rest} open={open} className="ui-rx-accordion">
+      {title !== undefined && <summary className="ui-rx-accordion-summary">{title}</summary>}
+      <div className="ui-rx-accordion-body">{children}</div>
+    </details>
+  )
+}
+
+export interface RxTooltipProps { title?: string; children?: ReactNode }
+export function RxTooltip({ title, children, ...rest }: RxTooltipProps) {
+  return <span {...rest} title={title} className="ui-rx-tooltip">{children}</span>
+}

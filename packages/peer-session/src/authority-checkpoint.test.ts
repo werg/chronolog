@@ -11,6 +11,8 @@ import {
   encodeCheckpointBundle,
 } from './index.js'
 import { KEY_SCHEME } from '@chronolog/canonical'
+import { authorityRoot } from './authority-roots.js'
+import { REGISTRY_0_22_4 } from './program-registry.js'
 import { offerSaid, otherAuthority, saidBy } from './checkpoint-state-fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
 
@@ -167,6 +169,22 @@ describe('authority checkpointing', () => {
     expect(fooled.wrongRoots).toMatchObject([{ domain: AUTHORITY_DOMAIN, stateRoot: forged.base.stateRoot, throughMs: forged.base.throughMs }])
     expect(fooled.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeUndefined()
     expect(fooled.authority!.latest().registers.displayNames).toEqual(fullReader.session.authority!.latest().registers.displayNames)
+
+    // Signed and kept by release 0.22.4, which had its own programs among the registers: taken, started from again offline, and read like the history
+    const { registry } = bundle.base.authority!.registers
+    const earlier = otherAuthority(bundle, { registry: new Map([...registry, ...[...REGISTRY_0_22_4].map(([name, entry]) => [name, [{ from: 0, ...entry }]] as const)]) })
+    expect(earlier.base.stateRoot).not.toBe(bundle.base.stateRoot)
+    const keptStore = new MemoryBytesStore(), rootNow = (s: LogSession) => authorityRoot(s.authority!.latest().registers)
+    const upgraded = await LogSession.open({ logId: genesis.logId, identity: reader, host, genesis, now, store: keptStore })
+    for (const { publicKey } of [owner, admin]) upgraded.keys.add(publicKey)
+    upgraded.passKeys([owner, admin].map(k => [KEY_SCHEME, k.publicKey]))
+    expect((await upgraded.installCheckpoints([{ checkpoint: await saidBy(owner, earlier.base), bundle: encodeCheckpointBundle(earlier) }])).installed).toEqual([AUTHORITY_DOMAIN])
+    expect(rootNow(upgraded)).toBe(bundle.base.stateRoot)
+    await upgraded.close()
+    const restored = await LogSession.open({ logId: genesis.logId, identity: reader, host: null, genesis, now, store: keptStore })
+    expect(restored.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
+    expect(rootNow(restored)).toBe(authorityRoot(fullReader.session.authority!.registersAt(bundle.base.throughMs)))
+    await restored.close()
 
     // Persist + reopen: authority checkpoint base survives reopen cleanly
     const persistedStore = new MemoryBytesStore()

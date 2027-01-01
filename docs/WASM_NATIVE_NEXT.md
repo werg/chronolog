@@ -124,7 +124,7 @@ The runtime's checkpoint has all this as JSON (`StoredMerkleCheckpoint`, `Stored
 2. **The reference.** `proofs/system` starts from a state and stops where the runtime does, with the same rule for when a step ends. Compared with the runtime over whole jobs: same output, fuel, files and state after every step.
 3. **The trusted module.** `system.wasm` learns to begin and end at a state, with what `slices.wasm` does for pages and frames. If that makes ordinary runs dearer, it becomes a module of its own.
 4. **What a proof says.** The form of the run statement stays ([RUN_STATEMENT.md](RUN_STATEMENT.md)). `input` has the state before and what arrived. `state` has the state after. `reads` and `effects` are those of the step. The outcome keeps the mark by which nobody can take a step for a whole run.
-5. **The device.** `job-slices.ts` makes the next checkpoint from a proved step, and `ContinuationChain.advanceFromSlices` goes on by it. The runtime can go on from there as if it had run the step.
+5. **The device.** `job-slices.ts` makes the next checkpoint from a proved step (`followJobSlices`, `putJobState`). The runtime can go on from there as if it had run the step.
 6. **Folding.** A step becomes one proof of about 0.75 MB, like a run. Then a chain of steps becomes one proof that names the first state, the last one and the number of steps.
 7. **The sandbox.** A notebook cell can be proved from the state before it.
 

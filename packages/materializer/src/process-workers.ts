@@ -198,9 +198,8 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
     worker.serve = worker.fail = null
     worker.endpoint.setBusy?.(false)
     void Promise.resolve(worker.endpoint.terminate()).catch(() => undefined)
-    if (every.size === 0 && starting === 0 && utilityWaiters.length > 0) {
-      for (const waiter of utilityWaiters.splice(0)) waiter(null)
-    }
+    // With none starting, the next to rest may be a process's, and that one may run for long
+    if (starting === 0) for (const waiter of utilityWaiters.splice(0)) waiter(null)
   }
   /** Told of a worker that has nothing to do, instead of it resting. */
   let wanted: ((worker: HeldWorker) => void) | null = null
@@ -296,6 +295,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
   const workers: ProcessWorkers = {
     free() {
       if (idle.length > 0) return true
+      if (closed) return false
       if (starting === 0 && every.size < cap) start()
       return false
     },
@@ -353,7 +353,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       }
     },
     async emit(works) {
-      if (room <= 0 || wanted !== null) return null
+      if (closed || room <= 0 || wanted !== null) return null
       const parts = new Array<PausingPart | undefined>(works.length).fill(undefined), left = works.map((_, i) => i).reverse()
       let missing = works.length, refused = false, wake: (() => void) | null = null
       const told = (): void => { const w = wake; wake = null; w?.() }

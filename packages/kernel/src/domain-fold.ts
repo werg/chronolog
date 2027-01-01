@@ -3,15 +3,15 @@ import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
 import type { Ballot, GuestStanding, LawStands, LogRules, Standing } from './log-rules.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
-import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
+import { EMPTY_TREE, TopicTree, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView, withEntry } from './topic-view.js'
-import { blake3Sync, bytesToHex, CanonicalError, equalBytes, hexToBytes, templateOf, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, equalBytes, hexToBytes, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import type { FactLabel } from './codec.js'
-import { effectId, onceMark, onceRefusal, requestMark, type EntryRequest } from './entry.js'
+import { onceRefusal, requestMark, type EntryRequest } from './entry.js'
 import { isSelfSource, isZkShownProof, type Given, type ShownRows } from './shown.js'
-import { ACK_OUTBOX, APPLY_OUTBOX, encodeOutboxHead, MAX_OUTBOX_DELIVER_BATCH, MAX_OUTBOX_PER_PART, outboxReceiverKey, outboxSenderAllowed, parseOutboxReceiverKey, type OutboxEmission, type OutboxRow } from './outbox.js'
+import { ACK_OUTBOX, ackedRows, APPLY_OUTBOX, outboxOrigin, outboxRows, refusedDelivery, type OutboxEmission, type OutboxRow } from './outbox.js'
 import { EntryHistory, partOutcome } from './entry-history.js'
 import { markName, OnceMarks, type OnceMark } from './once-marks.js'
 import { commandIdOf, writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
@@ -216,6 +216,12 @@ function requestMarks({ rules, withdrawn }: FoldRow, writing: LogEntry): readonl
   const { id, ends } = request, person = rules.person(writing) ?? hexToBytes(by)
   return [markName({ place: `${bytesToHex(head.log)}/${head.domain}`, mark: requestMark(person, head, { id, ends }), ends })]
 }
+
+/** What a batch program is given of `row`: the same whether its command runs in a group or beside others, since every device has to come to the same. */
+const batchCommandOf = (row: FoldRow, input: Uint8Array, shown: readonly Given[] = []): BatchCommand => ({
+  entry: row.entry, input, atMs: clockOf(row), placeMs: placeOf(row), ...(shown.length > 0 ? { shown } : {}),
+  ...(row.rules.lawShown === undefined ? {} : { lawShown: (program: string, law: string) => row.rules.lawShown!(program, law) !== null }),
+})
 
 /** What the log itself says to a part that shows a domain of its own, or a proof that hides what it is about. */
 function mayOf({ rules }: FoldRow, { of, proof }: ShownRows): ShownMay | undefined {
@@ -923,8 +929,6 @@ function firstState(initial: unknown): unknown {
   return FIRST_STATES.get(initial)
 }
 
-
-
 /**
  * The Flow Rule (§3.3):
  *  - A participant evaluates every label it holds keys for.
@@ -959,54 +963,6 @@ function appliesOf(applies: unknown, source: string): ReadonlyMap<string, TopicC
   return byTopic
 }
 
-/** Validate and materialize `res.outbox` emissions into canonical `OutboxRow`s with 64-byte heads. */
-function outboxOf(raw: unknown, factId: string, commandIndex: number, sourceTopic: string, authorHex: string): OutboxRow[] {
-  if (raw === undefined) return []
-  const must = (holds: boolean): void => { if (!holds) throw new ProgramRejectedError('OUTBOX_INVALID', sourceTopic) }
-  must(Array.isArray(raw))
-  const list = raw as readonly unknown[]
-  must(list.length <= MAX_OUTBOX_PER_PART)
-  const factBytes = hexToBytes(factId), seenSlots = new Set<string>(), rows: OutboxRow[] = []
-  for (const item of list) {
-    must(item !== null && typeof item === 'object' && !Array.isArray(item))
-    const rec = item as Partial<OutboxEmission>
-    const to = rec.to
-    must(to !== null && typeof to === 'object' && typeof to.domain === 'string' && to.domain.length > 0 && typeof to.topic === 'string' && to.topic.length > 0)
-    must(to!.logId === undefined || /^[0-9a-f]{64}$/u.test(to!.logId))
-    must(typeof rec.slot === 'string' && rec.slot.length > 0 && rec.slot.length <= 128 && !seenSlots.has(rec.slot))
-    must(rec.ends === undefined || rec.ends === null || (Number.isSafeInteger(rec.ends) && rec.ends >= 0))
-    seenSlots.add(rec.slot!)
-    const amount = typeof rec.amount === 'string' ? BigInt(rec.amount) : rec.amount
-    let head: Uint8Array
-    try {
-      head = encodeOutboxHead({ payload: rec.payload ?? null, ...(amount !== undefined ? { amount } : {}), ...(rec.kind !== undefined ? { kind: rec.kind } : {}), ...(rec.asset !== undefined ? { asset: rec.asset } : {}), ...(rec.sender !== undefined ? { sender: rec.sender } : {}), ...(rec.receiver !== undefined ? { receiver: rec.receiver } : {}), ends: rec.ends ?? null })
-    } catch {
-      throw new ProgramRejectedError('OUTBOX_INVALID', sourceTopic)
-    }
-    const id = bytesToHex(effectId(factBytes, commandIndex, rec.slot!))
-    rows.push({
-      id,
-      receiver: outboxReceiverKey(to!),
-      head,
-      entry: { id: factId, command: commandIndex, slot: rec.slot! },
-      source: sourceTopic,
-      author: authorHex,
-      payload: rec.payload ?? null,
-      ends: rec.ends ?? null,
-    })
-  }
-  return rows
-}
-
-/**
- * Core Domain Fold Engine (§3.3, §3.4, §6.1–§6.5).
- *
- * Implements:
- *  - strict flow rule & domain isolation (`cross_domain_write`),
- *  - intra-batch deterministic ordering,
- *  - 3-layer sovereign fuel/gas (`SovereignFuelMeter` + `CostSchedule` + `perFactMaxFuel`),
- *  - built-in `outcome(FactId, PartIdx, Status, Usage)` lookup map,
- */
 /** A domain's settled state as data (`DomainFoldEngine.exportState`). */
 export interface DomainFoldState {
   /** `[topic, programHash or null, state]`, by topic. */
@@ -1030,6 +986,8 @@ export interface DomainFoldState {
   readonly results?: readonly (readonly [string, TopicResults])[]
   /** `[topic, times]`: each topic's deadlines (absent when none has one). */
   readonly deadlines?: readonly (readonly [string, readonly number[]])[]
+  /** `[receiver, rows]`: what waits for other domains and logs (`DomainRows.out`; absent when nothing). */
+  readonly out?: readonly (readonly [string, readonly OutboxRow[]])[]
   /** `[topic, state]` of batch programs' topics, by topic (absent when none has one). */
   readonly trees?: readonly (readonly [string, TreeState | null])[]
 }
@@ -1037,6 +995,15 @@ export interface DomainFoldState {
 /** The results a topic keeps, oldest first, and which number the first has among all it ever had. */
 export interface TopicResults { readonly first: number; readonly kept: readonly WriteResult[] }
 
+/**
+ * Core Domain Fold Engine (§3.3, §3.4, §6.1–§6.5).
+ *
+ * Implements:
+ *  - strict flow rule & domain isolation (`cross_domain_write`),
+ *  - intra-batch deterministic ordering,
+ *  - 3-layer sovereign fuel/gas (`SovereignFuelMeter` + `CostSchedule` + `perFactMaxFuel`),
+ *  - built-in `outcome(FactId, PartIdx, Status, Usage)` lookup map,
+ */
 export class DomainFoldEngine {
   readonly domain: string
   readonly label: FactLabel
@@ -1202,14 +1169,18 @@ export class DomainFoldEngine {
   /**
    * Bind the names that fit `template` (`account/*`) to `programHash`. It is no topic and has no
    * state. Those made by it that nothing else binds (`exact`) and that run its last program go on
-   * with this one, their state as it is.
+   * with this one, their state as it is. Once it is first bound, those that somebody introduced before with this very program are
+   * its own from then on, as `rebind` takes over one that is named.
    */
   bindTemplate(template: string, programHash: string, exact: Pick<ReadonlySet<string>, 'has'> = NOTHING): void {
     const before = this.#at.programs.get(template)
     if (before === programHash) return
     this.#left.clear()
     this.#at.programs.set(template, programHash)
-    if (before !== undefined) for (const topic of [...this.topicsOf(template)]) {
+    if (before === undefined) for (const topic of [...this.topicsOf(template)]) {
+      if (this.#at.own.get(topic)?.programHash === programHash && !exact.has(topic)) this.#at.own.delete(topic)
+    }
+    else for (const topic of [...this.topicsOf(template)]) {
       if (this.#at.programs.get(topic) !== before || exact.has(topic) || this.#at.own.has(topic)) continue
       this.#at.programs.set(topic, programHash)
     }
@@ -1372,6 +1343,7 @@ export class DomainFoldEngine {
       ...(this.#at.once.size > 0 ? { once: [...this.#at.once.entries()].map(([map, marks]) => [map, [...marks]] as const) } : {}),
       ...(this.#at.results.size > 0 ? { results: [...this.#at.results].map(([topic, results]) => [topic, residentValue(results)] as const) } : {}),
       ...(this.#at.deadlines.size > 0 ? { deadlines: [...this.#at.deadlines] } : {}),
+      ...(this.#at.out.size > 0 ? { out: [...this.#at.out].map(([receiver, rows]) => [receiver, [...rows.values()]] as const) } : {}),
       ...(trees.length > 0 ? { trees: trees.map(([topic, tree]) => [topic, tree.state] as const) } : {}),
     }
   }
@@ -1414,6 +1386,7 @@ export class DomainFoldEngine {
     this.#at = { ...noRows(), topics: this.#at.topics, programs: this.#at.programs }
     this.#outcomes.clear()
     this.#under = null
+    this.#whole = null
   }
 
   /** Put an exported state into this engine (its programs must be registered by the caller). */
@@ -1428,6 +1401,7 @@ export class DomainFoldEngine {
     for (const [topic, own] of state.own ?? []) this.#at.own.set(topic, own)
     for (const [who, row] of state.guests ?? []) this.#at.guests.set(who, row)
     for (const [, marks] of state.once ?? []) for (const [name, entry] of marks) this.#at.once.set(name, entry)
+    for (const [receiver, rows] of state.out ?? []) this.#at.out.set(receiver, new Map(rows.map(row => [row.id, row])))
     for (const [topic, tree] of state.trees ?? []) this.#at.states.set(topic, new TopicTree(tree))
     for (const [topic, factId] of state.lastOps) this.#at.writes.set(topic, factId)
     for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
@@ -1769,12 +1743,12 @@ export class DomainFoldEngine {
     return batch.bound.fuel > row.rules.fuel(batch.topic) ? 'FACT_FUEL_EXCEEDED' : null
   }
 
-  /** Load what `job` is judged by, and look at it again. */
-  #load(job: FoldJob, page: TopicPage): void {
+  /** Look at `job` again once `loading`, what it is judged by, is there. */
+  #load(job: FoldJob, loading: Promise<unknown>): void {
     job.state = 'running'
     const round = this.#round
     this.#active++
-    void page.hydrate().then(() => { job.state = 'waiting' }, (error: unknown) => {
+    void loading.then(() => { job.state = 'waiting' }, (error: unknown) => {
       job.state = 'failed'
       job.run = { reads: new Map(), writes: [], outcomes: [] }
       job.error = error
@@ -1795,14 +1769,7 @@ export class DomainFoldEngine {
     void (async () => {
       const states = new Map<string, TreeState | null>()
       for (const [topic, tree] of group.topics) states.set(topic, await this.#merged(topic, tree))
-      const commands = group.jobs.map(({ row, plan }, i) => {
-        const shown = group.shown[i]?.given, { rules } = row
-        return {
-          entry: row.entry, input: plan!.batch!.input, atMs: clockOf(row), placeMs: placeOf(row),
-          ...(shown !== undefined && shown.length > 0 ? { shown } : {}),
-          ...(rules.lawShown === undefined ? {} : { lawShown: (program: string, law: string) => rules.lawShown!(program, law) !== null }),
-        }
-      })
+      const commands = group.jobs.map(({ row, plan }, i) => batchCommandOf(row, plan!.batch!.input, group.shown[i]?.given))
       // One that may not run ends the run before it
       let held: { readonly error: unknown } | null = null
       for (const [i, { row }] of group.jobs.entries()) {
@@ -1886,6 +1853,8 @@ export class DomainFoldEngine {
       if (i === FOLD_AHEAD) { all = true; break }
       const job = jobs[i]!, base = ahead ?? this
       job.shown = false
+      const above = i === 0 && job.state === 'waiting' && job.plan == null ? this.#unloadedAbove(job.row.entry) : []
+      if (above.length > 0) { this.#load(job, this.#loadPrograms(above)); all = true; break }
       const plan = job.plan ??= this.#planAt(i)
       if (plan === null && i > 0) { delete job.plan; all = true; break }
       const ended = job.state === 'done' || job.state === 'failed'
@@ -1907,7 +1876,7 @@ export class DomainFoldEngine {
         const base = ahead ?? this
         if (group === null || group.program === plan.batch.program) {
           const joined = base.#join(group, job, plan.batch, plan, k => !blocked.has(k), sinceMs)
-          if (joined instanceof TopicPage) this.#load(job, joined)
+          if (joined instanceof TopicPage) this.#load(job, joined.hydrate())
           if (joined === 'judged' || joined instanceof TopicPage) { judged = true; break }
           if (joined !== null) { group = joined; finished = false; sinceMs = clockOf(job.row); continue }
         }
@@ -2033,9 +2002,11 @@ export class DomainFoldEngine {
     return this.#planOf(row.entry, bound, this.#guestOf(row) !== undefined)
   }
 
-  /** Who writes `row` as a guest that is counted, or undefined. */
+  /** Who writes `row` as a guest that is counted, or undefined. An entry for batch programs alone is not: they count by themselves (docs/FINALITY.md, "Guest limits"). */
   #guestOf(row: FoldRow): (GuestStanding & { readonly limits: GuestLimits }) | undefined {
-    const writing = writingOf(row.entry), topic = writing.commands[0]?.topic, guest = topic === undefined ? undefined : row.rules.admit(writing, topic)?.guest
+    const writing = writingOf(row.entry)
+    if (this.#batches.size > 0 && writing.commands.every(c => this.#batches.has(this.programAt(c.topic) ?? ''))) return undefined
+    const topic = writing.commands[0]?.topic, guest = topic === undefined ? undefined : row.rules.admit(writing, topic)?.guest
     return guest?.limits === undefined ? undefined : { ...guest, limits: guest.limits }
   }
 
@@ -2043,13 +2014,30 @@ export class DomainFoldEngine {
   #mayHave(topic: string): boolean | undefined {
     let may: boolean | undefined = false
     for (const name of namesAbove(topic)) {
-      const hash = this.#at.programs.get(name)
+      const hash = this.hasTopic(name) ? this.#at.programs.get(name) : undefined
       if (hash === undefined || this.#batches.has(hash)) continue
       const program = this.#programs.get(hash)
       if (program === undefined) may = undefined
       else if (program.phases !== undefined) return true
     }
     return may
+  }
+
+  /**
+   * The topics above the one command of `entry`, for a batch program, where it takes their programs to tell whether one has a say. An engine that took a
+   * state over hasn't all of them loaded (`#programOf`), and it must not judge the entry another way than one that has: not every refusal comes first in both.
+   */
+  #unloadedAbove(entry: LogEntry): readonly string[] {
+    const command = entry.commands.length === 1 ? this.#batchCommand(entry) : null
+    if (command === null || this.#mayHave(command.topic) !== undefined) return []
+    return [...namesAbove(command.topic)].filter(name => { const hash = this.hasTopic(name) ? this.#at.programs.get(name) : undefined; return hash !== undefined && !this.hasProgram(hash) })
+  }
+
+  async #loadPrograms(topics: readonly string[]): Promise<void> {
+    for (const topic of topics) {
+      const hash = this.#at.programs.get(topic)!
+      if (await this.#programOf(hash, this.#at.own.get(topic)) === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${hash}` })
+    }
   }
 
   /** What `entry` says of itself, or `null` for a barrier. `counted`: a guest wrote it. */
@@ -2267,6 +2255,10 @@ export class DomainFoldEngine {
         const given: Given[] = [], marks = new Set(requestMarks(row, writing))
         const refuseShown = (index: number, topic: string, reason: string): void => {
           for (const [i, c] of (writing.commands.length > 0 ? writing.commands.map((c, i) => [i, c.topic] as const) : [[index, topic] as const])) outcomes.push({ factId, index: i, topic: c, status: 'rejected', reason, usage: ZERO_USAGE, totalFuel: 0 })
+          // To check what it shows is the most work of all, so a guest's entry counts for that too
+          if (guests === undefined) return
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: [], guests }
+          run.writes = keysOf(run.change)
         }
         const keepRecord = (name: string, record: unknown): void => {
           const topic = SOURCE_TOPICS + name
@@ -2540,131 +2532,35 @@ export class DomainFoldEngine {
             if (unshown !== null) throw new ProgramRejectedError(unshown)
             if (prog.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${topic}`)
             if (prog.phases?.includes(command as Phase) === true) throw new ProgramRejectedError(`PHASE_ONLY_BY_FOLD:${topic}`)
-            // Resolve `g.of` (self-source, self-introducing `[Uint8Array, domain]`, or named `source/<name>`)
-            const resolveGivenSource = (of: Given['of']): { readonly scope: string; readonly domain: string } | null => {
-              if (isSelfSource(of)) return { scope: 'self', domain: of[1] }
-              if (Array.isArray(of) && of[0] instanceof Uint8Array && typeof of[1] === 'string') {
-                return { scope: bytesToHex(of[0]), domain: of[1] }
-              }
-              if (typeof of === 'string') {
-                const rec = getStagedState(SOURCE_TOPICS + of) as { readonly rule?: { readonly of?: readonly [unknown, unknown] } } | undefined
-                const ruleOf = rec?.rule?.of
-                if (Array.isArray(ruleOf) && ruleOf.length === 2 && typeof ruleOf[1] === 'string') {
-                  const logHex = ruleOf[0] instanceof Uint8Array ? bytesToHex(ruleOf[0]) : typeof ruleOf[0] === 'string' ? ruleOf[0] : null
-                  if (logHex !== null) return { scope: logHex, domain: ruleOf[1] }
-                }
-              }
-              return null
-            }
-            // Fold-validated GC ack for delivered outbox rows (`ackOutbox`): verifies receiver's `once` mark in `given`
-            if (command === ACK_OUTBOX) {
+            if (command === ACK_OUTBOX || command === APPLY_OUTBOX) {
               const items = (input as { readonly items?: unknown } | null)?.items
-              if (!Array.isArray(items) || items.length === 0 || items.length > MAX_OUTBOX_PER_PART) throw new ProgramRejectedError('OUTBOX_ACK_INVALID', topic)
-              const ownLog = writing.head.log
-              for (const item of items) {
-                const { receiver, id } = (item ?? {}) as { readonly receiver?: unknown; readonly id?: unknown }
-                if (typeof receiver !== 'string' || typeof id !== 'string') throw new ProgramRejectedError('OUTBOX_ACK_INVALID', topic)
-                const target = parseOutboxReceiverKey(receiver)
-                if (target === null) throw new ProgramRejectedError('OUTBOX_ACK_INVALID', topic)
-                note(outKey(receiver))
-                const existingRow = this.#at.out.get(receiver)?.get(id)
-                let expectedMarks: readonly string[]
-                if (this.label !== 'public') {
-                  if (existingRow === undefined || this.#privateOutboxMarks === undefined) {
-                    throw new ProgramRejectedError('OUTBOX_ACK_UNVERIFIED', topic)
-                  }
-                  const privMarks = this.#privateOutboxMarks(receiver, id, existingRow, target.topic, ownLog)
-                  if (privMarks.length === 0) throw new ProgramRejectedError('OUTBOX_ACK_UNVERIFIED', topic)
-                  expectedMarks = privMarks.map(bytesToHex)
-                } else {
-                  expectedMarks = [bytesToHex(onceMark(['topic', target.topic], { log: ownLog, domain: this.domain, map: ['out', receiver], key: id }))]
-                }
-                const expectedPlace = `${bytesToHex(ownLog)}/${this.domain}`
-                const verified = given.some(g => {
-                  const resolved = resolveGivenSource(g.of)
-                  const matchesTarget = resolved !== null
-                    && resolved.domain === target.domain
-                    && (target.logId === undefined ? resolved.scope === 'self' : resolved.scope === target.logId)
-                  if (!matchesTarget) return false
-                  return g.rows.some(r =>
-                    r.found === 'value'
-                    && r.path.length === 4
-                    && r.path[0] === 'once'
-                    && r.path[2] === expectedPlace
-                    && expectedMarks.includes(r.path[3] instanceof Uint8Array ? bytesToHex(r.path[3]) : String(r.path[3])),
-                  )
+              const shownFrom = given.map(({ of, rows }) => ({ from: outboxOrigin(of, name => { note(SOURCE_TOPICS + name); return getStagedState(SOURCE_TOPICS + name) }), rows }))
+              if (command === APPLY_OUTBOX) {
+                const refused = refusedDelivery({ items, shown: shownFrom, topic, domain: this.domain, logId: this.logId, takes: prog.takesOutboxFrom })
+                if (refused !== null) throw new ProgramRejectedError(refused.code, refused.detail)
+              } else {
+                // The fold takes the rows out itself: no program sees it
+                const acked = ackedRows({
+                  items, shown: shownFrom, domain: this.domain, log: writing.head.log, atMs: clockOf(row),
+                  rowAt: (receiver, id) => { note(outKey(receiver)); return this.#at.out.get(receiver)?.get(id) },
+                  ...(this.label === 'public' ? {} : { privateMarks: this.#privateOutboxMarks ?? (() => []) }),
                 })
-                if (!verified) throw new ProgramRejectedError('OUTBOX_ACK_UNVERIFIED', topic)
-                stagedAckOutbox.push({ receiver, id })
-              }
-              kept.add(topic)
-              outcome = { factId, index, topic, status: 'accepted', usage: meter.snapshotUsage(), totalFuel: meter.totalFuel }
-              fuelUsed += outcome.totalFuel
-              stagedOutcomes.push(outcome)
-              continue
-            }
-            // Fold-validated outbox delivery (`applyOutbox`): requires verified `shown` rows under `out/`
-            // matching this `(log, domain, topic)`, allowed by `takesOutboxFrom`, with 64-byte `head`
-            // payload digest bound 1-to-1 to `input.items`.
-            if (command === APPLY_OUTBOX) {
-              const rawItems = (input as { readonly items?: unknown } | null)?.items
-              if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > MAX_OUTBOX_DELIVER_BATCH) {
-                throw new ProgramRejectedError(`OUTBOX_UNVERIFIED:${topic}`)
-              }
-              const verifiedById = new Map<string, Uint8Array>()
-              for (const g of given) {
-                const resolved = resolveGivenSource(g.of)
-                const scope = resolved?.scope ?? null
-                const sourceDomain = resolved?.domain ?? null
-                for (const r of g.rows) {
-                  if (r.taken === null || r.taken.length !== 2 || r.taken[0] !== 'topic' || r.taken[1] !== topic) continue
-                  if (r.path.length !== 3 || r.path[0] !== 'out' || typeof r.path[1] !== 'string' || typeof r.path[2] !== 'string') continue
-                  if (scope === null || sourceDomain === null) throw new ProgramRejectedError(`OUTBOX_NOT_TAKEN:${topic}`)
-                  const target = parseOutboxReceiverKey(r.path[1])
-                  if (
-                    target === null
-                    || target.domain !== this.domain
-                    || target.topic !== topic
-                    || (scope === 'self' ? target.logId !== undefined : target.logId !== this.logId)
-                  ) {
-                    throw new ProgramRejectedError(`OUTBOX_TARGET_MISMATCH:${topic}`, r.path[1])
-                  }
-                  const srcRow = g.rows.find(s => s.path.length === 4 && s.path[0] === 'out' && s.path[1] === r.path[1] && s.path[2] === r.path[2] && s.path[3] === 'source')
-                  const srcTopic = typeof srcRow?.value === 'string' ? srcRow.value : ''
-                  if (!outboxSenderAllowed(prog.takesOutboxFrom, scope, sourceDomain, srcTopic)) {
-                    throw new ProgramRejectedError(`OUTBOX_NOT_TAKEN:${topic}`, `from ${scope}:${sourceDomain}/${srcTopic}`)
-                  }
-                  const headRow = g.rows.find(s => s.path.length === 4 && s.path[0] === 'out' && s.path[1] === r.path[1] && s.path[2] === r.path[2] && s.path[3] === 'head')
-                  if (headRow?.found !== 'record' || !(headRow.value instanceof Uint8Array) || headRow.value.length !== 64) {
-                    throw new ProgramRejectedError(`OUTBOX_HEAD_MISSING:${topic}`, r.path[2])
-                  }
-                  verifiedById.set(r.path[2], headRow.value.subarray(0, 32))
-                }
-              }
-              if (verifiedById.size === 0) throw new ProgramRejectedError(`OUTBOX_UNVERIFIED:${topic}`)
-              if (verifiedById.size !== rawItems.length) {
-                throw new ProgramRejectedError(`OUTBOX_UNVERIFIED:${topic}`, `${verifiedById.size} verified vs ${rawItems.length} items`)
-              }
-              const seenIds = new Set<string>()
-              for (const rawItem of rawItems) {
-                const item = rawItem as { readonly id?: unknown; readonly payload?: unknown } | null
-                if (item === null || typeof item !== 'object' || typeof item.id !== 'string' || seenIds.has(item.id)) {
-                  throw new ProgramRejectedError(`OUTBOX_PAYLOAD_MISMATCH:${topic}`)
-                }
-                seenIds.add(item.id)
-                const expectedDigest = verifiedById.get(item.id)
-                if (expectedDigest === undefined) throw new ProgramRejectedError(`OUTBOX_PAYLOAD_MISMATCH:${topic}`, item.id)
-                const actualDigest = blake3Sync(encodeKernelCbor(item.payload ?? null))
-                if (!equalBytes(actualDigest, expectedDigest)) {
-                  throw new ProgramRejectedError(`OUTBOX_PAYLOAD_MISMATCH:${topic}`, item.id)
-                }
+                if ('refused' in acked) throw new ProgramRejectedError(acked.refused, topic)
+                stagedAckOutbox.push(...acked.rows)
+                kept.add(topic)
+                outcome = { factId, index, topic, status: 'accepted', usage: meter.snapshotUsage(), totalFuel: meter.totalFuel }
+                fuelUsed += outcome.totalFuel
+                stagedOutcomes.push(outcome)
+                continue
               }
             }
             meter.charge('jsTicks', 5)
             asked = undefined
             const { res, commit } = await reduceStaged(prog, topic, prevState, command, input, ctx)
             commit()
-            for (const rowOut of outboxOf(res.outbox, factId, index, topic, authorHex)) {
+            const sends = outboxRows(res.outbox, { factId, command: index, topic, author: authorHex, logId: this.logId, kept: value => keptOutput(prog, value, topic) })
+            if (sends === null) throw new ProgramRejectedError('OUTBOX_INVALID', topic)
+            for (const rowOut of sends) {
               note(outKey(rowOut.receiver))
               stagedOutbox.push(rowOut)
             }
@@ -2711,8 +2607,8 @@ export class DomainFoldEngine {
                 // The part's outcome is all its author sees of it: it says which topic refused
                 throw error instanceof ProgramRejectedError ? new ProgramRejectedError(error.message, `topic ${target}`) : error
               })
-              // An apply is final: it does not apply further
-              if ((applied.applies?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
+              // An apply is final: it sends nothing further, neither in this domain nor out of it
+              if ((applied.applies?.length ?? 0) > 0 || (applied.outbox?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
               commitApplied()
             }
             outcome = {
@@ -2771,7 +2667,7 @@ export class DomainFoldEngine {
               for (const [name, tree] of trees) states.set(name, await this.#merged(name, tree))
               beforeWork()
               const atMs = clockOf(row)
-              await batch.program.run([{ entry, input: batch.input, atMs, placeMs: placeOf(row), ...(given.length > 0 ? { shown: given } : {}) }], states, atMs, result => { done = result })
+              await batch.program.run([batchCommandOf(row, batch.input, given)], states, atMs, result => { done = result })
               if (done === undefined) throw new Error('BATCH_RUN_INCOMPLETE')
               const next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
               for (const [name, state] of done.states) next.set(name, new TopicTree(state))
@@ -2803,7 +2699,7 @@ export class DomainFoldEngine {
           // What the fact writes: its parts' topics and their derived applies' (every one staged), and not what those above noted of it
           const written = [...new Set([...stagedState.keys(), ...kept, ...batchLeft?.written ?? []])].filter(topic => !asking.has(topic) || worked.has(topic))
           for (const [name, tree] of batchLeft?.states ?? []) stagedState.set(name, tree)
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, ...(batchLeft === undefined ? {} : { adds: batchLeft.adds }), written, topics: stagedDynamicTopics, bindings: stagedBindings, ...(stagedOwn.size > 0 ? { own: stagedOwn } : {}), results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }), ...(stagedDeadlines.size === 0 ? {} : { deadlines: stagedDeadlines }), ...(stagedOutbox.length === 0 ? {} : { outbox: stagedOutbox }), ...(stagedAckOutbox.length === 0 ? {} : { ackOutbox: stagedAckOutbox }) }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 || batchLeft !== undefined ? authorHex : null, states: stagedState, ...(batchLeft === undefined ? {} : { adds: batchLeft.adds }), written, topics: stagedDynamicTopics, bindings: stagedBindings, ...(stagedOwn.size > 0 ? { own: stagedOwn } : {}), results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }), ...(stagedDeadlines.size === 0 ? {} : { deadlines: stagedDeadlines }), ...(stagedOutbox.length === 0 ? {} : { outbox: stagedOutbox }), ...(stagedAckOutbox.length === 0 ? {} : { ackOutbox: stagedAckOutbox }) }
           run.writes = keysOf(run.change)
         } else if (guests !== undefined || admitted.states.size + admitted.deadlines.size + (batchLeft?.states.size ?? 0) + (batchLeft?.adds?.size ?? 0) > 0) {
           run.change = {

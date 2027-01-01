@@ -813,6 +813,8 @@ export async function hydrateWarmContinuation(
     if (warmInstances.get(key) !== entry) return false
     const image = new Uint8Array(entry.memory.buffer)
     for (const page of pages) {
+      // Put there while the page was fetched (`markWarmContinuationResident`)
+      if (entry.residentPages[page] === 1) continue
       const at = page * WASM_CONTINUATION_RESIDENT_PAGE
       if (!memory.read(page, image.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) return false
       entry.residentPages[page] = 1
@@ -1101,7 +1103,8 @@ export function decodeLinkRow(bytes: Uint8Array): { state: DynamicLinkState; com
     return {
       path: text(m[0]), hash: text(m[1]), global: m[3] as boolean, refs: int(m[4]),
       memoryBase: int(m[5]), tableBase: int(m[6]), needed,
-      bindings: list(m[8]).map(b => { const [key, v] = list(b); return [text(key), Number(typeof v === 'bigint' ? v : fail('CHECKPOINT_LINK'))] as const }),
+      // Older checkpoints say -2 of the dl calls, which are the host's whether that is said or not
+      bindings: list(m[8]).map(b => { const [key, v] = list(b); return [text(key), Number(typeof v === 'bigint' ? v : fail('CHECKPOINT_LINK'))] as const }).filter(([, by]) => by !== -2),
     }
   })
   const slots = list(top[1]).map(value => {
@@ -1588,20 +1591,29 @@ export async function runContinuationParts(
     const signo = options.boundarySignal?.() ?? 0
     if (signo > 0) throw new WasmContinuationExitSignal(128 + signo, signo)
   }
-  let midStepPromotePending = false
+  /** `to`: the form without page checks, which the program goes over to at its next stop. Nobody else may notice that stop. */
+  const promote: { to: WebAssembly.Module | null } = { to: null }
+  /** Where the slice's fuel ends, by which a loop's head or an entry asks (`PAUSE_SLICE`), and whether the host had it ask at the next one (`stopNext`). */
+  let sliceMark = -1n, hostAsks = false
+  const asksAt = (): bigint => hostAsks ? LEAVES : sliceMark
+  const ends = (): boolean => (fuelGlobal.value as bigint) <= threshold || options.shouldYield?.() === true
   const poll = (): number => {
     if (nested > 0) return 0
-    const remaining = fuelGlobal.value as bigint
-    if (remaining > threshold && options.shouldYield?.() !== true) {
-      if (!midStepPromotePending) return 0
-    } else {
-      // The step ends here, as it would in the one form alone
-      midStepPromotePending = false
+    // Whether the step ends here is asked once its frames say where it is (`endsAt`)
+    if (promote.to === null) {
+      if (!ends()) return 0
       boundary()
     }
     calls.stopping = true
     return 1
   }
+  /**
+   * Whether the step ends at this stop, made to go over to the other form, as it would in the one form alone. That asks where the slice's fuel ends, where
+   * the host has said so, and where the program may wait. At any other place it goes on, also if the host would say yes: a call of `await_input` that the
+   * program was told to make again and that had nothing still counts as waiting there. Only the functions that wait for the program weigh nothing.
+   */
+  const endsAt = (frames: Uint8Array): boolean =>
+    (hostAsks || (fuelGlobal.value as bigint) <= sliceMark || modules.frames.frames(frames).at(-1)?.weight === 0) && ends()
 
   // A lazily resumed image (docs/LAZY_MEMORY.md): pages of the image start absent and are filled
   // from `lazy` when the program (`miss`) or the host (`touch`) first touches them. Filling is
@@ -1663,10 +1675,10 @@ export async function runContinuationParts(
   }
   const canMidStepPromote = !exactTrap && residentProgram && !isUnguarded && options.preferUnguardedWarm === true && linking === undefined
   const maybeRequestMidStepPromote = (): void => {
-    if (!canMidStepPromote || isUnguarded || midStepPromotePending || remainingAbsentCount > 0 || speculated.size > 0) return
+    if (!canMidStepPromote || isUnguarded || promote.to !== null || remainingAbsentCount > 0 || speculated.size > 0) return
     const readyNow = compiledReady.get(unguardedKeyOf(program.preparedHash))
     if (readyNow !== undefined) {
-      midStepPromotePending = true
+      promote.to = readyNow
       if (sliceGlobal !== undefined) sliceGlobal.value = LEAVES
     } else {
       void wantUnguarded(program, emittedBuilds)
@@ -1850,7 +1862,8 @@ export async function runContinuationParts(
   const sideOf = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   try {
     sliceGlobal = globalExport(instance, PAUSE_SLICE)
-    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = LEAVES }, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
+    const stopNext = (): void => { hostAsks = true; sliceGlobal!.value = LEAVES }
+    options.onMemory?.(memory, fuelGlobal, residency, stopNext, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
     if (promotedFromWarm !== undefined) {
       // Zero-copy promotion from a fully-resident guarded warm instance to the unguarded variant:
       // the unguarded module imported `promotedFromWarm.memory` directly, so zero bytes are copied.
@@ -1961,8 +1974,9 @@ export async function runContinuationParts(
     if (globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value !== 0) return fail('CHECKPOINT_DEPTH')
     threshold = startingFuel - BigInt(quantumFuel)
     // Below -1 the program would not see where its fuel ends. Under `io` it asks only where it waits
-    const stepSliceMark = program.profile.polls === 'io' || threshold < -1n ? -1n : threshold
-    sliceGlobal.value = stepSliceMark
+    sliceMark = program.profile.polls === 'io' || threshold < -1n ? -1n : threshold
+    hostAsks = false
+    sliceGlobal.value = sliceMark
     let from: Parameters<StoppableCalls['run']>[0] = { entry: functionExport(instance, entryName), args: decodeArgs(entry.params, argsImage) }
     if (previous !== undefined && !(options.thread !== undefined && previous.frames.length === 0)) {
       const { frames } = modules
@@ -1978,12 +1992,14 @@ export async function runContinuationParts(
         const result = await calls.run(from, entry => pausing ? pausable(entry) : entry)
         if (guardedSince !== undefined) noteRanGuarded(program, performance.now() - guardedSince)
         if ('frames' in result) {
-          if (midStepPromotePending && !isUnguarded && speculated.size === 0) {
-            // Mid-step zero-copy changeover: all pages are now resident and the unguarded
-            // module is compiled. Swap to it on the exact same `WebAssembly.Memory` and continue.
-            const readyNow = compiledReady.get(unguardedKeyOf(program.preparedHash))
-            midStepPromotePending = false
-            if (readyNow !== undefined) {
+          const readyNow = promote.to
+          promote.to = null
+          if (readyNow !== null && speculated.size === 0) {
+            const frames = modules.frames.unpackFrames(result.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
+            if (endsAt(frames)) boundary()
+            else {
+              // Mid-step zero-copy changeover: all pages are now resident and the unguarded
+              // module is compiled. Swap to it on the exact same `WebAssembly.Memory` and continue.
               if (activeLazy !== undefined) fillHeld(0, imagePages - 1)
               const liveGlobals = readGlobals(instance, program.globals)
               if (slot !== undefined) slot.current = null
@@ -1999,9 +2015,9 @@ export async function runContinuationParts(
               calls = new StoppableCalls(modules)
               restoreGlobals(instance, program.globals, liveGlobals)
               globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
-              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = LEAVES }, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
-              sliceGlobal.value = stepSliceMark
-              from = modules.frames.unpackFrames(result.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
+              options.onMemory?.(memory, fuelGlobal, undefined, stopNext, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
+              sliceGlobal.value = asksAt()
+              from = frames
               perfCount('wasm-continuation.mid-step-promote')
               continue
             }

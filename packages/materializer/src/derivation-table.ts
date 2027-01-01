@@ -62,6 +62,11 @@ function parseDescriptor(bytes: Uint8Array): { readonly profile?: unknown } | nu
   return raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : null
 }
 
+/** Whether a step's reads say if its output names the context it was given (`WasiProcV3Reads.context`), */
+const saysContext = (reads: JsonValue): boolean => reads !== null && typeof reads === 'object' && 'context' in reads
+/** and that it does. */
+const namesContext = (reads: JsonValue): boolean => saysContext(reads) && (reads as { readonly context: JsonValue }).context !== null
+
 // The terminal consumes only the bytes of a stdin delivery. Every other delivery can be
 // retained verbatim in the checkpoint, including its provenance. This local index never
 // replaces the full request keys that identify an execution or a signed claim.
@@ -185,6 +190,22 @@ export interface DerivationAnswer {
   readonly usage?: UsageVector
 }
 
+/**
+ * An answer without what its two roots name in the store: how it was obtained, and what it came to. One that was not run here
+ * has its request, so that it can still be checked.
+ */
+export type SettledAnswer = Omit<DerivationAnswer, 'request' | 'output' | 'reads'> & { readonly request?: DeriveRequest }
+
+export function settledAnswer(answer: DerivationAnswer): SettledAnswer {
+  const { request, output, reads: _reads, view, ...rest } = answer
+  const usage = rest.usage ?? (output as { readonly usage?: UsageVector } | null)?.usage
+  return { ...rest, ...(usage === undefined ? {} : { usage }), ...(answer.basis === 'executed' ? {} : { request, ...(view === undefined ? {} : { view }) }) }
+}
+
+/** Whether two answers to one request are the same, however much of each is held. */
+const sameAnswer = (a: SettledAnswer, b: SettledAnswer): boolean =>
+  a.basis === b.basis && a.outputRoot === b.outputRoot && a.readsRoot === b.readsRoot && a.proofRef === b.proofRef
+
 /** How one answer a table holds was obtained (`DerivationTable.step`). */
 export interface DerivationStep {
   readonly drvHash: string
@@ -217,7 +238,9 @@ export interface DerivationTableOptions {
    * with them: `LogSession.foldAt`). One it executed or proved is taken as known (a log query's only
    * where its reads are still valid); a claimed one is not: claims decide under this table's policy.
    */
-  readonly recorded?: (execKey: string) => DerivationAnswer | undefined
+  readonly recorded?: (execKey: string) => SettledAnswer | undefined
+  /** How many answers stay in memory (`KEPT_ANSWERS`). Of the others the table knows the roots, and reads them from `cas` when they are asked for again. */
+  readonly keptAnswers?: number
   /**
    * Process proofs this replica has seen for a `wasi-proc-v3` derivation (certificates whose
    * blobs are in `cas`). A proof that binds to the request and whose read set is valid in its
@@ -308,7 +331,7 @@ export interface DerivationTableOptions {
   /** A claimed answer `verifyClaimed` contradicted. */
   readonly onOverturn?: (overturn: DerivationOverturn) => void
   /** A claimed answer was run here to check it (`verifyClaimed`, `verifyRequest`), matching or not. */
-  readonly onVerify?: (answer: DerivationAnswer) => void
+  readonly onVerify?: (answer: SettledAnswer) => void
   /** A step is left pending (`defer`), for `forMs` at most: each time a fold stops before it unanswered. */
   readonly onPending?: (drvHash: string, forMs: number) => void
   /** A guest run starts here: once per attempt, so a run restarted for missing content counts again. */
@@ -380,6 +403,8 @@ export type DerivationDescriptor = HostDescriptor | WasiProcV3Descriptor
 
 /** How many contexts' answers of one derivation a table keeps for `#sameRun`. */
 const SAME_RUN_KEPT = 4
+/** Far more than all calls that go on at once may ask for (64 each): an answer has to stay until the call that waited for it has run again. */
+const KEPT_ANSWERS = 2048
 /** Runs of one request while its store keeps losing content (`#stored`). */
 const MAX_STORE_ATTEMPTS = 4
 /** How many runs of unchecked proofs are read for the packages to fetch, and how many packages at most: whoever notes a proof names both, and one run starts no more. */
@@ -463,7 +488,10 @@ function contentFault(error: unknown, group: string, { id, epoch }: { readonly i
 export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
   readonly #descriptors = new Map<string, DerivationDescriptor>()
+  /** By `execKey`, the one used last at the end: at most `keptAnswers`. */
   readonly #answers = new Map<string, DerivationAnswer>()
+  /** What `#answers` had no more room for. None is in both. */
+  readonly #settled = new Map<string, SettledAnswer>()
   /** Answers run here by derivation hash, newest last (`SAME_RUN_KEPT` each): `#sameRun` looks there. */
   readonly #byDerivation = new Map<string, DerivationAnswer[]>()
   /** Read sets asked for (`DeriveRequest.reads`), per answer: made once, from the answer and its request. */
@@ -471,7 +499,7 @@ export class DerivationTable implements DeriveHost {
   /** Query answers are valid for a topics snapshot and the programs answering its queries: the views' own objects, one set for each invocation. */
   readonly #validIn = new Map<string, WeakMap<object, DeriveView>>()
   /** A newer view may displace a claim that already contributed to a provisional fold. */
-  readonly #displaced = new Set<DerivationAnswer>()
+  readonly #displaced = new Set<SettledAnswer>()
   readonly #disproved = new Set<string>()
   /** Execution keys whose claimed answer this replica ran and confirmed. */
   readonly #verified = new Set<string>()
@@ -550,7 +578,7 @@ export class DerivationTable implements DeriveHost {
   }
 
   /** A cached claim carries no authority: bans, withdrawals or policy cuts can change its quorum. */
-  #hasCurrentClaimQuorum(answer: DerivationAnswer): boolean {
+  #hasCurrentClaimQuorum(answer: SettledAnswer): boolean {
     const policy = this.#options.policy
     if (policy.mode === 'execute') return false
     const eligible = this.#eligibleClaimOutputs(answer.keys.drvHash, answer.profile, policy)
@@ -580,6 +608,8 @@ export class DerivationTable implements DeriveHost {
     // A read set not made yet: `resolve` makes it
     const reads = request.reads === true ? this.#readSets.get(a) : null
     if (reads === undefined) return undefined
+    this.#answers.delete(execKey)
+    this.#answers.set(execKey, a)
     this.#options.onUse?.(a, typeof viewOrFactId === 'string' ? viewOrFactId : factId)
     return request.reads === true ? { output: a.output, reads } : { output: a.output }
   }
@@ -700,7 +730,7 @@ export class DerivationTable implements DeriveHost {
 
   async #resolveUncached(d: DerivationDescriptor, keys: DeriveKeys, request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     for (;;) {
-      const known = this.#answers.get(keys.execKey)
+      const known = this.#answers.get(keys.execKey) ?? await this.#again(d, keys, request)
       if (known === undefined) break
       // A claim disproved since it was taken (by a sibling over the same store): never used again
       if (this.#disprovedSince(known)) {
@@ -711,7 +741,7 @@ export class DerivationTable implements DeriveHost {
       if (known.basis === 'claimed' && !this.#hasCurrentClaimQuorum(known)) {
         // Future uses need a fresh decision; already folded results remain eligible for
         // independent checking by verifyClaimed(), not an automatic policy-driven rewind.
-        this.#displaced.add(known)
+        this.#displaced.add(settledAnswer(known))
         this.#answers.delete(keys.execKey)
         this.#validIn.delete(keys.execKey)
         break
@@ -727,7 +757,7 @@ export class DerivationTable implements DeriveHost {
         return
       }
       // What it queried answers differently here: it is another run
-      if (known.basis === 'claimed') this.#displaced.add(known)
+      if (known.basis === 'claimed') this.#displaced.add(settledAnswer(known))
       this.#answers.delete(keys.execKey)
       this.#validIn.delete(keys.execKey)
       break
@@ -742,9 +772,9 @@ export class DerivationTable implements DeriveHost {
       return
     }
     const recorded = this.#options.recorded?.(keys.execKey)
-    if (recorded !== undefined && recorded.basis !== 'claimed' && recorded.keys.drvHash === keys.drvHash &&
-        (!doesQueryLog(d) || await this.#valid(d, request, recorded.reads, view))) {
-      this.#learn(doesQueryLog(d) ? { ...recorded, view } : recorded)
+    const before = recorded !== undefined && recorded.basis !== 'claimed' && recorded.keys.drvHash === keys.drvHash ? await this.#stands(recorded, request) : undefined
+    if (before !== undefined && (!doesQueryLog(d) || await this.#valid(d, request, before.reads, view))) {
+      this.#learn(doesQueryLog(d) ? { ...before, view } : before)
       return
     }
     const policy = this.#options.policy
@@ -805,7 +835,9 @@ export class DerivationTable implements DeriveHost {
       const answer = await this.#executed(d, request, keys, view, signal, run)
       this.#learn(answer)
       const observed = this.#observed.get(answer)
-      if (candidate !== null && observed !== undefined) for (const key of candidate.keys) remember(this.#quanta, key, { answer, observed })
+      // The checkpoint of a noted step keeps its time, id and deliveries: for others it is another one (`WasiProcV3Reads.context`)
+      if (candidate === null || observed === undefined || namesContext(answer.reads)) return
+      for (const key of candidate.keys) remember(this.#quanta, key, { answer, observed })
     }
     if (!doesQueryLog(d)) return execute()
     await this.#together(keys.execKey, factId, execute, () => this.#resolveUncached(d, keys, request, view, factId, run))
@@ -865,7 +897,7 @@ export class DerivationTable implements DeriveHost {
           this.#learn(taken !== null && taken !== 'disputed' ? taken : await this.#executed(p.d, p.request, p.keys, p.view))
         } catch (err) {
           // Still pending if the run stops (for content it reaches for): it is asked again
-          if (!this.#pending.has(execKey) && this.#answers.get(execKey) === undefined) this.#pending.set(execKey, p)
+          if (!this.#pending.has(execKey) && this.#held(execKey) === undefined) this.#pending.set(execKey, p)
           throw err
         }
         return p.factId ?? null
@@ -1231,7 +1263,7 @@ export class DerivationTable implements DeriveHost {
   /** Whether this replica holds answers it took from claims and has not run itself. */
   get hasClaimed(): boolean {
     if (this.#displaced.size > 0) return true
-    for (const a of this.#answers.values()) if (a.basis === 'claimed') return true
+    for (const held of [this.#answers, this.#settled]) for (const a of held.values()) if (a.basis === 'claimed') return true
     return false
   }
 
@@ -1246,7 +1278,7 @@ export class DerivationTable implements DeriveHost {
     // cannot authorize execution on a claims-only replica either.
     if (!this.executes) return undefined
     const answer = this.known(request)
-    if (answer?.basis === 'claimed') await this.#verifyAnswer(answer)
+    if (answer?.basis === 'claimed') await this.#verifyAnswer(answer, answer.request)
     return this.known(request)
   }
 
@@ -1262,10 +1294,19 @@ export class DerivationTable implements DeriveHost {
     await fetchProgram(fn).then(() => { this.#programFetched.add(fn) }, () => {})
   }
 
-  async #verifyAnswer(a: DerivationAnswer): Promise<DerivationOverturn | null> {
-    const d = await this.#descriptor(a.request.fn)
-    const executed = await this.#executed(d, a.request, a.keys, a.view)
-    if (this.#answers.get(a.keys.execKey) === a) this.#learn(executed)
+  /** What this table has of the answer under `execKey`. */
+  #held(execKey: string): SettledAnswer | undefined { return this.#answers.get(execKey) ?? this.#settled.get(execKey) }
+
+  async #verifyAnswer(a: SettledAnswer, request: DeriveRequest): Promise<DerivationOverturn | null> {
+    const d = await this.#descriptor(request.fn)
+    const executed = await this.#executed(d, request, a.keys, a.view)
+    // It may have gone to `#settled` while this ran
+    const held = this.#held(a.keys.execKey)
+    if (held !== undefined && sameAnswer(held, a)) {
+      this.#answers.delete(a.keys.execKey)
+      this.#settled.delete(a.keys.execKey)
+      this.#learn(executed)
+    }
     this.#displaced.delete(a)
     this.#options.onVerify?.(a)
     // An incomplete read set could make a matching output get reused in a later, different view.
@@ -1277,7 +1318,7 @@ export class DerivationTable implements DeriveHost {
     this.#overturnedKeys.add(a.keys.execKey)
     const disproof = claimKey(a.keys, a.readsRoot, a.outputRoot)
     this.#disproved.add(disproof)
-    const overturn: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, disproof, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
+    const overturn: DerivationOverturn = { request, drvHash: a.keys.drvHash, disproof, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
     this.#options.onOverturn?.(overturn)
     return overturn
   }
@@ -1286,7 +1327,7 @@ export class DerivationTable implements DeriveHost {
   attestation(): DerivationAttestation {
     let executed = 0, claimed = 0, proven = 0, verified = 0
     const claimers = new Set<string>()
-    for (const [execKey, a] of this.#answers) {
+    for (const held of [this.#answers, this.#settled]) for (const [execKey, a] of held) {
       if (a.basis === 'proven') proven++
       else if (a.basis === 'claimed') {
         claimed++
@@ -1299,7 +1340,7 @@ export class DerivationTable implements DeriveHost {
 
   /** How the answer to one request (`DerivationAnswer.keys.execKey`) was obtained, if this table holds it. */
   step(execKey: string): DerivationStep | undefined {
-    const a = this.#answers.get(execKey)
+    const a = this.#held(execKey)
     if (a === undefined) {
       const p = this.#pending.get(execKey)
       return p === undefined ? undefined : { drvHash: p.keys.drvHash, basis: 'pending', claimers: [] }
@@ -1335,8 +1376,9 @@ export class DerivationTable implements DeriveHost {
    */
   async recheckProofs(select?: (execKey: string) => boolean): Promise<{ readonly checked: number; readonly failed: number }> {
     let checked = 0, failed = 0
-    for (const [execKey, a] of [...this.#answers]) {
-      if (a.basis !== 'proven' || (select !== undefined && !select(execKey))) continue
+    const all: readonly (readonly [string, SettledAnswer])[] = [...this.#answers, ...this.#settled]
+    for (const [execKey, a] of all) {
+      if (a.basis !== 'proven' || a.request === undefined || (select !== undefined && !select(execKey))) continue
       const d = await this.#descriptor(a.request.fn)
       checked++
       const again = d.profile === WASI_PROC_V3_PROFILE && this.#options.proofs !== undefined
@@ -1344,7 +1386,8 @@ export class DerivationTable implements DeriveHost {
         : null
       if (again !== null && again.outputRoot === a.outputRoot && again.proofRef === a.proofRef) continue
       failed++
-      if (this.#answers.get(execKey) === a) { this.#answers.delete(execKey); this.#validIn.delete(execKey) }
+      const held = this.#held(execKey)
+      if (held !== undefined && sameAnswer(held, a)) { this.#answers.delete(execKey); this.#settled.delete(execKey); this.#validIn.delete(execKey) }
     }
     return { checked, failed }
   }
@@ -1356,10 +1399,12 @@ export class DerivationTable implements DeriveHost {
    * across calls: a caller that runs it again after fetching what a run lacked (an answer verified
    * before the fault is no longer claimed, so a second call skips it) passes the same one.
    */
-  async verifyClaimed(select?: (answer: DerivationAnswer) => boolean, tally: VerifyTally = { verified: 0, overturned: [] }): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
-    for (const a of [...this.#displaced, ...this.#answers.values()]) {
-      if (a.basis !== 'claimed' || (select !== undefined && !select(a))) continue
-      const overturn = await this.#verifyAnswer(a)
+  async verifyClaimed(select?: (answer: SettledAnswer) => boolean, tally: VerifyTally = { verified: 0, overturned: [] }): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
+    const all: readonly SettledAnswer[] = [...this.#displaced, ...this.#answers.values(), ...this.#settled.values()]
+    for (const a of all) {
+      const { request } = a
+      if (a.basis !== 'claimed' || request === undefined || (select !== undefined && !select(a))) continue
+      const overturn = await this.#verifyAnswer(a, request)
       if (overturn === null) {
         tally.verified++
         continue
@@ -1424,6 +1469,8 @@ export class DerivationTable implements DeriveHost {
       const enough = [...byOut.entries()].filter(([, signers]) => signers.size >= policy.threshold)
       if (enough.length === 0) continue
       const reads = await this.#readJson(readsRoot, strict, true)
+      // Each step of a process says whether it holds in one context alone: a claim that doesn't is none
+      if (reads !== undefined && d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs) && !saysContext(reads)) continue
       if (reads === undefined || !(await this.#valid(d, request, reads, view, run))) continue
       for (const [outputRoot, signers] of enough) {
         const key = claimKey(keys, readsRoot, outputRoot)
@@ -1477,6 +1524,47 @@ export class DerivationTable implements DeriveHost {
     return null
   }
 
+  /** Hold `a`. What was used least lately goes to `#settled` where there are too many. */
+  #keep(a: DerivationAnswer): void {
+    this.#settled.delete(a.keys.execKey)
+    this.#answers.delete(a.keys.execKey)
+    this.#answers.set(a.keys.execKey, a)
+    for (const [execKey, old] of this.#answers) {
+      if (this.#answers.size <= Math.max(1, this.#options.keptAnswers ?? KEPT_ANSWERS)) break
+      this.#answers.delete(execKey)
+      this.#validIn.delete(execKey)
+      this.#firstAsked.delete(execKey)
+      this.#settled.set(execKey, settledAnswer(old))
+      const runs = this.#byDerivation.get(old.keys.drvHash)?.filter(run => run.keys.execKey !== execKey)
+      if (runs?.length === 0) this.#byDerivation.delete(old.keys.drvHash)
+      else if (runs !== undefined) this.#byDerivation.set(old.keys.drvHash, runs)
+    }
+  }
+
+  /** `settled` as the answer to `request`, whose it was, with what the store has under its roots. Undefined where that is gone. */
+  async #stands(settled: SettledAnswer, request: DeriveRequest): Promise<DerivationAnswer | undefined> {
+    const [output, reads] = await Promise.all([this.#readJson(settled.outputRoot), this.#readJson(settled.readsRoot, false, true)])
+    return output === undefined || reads === undefined ? undefined : { ...settled, request, output, reads }
+  }
+
+  /** Hold again the answer to `request` that went to `#settled`. Undefined: there is none, or the store has lost it, and it is found out anew. */
+  async #again(d: DerivationDescriptor, keys: DeriveKeys, request: DeriveRequest): Promise<DerivationAnswer | undefined> {
+    const settled = this.#settled.get(keys.execKey)
+    if (settled === undefined) return undefined
+    const answer = await this.#stands(settled, request)
+    // Somebody else may have brought it meanwhile, or another
+    if (this.#settled.get(keys.execKey) !== settled) return this.#answers.get(keys.execKey)
+    if (answer === undefined) {
+      this.#settled.delete(keys.execKey)
+      // A fold has used it: it is still to be checked
+      if (settled.basis === 'claimed') this.#displaced.add(settled)
+      return undefined
+    }
+    this.#keep(answer)
+    if (doesQueryLog(d)) this.#validIn.set(keys.execKey, new WeakMap())
+    return answer
+  }
+
   #learn(a: DerivationAnswer): void {
     if (a.basis === 'executed' && a.profile === WASI_PROC_V3_PROFILE && !isWasiQuantum(a.request.inputs)) {
       const kept = this.#byDerivation.get(a.keys.drvHash) ?? []
@@ -1486,9 +1574,9 @@ export class DerivationTable implements DeriveHost {
         this.#byDerivation.set(a.keys.drvHash, kept)
       }
     }
-    const previous = this.#answers.get(a.keys.execKey)
+    const full = this.#answers.get(a.keys.execKey), previous = full === undefined ? this.#settled.get(a.keys.execKey) : settledAnswer(full)
     if (previous?.basis === 'claimed' && previous.view !== undefined) this.#displaced.add(previous)
-    this.#answers.set(a.keys.execKey, a)
+    this.#keep(a)
     if (a.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakMap([[a.view.topics, a.view]]))
     this.#options.onAnswer?.(a)
   }
@@ -1815,14 +1903,15 @@ export class DerivationTable implements DeriveHost {
         drvHash: keys.drvHash,
         ...(this.#memoScope !== undefined ? { memoScope: this.#memoScope } : {}),
       }, queryTopic, run)
-      const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null
-        ? { ...(res.reads as Record<string, JsonValue>), mountedDrive: true }
-        : res.reads!
+      const ran = res.reads as Record<string, JsonValue>
+      const reads = isWasiQuantum(request.inputs)
+        ? { ...ran, context: ran.context ?? null, ...(wasiDriveRoot(request.context) === null ? {} : { mountedDrive: true }) }
+        : ran
       const usage = (res.output as { usage?: UsageVector } | null)?.usage
       const used = usage !== undefined && typeof usage === 'object' ? { usage } : {}
       if (used.usage !== undefined) this.#options.onUsage?.(used.usage, performance.now() - began)
       // A resident process's step whose output is past the limits is refused, as a one-shot run is
-      if (!fitsWasiProcV3Output(res.output)) return { ...used, output: { rejected: 'wasi:output_too_large' }, reads: storedWasiProcV3Reads(reads as JsonValue, request.context) }
+      if (!fitsWasiProcV3Output(res.output)) return { ...used, output: { rejected: 'wasi:output_too_large' }, reads: storedWasiProcV3Reads(reads, request.context) }
       // A resident process that resumed with no advice: the rest of its image may come while idle
       if ('workingSet' in res && res.workingSet !== undefined) {
         for (const r of resume) if (!advised.has(r.root)) this.#options.onBlindResume?.(r.root, r.bytes)
@@ -1830,7 +1919,7 @@ export class DerivationTable implements DeriveHost {
       // No cross-view reuse for a quantum that queried a log topic.
       const log = (res.reads as { log?: unknown } | undefined)?.log
       const observed = 'observed' in res && Array.isArray(log) && log.length === 0 ? res.observed : undefined
-      return { ...used, output: res.output, reads: storedWasiProcV3Reads(reads as JsonValue, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}),
+      return { ...used, output: res.output, reads: storedWasiProcV3Reads(reads, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}),
         ...('libraries' in res && res.libraries !== undefined ? { libraries: res.libraries } : {}) }
     }
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context }, view, run)

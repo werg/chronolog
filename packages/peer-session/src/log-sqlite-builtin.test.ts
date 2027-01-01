@@ -9,7 +9,10 @@
  */
 import { utf8 } from '@chronolog/canonical'
 import {
+  BuiltinRejectedError,
   createInProcessSandbox,
+  HostFaultError,
+  loadSqliteBuiltin,
   QuickJsSandbox,
   readSqliteBuiltin,
   SQLITE_BRIDGE_ID,
@@ -109,6 +112,15 @@ describe('built-in modules carried in the log (chronolog:sqlite)', () => {
       })
       expect(res).toMatchObject({ ok: false, code: 'vm:module_rejected' })
     } finally { sandbox.dispose() }
+  })
+
+  it('keeps no rejection of a body that this device had no memory for', { timeout: 60_000 }, async () => {
+    const body = await customSqliteBody(`${SQLITE_MODULE_SHIM}\n// another body\n`)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    await putBlobDag(cas, body, 'public')
+    await expect(loadSqliteBuiltin(ref(body), cas, () => Promise.reject(new RangeError('WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance'))))
+      .rejects.toThrow(HostFaultError)
+    expect(await loadSqliteBuiltin(ref(body), cas, instantiateSqliteBuiltin)).not.toBeInstanceOf(BuiltinRejectedError)
   })
 
   it('fetches, verifies, compiles and runs a log-carried custom chronolog:sqlite body identically across cold readers and worker threads', { timeout: 120_000 }, async (context: TestContext) => {

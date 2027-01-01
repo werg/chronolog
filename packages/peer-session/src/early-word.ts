@@ -46,7 +46,7 @@ export interface EarlyAccess {
 const RIGHTS_GATHER_MS = 1_000, RIGHTS_LATEST_MS = 5_000, RIGHTS_AGAIN_MS = 60_000
 
 /** `LogSession.signRights`, where other logs go by this one. `final`: up to when the authority is; `since`: when this device first knew of a change that isn't signed. */
-export async function signRights({ view, book, roots, refresh, now: clock }: EarlyAccess, { final, waitMs, lists, since, signed: newest, sign }: {
+export async function signRights({ identity, view, book, roots, refresh, now: clock }: EarlyAccess, { final, waitMs, lists, since, signed: newest, sign }: {
   readonly final: number
   readonly waitMs: number
   readonly lists: ReadonlyMap<string, SignerList>
@@ -77,7 +77,13 @@ export async function signRights({ view, book, roots, refresh, now: clock }: Ear
   const theirs = Object.keys(lists.get(rootsList(lists, AUTHORITY_DOMAIN))!.signers).flatMap(by => [...book?.rootsBy(by) ?? []])
     .filter(r => sameStep(r.under, step) && r.through === r.authority && r.through <= final && r.through >= now.timeMs)
   const at = theirs.reduce((most, r) => Math.max(most, r.through), Number.NEGATIVE_INFINITY), through = Number.isFinite(at) ? at : final
-  await sign({ through, authority: through, root: hexToBytes(roots.rootOf(view!.atTime(through).registers)) })
+  const { registers } = view!.atTime(through), root = theirs.find(r => r.through === through && roots.signedAs(registers, r.root) !== null)?.root ?? roots.rootOf(registers)
+  // This key gave the same cut another root, which nobody here can use. Once the authority has an entry from now, there is a later cut
+  if (theirs.some(r => r.through === through && r.root !== root && [...book?.rootsBy(identity.id) ?? []].some(own => own.vote === r.vote))) {
+    if (latest.timeMs === now.timeMs) await refresh()
+    return comes()
+  }
+  await sign({ through, authority: through, root: hexToBytes(root) })
   // What comes next is gathered anew
   since.ms = null
   return comes()
@@ -95,8 +101,8 @@ export async function earlyAuthority({ view, book, roots, entries }: EarlyAccess
   }).sort((a, b) => Number(b.by in proofs) - Number(a.by in proofs) || b.through - a.through).slice(0, MAX_EARLY)
   const out: EarlyAuthority[] = []
   for (const { by, through, root, vote } of said) {
-    const { registers } = view.atTime(through)
-    if (roots.rootOf(registers) !== root) continue
+    const registers = roots.signedAs(view.atTime(through).registers, root)
+    if (registers === null) continue
     const [shown] = (await entries.opened(votesDomain(AUTHORITY_DOMAIN), new Set([vote]))).map(v => showEarly(v, proofs))
     if (shown != null) out.push({ throughMs: through, by, ...shown, registers })
   }
@@ -122,7 +128,7 @@ export async function earlyVote(access: () => EarlyAccess, by: string, out?: Vot
   const { registers } = view.latest(), { step } = registers.signers, through = registers.timeMs
   const last = [...book?.rootsBy(by) ?? []].filter(r => sameStep(r.under, step)).sort((a, b) => b.through - a.through)[0]
   if (last !== undefined && last.through >= through) {
-    const stands = roots.rootOf(view.atTime(last.through).registers) === last.root
+    const stands = roots.signedAs(view.atTime(last.through).registers, last.root) !== null
     if (stands && (out === undefined || covers(readVoteRoot(entries.of(votesDomain(AUTHORITY_DOMAIN)).find(v => v.id === last.vote || v.copy === last.vote)?.parts ?? [])?.out, out))) return 'said'
     // Something dated before has come since, or it names others now, and of one time a key says one thing
     return again && await refresh() ? earlyVote(access, by, out, false) : null

@@ -349,6 +349,29 @@ describe('processes in workers', () => {
     expect(started).toBeGreaterThan(0)
   })
 
+  it('work that waits for a worker is done here once none is coming, though another is busy', async () => {
+    const tell: ((message: unknown) => void)[] = []
+    const w = createProcessWorkers(() => {
+      const n = tell.push(() => undefined) - 1
+      return { postMessage: () => undefined, onMessage: listener => { tell[n] = listener }, onError: () => undefined, terminate: () => undefined }
+    }, { most: 2, environment: { hardwareConcurrency: 8, deviceMemory: 8 } })
+    open.push(w)
+    const emit = (): Promise<unknown> => w.emitModule(new Uint8Array(1), { pages: false, exactTrap: false, importMemory: true })
+    const turn = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })
+    const busy = emit()
+    tell[0]!({ t: 'ready' })
+    await turn()
+    const second = emit(), third = emit()
+    expect(tell.length).toBe(2)
+    tell[1]!({ t: 'ready' })
+    await turn()
+    tell[1]!({ t: 'failed', message: 'lost' })
+    expect(await Promise.all([second, third])).toEqual([null, null])
+    w.close()
+    expect(await busy).toBeNull()
+    expect([w.free(), await w.emit([]), tell.length]).toEqual([false, null, 2])
+  })
+
   it('offloads module emission, CAS hashing, and CAS compression onto workers with identical results (Part C)', async () => {
     const w = threads()
     open.push(w)

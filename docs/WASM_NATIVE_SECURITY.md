@@ -34,8 +34,6 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 - each public claim: we checked every one, and each follows from the challenges and the sizes. With several shards, each ratio is blinded by 256 random bits (`blind`);
 - the opened lane symbols: these are uniform by the pad of `q` rows, and the combined codeword `C = M + Σ w·L` is uniform by the full mask `M`.
 
-**A proof that lists what it used hides nothing about the run.** It shows which lines ran and which parts of memory were touched. So only runs without a salt have one: the facts that the verifier gives to the system say that there is a list (`NAMED`), and the system then refuses any salt but zero.
-
 **The step that needed a salt.** A Merkle opening carries the sibling leaf's hash. FRI opens `C` on that sibling's coset, so whoever can predict all rows can solve the pad, recompute
 the sibling leaf, and confirm the guess. Name proofs were safe even before, because their rows always hold a 256-bit secret (the run's salt, or a hidden program's). `System` with `hiding` alone was not.
 **Fixed in `ab86c0fb2`:** a random salt of 128 bits in each leaf, hashed and never combined (`wide.rs` `a_leaf_beside_an_opened_one_tells_nothing`), for about 4 KB per proof.
@@ -56,8 +54,7 @@ brought nor looked at.
 6. **What the line doesn't say.** It speaks of one chain. The third word of a link says which, and every link keeps it. The pages that a module begins with are opened on the first chain only, since `memory.grow` adds only pages above them, and all
    others on the second one only. A `Rest` on the second chain over a module's first pages holds and says nothing about them. So whoever uses it splits the range there, by the module that it compiled itself. And it says nothing about a region that was born, whose cells `inherited` opens: slices have one
    process and none is born in them, and stages with more of them need another rule first.
-7. **Cells of the image.** The verifier gives the first value of each cell of a module's data. Its tuple has to be taken, so each is opened, and no `Rest` can cover one. A proof that lists what it used of its programs (`opened.rs`) leaves
-   the cells of all other chunks out of the spaces, so no link crosses them, a `Rest` neither. So a page with data can't be called untouched in the first slice of a job, where that would say that it's empty. The system doesn't rely on
+7. **Cells of the image.** The verifier gives the first value of each cell of a module's data. Its tuple has to be taken, so each is opened, and no `Rest` can cover one. So a page with data can't be called untouched in the first slice of a job, where that would say that it's empty. The system doesn't rely on
    this: in a first slice it asks for every page from the first to the last one with data (`sites::DATA`).
 
 ## Error in bits
@@ -95,7 +92,7 @@ Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2
 - Hidden sets of programs (stage 6) must keep two things that hold today only because processes are known programs. A space whose cells come by file (a hidden program's lines and image) has no
   end on its chain, so that chain could run on into a region born later and open its cells as zero: such spaces need an end, or must lie above every region that can be born. And hidden lines must
   not hold the system's own classes (`Bear`, `Go`, `Settle`): with a system, a hidden `Bear` could begin a region as any other one was.
-- `seal/build.sh --check`, which says that `system.wasm`, `seal.wasm` and `translate.wasm` are what their sources give, runs in no workflow or hook.
+- `seal/build.sh --check`, which says that `system.wasm`, `slices.wasm`, `seal.wasm` and `translate.wasm` are what their sources give, runs on pushes to main (`wasm-native-proofs.yml`), and the checker is built again and compared there too (`process-proof.yml`). What tries to cheat the prover's own circuits (`proofs/wasm-native/tests`) runs once a week and by hand, not on every push (`adversarial-proofs.yml`).
 - The lowering, `seal.wasm` and `translate.wasm` are tested, not proved. So are the chips against their instructions: the next machine check is an exporter of constraint systems and a bit-vector
   proof per chip.
 - Upstream's wrapper and m4 have no published proof that we know of.
@@ -119,9 +116,14 @@ These were in 0.9.0 and earlier, as far as those had the code, and in anything b
 Found by the same review in the next build, where runs read the log, and closed there (`e55de6de7`) before any of it came to main: the prover could give the fields of an answer in an order that the runtime doesn't show, and could give sealed content as it is stored, which the runtime opens or refuses; and the
 checker didn't look at whether a run was asked for with the log as files.
 
+- **Slices: the prover chose what `/tmp`'s root doesn't say.** To go on from a state the prover brings `/tmp`, which is held against its root. But what it brought had more fields than the root: the mode of a file that nobody gave one, and which inode comes next where `/tmp` is empty. A program can see both by `stat`, so a slice had a
+  proof with values that no run has. What is brought has only the fields of the root now (`TmpNodeKind`), and an empty `/tmp` begins at its first inode, as in the runtime (`nothing_of_tmp_is_the_provers_to_choose`). Proofs of slices from a checker before this are not to be trusted. Proofs of whole runs begin from no state.
+- **Slices: a job's first slice could tell of its own input.** A job's digest didn't have its input, and `followJobSlices` and `followJobSliceChain` took what was told of the first slice for it. So a proof of the job with other input passed for this one. The digest has the input's hash now (`chronolog-wasm-job/v2`), which the first slice makes from the input that it sees, so no proof of another job shows it. Input that arrives later is refused unless the follower knows of it (`SliceInput`).
+
 ## What has been read
 
 For false proofs, line by line, with two questions: does the run depend on something that the statement doesn't say, and does the statement say something that nobody checked? Read as of `8a9671df4` to `da8c483a1`, each part once: what changed in a part after it was read hasn't been.
+Since then, at the end of December 2026, only this was read, for what a prover brings and nobody checks: how a state is saved and restored (`host.rs`, `state_format.rs`, `slices.rs` of the core, `seal/system/src/slices.rs`), `slice_chain.rs`, and what a device makes of slices (`job-slices.ts`). It found the two about slices under Closed.
 
 - **Read whole:** in `proofs/system/core/src` all but the files below; `seal/seal`, `seal/system`, `seal/runtime`, `seal/translate`, `seal/sha2`; `system/compiler/src/exec.rs` but for some conversions of floats; `frontend.rs` but for its table of SIMD opcodes; `run-statement`;
   the checker's `lib.rs` and `wire.rs`; `sizes.rs`, `drawn.rs`; `lower/`'s passes (`follow`, `live`, `trim`), `slots.rs`, `vector.rs` and `float.rs`; the folded form of proofs, as of `40d5e421e` of the next build.

@@ -17,5 +17,13 @@
 "RxSelect": {"from":"./radix.js","looks":{"aria-label":"text","placeholder":"text","value":"text"},"slots":["label"],"on":{"onChange":"picks"},"off":true,"closed":true},
 "RxAlert": {"from":"./radix.js","looks":{"aria-label":"text","severity":{"one":["error","info","success","warning"]}},"slots":["title"],"on":{"onClose":"here"}},
 "RxSeparator": {"from":"./radix.js","looks":{"aria-label":"text","orientation":{"one":["horizontal","vertical"]}},"slots":[],"on":{}},
-"RxLink": {"from":"./radix.js","looks":{"aria-label":"text","href":"text"},"slots":[],"on":{}}
+"RxLink": {"from":"./radix.js","looks":{"aria-label":"text","href":"text"},"slots":[],"on":{}},
+"RxBadge": {"from":"./radix.js","looks":{"aria-label":"text","tone":{"one":["error","neutral","primary","success","warning"]}},"slots":[],"on":{}},
+"RxChip": {"from":"./radix.js","looks":{"aria-label":"text","tone":{"one":["error","neutral","primary","success","warning"]}},"slots":["label"],"on":{"onDelete":"here"}},
+"RxProgress": {"from":"./radix.js","looks":{"aria-label":"text","max":"num","value":"num"},"slots":["label"],"on":{}},
+"RxTable": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":[],"on":{}},
+"RxTableRow": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":[],"on":{}},
+"RxTableCell": {"from":"./radix.js","looks":{"align":{"one":["center","left","right"]},"aria-label":"text","header":"flag"},"slots":[],"on":{}},
+"RxAccordion": {"from":"./radix.js","looks":{"aria-label":"text","open":"flag"},"slots":["title"],"on":{}},
+"RxTooltip": {"from":"./radix.js","looks":{"aria-label":"text","title":"text"},"slots":[],"on":{}}
 }}

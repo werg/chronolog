@@ -1,5 +1,5 @@
 //! What a forger may try with a purse made ready (purse.rs). Each statement is false in one way, and the same one without that is taken.
-//! Run at full speed: `cargo test --profile forge --test purse`.
+//! Run at full speed: `cargo test --profile forge --features trial --test purse`.
 use p3_field::PrimeCharacteristicRing;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use chronolog_zk_seat::Val;

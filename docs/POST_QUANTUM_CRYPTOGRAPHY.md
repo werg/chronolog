@@ -71,7 +71,8 @@ part of the pinned runtime.
 The device recipient field is **`wrapKey`**, containing the ML-KEM-768 key. There
 is no separate optional post-quantum recipient field. The sole suite is
 `hpke-mlkem768-aes256gcm`. Padding and author hiding are independent policy choices;
-a hidden author's `mailboxTag` is an ML-DSA-65 signature by the epoch's pseudonym key.
+a hidden author's outer entry is signed with the member's ML-DSA-65 pseudonym key of that epoch
+([entry format](ENTRY_FORMAT.md)).
 
 Signing may use fresh randomness. An operation's exact signed bytes must be
 persisted before acknowledging storage and reused on delivery retry. Re-signing

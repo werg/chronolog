@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -34,7 +34,7 @@ const print = (at: number, length: number) => `${ok(`(call $open (i32.const 3) (
   (i32.store (i32.const 12) (i32.load (i32.const 16))) ${ok('(call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16))')}`
 
 /** `start(id, timeMs, files)` starts the program in a session; `runs()` is how often one ran. */
-async function session(body: string) {
+async function session(body: string, noted = false) {
   const m = binaryen.parseText(`(module
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
@@ -50,7 +50,7 @@ async function session(body: string) {
   const bytes = m.emitBinary()
   m.dispose()
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, { allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024 }), 'public')
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, { allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024, ...(noted ? { residency: true } : {}) }), 'public')
   // As the OS makes them: a program that may ask the log has /dev/chronolog, /src, /proc and the like
   const fn = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 1_000_000, queriesLog: true }, 'public')
   const drive = (files: Record<string, string>) => {
@@ -68,12 +68,22 @@ async function session(body: string) {
   const table = () => new DerivationTable({ cas, sandbox: jobsOnlySandbox('unexpected reducer'), allowed: new Set([fn]), policy: { mode: 'execute' }, onRun: () => { ran++ } })
   const one = table(), topics = {}
   const ask = async (t: DerivationTable, id: string, timeMs: number, files: Record<string, string>) => {
-    const request = { fn, inputs: { intentId: id.repeat(64), timeMs, quantum: { entry: '_start', tty: {} } }, context: drive(files) }
+    const request = { fn, inputs: { intentId: id.repeat(64), timeMs, quantum: { entry: '_start', tty: {}, ...(noted ? { noted: true, quantumFuel: 400 } : {}) } }, context: drive(files) }
     await t.resolve(request, { topics, topicBindings: {}, imports: {} })
     return t.known(request)!
   }
   return {
     runs: () => ran,
+    /** What a device that runs nothing takes from a claim of the start, with these reads in place of its own. */
+    claimed: async (id: string, timeMs: number, readsOf: (reads: Record<string, JsonValue>) => JsonValue) => {
+      const answer = await ask(one, id, timeMs, {}), signer = 'a'.repeat(64)
+      const readsRoot = casRef((await putBlobDag(cas, utf8(JSON.stringify(readsOf(answer.reads as Record<string, JsonValue>))), 'public')).hash)
+      const t = new DerivationTable({
+        cas, sandbox: jobsOnlySandbox('unexpected reducer'), allowed: new Set([fn]), policy: { mode: 'claims-only', trustedSigners: new Set([signer]), threshold: 1 },
+        claims: () => [{ runtime: WASI_PROC_V3_PROFILE, signerHex: signer, outputRoot: answer.outputRoot, readsRoot, factId: 'f'.repeat(64) }],
+      })
+      return (await ask(t, id, timeMs, {})).basis
+    },
     /** The answer, which another device that starts it once and knows of no other must find too. */
     start: async (id: string, timeMs: number, files: Record<string, string> = {}) => {
       const answer = await ask(one, id, timeMs, files), before = ran
@@ -141,4 +151,23 @@ it('a program started again after somebody saved a file runs again only if it ha
   expect(runs()).toBe(1)
   expect((await start('c', 30, { '/a': 'y', '/other': '1' })).stdout).toBe('ya')
   expect(runs()).toBe(2)
+})
+
+it('a step that is noted is no other start\'s: its checkpoint names the time, the id and the drive that it was given', async () => {
+  const { start, runs } = await session('(loop $on (br $on))', true)
+  const first = await start('a', 10, { '/a': 'x' })
+  expect(first).toMatchObject({ status: 'suspended', waitReason: 'quantum' })
+  expect(first).not.toHaveProperty('memoryRoot')
+  const others = [await start('a', 20, { '/a': 'x' }), await start('b', 10, { '/a': 'x' }), await start('a', 10, { '/a': 'y' })]
+  expect(new Set([first, ...others].map(({ checkpointRoot }) => checkpointRoot)).size).toBe(4)
+  expect(runs()).toBe(4)
+  // The same one again is not run again
+  expect(await start('a', 10, { '/a': 'x' })).toEqual(first)
+  expect(runs()).toBe(4)
+})
+
+it.each([['that is noted', '(loop $on (br $on))', true], ['that is not', PROMPT, false]])('a claim of a step %s has to say whether the step is of one context alone', async (_, body, noted) => {
+  const { claimed } = await session(body, noted)
+  expect(await claimed('a', 10, reads => { expect(reads).toHaveProperty('context', noted ? expect.stringMatching(/^[a-f0-9]{64}$/u) : null); return reads })).toBe('claimed')
+  await expect(claimed('a', 10, ({ context: _context, ...reads }) => reads)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
 })

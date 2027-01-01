@@ -8,9 +8,11 @@
  * fuel says how large that can get, and nobody can make a step that costs little and is too large to be shown.
  */
 import { decodeUtf8 } from '@chronolog/canonical'
+import { WASM_INSTRUCTIONS_PER_FUEL } from '@chronolog/kernel'
 import { isTreeValue } from '@chronolog/state-tree'
 import { batchCounters } from './batch-counters.js'
 import { Stopped } from './batch-stopped.js'
+import { FuelExhaustedError, FuelMeter } from './fuel.js'
 import { isAmount, isKey, readPath, tableKey, wholeOf, type Place, type TopicNow, type WordPath } from './batch-state.js'
 import { MAX_BATCH_NAME_BYTES } from './batch-types.js'
 import type { PinnedWasmOptions } from './pinned-wasm.js'
@@ -29,9 +31,12 @@ export const PRICE = {
   evidence: 125,
   /** To start a program that is asked, and to take it in, for each of its bytes. */
   instance: 250_000, moduleByte: 400,
-  /** Verifying one `wasm-native/v1` ZK proof via `state.zk_verify` (~440k verifier fuel). */
-  zkVerify: 4_400_000_000,
+  /** To take in the content of a proof (`zk_verify`), for each of its bytes: it is parsed, decoded, hashed and looked through. The check itself costs what the metered verifier runs. */
+  proofByte: 64,
 } as const
+
+/** The most fuel that checking one proof may take. One that would take more holds nowhere. It usually takes under a million, and up to some 20 million with a program that is as large as can be. */
+export const MOST_PROOF_FUEL = 40_000_000
 
 /** The most names that one `list` gives. */
 export const MAX_LIST = 1_024
@@ -73,8 +78,8 @@ export interface WordHost {
   verdict(module: Uint8Array, message: Uint8Array): Uint8Array | null
   /** Whether `program` is currently shown to keep `law` in the log's authority (`AuthorityRegisters.shown`). */
   lawShown(program: Uint8Array, law: Uint8Array): boolean
-  /** Verifies a declared `wasm-native/v1` proof bundle (`certHash`) for `(place, program, flags)` and returns canonical CBOR or null. */
-  zkVerify(certHash: Uint8Array, place: Uint8Array, program: Uint8Array, flags: number): Uint8Array | null
+  /** Verifies a declared `wasm-native/v1` proof bundle (`certHash`) for `(place, program, flags)` and returns canonical CBOR or null. Everything that takes work is charged to `work` before it is done. */
+  zkVerify(certHash: Uint8Array, place: Uint8Array, program: Uint8Array, flags: number, work: FuelMeter): Uint8Array | null
 }
 
 /** What the words need of the instance that says them. */
@@ -84,6 +89,8 @@ export interface Speaker {
   bytes(at: number, size: number): Uint8Array
   put(at: number, bytes: Uint8Array): void
   pay(instructions: number): void
+  /** The instructions that it can still pay. */
+  readonly left: number
   /** What the last word gave besides its number, until `answer` fetches it. */
   said: Uint8Array
 }
@@ -158,6 +165,23 @@ function say(speaker: Speaker, answer: Uint8Array | null): number {
   speaker.pay(PRICE.byte * answer.length)
   speaker.said = answer
   return answer.length
+}
+/**
+ * Work whose price shows only as it is done: it gets what the speaker can still pay, `most` at the highest, and the speaker pays what it took. Null: it would have
+ * taken more than `most`, which is so for everybody. Where the speaker had less than that, its own fuel ran out.
+ */
+export function metered<T>(speaker: Pick<Speaker, 'pay' | 'left'>, most: number, use: (work: FuelMeter) => T): T | null {
+  const given = Math.min(most, Math.floor(speaker.left / WASM_INSTRUCTIONS_PER_FUEL))
+  // More than it has: that ends the call
+  if (given < 1) speaker.pay(speaker.left + 1)
+  const work = new FuelMeter(given)
+  let result: T | null = null
+  try { result = use(work) } catch (error) {
+    if (!(error instanceof FuelExhaustedError)) throw error
+    if (given < most) speaker.pay(speaker.left + 1)
+  }
+  speaker.pay(WASM_INSTRUCTIONS_PER_FUEL * (work.exhausted ? given : work.used))
+  return result
 }
 /** A number of 64 bits comes as a `bigint`. */
 const count = (n: number | bigint): number => typeof n === 'bigint' ? Number(BigInt.asUintN(64, n)) : n
@@ -283,8 +307,9 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
     return host.lawShown(speaker.bytes(program, 32), speaker.bytes(law, 32)) ? 1 : 0
   }],
   zk_verify: [[I32, I32, I32, I32], [I32], (speaker, host, certHash, place, program, flags) => {
-    speaker.pay(PRICE.zkVerify)
-    return say(speaker, host.zkVerify(speaker.bytes(certHash, 32), speaker.bytes(place, 32), speaker.bytes(program, 32), flags))
+    speaker.pay(PRICE.word + PRICE.byte * 96)
+    const [cert, where, which] = [certHash, place, program].map(at => speaker.bytes(at, 32)) as [Uint8Array, Uint8Array, Uint8Array]
+    return say(speaker, metered(speaker, MOST_PROOF_FUEL, work => host.zkVerify(cert, where, which, flags, work)))
   }],
 }
 

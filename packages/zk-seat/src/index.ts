@@ -18,7 +18,7 @@ export const NOT_ASKED = 0xffff_ffff
 /** Fixed inner row-map depth for `Shape::MapMessage` (`rust/zk-seat/src/plan.rs::ROW_MAP_DEPTH`). */
 export const ROW_MAP_DEPTH = 4
 /** Pinned SHA-256 hex digest of `packages/zk-seat/assets/zk-seat.wasm`. */
-export const ZK_SHOWN_WASM_SHA256 = 'e5bae1d533efebc288527fbf744a6393203ea211ccf7947de7d160eb011c1966'
+export const ZK_SHOWN_WASM_SHA256 = '6015016f904ed0e94f0ce9da391595f7e525f7d4864981c8df94c4bc519a8c24'
 /** Pinned CAS ref for the `zk-shown` proof registry entry (`docs/CROSS_DOMAIN.md §4`). */
 export const ZK_SHOWN_VERIFIER_REF = `cas:sha256-${ZK_SHOWN_WASM_SHA256}`
 
@@ -220,8 +220,10 @@ export interface ZkSeatRuntime {
 }
 
 function u32le(n: number): Uint8Array {
+  // A statement says what was checked: a number that doesn't fit must never stand for another
+  if (!Number.isInteger(n) || n < 0 || n > 0xffff_ffff) throw new Error(`ZK_SHOWN: u32 value out of range: ${n}`)
   const b = new Uint8Array(4)
-  new DataView(b.buffer).setUint32(0, n >>> 0, true)
+  new DataView(b.buffer).setUint32(0, n, true)
   return b
 }
 

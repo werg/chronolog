@@ -6,16 +6,13 @@
 pub use chronolog_wasm_lower::program::*;
 use std::sync::LazyLock;
 
-use chronolog_wasi_proof_core::fit;
 use rand::CryptoRng;
 
 use crate::{
     bus::Boundary,
     chip::{Chip, Columns, Lin},
     float,
-    lower::open::{Head, Listed},
     modules::{self, Outline, Range},
-    used::{self, Opened},
 };
 
 /// The tag of [`Run::claims`] on the bus.
@@ -1202,8 +1199,6 @@ type Plan = std::sync::Arc<Vec<(u64, Vec<u64>)>>;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lie {
-    /// Without this chunk of the first program's file in the list.
-    LeftOut(u32),
     /// The cell of a region begins with what the other one has there when this one first uses it.
     Late(u64),
     /// It begins as if nobody had ever used it.
@@ -1437,7 +1432,7 @@ impl Past {
             born,
             bears: end.bears[..bears].to_vec(),
             rests: end.rests[..rests].to_vec(),
-            shown: Shown { values: end.shown.values[..shown].to_vec(), listed: None },
+            shown: Shown { values: end.shown.values[..shown].to_vec() },
             claims: vec![],
             point: snap.point,
         }
@@ -1778,10 +1773,7 @@ impl Runs for Program {
     }
 
     fn boundary(&self, run: &Run, shown: &Shown) -> Boundary {
-        match &shown.listed {
-            Some(listed) => modules::listed(self, listed, shown),
-            None => modules::in_full(self, &run.lines_read(), shown),
-        }
+        modules::in_full(self, &run.lines_read(), shown)
     }
 }
 
@@ -2306,7 +2298,6 @@ impl Pieces for Program {
 
     /// The rows of the cells, lines and births that a run leaves: the chip of each, and what it's made from.
     fn end(&self, state: &State, input: &[(u64, u64)], lie: Option<Lie>, mut row: impl FnMut(usize, &[u64])) {
-        let closed = state.shown.listed.as_deref().map_or(&[][..], |listed| &listed.closed[..]);
         let State { m, reads, born, bears, rests, .. } = state;
         let units = self.units();
         let image: std::collections::HashSet<u64> = self.image(input).into_iter().map(|(at, _)| at).collect();
@@ -2347,8 +2338,7 @@ impl Pieces for Program {
             &all[at(span.start)..at(span.end)]
         };
         let mut rests = rests.clone();
-        // A run that says which chunks it used has no cells of the others
-        for span in modules::open(self.spaces(), closed) {
+        for span in self.spaces() {
             let Range { start, end, .. } = span;
             let (mut last, mut last_used) = (start - 1, 0);
             let mut resting = Resting::of(&rests, 0, &span);
@@ -2433,9 +2423,6 @@ impl Passes for Program {
             bears[birth.counted] = birth.lookups;
         }
         let wanted = m.wanted();
-        if !quiet && !self.files.is_empty() {
-            state.shown.listed = Some(self.listed_by(&state)?.into());
-        }
         let (shown, claims) = (state.shown.clone(), state.claims.clone());
         let (steps, fuel) = (state.point.steps, state.point.now >> FUEL_BIT);
         if quiet {
@@ -2490,39 +2477,10 @@ impl Passes for Program {
 
 /// Where a run of a program has cells.
 trait Spaces {
-    fn listed_by(&self, state: &State) -> Result<Listed, Stop>;
     fn memory(&self) -> Option<Range>;
     fn spaces(&self) -> Vec<Range>;
 }
 impl Spaces for Program {
-    /// What a run that ended like this used of the files.
-    fn listed_by(&self, state: &State) -> Result<Listed, Stop> {
-        let wrong = || Stop::Trap("a file that isn't the program's".into());
-        let cells = state.m.all();
-        let touched: Vec<u64> = cells.iter().filter(|(_, c)| c.time > 0).map(|(at, _)| *at).collect();
-        let mut used = vec![vec![]; self.files.len()];
-        // Those that nothing can begin have a file without lines, and no unit
-        let mut places = vec![];
-        for (unit, reads) in self.units().into_iter().zip(&state.reads) {
-            let n = (unit.who & OWNER_MASK) >> OWNER;
-            let file = self.files.get(n as usize).ok_or_else(wrong)?;
-            let none = Head::len(file).and_then(|n| Head::read(&file[..n * used::CHUNK])).map_err(|_| wrong())?.lines == 0;
-            if none {
-                return Err(wrong());
-            }
-            let read = |line: u64| reads.get(fit(line - unit.first_line())).is_some_and(|r| *r > 0);
-            used[n as usize] = used::chunks_of(file, n, read, &touched);
-            places.push(n);
-        }
-        if let (Some(Lie::LeftOut(chunk)), Some(first)) = (state.m.lie, used.get_mut(1)) {
-            first.retain(|u| u.chunk != chunk);
-        }
-        let opened = places.into_iter().map(|n| Ok((Opened::of(&self.files[fit(n)], &used[fit(n)])?, n)));
-        let opened = opened.collect::<Result<Vec<_>, _>>();
-        let listed = opened.and_then(|files| used::listed(&files, used.clone()));
-        listed.map_err(|_| wrong())
-    }
-
     /// The cells of its memory that aren't there at first.
     fn memory(&self) -> Option<Range> {
         let Some(guest) = self.guest.as_ref().filter(|_| self.hidden) else {

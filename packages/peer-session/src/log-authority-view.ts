@@ -654,7 +654,7 @@ export class LogAuthorityView {
       person: entry => regs.accountOf(entry.by) ?? signedInAs(trusting(genesis, regs), entry, dateMs),
       can: (who, cap, resource) => canOn(state, deviceSubjectOf(who), cap, resourceTarget(logId, resource), timeMs),
       domainOf: name => this.domainOf(name, placeMs ?? position),
-      reserved: name => { const own = regs.settings.get(name); return regs.bindingOf(name) !== undefined || (own !== undefined && own.by === undefined) },
+      reserved: (name, binds = false) => { const own = regs.settings.get(name); return regs.bindingOf(name) !== undefined || (!binds && own !== undefined && own.by === undefined) },
       introduces: (author, account, topic) => introducing(genesis, regs, author, account, topic, domain, timeMs),
       interpreter: name => (interpreterRefusal(regs, name, domain, timeMs + 1) === null ? registryAt(regs, name, timeMs + 1)?.ref ?? null : null),
       source: name => regs.domainSources.get(domainSourceKey(domain, name)) ?? null,

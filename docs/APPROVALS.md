@@ -16,7 +16,7 @@ await app.setApproval({
 
 | Guarded | What then takes an approval |
 |---|---|
-| `topic:<name>` | another program for the topic, another release line for it, another log behind a name its domain goes by ([other logs](SHOWN.md)), withdrawing an entry of its domain, and what its program says takes one |
+| `topic:<name>` | another program for the topic (or for the template it is made from, `account/*`), another release line for it, another log behind a name its domain goes by ([other logs](SHOWN.md)), withdrawing an entry of its domain, and what its program says takes one |
 | `branch:<name>` | publishing on it or taking its release back, and who gets which branch |
 | any | the rule itself |
 

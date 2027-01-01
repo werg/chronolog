@@ -5,8 +5,10 @@
  * Each test file's cache key commits:
  *   - OS, CPU arch, Node version, cache format version
  *   - Root config & lockfile (`pnpm-lock.yaml`, `package.json`, `vitest.config.ts`, `tsconfig*.json`, Vitest setup files)
- *   - All non-test files in the test file's workspace package AND every transitive workspace dependency package
- *   - Extra native/proof/spec roots for packages that read them (`proofs/`, `specs/`, `rust/`)
+ *   - All non-test files in the test file's workspace package AND every workspace package that it or one of those imports, whether
+ *     its `package.json` says so or not (tests resolve packages through the root's `node_modules`)
+ *   - What their files name outside `packages/` in a string (`'../../../proofs/system/cases.json'`, `'specs/tla/…'`), and what those import
+ *   - The roots in `PACKAGE_EXTRA_DIRS`, which a package reaches only through a list in a file
  *   - The test file's own bytes plus any static relative imports it references
  *
  * Only files whose input digest changed (or have no valid pass < MAX_AGE_DAYS old) run under
@@ -19,11 +21,11 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ownedTempDir } from './lib/owned-temp.ts'
 
-export const CACHE_VERSION = 'chronolog-vitest-v1'
+export const CACHE_VERSION = 'chronolog-vitest-v2'
 export const DEFAULT_MAX_AGE_DAYS = 7
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.cache', 'dist', 'target', 'artifacts', '.lake'])
@@ -35,18 +37,23 @@ const GLOBAL_INPUT_FILES = [
   'tsconfig.json',
   'tsconfig.scripts.json',
   'tsconfig.programs.json',
+  'rust-toolchain.toml',
+  'lean-toolchain',
   'tools/lib/vitest-owned-tmp.ts',
   'tools/lib/vitest-loud.ts',
   'tools/lib/vitest-asked-names.ts',
   'tools/incremental-vitest.ts',
 ] as const
 
-/** Extra non-package directories that tests in a given package directory read from disk. */
+/** Directories whose files the tests of a package read by a list (a build's manifest names its sources) or a name put together, so no string in the package shows them. */
 const PACKAGE_EXTRA_DIRS: Readonly<Record<string, readonly string[]>> = {
-  materializer: ['proofs/system', 'proofs/wasm-native'],
+  authority: ['rust/core'],
+  materializer: ['proofs/system', 'proofs/wasm-native', 'rust'],
+  pack: ['examples'],
+  'peer-session': ['rust/core'],
   protocol: ['rust'],
   'state-tree': ['rust/core'],
-  'zk-seat': ['rust/zk-seat'],
+  'zk-seat': ['rust/core', 'rust/zk-seat'],
   verify: ['proofs', 'specs'],
 }
 
@@ -62,9 +69,16 @@ interface PackageMeta {
   dirName: string
   name: string
   workspaceDeps: string[]
+  /** What its files name outside `packages/`. */
+  outside: string[]
 }
 
 const IMPORT_RE = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]|import\(\s*['"](\.[^'"]+)['"]\s*\)/gu
+
+/** A module's name in a string: one of the workspace, or a path of it. */
+const PACKAGE_RE = /['"]((?:@[a-z0-9-]+\/)?[a-z0-9-]+)(?:\/[a-z0-9./-]+)?['"]/gu
+/** A path in a string that leaves the package, relative to its file or to the repository. It ends where something is put in (`${name}`). */
+const OUTSIDE_RE = /['"`]((?:\.\.\/)+[^'"`$\s]*)|['"}]((?:bench|docs|examples|guests|proofs|protocols|rust|specs|test|tools)\/[^'"`$\s]*)/gu
 
 function normRel(base: string, absPath: string): string {
   return relative(base, absPath).split('\\').join('/')
@@ -76,6 +90,7 @@ function hashFile(absPath: string): string {
 
 function walkNonTestFiles(base: string, rootDir: string, out: string[]): void {
   if (!existsSync(rootDir)) return
+  if (!lstatSync(rootDir).isDirectory()) { out.push(rootDir); return }
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       if (IGNORED_DIRS.has(entry.name)) continue
@@ -89,6 +104,41 @@ function walkNonTestFiles(base: string, rootDir: string, out: string[]): void {
   }
   walk(rootDir)
   out.sort((a, b) => (normRel(base, a) < normRel(base, b) ? -1 : 1))
+}
+
+/** All TypeScript of a package, its tests included. */
+function sourcesOf(packageDir: string): string[] {
+  const files: string[] = []
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (IGNORED_DIRS.has(entry.name)) continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile() && entry.name.endsWith('.ts')) files.push(full)
+    }
+  }
+  walk(packageDir)
+  return files
+}
+
+/** The files and directories outside `packages/` that `sources` name in a string, with what the modules among them import. */
+function namedOutside(base: string, sources: readonly string[]): string[] {
+  const packages = join(base, 'packages') + sep, found = new Set<string>(), pending = [...sources]
+  const take = (from: string, path: string): void => {
+    let at = resolveRelativeImport(base, from, path) ?? path
+    // What is put into a name, or made by a build, isn't there: then all that is beside it counts
+    while (!existsSync(at) && at.startsWith(base + sep)) at = dirname(at)
+    if (!at.startsWith(base + sep) || at.startsWith(packages) || at + sep === packages || found.has(at)) return
+    if (relative(base, at).split(sep).some(part => IGNORED_DIRS.has(part))) return
+    found.add(at)
+    if (/\.(?:ts|mjs|js)$/u.test(at)) pending.push(at)
+  }
+  for (let from = pending.pop(); from !== undefined; from = pending.pop()) {
+    const text = readFileSync(from, 'utf8'), inPackages = from.startsWith(packages)
+    if (inPackages) for (const [, up, rooted] of text.matchAll(OUTSIDE_RE)) take(from, up !== undefined ? resolve(dirname(from), up) : resolve(base, rooted!))
+    else for (const [, a, b] of text.matchAll(IMPORT_RE)) take(from, resolve(dirname(from), (a ?? b)!))
+  }
+  return [...found].sort()
 }
 
 export function discoverTestFiles(base: string): string[] {
@@ -121,7 +171,7 @@ function loadWorkspacePackages(base: string): Map<string, PackageMeta> {
   const nameToDir = new Map<string, string>()
   if (!existsSync(packagesDir)) return byDir
 
-  const rawMetas: Array<{ dirName: string; name: string; rawDeps: string[] }> = []
+  const rawMetas: Array<{ dirName: string; name: string; rawDeps: string[]; outside: string[] }> = []
   for (const entry of readdirSync(packagesDir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
     if (!entry.isDirectory()) continue
     const pkgJsonPath = join(packagesDir, entry.name, 'package.json')
@@ -139,12 +189,14 @@ function loadWorkspacePackages(base: string): Map<string, PackageMeta> {
       ...Object.keys(parsed.devDependencies ?? {}),
       ...Object.keys(parsed.peerDependencies ?? {}),
     ]
-    rawMetas.push({ dirName: entry.name, name, rawDeps })
+    const sources = sourcesOf(join(packagesDir, entry.name))
+    for (const file of sources) for (const [, named] of readFileSync(file, 'utf8').matchAll(PACKAGE_RE)) rawDeps.push(named!)
+    rawMetas.push({ dirName: entry.name, name, rawDeps, outside: namedOutside(base, sources) })
   }
 
   for (const meta of rawMetas) {
     const workspaceDeps = [...new Set(meta.rawDeps.map(dep => nameToDir.get(dep)).filter((d): d is string => d !== undefined && d !== meta.dirName))].sort()
-    byDir.set(meta.dirName, { dirName: meta.dirName, name: meta.name, workspaceDeps })
+    byDir.set(meta.dirName, { dirName: meta.dirName, name: meta.name, workspaceDeps, outside: meta.outside })
   }
   return byDir
 }
@@ -206,10 +258,9 @@ export function createInputHasher(
     h.update(`pkg:${dirName}\0`)
     const files: string[] = []
     walkNonTestFiles(base, join(base, 'packages', dirName), files)
-    for (const extra of PACKAGE_EXTRA_DIRS[dirName] ?? []) {
-      walkNonTestFiles(base, join(base, extra), files)
-    }
-    for (const abs of files) h.update(`f:${normRel(base, abs)}:${getFileDigest(abs)}\0`)
+    for (const extra of PACKAGE_EXTRA_DIRS[dirName] ?? []) walkNonTestFiles(base, join(base, extra), files)
+    for (const at of packages.get(dirName)?.outside ?? []) walkNonTestFiles(base, at, files)
+    for (const abs of new Set(files)) h.update(`f:${normRel(base, abs)}:${getFileDigest(abs)}\0`)
     const digest = h.digest('hex')
     ownPkgHash.set(dirName, digest)
     return digest

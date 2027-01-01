@@ -48,6 +48,22 @@ describe('BuiltinRuntime', () => {
     expect(loads()).toBe(2)
   })
 
+  it('a load that comes while a cancelled prefetch ends gets a driver', async () => {
+    let loads = 0
+    const runtime = new BuiltinRuntime({
+      schedule: task => { task() },
+      providers: [{
+        builtin: 'chronolog:sqlite', id: ID, label: 'SQLite',
+        load: ({ signal }) => ++loads > 1 ? Promise.resolve({ builtinId: ID } as SqliteBuiltinDriver)
+          : new Promise((_resolve, reject) => { signal.addEventListener('abort', () => { setTimeout(() => { reject(new Error('ABORTED')) }, 1) }) }),
+      }],
+    })
+    runtime.prefetch(['chronolog:sqlite'])
+    runtime.abortPrefetches()
+    await expect(runtime.load('chronolog:sqlite')).resolves.toEqual({ builtinId: ID })
+    expect(loads).toBe(2)
+  })
+
   it('refuses a driver for another builtin id', async () => {
     const runtime = new BuiltinRuntime({ providers: [{ builtin: 'chronolog:sqlite', id: ID, label: 'm', load: async () => ({ builtinId: 'other' }) as SqliteBuiltinDriver }] })
     await expect(runtime.load('chronolog:sqlite')).rejects.toThrow('BUILTIN_PROVIDER_ID_MISMATCH')

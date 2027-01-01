@@ -113,9 +113,6 @@ const ONLY: Readonly<Record<CallHost, ReadonlySet<string>>> = {
 /** Whether `module` is one whose calls this table has. */
 export const offersModule = (module: string): boolean => Object.hasOwn(CALLS, module)
 
-/** The parameters of the call `module.name`, as in the table. */
-export const callParams = (module: string, name: string): string | undefined => offersModule(module) && Object.hasOwn(CALLS[module]!, name) ? CALLS[module]![name] : undefined
-
 /** Whether a host has the call `name` (`module.name`): what a package needs of the runtime can be asked before it is installed. */
 export function offersCall(name: string): boolean {
   const dot = name.indexOf('.')

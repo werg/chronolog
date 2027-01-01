@@ -1093,7 +1093,7 @@ export type ForkLifetime = 'in-memory' | 'ephemeral' | 'persistent'
 /** A fork starts from what this device shows of the domain now, its base named (`ForkBase`), or from `at`. */
 export interface SessionForkOptions {
   readonly lifetime: ForkLifetime
-  /** O(1) full-history inherited-epoch fork (default) vs. disclosure-scoped clean-fork reconstruction. */
+  /** All of the state, its groups under new keys (default) vs. disclosure-scoped clean-fork reconstruction. */
   readonly forkMode?: 'full-history' | 'clean-fork'
   /** A past moment's base (`LogSession.branchBaseAt`) instead of this device's current view. */
   readonly at?: { readonly base: ForkBase; readonly tail: readonly LogEntry[]; readonly engine: DomainFoldEngine }
@@ -1119,14 +1119,18 @@ export interface ForkDescriptor {
   readonly stateRoot: string
 }
 
+/** A group's key in a fork that is a log, made for it, and the seed this device hides its name with there, where the group lets writers do that. */
+export interface ForkGroupKey { readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }
+
 export interface SessionForkResult {
   readonly descriptor: ForkDescriptor
   readonly engine: DomainFoldEngine
   readonly childLogId?: string
   readonly childGenesis?: DomainLogGenesis
+  /** The parent's group keys that this device holds, by group and epoch, to read what the parent sealed. Give them to nobody who isn't in the parent. */
   readonly inheritedGroupKeys?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>
-  /** This member's pseudonym seeds for the inherited epochs, by `${group}@${epoch}` (pass to `setGroupKey`). */
-  readonly inheritedPseudonymSeeds?: ReadonlyMap<string, Uint8Array>
+  /** The new key of each group of the child, by group: give each to the child's session (`setGroupKey`), nobody else has it yet. Empty where the fork is no log. */
+  readonly groupKeys?: ReadonlyMap<string, ForkGroupKey>
   readonly cleanForkResult?: CleanForkReconstructionResult
 }
 

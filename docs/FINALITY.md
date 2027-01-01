@@ -583,7 +583,7 @@ Nothing is counted over several domains, so none waits for another. A log with t
 
 - **Windows begin at fixed times,** at the multiples of `windowMs`, not with somebody's first write. So everybody knows beforehand when the next one begins.
 - **The fold counts** ([`spendGuest`](../packages/kernel/src/allowance.ts)): one entry after the other in the domain's order, by the time that counts there,
-  before anything of the entry runs. An entry within the limits counts for the work it makes, also when the program refuses it. One past a limit changes
+  before anything of the entry runs. An entry within the limits counts for the work it makes, also when the program refuses it, or the fold what it shows of another log (`shown:…`). One past a limit changes
   nothing, counts for nothing, and has the outcome `GUEST_LIMIT:<ms>` with the time from which on its author can write again; one that is too large has
   `GUEST_ENTRY_TOO_LARGE:<bytes>`. Such an entry is in the log like any other that was refused, and final when its place is.
 - **What is counted lies under the domain's signed root** (`guests`): 16 bytes for a key, an account and all together, the number of the last window and

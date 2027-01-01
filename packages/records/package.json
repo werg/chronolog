@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
+    "@chronolog/protocol": "workspace:*",
     "fflate": "0.8.3"
   }
 }

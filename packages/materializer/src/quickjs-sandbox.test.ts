@@ -364,6 +364,46 @@ describe('QuickJsSandbox deterministic fuel', () => {
     expect(await run(20, 5)).toEqual({ ok: true, state: [6, 21] })
   })
 
+  it('a remembered nested query lets no call name content that the call may not', async () => {
+    const named = `cas:sha256-${'c'.repeat(64)}`
+    const source = `
+      export const names = { query() { return { file: '${named}' }; } };
+      export const ask = { reduce(_s, _tx, ctx) { const got = ctx.query('$names', {}); return { ok: true, state: typeof got.file }; } };
+    `
+    const call = async (sandbox: QuickJsSandbox, input: Awaited<ReturnType<typeof setup>>['input'], declared: readonly string[]) =>
+      sandbox.invoke(input({ exportName: 'ask', topicBindings: { $names: { module: 'app/m', export: 'names' } }, contentReads: { declared } }))
+    const warm = await setup(source), cold = await setup(source)
+    expect(await call(warm.sandbox, warm.input, ['c'.repeat(64)])).toEqual({ ok: true, value: { ok: true, state: 'string' } })
+    const refused = await call(cold.sandbox, cold.input, [])
+    expect(refused.ok).toBe(false)
+    expect(await call(warm.sandbox, warm.input, [])).toEqual(refused)
+  })
+
+  it('reports what its values take on their way in and out', async () => {
+    const { sandbox, input } = await setup(`
+      const long = 'x'.repeat(4 * 1024 * 1024);
+      export const gives = { reduce() { return { ok: true, state: long }; } };
+      export const tells = { reduce() { return { ok: true, state: long.length }; } };
+    `)
+    const ticks = async (exportName: string): Promise<number> => (await sandbox.invoke(input({ exportName, maxMemoryBytes: 64 * 1024 * 1024, reportUsage: true }))).usage!.jsTicks
+    // A tick for 32 KiB
+    expect(await ticks('gives') - await ticks('tells')).toBeGreaterThanOrEqual(128)
+  })
+
+  it('a nested query sees the laws that the call sees', async () => {
+    const { sandbox, input } = await setup(`
+      export const shown = { query(_s, _q, ctx) { return ctx.lawShown('p', 'l'); } };
+      export const ask = { reduce(_s, _tx, ctx) { return { ok: true, state: [ctx.lawShown('p', 'l'), ctx.query('$shown', {})] }; } };
+    `)
+    const run = (atMs: number): Promise<JsonValue> => value(sandbox, input({
+      exportName: 'ask', topicBindings: { $shown: { module: 'app/m', export: 'shown' } }, lawShown: () => ({ by: 'b', from: null, output: null, atMs }),
+    }))
+    for (const atMs of [1, 2]) {
+      const law = { by: 'b', from: null, output: null, atMs }
+      expect(await run(atMs)).toEqual({ ok: true, state: [law, law] })
+    }
+  })
+
   it('charges host bridges by bytes, and a caught exhaustion still ends the call as vm:fuel_exhausted', async () => {
     const { sandbox, input } = await setup(BURN)
     expect(await sandbox.invoke(input({ exportName: 'hashLoop', maxFuel: 500, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID } })))

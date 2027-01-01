@@ -56,10 +56,10 @@ function wasmFromText(wat: string): Uint8Array {
   return bytes
 }
 
-/** A side module from text, with a `dylink.0` section of `memSize` bytes in front. */
-function sideFromText(wat: string, memSize = 16): Uint8Array {
+/** A side module from text, with a `dylink.0` section of `memSize` bytes in front, which needs the library `needed`. */
+function sideFromText(wat: string, memSize = 16, needed?: string): Uint8Array {
   const body = wasmFromText(wat)
-  const info = [1, 4, memSize, 2, 0, 0]
+  const info = [1, 4, memSize, 2, 0, 0, ...(needed === undefined ? [] : [2, needed.length + 2, 1, needed.length, ...utf8(needed)])]
   const name = [...utf8('dylink.0')]
   const content = [name.length, ...name, ...info]
   return new Uint8Array([...body.subarray(0, 8), 0, content.length, ...content, ...body.subarray(8)])
@@ -230,6 +230,33 @@ describe('dynamic linking', () => {
     }
     expect(open(lib('(result i32)'))).toEqual([0, '/lib/x.so: symbol of another type: copy_', null])
     expect(open(lib(''))).toEqual([2, null, 5])
+  })
+
+  it('keeps what a load that failed halfway left behind so that the process goes on elsewhere as it does here', () => {
+    const provider = new WebAssembly.Instance(new WebAssembly.Module(binaryen.parseText('(module (func (export "copy_") (param i32)))').emitBinary() as Uint8Array<ArrayBuffer>))
+    const files: Record<string, Uint8Array> = {
+      // The dl calls are the host's: no record says so, here as in the proof guest
+      '/lib/dep.so': sideFromText('(module (import "env" "dlclose" (func (param i32) (result i32))) (import "env" "copy_" (func $copy (param i32))) (import "GOT.func" "copy_" (global $slot (mut i32))) (func (export "run") (result i32) (call $copy (i32.const 1)) (global.get $slot)))'),
+      // Its import has another type than the program gives it, which shows once `dep.so` is there
+      '/lib/top.so': sideFromText('(module (import "env" "copy_" (func (param i32) (result i32))))', 16, 'dep.so'),
+    }
+    const build = (side: { readonly prepared: Uint8Array }) => new WebAssembly.Module(side.prepared as Uint8Array<ArrayBuffer>)
+    const host = {
+      readFile: (path: string) => files[path] ?? null, cwd: () => '/', libraryPath: () => [], charge: () => undefined, callGuest: <T>(call: () => T) => call(),
+      compile: build, compiled: () => build(parseSideModule(files['/lib/dep.so']!)),
+    }
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const main = () => ({ exports: { memory, __indirect_function_table: new WebAssembly.Table({ initial: 1, element: 'anyfunc' }), aligned_alloc: () => 1024, ...provider.exports } })
+    new TextEncoder().encodeInto('/lib/top.so\0/lib/dep.so\0', new Uint8Array(memory.buffer, 64))
+    const here = new DynamicLinker(host, main())
+    expect([here.imports().dlopen!(64, 2), here.state.error]).toEqual([0, '/lib/top.so: symbol of another type: copy_'])
+    expect(here.state.modules.map(({ path, bindings }) => [path, bindings])).toEqual([['/lib/dep.so', [['env.copy_', -1], ['GOT.func.copy_', 0]]]])
+    const there = new DynamicLinker(host, main(), structuredClone(here.state))
+    there.restore()
+    for (const linker of [here, there]) {
+      expect(linker.imports().dlopen!(76, 2)).toBe(2)
+      expect((linker.instances[0]!.exports as Record<string, () => number>).run!()).toBe(0)
+    }
   })
 
   it('refuses a library beyond the most one process loads', () => {

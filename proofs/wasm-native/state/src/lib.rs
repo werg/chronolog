@@ -1,4 +1,4 @@
-//! The state between two slices of a job (docs/WASM_NATIVE_JOBS.md).
+//! The memory in the state between two slices of a job (docs/WASM_NATIVE_JOBS.md). The state itself is in `proofs/system/core/src/state_format.rs`.
 //!
 //! A memory is named as the runtime names it (`packages/records/src/merkle-pages.ts`): a tree over pages of 4 KiB, 64 children to a node, holes where a page has only zeros. [`follow`] goes from one
 //! memory's name to the next one's by the pages that changed, and believes nobody: whatever it is told of the tree before has to hash to that tree's root.
@@ -378,41 +378,6 @@ pub fn follow(
     };
     let root = follow.node(is, 0, None, pages)?;
     Ok(Pages { bytes, root })
-}
-
-/// What a slice goes on from. Its name is all that a proof shows of it, and who takes the slice gets the parts.
-#[derive(Clone, Copy, Debug)]
-pub struct State<'a> {
-    /// Against guessing: two states with the same parts have different names.
-    pub salt: Digest,
-    /// Name of the memory.
-    pub memory: Digest,
-    /// Frames of the calls under way, innermost first, as the runtime keeps them.
-    pub frames: &'a [u8],
-    /// Globals that can change, in order.
-    pub globals: &'a [u8],
-    /// How many slices lie before it, and what they took.
-    pub slices: u64,
-    pub fuel: u64,
-    /// SHA-256 of what the host keeps for the job.
-    pub host: Digest,
-}
-const STATE: &[u8; 24] = b"chronolog-wasm-state/v1\0";
-impl State<'_> {
-    pub fn name(&self, hash: Hash) -> Digest {
-        let (frames, globals) = (hash(&[self.frames]), hash(&[self.globals]));
-        // Every part has a fixed length
-        hash(&[
-            STATE,
-            &self.salt,
-            &self.memory,
-            &frames,
-            &globals,
-            &self.slices.to_le_bytes(),
-            &self.fuel.to_le_bytes(),
-            &self.host,
-        ])
-    }
 }
 
 #[cfg(test)]

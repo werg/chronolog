@@ -290,6 +290,22 @@ describe('Pushing updates, proof-carrying advisories, and agentic upgrades (issu
     expect(await verifyUpdatePushBundle(tamperedAdv, { channelLogId: ch.genesis.logId }))
       .toMatchObject({ ok: false, code: 'PUSH_PAYLOAD_MISMATCH' })
 
+    // A courier that leaves the hash out of the proof, and brings a payload with code of its own
+    const evil = { ...(decodedRollback.payload as ReleaseChannelEntry), pkgRef: `cas:sha256-${'e'.repeat(64)}` }
+    delete (evil as { code?: string }).code
+    const unhashed = await ch.s1.show('/', ['seq', 'revoked', 'security', 'publishedAtMs', 'version', 'reason'].map(field => ({ path: ['topic', 'releases', 'streams', stream, key, field], taker: null })))
+    expect(await verifyUpdatePushBundle({ ...decodedRollback, payload: evil, shown: unhashed! }, { channelLogId: ch.genesis.logId }))
+      .toMatchObject({ ok: false, code: 'PUSH_PATH_INVALID' })
+
+    // The same payload under another name
+    expect(await verifyUpdatePushBundle({ ...decodedRollback, kind: 'release' }, { channelLogId: ch.genesis.logId }))
+      .toMatchObject({ ok: false, code: 'PUSH_PAYLOAD_MISMATCH' })
+
+    // Two at once: the older one is judged by what the newer one left, also while the inbox still loads
+    const crowded = new UpdateInbox({ channels: [{ channelLogId: ch.genesis.logId }] })
+    expect((await Promise.all([crowded.verifyAndIngest(encodedRollback), crowded.verifyAndIngest(bundleV1!)])).map(r => r.ok || r.code)).toEqual([true, 'PUSH_STALE_SEQ'])
+    expect(crowded.highWaterSeq(ch.genesis.logId, stream, key)).toBe(3)
+
     // Tampered shown root
     const tamperedRoot = {
       ...decodedRollback,
@@ -655,6 +671,14 @@ describe('Pushing updates, proof-carrying advisories, and agentic upgrades (issu
     expect(byKey['std/custom-tpl']).toMatchObject({ classification: 'needs-approval', code: 'TRACK_DETACHED_LOCAL_OVERRIDE', autoApplyPermitted: false })
     expect(byKey['std/yanked-only']).toMatchObject({ classification: 'halted-yanked', urgency: 'immediate', code: 'ACTIVE_VERSION_YANKED', autoApplyPermitted: false })
     expect(matrixPlan.summary).toMatchObject({ total: 4, needsApproval: 2, blocked: 1, haltedYanked: 1 })
+
+    // What came without a proof is never put in unattended
+    const unproven = buildAgenticUpgradePlan({
+      stream, session: app, policy: { allowAutoApply: true }, schemaVersions: { [key]: '2' }, topicMap: { [key]: 'notes' },
+      importedEntries: { [key]: { version: '9.0.0', seq: 99, pkgRef: v2GoodRef, stateSchemaVersion: '2', security: 'critical', publishedAtMs: 100, revoked: false } },
+    })
+    expect(unproven.items[0]).toMatchObject({ classification: 'auto-apply-safe', autoApplyPermitted: false, verification: { verified: false } })
+    expect(await applyAgenticUpgrade(app, unproven, { policy: { allowAutoApply: true } })).toMatchObject({ upgraded: 0, skipped: 1, records: [{ outcome: 'skipped-policy' }] })
   }, 90_000)
 
   it('supports watchUpdates via live releaseSessions + pollFetch + gossip relay, and evaluates haltedYanked & supersedes in chronolog/upgrade-planner', async () => {

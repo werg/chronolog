@@ -339,6 +339,41 @@ describe('chronolog:derive', () => {
     sandbox.dispose()
   })
 
+  it('keeps so many answers in memory, and of all others what it takes to give, count and check them', async () => {
+    const env = await setup()
+    const sandbox = createInProcessSandbox(), s = counting(sandbox)
+    const req = (a: number) => ({ fn: env.fn, inputs: { a }, context: { b: 40 } })
+    const own = new DerivationTable({ cas: env.cas, sandbox: s, allowed: new Set([env.fn]), policy: { mode: 'execute' }, claims: () => [], keptAnswers: 2 })
+    try {
+      for (let a = 0; a < 5; a++) await own.resolve(req(a))
+      expect([0, 1, 2, 3, 4].map(a => own.known(req(a))?.output)).toEqual([undefined, undefined, undefined, { sum: 43 }, { sum: 44 }])
+      expect(own.attestation()).toMatchObject({ executed: 5 })
+      // Asked for again it comes from the store, in the place of the one that was used least lately
+      expect(own.answer(req(3))).toEqual({ output: { sum: 43 } })
+      await own.resolve(req(0))
+      expect(own.answer(req(0))).toEqual({ output: { sum: 40 } })
+      expect([own.known(req(3))?.output, own.known(req(4))]).toEqual([{ sum: 43 }, undefined])
+      expect(own.step(own.known(req(0))!.keys.execKey)).toMatchObject({ basis: 'executed' })
+      expect([s.counts.runs, own.attestation().executed]).toEqual([5, 5])
+
+      // What was taken from claims is still checked, also where only its roots are held
+      const claims = new Map<string, DerivationClaim>()
+      for (let a = 0; a < 5; a++) {
+        await own.resolve(req(a))
+        claims.set(own.known(req(a))!.keys.drvHash, await claim(env, { sum: a === 1 ? 1000 : 40 + a }, { b: 40 }, ALICE))
+      }
+      const ran = s.counts.runs
+      const trusting = new DerivationTable({ cas: env.cas, sandbox: s, allowed: new Set([env.fn]), policy: { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims: drv => [claims.get(drv)!], keptAnswers: 2 })
+      for (let a = 0; a < 5; a++) await trusting.resolve(req(a))
+      expect([s.counts.runs, trusting.attestation().claimed, trusting.hasClaimed]).toEqual([ran, 5, true])
+      const { verified, overturned } = await trusting.verifyClaimed()
+      expect([verified, overturned.length, trusting.hasClaimed]).toEqual([4, 1, false])
+      await trusting.resolve(req(1))
+      expect(trusting.answer(req(1))).toEqual({ output: { sum: 41 } })
+      expect(s.counts.runs).toBe(ran + 5)
+    } finally { sandbox.dispose() }
+  })
+
   it('refuses a descriptor the binding was not granted, as an error the guest sees', async () => {
     const env = await setup()
     const sandbox = createInProcessSandbox()

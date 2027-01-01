@@ -8,14 +8,13 @@ use chronolog_wasm_native::{
     listed::Beside,
     machine::LEAST,
     modules::Rooted,
-    opened,
     sizes::Sizes,
     stated::{Shards, TOO_LARGE},
 };
 
 use crate::Listed;
 
-/// What a proof begins with. The profile in `packages/materializer/src/wasi-process-verifier.ts` has the same name.
+/// What a proof begins with. The profile in `packages/materializer/src/wasi-process-proof.ts` has the same name.
 pub const FORMAT: &[u8] = b"wasm-native/v1\0";
 /// More than any proof of one shard has. A checker holds all of it in memory.
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -23,22 +22,13 @@ const NONE: u8 = u8::MAX;
 
 /// Which module of ours a proof is made with: the one that only names a run, or the system, which answers whatever a program calls (`stated::process`). A proof says so itself. That decides nothing about
 /// what it shows: either way the run is one of the program that the checker was given, and has the name that it was given.
-/// The checker takes the second kind only by the roots of all modules that the run knows, and the third by the hashes of their files.
+/// The checker takes the second kind only by the roots of all modules that the run knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum With {
     Names = 0,
     System = 1,
-    /// Beside the system, and naming what it used of its programs' files (`opened`). 2, 4 and 5 are those of folded proofs.
-    Files = 3,
-    /// One slice of a job (docs/WASM_NATIVE_JOBS.md). The numbers in between are other forms of proofs.
+    /// One slice of a job (docs/WASM_NATIVE_JOBS.md). The numbers in between are other forms of proofs, or were (3).
     Slice = 6,
-}
-
-/// A proof that names what it used: that comes last.
-pub fn write_opened(proof: &opened::Proof) -> Vec<u8> {
-    let mut out = write(With::Files, &proof.shards);
-    out.extend(&proof.used);
-    out
 }
 
 /// The bytes of a proof that is handed out: one of more than [`MAX_BYTES`] is refused here, since no device takes it. It has several shards, or its run knows many modules, each of which adds what opens its tables.
@@ -69,7 +59,7 @@ pub fn write(with: With, shards: &Shards) -> Vec<u8> {
     out
 }
 
-/// Stand where another proof says [`With`] what it is. 3 is [`With::Files`].
+/// Stand where another proof says [`With`] what it is.
 const FOLDED_RUN: u8 = 2;
 const FOLDED_TRANSLATION: u8 = 4;
 const BATCH: u8 = 5;
@@ -129,28 +119,18 @@ pub fn read(bytes: &[u8]) -> Option<Read> {
     if let [SLICE_CHAIN, proof @ ..] = rest {
         return Some(Read::SliceChain(proof.to_vec()));
     }
-    let (with, shards, after) = parts(rest)?;
-    (with != With::Files && after.is_empty()).then_some(Read::Shards(with, shards))
+    let (with, shards) = parts(rest)?;
+    Some(Read::Shards(with, shards))
 }
 
-/// The same for [`write_opened`]: the shards, and what the run used.
-pub fn read_opened(bytes: &[u8]) -> Option<(Shards, &[u8])> {
-    if bytes.len() > MAX_BYTES {
-        return None;
-    }
-    let (with, shards, used) = parts(bytes.strip_prefix(FORMAT)?)?;
-    (with == With::Files).then_some((shards, used))
-}
-
-/// The shards after the form's name, and what follows them.
-fn parts(mut rest: &[u8]) -> Option<(With, Shards, &[u8])> {
+/// The shards after the form's name, if nothing follows them.
+fn parts(mut rest: &[u8]) -> Option<(With, Shards)> {
     let [with, kind, n] = *take(&mut rest, 3)? else {
         return None;
     };
     let with = match with {
         0 => With::Names,
         1 => With::System,
-        3 => With::Files,
         6 => With::Slice,
         _ => return None,
     };
@@ -173,7 +153,7 @@ fn parts(mut rest: &[u8]) -> Option<(With, Shards, &[u8])> {
         let len = number(&mut rest)?;
         proofs.push(take(&mut rest, len)?.to_vec());
     }
-    Some((with, Shards { sizes, proofs }, rest))
+    rest.is_empty().then_some((with, Shards { sizes, proofs }))
 }
 
 /// The bytes of a list, as [`read_list`] reads them.
@@ -188,7 +168,6 @@ pub fn write_list(of: &[Entry]) -> Vec<u8> {
 /// A list for a batch: for each entry [`RUN`] and 64 bytes, the run's name and what its program is known by, or [`TRANSLATION`] and 32, what the program is known by, or [`PROCESS`] and 64, the run's name and what the
 /// list of modules is known by that the caller trusts. None if there is anything else.
 pub fn read_list(mut rest: &[u8]) -> Option<Vec<Entry>> {
-    // Only the chunks of files may be larger
     if rest.len() > MAX_BYTES {
         return None;
     }

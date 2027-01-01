@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use chronolog_run_statement::{self as run, Field, SliceEnd};
 
-use crate::host::{Process, Shared, Stop};
+use crate::host::{Shared, Stop};
 use crate::state_format::ended_state;
 use crate::statement::{sha256, Header, Invocation, ModuleIdentity, Outcome, RunResult, Stated};
 
@@ -39,8 +39,10 @@ pub struct Asked {
     /// It ends at the first stop at which it has used so much fuel.
     pub quantum: u64,
     pub at: At,
-    /// Input that came since the slice before.
+    /// Input that came since the slice before. The first slice has here what the job begins with.
     pub arrived: Vec<u8>,
+    /// SHA-256 of the input that the job began with. The first slice makes it from `arrived`. A later one is told, and no chain joins it to slices that say another.
+    pub began: [u8; 32],
 }
 impl Asked {
     /// The field `input`.
@@ -50,16 +52,16 @@ impl Asked {
     }
 }
 
-const JOB_DOMAIN: &[u8] = b"chronolog-wasm-job/v1\0";
+const JOB_DOMAIN: &[u8] = b"chronolog-wasm-job/v2\0";
 const GAVE_DOMAIN: &[u8] = b"chronolog-wasm-gave/v1\0";
 /// The bytes that a proof of a slice shows: the slice's run name, the state before, the state after, the job, and what the slice was given and gave. 32 bytes each.
 pub const SHOWS: usize = 160;
 
-/// What all slices of a job have in common, by the leaves of any of them: program, rules, arguments, environment, grants, limits and place. A chain of slices is of one job only.
-pub fn job_digest(leaves: &[[u8; 32]; 16]) -> [u8; 32] {
+/// What all slices of a job have in common: by the leaves of any of them program, rules, arguments, environment, grants, limits and place, and the input that it began with ([`Asked::began`]). A chain of slices is of one job only.
+pub fn job_digest(leaves: &[[u8; 32]; 16], began: &[u8; 32]) -> [u8; 32] {
     use Field::*;
     let [program, rules, args, environment, grants, limits, place] = [Program, Rules, Args, Environment, Grants, Limits, Place].map(|f| &leaves[f as usize][..]);
-    sha256(&[JOB_DOMAIN, program, rules, args, environment, grants, limits, place])
+    sha256(&[JOB_DOMAIN, program, rules, args, environment, grants, limits, place, began])
 }
 
 /// What one slice was given and gave, without the states that it went between: its quantum, its time and id and what arrived, how it ended, both outputs, its effects and reads, its fuel and the proofs that it took.
@@ -72,7 +74,7 @@ pub fn gave_digest(quantum: u64, at: &At, arrived: &[u8], leaves: &[[u8; 32]; 16
 
 /// What a proof of this slice shows. The system says these bytes, and whoever checks makes them from what they were told.
 pub fn shows(stated: &Stated, asked: &Asked, state: Option<&[u8; 32]>) -> [u8; SHOWS] {
-    let job = job_digest(&stated.leaves);
+    let job = job_digest(&stated.leaves, &asked.began);
     let to = state.copied().unwrap_or_else(|| ended_state(&job));
     let gave = gave_digest(asked.quantum, &asked.at, &asked.arrived, &stated.leaves);
     let mut out = [0; SHOWS];
@@ -101,14 +103,6 @@ impl Shared {
         Ok(())
     }
 }
-impl Process {
-    /// SHA-256 of what the host keeps for such a job: the input that wasn't read yet, and how long the outputs are.
-    pub fn kept(&self, sh: &Shared) -> [u8; 32] {
-        let [out, err] = sh.written(self.sink);
-        sha256(&[&sha256(&[self.unread(sh)]), &out.to_le_bytes(), &err.to_le_bytes()])
-    }
-}
-
 /// How a slice ends: like a run, or in a state.
 pub enum How {
     Ended(Result<i32, Stop>),

@@ -4,6 +4,7 @@
  */
 import { compileWasmSync, instantiateShipped, unpack } from '@chronolog/canonical'
 import { FILE_VIEW_WASM } from './file-view-wasm.js'
+import { shippedExports } from './shipped-exports.js'
 
 interface Exports {
   readonly memory: WebAssembly.Memory
@@ -37,7 +38,7 @@ const ROOM = 16_384
 
 /** The views of one job. */
 export class FileViews {
-  readonly #calls = instantiateShipped(compiled ??= compileWasmSync(unpack(FILE_VIEW_WASM), 'file-view'), 'file-view').exports as unknown as Exports
+  readonly #calls = shippedExports<Exports>('file-view', instantiateShipped(compiled ??= compileWasmSync(unpack(FILE_VIEW_WASM), 'file-view'), 'file-view'))
   #room = 0
   #input = new Uint8Array(0)
 

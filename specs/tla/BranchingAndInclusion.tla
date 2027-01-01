@@ -1,7 +1,7 @@
 ---- MODULE BranchingAndInclusion ----
 \* Bounded model of a page-log copy and the parent facts that reach it later (docs/FORKS.md,
 \* `ForkOriginMetadata` and `ForkBase` in packages/peer-session/src/log-session-types.ts, the
-\* fork-family imports of packages/peer-session/src/log-session-foreign.ts `importFamilyFacts`,
+\* fork-family imports of packages/peer-session/src/log-session-family.ts `importFamilyFacts`,
 \* `DomainFoldState.imported` in packages/kernel/src/domain-fold.ts, and
 \* packages/peer-session/src/family-imports.test.ts and
 \* packages/verify/src/fork-family-imports.property.test.ts).

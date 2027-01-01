@@ -299,9 +299,10 @@ export function buildAgenticUpgradePlan(input: BuildAgenticUpgradePlanInput): Ag
     if (!key.startsWith('advisory/')) continue
     const adv = raw as ReleaseAdvisory
     if (adv.revoked) continue
+    // What took another's place still has it when its own time is over
+    if (typeof adv.supersedes === 'string' && adv.supersedes.length > 0) supersededIds.add(adv.supersedes)
     if (typeof adv.expiresAtMs === 'number' && nowMs > adv.expiresAtMs) continue
     rawAdvisories.push(adv)
-    if (typeof adv.supersedes === 'string' && adv.supersedes.length > 0) supersededIds.add(adv.supersedes)
   }
   const advisories = rawAdvisories
     .filter(a => !supersededIds.has(a.id))
@@ -526,17 +527,17 @@ export function buildAgenticUpgradePlan(input: BuildAgenticUpgradePlanInput): Ag
         code = 'RELEASE_SOAKING'
         reason = `Release ${entry.version} is soaking until ${new Date(entry.publishedAtMs + policy.delayMs).toISOString()}`
       } else {
+        const proof = vPush !== null ? 'Verified' : 'Unverified'
         classification = 'auto-apply-safe'
         urgency = runningYankedVersion || isYankRollback || entry.security === 'critical' ? 'immediate' : 'normal'
         code = isYankRollback ? 'CRITICAL_YANK_ROLLBACK_READY' : requiresMigration ? 'SAFE_MIGRATION_UPGRADE' : 'SAFE_COMPATIBLE_UPGRADE'
         reason = isYankRollback
-          ? `Active version ${entry.yankedVersion} was yanked; verified rollback to ${entry.version} is ready`
+          ? `Active version ${entry.yankedVersion} was yanked; ${proof} rollback to ${entry.version} is ready`
           : requiresMigration
-            ? `Verified upgrade to ${entry.version} with automatic schema migration`
-            : `Verified compatible upgrade to ${entry.version}`
-        autoApplyPermitted = isYankRollback
-          ? Boolean(policy.allowAutoApply && policy.allowCriticalRollback)
-          : Boolean(policy.allowAutoApply)
+            ? `${proof} upgrade to ${entry.version} with automatic schema migration`
+            : `${proof} compatible upgrade to ${entry.version}`
+        // What came without a proof (`importedEntries`) is anybody's word
+        autoApplyPermitted = vPush !== null && policy.allowAutoApply && (!isYankRollback || policy.allowCriticalRollback)
       }
     }
 
@@ -1118,340 +1119,139 @@ export async function applyAgenticUpgrade(
   }
 
   const records: UpgradeAuditRecord[] = []
-  let upgraded = 0
-  let rolledBack = 0
-  let refused = 0
-  let skipped = 0
-
   for (const item of items) {
-    const startedAtMs = Date.now()
-    const auditId = makeAuditId(item, startedAtMs)
+    const record = await applyItem(session, item, policy, options)
+    records.push(record)
+    await recordAudit(record, options)
+  }
+  const count = (...outcomes: readonly UpgradeAuditOutcome[]): number => records.filter(r => outcomes.includes(r.outcome)).length
+  return { records, upgraded: count('upgraded'), rolledBack: count('rolled-back'), refused: count('refused-dry-run', 'failed'), skipped: count('blocked', 'skipped-policy') }
+}
 
-    if (item.classification === 'blocked' || item.classification === 'halted-yanked') {
-      const rec: UpgradeAuditRecord = {
-        id: auditId,
-        startedAtMs,
-        finishedAtMs: Date.now(),
-        key: item.key,
-        topic: item.topic,
-        classification: item.classification,
-        fromVersion: item.currentVersion,
-        toVersion: item.targetVersion,
-        fromProgramHash: item.currentProgramHash,
-        toProgramHash: null,
-        fromSeq: item.currentSeq,
-        toSeq: item.targetSeq,
-        dryRun: null,
-        outcome: 'blocked',
-        reason: item.reason,
-        verification: item.verification,
-      }
-      records.push(rec)
-      skipped++
-      await recordAudit(rec, options)
-      continue
-    }
+async function applyItem(session: LogApplicationSession, item: AgenticUpgradeItem, policy: Required<AgenticUpgradePolicy>, options: ApplyAgenticUpgradeOptions): Promise<UpgradeAuditRecord> {
+  const startedAtMs = Date.now()
+  let fromProgramHash = item.currentProgramHash, toProgramHash: string | null = null
+  let dryRun: DryRunVerificationResult | null = null
+  const ended = (outcome: UpgradeAuditOutcome, reason: string, rollback?: UpgradeAuditRecord['rollback']): UpgradeAuditRecord => ({
+    id: makeAuditId(item, startedAtMs),
+    startedAtMs,
+    finishedAtMs: Date.now(),
+    key: item.key,
+    topic: item.topic,
+    classification: item.classification,
+    fromVersion: item.currentVersion,
+    toVersion: item.targetVersion,
+    fromProgramHash,
+    toProgramHash,
+    fromSeq: item.currentSeq,
+    toSeq: item.targetSeq,
+    dryRun,
+    outcome,
+    reason,
+    ...(rollback === undefined ? {} : { rollback }),
+    verification: item.verification,
+  })
 
-    const permittedByPolicy = item.classification === 'auto-apply-safe'
-      && (item.autoApplyPermitted || (item.isYankRollback ? (policy.allowAutoApply && policy.allowCriticalRollback) : policy.allowAutoApply))
-    const permitted = permittedByPolicy || options.approve === true
+  if (item.classification === 'blocked' || item.classification === 'halted-yanked') return ended('blocked', item.reason)
 
-    if (!permitted) {
-      const rec: UpgradeAuditRecord = {
-        id: auditId,
-        startedAtMs,
-        finishedAtMs: Date.now(),
-        key: item.key,
-        topic: item.topic,
-        classification: item.classification,
-        fromVersion: item.currentVersion,
-        toVersion: item.targetVersion,
-        fromProgramHash: item.currentProgramHash,
-        toProgramHash: null,
-        fromSeq: item.currentSeq,
-        toSeq: item.targetSeq,
-        dryRun: null,
-        outcome: 'skipped-policy',
-        reason: item.classification === 'needs-approval'
-          ? `Requires explicit approval (${item.code})`
-          : 'Unattended auto-apply is disabled by policy',
-        verification: item.verification,
-      }
-      records.push(rec)
-      skipped++
-      await recordAudit(rec, options)
-      continue
-    }
-
-    const entry = item.entry
-    if (entry === null || item.topic === null || entry.pkgRef === undefined) {
-      const rec: UpgradeAuditRecord = {
-        id: auditId,
-        startedAtMs,
-        finishedAtMs: Date.now(),
-        key: item.key,
-        topic: item.topic,
-        classification: item.classification,
-        fromVersion: item.currentVersion,
-        toVersion: item.targetVersion,
-        fromProgramHash: item.currentProgramHash,
-        toProgramHash: null,
-        fromSeq: item.currentSeq,
-        toSeq: item.targetSeq,
-        dryRun: null,
-        outcome: 'failed',
-        reason: 'upgrade item has no bindable topic or pkgRef',
-        verification: item.verification,
-      }
-      records.push(rec)
-      refused++
-      await recordAudit(rec, options)
-      continue
-    }
-
-    // Step 1: Isolated snapshot dry-run verification
-    let dryRun: DryRunVerificationResult | null = null
-    if (policy.requireDryRun) {
-      dryRun = await dryRunAgenticUpgrade(session, item, options)
-      if (!dryRun.ok) {
-        const rec: UpgradeAuditRecord = {
-          id: auditId,
-          startedAtMs,
-          finishedAtMs: Date.now(),
-          key: item.key,
-          topic: item.topic,
-          classification: item.classification,
-          fromVersion: item.currentVersion,
-          toVersion: item.targetVersion,
-          fromProgramHash: item.currentProgramHash,
-          toProgramHash: null,
-          fromSeq: item.currentSeq,
-          toSeq: item.targetSeq,
-          dryRun,
-          outcome: 'refused-dry-run',
-          reason: `Dry-run failed at stage '${dryRun.stage}': ${dryRun.reason}`,
-          verification: item.verification,
-        }
-        records.push(rec)
-        refused++
-        await recordAudit(rec, options)
-        continue
-      }
-    }
-
-    // Step 2: Hydrate CAS content into live session
-    const neededHashes = contentResourceHashes([entry.pkgRef, entry.imports, entry.migrationProgram])
-    const hydrated = await hydrateLiveCas(session, neededHashes, {
-      ...(item.verifiedPush?.casNodes !== undefined ? { bundleNodes: item.verifiedPush.casNodes } : {}),
-      ...(options.casNodes !== undefined ? { extraNodes: options.casNodes } : {}),
-      ...(options.releaseSession !== undefined ? { releaseSession: options.releaseSession } : {}),
-    })
-    if (!hydrated.ok) {
-      const rec: UpgradeAuditRecord = {
-        id: auditId,
-        startedAtMs,
-        finishedAtMs: Date.now(),
-        key: item.key,
-        topic: item.topic,
-        classification: item.classification,
-        fromVersion: item.currentVersion,
-        toVersion: item.targetVersion,
-        fromProgramHash: item.currentProgramHash,
-        toProgramHash: null,
-        fromSeq: item.currentSeq,
-        toSeq: item.targetSeq,
-        dryRun,
-        outcome: 'failed',
-        reason: hydrated.reason,
-        verification: item.verification,
-      }
-      records.push(rec)
-      refused++
-      await recordAudit(rec, options)
-      continue
-    }
-
-    // Step 3: Snapshot pre-upgrade binding for atomic rollback
-    const prevBinding = session.session.authority?.latest().registers.bindingOf(item.topic) ?? null
-    const prevProgramHash = prevBinding?.programHash ?? null
-
-    // Step 4: Execute upgrade (preferring follows+shown rebind when available so non-admins & on-log migrations work seamlessly!)
-    let applyError: string | null = null
-    let toProgramHash: string | null = null
-    try {
-      const followedPayload = !options.forceAdminRebind && prevBinding !== null && item.verifiedPush !== null
-        ? buildFollowedRebindFromPush(prevBinding, entry, item.verifiedPush)
-        : null
-
-      if (followedPayload !== null) {
-        const res = await session.session.submitAuthority([followedPayload.says], { shown: followedPayload.shown })
-        if (!res.ok) {
-          applyError = `release-line rebind rejected: ${res.code ?? 'unknown'}`
-        } else {
-          await session.sync()
-          const after = session.session.authority?.latest().registers.bindingOf(item.topic)
-          toProgramHash = after?.programHash ?? null
-          const foldRefused = session.followedReleases().find(r => r.topics.includes(item.topic!))?.refused ?? null
-          if (foldRefused !== null) {
-            applyError = `fold-time state conversion refused: ${foldRefused}`
-          }
-        }
-      } else {
-        const nextFollows = prevBinding?.follows !== undefined
-          ? {
-              source: prevBinding.follows.source,
-              path: prevBinding.follows.path,
-              seq: entry.seq,
-              stateSchemaVersion: entry.stateSchemaVersion ?? prevBinding.follows.stateSchemaVersion,
-            }
-          : undefined
-        const res = await session.rebindTopic({
-          topic: prevBinding?.topics ?? item.topic,
-          module: entry.pkgRef,
-          exportName: entry.exportName ?? prevBinding?.exportName ?? 'default',
-          imports: { ...(prevBinding?.imports ?? {}), ...(entry.imports ?? {}) },
-          builtins: { ...(prevBinding?.builtins ?? {}), ...(entry.builtins ?? {}) },
-          ...(prevBinding?.config !== undefined ? { config: prevBinding.config } : {}),
-          ...(nextFollows !== undefined ? { follows: nextFollows } : {}),
-        })
-        await session.sync()
-        toProgramHash = res.programHash
-      }
-    } catch (err) {
-      applyError = err instanceof Error ? err.message : String(err)
-    }
-
-    // Step 5: Post-upgrade verification hook
-    let postFailReason: string | null = applyError
-    if (postFailReason === null && options.verifyPostUpgrade !== undefined) {
-      try {
-        const check = await options.verifyPostUpgrade(session, item)
-        if (check !== undefined && check !== null && typeof check === 'object' && check.ok === false) {
-          postFailReason = check.reason ?? 'post-upgrade verification returned ok: false'
-        }
-      } catch (err) {
-        postFailReason = `post-upgrade verification threw: ${err instanceof Error ? err.message : String(err)}`
-      }
-    }
-
-    // Step 6: Automatic rollback if post-upgrade check failed and we had a previous binding
-    if (postFailReason !== null) {
-      if (policy.autoRollback && prevBinding !== null && toProgramHash !== null && toProgramHash !== prevProgramHash) {
-        try {
-          const restoredFollows = prevBinding.follows !== undefined
-            ? {
-                source: prevBinding.follows.source,
-                path: prevBinding.follows.path,
-                seq: prevBinding.follows.seq,
-                stateSchemaVersion: prevBinding.follows.stateSchemaVersion,
-              }
-            : undefined
-          const rb = await session.rebindTopic({
-            topic: prevBinding.topics,
-            module: prevBinding.module,
-            exportName: prevBinding.exportName,
-            imports: prevBinding.imports,
-            builtins: prevBinding.builtins,
-            ...(prevBinding.config !== undefined ? { config: prevBinding.config } : {}),
-            ...(restoredFollows !== undefined ? { follows: restoredFollows } : {}),
-          })
-          await session.sync()
-          const rec: UpgradeAuditRecord = {
-            id: auditId,
-            startedAtMs,
-            finishedAtMs: Date.now(),
-            key: item.key,
-            topic: item.topic,
-            classification: item.classification,
-            fromVersion: item.currentVersion,
-            toVersion: item.targetVersion,
-            fromProgramHash: prevProgramHash,
-            toProgramHash,
-            fromSeq: item.currentSeq,
-            toSeq: item.targetSeq,
-            dryRun,
-            outcome: 'rolled-back',
-            reason: postFailReason,
-            rollback: { attempted: true, ok: true, restoredProgramHash: rb.programHash },
-            verification: item.verification,
-          }
-          records.push(rec)
-          rolledBack++
-          await recordAudit(rec, options)
-          continue
-        } catch (rbErr) {
-          const rec: UpgradeAuditRecord = {
-            id: auditId,
-            startedAtMs,
-            finishedAtMs: Date.now(),
-            key: item.key,
-            topic: item.topic,
-            classification: item.classification,
-            fromVersion: item.currentVersion,
-            toVersion: item.targetVersion,
-            fromProgramHash: prevProgramHash,
-            toProgramHash,
-            fromSeq: item.currentSeq,
-            toSeq: item.targetSeq,
-            dryRun,
-            outcome: 'failed',
-            reason: postFailReason,
-            rollback: { attempted: true, ok: false, reason: rbErr instanceof Error ? rbErr.message : String(rbErr) },
-            verification: item.verification,
-          }
-          records.push(rec)
-          refused++
-          await recordAudit(rec, options)
-          continue
-        }
-      }
-
-      const rec: UpgradeAuditRecord = {
-        id: auditId,
-        startedAtMs,
-        finishedAtMs: Date.now(),
-        key: item.key,
-        topic: item.topic,
-        classification: item.classification,
-        fromVersion: item.currentVersion,
-        toVersion: item.targetVersion,
-        fromProgramHash: prevProgramHash,
-        toProgramHash,
-        fromSeq: item.currentSeq,
-        toSeq: item.targetSeq,
-        dryRun,
-        outcome: 'failed',
-        reason: postFailReason,
-        verification: item.verification,
-      }
-      records.push(rec)
-      refused++
-      await recordAudit(rec, options)
-      continue
-    }
-
-    const rec: UpgradeAuditRecord = {
-      id: auditId,
-      startedAtMs,
-      finishedAtMs: Date.now(),
-      key: item.key,
-      topic: item.topic,
-      classification: item.classification,
-      fromVersion: item.currentVersion,
-      toVersion: item.targetVersion,
-      fromProgramHash: prevProgramHash,
-      toProgramHash,
-      fromSeq: item.currentSeq,
-      toSeq: item.targetSeq,
-      dryRun,
-      outcome: 'upgraded',
-      reason: item.isYankRollback ? `Emergency rollback to ${entry.version} verified and applied` : `Upgraded to ${entry.version}`,
-      verification: item.verification,
-    }
-    records.push(rec)
-    upgraded++
-    await recordAudit(rec, options)
+  // Nobody signed for what came without a proof, so it takes somebody who says yes
+  const byItself = item.classification === 'auto-apply-safe' && item.verifiedPush !== null && options.policy?.allowAutoApply !== false
+    && (item.autoApplyPermitted || (policy.allowAutoApply && (!item.isYankRollback || policy.allowCriticalRollback)))
+  if (!byItself && options.approve !== true) {
+    return ended('skipped-policy', item.classification === 'needs-approval'
+      ? `Requires explicit approval (${item.code})`
+      : item.verifiedPush === null
+        ? 'Unattended auto-apply needs a verified push of this release'
+        : 'Unattended auto-apply is disabled by policy')
   }
 
-  return { records, upgraded, rolledBack, refused, skipped }
+  const { entry, topic } = item
+  if (entry === null || topic === null || entry.pkgRef === undefined) return ended('failed', 'upgrade item has no bindable topic or pkgRef')
+
+  // The log's own release line converts the state as it takes the release; an administrator's rebind keeps the state as it is
+  const prevBinding = session.session.authority?.latest().registers.bindingOf(topic) ?? null
+  fromProgramHash = prevBinding?.programHash ?? null
+  const followed = !options.forceAdminRebind && prevBinding !== null && item.verifiedPush !== null
+    ? buildFollowedRebindFromPush(prevBinding, entry, item.verifiedPush)
+    : null
+  if (item.requiresMigration && followed === null) return ended('failed', `${topic} does not follow this release line with a verified push, and nothing else converts its state`)
+
+  // Step 1: Isolated snapshot dry-run verification
+  if (policy.requireDryRun) {
+    dryRun = await dryRunAgenticUpgrade(session, item, options)
+    if (!dryRun.ok) return ended('refused-dry-run', `Dry-run failed at stage '${dryRun.stage}': ${dryRun.reason}`)
+  }
+
+  // Step 2: Hydrate CAS content into live session
+  const hydrated = await hydrateLiveCas(session, contentResourceHashes([entry.pkgRef, entry.imports, entry.migrationProgram]), {
+    ...(item.verifiedPush?.casNodes !== undefined ? { bundleNodes: item.verifiedPush.casNodes } : {}),
+    ...(options.casNodes !== undefined ? { extraNodes: options.casNodes } : {}),
+    ...(options.releaseSession !== undefined ? { releaseSession: options.releaseSession } : {}),
+  })
+  if (!hydrated.ok) return ended('failed', hydrated.reason)
+
+  // Step 3: Execute the upgrade
+  let failed: string | null = null
+  try {
+    if (followed !== null) {
+      const res = await session.session.submitAuthority([followed.says], { shown: followed.shown })
+      if (!res.ok) failed = `release-line rebind rejected: ${res.code ?? 'unknown'}`
+      else {
+        await session.sync()
+        toProgramHash = session.session.authority?.latest().registers.bindingOf(topic)?.programHash ?? null
+        const refused = session.followedReleases().find(r => r.topics.includes(topic))?.refused ?? null
+        if (refused !== null) failed = `fold-time state conversion refused: ${refused}`
+      }
+    } else {
+      const line = prevBinding?.follows
+      const res = await session.rebindTopic({
+        topic: prevBinding?.topics ?? topic,
+        module: entry.pkgRef,
+        exportName: entry.exportName ?? prevBinding?.exportName ?? 'default',
+        imports: { ...(prevBinding?.imports ?? {}), ...(entry.imports ?? {}) },
+        builtins: { ...(prevBinding?.builtins ?? {}), ...(entry.builtins ?? {}) },
+        ...(prevBinding?.config !== undefined ? { config: prevBinding.config } : {}),
+        ...(line !== undefined ? { follows: { source: line.source, path: line.path, seq: entry.seq, stateSchemaVersion: entry.stateSchemaVersion ?? line.stateSchemaVersion } } : {}),
+      })
+      await session.sync()
+      toProgramHash = res.programHash
+    }
+  } catch (err) {
+    failed = messageOf(err)
+  }
+  const applied = failed === null
+
+  // Step 4: Post-upgrade verification hook
+  if (applied && options.verifyPostUpgrade !== undefined) {
+    try {
+      const check = await options.verifyPostUpgrade(session, item)
+      if (check?.ok === false) failed = check.reason ?? 'post-upgrade verification returned ok: false'
+    } catch (err) {
+      failed = `post-upgrade verification threw: ${messageOf(err)}`
+    }
+  }
+  if (failed === null) return ended('upgraded', item.isYankRollback ? `Emergency rollback to ${entry.version} verified and applied` : `Upgraded to ${entry.version}`)
+
+  // Step 5: Automatic rollback to the binding before
+  if (!policy.autoRollback || prevBinding === null || toProgramHash === null || toProgramHash === fromProgramHash) return ended('failed', failed)
+  // A rebind leaves the state as it is, and the program before can't read one that was converted for the new one
+  if (applied && item.requiresMigration) return ended('failed', failed, { attempted: false, ok: false, reason: 'the state was converted for the new release, so going back takes a release that converts it again' })
+  try {
+    const line = prevBinding.follows
+    const restored = await session.rebindTopic({
+      topic: prevBinding.topics,
+      module: prevBinding.module,
+      exportName: prevBinding.exportName,
+      imports: prevBinding.imports,
+      builtins: prevBinding.builtins,
+      ...(prevBinding.config !== undefined ? { config: prevBinding.config } : {}),
+      ...(line !== undefined ? { follows: { source: line.source, path: line.path, seq: line.seq, stateSchemaVersion: line.stateSchemaVersion } } : {}),
+    })
+    await session.sync()
+    return ended('rolled-back', failed, { attempted: true, ok: true, restoredProgramHash: restored.programHash })
+  } catch (err) {
+    return ended('failed', failed, { attempted: true, ok: false, reason: messageOf(err) })
+  }
 }
+
+const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error)
