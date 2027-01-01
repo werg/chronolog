@@ -6,7 +6,7 @@ import { admitAs } from './index.js'
 import { putHashChecker } from './law-checker.fixture.js'
 import { runLawProofCheck } from './law-proof-runner.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
-import { committeePolicy, createLog, createLogIdentity, lawId, LogApplicationSession, LogService, signLawClaim, signLawRefutation } from './log-service.js'
+import { committeePolicy, createLog, createLogIdentity, lawId, LogApplicationSession, LogService, LogSession, signLawClaim, signLawRefutation } from './log-service.js'
 
 const digest = (label: string): string => bytesToHex(sha256Sync(utf8(label)))
 const law = lawId({ checker: digest('checker'), asks: ['keeps(', ')'], shell: null, of: 'answer' })
@@ -161,4 +161,22 @@ it('treats disallowed Wasm codegen during relay proof check as sealed without po
   } finally {
     spy.mockRestore()
   }
+}, 60_000)
+
+it('an authority-only LogSession without modules (e.g. a host keyring) folds law_show entries as sealed instead of stalling on LAW_PROOF_PENDING', async () => {
+  const owner = createLogIdentity(), keyring = createLogIdentity(), service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const genesis = await createLog(service, { creator: owner, finality: committeePolicy([owner.publicKeyHex], 1, { quietMs: 0, intervalMs: 0 }), initialAuthority: admitAs(keyring.id, 'reader') })
+  const app = await LogApplicationSession.open({ genesis, host: service, identity: owner, store: new MemoryBytesStore(), checkpoints: { trust: 'none', publishEvery: 0 } })
+  onTestFinished(() => app.close())
+  const { hash: checker, content } = await putHashChecker(app.cas), module = await app.cas.put(utf8(COUNTS), [], 'public')
+  const lawSpec = { checker, asks: ['keeps(', ')'], shell: null, of: 'answer' } as const, { program, bound } = app.session.programToBind({ module: casRef(module) })
+  const [proof, what] = (await Promise.all([utf8(program), bound].map(b => putBlobDag(app.cas, b, 'public')))).map(b => b.hash) as [string, string]
+  await app.session.publishContent([...content, module, proof, what])
+  const says = { relation: 'law_show', by: 'proof', program, law: lawId(lawSpec), lawSpec, from: proof, bound: what } as const
+  expect(await app.session.submitAuthority([says])).toMatchObject({ ok: true })
+  const bare = new LogSession({ logId: genesis.logId, identity: keyring, host: service, genesis })
+  onTestFinished(() => bare.close())
+  await bare.bootFromHost()
+  expect(bare.authority).not.toBeNull()
+  expect(bare.isLawShown(program, says.law)).toBe(true)
 }, 60_000)

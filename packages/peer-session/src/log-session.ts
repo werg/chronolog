@@ -8607,7 +8607,9 @@ export class LogSession {
     if (this.#shownCheck.lawProof === undefined) {
       this.#shownCheck = {
         ...this.#shownCheck,
-        lawProof: input => this.#lawProofCache.get(lawProofKey(input)) ?? 'pending',
+        // A session opened without `modules` (e.g. a host keyring) has no CAS and runs no topic programs;
+        // treat proof checks as sealed there so authority folds don't stall on LAW_PROOF_PENDING.
+        lawProof: input => this.#lawProofCache.get(lawProofKey(input)) ?? (this.#modulePrograms === null ? 'sealed' : 'pending'),
       }
     }
   }
