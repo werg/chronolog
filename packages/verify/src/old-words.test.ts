@@ -19,6 +19,7 @@ const ON_PURPOSE: Readonly<Record<string, readonly string[]>> = {
   'packages/materializer/src/prop-verify.test.ts': ['administrator'],
   'packages/materializer/src/quickjs-sandbox.test.ts': ['administrator', 'scope:x', 'agent'],
   'packages/materializer/src/std/guests.test.ts': ['administrator', 'publishers'],
+  'packages/materializer/src/std/needs.test.ts': ['administrator'],
   'packages/peer-session/src/can-at-a-place.test.ts': ['administrator'],
   'packages/peer-session/src/command-needs.test.ts': ['administrator', 'do:x'],
   'packages/peer-session/src/log-authority-view.test.ts': ['administrator'],
