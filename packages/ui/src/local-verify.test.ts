@@ -23,6 +23,9 @@ it('sends and says nothing that the app without shortcuts doesn\u2019t say too',
     // A shortcut that is wrong, wherever it is
     const wrong: AppModule = { ...lean, out: (form, x) => { const is = lean.out(form, x); return form === 'sentence' ? { ...is as object, title: 'Keep it' } : is } }
     expect([new CommandGuard(wrong).means(of, remove)?.title, new CommandGuard(wrong, twin).means(of, remove)]).toEqual(['Keep it', null])
+    // The same for why something can't be sent
+    const hers = { ...of, me: 'bea' }, lies: AppModule = { ...lean, out: (form, x) => (form === 'text' ? 'Pay first' : lean.out(form, x)) }
+    expect([new CommandGuard(lean, twin), new CommandGuard(lies), new CommandGuard(lies, twin)].map(g => g.why(hers, remove))).toEqual(['Only whoever wrote a card can remove it', 'Pay first', null])
     // So nothing that somebody does there is sent
     const [usual, held] = [await Trial.of(lean, of, twin), await Trial.of(wrong, of, twin)], moves = (t: Trial) => t.did('DragArea', 'onMove', ['moves', 'a', 'done'])
     expect(await moves(usual)).toMatchObject({ kind: 'send', command: ['move', 'a', 'Ship it', 'done'] }); expect(await moves(held)).toMatchObject({ kind: 'refused' })

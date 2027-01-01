@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **An app's rules say why something can't be sent** (`@chronolog/ui`): `why` beside `means`, such as "You have 50.00". The page shows it beside the button that can't be pressed, and screen readers say it there. It is shown only for what `means` refuses, in any app. Specs and releases have to be made anew.
 - **Typing and pressing in a proved app** (`@chronolog/ui`): a field may say which keys a phone shows for it (`inputMode`: `decimal`, `numeric`, `tel`, `email`, `url`, `search`). A press that is left out because the button had only just come up now says so, instead of doing nothing. The page asks the browser not to translate it: a translated page would show words that nobody proved anything about.
 - **An ask can begin a topic unless it has begun** (`begins: { …, unlessBegun: true }`, [programs below a program](docs/BATCH_PROGRAMS.md)). Two entries that begin the same topic in the same way both count then, in any order. Without the word the second is refused as before (`program:begun`).
 - **Every command of a proved app is worked out twice** (`@chronolog/ui`): once with the shortcuts for texts, lists and bytes, once without. Nothing goes out where the two differ. It is always so, where an app is loaded from a release:

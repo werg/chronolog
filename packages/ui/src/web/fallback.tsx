@@ -8,7 +8,7 @@
  * Every sending place is still filled directly from the Guard's `means` and checked by `seen.ts`,
  * `Ui.Sentence.unread`, and `guard.wasm`.
  */
-import { createElement, useId, type ReactNode } from 'react'
+import { createElement, Fragment, useId, type ReactNode } from 'react'
 import type { Event, HandlerKind, Inside, Node, PlaceKind, Val } from '../app.js'
 import type { Elements, Kind } from '../elements.js'
 import { Icon, Img } from './extra.js'
@@ -133,17 +133,20 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
         ? (sending.kind === 'form' ? (sending.sentence.confirm ?? sending.sentence.title) : sending.sentence.title)
         : (sayVal(node, 'label') ?? (renderInside(node.inside) as unknown as string))
       return (
-        <button
-          key={at}
-          type="button"
-          data-ui={uiKey}
-          data-sending={sending && sending.kind !== 'sheet' ? sending.kind : undefined}
-          disabled={disabled}
-          className="ui-fb-btn ui-fb-btn-send"
-          onClick={() => onSay(at, 'onClick', ['here'], true, clickHandler[2])}
-        >
-          {typeof label === 'string' && label !== '' ? label : textOfNode(places, at) || 'Continue'}
-        </button>
+        <Fragment key={at}>
+          <button
+            type="button"
+            data-ui={uiKey}
+            data-sending={sending && sending.kind !== 'sheet' ? sending.kind : undefined}
+            disabled={disabled}
+            aria-describedby={node.why === undefined ? undefined : `${uiKey}-why`}
+            className="ui-fb-btn ui-fb-btn-send"
+            onClick={() => onSay(at, 'onClick', ['here'], true, clickHandler[2])}
+          >
+            {typeof label === 'string' && label !== '' ? label : textOfNode(places, at) || 'Continue'}
+          </button>
+          {node.why !== undefined && <span id={`${uiKey}-why`} className="ui-why">{node.why}</span>}
+        </Fragment>
       )
     }
 

@@ -62,10 +62,27 @@ try {
   await shot('board')
   await step('Bea cannot remove what Ada wrote', async () => {
     await lane(b, 'Doing').getByText('Write the plan').click(); await dialog.waitFor()
-    assert(await dialog.getByRole('button', { name: 'Remove' }).isDisabled())
+    const remove = dialog.getByRole('button', { name: 'Remove' }), reason = 'Only whoever wrote a card can remove it'
+    assert(await remove.isDisabled())
+    // The rules say why: beside the button for whoever looks, and as its description for whoever listens
+    await dialog.getByText(reason, { exact: true }).waitFor()
+    await dialog.getByRole('button', { name: 'Remove', description: reason }).waitFor()
+    await shot('why'); assert.equal(await dialog.locator('.ui-why').count(), 1)
     await dialog.getByLabel('Notes').pressSequentially('With all that is asked for'); await page.waitForTimeout(250); await shot('card'); await dialog.getByRole('button', { name: 'Save' }).click(); await gone()
     await lane(a, 'Doing').getByText('Write the plan').click()
-    await page.waitForFunction(() => [...document.querySelectorAll('textarea')].some(t => t.value === 'With all that is asked for')); await dialog.getByRole('button', { name: 'Close' }).click(); await gone()
+    await page.waitForFunction(() => [...document.querySelectorAll('textarea')].some(t => t.value === 'With all that is asked for')); assert.equal(await dialog.locator('.ui-why').count(), 0, 'Ada can remove hers, and a reason not to stands there'); await dialog.getByRole('button', { name: 'Close' }).click(); await gone()
+  })
+  await step('a card without a title says why it cannot be added, until it has one', async () => {
+    await a.getByRole('button', { name: 'New card' }).click()
+    const why = dialog.locator('.ui-why')
+    await why.getByText('A card needs a title', { exact: true }).waitFor()
+    await dialog.getByLabel('Title').fill('x'); await why.waitFor({ state: 'detached' }); await dialog.getByLabel('Title').fill(''); await why.waitFor()
+    await dialog.getByRole('button', { name: 'Cancel' }).click(); await gone()
+    // The same without a library
+    const fold = a.locator('.ui-proofs')
+    await fold.getByText('What is proved here').click(); await fold.getByRole('button', { name: 'Draw it plainly' }).click()
+    await a.getByRole('button', { name: 'New card' }).click(); await a.getByRole('button', { name: 'Add to To do', description: 'A card needs a title' }).waitFor()
+    await a.getByRole('button', { name: 'Cancel' }).click(); await fold.getByRole('button', { name: 'usual components' }).click(); await fold.getByText('What is proved here').click()
   })
   await step('what cannot be read is not sent (hostile browser suite)', async () => {
     await a.getByRole('button', { name: 'New card' }).click(); await dialog.getByLabel('Title').fill('Never')

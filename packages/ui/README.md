@@ -47,7 +47,7 @@ A module `Board` has these names:
 
 | Name | What it is | Whose it is |
 |---|---|---|
-| `Board.rules` | `Rules`: the state, the commands, what they do (`apply`) and what they mean (`means`). Or `Signed`: `means`, and which bytes a command is, for a program of another kind. Or `Together`: one of each, and `Acts`, what an owner does to the log itself | the log's owner's |
+| `Board.rules` | `Rules`: the state, the commands, what they do (`apply`), what they mean (`means`) and, if wanted, why one can't be sent (`why`). Or `Signed`: `means`, and which bytes a command is, for a program of another kind. Or `Together`: one of each, and `Acts`, what an owner does to the log itself | the log's owner's |
 | `Board.same_effect` | The proof of `rules.SameEffect`: the same words always do the same. `spec` doesn't go on without it | the log's owner's |
 | `Board.promise` | A law over everything that an app sends, links to and shows pictures of, from its start on (`HistoryLaw`) | the log's owner's |
 | `Board.app` | The model, the view, and what comes of each event | the author's, new in each release |
@@ -87,6 +87,16 @@ State and commands are plain data: structures, inductive types, lists, options, 
 | `input` | A control that sends what is set | Its label and what it is set to |
 | `form` | A form | The title, each field with what is in it, and the button |
 | `sheet` | The Guard's own sheet, over the page | All of it. An app asks for it from any button (`sendSheet`), and the Guard puts it up by itself for what the owner wants there |
+
+Where `means` has nothing, `why` may say the reason, such as "You have 50.00":
+
+```lean
+  why s me c := if s.balance me < c.amount then some ("You have " ++ shown (s.balance me)) else none
+```
+
+The Guard works it out as it does a sentence, and the page puts it beside the button that can't be pressed, as plain text that is also the button's description for screen readers. Without `why` nothing is said.
+A reason lets nobody send: it is shown only for a command that `means` refuses (`World.refusal_refused`, which holds for all rules). That the log refuses such a command too is for the owner to prove, as `Board.why_refused` does.
+It is for what is pressed (`send`, `sendForm`, `sendSheet`). What somebody sets, types or drags there is no command for beforehand.
 
 A name in a sentence says who gave it (`NameSource`), since anybody can call themselves "Ada". A command also has in it what somebody saw (`remove (key) (title)`), and `apply` refuses it if that is no longer so.
 

@@ -70,21 +70,33 @@ def means (s : State) (me : String) : Command → Option Sentence
           else some { kind := .sheet, title := "Remove card", fields := t.which, confirm := some "Remove" }
       | none => none
 
+def untitled : String := "A card needs a title"
+def notYours : String := "Only whoever wrote a card can remove it"
+/-- Why a card can't be saved or removed, where its button is. What somebody else changed meanwhile the app itself shows. -/
+def why (s : State) (me : String) : Command → Option String
+  | .add title _ => if title = "" then some untitled else none
+  | .move _ _ _ => none
+  | .write _ _ _ title _ => if title = "" then some untitled else none
+  | .remove k _ => match s.find k with
+      | some t => if t.by_ = me then none else some notYours
+      | none => none
+
 def rules : Rules where
   State := State
   Command := Command
   means := means
+  why := why
   start := ⟨[]⟩
   apply s tx
-    | .add title l => if title = "" then .error "A card needs a title" else if !isLane l then .error "There is no such lane"
+    | .add title l => if title = "" then .error untitled else if !isLane l then .error "There is no such lane"
         else if (s.find tx.id).isSome then .error "That card is there" else .ok { s with tasks := s.tasks ++ [⟨tx.id, title, "", l, tx.who⟩] }
     | .move k expectedTitle l => if isLane l then change s k (·.title == expectedTitle) ({ · with lane := l }) else .error "There is no such lane"
     | .write k expectedTitle expectedNotes title notes =>
-        if title = "" then .error "A card needs a title" else change s k (fun t => t.title == expectedTitle && t.notes == expectedNotes) ({ · with title, notes })
+        if title = "" then .error untitled else change s k (fun t => t.title == expectedTitle && t.notes == expectedNotes) ({ · with title, notes })
     | .remove k expectedTitle => match s.find k with
         | none => .error "There is no such card"
         | some t => if t.title ≠ expectedTitle then .error changed
-            else if t.by_ = tx.who then .ok { s with tasks := s.tasks.filter (·.key ≠ k) } else .error "Only whoever wrote a card can remove it"
+            else if t.by_ = tx.who then .ok { s with tasks := s.tasks.filter (·.key ≠ k) } else .error notYours
 
 /-- **On any log, whoever wrote what, every card is in a lane that there is and has a title.** -/
 theorem in_order (log : List (Entry rules)) : ∀ t ∈ (rules.after log).tasks, isLane t.lane = true ∧ t.title ≠ "" := by
@@ -215,6 +227,33 @@ theorem means_true {s : State} {tx : Tx} {c : Command} {w : Sentence} (h : means
     | simp_all [rules, change, lane ‹_›, Except.isOk, Except.toBool]
     | simp_all [rules, change, Except.isOk, Except.toBool]
 
+/-- **Nothing has a reason that the log would take:** what the page says can't be done, no other way does either. -/
+theorem why_refused {s : State} {tx : Tx} {c : Command} {t : String} (h : why s tx.who c = some t) : (rules.apply s tx c).isOk = false := by
+  cases c with
+  | add title l =>
+    simp only [why] at h
+    split at h
+    · rename_i empty; simp [rules, empty, Except.isOk, Except.toBool]
+    · cases h
+  | move k e l => simp [why] at h
+  | write k e n title notes =>
+    simp only [why] at h
+    split at h
+    · rename_i empty; simp [rules, empty, Except.isOk, Except.toBool]
+    · cases h
+  | remove k e =>
+    simp only [why] at h
+    split at h
+    · rename_i x found
+      split at h
+      · cases h
+      · rename_i other
+        simp only [rules, found]
+        split
+        · rfl
+        · simp [other, Except.isOk, Except.toBool]
+    · cases h
+
 theorem refused_if_changed (s : State) (tx : Tx) (k title notes title' notes' : String) (t : Task) (found : s.find k = some t) (changed : t.title ≠ title ∨ t.notes ≠ notes) :
     (rules.apply s tx (.write k title notes title' notes')).isOk = false := by
   simp only [rules]
@@ -305,7 +344,7 @@ def editView (k : Known rules) (d : Draft) : V :=
         {match k.state.find d.was.key with
           | none => <Alert severity="warning">Somebody removed this card meanwhile</Alert>
           | some t => .when (!d.fresh k.state) <Alert severity="warning"><AlertTitle>Somebody changed this card meanwhile</AlertTitle><Typography>{t.title}</Typography><Typography>{t.notes}</Typography><Button color="inherit" size="small" onClick={.seen t}>Replace it with mine</Button></Alert>}
-        <TextField label="Title" value={d.title} error={d.title == ""} helperText={if d.title = "" then "A card needs a title" else ""} onChange={fun t => .draft { d with title := t }}/>
+        <TextField label="Title" value={d.title} error={d.title == ""} onChange={fun t => .draft { d with title := t }}/>
         <TextField label="Notes" multiline minRows={5} value={d.notes} onChange={fun t => .draft { d with notes := t }}/>
       </Stack>
     </DialogContent>

@@ -70,6 +70,9 @@
 .ui-rx-select-content { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px rgb(0 0 0 / 20%); z-index: 1500; }
 .ui-rx-select-item { padding: 8px 12px; border-radius: 6px; cursor: pointer; color: var(--ink); }
 .ui-rx-select-item[data-highlighted] { background: var(--accent-wash); }
+/* Why something can't be sent, beside it or, in a list, on it */
+.ui-why { margin-inline: 8px; align-self: center; font: 13px/1.4 var(--font, system-ui, sans-serif); color: inherit; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.Mui-disabled > .ui-why { display: block; margin-inline: 0; } .Mui-disabled:has(> .ui-why) { opacity: .75 !important; }
 /* Zero-library Fallback Display */
 .ui-fb-root { max-width: 720px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; font: 16px/1.5 system-ui, sans-serif; color: var(--ink); }
 .ui-fb-banner { padding: 10px 14px; border: 2px solid var(--ink); border-radius: 6px; background: var(--wash); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

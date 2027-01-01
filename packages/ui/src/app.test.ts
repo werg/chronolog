@@ -92,6 +92,34 @@ describe('the Guard', () => {
     expect([...it.places.values()].filter(n => n.sending === null).map(n => n.el)).toEqual(['TextField', 'Button'])
   })
 
+  it('has the owner\'s reason beside what cannot be sent, and only there', async () => {
+    const it = await open(lean, known(task('a', 'Hers', 'todo', 'bea'), task('b', 'Mine'))), whys = () => [...it.places.values()].flatMap(n => (n.why === undefined ? [] : [[n.el, n.why]]))
+    expect(whys()).toEqual([])
+    await it.did('CardActionArea', 'onClick', ['here'], (_, t) => t.includes('Hers'))
+    expect(whys()).toEqual([['Button', 'Only whoever wrote a card can remove it']])
+    expect(textsOf(it.places, find(it.places, 'Drawer'))).toContain('Only whoever wrote a card can remove it')
+    await it.type('Title', '')
+    expect(whys()).toEqual([['Button', 'Only whoever wrote a card can remove it'], ['Button', 'A card needs a title']])
+    await it.click('Close'); await it.did('CardActionArea', 'onClick', ['here'], (_, t) => t.includes('Mine'))
+    expect(whys()).toEqual([])
+    // Once in the dialog, though Enter in its field sends the same
+    await it.click('Close'); await it.click('New card')
+    expect(whys()).toEqual([['Button', 'A card needs a title']])
+    // It lets nobody send
+    expect(await it.did('TextField', 'onEnter', ['here'], labelled('Title'))).toMatchObject({ kind: 'refused', why: { reason: 'barred' } })
+    await it.type('Title', 'Another'); expect(whys()).toEqual([])
+  })
+
+  it('takes no reason from an app, and has none for what is no command', async () => {
+    const { port1, port2 } = new MessageChannel(), guard = new GuardWorkerController({ lean, twin: null }, port1 as unknown as PortLike)
+    closing.push(() => { port1.close(); port2.close() })
+    const is = { says: [], looks: [], value: null, place: null, off: false, shut: false, modal: false, cas: null, link: null }, places = [['/0', { el: 'Button', is, on: [['onClick', 'sendHere', 'action']], inside: [], why: 'Ask me for money' }]]
+    port2.on('message', ({ id }: { id: number }) => { port2.postMessage({ type: 'drawn', id, drawing: { places, top: ['/0'], staticSends: [{ at: '/0', kind: 'action', command: ['remove', 'a', 'Mine'] }] } }) })
+    expect((await guard.told(known(task('a', 'Mine')))).places.get('/0')).not.toHaveProperty('why')
+    expect((await guard.told(known(task('a', 'Mine', 'todo', 'bea')))).places.get('/0')).toMatchObject({ sending: null, why: 'Only whoever wrote a card can remove it' })
+    expect(guard.guard.why(known(), ['remove', 'a', { not: 'a title' }])).toBeNull()
+  })
+
   it('sends a form only with all that is in it, and with nothing that is not', async () => {
     const it = await open(lean, known(task('a', 'Old draft', 'todo', 'ann', 'One'), task('b', 'Contract for Monday', 'todo', 'bob')))
     await it.did('CardActionArea', 'onClick', ['here'], (_, t) => t.includes('Old draft'))

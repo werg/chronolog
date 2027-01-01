@@ -6,7 +6,7 @@
  *
  * The sentence and what is unread of it are computed by the owner's Lean, as the proofs say (`Guard.always_means`, `Guard.always_read`). `guard.wasm`, which is proved by itself, puts the answers together.
  */
-import { AS_SHEET, SAFE, UNREAD, type AppModule, type PlaceKind, type Read, type Sentence } from './app.js'
+import { AS_SHEET, REFUSAL, SAFE, UNREAD, type AppModule, type PlaceKind, type Read, type Sentence } from './app.js'
 import { defaultProvedGuardWasm, sentenceDigest, type ProvedGuardWasm } from './guard-wasm.js'
 import type { Data, Value } from './translate.js'
 
@@ -36,8 +36,12 @@ export const sameData = (a: unknown, b: unknown): boolean => {
 interface Waiting { readonly tab: string; readonly command: Data; readonly sentence: Sentence }
 const TABS = 64
 const no = (why: Refusal): Decision => ({ go: 'no', why })
+/** What the owner says of an app's commands, whatever kind of rules they are (`Ui.World`). */
+const worldOf = ({ call, read, roots, rulesName, kind }: AppModule): Value => (kind === 'Ui.Together' ? call(roots['Ui.Together.toWorld'], roots[rulesName]) : read(kind, roots[rulesName])[1]!)
 
 export class CommandGuard {
+  readonly #world: Value
+  readonly #twinWorld: Value
   readonly #means: Value
   readonly #bytes: Value
   readonly #twinMeans: Value
@@ -58,14 +62,17 @@ export class CommandGuard {
     private readonly twin: AppModule | null = null,
     private readonly wasm: ProvedGuardWasm = defaultProvedGuardWasm(),
   ) {
-    const { call, read, roots, rulesName, kind } = lean, rules = roots[rulesName], both = kind === 'Ui.Together'
-    this.#means = read('Ui.World', both ? call(roots['Ui.Together.toWorld'], rules) : read(kind, rules)[1])[3]
+    const { read, roots, rulesName, kind } = lean, rules = roots[rulesName], both = kind === 'Ui.Together'
+    this.#world = worldOf(lean)
+    this.#means = read('Ui.World', this.#world)[3]
     this.#bytes = kind === 'Ui.Rules' ? null : read('Ui.Signed', both ? read(kind, rules)[1] : rules)[2]!
     if (twin) {
       const pr = twin.roots[twin.rulesName], pb = twin.kind === 'Ui.Together'
-      this.#twinMeans = twin.read('Ui.World', pb ? twin.call(twin.roots['Ui.Together.toWorld'], pr) : twin.read(twin.kind, pr)[1])[3]
+      this.#twinWorld = worldOf(twin)
+      this.#twinMeans = twin.read('Ui.World', this.#twinWorld)[3]
       this.#twinBytes = twin.kind === 'Ui.Rules' ? null : twin.read('Ui.Signed', pb ? twin.read(twin.kind, pr)[1] : pr)[2]!
     } else {
+      this.#twinWorld = null
       this.#twinMeans = null
       this.#twinBytes = null
     }
@@ -107,6 +114,24 @@ export class CommandGuard {
       if (!sameData(primary, check)) return null
     }
     return primary
+  }
+
+  /**
+   * Why the owner lets nobody send that in this state, to stand beside its place. Null if it can be sent, or if the owner says nothing of it. No decision rests on this: it is only shown.
+   * It is worked out twice like a sentence, and nothing is said where the two differ.
+   */
+  why(known: Known, command: Data): string | null {
+    const by = ({ call, read, into, out, roots }: AppModule, world: Value, state: () => Value): string | null => {
+      try {
+        const [is, said] = read('Option', call(roots[REFUSAL], world, state(), known.me, into('command', command)))
+        return is === 'some' ? out('text', said) as string : null
+      } catch (error) {
+        if ((error as { code?: unknown }).code === 'NOT_OF_ITS_FORM') return null
+        throw error
+      }
+    }
+    const said = by(this.lean, this.#world, () => this.#state(known))
+    return said === null || !this.twin || by(this.twin, this.#twinWorld, () => this.#twinState(known)) === said ? said : null
   }
 
   /** What keeps the command here: what wasn't read of its sentence, or is there beside it. */

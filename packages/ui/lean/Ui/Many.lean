@@ -164,6 +164,8 @@ def Signed.many (r : Signed) : Signed where
   State := List (At r.State)
   Command := To r.Command
   means s _ c := if plainName c.name then (At.find s c.name).bind fun x => (r.means x.state x.me c.it).map (·.on c.name) else none
+  -- It stands under the name already. Where nothing can go out because of the name itself, no reason of that one's is the true one
+  why s _ c := if plainName c.name then (At.find s c.name).bind fun x => r.why x.state x.me c.it else none
   bytes s c once := (At.find s c.name).bind fun x => r.bytes x.state c.it once
 
 /-- **What is said is said of the one that it goes to**, in the words of its own owner, and just that one's state makes the bytes. -/

@@ -43,6 +43,8 @@ export interface Node {
   readonly inside: readonly Inside[]
   /** From the Guard, for an element that sends one command (`sendHere`): what the owner says of it. Null: the owner lets nobody send that now. */
   readonly sending?: { readonly kind: PlaceKind; readonly sentence: Sentence } | null
+  /** From the Guard, only where the owner lets nobody send: why, in the owner's words (`Ui.World.refusal`). It stands beside what would be pressed. */
+  readonly why?: string
 }
 /** `Ui.Read` as plain data: what stood where somebody acted. */
 export type Read = readonly ['place', words: readonly string[]] | readonly ['control', name: string, value: string]
@@ -68,7 +70,9 @@ export const COMES = 'Ui.View.comes'
 export const STATIC_SEND = 'Ui.View.staticSend'
 /** What the Guard asks of a sentence: what of it wasn't read, whether it is safe to show, and what it is as a sheet. */
 export const UNREAD = 'Ui.Sentence.unread', SAFE = 'Ui.Sentence.safe', AS_SHEET = 'Ui.Sentence.asSheet'
-const ASKED = [COMES, STATIC_SEND, UNREAD, SAFE, AS_SHEET]
+/** What the Guard asks of the owner where nothing can be sent: why not. */
+export const REFUSAL = 'Ui.World.refusal'
+const ASKED = [COMES, STATIC_SEND, UNREAD, SAFE, AS_SHEET, REFUSAL]
 /** By what names an app is known in Lean: those of its module. A log fixes `rules` (including `means`) and `promise` (history law), and a release has `app` and `keeps`. */
 export const namesOf = (module: string) => ({ app: `${module}.app`, rules: `${module}.rules`, promise: `${module}.promise`, keeps: `${module}.keeps` })
 /** What of it a program has to hold (`lean-program`), the app first. */
@@ -86,7 +90,7 @@ export function makeApp(text: string, module: string, { quick = true }: { readon
   const topic = kind === 'Ui.Signed' ? null : kind === 'Ui.Rules' ? rules : constantOf(text, ['Ui.Together.topic', rules])
   const { code, forms: all } = translate(text, {
     roots: [app, rules, 'Ui.Together.toWorld', ...ASKED], types: TYPES,
-    forms: { ...forms, happens: ['Ui.App.Happens', world, app], is: 'Ui.Is', event: 'Ui.Event', sentence: 'Ui.Sentence', placeKind: 'Ui.PlaceKind', read: 'Ui.Read', texts: ['List', 'String'], yes: 'Bool' },
+    forms: { ...forms, happens: ['Ui.App.Happens', world, app], is: 'Ui.Is', event: 'Ui.Event', sentence: 'Ui.Sentence', placeKind: 'Ui.PlaceKind', read: 'Ui.Read', texts: ['List', 'String'], text: 'String', yes: 'Bool' },
   }, { quick })
   const missing = [...new Set([...code.matchAll(/new Error\("([^"]+) can't be computed"\)/gu)].map(m => m[1]))]
   if (missing.length > 0) throw new Error(`What the app does rests on what can't be computed: ${missing.join(', ')}. Some of Lean's own functions do, such as String.toNat?`)

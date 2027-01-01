@@ -80,6 +80,11 @@ const setTo = (x: unknown): string => (typeof x === 'string' ? x : JSON.stringif
 /** What a control is set to, as an owner's sentence says it. */
 const valued = (v: Val): string => (v[0] === 'flag' ? (v[1] ? 'on' : 'off') : v[0] === 'text' ? v[1] : JSON.stringify(plain(v)))
 
+/** They take one element and no more. What goes beside that one goes beside them. */
+const AROUND_ONE: ReadonlySet<string> = new Set(['Tooltip', 'RxTooltip'])
+/** A line of a list, or a whole surface: nothing has a place beside it, so the reason why it can't be pressed stands on it. */
+const HOLDS_WHY: ReadonlySet<string> = new Set(['AccordionSummary', 'CardActionArea', 'ListItemButton', 'MenuItem', 'StepButton', 'TableSortLabel'])
+
 const isSendHandler = (h: HandlerKind): boolean => h.startsWith('send')
 const baseHandler = (h: HandlerKind): 'here' | 'tells' | 'picks' | 'moves' =>
   h === 'sendHere' ? 'here' : h === 'sendTells' ? 'tells' : h === 'sendPicks' ? 'picks' : h === 'sendMoves' ? 'moves' : h
@@ -178,7 +183,7 @@ export class Screen {
       })
     } else {
       try {
-        this.#whole = this.#top.map(at => this.#make(at))
+        this.#whole = this.#top.flatMap(at => this.#placed(at))
       } catch (error) {
         // Automatic failover to plain HTML Fallback Display if rendering throws
         this.#fallback = true
@@ -217,6 +222,16 @@ export class Screen {
 
   cancelSheet(sheetId: string): void { this.#cb.cancel?.(sheetId) }
 
+  /** An element, and beside it why it can't be pressed. */
+  #placed(at: string): ReactNode[] { return [this.#make(at), ...this.#beside(at)] }
+  #beside(at: string): ReactNode[] {
+    const { el, inside, why } = this.#places.get(at)!
+    if (AROUND_ONE.has(el)) return inside.flatMap(x => (typeof x === 'string' ? this.#beside(x) : []))
+    return why === undefined || HOLDS_WHY.has(el) ? [] : [this.#why(at, why)]
+  }
+  /** The owner's reason, as plain text. What it is about names it, so that a screen reader says it there too. */
+  #why(at: string, why: string): ReactNode { return createElement('span', { key: `${at} why`, id: `${this.id}${at}-why`, className: 'ui-why' }, why) }
+
   #make(at: string): ReactNode {
     const was = this.#made.get(at)
     if (was !== undefined) return was
@@ -237,6 +252,7 @@ export class Screen {
     // What the owner lets nobody send can't be pressed either
     const barred = node.sending === null && this.#sends(node) && kind.off === true
     if (is.off || barred) put(kind.off ? 'disabled' : no(`${node.el} that is off`), true)
+    if (node.why !== undefined && !HOLDS_WHY.has(node.el)) put('aria-describedby', `${this.id}${at}-why`)
     if (kind.opens) put(kind.opens, !is.shut); else if (is.shut !== (kind.closed ?? false)) no(`${node.el} that is ${is.shut ? 'shut' : 'open'}`)
     if (Object.hasOwn(kind.looks, 'anchorOrigin') && kind.opens && node.el !== 'Snackbar') put('anchorEl', () => (this.#last?.isConnected ? this.#last : document.body))
     for (const [name, rawHow, sendKind] of node.on) {
@@ -266,7 +282,7 @@ export class Screen {
     // Material UI puts it on the box around the field, where nobody hears it
     if ((node.el === 'TextField' || node.el === 'Select') && props['aria-label'] !== undefined) { props['slotProps'] = { htmlInput: { ...(props['slotProps'] as { htmlInput?: object } | undefined)?.htmlInput, 'aria-label': props['aria-label'] } }; delete props['aria-label'] }
     const lay = (all: readonly Inside[]): ReactNode[] => all.flatMap((x): ReactNode[] => {
-      if (typeof x === 'string') return [this.#make(x)]
+      if (typeof x === 'string') return AROUND_ONE.has(node.el) ? [this.#make(x)] : this.#placed(x)
       if ('text' in x) return [x.text]
       if (!kind.slots.includes(x.slot)) no(`${node.el} with something as ${x.slot}`)
       const there = lay(x.inside)
@@ -310,6 +326,7 @@ export class Screen {
       }
     } else {
       inside = lay(node.inside)
+      if (node.why !== undefined && HOLDS_WHY.has(node.el)) inside.push(this.#why(at, node.why))
     }
 
     const comp = LOADED[kind.from]![node.el]

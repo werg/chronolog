@@ -50,12 +50,17 @@ example : safeText "two\nlines" = false := by
 
 /-- Even an app that tries to send a disallowed command (removing Bob's card) is stopped by the Guard's `means` check. -/
 example : rules.means known.state "bob" (.remove "a" "Write the plan") = none := by decide
+/-- Bob is told why, and Ann, who can remove it, is told nothing. Nor is a reason shown that has something hidden in it. -/
+example : rules.refusal known.state "bob" (.remove "a" "Write the plan") = some notYours := by decide +kernel
+example : rules.refusal known.state "ann" (.remove "a" "Write the plan") = none := by decide +kernel
+example : World.refusal { State := Unit, Command := Unit, means := fun _ _ _ => none, why := fun _ _ _ => some "\u202e00.05 evah uoY" } () "ann" () = none := by decide +kernel
 
 /-! One app over several of a kind: the smallest program elsewhere, which takes numbers, and an app that gives it one. -/
 def till : Signed where
   State := Nat
   Command := Nat
   means has _ n := if n ≤ has then some { title := "Give " ++ n.repr } else none
+  why has _ _ := some ("You have " ++ has.repr)
   bytes has n once := some (⟨#[has.toUInt8, n.toUInt8]⟩ ++ once)
 def giving : App till where
   Model := Nat
@@ -70,6 +75,9 @@ example : (says shops "Club" 3).map (·.title) = some "Club: Give 3" := by decid
 example : (till.many.bytes shops (⟨"Club", (3 : Nat)⟩ : To Nat) .empty).map (·.data) = some #[5, 3] := by decide
 /-- What one of them can't do, nothing goes out for, though another could. The same if two have one name, if there is none, or if a name could be taken for words. -/
 example : [says shops "Shop" 3, says (shops ++ shops) "Club" 3, says shops "Bank" 3, says [⟨"Club: Give 1, or", "ann", 5⟩] "Club: Give 1, or" 3].map Option.isNone = [true, true, true, true] := by decide
+/-- Why not is said by the one that it is for, and only where that one is what refuses: not where it can be sent, where there is none, or where the name is at fault. -/
+def whyNot (all : List (At Nat)) (name : String) (n : Nat) : Option String := till.many.toWorld.refusal all "" (⟨name, n⟩ : To Nat)
+example : [whyNot shops "Shop" 3, whyNot shops "Club" 3, whyNot shops "Bank" 3, whyNot [⟨"Club: Give 1, or", "ann", 2⟩] "Club: Give 1, or" 3] = [some "You have 2", none, none, none] := by decide +kernel
 /-- A command of a form has more to it than a button says, so it stands on a sheet under the name. -/
 example : (Sentence.on "Club" { kind := .form, title := "Offer", fields := [⟨"What", "a"⟩] }).sheet = ["Club: Offer", "What", "a", "Club: Offer"] := by decide
 /-- What is kept for one of them is that one's alone. -/

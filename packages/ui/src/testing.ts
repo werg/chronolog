@@ -13,11 +13,11 @@ export type Places = ReadonlyMap<string, Node>
 export type Which = (node: Node, texts: readonly string[], at: string) => boolean
 
 const under = (xs: readonly Inside[]): string[] => xs.flatMap(x => (typeof x === 'string' ? [x] : 'slot' in x ? under(x.inside) : []))
-/** What can be read on an element. The renderer puts the owner's words on what sends. */
+/** What can be read on an element. The renderer puts the owner's words on what sends, and why nobody can beside it. */
 export function textsOf(places: Places, at: string): string[] {
   const node = places.get(at)
   if (!node) return []
-  const { sending } = node, lies = (xs: readonly Inside[]): string[] => xs.flatMap(x => (typeof x === 'string' ? textsOf(places, x) : 'text' in x ? [x.text] : lies(x.inside)))
+  const { sending } = node, lies = (xs: readonly Inside[]): string[] => xs.flatMap(x => (typeof x === 'string' ? [...textsOf(places, x), places.get(x)?.why ?? ''] : 'text' in x ? [x.text] : lies(x.inside)))
   if (sending && sending.kind !== 'sheet' && node.on.some(([name, how]) => how === 'sendHere' && name === 'onClick')) return [sending.kind === 'form' ? sending.sentence.confirm ?? sending.sentence.title : sending.sentence.title]
   return [...node.is.says.map(([, text]) => text), ...lies(node.inside)].filter(text => text !== '')
 }

@@ -8,7 +8,8 @@ import Ui.Read
 2. The owner proves `SameEffect`, which `ui spec` asks for: the same words have the same effect (`Rules`) or are the same bytes for the key (`Signed`).
 3. The Guard enforces `means` and one-gesture-one-command for **every** app, with zero proof required from its author (`Guard.always_means`, `Guard.on_the_log`).
 4. Authors' proofs are freed for whole-history laws (`HistoryLaw`), liveness (`Liveness`), and 2-run leak-freedom (`NoLeak`) covering commands, links, and CAS image fetches.
-5. `Together` lets one app span a ledger, a topic and the owner's acts, and `App.together` makes it of three apps, with what is proved of each.
+5. An owner may also say `why` a command can't be sent. It is shown only where `means` refuses (`World.refusal_refused`), and sends nothing: `Guard.Run` doesn't ask for it.
+6. `Together` lets one app span a ledger, a topic and the owner's acts, and `App.together` makes it of three apps, with what is proved of each.
 -/
 
 namespace Ui
@@ -27,6 +28,33 @@ structure World where
   Command : Type
   /-- What a command says in this state for `me`. `none`: cannot be sent in this state. -/
   means : State → (me : String) → Command → Option Sentence
+  /-- Why a command can't be sent in this state, for whoever would send it: "You have 50.00". It may say something of any command. Only what `means` refuses is shown with it (`World.refusal`). -/
+  why : State → (me : String) → Command → Option String := fun _ _ _ => none
+
+/-- What stands beside the place of a command that can't be sent: the owner's reason. Nothing if it can be sent, or if something is in the reason that nobody would see. The Guard runs this very function. -/
+def World.refusal (w : World) (s : w.State) (me : String) (c : w.Command) : Option String :=
+  match w.means s me c with
+  | some _ => none
+  | none => match w.why s me c with
+    | some t => if safeText t && decide (t ≠ "") then some t else none
+    | none => none
+
+/-- **Whatever has a reason beside it is refused**, in every world and with nothing to prove for its owner, and the reason is the owner's own, all of it safe to read. -/
+theorem World.refusal_refused {w : World} {s : w.State} {me : String} {c : w.Command} {t : String} (h : w.refusal s me c = some t) :
+    w.means s me c = none ∧ w.why s me c = some t ∧ safeText t = true := by
+  unfold World.refusal at h
+  split at h
+  · cases h
+  · rename_i refused
+    split at h
+    · rename_i u is
+      split at h
+      · rename_i ok
+        cases h
+        simp only [Bool.and_eq_true] at ok
+        exact ⟨refused, is, ok.1⟩
+      · cases h
+    · cases h
 
 /-- A topic of the log that follows these rules. -/
 structure Rules extends World where
@@ -107,6 +135,10 @@ def Together.toWorld (t : Together) : World where
     | .ledger c => t.ledger.means s.ledger me c
     | .topic c => t.topic.means s.topic me c
     | .log c => t.log.means s.log me c
+  why s me
+    | .ledger c => t.ledger.why s.ledger me c
+    | .topic c => t.topic.why s.topic me c
+    | .log c => t.log.why s.log me c
 
 instance : CoeOut Together World := ⟨Together.toWorld⟩
 

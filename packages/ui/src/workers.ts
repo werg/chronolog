@@ -91,17 +91,22 @@ export class GuardWorkerController {
   /** Stamp an untrusted App Worker drawing with Guard-computed `means` sentences and record authoritative history. */
   #stamp(raw: AppRawDrawing): GuardFrame {
     const known = this.#currentKnown!
-    const sends = new Map<string, Node['sending']>(), rendered = new Map<string, Sentence>()
+    const sends = new Map<string, Node['sending']>(), rendered = new Map<string, Sentence>(), whys = new Map<string, string>()
     for (const { at, kind, command } of raw.staticSends) {
       const sentence = this.guard.means(known, command)
       // The Guard asks for a sheet by itself, whatever place the app has for the command
       const is = sentence && (sentence.kind === kind || sentence.kind === 'sheet') ? { kind: sentence.kind, sentence } : null
       sends.set(at, is)
       if (is && is.kind !== 'sheet') rendered.set(at, is.sentence)
+      const why = sentence ? null : this.guard.why(known, command)
+      if (why !== null) whys.set(at, why)
     }
     const places = new Map<string, Node>()
-    // Whatever an app itself says of `sending` goes
-    for (const [at, { el, is, on, inside }] of raw.places) places.set(at, { el, is, on, inside, ...(sends.has(at) ? { sending: sends.get(at)! } : {}) })
+    // Whatever an app itself says of `sending` and `why` goes. A field that sends on Enter can be written in all the same: the reason stands beside the button
+    for (const [at, { el, is, on, inside }] of raw.places) {
+      const why = on.some(([name, how]) => how === 'sendHere' && name === 'onClick') ? whys.get(at) : undefined
+      places.set(at, { el, is, on, inside, ...(sends.has(at) ? { sending: sends.get(at)! } : {}), ...(why === undefined ? {} : { why }) })
+    }
     const drawn = ++this.#drawn
     this.#history.set(drawn, { known, rendered })
     this.#history.delete(drawn - SEEN)
