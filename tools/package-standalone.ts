@@ -296,8 +296,9 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
     entries: {
       index: 'packages/derivations/src/index.ts',
       'clean-fork': 'packages/derivations/src/clean-fork.ts',
+      runs: 'packages/derivations/src/runs.ts',
     },
-    portableEntries: ['index', 'clean-fork'],
+    portableEntries: ['index', 'clean-fork', 'runs'],
     keywords: ['chronolog', 'derivations', 'attestations', 'clean-fork', 'sqlite'],
     async smokeTest(dir) {
       runNode(dir, `

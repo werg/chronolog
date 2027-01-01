@@ -1,0 +1,111 @@
+{
+  "about": "docs/PRIVATE_COMPUTE_PHASE1.md §3. `given` is written by hand, `gives` by runs.test.ts with WRITE_RUN_VECTORS=1. Random bytes are drawn in the order of the code from SHA-256(draws ‖ 4-byte big-endian counter), and each draw starts at a new counter.",
+  "given": {
+    "draws": "chronolog run vectors 1",
+    "executor": "1111111111111111111111111111111111111111111111111111111111111111",
+    "executorSeed": "22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
+    "checker": "3333333333333333333333333333333333333333333333333333333333333333",
+    "checkerSeed": "44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444",
+    "maxFuel": 5000000,
+    "workRef": "cas:sha256-5555555555555555555555555555555555555555555555555555555555555555",
+    "work": {
+      "format": "chronolog-run-work/v1",
+      "record": {
+        "format": "chronolog-run-record/v1",
+        "fn": "cas:sha256-6666666666666666666666666666666666666666666666666666666666666666",
+        "inputs": {
+          "argv": [
+            "score",
+            "--all"
+          ],
+          "stdin": "Grüße, 42",
+          "maxFuel": 5000000
+        },
+        "context": null,
+        "answers": [
+          {
+            "topic": "$topics",
+            "query": null,
+            "value": [
+              "a",
+              "b"
+            ]
+          }
+        ]
+      },
+      "nodes": [
+        {
+          "hash": "6666666666666666666666666666666666666666666666666666666666666666",
+          "links": [
+            "7777777777777777777777777777777777777777777777777777777777777777"
+          ],
+          "base64": "eyJmIjoxfQ=="
+        },
+        {
+          "hash": "7777777777777777777777777777777777777777777777777777777777777777",
+          "links": [],
+          "base64": "AP8="
+        }
+      ]
+    },
+    "output": {
+      "output": {
+        "exitCode": 0,
+        "stdout": "cas:sha256-8888888888888888888888888888888888888888888888888888888888888888",
+        "usage": {
+          "wasmOps": 123456
+        }
+      },
+      "nodes": [
+        {
+          "hash": "8888888888888888888888888888888888888888888888888888888888888888",
+          "links": [],
+          "base64": "NDIK"
+        }
+      ]
+    },
+    "resultOfRun": "000000009999999999999999999999999999999999999999999999999999999999999999"
+  },
+  "gives": {
+    "runId": "ad1f05d302000f5f59b6879c1656652ab0503930a1c89ba00a4dbd6ac820aa0e",
+    "public": {
+      "work": "{\"format\":\"chronolog-run-work/v1\",\"nodes\":[{\"base64\":\"eyJmIjoxfQ==\",\"hash\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"links\":[\"7777777777777777777777777777777777777777777777777777777777777777\"]},{\"base64\":\"AP8=\",\"hash\":\"7777777777777777777777777777777777777777777777777777777777777777\",\"links\":[]}],\"record\":{\"answers\":[{\"query\":null,\"topic\":\"$topics\",\"value\":[\"a\",\"b\"]}],\"context\":null,\"fn\":\"cas:sha256-6666666666666666666666666666666666666666666666666666666666666666\",\"format\":\"chronolog-run-record/v1\",\"inputs\":{\"argv\":[\"score\",\"--all\"],\"maxFuel\":5000000,\"stdin\":\"Grüße, 42\"}}}",
+      "request": {
+        "format": "chronolog-run-request/v1",
+        "run": "ad1f05d302000f5f59b6879c1656652ab0503930a1c89ba00a4dbd6ac820aa0e",
+        "sealed": false,
+        "maxFuel": 5000000,
+        "runs": {
+          "mode": "trusted",
+          "executor": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        "work": "cas:sha256-5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "draftId": "011dd47fceb8a5c4b4f297e55d7b213648f3ccab5324372825f29d01999ecf24",
+      "requestId": "93cb59ad99f4f91158f8caef8403a12545426436ddc710de8411e7ed2d27b91d",
+      "output": "{\"format\":\"chronolog-run-output/v1\",\"nodes\":[{\"base64\":\"NDIK\",\"hash\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"links\":[]}],\"output\":{\"exitCode\":0,\"stdout\":\"cas:sha256-8888888888888888888888888888888888888888888888888888888888888888\",\"usage\":{\"wasmOps\":123456}}}",
+      "said": "20733bf2dc9a36c37654547f059f0f1ee58ae6fdf41bd5c17dc2c5291079f9fd000000000001e240"
+    },
+    "sealed": {
+      "key": "430688cb78c246e47f3a2e90626bebe87f7bf53cc2d31d628d92f0f0fd3b2834",
+      "salt": "678e65bc1d8069ad00dcdb9bc9204d0a9d75b5135be0b765c66cd423a22656d8",
+      "request": {
+        "format": "chronolog-run-request/v1",
+        "run": "cf9e029b4fe75ce3a2ea76f566e9ad4a90c50578426c25444af0ceac41f8e959",
+        "sealed": true,
+        "maxFuel": 5000000,
+        "runs": {
+          "mode": "trusted",
+          "executor": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        "work": "cas:sha256-5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "draftId": "ebfaf7e7fcfb134a6b7695d91a9c7ce4d37f4b8cbaa5150009134aa2c875389c",
+      "requestId": "c97f7046566c8a620ce9ed1dcfa741be05c1ec535acafc2f5035fefaca954bac",
+      "box": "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",
+      "output": "Y2hyb25vbG9nLXJ1bi1vdXRwdXQvdjEAV/GeiVYG7IRQlZCUJYsEHi78titDGXGQjV/jnJlVLcEygo3OahirZsm+zOZ7A0yA49pj2PWUxSU+/QQHm/AfmkGAUgE+QAotRUoEv4ktZVH4i1lpFtFzhYdnJUfmkjxhtaf4X5WuS+cz49Z1Oi3y/7FLQif9vBPkWLtPCyAh+4F8ZfpcXPocVYfcgOVs6Lmt9R7LQj3oBcC+Tm7xZFPvydTl4bFzESAT1TiBGkzTlQgOtoNT7GAFJeM/6KwPuTVMurkwhZMf3txDLPOU8cR8bQ1/pZVrJMSNu2nhBxKGNcyJYBbGKXk3IRYS2xOWCjouiSjHT7L9BqRf5c/sCg1E+BJyhFdTp7tSk8tcBN+ciSDoBFSc19Eo3wd9hG5+w8rl4ZcT3OZLSCKcErbTLQ+uGb+i4LuOWZxXBeSI",
+      "opening": "{\"format\":\"chronolog-run-opening/v1\",\"request\":\"c97f7046566c8a620ce9ed1dcfa741be05c1ec535acafc2f5035fefaca954bac\",\"wraps\":[{\"enc\":\"Abwe9KxWqwmye+iHKP7XXUL9fu7Hq8jmhnLOFXv+ic4WEKeYr6sXWavpYjqK2JtFjSgT6d1n6cUVR90n3DhAZPpKcgl7lJmMHI80CDwr2BfEoqZerEJp2jjtWE1C6Q2VlFT9XjUiVAizWqTedEvM2Unk/EIQrmu3M8zq6W1SjyLu1qp2SQmfnvZjj1lbotpMeT5E6/xeXRDJJ5fXuBIpmpmvN7Xv12kHA5Cz+aV+BqgRyxvbVf6XUAisBuPAIuirQU8umdvyHJ0+xX0VPQQHgK3k+Xw2FpPhXt5s8DwgahZ8aZkA9d+U2PSU4XdAX/w37vco4jVxESPHt5haP+Gv5SCbCGxZ3jh0UnntNF+y1j/PGMZatzAwWaKuZp26U/IYhO5rzsH9L7smrnM/nQB7iPdYLvLwXCIjsa6Ps697dRELyaxilE+uoIgkE9+XkFjqluqGQtrhQXZDAnZh7iqnYE+zr7ILYCtvx8PA9fJ1zHj1ofJBTyWAhq219JoXTThdFeOyb7sfK5XJ5tWlg5FwTwBcqOzYqQfjRiXBhVkbxu13sfKhSzr/PayWLtexiPf/ZpWEDLCCVFjEV+MeJ470xSPkVVc1n6+/TlDCrUiqWwD/DeGiBmGrpEP62xuqgxwwFNShck+n5IRuhdLK1yh43wur+iACoiUQksQSi91CQqoHNfedXhTQ5IG9QGssA/xN3fc9XdI0d3MdgAiCAXnh6mQCRKQURkAVgod44UujdWAdSBGIFsW3MpwtkEtbAYYTWO5J2E1dNPXRiUpfE6bDGbioExpU+a0JUCrrrg/XzhER0rrIhXkRU1WOp95/bVa/igJ1pDcCAvg8mw+DiQJYHEPf/LA9aFlVwfobJF6MGXm8KPzOafbedbfGapAg4JITo06At5RlRzMwWsCtBGNDd3Yt2VmaFLcdPFWHglCwUkwl5ZkyEwn4Nbxok+EEU+/OCwUVFW1mu+UjPUfsIAGAZjiQu5AmiLf+Z1SQsHArselinyXoJ8GkFzDnWi62zU4Rhwm3PKZDPuRfI1w1x+UnOnruFLRs5qYTV9eqAskjey0Xh7oRfbMEnx3PhKnfighr1mKDiTcq6Uy++5Jnm2/nkyooDRfDSfKGEyEleCOK7bNii+cRLjcYhwprBxJ6RyYQeJ9nOaL4KjlD2dpylYlhmc0+tYblXV8myMPBDgZ7/wd4bBJNlhNyHQMXnX24quuecgDvEU8/UWAkqpwOVq2bIJlqFzld8FpbsHdeoZLvJFGe1tPUVl3itDizlBDO9cy8q/ipr3pd02DehFL+x+qSEo7ijRg1V69NNARQL2AF/A7hqyWogeKSplOogXQtjUKxnA0zQaJW1MVNPzHNmL/SBi4sDSEjFRhljUTn5HqcF09e6cGQHjC4+xEiFn7CtBTwD1wmbrtzlqi1jTR4rioBeCxC+u8sjzC3xBIhvZT031s=\",\"to\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"wrap\":\"7BgOOZa0f6Sr/FNDZ2n+sD1ue6LgrjjnD78niaUJdHdnwYqqxeCYjt7ptfMvfADX\"}]}",
+      "said": "d58ab15fd9f461ee971b7c7f567ea59f489089d421dcfb6acbc69264c2a1b2b5000000000001e240"
+    }
+  }
+}

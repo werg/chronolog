@@ -22,6 +22,7 @@ const obligations: Readonly<Record<string, number>> = {
   'mlkem_secrecy.pv': 1,
   'opaque_partition_settlement.pv': 3,
   'link_key.pv': 3,
+  'sealed_run.pv': 6,
 }
 const models = (readdirSync(cryptoDir, { recursive: true }) as string[]).filter(name => /\.(pv|spthy)$/u.test(name)).sort()
 for (const name of models) {
@@ -34,27 +35,58 @@ for (const name of Object.keys(obligations)) {
 interface NegativeControl {
   readonly replace: string
   readonly with: string
-  readonly refuted: string
+  /** All that must fail without it. Every other obligation of the file must still hold. */
+  readonly refuted: readonly string[]
 }
 
-// Require a specific refutation from each temporary model, never just a nonzero exit.
-const controls: Readonly<Record<string, NegativeControl>> = {
-  'group_lockbox.spthy': {
+const SAME_KEY = 'event(ExecutorAccepts(request, box, keyE, workE)) && event(CheckerAccepts(request, keyC, workC)) ==> keyE = keyC'
+const SAME_RUN = 'event(ExecutorAccepts(request, box, keyE, workE)) && event(CheckerAccepts(request, keyC, workC)) ==> workE = workC'
+const OWN_REQUEST = 'event(ExecutorAccepts(opened, box, keyE, workE)) && event(Sealed(asked, box)) ==> opened = asked'
+
+// Require the specific refutations from each temporary model, never just a nonzero exit.
+const controls: Readonly<Record<string, readonly NegativeControl[]>> = {
+  'group_lockbox.spthy': [{
     replace: 'OnlySuite(suite), ',
     with: '',
-    refuted: 'lockbox_sole_post_quantum_suite (all-traces)',
-  },
-  'opaque_partition_settlement.pv': {
+    refuted: ['lockbox_sole_post_quantum_suite (all-traces)'],
+  }],
+  'opaque_partition_settlement.pv': [{
     replace: 'if digest(groupId, ct) = d then',
     with: '',
-    refuted: 'event(DigestAccepted(groupId, ct)) ==> event(Settled(groupId, ct))',
-  },
+    refuted: ['event(DigestAccepted(groupId, ct)) ==> event(Settled(groupId, ct))'],
+  }],
   // An answerer that takes the link as confirmed without opening the offerer's first record
-  'link_key.pv': {
+  'link_key.pv': [{
     replace: '  let m = open(record, lane(k, toAnswerer)) in\n',
     with: '',
-    refuted: 'event(AnswererConfirms(a, b, t, k)) ==> event(OffererAccepts(a, b, t, k))',
-  },
+    refuted: ['event(AnswererConfirms(a, b, t, k)) ==> event(OffererAccepts(a, b, t, k))'],
+  }],
+  'sealed_run.pv': [
+    // No salt: a guess of the input can be compared with the request, and the request no longer fixes the key
+    {
+      replace: 'fun saltOf(key) : bitstring.',
+      with: 'const noSalt : bitstring.\nletfun saltOf(k : key) = noSalt.',
+      refuted: ['Weak secret secretInput', SAME_KEY],
+    },
+    // Executor and checker don't compare the commitment: one ciphertext can show them two runs
+    {
+      replace: 'letfun fits(run : bitstring, k : key, work : bitstring) = (commit(saltOf(k), runId(work)) = run).',
+      with: 'letfun fits(run : bitstring, k : key, work : bitstring) = true.',
+      refuted: [SAME_KEY, SAME_RUN],
+    },
+    // The box doesn't name its request: somebody can ask with it again on other terms
+    {
+      replace: 'letfun bound(draft : bitstring) = draft.',
+      with: 'letfun bound(draft : bitstring) = boxTag.',
+      refuted: [OWN_REQUEST],
+    },
+    // An opening for anybody who asks for one
+    {
+      replace: 'let reader = kpk(skC) in',
+      with: 'in(net, reader : kempk);',
+      refuted: ['not attacker(secretInput)', 'not attacker(outputOf((program, secretInput)))', 'Weak secret secretInput'],
+    },
+  ],
 }
 
 // ProVerif prints free names with [] and renumbers variables. Compare the actual
@@ -74,15 +106,16 @@ function declarations(source: string, tamarin: boolean): string[] {
     return [...text.matchAll(/\blemma\s+(\w+)\s*:\s*(exists-trace|all-traces)?/gu)]
       .map(([, name, kind]) => `${name} (${kind ?? 'all-traces'})`)
   }
-  // This suite uses one obligation per query declaration or a choice process.
+  // This suite uses one obligation per query declaration, weak secret or choice process.
   const text = source.replace(/\(\*[\s\S]*?\*\)/gu, '')
   const queries = [...text.matchAll(/\bquery\s+([^.]+)\./gu)]
     .map(([, query]) => (query ?? '').split(';').at(-1)!.trim().replace(/^attacker\b/u, 'not attacker'))
+  for (const [, name] of text.matchAll(/\bweaksecret\s+(\w+)\s*\./gu)) queries.push(`Weak secret ${name}`)
   if (/\bchoice\s*\[/u.test(text)) queries.push('Observational equivalence')
   return queries.map(queryId)
 }
 
-function check(path: string, tool: 'tamarin-prover' | 'proverif', claims: readonly string[], refuted?: string): void {
+function check(path: string, tool: 'tamarin-prover' | 'proverif', claims: readonly string[], refuted: readonly string[] = []): void {
   const tamarin = tool === 'tamarin-prover'
   const args = tamarin ? ['--quit-on-warning', '--prove', path] : [path]
   const result = spawnSync(tool, args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 300_000 })
@@ -93,7 +126,7 @@ function check(path: string, tool: 'tamarin-prover' | 'proverif', claims: readon
   if (/wellformedness checks? failed/iu.test(output)) throw new Error('wellformedness check failed')
 
   const pending = new Set(claims)
-  if (refuted && !pending.has(refuted)) throw new Error('negative control no longer names a declared claim')
+  if (refuted.some(claim => !pending.has(claim))) throw new Error('negative control no longer names a declared claim')
   const lines = tamarin
     ? output.match(/^[ \t]*\w+ \((?:all-traces|exists-trace)\):.*$/gmu) ?? []
     : output.match(/^[ \t]*RESULT\b.*$/gmu) ?? []
@@ -105,7 +138,7 @@ function check(path: string, tool: 'tamarin-prover' | 'proverif', claims: readon
     const claim = tamarin ? verdict[1] : queryId(verdict[1])
     if (!pending.delete(claim)) throw new Error(`unexpected or duplicate result: ${line}`)
     const passed = verdict[2] === 'verified' || verdict[2] === 'true'
-    const expectedPass = claim !== refuted
+    const expectedPass = !refuted.includes(claim)
     if (passed !== expectedPass) throw new Error(`unexpected verdict: ${line}`)
   }
   if (pending.size) throw new Error(`missing proof results: ${[...pending].join(', ')}`)
@@ -126,15 +159,14 @@ for (const model of models) {
   try {
     console.log(`[${tool}] verifying ${model}...`)
     check(path, tool, claims)
-    const control = controls[model]
-    if (control) {
-      console.log(`[${tool}] negative control for ${model}: expect ${control.refuted} to fail`)
+    for (const control of controls[model] ?? []) {
+      console.log(`[${tool}] negative control for ${model}: expect ${control.refuted.join(' and ')} to fail`)
       const dir = ownedTempDir('crypto-control-')
       try {
         const mutated = join(dir, model)
         if (source.split(control.replace).length !== 2) throw new Error('expected exactly one negative-control edit')
         writeFileSync(mutated, source.replace(control.replace, control.with))
-        check(mutated, tool, claims, tamarin ? control.refuted : queryId(control.refuted))
+        check(mutated, tool, claims, tamarin ? control.refuted : control.refuted.map(queryId))
       } finally { rmSync(dir, { recursive: true, force: true }) }
     }
     ran++

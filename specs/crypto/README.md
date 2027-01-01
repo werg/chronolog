@@ -52,13 +52,13 @@ When changing a model, update the per-file obligation counts in
 [`verify-crypto.ts`](../../tools/verify-crypto.ts) and this table.
 The runner checks the inventory against every `.spthy` and `.pv` file under
 this directory, even in diagnostic mode. Use one obligation per ProVerif
-`query` declaration, or a `choice` process for observational equivalence.
+`query` or `weaksecret` declaration, or a `choice` process for observational equivalence.
 Extend the parser before introducing additional syntax.
 
 The pinned native tools verified `mlkem_secrecy.pv` and `opaque_partition_settlement.pv` on
 2026-12-11, the latter with its negative control. `group_lockbox.spthy` (four lemmas, changed to
-the v5 format on 2027-01-01), `hidden_authors.pv` (written 2027-01-01) and `link_key.pv` await
-their first native run. The CI log records the results for each revision.
+the v5 format on 2027-01-01), `hidden_authors.pv`, `sealed_run.pv` (both written 2027-01-01) and
+`link_key.pv` await their first native run. The CI log records the results for each revision.
 
 | Model | Verified obligations | Scope |
 | --- | --- | --- |
@@ -70,6 +70,7 @@ their first native run. The CI log records the results for each revision.
 
 The lockbox model's decryption witness opens a lockbox with no device compromised. Its secrecy
 proof requires prior compromise of an actual holder of the key to explain its disclosure.
+| `sealed_run.pv` | Secrecy of input and output, the input as a weak secret, executor-to-checker agreement on key and on work, a box for its own request alone | Sealed run requests (`packages/derivations/src/runs.ts`, [§3](../../docs/PRIVATE_COMPUTE_PHASE1.md#3-formats)): any number of requests to an honest executor, with a dispute before an honest checker, beside lying askers, executors, checkers and service. AES-GCM isn't bound to its key here: the attacker can make one ciphertext that opens to two texts. Units of fuel, sizes and times are not modelled, and a guess can be tried against units that depend on the input. What the request id in an output or an opening adds is not shown, since the key is drawn for one request |
 
 ## Negative controls
 
@@ -78,7 +79,10 @@ check (`LOCKBOX_SUITE_UNSUPPORTED`). Tamarin must refute `lockbox_sole_post_quan
 the other lockbox lemmas still hold. One omits the settlement digest comparison. ProVerif must
 refute the `DigestAccepted` correspondence while the payload secrecy and origin queries remain
 true. One lets the link answerer confirm without opening the first record. ProVerif must refute
-`AnswererConfirms ==> OffererAccepts`. A process error, inconclusive answer or unrelated
+`AnswererConfirms ==> OffererAccepts`. Four are of `sealed_run.pv`: without the salt the input is
+no longer safe from guessing and the request no longer fixes the key; without the comparison with
+the commitment executor and checker can hold two keys and two works; without the draft id in the box
+it opens under another request; with an opening for anybody, secrecy fails. A process error, inconclusive answer or unrelated
 refutation fails the control.
 
 ## Model fidelity and limits

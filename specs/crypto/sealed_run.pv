@@ -1,0 +1,143 @@
+(* Sealed run requests (docs/PRIVATE_COMPUTE_PHASE1.md §3, packages/derivations/src/runs.ts).
+   An asker draws a key for each request. It seals the work (program and input) under a key made of
+   it, wraps the key to the executor's ML-KEM-768 key, and puts a commitment to the run on the log
+   under a salt made of the key too. The executor claims a salted hash of the result and delivers the
+   output under a third key made of it. In a dispute either of them wraps the key to a checker.
+
+   The attacker is the log's service and the network, and any number of other askers, executors and
+   checkers. It may ask the honest executor for anything, and the honest asker asks its executors for
+   other work.
+
+   AES-GCM is modelled as what it is, NOT bound to its key: `twoFaced` is a ciphertext that opens to
+   two chosen texts under two keys. The KEM, the hashes and HKDF are ideal. There is no signature
+   here: no property below rests on who posted a request.
+
+   Proves:
+     1) The input and the output stay secret, though the program is known and a checker has an opening.
+     2) Whoever guesses the input can't confirm it from request, box, claim, output and opening.
+     3) Executor and checker who both accept one request have the same key and the same work.
+     4) A box made by an honest asker opens under that asker's request alone.
+
+   Not modelled: sizes, times, who asks whom, and the units of fuel, which a claim shows in clear.
+   Where the fuel depends on the input, a guess can be tried against the units.
+
+   Negative controls in tools/verify-crypto.ts take out the salt (2 and the key of 3 must fail), the
+   comparison with the commitment (3), the request in the box (4), and who may get an opening (1, 2). *)
+
+free net : channel.
+
+type kemsk.
+type kempk.
+type coins.
+type key.
+type nonce.
+
+(* ML-KEM-768 in HPKE: purpose and associated data, the content key, fresh randomness *)
+fun kpk(kemsk) : kempk.
+fun wrapTo(kempk, bitstring, key, coins) : bitstring.
+reduc forall sk : kemsk, a : bitstring, k : key, r : coins; unwrap(sk, a, wrapTo(kpk(sk), a, k, r)) = k.
+
+(* AES-256-GCM. The rules are tried in order, so that opening gives one text *)
+fun seal(key, nonce, bitstring, bitstring) : bitstring.
+fun twoFaced(nonce, key, bitstring, bitstring, key, bitstring, bitstring) : bitstring.
+fun open(key, nonce, bitstring, bitstring) : bitstring
+reduc forall k : key, n : nonce, a : bitstring, m : bitstring;
+  open(k, n, a, seal(k, n, a, m)) = m
+otherwise forall k : key, n : nonce, a : bitstring, m : bitstring, k2 : key, a2 : bitstring, m2 : bitstring;
+  open(k, n, a, twoFaced(n, k, a, m, k2, a2, m2)) = m
+otherwise forall k : key, n : nonce, a : bitstring, m : bitstring, k2 : key, a2 : bitstring, m2 : bitstring;
+  open(k2, n, a2, twoFaced(n, k, a, m, k2, a2, m2)) = m2.
+
+(* HKDF of the content key, by purpose *)
+fun inputKey(key) : key.
+fun outputKey(key) : key.
+fun saltOf(key) : bitstring.
+
+(* SHA-256, by tag. A request id is a hash of the draft's fields and the box's name *)
+fun runId(bitstring) : bitstring.
+fun commit(bitstring, bitstring) : bitstring.
+fun draftId(bitstring, bitstring, kempk) : bitstring.
+fun requestId(bitstring, bitstring) : bitstring.
+fun hashOf(bitstring) : bitstring.
+fun said(bitstring, bitstring) : bitstring.
+
+(* Running a work. Anybody can, who has it *)
+fun outputOf(bitstring) : bitstring.
+
+const boxTag : bitstring.
+const openTag : bitstring.
+free program : bitstring.
+free secretInput : bitstring [private].
+
+(* The comparison with the request's commitment, and what a box is bound to *)
+letfun fits(run : bitstring, k : key, work : bitstring) = (commit(saltOf(k), runId(work)) = run).
+letfun bound(draft : bitstring) = draft.
+
+event Sealed(bitstring, bitstring).
+event ExecutorAccepts(bitstring, bitstring, key, bitstring).
+event CheckerAccepts(bitstring, key, bitstring).
+
+query attacker(secretInput).
+query attacker(outputOf((program, secretInput))).
+weaksecret secretInput.
+query request : bitstring, box : bitstring, keyE : key, keyC : key, workE : bitstring, workC : bitstring;
+  event(ExecutorAccepts(request, box, keyE, workE)) && event(CheckerAccepts(request, keyC, workC)) ==> keyE = keyC.
+query request : bitstring, box : bitstring, keyE : key, keyC : key, workE : bitstring, workC : bitstring;
+  event(ExecutorAccepts(request, box, keyE, workE)) && event(CheckerAccepts(request, keyC, workC)) ==> workE = workC.
+query opened : bitstring, asked : bitstring, box : bitstring, keyE : key, workE : bitstring;
+  event(ExecutorAccepts(opened, box, keyE, workE)) && event(Sealed(asked, box)) ==> opened = asked.
+
+let Asker(executor : kempk, checker : kempk, input : bitstring, maxFuel : bitstring) =
+  new k : key;
+  new n : nonce;
+  new r1 : coins;
+  let work = (program, input) in
+  let run = commit(saltOf(k), runId(work)) in
+  let draft = draftId(run, maxFuel, executor) in
+  let box = (wrapTo(executor, (boxTag, bound(draft)), k, r1), n, seal(inputKey(k), n, bound(draft), work)) in
+  let request = requestId(draft, box) in
+  event Sealed(request, box);
+  out(net, (run, box));
+  (* A dispute *)
+  new r2 : coins;
+  out(net, wrapTo(checker, (openTag, request, checker), k, r2)).
+
+let Executor(sk : kemsk, checker : kempk) =
+  in(net, (run : bitstring, maxFuel : bitstring, wrap : bitstring, n : nonce, ct : bitstring));
+  let draft = draftId(run, maxFuel, kpk(sk)) in
+  let box = (wrap, n, ct) in
+  let k = unwrap(sk, (boxTag, bound(draft)), wrap) in
+  let work = open(inputKey(k), n, bound(draft), ct) in
+  if fits(run, k, work) then
+  let request = requestId(draft, box) in
+  event ExecutorAccepts(request, box, k, work);
+  new nOut : nonce;
+  out(net, said(saltOf(k), hashOf(outputOf(work))));
+  out(net, (nOut, seal(outputKey(k), nOut, request, outputOf(work))));
+  (* A dispute *)
+  new r : coins;
+  out(net, wrapTo(checker, (openTag, request, checker), k, r)).
+
+let Checker(sk : kemsk) =
+  in(net, (run : bitstring, maxFuel : bitstring, executor : kempk, wrap : bitstring, n : nonce, ct : bitstring, opening : bitstring));
+  let draft = draftId(run, maxFuel, executor) in
+  let request = requestId(draft, (wrap, n, ct)) in
+  let k = unwrap(sk, (openTag, request, kpk(sk)), opening) in
+  let work = open(inputKey(k), n, bound(draft), ct) in
+  if fits(run, k, work) then
+  event CheckerAccepts(request, k, work);
+  out(net, said(saltOf(k), hashOf(outputOf(work)))).
+
+process
+  new skE : kemsk;
+  new skC : kemsk;
+  out(net, (kpk(skE), kpk(skC)));
+  let reader = kpk(skC) in
+  (
+    (* The secret input, to the honest executor, any number of times *)
+    ( !in(net, maxFuel : bitstring); Asker(kpk(skE), reader, secretInput, maxFuel) )
+    (* Other work, to whom and before which checkers the attacker likes *)
+  | ( !in(net, (executor : kempk, checker : kempk, input : bitstring, maxFuel : bitstring)); Asker(executor, checker, input, maxFuel) )
+  | ( !Executor(skE, reader) )
+  | ( !Checker(skC) )
+  )

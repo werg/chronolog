@@ -5,11 +5,14 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./clean-fork": "./src/clean-fork.ts"
+    "./clean-fork": "./src/clean-fork.ts",
+    "./runs": "./src/runs.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
+    "@chronolog/crypto": "workspace:*",
     "@chronolog/kernel": "workspace:*",
+    "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*"
   }
 }
