@@ -1,6 +1,6 @@
 # Private computing: runs that nobody who executes them can read
 
-Status: design, 1 January 2027. Nothing here is built. No cryptographer has reviewed it. **[est.]** marks an estimate, **[lit.]** a result of the literature (sources in §17), **[ours]** a composition of our own that needs review before anything of value rests on it. It builds on [HOMOMORPHIC.md](HOMOMORPHIC.md) (keyholders, rounds, a person's own BGV key) and does not change it. Phase 1 is worked out in [PRIVATE_COMPUTE_PHASE1.md](PRIVATE_COMPUTE_PHASE1.md), which decides where the two differ in detail.
+Status: design, 1 January 2027. Nothing here is built. No cryptographer has reviewed it. **[est.]** marks an estimate, **[lit.]** a result of the literature (sources in §17), **[ours]** a composition of our own that needs review before anything of value rests on it. It builds on [HOMOMORPHIC.md](HOMOMORPHIC.md) (keyholders, rounds, a person's own BGV key) and does not change it. Phase 1 is worked out in [PRIVATE_COMPUTE_PHASE1.md](PRIVATE_COMPUTE_PHASE1.md) and phases 2 to 4 in [PRIVATE_COMPUTE_PHASE2-4.md](PRIVATE_COMPUTE_PHASE2-4.md), which decide where they differ from this in detail.
 
 The owner's words that set it: "we want a generalized compute system first and foremost"; "the idea of homomorphic encryption is that the executor's operator can *not* see your data — we do want a private system ... otherwise we use a trusted server"; "the split data setting is acceptable though we need to think about how to robustly distribute it"; "the goal is to cheaply be able to have the ongoing ledger perform coordinatable tasks for me"; "this should be natively integrated with the computational capabilities that chronolog offers, including the OS".
 
@@ -26,7 +26,7 @@ The owner's words that set it: "we want a generalized compute system first and f
 - **Collusion tolerance is a parameter of the run** (§12.7): how many colluders and dropouts it withstands, with domain defaults and minimums. It is signed and never lowered by a redo or a replacement, and can be hidden from everybody outside the group (§12.8).
 - **Every admitted person's devices execute by default** (§6.7), phones included. They take private modes only, never plaintext, are drawn per person, and work under a name used for nothing else.
 - **The commissioner can stay unrecognisable (§13):** paid from hidden coins, asked with a one-use key through the relay, refunded to a sealed name. What still identifies them is listed there.
-- **Build first (§15):** the run request with `runs`, sealed inputs to one executor, optimistic checks and bonds in Chronolog and the ledger, and `trusted`. Then `split` with three drawn executors of a reviewed library. Then `keyed` matching and scoring on B12, which exists. TFHE-style logic last.
+- **Build first (§15):** the run request with `runs`, sealed inputs to one executor, optimistic checks and bonds in Chronolog and the ledger, and `trusted`. Then `split` with three named executors on an engine of our own. Then `keyed` matching and scoring on B12, which exists. TFHE-style logic last.
 
 ---
 
@@ -127,7 +127,7 @@ chronolog run check run.json                                    # as now; for sp
 | Work | Default | Why | Cost against native **[est.]** |
 |---|---|---|---|
 | Arithmetic and logic on private data, one person or several (rules, limits, matching, an auction beyond sums, a fund's risk check) | `split` | general; no proof by the user; cheap compute | ×3 compute, plus about one network round trip per layer of multiplications (§5.5) |
-| Scoring, search, similarity, sums on one person's data, with the person online | `keyed` BGV | no group at all; B12 exists | one `mul_plain` scores `N/d` items: 8 items of 512 dims for about 1 ms and a 27 KB answer (§10) |
+| Scoring, search, similarity, sums on one person's data, with the person online | `keyed` BGV | no group at all; B12 exists | one `mul_plain` scores `N/d` items: 8 items of 512 dims for about 1 ms, and 53 KB for each item's answer (§10) |
 | Comparisons and branches on one person's data where no group may ever hold shares | `keyed` logic (later) | nobody but the key's holder, or `f + 1` keyholders for a task key, can read | a 64-bit comparison 22 ms on 8×H100, some 0.15 to 0.5 s on a CPU (§7.2) |
 | Ballots, tallies, auctions with money | `strict` | the keyholders' rounds: checked inputs, guaranteed output | milliseconds and kilobytes (HOMOMORPHIC.md §8.6) |
 | AI model calls, outside services, large native or GPU work | `trusted`, if the user says so | private modes are too slow (§7.4) or impossible: an outside service sees its query anyway | native |
@@ -138,9 +138,9 @@ chronolog run check run.json                                    # as now; for sp
 
 ### 5.1 The protocol
 
-**Three parties with replicated shares, honest majority, secure with abort** [lit.]: each value `x = x1 + x2 + x3` over `Z_2^64`, party `i` holds two of the three parts. Additions are local; a multiplication costs one ring element per party and one round (Araki et al. 2016). A dot product of any length costs the same as one multiplication. Malicious security with abort comes from checking multiplications afterwards (Lindell–Nof 2017, Chida et al. 2018, Abspoel et al. 2020). **MP-SPDZ** implements these (`rep-ring`, `sy-rep-ring`, `ps-rep-ring`) with a compiler from a Python-like language. It runs natively on the executors; executors are not replayed, so it needs no determinism of its own.
+**Three parties with replicated shares, honest majority, secure with abort** [lit.]: each value `x = x1 + x2 + x3` over `Z_2^64`, party `i` holds two of the three parts. Additions are local; a multiplication costs one ring element per party and one round (Araki et al. 2016). A dot product of any length costs the same as one multiplication. Malicious security with abort comes from checking multiplications afterwards (Lindell–Nof 2017, Chida et al. 2018, Abspoel et al. 2020). **What runs is an engine of our own** in Rust, as one module for servers, browsers and phones ([phases 2 to 4](PRIVATE_COMPUTE_PHASE2-4.md) §2). MP-SPDZ implements the three-party protocols as well, and is what our tests compare with. It has no way to run in a browser or on a phone, names no cheater, and has nothing for many parties over `Z_2^64`.
 
-**For larger groups:** Shamir sharing with `t < n/2` and per-gate cost linear in `n` (ATLAS, Goyal et al. 2021: 4 field elements per party per multiplication) [lit.]. That is what makes groups of 21 or 31 affordable (§6.1).
+**For larger groups:** Shamir sharing with `t < n/2`, where a multiplication costs each party about the same whatever `n` is (Damgård–Nielsen 2007; ATLAS, Goyal et al. 2021) [lit.]. Those are given over fields, and Wasm counts modulo 2^64, where even numbers have no inverse. So ours is over the Galois ring `GR(2^64, 5)`, which has room for 31 seats ([phases 2 to 4](PRIVATE_COMPUTE_PHASE2-4.md) §5.3). Multiplying stays cheap there. Comparing costs each seat some 2 to 8 KB a number (calculated), against some 50 B among three.
 
 ### 5.2 What a program must avoid
 
@@ -159,7 +159,7 @@ What is left is a great deal: linear algebra, comparisons (about `log2` of the b
 
 1. **One source, with secrets marked.** A Rust crate `chronolog-secret` gives `Secret<u64>`, `Secret<i32>`, fixed point, and `select`, `lt`, `eq` in place of `if`. In `trusted` and on the owner's device these are plain values, and the program is ordinary Wasm.
 2. **A checker over the Wasm**, in the discipline of CT-Wasm (Watt et al., POPL 2019 [lit.]: secret types, no secret-dependent control flow or addresses, a verified checker). It finds every line that would leak and refuses the program for `split` and `keyed`.
-3. **A compiler from checked Wasm to a circuit**, as a pinned derivation: loops unrolled to their public bounds, selects for branches, the circuit emitted in MP-SPDZ's bytecode. **[ours]**: a compiler from constant-time Wasm to circuits is our own work. Until it exists, programs for `split` are written in MP-SPDZ's language directly, and CirC (Ozdemir et al.) is the other starting point.
+3. **A compiler from checked Wasm to a circuit**, as a pinned derivation: loops unrolled to their public bounds, selects for branches, the circuit emitted as the few gates that our engine takes ([phases 2 to 4](PRIVATE_COMPUTE_PHASE2-4.md) §5.2). **[ours]**: a compiler from constant-time Wasm to circuits is our own work.
 4. **Same output, tested.** The release of a program runs Wasm and circuit on public test inputs and compares.
 
 ### 5.4 Which programs run unchanged where
@@ -198,17 +198,19 @@ Privacy fails if more than `t` of the `n` executors collude. With executors draw
 | 21, `t = 6` (`< n/3`, output guaranteed) | 1.0·10^-9 | 4.9·10^-5 | 3.3·10^-3 | 1.1·10^-1 |
 
 - **A drawn group of three is not private enough** for anything but low stakes: with one executor in twenty dishonest, one run in 140 lands in a bad group. Three is right when the user *names* three independent operators they trust not to collude.
-- **Drawn groups: 21 with `t = 10` by default**, 31 for long-lived secrets. Honest majority, with abort. The user sets the tolerance (§12.7).
+- **Drawn groups: 31 with `t = 13` proposed as the default:** 27 compute, 4 may be away. Honest majority, with abort. The user sets the tolerance (§12.7).
 - **Output guaranteed** needs `t < n/3` and costs more (about 1.5 times the group for the same privacy). The default is abort plus redo (§6.5), which keeps privacy and correctness and gives up only liveness for a while.
 - **Liveness:** with Shamir, any `t + 1` holders keep a secret and can reshare it, but **computing needs `2t + 1` online**. So a group of `2t + 1` computes only with all present, and a dropout pauses the run until its seat is replaced (§12.7). With abort, one dishonest party can stop a run; each stop excludes at least one party (§6.5).
 
-**Open: `21, t = 10` does not survive one absence.** It computes only with all 21 online. If each is up 95 % of the time, independently, all are up 34 % of the time (at 99 %, 81 %). A group with spare members does better: `31, t = 12` needs 25 and has them 99.9 % of the time at 95 % uptime, for a bad draw of 1.1·10^-9 at `p = 0.05` and 4.4·10^-3 at `p = 0.20` (calculated), against 9.7·10^-4 for `21, t = 10` at `p = 0.20`, and about one and a half times the traffic. Executors that are phones make this worse, not better. The default is to be chosen with measured uptimes.
+**Why not 21 with `t = 10`:** it computes only with all 21 online. If each is up 95 % of the time, independently, all are up 34 % of the time (at 99 %, 81 %). `31, t = 13` needs 27 and has them 98 % of the time at 95 % uptime, for a bad draw of 7.2·10^-11 at `p = 0.05` and 1.3·10^-3 at `p = 0.20` (calculated).
+
+**`p` is the share among those who are awake, and that is more than among those enrolled.** Dishonest devices are always awake. With 5 % dishonest among the enrolled and 30 % of the honest awake, `p` is 15 %. So the risk that is shown is reckoned from the enrolled and the awake, and sleepy devices are a pool of their own ([phases 2 to 4](PRIVATE_COMPUTE_PHASE2-4.md) §6.2).
 
 ### 6.2 Who is picked
 
 - **Eligible:** every admitted person's devices by default (§6.7), standing like validators (Spec 10 §5) under a name of their own, hold **the mark of one place per person** (Spec 13 §5), put up a bond, and are not under `distrust`.
-- **Drawn, not chosen.** The group of a run is the `n` eligible executors with the lowest `H(seed ‖ runs-id ‖ executor)`, where `seed` is the presence seed of the period **after** the request became final. Nobody, the asker included, knows the group when the request is fixed, so nobody can arrange for their colluders to be drawn (the arguments of Spec 10 §6 on seeds carry over: a chain that is too young takes no part, and `n` openers choose among `2^n` seeds at most).
-- **Failure domains.** An executor declares its operator and hosting (a cloud, a region). A group holds at most `⌊n/4⌋` of any one declared domain. **This is a declaration, and nobody can check it.** One cloud hosting all of a group can read all of its memory; that is a collusion of many through one host.
+- **Drawn, not chosen.** The group of a run is the `n` eligible executors with the lowest `H(seed ‖ runs-id ‖ executor)`, where `seed` is the presence seed of the period **after** the request became final, if others rely on the result or add data of their own. *Somebody's own data need not wait an hour:* it goes to one of the groups drawn for the present hour, since an asker who picks friends gives away only what is theirs ([phases 2 to 4](PRIVATE_COMPUTE_PHASE2-4.md) §6.3). With the later seed nobody, the asker included, knows the group when the request is fixed, so nobody can arrange for their colluders to be drawn (the arguments of Spec 10 §6 on seeds carry over: a chain that is too young takes no part, and `n` openers choose among `2^n` seeds at most).
+- **Failure domains.** An executor declares its operator and hosting (a cloud, a region). A group holds at most `⌊(k − 1)/2⌋` of any one declared domain (§6.3). **This is a declaration, and nobody can check it.** One cloud hosting all of a group can read all of its memory; that is a collusion of many through one host.
 - **Reputation decides eligibility, not weight.** A counter of faults and completed runs raises the bond (as `compute` does with slashes) and bars below a line. Weighting the draw by stake would let the rich fill groups.
 
 ### 6.3 Who could still read together
@@ -228,13 +230,13 @@ What is left to design against:
 - **The asker's device splits each input** into `n` Shamir shares (or replicated parts for three). For three parties, two parts are 32-byte seeds expanded by a PRG and one part is full size, as Prio3 does (HOMOMORPHIC.md §8.3). With Shamir each share is full size.
 - **Each share is sealed to its executor**: ML-KEM-768 to the executor's key, AES-256-GCM with a key derived from the shared secret, the request's id and the share's index. A share opens under that id alone (§3.2).
 - **On the log:** the request (about 4 KB with its ML-DSA-65 signature), the hash of each sealed share, and for Shamir a commitment that lets the group check shares (below). **Off the log:** the sealed shares as content, *declared* by the entry, so that no run can be stopped by withholding them (the rule of HOMOMORPHIC.md §8.4).
-- **Size:** `n · (|x| + 1,088 B)` for Shamir. An input of 100 KB to a group of 21 is 2.1 MB. For three parties it is `|x| + 3 · 1,120 B`.
-- **Checking shares (post-quantum, no discrete logarithms):** the dealer commits to each share by hash. Members then check that their shares lie on one polynomial of degree `t`: a random combination, drawn from the seed after all are delivered, is opened and its degree checked. One check catches an inconsistent dealing except with probability `1/|field|` **[ours]**, a standard statistical VSS for honest majority. A member whose share does not open complains. The box is opened and judged by the program, exactly as HOMOMORPHIC.md §5.4 does for seeds. Either the dealer or the complainer is convicted.
+- **Size:** a share is five times as large as the word, and `t` of the `n` shares can be seeds: `(n − t) · 5 · |x|`, and about 1.1 KB for each seat. An input of 100 KB to a group of 31 is 9 MB; one of 1 KB is 130 KB (calculated). For three parties it is `|x| + 3 · 1,120 B`.
+- **Checking shares (post-quantum, no discrete logarithms):** the dealer commits to each share by hash. Members then check 64 combinations of all shares with coefficients 0 and 1, drawn after all are delivered, each covered by a random word that the dealer added. Each must lie on one polynomial of degree `t` and give a word. Each catches a bad dealing at least half the time, in any ring, so all of them miss one with at most `2^-64` **[ours]** ([phases 2 to 4](PRIVATE_COMPUTE_PHASE2-4.md) §6.4). One combination would not do over `Z_2^64`. A member whose share does not open complains. The box is opened and judged by the program, exactly as HOMOMORPHIC.md §5.4 does for seeds. Either the dealer or the complainer is convicted.
 
 ### 6.5 Detecting cheating, naming it, redoing
 
 - **During the run:** the malicious-with-abort protocols check every multiplication. A wrong message makes the check fail, whatever the data, except with probability `2^-s` [lit.]. The check says *that* somebody cheated, not who.
-- **Naming the culprit.** Each message is signed (ML-DSA-65) and derived from shares and seeds. Proving which of two parties lied would mean opening their shares, which shows the input. So **the pair in dispute is excluded together** (dispute control [lit.]). Each dispute removes at least one dishonest party, so at most `t` redos can be forced in a run.
+- **Naming the culprit.** Each message is signed (ML-DSA-65) and derived from shares and seeds. Proving which of two parties lied would mean opening their shares, which shows the input. So **the pair in dispute is excluded together** (dispute control [lit.]). Each dispute removes at least one dishonest party, but the next of the draw may be dishonest too. So the number of redos is a limit in the request, and after it the run fails and says so.
 - **A dealer's bad share** is named by the box (§6.4), with no privacy lost.
 - **Redo:** the same input, **freshly shared**, to a group in which the excluded are replaced by the next in the draw. Fresh sharings do not combine with old ones: shares of two dealings are independent, so dishonest members of the first and the second group learn nothing together unless more than `t` of them were in *one* dealing.
 - **What a retry leaks:**
@@ -244,7 +246,7 @@ What is left to design against:
 
 ### 6.6 Surviving offline executors without the owner
 
-- **Within a run:** Shamir with `t < n/2` continues with any `t + 1`. Replicated three-party does not; it aborts and redoes.
+- **Within a run:** Shamir with `t < n/2` *keeps* its values with any `t + 1`, and computes with `2t + 1`. If fewer are there the run waits, or a spare seat takes over. Replicated three-party aborts and redoes.
 - **Long-lived secrets** (a standing task's portfolio, a fund's positions) outlive groups. **Resharing** (proactive, dynamic committees: CHURP, Maram et al., CCS 2019 [lit.]): `t + 1` old holders each share their share to the new group; the new group interpolates; the old holders erase. Nobody learns the secret, and the owner need not be there. Cost: `O(n^2)` messages of the secret's size, once per epoch.
 - **What an adaptive adversary collects over time:** every epoch adds `n` people who once held shares. **Erasure can't be checked.** Whoever keeps old shares can sell them later, and `t + 1` shares of any one epoch open the secret of that epoch. So after `k` epochs the chance that a long-lived secret is exposed is at least `k` times one group's, plus whatever a market for old shares achieves. **Keep long-lived secrets in fewer epochs and larger groups (31),** and prefer `keyed` for them (ciphertexts need no resharing; §7.3).
 - **The keyholders are such a group already.** Their ceremony (seeds, boxes, `f + 1`, epochs, erasure) serves groups of executors unchanged for three to ten seats. What they lack is the multiplication protocol, and HOMOMORPHIC.md §13.7 says why `f + 1` settlement does not give it with `n = 3f + 1`. **With abort it does** **[ours]**: a product term of two subsets is computed by their intersection, at least `f + 1` seats with at least one honest. Any wrong post contradicts the honest one and stops the run, and the term's value is never settled wrongly. With `n ≥ 4f + 1` every intersection has an honest majority, and the output is guaranteed.
@@ -277,7 +279,7 @@ In the target L1 ledger **executing is on by default** for every admitted person
   - **The commissioner pays for the work**, in whatever asset the task's escrow holds, per run class at a posted price. That is payment for a service between two parties, not a fee to the ledger;
   - **the ledger may add a rough reward for standing ready** (ledger Spec 28 §5.6, "a reward, if a group wants one"), by presence and tier, not per run;
   - **accounting stays cheap:** each executor folds its work into the hourly root it already posts (§9.4), and pay is settled once per executor per week. A spot check that finds a wrong result voids that period's pay and the bond. Nobody counts runs one by one on the log.
-- **Risk is set by the colluding fraction, not the size of the pool.** A million executors help only if the share `f` of them who would collude stays small. At `f = 1%` a drawn 2-of-3 group can read with probability 3.0·10^-4 and an 11-of-21 group with 3.2·10^-17; at `f = 20%`, 10% and 9.7·10^-4 (§12.1). Wide participation is valuable because it may lower `f`: most people are honest and not organised. But an organised adversary can join just as widely. The default group of 21 is chosen so that even `f = 20%` leaves about one in a thousand.
+- **Risk is set by the colluding fraction, not the size of the pool.** A million executors help only if the share `f` of them who would collude stays small. At `f = 1%` a drawn 2-of-3 group can read with probability 3.0·10^-4 and an 11-of-21 group with 3.2·10^-17; at `f = 20%`, 10% and 9.7·10^-4 (§12.1). Wide participation is valuable because it may lower `f`: most people are honest and not organised. But an organised adversary can join just as widely. The proposed default group of 31 leaves about one in a thousand even at `f = 20%` of those awake.
 
 ---
 
@@ -292,7 +294,7 @@ In the target L1 ledger **executing is on by default** for every admitted person
 
 | | Fits | Numbers found | Licence | Deterministic evaluation |
 |---|---|---|---|---|
-| **BGV, ours (B12)** | linear algebra: dot products, scoring, sums | one `mul_plain` of `N = 4096` in about 1 ms natively **[est.]**; a ciphertext 106 KB, an extracted answer 27 KB | ours | yes: NTT over primes, integers only |
+| **BGV, ours (B12)** | linear algebra: dot products, scoring, sums | one `mul_plain` of `N = 4096` in about 1 ms natively **[est.]**; a ciphertext 106 KB, an extracted answer 53 KB | ours | yes: NTT over primes, integers only |
 | **TFHE-rs** (Zama) | any logic, 8- to 64-bit integers | 64-bit add 21.7 ms, comparison 21.9 ms, select 8.5 ms, bootstrap 3.94 ms on 8×H100 (v1.7). CPU figures found are older: add 150 ms, mul 425 ms (v0.7) | BSD-3-Clause-Clear, **a Zama patent licence is needed for any commercial use** | no: 64-bit float FFT. Results decrypt alike, but ciphertexts are not bit-identical across machines |
 | **OpenFHE** | BGV, BFV, CKKS, FHEW/TFHE, switching between CKKS and FHEW | numbers not taken from the literature here; to measure | BSD-2-Clause | integer NTT paths yes; CKKS no |
 | **Lattigo** | BGV, CKKS, multiparty | to measure | Apache-2.0 | integer paths yes |
@@ -321,8 +323,8 @@ What a developer writes does not change: one program with secrets marked (§5.3)
 | Standing task | Work per run | `keyed` | `split` (21) |
 |---|---|---|---|
 | "If my portfolio's value falls below X, sell Y" (20 positions, one comparison) | 20 products, 1 comparison | BGV + one comparison: well under a second on a CPU | milliseconds of compute, about 8 round trips |
-| "Score 10,000 new items against my profile, tell me the top 10" | 10,000 dot products of 512, a top-10 | 1,250 `mul_plain` ≈ 1.3 s; the top-10 in TFHE ≈ 10^4 comparisons ≈ minutes on a GPU node | seconds |
-| "Match my needs against others' offers daily" (pairs of people) | one dot product per pair | §10: about 1 ms and 133 KB per pair | one multiplication per pair |
+| "Score 10,000 new items against my profile, tell me the top 10" | 10,000 dot products of 512, a top-10 | 1,250 `mul_plain` ≈ 1.3 s; the top-10 in TFHE ≈ 10^4 comparisons ≈ minutes on a GPU node | among three named seats well under 1 MB for each; in a drawn group of 31 about 20 MB for each (calculated) |
+| "Match my needs against others' offers daily" (pairs of people) | one dot product per pair | §10: about 2 ms and 159 KB per pair | one multiplication per pair |
 | "Summarise my mail daily with a language model" | thousands of tokens | some 33 s per token on 8 RTX 4090 (Llama-2-7B, partly encrypted, Jan 2026); a single-GPU claim of 1 token/s (Nyx, Dec 2026, not reviewed): **not affordable daily** | minutes per token: **not affordable** |
 | "Ask an outside service" | — | impossible: the service sees the query | impossible |
 
@@ -399,7 +401,7 @@ task = { run: fn and inputs (sealed, §6.4), runs, trigger: { every: ms } | { wh
 
 ### 9.2 Firing without anybody online
 
-Nothing fires by itself in Chronolog. So **firing is paid work**: when a task is due, any executor may submit the firing entry and earns a small fee, and the first valid one counts. If none does within `grace`, the drawn executor of the period has missed its turn and loses part of its bond, and the next in the draw steps in (`solvers`' turns). A condition on a row is checked by the same entry: the firer shows the row (docs/SHOWN.md), and the program checks it.
+Nothing fires by itself in Chronolog. So **firing is paid work**. A task names who runs it, and in `trusted` only those to whom its input was sealed can: the named executor, and after `grace` its standbys in their order. In `split` it is the group. Whoever missed a turn has a fault counted ([phases 2 to 4](PRIVATE_COMPUTE_PHASE2-4.md) §4). A condition on a row is checked by the same entry: the firer shows the row (docs/SHOWN.md), and the program checks it.
 
 ### 9.3 Bounded authority
 
@@ -444,26 +446,32 @@ Two parties, A with `a` and B with `b`, want `⟨a, b⟩` (or a set overlap as a
 
 1. **The re-randomisation is not optional.** `c1·b_rev` alone gives `b` to whoever knows `c1`, which A does. Adding `Enc_pk(0)` with fresh `u'` makes `c1' = c1·b_rev + a_pk·u' + t·e1'` pseudorandom under RLWE. `a_pk` comes from a hash of `kid`, so A cannot choose it.
 2. **The noise leaks `b` in every coefficient, not only the one wanted.** A knows its own encryption noise `v` exactly. It decrypts `m + t·(v·b_rev + …)` in all `N` coefficients, so it sees `v·b_rev` as `N` linear equations in `b`. Masks only hide values modulo `t`, not the noise. **Flooding all `N` coefficients to `λ = 40` does not fit B12** (`t·B = 2^108.2 > Q/2 = 2^102.9`).
-3. **The fix: return one coefficient only.** B extracts coefficient `k = d − 1` as an LWE sample `(β, α)` (sample extraction), floods that one value, and may switch it down to two primes. No masks are needed. The answer is `(N + 1)` numbers of 52 bits, **27 KB**.
+3. **The fix: return one coefficient only.** B extracts coefficient `k = d − 1` as an LWE sample `(β, α)` (sample extraction) and floods that one value. No masks are needed. The answer is `(N + 1)` numbers at all four primes, **53 KB**. It is not switched down to two primes: B12's primes are 1 modulo 2^16 but not modulo 2^24, so the switch would also scale the message, a second rule for 26 KB. The exact rules are HOMOMORPHIC.md §10.4; built in `rust/he/src/matching.rs`.
 
 ### 10.2 The numbers over B12
 
-`log2 Q = 103.88`; fresh noise bound `ν = 73,992`; flood `F` uniform in `[−B, B]` at coefficient `k`; the largest `B` that still decrypts. Here `λ` is statistical privacy for an honest A, and the cap is what any A learns per query (calculated, `private-compute/noise.py`):
+`log2 Q = 103.88`; fresh noise bound `ν = 73,992`; flood `F` uniform in `[−B, B]` at coefficient `k`; `B = R − X`, the largest that still decrypts. `X` and `B` follow from the public shape (`d`, the number of items, the largest entry), never from what the items are. Here `λ = log2((2B + 1)/X)` is statistical privacy for an honest A (the distance of its view from one without B's noise is `X/(2B + 1)`), and the cap is `log2(Q/(2B + 1))`, what the numbers of one answer tell any A (`rust/he/src/bounds.rs`, checked against `private-compute/noise.py`):
 
-| vectors | `t` | score below | `‖b‖_1` | noise `X` | largest `B` | `λ` (honest A) | cap per query, any A |
+| vectors | `t` | score below | `‖b‖_1` | noise `X` | largest `B` | `λ` (honest A) | cap per answer, any A |
 |---|---|---|---|---|---|---|---|
-| int4 (±7), d = 512 | 2^16 | 2^14.6 | 2^11.8 | 2^28.0 | 2^86.9 | **57.9** | 16 bits |
-| int8 (±127), d = 512 | 2^24 | 2^23.0 | 2^16.0 | 2^32.2 | 2^78.9 | **45.7** | 24 bits |
-| int8, d = 512 | 2^32 | 2^23.0 | 2^16.0 | 2^32.2 | 2^70.9 | 37.7 | 32 bits |
+| int4 (±7), d = 512 | 2^16 | 2^14.6 | 2^11.8 | 2^28.0 | 2^86.9 | **59.9** | 16 bits |
+| int8 (±127), d = 512 | 2^24 | 2^23.0 | 2^16.0 | 2^32.2 | 2^78.9 | **47.7** | 24 bits |
+| int8, d = 256 | 2^32 | 2^22.0 | 2^15.0 | 2^31.2 | 2^70.9 | 40.7 | 32 bits |
+| int8, d = 512 | 2^32 | 2^23.0 | 2^16.0 | 2^32.2 | 2^70.9 | 39.7: **refused**, below 40 | |
 
-**Costs:** A makes a key and encrypts (milliseconds), sends 106 KB (53 KB with a symmetric ciphertext, plus the 53 KB public key once per session). B does one `mul_plain`, one encryption of zero and one extraction, about 1 to 2 ms, and answers with 27 KB.
+*Corrected 1 January 2027:* an earlier table had 57.9, 45.7 and 37.7. Those kept a bit in hand and room for the switch to two primes, which is not done; `noise.py` still computes them that way.
+
+**Costs:** A makes a key and encrypts (milliseconds), sends 106 KB (53 KB with a symmetric ciphertext, plus the 53 KB public key once per session). B does one `mul_plain`, one encryption of zero and one extraction, about 1 to 2 ms, and answers with 53 KB. One product serves every item of it that is asked for: each item asked is one answer, and counts as one.
 
 ### 10.3 A cheating A
 
 - **Without extraction,** a crafted ciphertext (`c1 = 0`, `c0 = Q/256`) puts `Δ·b` in every coefficient, above a flood of `2^96.2`. **One query reads about 6.7 of the 8 bits of every entry of `b`.** This is the malicious-client amplification that MUSE measured against semi-honest secure inference [lit.].
-- **With extraction and the largest flood,** whatever A sends, its view is `α` (pseudorandom under RLWE) and `β = L(b) + W + t·F` with `F` independent and uniform. So `I(b; β | α) ≤ log2(Q / (2B + 1))`, which is `log2 t` to within a fraction of a bit (table above) **[ours]**. **A malformed query gains nothing over an honest query with a freely chosen `a`**, which gives `log2 t` bits anyway, for example `a = (1, 2^8, 2^16)` packs three int8 entries of `b` into one score.
+- **With extraction and the largest flood, the answer has two parts, held for different reasons** [ours]:
+  - **The numbers, `β`, without any assumption.** `β = c + t·F (mod Q)` with `F` uniform on `2B + 1` values, and `t` is invertible modulo the odd `Q`, so each value of `β` has probability `1/(2B + 1)` or 0, whatever `b`, the query or earlier answers. Guessing anything about `b` after `r` answers succeeds at most `(Q/(2B + 1))^r` times as often as before: `log2 t` bits an answer to within `10^−4` (table above). This is stronger to act on than mutual information and holds for an A who chooses each query by the answers before.
+  - **The vector, `α`, only under RLWE.** It is extracted from `c1·b + â·u' + t·e1'`, with `â` from the hash of `kid` and `u'`, `e1'` fresh from B's coins, whatever public key A sent. If RLWE with these parameters were broken, `α` would tell more.
+  - **A malformed query gains nothing over an honest query with a freely chosen `a`**, which gives `log2 t` bits anyway, for example `a = (1, 2^8, 2^16)` packs three int8 entries of `b` into one score.
 - **That is a bound on information, not simulation security.** A can learn a linear form of `b` at a scale no honest `a` gives, still at most 24 bits. Range proofs on `a` would not help much: the honest score alone has about 24 bits.
-- **So what limits A is how many queries B answers.** B's vector (int8, d = 512) has 4,096 bits: about 171 queries of 24 bits read it all. **B answers at most `r` queries per person per period**, counting by the person mark (Spec 13), and B enforces this itself because it is B's data.
+- **So what limits A is how many answers B gives, and the bits add up over all of them.** B's vector (int8, d = 512) has 4,096 bits: about 171 answers of 24 bits read it all. **B answers at most `cap` items per person per period, over all of that person's keys and devices**, counting by the person mark (Spec 13), not by key, in a row of B's own that is written, with the answers counted, **before** any of them goes out (`bounds::take`). B enforces this itself because it is B's data. A crash between the two loses answers and never gives more.
 - **Coarser answers:** (a) B adds discrete Gaussian noise to the score slot before extraction. It is B's noise protecting B's data, so no trust is needed. Example: `σ = 3.65·10^5` is 0.044 in cosine units, and is zCDP `ρ = 0.5` per query against a change of one coordinate. (b) A threshold bit needs a comparison, which takes `split` or TFHE. (c) A bucket of the score, the same.
 - **Proving well-formedness** (cut-and-choose with rejection sampling, or a lattice proof) fits B12 only for int4: it needs `2^98.6` against `2^102.9`, and `2^110.7` for int8. It is not needed once extraction caps the leak.
 
@@ -482,7 +490,7 @@ Two parties, A with `a` and B with `b`, want `⟨a, b⟩` (or a set overlap as a
 
 | Variant | A cheating | B cheating | Cost per match |
 |---|---|---|---|
-| keyed, two parties, extraction | ≤ 24 bits per query; rate limit | wrong result; 1 bit per A's reaction | 133 KB, ~2 ms, one round trip, no third party |
+| keyed, two parties, extraction | ≤ 24 bits per answer by the numbers, the rest under RLWE; a cap per person | wrong result; 1 bit per A's reaction | 159 KB, ~2 ms, one round trip, no third party |
 | keyed + B's DP noise | ≤ 24 bits, noisy | same | same |
 | split (21) | only the score, of range-checked inputs | only the score; correct | one multiplication, ~10 round trips with checks, 21 executors |
 | keyholders with abort (§6.6) | same | same | Prio3 contributions (~66 KB each for d = 512), 5 steps of the `he` domain |
@@ -525,7 +533,7 @@ The chance that a drawn group holds at least `k` colluders out of `n`, for a col
 
 - **`k < n/2 + 1`** gives the cheap honest-majority protocols of §5.1.
 - **`k = n`** needs a *dishonest-majority* protocol: SPDZ and its successors, with multiplication triples made beforehand by OT (MASCOT, SPDZ2k) or by lattice encryption (Overdrive/LowGear). These are post-quantum when their base OTs are, or when they use LWE. MP-SPDZ has them. **Cost:** making triples dominates, one to two orders of magnitude more traffic and time than honest majority [lit.; to measure on our hardware]. Every seat must be online, and any one can stop a run.
-- **Default:** 11-of-21 (`c = 10`) for private work; 16-of-31 (`c = 15`) for long-lived secrets; 2-of-3 only among three servers the user names. The user configures it (§12.7).
+- **Default (proposed):** 14-of-31 with 27 computing (`c = 13`, `d = 4`), also for long-lived secrets that are computed on. 16-of-31 (`c = 15`) needs all 31 online to compute, so it fits only what merely rests. 2-of-3 only among three servers the user names. The user configures it (§12.7).
 
 ### 12.2 A seat of one's own
 
@@ -559,7 +567,7 @@ The user names a seat whose share is *needed*: their own home box, their own lap
 3. **Shares are refreshed within the group each epoch** (proactive, §6.6). Colluders then have to gather `k` within one epoch, and old shares are useless if erased. Erasure can't be checked.
 4. **Data that is new each run** (the hour's prices, a new document) is a new secret. Its own short group per run costs one lottery for that data alone.
 5. **Redos** (§6.5) replace the disputed pair, not the whole group.
-6. **16-of-31 for secrets kept a year.**
+6. **14-of-31 also for secrets kept a year,** with resharing: 16-of-31 could compute only when all 31 are there.
 
 ### 12.5 Traffic and padding
 
@@ -590,7 +598,7 @@ levers.withstand = { colluders: c, dropouts: d }        domain default and minim
 | `c`, `d`, group may be large | `k = c + 1` to read; **`2c + 1` must be online to compute**; `n = 2c + 1 + d` | Shamir, honest majority (ATLAS-style), abort | linear in `n` per multiplication |
 | `c ≥ n/2` (a small group, or an own seat that must count) | `n = c + 1`, `d = 0`: all online | **dishonest majority** (SPDZ family, §12.1) | one to two orders of magnitude more traffic and time [lit.; to measure]; any seat can stall the run |
 
-- **Dropout tolerance raises the read risk** unless `c` rises with it. More seats are drawn at the same threshold: 11-of-21 reads with probability 9.7·10^-4 at `f = 0.2`, 11-of-25 with 5.6·10^-3 (calculated). So **the default is `c = 10`, `d = 0`**: a seat that drops out mid-run pauses the run, is replaced by resharing from any `k` holders (§6.6), and the run resumes. A user who can't bear pauses sets `d` and pays for it in risk or in seats.
+- **Dropout tolerance raises the read risk** unless `c` rises with it. More seats are drawn at the same threshold: 11-of-21 reads with probability 9.7·10^-4 at `f = 0.2`, 11-of-25 with 5.6·10^-3 (calculated). So **the proposed default raises both: `c = 13`, `d = 4`**, 31 seats (§6.1). When more than `d` are away the run pauses, seats are replaced by resharing from any `k` holders (§6.6), and the run resumes.
 - **A domain may set minimums** (`c ≥ 5`, say) for runs on its data, enforced by the contract that takes asks.
 - **Named in what is signed, never lowered:** `withstand` is part of `runs` (§3.2). A redo, a replacement or a resharing that would leave fewer than `c + 1` needed to read, or fewer than `d` spare, is refused. The run waits or fails, and never goes on weaker.
 - **Before signing, the app shows** the derived shape, its price class and expected latency, who must be online, and the chance that a drawn group can read at `f` = 1%, 5% and 20%.
@@ -673,7 +681,7 @@ From the trial circuit of PROOFS_BY_DESIGN.md §10.6 (ledger Spec 13 §4), on a 
 
 ### 13.7 What this moves up
 
-Anonymous commissioning needs the `hidden` contract. Its list before any ledger offers it (Spec 28 §6.6, steps 1 to 7, with the outside review) becomes a dependency of phase 3 of §15, not something for later. **The relay** moves to phase 1: it costs little, and every mode needs it against network observers. **One-use keys in asks, and refunds to sealed names,** go into phase 2.
+Anonymous commissioning needs the `hidden` contract. Its list before any ledger offers it (Spec 28 §6.6, steps 1 to 7, with the outside review) becomes a dependency of phase 3 of §15, not something for later. **The relay** moves to phase 1: it costs little, and every mode needs it against network observers. **One-use keys in asks, and refunds to sealed names,** come with the hidden coins in phase 3: without these the payment beside them names the payer.
 
 ---
 
@@ -703,9 +711,9 @@ Anonymous commissioning needs the `hidden` contract. Its list before any ledger 
 | Phase | What | Usable for |
 |---|---|---|
 | **1** ([plan](PRIVATE_COMPUTE_PHASE1.md)) | run requests with `runs`; claims naming the mode; inputs sealed to one executor (§6.4); `chronolog serve --executor`; `--on <server>`; `$builders` execution claims with deadline, challenge by re-run and spot checks; the ledger's one compute contract with bonds and no arbitrator; **the relay** (§13.7) | **trusted** runs of any program, checked and paid |
-| **2** | standing tasks: firing as paid work, hourly roots, batched pay, powers; standbys for trusted inputs; receipts and TOPLOC for model calls; one-use keys in asks and refunds to sealed names (§13) | the owner's ongoing tasks, in `trusted` |
-| **3** | `split` with three named executors on MP-SPDZ (`sy-rep-ring`), programs in its language; abort and redo; **the `hidden` contract through Spec 28 §6.6** for anonymous funding | private general work among trusted-not-to-collude operators; anonymous asks |
-| **4** | drawn groups of 21 (Shamir, ATLAS-style, with abort), one place per person, domains, resharing for long-lived secrets, dispute control; `withstand` with domain defaults and minimums (§12.7); **executing on by default** on every admitted person's devices, with tiers, caps and names used for nothing else (§6.7); group keeping and seat replacement (§12.4) | **private by default** (`split`) without naming anybody, with wide participation |
+| **2** ([plan](PRIVATE_COMPUTE_PHASE2-4.md)) | standing tasks: firing as paid work, hourly roots, batched pay, powers; standbys for trusted inputs; receipts and TOPLOC for model calls | the owner's ongoing tasks, in `trusted` |
+| **3** ([plan](PRIVATE_COMPUTE_PHASE2-4.md)) | `split` with three named executors on our own engine; abort and redo; one-use keys in asks and refunds to sealed names (§13); **the `hidden` contract through Spec 28 §6.6** for anonymous funding | private general work among trusted-not-to-collude operators; anonymous asks |
+| **4** ([plan](PRIVATE_COMPUTE_PHASE2-4.md)) | drawn groups of 31 (Shamir over a Galois ring, with abort), one place per person, domains, resharing for long-lived secrets, dispute control; `withstand` with domain defaults and minimums (§12.7); **executing on by default** on every admitted person's devices, with tiers, caps and names used for nothing else (§6.7); group keeping and seat replacement (§12.4) | **private by default** (`split`) without naming anybody, with wide participation |
 | **5** | `keyed` on B12: matching and scoring with extraction, flooding and rate limits (§10); task keys opened by keyholders | private linear work with no group |
 | **6** | the `chronolog-secret` crate, the CT-Wasm-style checker, the Wasm-to-circuit compiler | one source for every mode |
 | **7** | `keyed` logic: Poulpy or OpenFHE on integer NTT, GPU executors, the BGV-to-LWE hybrid | private logic with no group |
@@ -717,7 +725,7 @@ Anonymous commissioning needs the `hidden` contract. Its list before any ledger 
 
 ## 16. Decisions that are the owner's
 
-1. **The size and threshold of drawn groups** (21 with `t = 10` proposed), and the assumed share `p` of dishonest executors. It is the same question as Spec 10's `L`, for executors.
+1. **The size and threshold of drawn groups** (31 with `t = 13` proposed), and the assumed share `p` of dishonest executors. It is the same question as Spec 10's `L`, for executors.
 2. **Whether a trusted server may be the default for model calls** once the user has named one, or must be named for each task.
 3. **TFHE-rs's commercial patent licence**, against Poulpy or OpenFHE.
 4. **Trusted hardware**: excluded, or allowed as `hardware`, with ECDSA attestation and a vendor root.
@@ -725,7 +733,7 @@ Anonymous commissioning needs the `hidden` contract. Its list before any ledger 
 6. **The fallback for trusted inputs** while the owner is away: a standby, the keyholders' label, or both.
 7. **Rate limits for matching answers**, per person and period, as a default for the kit.
 8. **Whether a task key held by keyholders** (§7.1) is acceptable for private decisions while the owner is offline, or only `split` may do that.
-9. **Default collusion tolerance and domain minimums** (`c = 10`, `d = 0` proposed), and whether dropout tolerance may trade risk.
+9. **Default collusion tolerance and domain minimums** (`c = 13`, `d = 4` proposed), and whether dropout tolerance may trade risk.
 10. **Executing on by default**: tier limits, default caps (charging, unmetered, 25% of a core), and whether phones may hold seats in `split` runs at all.
 11. **Who pays executors:** commissioners per run class, plus a rough reward for standing ready from the ledger or not.
 12. **Who runs the relay**, which anonymity of commissioners and of executor names rests on.

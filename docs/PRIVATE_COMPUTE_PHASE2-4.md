@@ -1,0 +1,630 @@
+# Private computing, phases 2 to 4: what to build, and who builds which part
+
+Status: plan, 1 January 2027. Nothing here is built, and no cryptographer has seen it. It makes rows 2, 3 and 4 of [PRIVATE_COMPUTE.md](PRIVATE_COMPUTE.md) ("PC") §15 concrete, on top of [phase 1](PRIVATE_COMPUTE_PHASE1.md) ("P1") and by the rules of [PRIVATE_COMPUTE_PROOFS.md](PRIVATE_COMPUTE_PROOFS.md) ("PP"). Where PC differs in detail, this decides.
+
+Marks: **[ours]** is a composition of our own that needs outside review before value rests on it. **[calc]** was calculated for this text and not measured. **[lit]** is from the literature. What is said of existing code was read in the code. Papers on eprint.iacr.org could not be opened from here, so what is said of those is from their abstracts and from other papers, and is marked **[abstract]**.
+
+---
+
+## 1. In short
+
+- **The engine is our own, in Rust, as one module that runs natively, in Node, in browsers and on phones.** MP-SPDZ stays as the reference that our tests compare with, and is never shipped (§2).
+- **Two sharings, one engine.** Three named seats: replicated shares over `Z_2^64` and bits. Drawn groups: Shamir over the Galois ring `GR(2^64, 5)`, whose remainder mod 2 is the field of 32 elements, so words and bits are one code. Both count exactly as Wasm does. That settles F3 of PP.
+- **A group computes with exactly `2t + 1` seats.** More would give a cheater redundant answers to compare, which is how four published protocols were broken in 2026 (§2.4). Further seats stand by.
+- **Comparisons are the price of drawn groups.** One 64-bit word taken apart into bits costs each seat about 55 B among three named seats and about 8 KB among 31 drawn ones **[calc]**. Multiplying is cheap in both.
+- **The design's risk numbers were too low.** Liars are always awake and honest phones are not. With a third of the honest awake, 5% dishonest among the enrolled is 15% of those drawn from (§6.2).
+- **Default drawn group: 31 seats, 14 needed to read, 27 to compute, 4 may be away.** PC's 21 seats with all 21 online can compute only a third of the time at 95% uptime.
+- **A private run need not wait for the next draw.** Groups are drawn for an hour ahead. Somebody's own data goes to one of them at once. Waiting for the next seed is needed only where others rely on the result or add data of their own (§6.3).
+- **A group's decision reaches the log as 32-byte secrets that the owner prepared,** and not as 14 signatures (§5.6) **[ours]**.
+- **Nothing is called anonymous before hidden coins and names exist and were reviewed.** They are in phase 3 and have a gate of their own (§5.7).
+
+**Can start now:** Z1, Z2, 2A, 2F (measuring), 3A, 3B, 3G, 3S, 4A (§7).
+
+---
+
+## 2. Decision: which engine computes on shares
+
+### 2.1 What there is today
+
+Read on 1 January 2027 in the projects' repositories, release notes and documentation, and in a survey of 33 frameworks of December 2026 ([arXiv 2612.01541](https://arxiv.org/pdf/2612.01541)).
+
+| | Licence | Three seats, one may cheat | 21 to 31 seats, up to half may cheat | Names a cheater | Browser, phone | Post-quantum | Programs |
+|---|---|---|---|---|---|---|---|
+| **[MP-SPDZ](https://github.com/data61/MP-SPDZ)** 0.4.4 (Oct 2026), C++ | BSD-3-Clause, CSIRO | yes: Rep3, PS, SY, over `Z_2^k` and bits | **only over a prime field** (`malicious-shamir`, `sy-shamir`). Its **ATLAS is semi-honest**. Nothing over `Z_2^k` beyond 4 seats | no | neither is documented. Needs GMP, libsodium, OpenSSL, Boost, a pair of TCP connections for each two seats | shares yes; its channels are TLS with certificates made by `setup-ssl.sh`, and its documentation speaks of no post-quantum option | Python-like `.mpc`, compiled to bytecode of its own |
+| **[Polytune](https://github.com/sine-fdn/polytune)** 0.2 alpha, Rust | MIT | yes, and even if all others cheat | in principle; every seat garbles for every other | no | **browser example** | **no**: `curve25519-dalek` in its oblivious transfer | Garble, bits only |
+| **[SecretFlow-SPU](https://github.com/secretflow/spu)** | Apache-2.0 | semi-honest | no | no | no | – | Python (XLA) |
+| **[co-snarks `mpc-core`](https://github.com/TaceoLabs/co-snarks)**, Rust | Apache-2.0 | for proofs about hidden witnesses; fields of elliptic curves | Shamir, for the same | not stated | – | its proof systems aren't | Circom, Noir |
+| **[IPA](https://github.com/private-attribution/ipa)**, Rust | MIT | yes, for one query | no | no | no | – | none; last change Feb 2026 |
+| **[JIFF](https://github.com/multiparty/jiff)**, **[MPyC](https://github.com/lschoe/mpyc)** | MIT | semi-honest (MPyC; JIFF mainly) | Shamir over a field, semi-honest | no | JIFF yes | – | JavaScript, Python |
+| HoneyBadgerMPC | GPL-3.0 | – | `t < n/3` | – | no | – | untouched since 2021 |
+
+CrypTen is archived. No maintained framework has what phase 4 needs: many seats, cheating caught, whole numbers mod `2^64`, a cheater's pair named, and seats in a browser.
+
+### 2.2 Against MP-SPDZ as what runs
+
+1. **It lacks the protocol.** For drawn groups it has prime fields only. There each Wasm word needs a proved range, and every product that wraps costs a conversion to bits.
+2. **It lacks identification.** An abort that names nobody lets one of 31 stop every run for ever.
+3. **It doesn't reach the seats.** Executing on by default means phones and tabs. It would have to be ported to Wasm, its network replaced, and then it is ours to keep.
+4. **Nothing can be proved of it,** and its record shows that this matters. The release notes of July and October 2026 alone list seven security fixes, among them "insufficient checks in Rep4" and "earlier checking in malicious replicated secret sharing". That isn't sloppiness: it has over 40 protocols, and we need two.
+
+### 2.3 For our own, and what it costs
+
+- **Small.** Two sharings, five protocols (§5.3), no oblivious transfer, no garbling, no lattice encryption, no floats, no network code inside. By the look of `rust/he` some 5,000 lines **[est.]**.
+- **Portable.** One Rust crate without `std`, compiled as the others are, with the same module everywhere.
+- **Provable** where errors hide: that a gate's shares stand for the right word, that a cheater's every message amounts to a number added to a result, that the check finds it with a counted chance (Lean over the Rust, §8).
+- **The price:** it is our own cryptographic code. The *protocols* are published; the *combination over our ring*, and naming a pair in it, are **[ours]**. So phase 3 has a gate of outside review, and until then it runs for its owner's own data and says so.
+
+**MP-SPDZ remains useful in three ways:** it runs the same circuits on the same public inputs in our checks (package 3G), it gives the speed that ours is measured against, and it is a second opinion on gadgets. Its BSD licence allows all that, and none of it is distributed.
+
+### 2.4 Three rules for the engine, learnt from others' faults
+
+- **No redundancy in flight.** Brüggemann and Schneider ([EUROCRYPT 2026](https://encrypto.de/papers/BS26.pdf)) broke Trident, Fantastic Four (also in MP-SPDZ) and Quad. The cheater gives one honest seat a wrong message. Later that seat and another honest one send the cheater two different answers that should be equal, and the difference shows a secret wire. With exactly `2t + 1` seats, any `t + 1` honest ones, each honest seat's shares fit *some* value, and nobody is ever sent the same thing twice. So: three for `t = 1`, and never more than `2t + 1` sending in a group.
+- **A check answers with one bit for the whole segment.** Never which part of it failed, until the identification of §6.5, which works on masked values alone.
+- **No protocol whose abort can depend on a secret:** no garbled circuits, no oblivious transfer. This also excludes dishonest-majority groups until phase 8 opens the question again (the ["Off-Key" attack](https://eprint.iacr.org/2026/2533) on that family is of 2026 **[abstract]**).
+
+### 2.5 Patents to have looked at
+
+[US 11,050,762](https://patents.google.com/patent/US11050762) (Bar-Ilan University and NEC; listed as active until September 2039) claims naming a malicious party by comparing share values with agreed ones and replaying the protocol from them. [US 11,818,255](https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/11818255) has the title "Batch-wise verification of multiparty computations"; its claims were not read. Detection with abort for three seats does not name anybody. Naming does (§6.5). **A patent lawyer reads both before phase 4 is released.** The same question would stand with any engine that names cheaters.
+
+---
+
+## 3. What the design said that doesn't hold
+
+Corrected in PC as well, except where a row says otherwise. F-numbers are PP's §3.
+
+| PC | What is so | What follows here |
+|---|---|---|
+| §5.1, §15: MP-SPDZ's `sy-rep-ring`, later ATLAS "with abort" | §2 above. ATLAS there is semi-honest | own engine |
+| §6.1: Shamir for 21 over 64-bit numbers (F3) | even numbers have no inverse | `GR(2^k, 5)`, good for 31 seats |
+| §6.4: one random combination catches a bad dealing (F4) | not in `Z_2^64` | 64 combinations with coefficients 0 and 1. That needs additions only, holds in any ring, and also shows that each secret is a word and no other ring element (§6.4) |
+| §6.4: an input of 100 KB to 21 is 2.1 MB | a word of 8 B is 40 B in the ring, and `t` of the shares can be seeds | `(n − t) · 5 · x`: 9 MB for 31 seats **[calc]**. Typical inputs are a few KB |
+| §6.1: 21 seats, `t = 10`; the table by share of dishonest | §6.2: nobody may be away, and the awake are worse than the enrolled | 31, `c = 13`, `d = 4`; risk reckoned over enrolled and awake |
+| §6.2: the seed of the period *after* the request | an hour's wait before every private run | needed only if others rely on it (§6.3) |
+| §6.2, §6.3: two different caps for a provider (F8) | | `⌊(k − 1)/2⌋` seats, one function |
+| §6.5: at most `t` redos (F2) | replacements may be dishonest too | `redos` is a number in the request, 2 by default |
+| §6.6: Shamir goes on with any `t + 1` (F6) | that keeps a secret; computing needs `2t + 1` | |
+| §7.4: top 10 of 10,000 in `split` takes "seconds" | 10,000 comparisons of 32-bit numbers send about 20 MB for each of 31 seats **[calc]**, and a few round trips for each of 14 rounds | fine on a home connection, not on a phone. Linear part `keyed` (phase 5), or three named seats |
+| §9.2: in `trusted` any executor may fire a task | only those to whom the input was sealed can run it | the named one, then its standbys in order |
+| §9.4: hourly roots, and content fetched only when challenged (F9) | then it can be kept back | the hour's file is declared content, so the log takes the root only when the file is there |
+| §7.5: "the group opens the outputs to the ledger" | 14 signatures are 50 KB for each act | prepared secrets (§5.6) |
+| §13.7: one-use keys and sealed refunds in phase 2 | without hidden coins the payment beside them names the payer | the fields come with the coins, in phase 3 |
+| §6.7: phones execute by default | iOS suspends apps soon after they leave the screen, and a tab works while it is open | phones take seats while the app is open, in short runs. Long roles go to machines that stay on |
+| §3.2, §8.5: one ledger contract over all requests | a job, a task and a group end in different ways, and each has its own laws | three contracts over the same proved bases. Whether they become one is decided when all three stand |
+
+---
+
+## 4. Phase 2: standing tasks
+
+**What a user gets:** `chronolog every 1h ./watch.wasm --in portfolio.bin --on <server> --standby <server2> --may-pay <account> --at-most 50/day`. It runs while they are away, acts within its limits, is paid, and is checked. Mode `trusted`; the same record carries `split` from phase 3 on.
+
+### 4.1 The record: `chronolog-task/v1`
+
+Canonical JSON, exactly these fields. Hashing, hex and refs as in P1 §3.
+
+```text
+{ format,
+  work:    ref           P1's work, public or sealed. Its record is that of a run without the slot's part (§4.3)
+  base:    64 hex        the run id of that record, or its commitment if sealed
+  sealed:  boolean
+  maxFuel: integer       for each firing
+  runs:    { mode: 'trusted', executor: 64 hex, standby: [64 hex] }          at most 3 standbys, in their order
+         | the split form of §5.1
+  when:    { every: ms, first: ms }                                          every ≥ 60,000
+         | { row: { log, domain, path }, atMost: n, per: ms }                whenever that row has changed
+  reads:   [ { log, domain, path } ]                                         at most 16 rows of other domains or logs
+  fetch:   [ name ]                                                          requests to outside that the program may make (docs/PROC_HTTP.md)
+  carry:   boolean       the output's file `carry` is the next slot's input
+  untilMs: integer       at most a year ahead
+  graceMs: integer       when the next one steps in. At least 60,000
+  act:     null | { most: 0..65536, waitMs, lateMs } }
+```
+
+| Value | Is |
+|---|---|
+| task id | `sha256('chronolog-task/v1' ‖ 0 ‖ canonicalJson(task without format))` |
+| draft id | the same under `'chronolog-task-draft/v1'` without `work`: what the boxes are bound to |
+| `K` | 32 random bytes, one for the task. Sealed to the executor and each standby as P1's `wrap`, with `aad = draft id ‖ seat number` |
+| input key | `HKDF(K, '', 'chronolog-task-work/v1', 32)`, in the place of P1 §3.3's |
+| slot key `K_n` | `HKDF(K, '', 'chronolog-task-slot/v1' ‖ u64be(n), 32)`. **From here on it is P1's `key`**: salt, output key and the 40 bytes follow from it as P1 §3 says |
+
+So a dispute over slot `n` opens the input key and `K_n`, and no other slot's output. Whoever gets the input can of course run other slots whose rows they can read; the command says so.
+
+**Who can read** is the executor and every standby. A device compares that with the person's floor for this data as PP §5.1 has it.
+
+### 4.2 Slots
+
+- `every`: slot `n` is due at `first + n · every`. Times are whole milliseconds; `due(task, n)` refuses anything after `untilMs`.
+- `row`: slot `n` is the `n`-th finished state of the row's domain in which its value differs from the one before, at most `atMost` in each `per`. Who decides is the sequence of signed states, and nobody's impression.
+- **What a slot reads is fixed:** the rows of `reads` in the last state of each domain that is final with a time `≤ due`. So two honest executors read the same, and a wrong row is a wrong answer. Each is shown as [SHOWN.md](SHOWN.md) §2 has it.
+- **Requests to outside** are no facts anybody can repeat. Their receipts become part of the slot's record, so the run can be repeated *given* them. That they are true is the executor's word, and the basis of the result says `claimed`.
+
+### 4.3 The run of a slot, and its leaf
+
+`recordOf(base record, n, due, rows, receipts, carry)` is a pure function that adds one input `slot` with these five to the base record. Its run id, output, 40 bytes: as P1.
+
+```text
+fresh = sha256('chronolog-task-fresh/v1' ‖ 0 ‖ canonicalJson({ rows: [[state root, path, value hash]], receipts: [ref], carry: hash or null }))
+leaf  = sha256('chronolog-task-leaf/v1' ‖ 0 ‖ salt_n ‖ task id ‖ u64be(n) ‖ fresh ‖ result 32 ‖ units 8 ‖ sha256(output blob) ‖ act 32)
+```
+
+`act` is the hash of §4.5's act, or 32 zeros. `salt_n` is P1's salt from `K_n`: without it a leaf says nothing, not even whose it is.
+
+### 4.4 The beat
+
+Each executor writes one entry in each period of `beatMs` (an hour by default, 5 minutes at least, its own offer) in which it had something due:
+
+```text
+beat { period, count, root, file: ref }          root over the leaves in ascending order, by the tree of rust/core/tree
+file = 'chronolog-task-beat/v1' ‖ 0 ‖ count ‖ leaves ‖ the sealed outputs, each padded to the next power of two from 256 B
+```
+
+- **The entry declares `file`.** So no root counts whose outputs are not to be had (F9), and the owner finds their output by working out its leaf.
+- An output equal to the slot before it is left out, and the leaf still names it. A run that does nothing costs 32 bytes in a file, and nothing on the log.
+- **Who steps in:** a task's slot belongs to seat 0 of `executor, standby…` until `due + graceMs`, to seat `j` from `due + j · graceMs`. Seat `j` runs if no earlier seat's beat for that period is there by then. Two that both ran harm nobody: a slot is paid once, to the first in the order whose beat has it, and acted on once.
+- The default shows a failure after up to an hour and the grace. Who needs it faster takes an executor with a shorter beat.
+
+### 4.5 Acting
+
+An entry `act { task, n, what, opening }`. `what` is one of:
+
+- **pay from money set aside** for this task: `{ to, amount }`, to those that the task names, within `total` and `perPeriod`. Works without anything new in accounts;
+- **use a power** of the owner's that was given to the task (docs/POWERS.md): any word of any program that the power allows. After powers have landed.
+
+| Rule | |
+|---|---|
+| once | the row's key is `(task, n)`. A second act for a slot is refused |
+| in time | between `due` and `due + act.lateMs`, by `ctx.before` |
+| `opening` | the leaf's parts, so that the act and the claimed output belong together. It may come before the beat. A beat without that leaf makes the act a fault |
+| `waitMs` | 0: counts at once, bounded by its limits and the executor's bond. More: stands as announced, and the owner or a checker can stop it meanwhile. The command asks, and proposes 0 if the limit for a period is at most the bond, else an hour |
+
+### 4.6 Paid: the contract `tasks`
+
+A contract of its own in the ledger, with the bases `compute_sla` and `dispute` as they are after package E. Its `checkers`, windows and rates are its opening's, as in P1 §6. Codes as P1 §6.
+
+| Operation | Who | Input | Does |
+|---|---|---|---|
+| `offer`, `withdraw` | executor | as P1, and `beatMs`, `leastPrice` for 10^9 units, `leastEach` for a slot | as P1 |
+| `begin` | owner | `{ task, seats, priceUnits, priceEach, perPeriod, escrow, aside }` | takes `escrow` (for work) and `aside` (for acts); locks for each seat `bond_required(perPeriod, effective_bond_bps)` |
+| `take` | each seat | `{ task }`, within `takeMs` | until then nothing is locked for that seat; one that doesn't is passed over |
+| `top_up`, `end` | owner | | `end`: no slot after now; rest goes back after the last bill's window |
+| `beat` | executor | §4.4 | keeps root and count for `keepMs` |
+| `bill` | executor | `{ period, lines: [{ task, done, units }] }`, at most 256 lines | one for each executor and period of pay (a week); for each line locks what it claims, at most `perPeriod` |
+| `question` | owner, standby, or a checker | `{ task, n, bond }` | asks for slot `n` of a billed period |
+| `answer` | the billed executor | `{ leaf's parts, path to the beat's root }` | settles whether it was *done*. Whether it is *right* is the checkers' note `result/<base64 of the leaf>`, as in P1 |
+| `act` | a seat | §4.5 | pays from `aside` |
+| `settle` | anybody | `{ executor, period }` | P1's table for each line, with the bill in the place of the claim |
+
+- **Unanswered question: that period's whole line is lost,** with the lock for it. So is a leaf that the checkers found wrong. A `done` above the number of slots due is refused at once.
+- **The bond is for each open bill line** and not one for all (F1): it is locked anew for each period, and `settle` frees it.
+- **Spot checks.** In `trusted` only the seats and the owner can check, since checking is reading. A standby runs a slot of the executor's again with the chance `check`, by a coin of its own after the beat is final, and is paid `priceEach` for each that it lists in its own bill as *checked*. If the owner's floor allows no standby, the owner's device checks when it is on.
+- **What stays weak:** a standby that is the executor's friend. The page says "checked by <name>", never "checked".
+
+**Laws (Lean):** `tasks_keep` (escrow, `aside`, locks and bonds add up over any order of steps); `act_once`, `act_within` (never above `total` or `perPeriod`, from the base `rights`, no limit of our own); `line_silent` (an unanswered question never pays); `line_honest`; `seat_order` (who is paid for a slot is one, and the same for all); `ends_come` (no money stuck).
+
+### 4.7 Unpaid: the program `tasks` in Chronolog
+
+A batch program in Rust like the `he` program, for one's own server and friends: `begin`, `beat`, `question`, `answer`, `act` (by a power only), `end`. It calls the same crate `standing` as the ledger's contract. Limits: 64 tasks for an owner, 1,024 in all, 256 beats kept for an executor.
+
+### 4.8 Model calls and outside services
+
+```text
+chronolog-model-receipt/v1 { format, model: weights' sha256, tokenizer: sha256, quantised: text, prompt: hash, params, seed,
+                             output: hash, tokens: integer, marks: ref }          open weights
+chronolog-outside-receipt/v1 { format, url, request: hash, response: ref, atMs, signature: null | { key, ml-dsa-65 } }
+```
+
+- `marks` are TOPLOC's fingerprints of activations ([arXiv 2501.16007](https://arxiv.org/abs/2501.16007)): a checker with the same weights runs the prompt and the given output through once and compares. It also holds each token against what `seed` and the probabilities give, or a server could run the right model and write another text.
+- **The verdict stays P1's:** whoever finds the receipt within the measured tolerance records the claim's own 40 bytes, otherwise their own or `ff`. So no contract changes. This gives back what P1 §6.1 counts as lost.
+- **The tolerance is measured and written beside the result,** with the rate of false alarms for each pair of GPU kinds and each quantisation. No proof is claimed.
+- A closed model's answer is its receipt and nothing more. Repeating it is a sample, judged by a person or a verifier that the task names.
+
+---
+
+## 5. Phase 3: split among three named executors
+
+**What a user gets:** `chronolog run ./score.wasm --in prefs.bin --private --with a,b,c`, and the same for `every`. None of the three can read the input alone. Two of them together can, and the command says so, with their names.
+
+### 5.1 The request
+
+P1's `chronolog-run-request/v1` with another form of `runs`:
+
+```text
+runs: { mode: 'split', scheme: 'rep3-v1' | 'gr32-v1',
+        group: { named: [3 ids] }                                              phase 3
+             | { drawn: { n, c, d, class: 'short' | 'steady', when: 'now' | 'next' } }      phase 4 (§6)
+        redos: 0..7,
+        owners: [ id ],                 whose data it is. One: the asker
+        opens: [ { name, to: 'reply' | 'log' | id } ] }                        which outputs come out, and to whom
+circuit: ref                            what the group computes (§5.2)
+reply:  base64 of 1,184 B               the asker's ML-KEM key for this request alone
+```
+
+- `circuit` must be what the pinned compiler makes of the work's `fn`. Each seat checks the derivation's claim, or compiles itself. The request names both, so a person is shown the *program*.
+- The public part (program, sizes, public inputs) is P1's work. **Hidden inputs are never in it.** They come as dealings (§5.4).
+- `$builders` and the contract `compute` keep refusing this form. Split requests go to the program `groups` (§6.6), which phase 3 already needs for named groups.
+
+### 5.2 What the engine is given
+
+The compiler is the Wasm interpreter run over wires (PP §5.10) and is described in `SECRET_PROGRAMS.md` by its builder. **The engine needs only six kinds of gate,** each for words of `k = 1, 32, 64` bits:
+
+| Gate | Means | Costs |
+|---|---|---|
+| `in` | the next word of an owner's dealing | – |
+| `lin` | `c + Σ c_i · w_i mod 2^k`, `c` known | nothing |
+| `dot` | `Σ x_i · y_i mod 2^k`, any length | one product, one round |
+| `split` | a word into its `k` bits | §5.3 |
+| `join` | `k` bits into a word | as `k` products of bit and word, one round |
+| `out` | an output, by name | – |
+
+- **`xor` is `lin` and `and` is `dot` for `k = 1`.** Comparing, shifting by a hidden amount, dividing and choosing are gadgets of these, made and proved by the compiler (PP §5.10). So the engine has no comparison, and a gadget is proved once for all engines.
+- The file lists gates in layers: all gates of a layer depend on earlier ones only. Repeated bodies may be written once with a count, which the compiler plans as its second step; the engine reads both.
+- **If `SECRET_PROGRAMS.md` chooses other names or finer gates, that document decides, and 3B adapts.** The engine must not need more than this table.
+- `cost(circuit, scheme, n, t) → { bytes for each seat, rounds, products }` is a pure function. The page shows it, and the price follows from it.
+
+### 5.3 The engine
+
+A state machine without network, clock or random source of its own: `seat.step(messages in) → messages out`. Randomness comes in as a 32-byte seed from the device. Five protocols:
+
+**(1) Linear gates** are local in both sharings.
+
+**(2) Products.**
+
+| | `rep3-v1` | `gr32-v1` |
+|---|---|---|
+| share of a word | two of three parts of `x = x_1 + x_2 + x_3 mod 2^k` | a value of a polynomial of degree `t` over `GR(2^k, 5) = Z_2^k[X]/(X^5 + X^2 + 1)`, at the seat's own point. The 31 points are those whose remainders mod 2 are the 31 numbers of `GF(32)` other than 0 |
+| a product | Araki and others 2016: each seat sends one word; masks from seeds shared in pairs | Damgård–Nielsen 2007: each seat sends its share of `xy + r` to one seat, which opens it and sends the sum back. The seat that opens changes with each batch |
+| each seat sends | `k` bits | `3 · 5k` bits **[calc]**: one element for making `r` ahead, with seeds in place of most shares, and two for opening |
+| for 64-bit words; for a bit | 8 B; 1 bit | 120 B; 15 bits |
+
+**(3) Random numbers ahead** (`gr32-v1`): pairs of sharings of one hidden `r`, of degrees `t` and `2t`, 14 from every 27 dealers; and random bits by a square root in the ring: take a hidden odd `a`, open `a²`, and `a` over the known root is `±1`. It works modulo `2^(k+2)`, so 64-bit words need 66-bit arithmetic there and nowhere else. **The same share, taken mod 2, is a share of the same bit for `k = 1`,** so no second kind of random bit is needed. All of this depends on no input, and a standing group makes it while its devices are idle.
+
+**(4) Taking a word apart.** `rep3-v1`: each part is known to two seats, so it is shared as bits without a message, and two adders add the three. `gr32-v1`: open `x + r` for an `r` whose bits are shared, and subtract `r` bit by bit.
+
+| Each seat sends, **[calc]** | `rep3-v1` | `gr32-v1`, `t = 13` |
+|---|---|---|
+| `split` of 64 bits | about 55 B | about 8 KB |
+| `split` of 32 bits | about 30 B | about 2 KB |
+| rounds | about 8 | about 8 |
+
+**So the compiler should know the scheme's prices:** narrow words, and products before comparisons. A second way to make random bits that costs less is the first thing to look for once it is measured.
+
+**(5) The check,** at the end of each segment of at most 2^20 products and before anything of it leaves the group: a random combination of all products, over `GR(2^k, 45)`, which contains the ring above, halved again and again to one product that is opened under a mask (after Goyal and Song 2020 and Boneh and others 2019 **[abstract]**; over our ring **[ours]**). The same combination covers every opened number. The answer is one bit. A wrong product gets through with a chance of about `2^-40` **[calc]**. Communication grows with the logarithm of the segment.
+
+**What is fixed by the scheme's name:** ring, points, degree of the check, hash, order of messages. Another choice is another name.
+
+**Between seats:** every message is sealed under a key of the two (ML-KEM-768 from both sides, as `pair-keys.ts` does), with request, attempt, layer and a count in the additional data. It can go over a link, a byte stream or through another seat. The engine does not rely on what carries it.
+
+### 5.4 Dealing the inputs (`rep3-v1`): `chronolog-split-dealing/v1`
+
+```text
+'chronolog-split-dealing/v1' ‖ 0 ‖ draft id ‖ owner ‖ attempt ‖ words
+  ‖ h_1 ‖ h_2 ‖ h_3                    h_i = sha256('chronolog-split-part/v1' ‖ 0 ‖ draft id ‖ i ‖ κ_i)
+  ‖ three boxes: mlkemSealBase(seat's key, κ_i ‖ κ_{i+1}, info = 'chronolog-split-box/v1', aad = draft id ‖ owner ‖ attempt ‖ seat)
+  ‖ body = x − x_1 − x_2, sealed with κ_3                       x_1, x_2 = the stream of κ_1, κ_2
+```
+
+- **No dealer can give two seats different parts:** both decrypt the same body under keys that fit the same hash. A box that doesn't open is shown as in HOMOMORPHIC.md §5.4, and convicts the dealer or the complainer.
+- Size: the input and about 3.7 KB. Declared content of the entry that asks, or, with several owners, of each owner's own entry `deal`.
+- `attempt` counts redos. **Each redo needs a new dealing with new keys.** So with one owner away, a redo waits for them unless they dealt ahead for `redos` attempts, which a standing task does.
+
+### 5.5 The run, and its end
+
+```text
+ask ─► each seat: take │ refuse ─► pair keys ─► layers, checks ─► outputs ─► done
+```
+
+1. **Outputs to `reply`:** each seat seals its share to the asker's one-use key. No seat ever sees the output. With three seats the asker gets every part twice. If two don't fit, the output is refused; if the two misfits have one seat in common, that seat lied.
+2. **Outputs to the log:** §5.6.
+3. **`done`**: `H('chronolog-split-done/v1', request, attempt, group, circuit, the three sealed outputs' hashes)`, as a leaf in each seat's beat (§4.4). Two seats with the same leaf are enough, since one of them is honest.
+4. **Failed check:** all stop, nothing opens. In phase 3 the run says "one of a, b, c cheated or is broken", and the asker names others. Which one is not said before phase 4. A seat that is merely gone is named, and after `waitMs` the run fails the same way.
+5. Nothing is ever redone in another mode, nor with fewer seats.
+
+### 5.6 A decision that reaches the log: prepared secrets **[ours]**
+
+A group's output can be opened to everybody. But the log has to know that it *is* the group's output, and ML-DSA signatures of `k` seats would be 50 KB for each act.
+
+**Every owner of data prepares secrets, and the circuit hands out those that fit the result.**
+
+```text
+for act j < J, place b < B, value v ∈ {0, 1}:   T[j][b][v] = 32 random bytes
+leaf_j = sha256('chronolog-outcome/v1' ‖ 0 ‖ task or request id ‖ owner ‖ j ‖ all sha256(T[j][b][v]) in order)
+root   = over leaf_0 … leaf_{J−1}, in the request
+```
+
+- The `T` are further hidden inputs. For an act word of `B` bits the circuit's output is, for each place, the one secret that belongs to the bit (a choice between two words, cheap). If there is nothing to do, zeros come out.
+- **`act { j, word, secrets, the other hashes }`** counts if all hashes fit `leaf_j`, for *every* owner, and `j` was not used. Any one seat can post it, and no seat can change it. **The word begins with the slot's number** (32 bits), so an act that was held back is worth nothing later. Each bit takes 64 B, so a yes or no comes to about 2 KB and a 64-bit amount to about 6 KB, for each owner **[calc]**.
+- *Forging takes the secrets that were not opened:* more than `t` seats, or **the owner who made them**. For their own account that is no gain. With several owners each has their own `T`, and all must fit, so no single owner can.
+- Also for an output that nobody acts on but that others rely on.
+
+### 5.7 Anonymous asking
+
+**Gate: nothing of it is offered, or called anonymous or private, until ledger Spec 28 §6.6 is met to its last line, the review from outside included.** It needs four things in this order:
+
+1. **Seats in two halves and names** (PROOFS_BY_DESIGN.md §10.7, steps 1 to 6): the circuit in `rust/zk-seat` with two digests and the seat's number in every mark; the mark for a place. Phase 4 draws executors by that mark.
+2. **The contract `hidden`** (Spec 28 §6, Spec 13 §4): rows, `ready`, `pay`, `undo`, `gather` as they stand there. The word "this statement was shown" is the ledger's tested laws (C5) and comes before it.
+3. **Asks from a purse.** In `compute`, `tasks` and `group_work` a buyer may be a *purse key* in place of an account:
+
+```text
+anon = { key: the purse's ML-DSA-65 key, class: 0..15, back: 32 B sealed name, reply: 1,184 B, root of the relay's day key }
+```
+
+   - `class` is a price class: whole powers of two of the asset's unit, fixed in the market's opening. The surplus goes to `back`, in the same step as the pay, whatever the end.
+   - The ask, the payment and the signature are one entry. No account is in it. Entry, content and answer go through the relay (`packages/relay`), and **without the relay the device refuses**.
+   - `back` is used once. A challenge bond comes from another purse, with a `back` of its own.
+   - Sizes of work, dealing and output are padded to powers of two, always, also for those who ask by name. Otherwise the padding would mark the others.
+4. **What a person is told:** an estimate of how many others asked for this class and program in the last week, rounded down. Below 1,000 a warning; below 100 the word anonymous isn't used (PC §13.4).
+
+**What stays visible whatever we do** is PC §13.6. A standing task joins all its own runs, since it is one thing.
+
+### 5.8 Paid: the contract `group_work`
+
+| Operation | Who | Does |
+|---|---|---|
+| `offer`, `withdraw` | executor | as `compute` |
+| `ask` | buyer or purse | `{ request, seats or 'drawn', price for each seat, escrow, deadlineMs }` |
+| `done` | anybody | shows the leaf in the beats of `k` seats (2 of 3; `c + 1` of a drawn group) |
+| `question` | the buyer | "no seat's output opens" or "the parts don't fit": each seat has to show its sealed output as content |
+| `part` | `k` seats | names a pair in dispute (§6.5). Both are out of this run, unpaid, and each gets the mark `disputes + 1` |
+| `settle` | anybody | pays each seat whose leaf agrees, the rest back |
+
+- **No bond is lost for a dispute,** since one of the pair is honest. Somebody whose disputes name three *different* partners within `barMs` is barred: an honest seat gets there only by meeting three cheats.
+- **Silence pays nobody,** and a run that failed pays nobody. So a cheat can cost the honest seats their work. That is the price of not knowing who it was; prices have to carry it.
+
+---
+
+## 6. Phase 4: drawn groups, on everybody's devices
+
+### 6.1 Shape
+
+`n = 2c + 1 + d`, `k = c + 1` to read, `2c + 1` compute. Spare seats take in what the others open and send nothing until a segment's check has passed and all agree on the hash of what was opened. Only then can one of them take the place of a seat that left.
+
+| `n`, `c`, `d` | bad group at 5% | 10% | 20% | enough seats there, each up 90% | 95% of the time | |
+|---|---|---|---|---|---|---|
+| 21, 10, 0 (PC) | 1.1·10^-9 | 1.4·10^-6 | 9.7·10^-4 | 0.11 | 0.34 | stops all the time |
+| 31, 12, 6 | 1.1·10^-9 | 3.6·10^-6 | 4.4·10^-3 | 0.97 | 0.999 | |
+| **31, 13, 4** | **7.2·10^-11** | **5.0·10^-7** | **1.3·10^-3** | 0.81 | **0.98** | **proposed** |
+| 31, 15, 0 | 2.2·10^-13 | 6.9·10^-9 | 8.8·10^-5 | 0.04 | 0.20 | only to *keep* a secret |
+| 45, 20, 4 | 5.6·10^-16 | 3.4·10^-10 | 5.1·10^-5 | 0.53 | 0.93 | needs a ring of degree 6 |
+
+**[calc]**, drawing with replacement. "Enough there" is for the whole run without a replacement; with one the run pauses and goes on. Groups above 31 need `GR(2^k, 6)`, at a fifth more traffic, and another scheme name. They are not built before somebody needs them.
+
+### 6.2 The risk that is shown
+
+**Dishonest devices are always awake.** So the group is drawn from `awake = bad + honest · uptime`, and it is `bad` of *those*. Ledger Spec 10 §5 and §6 reckon that way for voters, and PC did not.
+
+`risk(n, k, awake, ⌈f · enrolled⌉)`, drawing different people, rounded up, for `f` = 1, 5 and 20% (PP §5.12). For 31 seats and 14 to read:
+
+| Enrolled | Honest awake | 5% dishonest | 10% | 20% |
+|---|---|---|---|---|
+| 1,000 | 90% | 5.0·10^-11 | 8.5·10^-7 | 2.6·10^-3 |
+| 1,000 | 50% | 6.6·10^-8 | 3.2·10^-4 | 0.11 |
+| 1,000 | 30% | 1.9·10^-5 | 1.8·10^-2 | 0.59 |
+| 10,000 | 30% | 5.2·10^-5 | 2.2·10^-2 | 0.58 |
+
+**So phones and machines are two pools** (§6.7), and a page shows the number of the pool that is used. At 20% dishonest and sleepy devices, drawing protects nobody, and no shape of 31 seats changes that.
+
+### 6.3 Drawing
+
+One function, `drawn`, in Rust; the program, the devices and the evaluator in Lean agree on it.
+
+1. **Eligible** in class `C`: an executor's name that proved the mark for the place `executor` this season (one for each person, §5.7 step 1); enrolled before the last three seeds were made (`AGED` of `member-draw.ts`); not barred; for `steady`, there in 9 of its last 10 calls, and for a week at least.
+2. **Call.** As validators do: each enrolled name has a hash chain with a number for each hour, and shows it to be counted. Asked are those with the lowest `H(seed ‖ class ‖ name)`, as many as the groups need with the class's uptime. One entry has a bit for each and no signature for any.
+3. **Groups for the hour.** Those there, in the order of that hash, are put one by one into the first group that has room and fewer than `⌊(k − 1)/2⌋` of their declared provider. Groups that aren't full are dropped. How many groups there are follows from the last day's asks, between 1 and what the pool gives.
+4. **The seed** is that of the log's validators (Spec 10 §6), shown to the program as a row of the log's authority. **A log whose members don't draw has no seed, and no drawn groups:** the ask is refused with `no_seed`, and only named ones work there.
+
+**`now` and `next`.**
+
+- `now`: the asker's device picks one of this hour's groups at random. *Is that safe?* A dishonest asker could pick a group of friends. It is their own data, so they give away nothing that is somebody else's. A colluding group knows that it is one, and can't draw asks to itself.
+- `next`: the group follows from the first seed made after the request *and all dealings' owners* are final: `H(seed ‖ request id)` names it. **Required** as soon as `owners` has more than one, or an output goes to the log for anybody but the asker's own account. The program refuses `now` there. Dealings follow once the group is known.
+- **Stopping good groups on purpose** is the attack left: whoever sits in many groups with one seat can make runs fail until they land in a bad one. That is why a failed run first replaces the pair in dispute and keeps the group, why `redos` is small, and why every redo adds to the risk that is shown: at most `redos + 1` times one group's.
+
+### 6.4 Dealing to a drawn group: `gr32-v1`
+
+- Words go into the ring as they are, bits into `GF(32)`, so that 8 bits take 5 bytes. `t` of the shares are streams of seeds; for the other `n − t` the dealing has the full shares, each sealed to its seat with the `aad` of §5.4.
+- **Checking a dealing.** The dealer adds 64 random words to what is dealt. After the dealing is final, the next closing's hash gives 64 rows of coefficients 0 and 1, and the group opens those 64 combinations, each with one of the added words on top. All must lie on one polynomial of degree `t`, and the secret must be a word (the other four coordinates 0). A wrong dealing passes one of them with chance at most 1/2, so all with `2^-64`. The chance over all tries of a dealer who waits for a good hash is `2^-64` for each try. Opened are 64 words, and nothing of the input is in them.
+- For `now` with one owner the check may wait until the run has begun, since a dishonest dealer harms their own run alone.
+- **Size for 31 seats, `t = 13`:** `18 · 5 · x`, and 36 KB. A portfolio of 20 positions is 50 KB, an input of 100 KB is 9 MB.
+
+### 6.5 Naming a pair, and going on **[ours, after Goyal, Song and Zhu 2020 [abstract]]**
+
+Only after a failed check, in the group itself:
+
+1. Everybody is bound already: each seat signed, at each checkpoint, one hash over all that it sent and got (one ML-DSA signature for each segment, 3.3 KB).
+2. The halving of §5.3 (5) has led to one product under a mask. Its parts contain no secret wire. Each seat opens what it dealt, sent and got *for that one combination*. Either a seat contradicts itself, and is named alone, or two seats say different things about one message between them, and the pair is named.
+3. `k` seats sign the same verdict. Among them is an honest one, and an honest one signs only what it worked out. So **an honest pair is never named.** If fewer than `k` agree, the run fails without a name.
+4. **Both are out.** Two spare seats take over from the last good checkpoint; with no spare left, the next of the draw, with a fresh share from §6.6. The input need not be dealt again. Beyond `redos` the run fails and says why.
+5. The random numbers of the failed segment are thrown away, and the group does the segment again with others.
+
+**A fallback that is planned for:** if the review or the patent question stops step 2, a failed check ends the run, the whole group is dropped, and a new one needs a new dealing. Then a single seat can stop runs, at the cost of one failed run each time, and nothing names it. Privacy is the same.
+
+### 6.6 The life of a group: the program `groups`
+
+A batch program in Rust, in a domain of its own. It is where split requests go, named groups (phase 3) too.
+
+| Entry | By | Refused if |
+|---|---|---|
+| `stand { class, key, provider, region, chain, mark }` | an executor's name | the mark is taken; no proof |
+| `there { period, bits, numbers }` | who has the turn, as `member-call.ts` | not right, or not the period |
+| `ask { request, group? }` | the asker | form; `now` where `next` is needed; below the domain's minimum; a shape the pool can't fill |
+| `deal { request, owner, attempt, dealing }` | each owner | not an owner; late; dealt already |
+| `keep { request, untilMs }` | the asker | a kept group is for one task, a year at most |
+| `verdict { request, attempt, pair or seat }` | each of `k` seats | not in the group |
+| `renew { request, epoch, commitments, dealings }` | each of `2c + 1` seats | not this epoch; too few |
+| `done { request, attempt, hash }` | by beats (§4.4), or named seats directly | |
+
+**A domain's minimums** stand in the program's config: `{ modes, c: least, risk5: most, named: yes or no, providers: least }`. The program refuses an ask below them, by `no_weaker` of the crate `runs`. They apply to requests over rows of that domain.
+
+**A kept group** holds a standing task's hidden state between slots:
+
+- **Resharing at each epoch** (a day by default), and when a seat is replaced: each of `2c + 1` holders deals its own share anew with the right to check of §6.4, and the new shares are the known combination of those. Old shares and new ones together say nothing, as long as no more than `c` of *one* epoch are in one hand.
+- **A replaced seat's old share is worthless only after the next resharing.** So a replacement and a resharing are one step, never two.
+- At most `⌊n/4⌋` replacements before the owner is asked; then a new group, which is a new draw and is shown as one.
+- **Nobody can check that old shares were erased.** The page says: "unless 14 of those who held it in one day work together".
+- If fewer than `k` are left, the secret is lost. The owner's device keeps the input and deals again when it is next on. It is told beforehand that this can happen.
+
+### 6.7 Everybody's devices
+
+| Class | Who | What it gets |
+|---|---|---|
+| `short` | phones and tabs, while the app is on the screen or on the charger with the app open; laptops | groups for runs of at most 2 minutes and 20 MB for each seat, by `cost` of §5.2; checks of public runs |
+| `steady` | whatever was there in 9 of 10 calls for a week | runs of hours, kept groups, standing tasks |
+
+- **On by default** in every app of an admitted person, with one switch, and said once in plain words when the app is first opened. Off means off at once: running seats are handed to spares.
+- **What the device gives** is one pure function `gives(signals, settings) → caps`, asked before each `take` and every 10 seconds. Unless the person says otherwise: on the charger or above 80%, on a connection that isn't metered, a quarter of one core, 256 MB, nothing while the device is hot or busy. Where a browser tells none of that, the class is `short` and the cap half a core while the tab is visible.
+- **A seat is the person's, not the device's.** Their devices agree by a lease in the person's own group who holds it. So two of them never hold two seats of one group.
+- **The name is used for nothing else,** has keys of its own, and speaks through the relay. What it earns goes to a sealed name (§5.7); until that exists, pay to an executor's name names nobody but adds up in the open, and the switch says so.
+- **Strangers' code:** a seat runs the engine on a list of gates and never the program. Compiling is a derivation that others made. The engine runs in a worker or process of its own without the keys of the person, with a fixed memory.
+- **What it costs somebody who takes part** is shown each week: time, data, and what came in.
+
+**Carrying the messages.** A seat speaks with up to 30 others. `log-peer-mesh.ts` holds 16 links at most and is another session's. So messages go sealed (§5.3) over links where there are some, over `link-stream` between servers, and otherwise through the seat that opens in that round. Nobody is forced to a direct connection: a direct link shows an address to the other seat, so **names that want to stay unlinked use the relay alone**, at the price of its delay. In a class `short` group every layer costs one exchange with the opening seat and back.
+
+### 6.8 What a group still doesn't protect from
+
+PC §12.6, unchanged. Two lines are added by this plan: whoever holds many seats can make runs fail (§6.3), and a compiler or program that opens too much does so in every mode: `opens` is shown to the person by name.
+
+---
+
+## 7. Work packages
+
+P1's rules for everybody hold (§8 there): own files only, proofs in the package, each rule taken out once and its check must then fail, commit by path. A package is done when the five points of [PRIVATE_COMPUTE_STATUS.md](PRIVATE_COMPUTE_STATUS.md) hold.
+
+**To keep files apart:**
+
+- All new Rust in Chronolog stands in **one new workspace `rust/private/`**, since `rust/core/Cargo.toml` is being changed by the rights session. PP's `rust/core/runs` and `rust/core/shares` are `rust/private/runs` and `rust/private/shares`.
+- **Z2 makes all empty crates and packages in one commit,** with their lines in `pnpm-lock.yaml`, `tsconfig.base.json` and `tools/lib/packages.ts`. After that nobody edits these lists.
+- **`packages/wasm-os/src/cli.ts` is P1's (D).** When D is done it passes to 2C, then to 3F. Each command lies in a file of its own; `cli.ts` gets one line for it.
+- `TLC_MODELS`, `VECTOR_SUITES` and `crates/modules.sha256` of the ledger, the lists in `tools/verify-crypto.ts` and `packages/verify/src/tla-specs.test.ts`: single lines, one after the other, never in one commit with something else.
+- Two more workspaces' builds run in `verify:formal` and `check:all`; whoever adds a crate adds its check.
+
+### Before the phases
+
+**Z1. The prover in Chronolog.** *Now, unless the rights session has begun it for `grants`; ask first.*
+Owns `tools/prove-rust.ts`, `proofs/aeneas/**` (pins, shared lemmas), its line in `tools/verify-formal.ts`. Moves what `scripts/contracts.sh prove` of the ledger does into one tool for both: same pins, same refusals, and a memory of what passed (PP §6.2, §6.7). The ledger's script goes over to it after 0.17.0.
+
+**Z2. The crate `runs`, and the empty places.** *Now.*
+Owns `rust/private/Cargo.toml`, `rust/private/runs/src/{lib,form,readers,shape,wasm}.rs` with `proof/`, `packages/runs/**` (the module for TypeScript). Gives the form of `runs` for all modes, `readers`, `no_weaker`, `shape(withstand) → { n, c, d, k }`, the provider cap, the domain's minimums. **Proved (Lean):** PP §5.1's rows; `shape` never gives fewer than `c + 1` to read. **Compared:** P1's reader in `runs.ts` and this one on the same vectors for `trusted`.
+
+### Phase 2
+
+| | Owns | Gives | Proved, modelled | Needs |
+|---|---|---|---|---|
+| **2A** core of tasks | `rust/private/standing/**`, `packages/standing/**` with vectors | task form and ids, `due`, `turn`, `leaf`, `recordOf`'s slot part, `may_act` | Lean: `due` is one time for one slot and rises; one seat has the turn at any time; `may_act` once and in time; a leaf fixes task, slot, result and act. ProVerif `specs/crypto/standing_task.pv`: opening one slot shows no other's output; a box for one task or seat opens under no other. Controls: one key for all slots; no seat in the `aad` | – **now** |
+| **2B** program `tasks` | `rust/private/tasks-program/**`, `tools/build-tasks-program.ts`, `specs/tla/Firing*` | §4.7 | TLA `Firing`: two seats, a late one, an ended task, a changed task, a clock that is off. Each slot acts at most once; what was due is fired or counted as missed. Mutants: act without the row's key; turn by arrival; no end date. Property test against a small second writing | 2A |
+| **2C** running tasks | chronolog-os: `packages/wasm-os/src/task-step.ts`, `task-runner.ts`, `every.ts`, `verification/tla/TaskRunner*`, `tests/task*.test.ts`, `docs/STANDING_TASKS.md`; later the line in `cli.ts` | `chronolog every`, and `serve --executor` also runs tasks | a model over `task-step.ts` itself: crash at each point, no slot run twice with two outputs in beats, the timer neither forgets nor spins (the rules of the ledger's `wake.ts`) | P1 C and D, 2A |
+| **2D** contract `tasks` | ledger: `crates/contracts/tasks/**`, `crates/contracts/tasks_base/**` with `proof/`, `formal/tla/StandingTasks*`, `docs/specs/32-STANDING-TASKS.md` (next free number) | §4.6 | the laws of §4.6; TLA: owner, seats, standby, checkers may lie, sleep or agree, as long as the checkers' account holds. Mutants: one bond for all bills; silence pays; `done` unbounded | P1 E, 2A (copied word for word with `SOURCE.md`, or by an npm release: owner's decision 4) |
+| **2E** kit and desk | ledger: `packages/kit/src/tasks.ts`, `packages/runtime/src/tasks-desk.ts`, their tests, `conformance/standing-tasks.test.ts` | plans; the desk; what a person reads before `begin` | module, native Rust and kit give the same on random runs | P1 F, 2D |
+| **2F** receipts | chronolog-os: `packages/wasm-os/src/model-receipt.ts`, `outside-receipt.ts`, `packages/model-check/**`, `docs/MODEL_RECEIPTS.md` | §4.8 | **no proof.** Measured: false alarms and misses for at least two GPU kinds, two quantisations, another model in its place, another text from the same model. Recorded with the numbers of runs | measuring **now**; the verdict after P1 C |
+| **2H** all of it once | ledger: `examples/standing-task/**` | a price watch over two days of made-up time: pays once, is caught lying once, fails over once, one model call | its entries are played against both models | 2B to 2F |
+
+*Order:* 2A → 2B, 2C → 2D → 2E → 2H. 2C and 2B need nothing of the ledger, so unpaid tasks work first.
+
+### Phase 3
+
+| | Owns | Gives | Proved, modelled | Needs |
+|---|---|---|---|---|
+| **3A** ring and shares | `rust/private/shares/**` with `proof/`, `specs/crypto/split_dealing.pv` | `GR(2^k, m)`, points, both sharings, dealing and opening, check of a dealing, resharing | Lean: the ring is one and the 31 points differ by units; any `t` shares say nothing (a bijection), `t + 1` give the word; a wrong dealing passes at most `1` in `2^64` of the coefficients; resharing keeps word and degree, and two epochs' `t` say nothing; rep3: no two seats get different parts. ProVerif: dealings as PP §5.2. Python reference for vectors, `rust/private/shares/ref/` | – **now** |
+| **3B** engine | `rust/private/engine/**` with `proof/`, `bench/split/**` | §5.3, both schemes, `cost`, one Wasm module and the native crate | Lean over the local steps: the shares after each gate stand for the gate's word; for **any** messages of `t` seats the honest shares stand for that word plus a number that follows from those messages alone; a non-zero one passes the check at most so often; what is opened is uniform. **Not proved:** the whole as a simulation. That is for the review. Tests: an engine made to lie at every message of a small circuit; each of §2.4's rules taken out and the attack of Brüggemann and Schneider then works | 3A's ring; gates of §5.2 **now** |
+| **3C** circuits | *not ours:* the builder of `SECRET_PROGRAMS.md`. 3B gives them `rust/private/engine/GATES.md`, one page | the compiler's output in §5.2's gates | PP §5.10 | – |
+| **3D** sessions of a group | `packages/split/**` | dealing and request in TypeScript, pair keys, sealed messages, carriers (link stream, `app:*` stream, through a seat), checkpoints on disk, worker | `split-step.tla.ts` over the real step function: no message of one attempt taken in another; after a crash never two different messages for one place; nothing opened before the check | 3A, 3B |
+| **3E** program `groups`, named part | `rust/private/groups-program/src/{lib,entry,state,named,ask,deal}.rs`, `tools/build-groups-program.ts`, `specs/tla/GroupLife*` (three seats) | §6.6 for named groups | TLA `GroupLife`: nothing opens before the check; no weaker shape in a redo; old dealings never reused. Mutants as PP §5.7 | Z2, 3A |
+| **3F** seats and commands | chronolog-os: `packages/wasm-os/src/split-seat.ts`, `run-private.ts`, `tests/split*.test.ts`, `docs/PRIVATE_RUNS.md`; after 2C the line in `cli.ts` | `serve --split`, `run --private --with`, the same for `every` | by test: no plaintext, seed or share in any log, row, blob or file of one seat; the command has shown the names before it deals | 3D, 3E, 2C |
+| **3G** MP-SPDZ beside it | `tools/mp-spdz/**` (pinned 0.4.4, fetched and checked by hash), `test/split-oracle/**` | our six gates as `.mpc`; the same circuits and public inputs in our evaluator, our engine, MP-SPDZ and the Wasm; speeds side by side | comparison only | gates of §5.2 **now** |
+| **3I** prepared secrets | `rust/private/outcome/**` with `proof/`, `specs/crypto/outcome_tokens.pv` | §5.6: making, the circuit part, the check in both programs | Lean: an accepted act is the circuit's word; each `j` once. ProVerif: `t` seats and all but one owner can't forge; a held-back act fails. Control: no slot in the word; one owner's secrets for all | 3A |
+| **3K** contract `group_work` | ledger: `crates/contracts/group_work/**`, its base with `proof/`, `formal/tla/GroupWork*`, `packages/kit/src/group-work.ts`, `packages/runtime/src/group-desk.ts`, `conformance/group-work.test.ts`, `docs/specs/33-GROUP-WORK.md` | §5.8 | Lean: it adds up; paid once, only with `k` equal leaves; a pair costs no bond. TLA: with at most `t` liars a seat that did its work and whose run succeeded is paid | 2D, 3E |
+| **3S** seats in two halves, names | `rust/zk-seat/**`, `packages/zk-seat/**`, `specs/crypto/seat_marks.pv`, new `packages/home-identity/src/name-*.ts` | PROOFS_BY_DESIGN §10.7 steps 1 to 6: two digests, number in the mark, the mark of a place, the box of a name's secrets | every forgery of §10.7 step 3 refused; vectors in Rust, JavaScript and Lean; ProVerif: marks of one person in two places can't be joined | circuit **now** (the folder is clean; ask its last author); list of the admitted after the rights session |
+| **3P** contract `hidden` | ledger: `crates/contracts/hidden/**`, `hidden_base/**` with `proof/`, `formal/tla/Hidden*`, `packages/kit/src/purse.ts`, `packages/runtime/src/purses.ts` | Spec 28 §6.2 to §6.4 | Lean: a coin, a purse, a pass once; no more out than in; `back` is the maker's by what the proof says. Attacks of Spec 28 §6.6 step 5 from beginning to end | 3S; "this statement was shown" (C5) |
+| **3Q** asks from a purse | ledger: `packages/kit/src/anon-ask.ts`, `packages/runtime/src/anon-desk.ts`, `crates/contracts/anon/**` (the base that all three contracts call), `conformance/anon-ask.test.ts`. The call in `compute`, `tasks` and `group_work` is made by their owners | §5.7 | ProVerif `specs/crypto/anon_ask.pv`: two askers who swap asks look alike to log, seats and relay, each alone. By test: refused without the relay; an entry searched for everything that names the person. Then the search for links (§10.7 step 13) over made-up tasks | 3P, 3K, the relay |
+| **3H** all of it once | ledger: `examples/private-run/**` | three servers of three people; a fund's risk check over two owners' data; one seat lies, one leaves; an act by prepared secrets | entries played against `GroupLife` and `GroupWork` | 3F, 3I, 3K |
+
+*Order:* 3A → 3B → 3D → 3F, with 3E beside. Useful without the ledger from 3F on. 3S → 3P → 3Q is a line of its own and holds up nothing but anonymity, and the mark for 4D.
+
+**First measurement, and it decides:** 3B's prototype of products and `split` for both schemes, as a module in Chromium and natively, with 31 seats in one machine and with delays of 50 ms. If `split` in `gr32-v1` can't be brought below about 2 KB for 32 bits, drawn groups get a rule in the compiler against wide comparisons before phase 4 begins.
+
+### Phase 4
+
+| | Owns | Gives | Proved, modelled | Needs |
+|---|---|---|---|---|
+| **4A** draw and risk | `rust/private/draw/**` with `proof/`, `formal`-side evaluator `specs/lean/draw/**`. `docs/private-compute/levers.py` goes | `drawn`, `next_seat`, `risk`, over redos and replacements too | Lean: one seat for a name; same group for all; the cap holds for what was declared; `risk` is never below the share of groups with `k` bad ones, over different people, and adds up over redos. Table of §6.1 and §6.2 made by a test from the function | – **now** |
+| **4B** program `groups`, drawn part | `rust/private/groups-program/src/{stand,there,period,keep,renew,verdict,minimum}.rs`, `specs/tla/{ExecutorCall,GroupKept}*` | §6.3, §6.6 | TLA: request and owners final before the seed (mutant: `now` with two owners); `GroupKept`: an adversary that keeps every share it ever had reads only if it held `k` of one epoch. Mutants: replacement without resharing; disputed pair kept; weaker redo | 3E, 4A; the seed as a row that a program can be shown. **Look first** whether `validators.draw` stands in the authority's tree; if not, ask who owns `peer-session` |
+| **4C** pair, spares, resharing in the engine | `rust/private/engine-life/**` with `proof/` | §6.5, spares, moving a run to another seat | Lean: a pair that `k` seats name has a liar; what is opened for it is uniform. An engine that lies at each message gets itself or a pair with itself named. TLA over the real step function: spares never send in flight | 3B, 4A; lawyer's word on §2.5 before release |
+| **4D** names of executors | `packages/executor-name/**` | `stand` with its mark, keys, chain of numbers, lease among one's own devices, all through the relay | `lease.tla.ts` over the real function: never two seats for one person in a group, also after a split | 3S, the relay |
+| **4E** what a device gives | `packages/executor/**` (browser, Node, hooks for iOS and Android), `packages/ui/src/executor/**` | `gives`, classes, the switch, weekly account, worker with fixed memory | by a model over `gives`: off is off within one look; never above a cap. By test with real signals in Chromium; **phones: time, heat, battery and data measured and recorded, or the class `short` stays off there** | 3D, 4D |
+| **4F** on by default, and the words | chronolog-os: `packages/wasm-os/src/run-drawn.ts`, tests; ledger: `packages/page/src/executor-*.ts`, `packages/kit/src/risk-words.ts` | `run --private` without names; the sentence before sealing; minimums of a domain in the kit | the sentence follows from `readers` and `risk` of the same `runs` that is signed (PP §5.12), checked by `@chronolog/ui`'s `means` | 4B, 4C, 4E |
+| **4G** pay for drawn work | ledger: new files `drawn.rs` in `group_work`, its base's proofs, `packages/kit/src/executor-pay.ts` | seats from the draw; weekly settlement by beats; to sealed names | Lean: pay only to seats of the group that was drawn; each leaf once | 3K, 4B; 3P for sealed names |
+| **4H** all of it once | ledger: `examples/drawn-group/**`, `test/many-seats/**` | 200 made-up people, 40 dishonest, a month of made-up time: shares that the adversary collected against `risk` and `GroupKept`; a kept group through 20 replacements; three real machines and two browsers in one group | the count of bad groups lies within what `risk` says | all |
+
+*Order:* 4A → 4B; 4C and 4D beside it → 4E → 4F, 4G → 4H. **On by default is the last switch,** and PP §8's gate for phase 4 stands before it.
+
+### All together
+
+```text
+now              Z1  Z2  2A  2F*  3A─3B*  3G  3S*  4A            * up to where it says
+after P1 C, D    2B  2C  3D  3E ─ 3F          4B  4C
+after 0.17.0
+ and P1 E, F     2D ─ 2E ─ 2H      3K ─ 3I ─ 3H
+after 3S, C5     3P ─ 3Q           4D ─ 4E ─ 4F ─ 4G ─ 4H
+```
+
+| Where it could collide | With whom |
+|---|---|
+| Z1 | the rights session, which needs it for `grants` |
+| Z2's one commit in `tsconfig.base.json`, `pnpm-lock.yaml` | P1 A, `packages/relay` |
+| `cli.ts` | P1 D, then 2C, then 3F |
+| 3B's gates | the builder of `SECRET_PROGRAMS.md` |
+| 3S | whoever works on seats and names in `home-identity`; new files only |
+| all ledger packages | the 0.17.0 session, then P1 E and F |
+
+---
+
+## 8. What is proved, and what isn't
+
+Added to PP §5 and §7; where a row differs from PP §5.7 and §5.8, this holds, since the engine is now ours.
+
+| | By |
+|---|---|
+| Shares hide, rebuild, are checked and renewed | Lean over the Rust that runs (3A) |
+| Each gate, and that every lie in it is an added number | Lean (3B). PP counted this as literature, for MP-SPDZ |
+| The check finds an added number, with a counted chance | Lean (3B) |
+| **That the whole protocol shows `t` seats nothing** | literature for the parts: Araki 2016, Damgård–Nielsen 2007, Genkin and others 2014 (only additive lies are possible), Goyal–Song 2020. Over our ring, with one check for both schemes and with segments: **outside review** |
+| The pair | Lean that it has a liar (4C); that its openings show nothing: review |
+| The engine runs the same everywhere | vectors; one module in Node, Chromium, Firefox, WebKit, and the native crate |
+| It computes what the Wasm does | PP §5.10 for the circuit, 3B for the gates, 3G as a comparison |
+| No secret in times or memory accesses of a seat | the engine's work follows from the circuit alone. By form, and a test that counts steps. What the processor does with it: nothing |
+
+**Assumed by name:** ML-KEM-768, ML-DSA-65, AES-256-GCM, SHA-256, HKDF as a source of masks, good random numbers on each device, and that no `k` seats of a group work together. All of it is post-quantum. The sharing itself needs no assumption about computing power; the seeds that shorten it do.
+
+**For the outside review** (to PC §14's list): the check over `GR(2^k, 45)` for both schemes; random bits mod `2^(k+2)` and their use mod 2; spares that listen; the pair; prepared secrets; `now` for one owner; the dealing's check with 0 and 1.
+
+---
+
+## 9. Gates
+
+| | Stands before |
+|---|---|
+| **2** | acting with money: `tasks_keep`, `act_once`, `act_within`, `line_silent`, `Firing`. Receipts say `claimed`, with the measured rates |
+| **3** | other people's data: 3A's and 3B's laws, `GroupLife`, `split_dealing.pv`, the lying engine, 3G equal on all gates, **outside review of the engine for three**. Before it: one's own data, with the sentence "not reviewed" |
+| **3, anonymous** | Spec 28 §6.6 whole. The relay run by somebody who reads neither the log nor the desk |
+| **4** | `risk`, `drawn`, `GroupKept`, dealing and resharing; outside review of the engine for 31 and of the pair; phones measured; the lawyer on §2.5. Then on by default |
+
+---
+
+## 10. For the owner
+
+1. **The engine is our own, and is reviewed from outside before others' data.** MP-SPDZ only in tests. *Proposed: yes.* Somebody has to be paid for that review.
+2. **Default shape 31 seats, 14 to read, 4 may be away,** in place of 21 and 11. *Proposed: yes.* And up to which risk at 5% dishonest a run may start without asking: proposed `10^-6`, above it the device asks.
+3. **Phones.** They take seats in short runs while the app is open, in a pool of their own whose risk is shown. The other way is phones only as checkers, and no `short` pool. *Proposed: build it, and switch it on by default once measured.*
+4. **Whether the ledger copies the crates `runs`, `standing`, `draw` and `outcome` word for word,** as it does the state tree's (PP §9, 3). *Proposed: yes.*
+5. **A patent lawyer** on naming cheaters (§2.5), before phase 4 is released.
+6. **Whether an act counts at once** if its limit for a period is no more than the bond (§4.5). *Proposed: yes, since waiting makes most tasks useless.*
+7. **Three people or organisations as the first named executors,** who have nothing to do with each other. Without them phase 3 has no users.
+8. **Anonymity comes only with hidden coins,** so in phase 3 and after its own review, and not partly in phase 2.
+
+---
+
+## 11. Sources
+
+MP-SPDZ: [repository and protocol table](https://github.com/data61/MP-SPDZ), [releases](https://github.com/data61/MP-SPDZ/releases), [network](https://mp-spdz.readthedocs.io/en/latest/networking.html), [security fixes](https://mp-spdz.readthedocs.io/en/latest/security-fixes.html). Survey of frameworks: [arXiv 2612.01541](https://arxiv.org/pdf/2612.01541). Brüggemann, Schneider, EUROCRYPT 2026: [PDF](https://encrypto.de/papers/BS26.pdf). Keller, Navot, Tyagi, *Off-Key*: [2026/2533](https://eprint.iacr.org/2026/2533).
+
+Protocols: Goyal, Song, *Malicious security comes free in honest-majority MPC*: [2020/134](https://eprint.iacr.org/2020/134). Goyal, Song, Zhu, *Guaranteed output delivery comes free in honest majority MPC*, CRYPTO 2020: [2020/189](https://eprint.iacr.org/2020/189). Goyal and others, *ATLAS*, CRYPTO 2021: [2021/833](https://eprint.iacr.org/2021/833). Abspoel, Cramer, Damgård, Escudero, Yuan, Galois rings for computing mod `p^k`: [2019/872](https://eprint.iacr.org/2019/872). Abspoel, Dalskov, Escudero, Nof, rings for any number of parties: [2019/1298](https://eprint.iacr.org/2019/1298). Lindell, Nof, CCS 2017: [PDF](https://acmccs.github.io/papers/p259-lindellA.pdf).
+
+Patents: [US 11,050,762](https://patents.google.com/patent/US11050762), [US 11,818,255](https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/11818255). iOS in the background: [Apple developer forum](https://developer.apple.com/forums/thread/685525).
