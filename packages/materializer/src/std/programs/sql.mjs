@@ -16,10 +16,6 @@ function extractTouchedTables(sql) {
   return out;
 }
 
-function hasCapability(ctx, capability, actor) {
-  return ctx.can(capability, actor);
-}
-
 function normalizeSqlState(state, config) {
   const cfg = config && typeof config === 'object' ? config : {};
   const s = state && typeof state === 'object' ? state : {};
@@ -244,7 +240,7 @@ function mergeRlsPolicies(existing, incoming) {
  * - Declarative SQL transactions with atomic preconditions, postconditions, and automatic rollback on failure
  * - Postgres-style write RLS policies (chronolog/rls) + host-bound actor()/op_id()/op_time()
  * - Columns that name content (`content`): it is kept as long as a row names it, also for whoever starts from a checkpoint
- * - Admin DDL (mode:'admin') and non-admin user-owned dynamic table & view DDL (mode:'user')
+ * - Admin DDL (mode:'admin', which needs `bind`) and non-admin user-owned dynamic table & view DDL (mode:'user')
  * - Multiple topics in one chain can each bind chronolog/sql for independent hash-addressed databases
  */
 export const sqlDatabaseComponent = {
@@ -255,14 +251,9 @@ export const sqlDatabaseComponent = {
       return { ok: false, code: 'invalid_input' };
     }
 
-    const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
-    const allowPublicWrite = cfg.allowPublicWrite === true;
-    const isAdmin = hasCapability(ctx, 'administrator', tx.author);
-    const isWriter = tx.guest !== undefined || allowPublicWrite || isAdmin || hasCapability(ctx, 'writer', tx.author);
     const action = typeof input.action === 'string' ? input.action : 'exec';
 
     if (action === 'setConfig') {
-      if (!isAdmin) return { ok: false, code: 'admin_required' };
       const next = {
         ...cur,
         ...(input.allowUserDdl === undefined ? {} : { allowUserDdl: Boolean(input.allowUserDdl) }),
@@ -271,7 +262,6 @@ export const sqlDatabaseComponent = {
     }
 
     if (action === 'setRls' || action === 'setPolicies') {
-      if (!isAdmin) return { ok: false, code: 'admin_required' };
       if (!input.policies || typeof input.policies !== 'object' || Array.isArray(input.policies)) {
         return { ok: false, code: 'rls:invalid_policies' };
       }
@@ -293,7 +283,6 @@ export const sqlDatabaseComponent = {
     }
 
     if (action === 'migrate') {
-      if (!isAdmin) return { ok: false, code: 'admin_required' };
       const statements = Array.isArray(input.statements) ? input.statements : [];
       const db = openDb(cur.dbRoot);
       try {
@@ -362,14 +351,8 @@ export const sqlDatabaseComponent = {
     }
 
     if (action === 'exec') {
-      if (!isWriter) return { ok: false, code: 'writer_required' };
-      if (!isAdmin && typeof input.requiredScope === 'string' && input.requiredScope.length > 0) {
-        if (!hasCapability(ctx, 'scope:' + input.requiredScope, tx.author)) {
-          return { ok: false, code: 'scope_required', detail: input.requiredScope };
-        }
-      }
       const mode = input.mode === 'admin' ? 'admin' : 'user';
-      if (mode === 'admin' && !isAdmin) return { ok: false, code: 'admin_required' };
+      if (mode === 'admin') ctx.need('bind');
       const statements = Array.isArray(input.statements)
         ? input.statements
         : typeof input.sql === 'string'
@@ -449,14 +432,13 @@ export const sqlDatabaseComponent = {
     }
 
     if (action === 'resolveConflict') {
-      if (!isWriter) return { ok: false, code: 'writer_required' };
       if (typeof input.opId !== 'string' || input.opId.length === 0) return { ok: false, code: 'sql:invalid_conflict_id' };
       const db = openDb(cur.dbRoot);
       try {
         ensureConflictsTable(db);
         const existing = db.query('SELECT author FROM _chronolog_conflicts WHERE op_id = ?', [input.opId]);
         if (existing.rows.length === 0) return { ok: false, code: 'sql:conflict_not_found' };
-        if (!isAdmin && existing.rows[0][0] !== tx.author) return { ok: false, code: 'conflict_owner_or_admin_required' };
+        if (existing.rows[0][0] !== tx.author && !ctx.can('bind')) return { ok: false, code: 'conflict_owner_or_admin_required' };
         db.exec(
           'UPDATE _chronolog_conflicts SET resolved = 1, resolution = ? WHERE op_id = ?',
           [typeof input.resolution === 'string' ? input.resolution : 'resolved', input.opId],
@@ -626,13 +608,14 @@ export const sqlDatabaseComponent = {
       onPreconditionFailed: { type: 'string', enum: ['record_conflict'] } };
     return {
       commands: [
-        { name: 'exec', description: 'Execute a deterministic SQL transaction with atomic guards and write RLS.',
-          input: object({ ...transaction, mode: { type: 'string', enum: ['user', 'admin'] }, sql: text, params, requiredScope: text, content }) },
-        { name: 'migrate', description: 'Run administrator DDL, RLS policy, audit and row-stamp migrations atomically.',
+        { name: 'exec', description: 'Execute a deterministic SQL transaction with atomic guards and write RLS. `mode: admin` needs `bind`.',
+          input: object({ ...transaction, mode: { type: 'string', enum: ['user', 'admin'] }, sql: text, params, content }) },
+        { name: 'migrate', needs: 'bind', description: 'Run DDL, RLS policy, audit and row-stamp migrations atomically.',
           input: object({ ...transaction, policies, schemaVersion: integer, allowUserDdl: boolean, stampTables: array(text), stampUpdatedAt: boolean, auditTables: array(text), content }) },
-        { name: 'setRls', description: 'Update table write policies as an administrator.', input: object({ policies, events }, ['policies']) },
-        { name: 'setConfig', description: 'Update SQL topic configuration as an administrator.', input: object({ allowUserDdl: boolean, events }) },
-        { name: 'resolveConflict', description: 'Resolve a recorded conflict as its author or an administrator.', input: object({ opId: hash, resolution: text, events }, ['opId']) },
+        { name: 'setRls', needs: 'bind', description: 'Update table write policies.', input: object({ policies, events }, ['policies']) },
+        { name: 'setPolicies', needs: 'bind', description: 'The same as `setRls`.', input: object({ policies, events }, ['policies']) },
+        { name: 'setConfig', needs: 'bind', description: 'Update SQL topic configuration.', input: object({ allowUserDdl: boolean, events }) },
+        { name: 'resolveConflict', description: 'Resolve a recorded conflict as its author, or as who may `bind`.', input: object({ opId: hash, resolution: text, events }, ['opId']) },
         { name: 'applyFrom', description: 'What another topic of this domain sends (`applies`): only the fold hands it over', input: object({ commands: array(true) }, ['commands']) },
       ],
       queries: [

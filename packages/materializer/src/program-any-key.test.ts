@@ -5,6 +5,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
+import { mayAll } from './who-may.fixture.js'
 
 const AUTHOR = 'ab'.repeat(1952), INPUT = JSON.parse('{"__proto__":{"role":"owner"},"n":1}') as JsonValue
 
@@ -31,7 +32,7 @@ async function programs() {
     const res = await sandbox.invoke({
       imports, builtins: {}, moduleSpecifier: spec, exportName, method: 'reduce', logId: 'cd'.repeat(32), state, payload, topics: {},
       tx: { logId: 'cd'.repeat(32), author: AUTHOR, authorTimestampMs: seq, operationId: opId, opId, updates: [{ topic: 't', input: payload }], updateIndex: 0, visibility: 'public' },
-      authorityGrants: { [AUTHOR]: ['read', 'write', 'reader', 'writer', 'admin', 'administrator'] }, cas, casPartition: 'public', readOnly: false,
+      topic: 't', whoMay: mayAll({ [AUTHOR]: ['read', 'write', 'bind'] }), cas, casPartition: 'public', readOnly: false,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
     if (!res.ok) throw new Error(`${res.code}: ${res.detail ?? ''}`)

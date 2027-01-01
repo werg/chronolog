@@ -4,6 +4,7 @@ import type { ContentAddressedStore } from '@chronolog/records'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
 import { seedDrive } from './wasi-process-proof-fixture.js'
+import { mayAll } from './who-may.fixture.js'
 
 /** A drive as a log keeps one: `wrote` applies a step's commands to it. */
 export async function driveOf(cas: ContentAddressedStore, files: Readonly<Record<string, string>>) {
@@ -12,7 +13,7 @@ export async function driveOf(cas: ContentAddressedStore, files: Readonly<Record
   const invoke = async (method: 'reduce' | 'query', payload: JsonValue) => {
     seq++
     const answer = await sandbox.invoke({
-      imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'chronolog/vfs', exportName: 'default', method, logId, state, payload, topics: { vfs: state }, authorityGrants: { job: ['writer'] },
+      imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'chronolog/vfs', exportName: 'default', method, logId, state, payload, topic: 'vfs', topics: { vfs: state }, whoMay: mayAll({ job: ['read', 'write'] }),
       ...(method === 'query' ? {} : { tx: { logId, author: 'job', authorTimestampMs: seq, operationId: `op-${seq}`, opId: seq.toString(16).padStart(64, '0'), updates: [{ topic: 'vfs', input: payload }], updateIndex: 0, visibility: 'public' as const } }),
       cas, casPartition: 'public', readOnly: method === 'query', maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 5_000_000,
     })

@@ -42,7 +42,7 @@ function createNotesProgram(options?: { readonly requireCanWrite?: boolean }): D
   return {
     hash: bytesToHex(sha256Sync(utf8(`test/notes-program/v1:${String(requireCanWrite)}`))),
     reduce(state, command, input, ctx) {
-      if (requireCanWrite && !ctx.can('write', 'notes')) {
+      if (requireCanWrite && ctx.whoMay.can(ctx.authorHex, 'write', 'topic:notes') !== true) {
         throw new ProgramRejectedError('UNAUTHORIZED_FOREIGN_IMPORT')
       }
       const prev = Array.isArray(state) ? (state as Array<Record<string, unknown>>) : []

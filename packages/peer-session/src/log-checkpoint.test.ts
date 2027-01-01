@@ -638,7 +638,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const open = (identity: LogPrincipalIdentity, checkpoints?: { readonly publishEvery?: number, readonly trust?: 'none' }) =>
       LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, ...(checkpoints !== undefined ? { checkpoints } : {}) })
     const there = await open(owner, { publishEvery: 5 })
-    const program = 'export default { reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), ctx.can("administrator", tx.author)] } }, query(state) { return state } }'
+    const program = 'export default { reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), ctx.can("bind")] } }, query(state) { return state } }'
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
     await setup.bootFromHost()

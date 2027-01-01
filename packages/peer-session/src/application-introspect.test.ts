@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { describe, expect, it } from 'vitest'
 import {
+  commandNeeds,
   defineApplication,
   defineCommand,
   defineQuery,
@@ -55,9 +56,19 @@ describe('introspectApplication & exampleFromInputSchema', () => {
 
   it('resolves routes by bare name or qualified kind prefix', () => {
     expect(describeApplicationRoute(app, 'addTask')?.kind).toBe('command')
-    expect(describeApplicationRoute(app, 'command:addTask')?.access).toBe('write')
-    expect(describeApplicationRoute(app, 'query:listTasks')?.access).toBe('read')
+    expect(describeApplicationRoute(app, 'command:addTask')?.needs).toBe('write')
+    expect(describeApplicationRoute(app, 'query:listTasks')?.needs).toBe('read')
     expect(describeApplicationRoute(app, 'missing')).toBeNull()
+  })
+
+  it('says what each command needs, as the programs of a log declare it, and nothing of one that nobody can ask', async () => {
+    const asked: string[] = []
+    const needs = await commandNeeds(app, { needOf: async (topic, command) => { asked.push(`${topic}/${command}`); return 'bind' } })
+    expect([needs, asked]).toEqual([{ addTask: 'bind' }, ['tasks/add']])
+    expect(introspectApplication(app, needs).routes.map(({ name, needs }) => [name, needs])).toEqual([['listTasks', 'read'], ['addTask', 'bind']])
+    expect(describeApplicationRoute(app, 'addTask', needs)?.needs).toBe('bind')
+    expect(await commandNeeds(app, { needOf: async () => null })).toEqual({ addTask: 'write' })
+    expect(await commandNeeds(app, { needOf: async () => { throw Error('UNKNOWN_TOPIC:tasks') } })).toEqual({})
   })
 
   it('synthesizes examples for nested arrays, booleans, and defaults', () => {

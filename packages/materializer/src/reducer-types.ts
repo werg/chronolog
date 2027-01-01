@@ -8,19 +8,19 @@ export type ReducerJsonValue = ReducerJsonPrimitive | ReducerJsonObject | Reduce
 export type ReducerJsonObject = { readonly [key: string]: ReducerJsonValue }
 export type ReducerJsonArray = readonly ReducerJsonValue[]
 
-export type ReducerCapability =
-  | 'reader'
-  | 'writer'
-  | 'administrator'
-  | 'publisher'
-  | 'member'
-  | 'guardian'
-  /** More than a sign-in says that the device is its person's. */
-  | 'confirmed'
-  | 'agent'
-  | `scope:${string}`
-  /** A capability the log declares (`capability`), such as `escrow.arbiter`. */
+/** What somebody may do: a word that every log has, `do:` with a command's name for that one alone, or a word that the log declares, such as `escrow.arbiter`. */
+export type Word =
+  | 'read' | 'write' | 'introduce' | 'admit' | 'courier' | 'bind' | 'govern' | 'seal' | 'anchor' | 'decide' | 'moderate'
+  | `do:${string}`
   | `${string}.${string}`
+
+/** Where a right is asked about, and whose it is. */
+export interface Asking {
+  /** A topic by its name, `/` for the whole page, or `topic:`, `branch:` or `keys:` with a name. Default: the topic that runs. */
+  readonly at?: string
+  /** A principal id. Default: the author. A query has none, and there nobody holds anything by default. */
+  readonly who?: string
+}
 
 export interface ReducerEvent {
   readonly topic: string
@@ -111,6 +111,10 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
    * (`decision/<vote>`, `decision/<vote>/…`).
    */
   readonly ballot?: ReducerBallot
+  /** The author's account is an agent's. Absent where it isn't. */
+  readonly agent?: true
+  /** More than a sign-in says that the author's device is its person's. Absent where nothing does. */
+  readonly confirmed?: true
 }
 
 export interface ReducerBallot {
@@ -143,8 +147,12 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
     topic<T extends ReducerJsonValue = ReducerJsonValue>(topic: string): T | undefined
     query<T extends ReducerJsonValue = ReducerJsonValue>(topic: string, input?: ReducerJsonValue): T
   }
-  /** Check whether `actor` (defaults to `tx.author`) holds a capability in the log's authority grants. */
-  can(capability: ReducerCapability, actor?: string): boolean
+  /** Whether somebody has a right somewhere. A word that the log doesn't know is an error, and not a no. */
+  can(word: Word, asking?: Asking): boolean
+  /** As `can`, and refuses the command where the answer is no: the refusal says which word is missing where (`AUTHORITY_ASK:<word>@<place>`). */
+  need(word: Word, asking?: Asking): void
+  /** Whether somebody is in a circle, by its id (`circle:…`). `who`: a principal id, by default the author. */
+  inCircle(id: string, who?: string): boolean
   /** Check whether `program` is shown (and unconvicted) to keep `law` in the log's authority (`AuthorityRegisters.shown`). */
   lawShown(program: string, law: string): { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null
   /** Immediately reject the current operation with a deterministic machine code. */
@@ -255,6 +263,8 @@ export interface ReducerCommandDescription {
   readonly name: string
   readonly description?: string
   readonly input?: ChronologInputSchema
+  /** Of a command: the word that it needs at its topic besides `write`. The log asks before the program runs. */
+  readonly needs?: Word
 }
 
 export interface ReducerDescription {
@@ -271,7 +281,8 @@ export interface ReducerModule<
 > {
   reduce(state: TState | null, tx: ReducerTx<TPayload>, ctx: ReducerContext<TConfig>): ReducerOutcome<TState>
   query?(state: TState | null, input: TQueryInput | null, ctx: ReducerContext<TConfig>): TQueryOutput
-  describe?(state: TState | null, ctx: ReducerContext<TConfig>): ReducerDescription
+  /** What the program is, the same for every state. What its commands need is read from here. */
+  describe?(): ReducerDescription
 }
 
 export interface ChronologInputSchema {
@@ -335,8 +346,8 @@ export interface ChronologDefinedCommand<
 > {
   readonly description?: string
   readonly input?: ChronologInputSchema
-  readonly requiredCapability?: ReducerCapability
-  readonly requiredScope?: string
+  /** The word that the command needs at its topic besides `write`. The log asks before the program runs. */
+  readonly needs?: Word
   readonly pre?:
     | ((state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext<TConfig>) => boolean | ReducerOutcome<TState> | void)
     | readonly ((state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext<TConfig>) => boolean | ReducerOutcome<TState> | void)[]
@@ -359,8 +370,6 @@ export interface ChronologDefinedQuery<
 > {
   readonly description?: string
   readonly input?: ChronologInputSchema
-  readonly requiredCapability?: ReducerCapability
-  readonly requiredScope?: string
   run(state: TState, args: TArgs, ctx: ReducerContext<TConfig>): TOut
 }
 

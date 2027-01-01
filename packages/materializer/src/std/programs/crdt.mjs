@@ -1,11 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
-function canWrite(ctx, tx) {
-  if (tx.guest !== undefined) return true;
-  const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
-  if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', tx.author);
-}
 
 function compareStamp(a, b) {
   if (a.ts !== b.ts) return a.ts < b.ts ? -1 : 1;
@@ -19,8 +13,7 @@ function compareStamp(a, b) {
  * Each key resolves deterministically by (authorTimestampMs, author, opId).
  */
 export const lwwMapComponent = {
-  reduce(state, tx, ctx) {
-    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
+  reduce(state, tx) {
     const cur = state && typeof state === 'object' && state.entries && typeof state.entries === 'object'
       ? state
       : { entries: {} };
@@ -97,8 +90,7 @@ export const lwwMapComponent = {
  * Each add receives a unique opId tag; remove clears either explicitly observed tags or all tags present at replay time.
  */
 export const orSetComponent = {
-  reduce(state, tx, ctx) {
-    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
+  reduce(state, tx) {
     const cur = state && typeof state === 'object' && state.tags && typeof state.tags === 'object'
       ? state
       : { tags: {}, removed: {} };
@@ -159,8 +151,7 @@ export const orSetComponent = {
  * Positive-Negative Counter (PN-Counter) CRDT.
  */
 export const pnCounterComponent = {
-  reduce(state, tx, ctx) {
-    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
+  reduce(state, tx) {
     const cur = state && typeof state === 'object' && state.p && state.n ? state : { p: {}, n: {} };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
@@ -237,8 +228,7 @@ function linearizeOrderedNodes(nodes) {
  * RGA Ordered List CRDT with deterministic concurrent insert and move support (Kanban / checklists).
  */
 export const orderedListComponent = {
-  reduce(state, tx, ctx) {
-    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
+  reduce(state, tx) {
     const cur = state && typeof state === 'object' && state.nodes && typeof state.nodes === 'object'
       ? state
       : { nodes: {} };

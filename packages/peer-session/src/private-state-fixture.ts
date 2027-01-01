@@ -11,6 +11,7 @@ import { type DeriveHost, deriveInputsRef } from '../../materializer/src/derive-
 import { QuickJsSandbox } from '../../materializer/src/quickjs-sandbox.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '../../protocol/src/reducers.js'
 import { seedStandardModules } from '../../materializer/src/std-modules.js'
+import { mayAll } from '../../materializer/src/who-may.fixture.js'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
 import { type OpenFields, runWasiProcessForProof, showWasiProcessRun } from '../../materializer/src/wasi-process-proof.js'
 import { privateStateRun } from './private-state.js'
@@ -58,9 +59,9 @@ export async function topicOf(name: 'kept-code' | 'private-balance' | 'private-h
     const opId = h(++seq)
     const res = await sandbox.invoke({
       imports, builtins: BUILTINS, moduleSpecifier: 'chronolog/private-state', exportName: 'default', method, logId: LOG, state: now, payload, topics: { [topic]: now }, derive: checkerOf(content),
-      config: { program: counts, ...by as object, adds: 'publisher' },
+      config: { program: counts, ...by as object, adds: 'bind' },
       tx: { logId: LOG, author, authorTimestampMs: 1, operationId: opId, opId, intent, updates: [{ topic, input: payload, intent }], updateIndex: 0, visibility: 'public' },
-      authorityGrants: { [ANN]: ['publisher'] }, cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 50_000_000,
+      topic, whoMay: mayAll({ [ANN]: ['bind'] }), cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 50_000_000,
     } as unknown as Parameters<QuickJsSandbox['invoke']>[0])
     if (!res.ok) throw new Error(JSON.stringify(res))
     return res.value

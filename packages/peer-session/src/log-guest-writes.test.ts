@@ -514,11 +514,11 @@ it('runs admitted guests on native VFS, SQL, and proc-tree commands without gran
   expect(await final(await write(admin, 'db', 'migrate', { statements: ['CREATE TABLE entries (value TEXT)'] }))).toMatchObject({ outcome: 'accepted' })
   await openGuests(admin, 'anyone', ['vfs', 'db', 'proc'])
   const guest = await open(createLogIdentity())
-  expect(guest.isWriter()).toBe(false)
+  expect(guest.can('write')).toBe(false)
   expect(await final(await write(guest, 'vfs', 'writeFile', { path: '/note', text: 'guest' }))).toMatchObject({ outcome: 'accepted' })
   expect(await final(await write(guest, 'db', 'exec', { sql: "INSERT INTO entries VALUES ('guest')" }))).toMatchObject({ outcome: 'accepted' })
   expect(await final(await write(guest, 'proc', 'spawn', { pid: 'guest', runFirstQuantum: false }))).toMatchObject({ outcome: 'accepted' })
-  expect(await final(await write(guest, 'db', 'exec', { mode: 'admin', sql: 'DROP TABLE entries' }))).toMatchObject({ outcome: 'rejected', rejectionCode: 'admin_required' })
+  expect(await final(await write(guest, 'db', 'exec', { mode: 'admin', sql: 'DROP TABLE entries' }))).toMatchObject({ outcome: 'rejected', rejectionCode: 'AUTHORITY_ASK:bind@topic:db' })
   // A guest cannot deliver to another owner's process, and HTTP delivery requires `/dev/http` answers.
   expect(await final(await write(admin, 'proc', 'spawn', { pid: 'admin', runFirstQuantum: false }))).toMatchObject({ outcome: 'accepted' })
   expect(await final(await write(guest, 'proc', 'deliver', { pid: 'admin', kind: 'stdin', data: 'hi' }))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:deliver_denied' })

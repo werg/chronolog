@@ -24,7 +24,8 @@ Summary:
 | Consumer | Asks |
 |---|---|
 | Chronolog's authority fold (`datalog-authority.ts`) and the service | whether what an entry makes of people's rights is its author's to do (`judgeChange`), and `can` for what else a statement changes |
-| Programs | `ctx.can` and SQL `chronolog_can()`, on the page |
+| Programs | `ctx.can`, `ctx.need` and SQL `chronolog_can()`, at the topic that runs or the place they name ([how](RIGHTS_IN_PROGRAMS.md)) |
+| Apps | `can`, `rights` and `needOf` of a session, a view or a client of either |
 | Tendriller server and pages | the same answers, from the server's replica of the page's authority; host gates may only refuse (§7) |
 | Chronolog OS | `os.*` capabilities on the machine's topic; handle, uid and groups for Unix accounts (§6) |
 | Ledger | the capabilities of a batch's signers at the pinned authority cut (§8) |
@@ -81,8 +82,8 @@ branch (`branch_policy` `restricted`) therefore lives in a private domain.
 (`read.mode`, `read.keys`, `read.accounts`, `read.links`, `read.groups`). The host enforces them at
 delivery with `evaluateBranchRead` and `resolveBranchForPrincipal`, over a `BranchAdmission` built
 from the log's registers (`branchAdmissionFromMembers`; Tendriller's `branch-delivery.ts`). These
-four, and `read.groups`, are supported API: Tendriller depends on them. Inside a reducer on a page log, `branchAdmissionOf(ctx)` knows administrators
-only, through `ctx.can`. It evaluates no account or group rule, because `ctx` has no key → account
+four, and `read.groups`, are supported API: Tendriller depends on them. Inside a reducer on a page log, `branchAdmissionOf(ctx)` knows who may
+`bind` and who holds a word, through `ctx.can`. It evaluates no account or group rule, because `ctx` has no key → account
 or org-group lookup. A reducer-side lookup would be a metered `ctx` API through the authority view,
 and nothing needs one today.
 
@@ -129,9 +130,11 @@ of its own. That is an ordinary command in the topic's domain and no word of the
 
 Declaring one needs `govern`, and installing a template declares its own. `defaultRoles` adds the
 name to those role definitions as ordinary role data, which can be edited later. A name that is
-neither runtime nor declared is still the program error `capability:unknown`, never a silent no.
-`ctx.can` and SQL `chronolog_can()` answer declared names today, on the page: a grant on one topic
-is not seen (§5). Whoever governs can give a program capability without holding it, since nobody has a
+neither runtime nor declared is the program error `capability:unknown`, never a silent no.
+`ctx.can` and SQL `chronolog_can()` answer declared names as they do the others, at the place that is
+asked about. `do:<command>` is the word for one command: whoever has `write` has it, and it can't be
+granted by itself. A program can declare the word that a command needs besides `write` (`needs`), and the
+log asks for it before the program runs. Whoever governs can give a program capability without holding it, since nobody has a
 new one yet.
 Runtime names have no dot, so the two kinds cannot collide. The standard namespaces are `os.*`
 (Chronolog OS), `tendriller.*` (host features, §7), `escrow.*` and `ledger.*` (contracts).
@@ -803,8 +806,8 @@ A circle is a key group like a private domain's: epochs, boxes and what makes a 
 | `sealFor(id, value, place)`, `openSealed(cell, place)` | a cell for its members, and what is in one. `place` is where it stands, the row and the column, say: put somewhere else it does not open |
 | `shareCircleHistory(id, member)` | who comes in reads what is sealed from then on; this hands them the earlier keys |
 
-A program sees a cell and not what is in it. It can ask whether the writer is in the circle, `ctx.can('circle:…')`, and in SQL `chronolog_can('circle:…')`, so a row's rule can say who may write such a cell:
-`chronolog_can(json_extract(NEW.salary, '$.circle'))`.
+A program sees a cell and not what is in it. It can ask whether the writer is in the circle, `ctx.inCircle(id)`, and in SQL `chronolog_in_circle(id)`, so a row's rule can say who may write such a cell:
+`chronolog_in_circle(json_extract(NEW.salary, '$.circle'))`.
 
 **What others see.** Others on the page can see that a circle exists and who is in it, not what it's called or what's in it. Keep its name in a cell sealed for the circle. The service that keeps the page
 sees that too, and how long each cell is. Whoever was in a circle keeps what they have read. A member that has not heard yet that somebody left can still seal under the key they have. A copy of the page
@@ -879,7 +882,7 @@ from the registers: only those at which somebody can do something for the last t
 ### 2.15 A device that only signed in
 
 A service says of a key that it signed in as somebody. It can say that of any key. So a device that came by a sign-in **reads and writes** as its person, and no more. It lets nobody in, removes nobody, gives and
-changes nothing, seals no keys to others and signs nothing (`CONFIRMED_CAPABILITIES`): `AUTHORITY_UNCONFIRMED`. Rights that an app defines itself stay with the sign-in, and a program that wants more asks `ctx.can('confirmed')`.
+changes nothing, seals no keys to others and signs nothing (`CONFIRMED_CAPABILITIES`): `AUTHORITY_UNCONFIRMED`. Rights that an app defines itself stay with the sign-in, and a program that wants more looks at `tx.confirmed`.
 
 **One of these confirms it,** once and for good. `status.confirm` names those there are, and `app.confirmDevice()` does it:
 
@@ -982,8 +985,9 @@ and nothing else: each call begins with the memory that the module was compiled 
 
 To keep committees bounded, `anchor` goes only to keys, accounts and named groups. A grant of it to `@anyone`, `@signed-in` or an org group is refused with `AUTHORITY_ANCHOR_UNBOUNDED`.
 
-A key that works for somebody, a circle and a key group of private domains are asked the same way. `ctx.can(capability, principal?)` and `chronolog_can()`
-answer on the page, from a table of each member's words (`LogAuthorityView.grants`).
+`LogAuthorityView.whoMay` is the one way to ask about a cut: `can`, `words`, `holders` and `inCircle`, each at a target. The fold, `ctx.can`, `chronolog_can()`, a session's `can` and
+a command's `needs` all go by it. A program's question is about the topic that runs, unless it names another place ([how](RIGHTS_IN_PROGRAMS.md)). What the log refuses for want of a right
+it calls `AUTHORITY_ASK:<word>@<place>`, and `lacks` has the parts.
 
 ## 6. Identity, handles and Unix accounts
 

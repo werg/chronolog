@@ -4,6 +4,9 @@ import { validate } from 'chronolog/schema';
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const list = value => Array.isArray(value) ? value : value ? [value] : [];
+/** What a command and a query may say of themselves. Anything else is refused: a condition under a name that nobody reads would be none. */
+const COMMAND_FIELDS = ['description', 'input', 'needs', 'pre', 'post', 'run'];
+const QUERY_FIELDS = ['description', 'input', 'run'];
 
 function invocation(envelope, field, entries, ctx) {
   if (!object(envelope) || Object.keys(envelope).length !== 2 || !own(envelope, field) || !own(envelope, 'arguments'))
@@ -15,16 +18,24 @@ function invocation(envelope, field, entries, ctx) {
   if (typeof run !== 'function') ctx.reject('invalid_' + field);
   const result = validate(entry.input === undefined ? { type: 'object', properties: {} } : entry.input, envelope.arguments);
   if (!result.ok) ctx.reject(result.code, result.detail);
-  if (typeof entry.requiredCapability === 'string' && !ctx.can(entry.requiredCapability)) ctx.reject(entry.requiredCapability + '_required');
-  if (typeof entry.requiredScope === 'string' && !ctx.can('scope:' + entry.requiredScope)) ctx.reject('scope_required', entry.requiredScope);
   return { entry, run, args: envelope.arguments };
 }
 
+/**
+ * `needs` of a command is the word its author has to hold at the topic, besides `write`: `retire: { needs: 'bind', run }`. The log asks for it before the
+ * program runs, and screens read it in `describe()`.
+ */
 export function defineReducer(spec) {
   if (!object(spec) || Object.keys(spec).some(key => !['initialState', 'commands', 'queries', 'pre', 'post'].includes(key))) throw new Error('REDUCER_SPEC_INVALID');
   const initialState = spec.initialState === undefined ? {} : spec.initialState;
   const commands = object(spec.commands) ? spec.commands : {};
   const queries = object(spec.queries) ? spec.queries : {};
+  for (const [entries, fields] of [[commands, COMMAND_FIELDS], [queries, QUERY_FIELDS]]) {
+    for (const [name, entry] of Object.entries(entries)) {
+      const unknown = object(entry) ? Object.keys(entry).find(key => !fields.includes(key)) : undefined;
+      if (unknown !== undefined) throw new Error('REDUCER_SPEC_INVALID: ' + name + '.' + unknown);
+    }
+  }
   return {
     reduce(state, tx, ctx) {
       const current = state === null || state === undefined ? initialState : state;
@@ -62,6 +73,7 @@ export function defineReducer(spec) {
       const describe = entries => Object.entries(entries).map(([name, entry]) => ({
         name, description: entry.description || '',
         input: entry.input || { type: 'object', properties: {} },
+        ...(entry.needs === undefined ? {} : { needs: entry.needs }),
       }));
       return { commands: describe(commands), queries: describe(queries) };
     },
@@ -83,7 +95,8 @@ export function componentProgram(component) {
     for (const entry of entries) {
       if (!object(entry) || typeof entry.name !== 'string' || entry.name.length === 0 || own(target, entry.name))
         throw new Error('COMPONENT_DESCRIPTION_INVALID');
-      target[entry.name] = { ...entry, run: makeRun(entry.name) };
+      const { name, ...said } = entry;
+      target[name] = { ...said, run: makeRun(name) };
     }
   };
   declare(description.commands, commands, name => (state, args, tx, ctx) => {

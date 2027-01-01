@@ -17,13 +17,12 @@ import { applyRls, ensureTableOwners, getOwnedTables, recordTableOwners } from '
 
 export default {
   reduce(state, tx, ctx) {
-    if (!ctx.can('writer')) return { ok: false, code: 'unauthorized' };
-    const isAdmin = ctx.can('administrator');
+    const binds = ctx.can('bind');
     const db = openDb(state?.dbRoot ?? null);
     const p = tx.payload || {};
 
     if (p.action === 'init') {
-      if (!isAdmin) return { ok: false, code: 'admin_required' };
+      ctx.need('bind');
       db.exec(\`
         CREATE TABLE notes (
           id TEXT PRIMARY KEY,
@@ -80,19 +79,19 @@ export default {
     }
 
     if (p.action === 'rawUserSql') {
-      const owned = isAdmin ? [] : getOwnedTables(db, tx.author);
+      const owned = binds ? [] : getOwnedTables(db, tx.author);
       const res = db.exec(p.sql, p.params || [], {
-        mode: isAdmin ? 'admin' : 'user',
+        mode: binds ? 'admin' : 'user',
         ddl: { createTable: true, alterTable: owned, dropTable: owned, indexOn: owned },
       });
-      if (!isAdmin && (res.createdTables.length > 0 || res.droppedTables.length > 0)) {
+      if (!binds && (res.createdTables.length > 0 || res.droppedTables.length > 0)) {
         recordTableOwners(db, res.createdTables, res.droppedTables, tx.author);
       }
       return { ok: true, state: { dbRoot: db.commit() } };
     }
 
     if (p.action === 'setRlsExpr') {
-      if (!isAdmin) return { ok: false, code: 'admin_required' };
+      ctx.need('bind');
       applyRls(db, { notes: { insert: p.expr } });
       return { ok: true, state: { dbRoot: db.commit() } };
     }
@@ -128,7 +127,7 @@ const sandboxes: ReducerSandbox[] = []
 const track = (sandbox: ReducerSandbox): ReducerSandbox => { sandboxes.push(sandbox); return sandbox }
 afterEach(() => { for (const sandbox of sandboxes.splice(0)) sandbox.dispose() })
 
-/** A page log whose `sql` topic runs `RLS_SQL_MODULE`: the owner administers it, `writers` write. */
+/** A page log whose `sql` topic runs `RLS_SQL_MODULE`: the owner binds it, `writers` write. */
 async function rlsLog(driver: SqliteDriver, writers: readonly Identity[]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()

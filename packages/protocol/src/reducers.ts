@@ -37,12 +37,12 @@ export interface TopicUpdate {
 export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
   // The host's side of the interpreter, which stays with a device (`quickjs-interpreter.ts` in `@chronolog/materializer` says what it
   // comprises). QuickJS itself and the prelude are named by the hash of the interpreter's body.
-  js: 'quickjs-bridge@1',
+  js: 'quickjs-bridge@2',
   builtins: Object.freeze({
     'chronolog:crypto': 'crypto@6',
     'chronolog:cas': 'cas@1',
     'chronolog:blob': 'blob@2',
-    'chronolog:sqlite': 'cas:sha256-9fd2e546ed882cfd65962c5fdbfecb33fd6ceffea7c3ee25c8343213496e22bd',
+    'chronolog:sqlite': 'cas:sha256-2887ecd59f949e31e79569114b2c8337785f6c5209ec28b31c239c4e8e2ba100',
     // Pinned like sqlite: the hash of the builtin's normative descriptor (shim, formats, transport,
     // fuel), `PAGES_BUILTIN_ID` / `PROLLY_BUILTIN_ID` in `@chronolog/materializer`'s `pages-bridge.ts`.
     'chronolog:pages': 'pages@1#sha256-0cc8bd0efe7da3b498803ba4bd1500a86ecfba0287a4e5a5959ef20fce5ca622',

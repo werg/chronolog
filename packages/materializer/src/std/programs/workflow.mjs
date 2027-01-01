@@ -1,8 +1,6 @@
 import { componentProgram } from 'chronolog/reducer';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
-function hasCap(ctx, cap, author) {
-  return ctx.can(cap, author);
-}
+import { holds } from './shared/holds.mjs';
 
 function normalizeWorkflow(state, config) {
   const cfg = config && typeof config === 'object' ? config : {};
@@ -13,8 +11,8 @@ function normalizeWorkflow(state, config) {
         initialState: 'proposed',
         states: ['proposed', 'approved', 'rejected', 'expired'],
         transitions: [
-          { name: 'approve', from: 'proposed', to: 'approved', roles: ['administrator'], distinctFromCreator: false, requiredApprovals: 1 },
-          { name: 'reject', from: 'proposed', to: 'rejected', roles: ['administrator'], distinctFromCreator: false, requiredApprovals: 1 },
+          { name: 'approve', from: 'proposed', to: 'approved', roles: ['bind'], distinctFromCreator: false, requiredApprovals: 1 },
+          { name: 'reject', from: 'proposed', to: 'rejected', roles: ['bind'], distinctFromCreator: false, requiredApprovals: 1 },
         ],
       });
   return {
@@ -37,19 +35,20 @@ function limitsIn(definition, state, nowMs, ctx) {
  * Deterministic Workflow / State-Machine & Approval Queue Reducer.
  * Supports role guards, separation of duties (reviewer !== creator), M-of-N item sign-offs,
  * SLA expiry, and AI-agent proposal review queues.
+ *
+ * A transition's `roles` are words (`bind`, `write`, one that the log declares), circles by their ids, `agent` or `confirmed`: whoever is one of them may
+ * make it. Without `roles` everybody may who writes here, guests too. With them no guest may, unless the config says `guests: true`: then a guest counts
+ * by the words the log gives it, `write` among them.
  */
 export const stateMachineComponent = {
   reduce(state, tx, ctx) {
     const cur = normalizeWorkflow(state, ctx.config);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
-    const isAdmin = hasCap(ctx, 'administrator', tx.author);
-    const isWriter = isAdmin || hasCap(ctx, 'writer', tx.author);
     const nowMs = Number(tx.authorTimestampMs || 0);
     const action = typeof input.action === 'string' ? input.action : 'create';
 
     if (action === 'configure') {
-      if (!isAdmin) return { ok: false, code: 'admin_required' };
       const def = input.definition;
       if (!def || typeof def !== 'object' || !Array.isArray(def.states) || !Array.isArray(def.transitions) || typeof def.initialState !== 'string') {
         return { ok: false, code: 'workflow:invalid_definition' };
@@ -58,10 +57,9 @@ export const stateMachineComponent = {
     }
 
     if (action === 'create') {
-      if (tx.guest === undefined && !isWriter) return { ok: false, code: 'writer_required' };
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : tx.opId;
       if (Object.hasOwn(cur.items, id)) return { ok: false, code: 'workflow:item_exists' };
-      const initialState = (isAdmin && typeof input.initialState === 'string') ? input.initialState : cur.definition.initialState;
+      const initialState = (typeof input.initialState === 'string' && ctx.can('bind')) ? input.initialState : cur.definition.initialState;
       if (!cur.definition.states.includes(initialState)) return { ok: false, code: 'workflow:invalid_state' };
       cur.items[id] = {
         id,
@@ -94,13 +92,8 @@ export const stateMachineComponent = {
       if (rule.distinctFromCreator === true && tx.author === item.createdBy) {
         return { ok: false, code: 'workflow:separation_of_duties' };
       }
-      // Each role is a capability (`ctx.can`'s grammar): `administrator`, `writer`, `reader`, ...
-      const roles = Array.isArray(rule.roles) && rule.roles.length > 0 ? rule.roles : ['writer'];
-      const authorized = (rule.roles === undefined && tx.guest !== undefined) || roles.some(role => {
-        if (role === 'administrator') return isAdmin;
-        if (role === 'writer') return isWriter;
-        return typeof role === 'string' && ctx.can(role, tx.author);
-      });
+      const roles = Array.isArray(rule.roles) && rule.roles.length > 0 ? rule.roles : ['write'];
+      const authorized = roles.some(role => typeof role === 'string' && holds(ctx, tx, role, {}, rule.roles === undefined || ctx.config?.guests === true));
       if (!authorized) return { ok: false, code: 'workflow:role_required' };
 
       const required = Number.isSafeInteger(rule.requiredApprovals) && rule.requiredApprovals > 0 ? rule.requiredApprovals : 1;
@@ -184,7 +177,7 @@ export const stateMachineComponent = {
     const anyPayload = true;
     return {
       commands: [
-        { name: 'configure', description: 'Configure states, transitions, role guards, and SLA rules.', input: { type: 'object', properties: { definition: { type: 'object', properties: {}, additionalProperties: true } }, required: ['definition'] } },
+        { name: 'configure', needs: 'bind', description: 'Configure states, transitions, role guards, and SLA rules.', input: { type: 'object', properties: { definition: { type: 'object', properties: {}, additionalProperties: true } }, required: ['definition'] } },
         { name: 'create', description: 'Create a workflow item or AI proposal.', input: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, initialState: { type: 'string' }, payload: anyPayload } } },
         { name: 'transition', description: 'Approve or execute a state transition.', input: { type: 'object', properties: { id: { type: 'string' }, transition: { type: 'string' }, note: { type: 'string' }, payload: anyPayload }, required: ['id', 'transition'] } },
         { name: 'expire', description: 'Transition an item past its SLA deadline.', input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },

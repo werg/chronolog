@@ -34,6 +34,7 @@ import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '../../materializer/src/wasi-proc-v3.js'
 import { createSqliteCasDriver } from '../../sqlite-cas/src/driver.js'
+import { mayAll } from '../../materializer/src/who-may.fixture.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { wasiLogQueryWasm, wasiSpinWasm } from './wasi-spin-fixture.js'
 import type { BindRegister } from '../../peer-session/src/datalog-authority.js'
@@ -195,7 +196,6 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
     label: 'public', domain: '/', topic: c.binding(s).topics[0]!, settled: true, meter,
     expects: c.expects ?? [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => topics,
     topicPrograms: () => new Map<string, string>(),
-    authorityGrants: () => undefined, declaredCapabilities: () => undefined,
     foldHeads: () => undefined,
     factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: 'stable-op' },
     effectiveTimeMs: 1_000, clockMs: 1_000, updates: [{ topic: c.binding(s).topics[0]!, command: 'do', input: payload }], updateIndex: 0, content: [], above: [], shown: [],
@@ -497,8 +497,9 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
 // 3. Branch read ACL (in process)
 // ---------------------------------------------------------------------------------------------
 
-const ADMIN_GRANTS = ['administrator', 'publisher', 'writer', 'reader', 'member']
-const MEMBER_GRANTS = ['writer', 'reader', 'member']
+/** The words of whoever may bind, and of whoever only writes. */
+const BINDS = ['bind', 'read', 'write']
+const WRITES = ['read', 'write']
 const pks = ['aa', 'bb', 'cc', 'dd'].map(b => b.repeat(32))
 const accounts = ['acc-1', 'acc-2', 'acc-3']
 const groups = ['eng', 'Ops', 'design', 'VIP']
@@ -531,10 +532,10 @@ const policyArb: fc.Arbitrary<BranchPolicyLike> = fc.record({
 
 const memberArb: fc.Arbitrary<BranchAdmissionMemberLike> = fc.record({
   id: fc.constantFrom(...pks),
-  administrator: fc.boolean(),
+  binds: fc.boolean(),
   accountId: fc.constantFrom(...accounts),
   groups: fc.subarray(groups),
-}, { requiredKeys: ['id', 'administrator'] })
+}, { requiredKeys: ['id', 'binds'] })
 
 const principalArb: fc.Arbitrary<BranchReadPrincipal> = fc.record({
   accountId: fc.option(fc.constantFrom(...accounts), { nil: null }),
@@ -578,11 +579,11 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     const imports = await seedStandardModules(cas)
     const sandbox = createInProcessSandbox()
     sandboxes.push(sandbox)
-    return async (state: JsonValue, payload: JsonValue, opts: { grants: Record<string, readonly string[]> }) => {
+    return async (state: JsonValue, payload: JsonValue, opts: { words: Record<string, readonly string[]> }) => {
       const res = await sandbox.invoke({
         imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
         moduleSpecifier: 'chronolog/publications', exportName: 'signedReleases', method: 'query', logId: LOG_ID,
-        state, payload, topics: {}, authorityGrants: opts.grants,
+        state, payload, topics: {}, topic: 'releases', whoMay: mayAll(opts.words),
         cas, casPartition: 'public', readOnly: true,
         maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 5_000_000,
       })
@@ -597,34 +598,33 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     const admission = branchAdmissionFromMembers([])
     for (const bad of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
       expect(evaluateBranchRead(ts, bad, {}, admission)).toEqual({ allowed: false, hidden: true })
-      expect(await query(state, { kind: 'canRead', branch: bad, principal: {} }, { grants: {} })).toEqual({ allowed: false, hidden: true })
-      expect(await query(state, { branch: bad }, { grants: {} })).toMatchObject({ revision: 0, current: null })
+      expect(await query(state, { kind: 'canRead', branch: bad, principal: {} }, { words: {} })).toEqual({ allowed: false, hidden: true })
+      expect(await query(state, { branch: bad }, { words: {} })).toMatchObject({ revision: 0, current: null })
     }
     // The nearest accepted read: the existing branch is readable to anyone in both
     expect(evaluateBranchRead(ts, 'main', {}, admission)).toEqual({ allowed: true, hidden: false })
-    expect(await query(state, { kind: 'canRead', branch: 'main', principal: {} }, { grants: {} })).toEqual({ allowed: true, hidden: false })
+    expect(await query(state, { kind: 'canRead', branch: 'main', principal: {} }, { words: {} })).toEqual({ allowed: true, hidden: false })
     const evil = { accountId: 'evil' }
     expect(resolveBranchForPrincipal(ts, evil, admission).branch).toBe('main')
-    expect(await query(state, { kind: 'resolveBranch', principal: evil }, { grants: {} })).toEqual(resolveBranchForPrincipal(ts, evil, admission))
+    expect(await query(state, { kind: 'resolveBranch', principal: evil }, { words: {} })).toEqual(resolveBranchForPrincipal(ts, evil, admission))
   })
 
-  it('fast-check: canRead and resolveBranch match 1-to-1 across random policies, members, grants and principals', async () => {
+  it('fast-check: canRead and resolveBranch match 1-to-1 across random policies, members, rights and principals', async () => {
     const query = await publications()
     await fc.assert(fc.asyncProperty(caseArb, async scenario => {
       const byKey = new Map<string, BranchAdmissionMemberLike>()
       for (const m of scenario.members) byKey.set(m.id, m)
       const members = [...byKey.values()]
       const { state, ts } = publicationsState(scenario.defaultBranch, scenario.branches, scenario.routes)
-      // The authority answers ctx.can: an administrator holds `administrator`, as a page log grants it
-      const grants = Object.fromEntries(members.map(m => [m.id, m.administrator === true ? ADMIN_GRANTS : MEMBER_GRANTS]))
-      // What a page-log program knows of them: who administers (ctx.can), no attested account or group
-      const admission = branchAdmissionFromMembers(members.map(m => ({ id: m.id, administrator: m.administrator === true })))
+      const words = Object.fromEntries(members.map(m => [m.id, m.binds === true ? BINDS : WRITES]))
+      // What a page-log program knows of them: who may bind (ctx.can), no attested account or group
+      const admission = branchAdmissionFromMembers(members.map(m => ({ id: m.id, binds: m.binds === true })))
       const principal = scenario.principal as unknown as JsonValue
-      expect(await query(state, { kind: 'canRead', branch: scenario.queryBranch, principal }, { grants }))
+      expect(await query(state, { kind: 'canRead', branch: scenario.queryBranch, principal }, { words }))
         .toEqual(evaluateBranchRead(ts, scenario.queryBranch, scenario.principal, admission))
       expect(await query(state, {
         kind: 'resolveBranch', principal, ...(scenario.availableBranches === undefined ? {} : { availableBranches: scenario.availableBranches }),
-      }, { grants })).toEqual(resolveBranchForPrincipal(ts, scenario.principal, admission, scenario.availableBranches))
+      }, { words })).toEqual(resolveBranchForPrincipal(ts, scenario.principal, admission, scenario.availableBranches))
     }), { numRuns: 40, seed: 20261130 })
   }, 120_000)
 })

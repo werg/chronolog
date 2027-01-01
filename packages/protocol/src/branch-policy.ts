@@ -28,9 +28,11 @@ export interface BranchPolicyRead {
 }
 
 export interface BranchPolicyWrite {
-  readonly mode?: 'admins' | 'publishers' | 'restricted'
+  /** `bind` (default): whoever may bind here or at the branch. `restricted`: besides them who is listed. */
+  readonly mode?: 'bind' | 'restricted'
   readonly keys?: readonly string[]
-  readonly scopes?: readonly string[]
+  /** Whoever holds one of these words at the branch. */
+  readonly words?: readonly string[]
   readonly allowOwnerAccount?: boolean
 }
 
@@ -50,15 +52,16 @@ export interface BranchStateLike {
 /** What branch policy reads of an admitted device: its account and the account's organization groups as they were attested when it joined. */
 export interface BranchAdmissionMemberLike {
   readonly id: string
-  readonly administrator?: boolean
+  /** May it bind on the page? */
+  readonly binds?: boolean
   readonly accountId?: string
   readonly groups?: readonly string[]
 }
 
 /** What branch policy asks of the log's admissions. */
 export interface BranchAdmission {
-  /** May the device with this id administer the log (`can('administrator', id)`)? */
-  isAdministrator(id: string): boolean
+  /** May the device with this id bind (`can('bind', { who: id })`)? */
+  binds(id: string): boolean
   /** Its admitted record, if any. */
   member(id: string): BranchAdmissionMemberLike | undefined
   /** Visits every admitted record until `visit` returns true. */
@@ -67,23 +70,23 @@ export interface BranchAdmission {
 
 /**
  * A `BranchAdmission` over a reducer context. A page log's reducer context offers `ctx.can` and no
- * admitted records, so a reducer knows administrators only: no attested account or org group
+ * admitted records, so a reducer knows who may bind and no more: no attested account or org group
  * (`branchAttestedAccount` answers null, `branchAttestedGroups` nothing).
  */
-export function branchAdmissionOf(ctx: { can?(role: string, key: string): boolean } | null | undefined): BranchAdmission {
+export function branchAdmissionOf(ctx: { can?: BranchWriteContext['can'] } | null | undefined): BranchAdmission {
   return {
-    isAdministrator: id => typeof ctx?.can === 'function' && ctx.can('administrator', id),
+    binds: id => typeof ctx?.can === 'function' && ctx.can('bind', { who: id }),
     member: () => undefined,
     visit: () => {},
   }
 }
 
-/** A `BranchAdmission` over a list of admitted records (an administrator is flagged on its record). */
+/** A `BranchAdmission` over a list of admitted records (whoever may bind is flagged on its record). */
 export function branchAdmissionFromMembers(list: readonly BranchAdmissionMemberLike[]): BranchAdmission {
   const byId = new Map<string, BranchAdmissionMemberLike>()
   for (const m of list) byId.set(m.id, m)
   return {
-    isAdministrator: id => byId.get(id)?.administrator === true,
+    binds: id => byId.get(id)?.binds === true,
     member: id => byId.get(id),
     visit: visit => { for (const m of byId.values()) if (visit(m)) return },
   }
@@ -129,7 +132,7 @@ export function evaluateBranchRead(
   const hidden = read.hidden === true
   const p = objectOr<BranchReadPrincipal>(rawPrincipal, {})
   const keys = strings(p.keys)
-  if (p.isOwner === true || keys.some(k => admission.isAdministrator(k))) return { allowed: true, hidden }
+  if (p.isOwner === true || keys.some(k => admission.binds(k))) return { allowed: true, hidden }
   if (read.mode === 'all') return { allowed: true, hidden }
   if (read.mode === 'members') return { allowed: p.isAnonymous !== true, hidden }
   const accountId = nonEmpty(p.accountId)
@@ -208,27 +211,31 @@ export function resolveBranchForPrincipal(
   return { branch: defaultBranch, defaultBranch, personalized: false, readable }
 }
 
-/** What a branch write needs of the reducer context. */
+/** What a branch write needs of the reducer context: who holds a word, here or at a place. */
 export interface BranchWriteContext {
-  can(role: string, key: string): boolean
+  can(word: string, asking?: { readonly at?: string; readonly who?: string }): boolean
 }
 
-/** May `author` write a branch governed by `policy`? */
+/** Whether a branch may be written: if not, for want of which right, or by which rule of the program. */
+export type BranchWriteAnswer =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly lacks: { readonly word: string; readonly at: string }; readonly code?: undefined }
+  | { readonly ok: false; readonly code: string; readonly lacks?: undefined }
+
+/** May `author` write `branch`, which is governed by `policy`? Whether guests may be asks the program, before this. */
 export function branchWriteAllowed(
   ctx: BranchWriteContext,
   admission: BranchAdmission,
   author: string,
   rawPolicy: unknown,
-  isPublisher: (author: string) => boolean,
-): { readonly ok: true } | { readonly ok: false; readonly code: string } {
-  if (ctx.can('administrator', author)) return { ok: true }
+  branch: string,
+): BranchWriteAnswer {
+  const at = `branch:${branch}`
+  if (ctx.can('bind', { who: author }) || ctx.can('bind', { who: author, at })) return { ok: true }
   const policy = objectOr<BranchPolicyLike | null>(rawPolicy, null)
-  const write = objectOr<BranchPolicyWrite>(policy?.write, { mode: 'publishers' })
-  if (write.mode === 'admins') return { ok: false, code: 'admin_required' }
-  if (write.mode !== 'restricted') return isPublisher(author) ? { ok: true } : { ok: false, code: 'publisher_required' }
-  if (!ctx.can('writer', author)) return { ok: false, code: 'branch_write_forbidden' }
-  if (strings(write.keys).includes(author)) return { ok: true }
-  for (const s of strings(write.scopes)) if (ctx.can(s.startsWith('scope:') ? s : 'scope:' + s, author)) return { ok: true }
+  const write = objectOr<BranchPolicyWrite>(policy?.write, {})
+  if (write.mode !== 'restricted') return { ok: false, lacks: { word: 'bind', at } }
+  if (strings(write.keys).includes(author) || strings(write.words).some(word => ctx.can(word, { who: author, at }))) return { ok: true }
   const owner = objectOr<NonNullable<BranchPolicyLike['owner']> | null>(policy?.owner, null)
   if (owner?.key === author) return { ok: true }
   if (typeof owner?.accountId === 'string' && write.allowOwnerAccount !== false && branchAttestedAccount(admission, author) === owner.accountId) return { ok: true }

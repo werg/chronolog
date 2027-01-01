@@ -12,10 +12,10 @@ import { epochNo, newestNo, keyNo } from './log-testing.js'
 const ROWS = `
 export default {
   reduce(state, tx, ctx) {
-    if (tx.payload?.circle && !ctx.can(tx.payload.circle)) return { ok: false, code: 'NOT_IN_CIRCLE' };
+    if (tx.payload?.circle && !ctx.inCircle(tx.payload.circle)) return { ok: false, code: 'NOT_IN_CIRCLE' };
     return { ok: true, state: { ...(state ?? {}), [tx.payload.row]: tx.payload.cell } };
   },
-  query(state, input, ctx) { return input?.can ? ctx.can(input.can, input.who) : state ?? {}; },
+  query(state, input, ctx) { return input?.in ? ctx.inCircle(input.in, input.who) : state ?? {}; },
 };`
 const at = (row: string) => ['rows', row, 'salary'] as const
 
@@ -90,7 +90,9 @@ describe('circles on a page', () => {
     expect(await cem.openSealed(await cell(cem, 'ann'), at('ben'))).toEqual({ ok: false, reason: 'damaged' })
     // The owner cannot take the place of a box either
     await expect(owner.changeCircle(id, { keepers: [ids.owner.publicKeyHex] })).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/)
-    expect(owner.can(id)).toBe(false)
+    expect(await owner.query('rows', { in: id })).toBe(false)
+    // A circle is no word: nobody can ask for a right by it
+    expect(() => owner.can(id)).toThrow('capability:unknown')
     expect(owner.members().every(m => m.capabilities.every(c => !c.startsWith('circle:')))).toBe(true)
   })
 
@@ -100,7 +102,7 @@ describe('circles on a page', () => {
     const refused = await (await cem.write('rows', 'put', { row: 'ann', circle: id, cell: { fake: true } })).materialized()
     expect(refused).toMatchObject({ outcome: 'rejected' })
     expect(await cell(cem, 'ann')).toBeUndefined()
-    expect([await ben.query('rows', { can: id, who: ids.ben.id }), await ben.query('rows', { can: id, who: ids.cem.id })]).toEqual([true, false])
+    expect([await ben.query('rows', { in: id, who: ids.ben.id }), await ben.query('rows', { in: id, who: ids.cem.id })]).toEqual([true, false])
   })
 
   it('who comes later reads from then on, and the rest when it is shared', async () => {

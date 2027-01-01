@@ -1,9 +1,12 @@
 import { said } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
+import { LOG_WORDS } from '@chronolog/protocol'
+import { ANYONE, PAGE } from '@chronolog/authority'
 import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
 import { rightsWork } from '@chronolog/authority/rights'
 import { LogAuthorityView } from './log-authority-view.js'
+import { rightsFold } from './rights-fold.fixture.js'
 import { buildLogGenesis, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { encodeLogWire } from './log-wire.js'
@@ -70,12 +73,43 @@ describe('the authority view', () => {
       const view = new LogAuthorityView(genesis)
       view.ingest(facts)
       for (const i of [...asked, ...asked]) {
-        const table = view.grants(at[i]!)
-        expect([table[ada.id]?.includes('administrator'), table[ben.id]?.includes('writer')], `${asked.join()} at ${i}`).toEqual(held[i])
+        const rights = view.whoMay(at[i]!)
+        expect([rights.can(ada.id, 'bind', PAGE), rights.can(ben.id, 'write', PAGE)], `${asked.join()} at ${i}`).toEqual(held[i])
+        expect([rights.holders('bind', PAGE).includes(ada.id), rights.words(ben.id, PAGE).includes('write')]).toEqual(held[i])
         // As the check of a single right says
         expect([view.can(ada.publicKeyHex, 'bind', 'page', at[i]!), view.can(ben.publicKeyHex, 'write', 'page', at[i]!)]).toEqual(held[i])
       }
     }
+  })
+
+  it('says who may do what at a place the same whether it is asked, listed or looked up by the word', async () => {
+    const { owner, say, view, write, now } = await rightsFold({ source: 'export default {}', topics: ['crm'], grants: [{ subject: ANYONE, role: 'writer', target: 'topic:crm' }] })
+    const [ada, ben, stranger] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    say(owner, [{ relation: 'role', name: 'seller', label: 'Seller', caps: ['read'] }])
+    say(owner, [{ relation: 'capability', name: 'crm.sales', label: 'Sales', defaultRoles: ['owner', 'seller'] }])
+    say(owner, [...admitAs(ada.publicKeyHex, 'reader', undefined, [{ role: 'admin', target: 'topic:crm' }, { role: 'seller', target: 'topic:page' }]), ...admitAs(ben.publicKeyHex, null)])
+    const rights = view.whoMay(now()), everybody = [owner, ada, ben, stranger].map(({ id }) => id)
+    for (const at of [PAGE, 'topic:crm', 'topic:page', 'topic:notes', 'branch:main']) for (const word of [...LOG_WORDS, 'crm.sales']) {
+      const held = everybody.filter(who => rights.can(who, word, at) === true)
+      expect([word, at, held.sort()]).toEqual([word, at, [...rights.holders(word, at)]])
+      expect([word, at, everybody.filter(who => rights.words(who, at).includes(word)).sort()]).toEqual([word, at, held])
+    }
+    expect([rights.can(ada.id, 'bind', 'topic:crm'), rights.can(ada.id, 'bind', PAGE), rights.can(ada.id, 'crm.sales', 'topic:page'), rights.can(ada.id, 'crm.sales', PAGE)]).toEqual([true, false, true, false])
+    // The word of one command goes with `write`, in both
+    for (const at of [PAGE, 'topic:crm']) expect([rights.can(ada.id, 'do:close', at), rights.holders('do:close', at)]).toEqual([rights.can(ada.id, 'write', at), rights.holders('write', at)])
+    // No word of this log, whoever is asked about
+    for (const word of ['crm.buyer', 'administrator', 'do:', '']) expect([rights.can(owner.id, word, PAGE), rights.can(stranger.id, word, PAGE), rights.holders(word, PAGE)]).toEqual([null, null, []])
+    // A key that isn't in has only what its own entry brings it, though the topic is open to anybody
+    const first = write(stranger, 'crm', 'say', {}), at = first.head.at!, rules = view.rulesAt('/', { position: at, dateMs: at }, { fuel: () => 1, signedIn: () => { /* no sign-in in it */ } })
+    expect([rights.can(stranger.id, 'write', 'topic:crm'), rights.words(stranger.id, 'topic:crm'), rules.can(stranger.id, 'write', 'topic:crm')]).toEqual([false, [], false])
+    for (const { may } of [rules.admit(first, 'crm')!, rules.standsAs(first)]) {
+      expect(['topic:crm', 'topic:notes', PAGE].map(place => [may!.can(stranger.id, 'write', place), may!.can(stranger.id, 'bind', place), may!.words(stranger.id, place).includes('write')]))
+        .toEqual([[true, false, true], [false, false, false], [false, false, false]])
+      // It says nothing of anybody else
+      expect(may!.can(owner.id, 'govern', PAGE)).toBe(false)
+    }
+    // Who holds something on the page: not who was let in with nothing, nor whoever wasn't
+    expect(view.members(now())).toEqual([owner.id, ada.id].sort())
   })
 
   it('two acts by one key at the same moment both count, and come to the same in either order of arrival', async () => {

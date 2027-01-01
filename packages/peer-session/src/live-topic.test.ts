@@ -431,7 +431,7 @@ describe('a live run on a log', () => {
     // b may only read from now on: its frames still come, and count for nothing
     await a.grant({ subject: b.id, role: 'reader' })
     for (const { subject, role, target } of a.grants()) if (role === 'writer') await a.revokeGrant({ subject, role, target })
-    expect([a.isWriter(b.id), a.isReader(b.id)]).toEqual([false, true])
+    expect([a.can('write', { who: b.id }), a.can('read', { who: b.id })]).toEqual([false, true])
     const { dropped } = la.counts
     for (let i = 0; i < 60; i++) { await Promise.all([la.step(1), lb.step(5)]); await new Promise(done => setTimeout(done, 5)) }
     expect(la.counts.dropped.unauthorized).toBeGreaterThan(dropped.unauthorized)

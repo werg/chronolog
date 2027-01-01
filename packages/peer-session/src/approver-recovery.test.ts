@@ -83,7 +83,7 @@ describe('a person who lost every device comes back with a recovery code, on a p
       expect(await codeOf(n.setDefaultRole('reader'))).not.toBe('done')
       expect(await codeOf(n.approveJoinWith(p.cemCode))).toBe('AUTHORITY_UNAUTHORIZED')
       expect(await n.approveJoinWith(p.adaCode)).toEqual({ applied: true })
-      expect([n.isMember(), n.can('admin')]).toEqual([true, true])
+      expect([n.isMember(), n.can('govern')]).toEqual([true, true])
       expect(n.approvalByProposal()).toBe(null)
       if (approvers === 'none') await n.setDefaultRole('reader')
       else {
@@ -98,7 +98,7 @@ describe('a person who lost every device comes back with a recovery code, on a p
       expect(n.keyrings({ accountId: ADA })).toMatchObject([{ principalHex: p.adaCode.id, keyringOwner: { accountId: ADA, principalHex: p.ada.id } }])
       const again = await p.waiting(ADA)
       expect(await again.approveJoinWith(p.adaCode)).toEqual({ applied: true })
-      expect(again.can('admin')).toBe(true)
+      expect(again.can('govern')).toBe(true)
       await p.close(n, again)
     }, 180_000)
   }
@@ -196,7 +196,7 @@ describe('a recovery code belongs to one person', () => {
     await a.setQuorum({ gated: ['govern'], need: 1, approvers: 'holders:govern' })
     expect(a.keyrings().map(k => k.keyringOwner?.accountId)).toEqual([ADA])
     expect(await n.approveJoinWith(code)).toEqual({ applied: true })
-    expect([n.isMember(), n.can('admin')]).toEqual([true, true])
+    expect([n.isMember(), n.can('govern')]).toEqual([true, true])
     for (const s of [a, b, n]) await s.close()
   }, 180_000)
 
@@ -285,7 +285,7 @@ describe('taking a recovery code back', () => {
     const n = await p.waiting(ADA)
     await n.approveJoinWith(p.adaCode)
     await n.revokeKeyring(p.adaCode.publicKeyHex)
-    expect([n.isMember(), n.can('admin'), n.keyrings({ accountId: ADA }).length]).toEqual([true, true, 0])
+    expect([n.isMember(), n.can('govern'), n.keyrings({ accountId: ADA }).length]).toEqual([true, true, 0])
     await p.a.sync()
     expect(p.a.members().find(m => m.principalHex === n.id)?.returned).toMatchObject({ keyringHex: p.adaCode.id })
     await p.close(n)
@@ -344,7 +344,7 @@ describe('one person\'s devices', () => {
       await p.a.sync()
       for (const view of [app, p.a]) {
         expect(view.members().find(m => m.principalHex === id.id)?.accountId).toBe(CEM)
-        expect([p.approves(view, id.id), view.can('admin', id.id)]).toEqual([false, false])
+        expect([p.approves(view, id.id), view.can('govern', { who: id.id })]).toEqual([false, false])
         expect(view.joinRequests().find(r => r.principalHex === id.id)?.accountId).toBe(ADA)
       }
     }
@@ -359,7 +359,7 @@ describe('a keyring that manages the page for its person, whose secret no host h
     const enrolled = await p.a.enrollKeyring(home, { scope: 'home', role, hostHeld: false }).catch((e: unknown) => e)
     if (isQuorumRequired(enrolled)) expect((await p.a.propose(enrolled.assertions)).applied).toBe(true)
     const h = await p.open(home)
-    expect(h.can('admin')).toBe(true)
+    expect(h.can('govern')).toBe(true)
     /** A device of Ada's that Home lets in by its key. */
     const phone = async () => {
       const identity = createLogIdentity()
@@ -429,7 +429,7 @@ describe('a keyring that manages the page for its person, whose secret no host h
       else { n = await p.waiting(ADA); expect(await n.approveJoinWith(p.home)).toEqual({ applied: true }) }
       await p.a.sync()
       await p.a.removeDevice(p.home.publicKeyHex)
-      expect([await p.has(n, p.home.id), n.isMember(), n.can('admin')]).toEqual([false, true, true])
+      expect([await p.has(n, p.home.id), n.isMember(), n.can('govern')]).toEqual([false, true, true])
       expect(await codeOf(p.a.removeDevice(n.id))).toBe('AUTHORITY_DEVICE_RETURNED')
       if (options.approvers !== 'none') expect(await codeOf(p.a.propose([{ relation: 'revoke_device', principalHex: n.id }]))).toBe('AUTHORITY_DEVICE_RETURNED')
       await n.removeDevice(p.ada.publicKeyHex)
@@ -450,11 +450,11 @@ describe('a keyring that manages the page for its person, whose secret no host h
     await p.a.removeDevice(n.publicKeyHex)
     const next = createLogIdentity(), m = await p.open(next)
     await m.join({ accountId: ADA, attestation: p.attest(next, ADA) })
-    expect([m.isMember(), m.can('admin')]).toEqual([true, false])
+    expect([m.isMember(), m.can('govern')]).toEqual([true, false])
     await p.a.sync()
     await p.a.confirmDevice(next.id)
     await m.removeDevice(p.ada.id)
-    expect([m.can('admin'), m.members().some(x => x.principalHex === p.ada.id)]).toEqual([true, false])
+    expect([m.can('govern'), m.members().some(x => x.principalHex === p.ada.id)]).toEqual([true, false])
     await p.close(p.h, n, m)
   }, 180_000)
 

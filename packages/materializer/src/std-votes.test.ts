@@ -19,7 +19,7 @@ async function vote(rules: JsonValue, more: Partial<ReducerBallot> = {}) {
     const res = await sandbox.invoke({
       imports, builtins: {}, moduleSpecifier: 'chronolog/votes', exportName: 'default', method: 'reduce', logId: LOG, state: topics[topic] ?? null, payload, topics, config: { rules },
       tx: { logId: LOG, author: 'ab'.repeat(1952), authorTimestampMs: atMs, operationId: opId, opId, intent: command, updates: [{ topic, input: payload, intent: command }], updateIndex: 0, visibility: 'public', ...(voter === undefined ? {} : { ballot: { ...ballot, voter } }) },
-      authorityGrants: {}, cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 5_000_000,
+      cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 5_000_000,
     } as unknown as Parameters<QuickJsSandbox['invoke']>[0])
     if (!res.ok) return res.code
     const out = res.value as { ok: boolean; code?: string; state?: JsonValue }

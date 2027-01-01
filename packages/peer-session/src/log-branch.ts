@@ -1,6 +1,6 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
-import type { CommandOutcomeRecord, DomainFoldState, EntryExpectation, TopicCommands } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, DomainFoldState, EntryExpectation, Lacks, TopicCommands } from '@chronolog/kernel'
 import type { DomainLogGenesis } from './log-session.js'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { StateSnapshot } from './log-session-types.js'
@@ -13,6 +13,8 @@ export interface LogBranchOutcome {
   readonly command: string | null
   readonly outcome: 'accepted' | 'rejected'
   readonly reason: string | null
+  /** The right that was missing, where that is why. */
+  readonly lacks?: Lacks
   readonly fuel: number
   /** What the command returned as its `result`, while its topic keeps it. */
   readonly result?: unknown
@@ -213,7 +215,7 @@ export interface SessionBranchEngine {
   topicState(topic: string): unknown
   query(topic: string, input: unknown): Promise<unknown>
   /** What it holds now, and reads of just that, whatever is written to it later. */
-  view(): { readonly snapshot: StateSnapshot; readonly cas: ContentAddressedStore; readonly query: (topic: string, input: unknown) => Promise<unknown> }
+  view(): { readonly snapshot: StateSnapshot; readonly cas: ContentAddressedStore; readonly query: (topic: string, input: unknown) => Promise<unknown>; readonly needOf: (topic: string, command: string) => Promise<string | null> }
   /** Where its programs read and write content. */
   readonly cas: ContentAddressedStore | undefined
   apply: (
@@ -247,6 +249,7 @@ export function mapBranchOutcomes(
     command: parts[i]?.command ?? null,
     outcome: o.status === 'accepted' ? 'accepted' : 'rejected',
     reason: o.status === 'accepted' ? null : (o.reason ?? o.status),
+    ...(o.lacks === undefined ? {} : { lacks: o.lacks }),
     fuel: o.totalFuel,
     ...(o.result !== undefined ? { result: o.result } : {}),
     ...(o.applies !== undefined ? { applies: o.applies } : {}),

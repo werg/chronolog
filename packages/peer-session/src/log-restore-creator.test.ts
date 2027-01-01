@@ -86,7 +86,7 @@ describe('a service that lost a log', () => {
     const all = ['agent, before', 'ada, before', 'agent, after']
     for (const app of [p.ada, p.agent]) expect(app.topic('book')).toEqual(all)
     expect(p.agent.members().map(m => m.accountId)).toContain(ADA)
-    expect(p.ada.isAdministrator()).toBe(true)
+    expect(p.ada.can('govern')).toBe(true)
     await p.write(p.ada, 'ada, after')
     // A device that never saw the log before the loss reads the same
     const late = await p.signIn(ADA)

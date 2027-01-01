@@ -6,8 +6,8 @@
  * host-read replies are handled as they arrive. The same code serves the host's in-process endpoint (`inProcessReducerEndpoint`).
  */
 import { perfCount, perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { detectEnvironment, kernelComputeTasks, lazyRecord, runComputeTask, type ComputeTask } from '@chronolog/kernel'
-import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
+import { detectEnvironment, kernelComputeTasks, lazyRecord, runComputeTask, type ComputeTask, type WhoMay } from '@chronolog/kernel'
+import { DEFAULT_RUNTIME_MANIFEST, isLogWord, type JsonValue } from '@chronolog/protocol'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, DEFAULT_CAS_CACHE_BYTES, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
 import { BuiltinRuntime, type BuiltinProvider } from './builtin-runtime.js'
@@ -17,7 +17,7 @@ import type * as Continuations from './wasm-continuation-prototype.js'
 import type { ProcessWorkers } from './process-workers.js'
 import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
 import {
-  DOMAINS_ELSEWHERE, fromWireError, parseCasStoreKey, toWireError,
+  fromWireError, IN_PROCESS_ONLY, parseCasStoreKey, toWireError,
   type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireDurablePut, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopic, type WireTopics,
 } from './reducer-host.js'
 
@@ -223,19 +223,42 @@ function callTopics(mirror: Mirror, wire: WireTopics, host: HostReads, read: Set
   }
 }
 
-/** Whom a call may ask about one by one, before it gets what everybody holds at once. */
+/** What ends a call here that only the session's thread can answer: the host runs it again there. */
+const inProcessOnly = (why: string): Error => Object.assign(new Error(`${IN_PROCESS_ONLY}: ${why}`), { code: IN_PROCESS_ONLY })
+
+/** About how many people a call may ask one by one, for a word at a place, before it gets everybody who has it at once. */
 const ASKED_SINGLY = 16
-/** What the principals of a call hold (`authorityGrants`): the author's came with it, and the session is asked for anybody else's. */
-function callGrants(author: string | undefined, authorHolds: readonly string[], host: HostReads): NonNullable<ReducerInvocationInput['authorityGrants']> {
-  const asked = new Set<string>()
-  const all = (): Readonly<Record<string, readonly string[]>> => host.read({ kind: 'grants', payload: {} }) as Readonly<Record<string, readonly string[]>>
-  const held = (who: string): readonly string[] => {
-    if (who === author) return authorHolds
-    if (!asked.has(who) && asked.size >= ASKED_SINGLY) { const table = all(); return Object.hasOwn(table, who) ? table[who]! : [] }
-    asked.add(who)
-    return host.read({ kind: 'grants', payload: { who } }) as readonly string[]
+/** Each question about rights that the session has to answer runs the call again from its start. One that has more of them than this runs in process. */
+const MOST_ASKED = 128
+/** The rights of a call (`whoMay`): the author's words where it runs came with it (`authorWords`), and the session is asked for the rest. */
+function callRights({ rest, authorWords: own }: WireInvocation, host: HostReads): WhoMay | undefined {
+  if (own === null) return undefined
+  const author = rest.tx?.author, here = author === undefined || rest.topic === undefined ? undefined : `topic:${rest.topic}`
+  const singly = new Map<string, Set<string>>(), unknown = new Set<string>()
+  let questions = 0
+  const ask = (read: HostRead): unknown => {
+    if (host.peek(read) === undefined && ++questions > MOST_ASKED) throw new HostReadPendingError('rights', () => Promise.reject(inProcessOnly('the call asks about very many rights')))
+    return host.read(read)
   }
-  return lazyRecord({ has: who => held(who).length > 0, names: () => Object.keys(all()), get: held })
+  const holders = (word: string, at: string): readonly string[] => ask({ kind: 'holders', payload: { word, at } }) as readonly string[]
+  return {
+    can: (who, word, at) => {
+      // Whether the log knows a word that the author lacks, only the session can say, but for those that every log has
+      if (who === author && at === here && (isLogWord(word) || own.includes(word))) return own.includes(word)
+      // That holds of the word, whoever is asked about. A list of holders couldn't tell
+      if (unknown.has(word)) return null
+      const key = `${word}@${at}`, people = singly.get(key) ?? new Set<string>()
+      if (!people.has(who) && people.size >= ASKED_SINGLY) return holders(word, at).includes(who)
+      singly.set(key, people.add(who))
+      const held = ask({ kind: 'can', payload: { who, word, at } }) as boolean | null
+      if (held === null) unknown.add(word)
+      return held
+    },
+    holders,
+    inCircle: (who, circle) => ask({ kind: 'inCircle', payload: { who, circle } }) as boolean,
+    // No program can ask for them
+    words: () => { throw new Error('REDUCER_WORDS_NOT_HERE') },
+  }
 }
 
 /** The compute tasks a reducer worker serves (`{ t: 'compute' }`): the kernel's. */
@@ -336,12 +359,13 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     post({ t: 'read', rid, id, read, topics: takeTopics(id) })
   })
 
-  const decode = (id: number, wire: WireInvocation, mirror: Mirror, cas: ContentAddressedStore, reads: Set<string>): ReducerInvocationInput => {
+  const decode = (id: number, wire: WireInvocation, mirror: Mirror, cas: ContentAddressedStore, reads: Set<string>, own?: WhoMay): ReducerInvocationInput => {
     if (wire.imports !== undefined) mirror.imports = wire.imports
     if (wire.builtins !== undefined) mirror.builtins = wire.builtins
     const hostReads = new HostReads(ask(id)), topicsRead = new Set<string>()
     topicsReadOf.set(id, topicsRead)
     const { topics, topicBindings } = callTopics(mirror, wire.topics, hostReads, topicsRead)
+    const whoMay = own ?? callRights(wire, hostReads)
     const state = 'topic' in wire.state ? mirror.topics.get(wire.state.topic)!.value : wire.state.value
     // Proxies for the session callbacks the invocation offers; their answers last the whole call
     let hosted: Partial<ReducerInvocationInput> = {}
@@ -359,7 +383,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       ...(wire.bound ? { topicBindings } : {}),
       state,
       topics,
-      authorityGrants: callGrants(wire.rest.tx?.author, wire.authorHolds, hostReads),
+      ...(whoMay === undefined ? {} : { whoMay }),
       cas,
       ...(wire.observeReads ? { onCasRead: (hash: string) => { reads.add(hash) } } : {}),
       // A function never crosses: the sets go back with the call's answer
@@ -463,19 +487,19 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         sandboxes.delete(message.sid)
         return
       case 'invoke': {
-        const call = (cas: ContentAddressedStore, domains?: ReducerInvocationInput['domains']) => async (reads: Set<string>) => {
+        const call = (cas: ContentAddressedStore, domains?: ReducerInvocationInput['domains'], whoMay?: WhoMay) => async (reads: Set<string>) => {
           const entry = sandboxes.get(message.sid)
           if (entry === undefined) throw new Error('SANDBOX_DISPOSED')
           if (entry.sandbox instanceof Error) throw entry.sandbox
-          const decoded = decode(message.id, message.input, entry.mirror, cas, reads)
+          const decoded = decode(message.id, message.input, entry.mirror, cas, reads, whoMay)
           if (message.input.domains !== true) return entry.sandbox.invoke(domains === undefined ? decoded : { ...decoded, domains })
           let asked = false
           const result = await entry.sandbox.invoke({ ...decoded, domains: {}, onDomainRead: () => { asked = true } })
           // Whatever the program made of not being told, it is no answer
-          if (asked) throw Object.assign(new Error(`${DOMAINS_ELSEWHERE}: the query reads another domain`), { code: DOMAINS_ELSEWHERE })
+          if (asked) throw inProcessOnly('the query reads another domain')
           return result
         }
-        if (message.loopback !== undefined) { await runLoopback(message.id, call(message.loopback.cas, message.loopback.domains)); return }
+        if (message.loopback !== undefined) { await runLoopback(message.id, call(message.loopback.cas, message.loopback.domains, message.loopback.whoMay)); return }
         const cas = casFor(message.cid)
         await run(message.id, cas, call(cas))
         return

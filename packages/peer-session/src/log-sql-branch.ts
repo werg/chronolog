@@ -173,7 +173,7 @@ function openLogSqlBranch<Operation>(params: {
       const refused = run.outcomes.find(o => o.status !== 'accepted')
       if (refused !== undefined) {
         const reason = refused.reason ?? refused.status
-        throw Object.assign(new Error(`SQL_BRANCH_REFUSED:${reason}`), { code: 'SQL_BRANCH_REFUSED', reason })
+        throw Object.assign(new Error(`SQL_BRANCH_REFUSED:${reason}`), { code: 'SQL_BRANCH_REFUSED', reason, ...(refused.lacks === undefined ? {} : { lacks: refused.lacks }) })
       }
       statements.push(next[next.length - 1]!)
       current = run

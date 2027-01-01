@@ -1,11 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
-function canWrite(ctx, tx) {
-  if (tx.guest !== undefined) return true;
-  const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
-  if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', tx.author);
-}
 
 function compareStamp(a, b) {
   if (a.ts !== b.ts) return a.ts < b.ts ? -1 : 1;
@@ -60,8 +54,7 @@ function visibleNodes(nodes) {
  * Supports stable node-anchored edits (insert/delete) and index convenience helpers (insertAt/deleteRange).
  */
 export const collaborativeTextComponent = {
-  reduce(state, tx, ctx) {
-    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
+  reduce(state, tx) {
     const cur = state && typeof state === 'object' && state.nodes && typeof state.nodes === 'object'
       ? state
       : { nodes: {}, anchors: {} };

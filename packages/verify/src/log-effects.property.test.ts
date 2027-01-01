@@ -58,7 +58,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(utf8(PAYMENTS), [], 'public')}`
       expect((await app.session.bindTopic({ topic: 'payments', module, initialState: { intentions: {} } })).ok).toBe(true)
-      await bindLogEffects(app, { format: 'chronolog-effect-program/v1', source: { topic: 'payments', query: 'intention' }, capability: 'administrator', destinations: ['ledger'] })
+      await bindLogEffects(app, { format: 'chronolog-effect-program/v1', source: { topic: 'payments', query: 'intention' }, word: 'bind', destinations: ['ledger'] })
       await app.sync()
 
       const sinkStore = new MemoryBytesStore()

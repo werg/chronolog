@@ -4,12 +4,14 @@ import { derive } from 'chronolog:derive';
 import { createEmpty, get, mutate, range } from 'chronolog:prolly';
 import { addNote, NO_NOTES, PRIVATE_STATE_FORMAT, privateStateArgs, privateStatePlace, seeRun } from '../../../../canonical/src/private-state.ts';
 import { PROCESS_RULES } from '../../../../canonical/src/process-rules.ts';
+import { holds, needWord } from './shared/holds.mjs';
 
 /**
  * A state that the log knows only as commitments (docs/PRIVATE_STATE.md). A sealed run of a public program shows that it was changed by the program's rules.
  *
  * Config: `program`, the module whose runs count; `checker`, the descriptor of `zk` (in `derive.descriptors` too); `image`, by what proofs of a hidden
- * module are known, if the topic takes it for the program's. `adds`, the capability (`administrator`, `publisher` …) whose holders put in notes without a proof.
+ * module are known, if the topic takes it for the program's. `adds`, the word (`bind`, or one that the log declares) whose holders put in notes without a proof; a
+ * circle by its id, `agent` and `confirmed` do too. Guests don't, unless it says `guests: true`.
  * `code` and `axioms`, if the program is hidden (docs/HIDDEN_CODE.md): `program` is `run-axioms` then, whose proof has that of the hidden run in it.
  * `laws` and `keeper`, if the hidden program has to be one that was proved to keep them: a law is `{ checker, statement, shell, image? }`, `keeper` is `{ program, image? }` with the
  * module `kept-code`. The topic takes no step before `keep` brought a proof for each law. They are made once, for the topic's `code`.
@@ -180,8 +182,11 @@ export default {
   reduce(state, tx, ctx) {
     const input = tx.payload ?? {};
     if (tx.intent === 'add') {
-      const { adds } = ctx.config ?? {};
-      if (typeof adds !== 'string' || !ctx.can(adds, tx.author)) return no('not_allowed', 'only who holds the capability `adds` puts in notes without a proof');
+      const { adds, guests } = ctx.config ?? {};
+      if (typeof adds !== 'string' || !holds(ctx, tx, adds, {}, guests === true)) {
+        needWord(ctx, adds);
+        return no('not_allowed', 'only whom the config names as `adds` puts in notes without a proof');
+      }
       return areHashes(input.notes) && input.notes.length > 0 ? addNotes(state, input.notes) : no('input', '`notes` are 1 to 16 commitments');
     }
     const by = vouching(ctx);
@@ -207,7 +212,7 @@ export default {
       { name: 'spend', description: 'Spend notes and make others by a proven run. Nobody sees which were spent.', input: { type: 'object' } },
       { name: 'keep', description: 'Show that the topic\'s hidden program was proved to keep a law. `law`: its place in the config. `proof`: of the run of `kept-code`.', input: { type: 'object', required: ['law', 'proof'] } },
       { name: 'vouch', description: 'Where the topic goes by its members: say that you ran it too. `author`: whose run waits. `run`: the name of the run that came out for you.', input: { type: 'object', required: ['author', 'run'] } },
-      { name: 'add', description: 'Put in notes without a proof.', input: { type: 'object', required: ['notes'] } },
+      { name: 'add', description: 'Put in notes without a proof, as somebody whom the config names as `adds`.', input: { type: 'object', required: ['notes'] } },
     ],
   }),
 };

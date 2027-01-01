@@ -16,9 +16,9 @@ import { keyNo } from './log-testing.js'
  */
 
 const SLACK = 1_000
-/** Each write as the program saw it: what it carried, whether its author was an administrator then, the program's version. */
+/** Each write as the program saw it: what it carried, whether its author might bind then, the program's version. */
 const program = (version: number) => `export default {
-  reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), tx.payload + ':' + (ctx.can('administrator', tx.author) ? 'admin' : 'member') + ':v${version}'] } },
+  reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), tx.payload + ':' + (ctx.can('bind') ? 'admin' : 'member') + ':v${version}'] } },
   query(state) { return state ?? [] },
 }`
 /** `p` is private: its entries reach a device sealed. */

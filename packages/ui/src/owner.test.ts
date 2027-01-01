@@ -48,7 +48,7 @@ it('lets in a release that somebody handed in, under the words that the page has
   const { release: seen } = await seenOf(owner)
   expect(seen).toEqual({ admin: true, now: number((await now()).release), waits: { release: number(waits.release), words: number(waits.spec), by_: b.identity.id, name: '', changes: false } })
   // Whoever handed it in can't let it in, and nobody can let in another than the one that waits
-  await expect(release(b, 'app', id(), second)).rejects.toThrow('app:not_yours_to_release')
+  await expect(release(b, 'app', id(), second)).rejects.toMatchObject({ code: 'AUTHORITY_ASK:bind@topic:app', lacks: { word: 'bind', at: 'topic:app' } })
   expect(await owner.send(['release', ['take', seen.now, seen.waits!.words]])).toContain('Another version waits by now')
   expect(await owner.send(['release', ['take', seen.waits!.release, seen.waits!.words]])).toBeNull()
   expect(await now()).toEqual({ release: waits.release, program: expect.any(String), by: a.identity.id, at: expect.any(Number) })

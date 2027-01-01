@@ -1,12 +1,11 @@
 /**
  * Layer 3: the page log's capability grammar and request identity.
  *
- * 1. Capability parity. Every member's role (the standard roles: owner, admin, courier, writer,
- *    reader, and a stranger) answers every capability name the same way along each reference path: the
- *    reference table below (roles to the grammar's words), the session's grants
- *    (`LogAuthorityView.grants`, what `LogApplicationSession.can` reads), a program's `ctx.can`
- *    and SQL `chronolog_can()`. Names outside the grammar (authority actions, `guardian`,
- *    `scope:*`, anything else) are a program error on both program paths, never a silent no.
+ * 1. One answer for each word. Every member's role (the standard roles: owner, admin, courier, writer,
+ *    reader, and a stranger) gives the same answer to every word along each path: the reference table
+ *    below, the view's `can` and `words` (what `LogApplicationSession.can` reads), a program's `ctx.can`
+ *    and SQL `chronolog_can()`. What is no word of the log (the name of a role, `agent`, `guardian`,
+ *    anything else) is a program error on both program paths, never a silent no.
  * 2. Idempotent retries. For random pushes to `chronolog/source` under a small pool of command
  *    ids, each signed anew (new time and nonce, so a new write): once a command id's push was
  *    accepted, every later write with that id is accepted and leaves the repository unchanged, its
@@ -24,20 +23,22 @@ import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } 
 import type { LogPrincipalIdentity } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from 'chronolog-db'
 
-const WORDS = ['administrator', 'publisher', 'writer', 'reader', 'member', 'agent'] as const
-/** The reference meaning of the grammar on the page log, by role. */
+/** Written out here and not taken from the code: what each standard role may do (docs/AUTHORITY_MODEL.md §2.4). */
 type Role = 'owner' | 'admin' | 'courier' | 'writer' | 'reader'
-/** A courier carries keys and reads: it does not write (docs/AUTHORITY_MODEL.md §2.4). */
+const WORDS = ['read', 'write', 'introduce', 'admit', 'courier', 'bind', 'govern', 'seal', 'anchor', 'decide', 'moderate'] as const
 const HOLDS: Readonly<Record<Role | 'stranger', readonly string[]>> = {
-  owner: ['administrator', 'publisher', 'writer', 'reader', 'member'],
-  admin: ['administrator', 'publisher', 'writer', 'reader', 'member'],
-  courier: ['reader', 'member'],
-  writer: ['writer', 'reader', 'member'],
-  reader: ['reader', 'member'],
+  owner: WORDS,
+  admin: ['read', 'write', 'introduce', 'admit', 'courier', 'bind', 'anchor', 'decide'],
+  // It carries keys and reads, and doesn't write
+  courier: ['read', 'courier'],
+  writer: ['read', 'write', 'introduce', 'decide'],
+  reader: ['read'],
   stranger: [],
 }
 const DECLARED = 'escrow.arbiter'
-const NOT_IN_GRAMMAR = ['escrow.arbitre', 'admin', 'bind', 'admit', 'deliver_keys', 'write', 'read', 'guardian', 'scope:moderate', 'adminstrator', '']
+/** One command's word goes with `write`. */
+const COMMANDS = ['do:note', 'do:applyFrom'] as const
+const NO_WORDS = ['escrow.arbitre', 'owner', 'admin', 'writer', 'agent', 'confirmed', 'deliver', 'guardian', 'moderate!', 'writ', 'do:', 'do:1', '']
 
 const PROBE = `
 import { openDb } from 'chronolog:sqlite';
@@ -50,9 +51,9 @@ export default {
   query(state, input, ctx) {
     if (input.kind === 'log') return state;
     let can, sql;
-    try { can = ctx.can(input.capability, input.who); } catch (e) { can = unknown(e); }
+    try { can = ctx.can(input.word, { who: input.who }); } catch (e) { can = unknown(e); }
     const db = openDb(null);
-    try { sql = db.query('SELECT chronolog_can(?, ?)', [input.capability, input.who]).rows[0][0] === 1; } catch (e) { sql = unknown(e); } finally { db.close(); }
+    try { sql = db.query('SELECT chronolog_can(?, ?)', [input.word, input.who]).rows[0][0] === 1; } catch (e) { sql = unknown(e); } finally { db.close(); }
     return { can, sql };
   },
 };`
@@ -94,22 +95,22 @@ const CHAIN = (() => {
 })()
 
 describe('page-log request identity and capabilities (Layer 3)', () => {
-  it('every role answers every capability name alike on the reference table, the grants, ctx.can and chronolog_can', async () => {
+  it('every role answers every word alike on the reference table, the view, ctx.can and chronolog_can', async () => {
     const { session, members } = await pageLog(['admin', 'courier', 'writer', 'reader'])
     const people: [Role | 'stranger', string][] = [...members.map(([role, who]) => [role, who.id] as [Role, string]), ['stranger', createLogIdentity().id]]
     // One the log declares is asked and answered like the standard words
     expect(await session.submitAuthority([{ relation: 'capability', name: DECLARED, label: 'Settle disputes', defaultRoles: ['owner', 'courier'] }])).toMatchObject({ ok: true })
     const holds = (role: Role | 'stranger') => role === 'owner' || role === 'courier' ? [...HOLDS[role], DECLARED] : HOLDS[role]
-    const grants = session.authority!.grants(Number.MAX_SAFE_INTEGER)
+    const { can, words } = session.authority!.whoMay(Number.MAX_SAFE_INTEGER)
     await fc.assert(fc.asyncProperty(
       fc.constantFrom(...people),
-      fc.oneof(fc.constantFrom(...WORDS, DECLARED, ...NOT_IN_GRAMMAR), fc.string({ maxLength: 12 })),
-      async ([role, who], capability) => {
-        const inGrammar = capability === DECLARED || (WORDS as readonly string[]).includes(capability)
-        const expected = inGrammar ? holds(role).includes(capability) : 'unknown'
-        const got = await session.query('probe', { capability, who })
-        expect(got, `${role} ${capability}`).toEqual({ can: expected, sql: expected })
-        if (inGrammar) expect((grants[who] ?? []).includes(capability), `${role} ${capability}`).toBe(expected)
+      fc.oneof(fc.constantFrom(...WORDS, ...COMMANDS, DECLARED, ...NO_WORDS), fc.string({ maxLength: 12 }).filter(word => !(WORDS as readonly string[]).includes(word) && !word.startsWith('do:'))),
+      async ([role, who], word) => {
+        const isCommand = (COMMANDS as readonly string[]).includes(word), known = isCommand || word === DECLARED || (WORDS as readonly string[]).includes(word)
+        const expected = known ? holds(role).includes(isCommand ? 'write' : word) : 'unknown'
+        expect(await session.query('probe', { word, who }), `${role} ${word}`).toEqual({ can: expected, sql: expected })
+        expect(can(who, word, 'topic:probe'), `${role} ${word}`).toBe(known ? expected : null)
+        expect([...words(who, 'topic:probe')].sort(), role).toEqual([...holds(role)].sort())
       },
     ), { numRuns: 60 })
   }, 300_000)

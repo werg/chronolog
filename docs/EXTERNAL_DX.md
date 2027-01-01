@@ -47,6 +47,8 @@ The counter template supplies the reducer type declarations through
 `defineReducer` from `chronolog/reducer`. Its command handlers return
 the next state. For example, the increment handler converts the validated
 `args.delta` to a number, adds it to `state.count` and records `tx.author`.
+A command that only some may send says so beside it: `needs: 'bind'`
+([who may do what, in programs and apps](RIGHTS_IN_PROGRAMS.md)).
 Keep the command and query names aligned with `defineApplication` in
 `src/app.mjs`.
 

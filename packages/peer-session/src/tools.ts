@@ -1,10 +1,10 @@
 import { check, recordDigest, type ApplicationDescription } from '@chronolog/authority'
 import type { LogApplicationSession, LogOperation, LogRevision } from './log-application.js'
 import { bindApplicationSession, type LogCommandOptions } from './application-binding.js'
-import { describeApplication, type ApplicationDefinition } from './definition.js'
+import { commandNeeds, describeApplication, type ApplicationDefinition } from './definition.js'
 import { awaitOwnedTask } from './lifetime.js'
 
-type ToolSession = Pick<LogApplicationSession, 'applicationId' | 'id' | 'operations' | 'readView' | 'signal' | 'submit'> & {
+type ToolSession = Pick<LogApplicationSession, 'applicationId' | 'id' | 'needOf' | 'operations' | 'readView' | 'signal' | 'submit'> & {
   readonly definition?: ApplicationDefinition
   command?(name: string, input: unknown, options?: LogCommandOptions): Promise<LogOperation>
   query(name: string, input: unknown): Promise<unknown>
@@ -68,9 +68,12 @@ export function createScopedApplicationTools(
 
   return {
     operationId: scopedOperationId,
-    list() {
+    /** A command that needs more than `write` says so, and is offered to whoever lacks it too: its refusal names what is missing. */
+    async list() {
+      const routes = session.definition, needs = routes === undefined ? {} : await commandNeeds(routes, session)
+      const said = (name: string, text: string) => Object.hasOwn(needs, name) && needs[name] !== 'write' ? `${text} (needs \`${needs[name]}\` at \`${routes!.commands[name]!.topic}\`)` : text
       return [
-        ...description.commands.filter(entry => commands.includes(entry.name)).map(entry => ({ name: entry.name, kind: 'command' as const, description: entry.description, inputSchema: entry.input })),
+        ...description.commands.filter(entry => commands.includes(entry.name)).map(entry => ({ name: entry.name, kind: 'command' as const, description: said(entry.name, entry.description), inputSchema: entry.input })),
         ...description.queries.filter(entry => queries.includes(entry.name)).map(entry => ({ name: entry.name, kind: 'query' as const, description: entry.description, inputSchema: entry.input })),
       ]
     },

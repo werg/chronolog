@@ -13,7 +13,7 @@ import type {
   SqliteQueryResult,
 } from '@chronolog/materializer/sqlite-driver'
 
-export const SQLITE_CAS_BUILTIN_ID = 'cas:sha256-9fd2e546ed882cfd65962c5fdbfecb33fd6ceffea7c3ee25c8343213496e22bd'
+export const SQLITE_CAS_BUILTIN_ID = 'cas:sha256-2887ecd59f949e31e79569114b2c8337785f6c5209ec28b31c239c4e8e2ba100'
 import type { JsonValue } from '@chronolog/protocol'
 import { MerklePageFile } from '@chronolog/records'
 
@@ -87,7 +87,8 @@ interface EmscriptenSqliteModule {
     topicQueryJson?(topic: string, inputJson: string): string | null
     topicsCount?(): number
     topicsCol?(row: number, col: number): string | null
-    can?(capability: string, actor: string): boolean
+    can?(word: string, who: string, at?: string): boolean
+    inCircle?(circle: string, who: string): boolean
     /** Called every 1000 VDBE opcodes; nonzero interrupts the statement (fuel exhausted). */
     progress?(): number
   }
@@ -204,6 +205,21 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       }
     }
 
+    // A rights question of a statement. Its hook may run SQL on another handle; what it throws is raised after the statement
+    const askRights = (question: () => boolean): boolean => {
+      const prevRestore = activeRestore
+      const prevDdl = activeDdl
+      try {
+        return question() === true
+      } catch (err) {
+        if (missingCasError === null) missingCasError = err instanceof Error ? err : new Error(String(err))
+        return false
+      } finally {
+        prevRestore?.()
+        activeDdl = prevDdl
+      }
+    }
+
     mod._casHooks = {
       read(offset, bufPtr, amt) {
         if (activeFile === null) return SQLITE_IOERR
@@ -292,20 +308,13 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
           activeDdl = prevDdl
         }
       },
-      can(capability, actor) {
+      can(word, who, at) {
         const fn = activeIntrospection?.can
-        if (fn === undefined) return false
-        const prevRestore = activeRestore
-        const prevDdl = activeDdl
-        try {
-          return fn(capability, actor) === true
-        } catch (err) {
-          if (missingCasError === null) missingCasError = err instanceof Error ? err : new Error(String(err))
-          return false
-        } finally {
-          prevRestore?.()
-          activeDdl = prevDdl
-        }
+        return fn !== undefined && askRights(() => fn(word, who, at))
+      },
+      inCircle(circle, who) {
+        const fn = activeIntrospection?.inCircle
+        return fn !== undefined && askRights(() => fn(circle, who))
       },
       topicsCount() {
         return readIntrospection(() => activeIntrospection?.topics?.length ?? 0, 0)

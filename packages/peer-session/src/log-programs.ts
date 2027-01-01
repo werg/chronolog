@@ -6,10 +6,10 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { APPLY, DEADLINES_PER_COMMAND, PHASES, type Phase, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
+import { APPLY, DEADLINES_PER_COMMAND, PHASES, type Phase, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind, type WhoMay } from '@chronolog/kernel'
 import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerEngine, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
-import { DEFAULT_RUNTIME_MANIFEST, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
+import { COMMAND_WORD, DEFAULT_RUNTIME_MANIFEST, isWord, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
 import { contentResourceHashes, parseCasRef, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
@@ -44,9 +44,8 @@ export interface ProgramReadContext {
   readonly topics: Readonly<Record<string, unknown>>
   /** The program hash each topic runs, so a nested read of a topic runs that topic's `query`. */
   readonly topicPrograms: ReadonlyMap<string, string>
-  readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
-  /** The capabilities the log declares (`capability` facts), sorted: programs may ask for these besides the standard words. */
-  readonly declaredCapabilities?: readonly string[] | undefined
+  /** Who may do what, and where, at that moment of the log. Left out: nobody holds anything. */
+  readonly whoMay?: WhoMay | undefined
   /** The domain's topic and author heads: in a write, as they stood before it. */
   readonly foldHeads: DomainFoldHeads
 }
@@ -215,6 +214,36 @@ function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
   }
 }
 
+/** What reading a program's needs may cost (`DomainProgram.needsOf`). A rule of the log like every limit: a program that takes more has no readable needs. No entry pays for it, so it is
+ * little: a `describe()` that never ends holds a device up for seconds, once for each program. */
+const DESCRIBE_FUEL = 100_000
+
+/** `describe()` says what a program is, so nothing is worked out for it: a module that asks for a derivation there gets an error, and the same everywhere. */
+const NOTHING_DERIVED: DeriveHost = { answer: () => ({ error: 'DERIVE_IN_DESCRIBE' }), resolve: () => Promise.resolve() }
+
+/**
+ * The word that each command needs besides `write`, by the command's name, as a program says it of itself (`describe().commands[].needs`). What can't be
+ * read as one refuses: a need that nobody heeds would be worse than a program that doesn't run.
+ */
+function needsIn(said: JsonValue): ReadonlyMap<string, string> {
+  const invalid = (what: string): ProgramRejectedError => new ProgramRejectedError('COMMAND_NEEDS_INVALID', what)
+  const commands = said !== null && typeof said === 'object' && !Array.isArray(said) ? (said as Record<string, JsonValue>)['commands'] ?? [] : []
+  if (!Array.isArray(commands)) throw invalid('commands')
+  const needs = new Map<string, string>()
+  for (const entry of commands as readonly JsonValue[]) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const { name, needs: word } = entry as Record<string, JsonValue>
+    if (word === undefined) continue
+    if (typeof name !== 'string') throw invalid('a command without a name')
+    // The fold calls the phases: nobody chose to, so there is nobody to ask. A command's own word can't be given to anybody yet
+    if (typeof word !== 'string' || !isWord(word) || COMMAND_WORD.test(word) || PHASES.includes(name as Phase) || (needs.get(name) ?? word) !== word) throw invalid(name)
+    needs.set(name, word)
+  }
+  // Every command needs `write` as it is
+  for (const [name, word] of needs) if (word === 'write') needs.delete(name)
+  return needs
+}
+
 /** What starting a binding's program depends on: every call of it passes the same, so a start serves them all. */
 function bindingStart(binding: NamedProgram, label: string, options: { readonly cas: ContentAddressedStore; readonly maxMemoryBytes?: number | undefined; readonly derives?: boolean }): ProgramStart {
   return {
@@ -293,7 +322,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     ready = true
   })().finally(() => { opening = null })
   // One invocation shape for writes and reads: only the method, its input and `tx` differ
-  const base = ({ label, topics, topicPrograms, authorityGrants, declaredCapabilities, foldHeads }: ProgramReadContext) => {
+  const base = ({ label, topics, topicPrograms, whoMay, foldHeads }: ProgramReadContext) => {
     const bindings = topicBindings(topicPrograms)
     return {
       ...bindingStart(run!, label, options),
@@ -307,8 +336,29 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       foldHeads,
       reportUsage: true,
       ...(bindings !== undefined ? { topicBindings: bindings } : {}),
-      ...(authorityGrants !== undefined ? { authorityGrants } : {}),
-      ...(declaredCapabilities !== undefined && declaredCapabilities.length > 0 ? { declaredCapabilities } : {}),
+      ...(whoMay !== undefined ? { whoMay } : {}),
+    }
+  }
+
+  type Needs = ReadonlyMap<string, string> | ProgramRejectedError
+  let needs: Needs | undefined, reading: Promise<Needs> | null = null
+  /**
+   * What the program says its commands need, or why that can't be read. It rests on the program alone: it is told of no topic, log, entry or right, and
+   * content it reads has to be its own, so every device comes to the same. What this device lacks throws, and is asked for again.
+   */
+  const readNeeds = async (label: string): Promise<Needs> => {
+    if (!ready) await opened()
+    const res = await options.sandbox.invoke({
+      ...bindingStart(run!, label, options), ...interpreterOf(run!),
+      ...(derive === undefined ? {} : { derive: NOTHING_DERIVED }),
+      ...(run!.config === undefined ? {} : { config: run!.config as JsonValue }),
+      method: 'describe', logId: null, state: null, payload: null, topics: {}, readOnly: true, contentReads: { declared: [] }, maxFuel: DESCRIBE_FUEL,
+    })
+    // It may refuse under any code it likes: what fails on this device alone is thrown
+    if (!res.ok) return res.code === 'vm:missing_method:describe' ? new Map<string, string>() : new ProgramRejectedError(res.code, res.detail)
+    try { return needsIn(res.value) } catch (error) {
+      if (error instanceof ProgramRejectedError) return error
+      throw error
     }
   }
 
@@ -340,6 +390,17 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     wellFormed: true,
     ...(Number.isSafeInteger(results) && (results as number) >= 0 && (results as number) <= RESULTS_MAX ? { results: results as number } : {}),
     binding,
+    needsOf(command, input, label) {
+      const of = (all: Needs): readonly string[] => {
+        if (all instanceof ProgramRejectedError) throw all
+        // An entry names its command up to three times, and which of them a program goes by is its own affair
+        const said = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
+        return [...new Set([command, said?.command, said?.action].flatMap(name => (typeof name === 'string' ? all.get(name) : undefined) ?? []))]
+      }
+      if (needs !== undefined) return of(needs)
+      reading ??= readNeeds(label).then(all => needs = all).finally(() => { reading = null })
+      return reading.then(of)
+    },
     async reduce(state, command, input, ctx) {
       // Programs find their command in the input too: there as well, only the fold hands on what another topic sent
       const asked = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
@@ -350,7 +411,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       const declared = ctx.label === 'public' || ctx.content.length === 0 || options.declared === undefined ? declaredContent({ commands: ctx.updates, says: [], content: ctx.content, takes: null }, ctx.label)
         : await options.declared(options.cas, binding.domain, ctx)
       const invocation: ReducerInvocationInput = {
-        ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), declaredCapabilities: ctx.declaredCapabilities(), foldHeads: ctx.foldHeads() }),
+        ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), whoMay: ctx.whoMay, foldHeads: ctx.foldHeads() }),
         ...(ctx.lawShown === undefined ? {} : { lawShown: (program: string, law: string) => ctx.lawShown!(program, law) }),
         // A step runs only on state that stays: where the fold may still change what this read, it reads again first
         ...(host === undefined ? {} : { derive: {
@@ -361,6 +422,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           },
         } }),
         method: 'reduce',
+        topic: ctx.topic,
         ...(ctx.updateIndex > 0 ? { earlierResults: ctx.updates.slice(0, ctx.updateIndex).map((_, i) => (ctx.resultOf(i) ?? null) as JsonValue) } : {}),
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
@@ -389,6 +451,9 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           ...(ctx.guest !== undefined ? { guest: { account: ctx.guest.account, ...(ctx.guest.displayName !== undefined ? { displayName: ctx.guest.displayName } : {}) } } : {}),
           // The account the author signed in as, member or guest: one person's devices share it
           ...(ctx.account !== undefined ? { account: ctx.account } : {}),
+          // What the log knows of the author beside that: an agent's account, and more than a sign-in to say whose the key is
+          ...(ctx.agent === true ? { agent: true } : {}),
+          ...(ctx.confirmed === true ? { confirmed: true } : {}),
           // Present where the log lets something of this topic change only with an approval: whether this entry has one
           ...(ctx.approved !== undefined ? { approved: ctx.approved } : {}),
           // Which vote on a proposal of the log this is of, and who speaks
@@ -412,7 +477,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       const rec = out as Record<string, JsonValue>
       if (rec['ok'] !== true) {
         throw new ProgramRejectedError(typeof rec['code'] === 'string' && rec['code'].length > 0 ? rec['code'] : 'reducer:rejected',
-          typeof rec['detail'] === 'string' ? rec['detail'] : undefined)
+          typeof rec['detail'] === 'string' ? rec['detail'] : undefined, res.lacks)
       }
       // `applies`: commands for other topics, which the fold hands them right after this part and checks (derived applies)
       const applies = rec['applies'] as unknown as readonly TopicCommands[] | undefined
@@ -437,7 +502,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         domainLabel: queryOptions.label,
         ...(queryOptions.domains === undefined ? {} : { domains: queryOptions.domains }),
         method: 'query',
-        stateTopic: queryOptions.topic,
+        topic: queryOptions.topic,
         results: queryOptions.results as unknown as JsonValue,
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
@@ -445,7 +510,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         ...(queryOptions.shared === true ? {} : { ownRead: true }),
         maxFuel: queryOptions.maxFuel ?? options.queryFuel ?? 10_000_000,
       })
-      if (!res.ok) throw new ProgramRejectedError(res.code, res.detail)
+      if (!res.ok) throw new ProgramRejectedError(res.code, res.detail, res.lacks)
       return res.value
     },
   }

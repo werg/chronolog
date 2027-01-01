@@ -99,7 +99,7 @@ describe('private notes', () => {
 
   it('change hands without a trace of which, how much, or to whom, and only once', async () => {
     const t = await topicOf('private-notes', {})
-    expect(await t.send('add', { notes }, BEN)).toBe('private-state:not_allowed')
+    expect(await t.send('add', { notes }, BEN)).toBe('AUTHORITY_ASK:bind@topic:purse')
     expect(await t.send('add', { notes })).toBe('ok')
     expect(await t.query({ notes: 0 })).toEqual(notes)
     const toBen = { key: h(2), owner: privateNoteOwner(ben), value: amount(60n) }, back = { key: h(3), owner: privateNoteOwner(ann), value: amount(35n) }

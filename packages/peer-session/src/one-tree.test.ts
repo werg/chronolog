@@ -81,7 +81,7 @@ describe('domains one below the other', () => {
     await expect(both('a/x', 'a/b/x')).rejects.toThrow('CROSS_DOMAIN_WRITE')
     expect((await (await both('a/x', 'a/y')).materialized()).outcome).toBe('accepted')
     expect([await first.query('a/x', null), await first.query('a/y', null), await first.query('a/b/x', null)]).toEqual([[1], [1], []])
-    const effects = { format: 'chronolog-effect-program/v1', source: { topic: 'a/x', query: 'one' }, capability: 'administrator', destinations: ['out'] } as const
+    const effects = { format: 'chronolog-effect-program/v1', source: { topic: 'a/x', query: 'one' }, word: 'bind', destinations: ['out'] } as const
     await expect(bindLogEffects(first, effects, 'effects')).rejects.toThrow('EFFECT_PARTITION_MISMATCH')
     await bindLogEffects(first, effects, 'a/effects')
     expect(first.session.authority!.latest().registers.bindingOf('a/effects')?.domain).toBe('a')

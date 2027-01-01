@@ -1,7 +1,8 @@
 import { sha256 } from 'chronolog:crypto';
-import { branchAdmissionOf, branchWriteAllowed } from '../../../../protocol/src/branch-policy.ts';
+import { branchRefusal, branchWrite } from './shared/branch-write.mjs';
 import { causeOf } from './shared/cause.mjs';
 import { nameContent } from './shared/content-map.mjs';
+import { holds, needWord } from './shared/holds.mjs';
 import { withDb } from './shared/sqlite-db.mjs';
 
 /**
@@ -24,10 +25,14 @@ import { withDb } from './shared/sqlite-db.mjs';
  * force-with-lease (`cas`) no longer holds, the push names its tip
  * `refs/conflicts/<branch>/<opId prefix>` instead of dropping it.
  *
- * Writes to a branch follow that branch's `$publications` policy (`shared/branch-policy.mjs`), so one policy
- * governs both the branch's source ref and its published release. Other refs, and storing commits,
- * need a writer or a publisher; force-pushing the default branch and choosing it need an
- * administrator; the mirror setting needs a publisher.
+ * Writes to a branch follow that branch's `$publications` policy (`shared/branch-write.mjs`), so one policy
+ * governs both the branch's source ref and its published release. A branch without one may be protected by a word
+ * (`protectedBranches: { [branch]: word }` in the config): whoever may `bind`, or holds the word at the branch, writes it then.
+ * Other refs, and storing commits, are for everybody who writes here, guests too. `refs/releases/`, force-pushing the
+ * default branch, choosing it, and the mirror setting need `bind`.
+ *
+ * Config that opens more: `allowPublicPush` takes `bind` off release refs, the mirror setting, protected branches and those whose
+ * policy asks for `bind`. `guests: true` lets guests be among those whom a branch's policy lists, or its word allows.
  */
 
 const FORMAT = 'chronolog-source/v4';
@@ -44,16 +49,7 @@ const MAX_PAGE = 256;
 const MAX_LIST = 1024;
 const CONFLICT_PREFIX = 'refs/conflicts/';
 
-function isPublisherOrAdmin(ctx, author) {
-  const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
-  if (cfg.allowPublicPush === true) return true;
-  return ctx.can('publisher', author) || ctx.can('administrator', author);
-}
-
-/** Who writes where no branch policy says otherwise: writers and publishers. */
-function mayPush(ctx, author) {
-  return isPublisherOrAdmin(ctx, author) || ctx.can('writer', author);
-}
+const publicPush = ctx => ctx.config?.allowPublicPush === true;
 
 function branchOfRef(ref) {
   if (typeof ref !== 'string') return null;
@@ -66,19 +62,10 @@ function branchOfRef(ref) {
   return null;
 }
 
-function safeCan(ctx, cap, author, target) {
-  try {
-    return target !== undefined ? Boolean(ctx.can(cap, author, target)) : Boolean(ctx.can(cap, author));
-  } catch {
-    return false;
-  }
-}
-
 /** Whether the release topic sent this command. The fold says who sent what (`tx.from`): nothing an author writes can claim it. */
 const byRelease = (ctx, tx) => tx.from !== undefined && tx.from.topic === ctx.config?.releaseTopic;
 
 function checkRefWriteAuth(ctx, tx, ref) {
-  const author = tx.author;
   const cfg = ctx && ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.releaseTopic && !byRelease(ctx, tx) && typeof ref === 'string' && /^(?:refs\/(?:heads|releases)\/(?:staging|production)$|refs\/tags\/v)/.test(ref)) {
     return { ok: false, code: 'source:release_approval_required' };
@@ -87,23 +74,24 @@ function checkRefWriteAuth(ctx, tx, ref) {
   const branches = pub && typeof pub === 'object' && pub.branches && typeof pub.branches === 'object' ? pub.branches : null;
   const branch = branchOfRef(ref);
   if (branch && branches && branches[branch] && branches[branch].policy) {
-    return branchWriteAllowed(ctx, branchAdmissionOf(ctx), author, branches[branch].policy, a => isPublisherOrAdmin(ctx, a));
+    const { policy } = branches[branch];
+    if (publicPush(ctx) && policy.write?.mode !== 'restricted') return { ok: true };
+    const may = branchWrite(ctx, tx, policy, branch);
+    return may.ok ? { ok: true } : branchRefusal(ctx, may);
   }
-  // Branch-scoped authority (AUTHORITY_MODEL.md + SOVEREIGN_UPDATES.md §3.3)
+  // A word at the branch (AUTHORITY_MODEL.md + SOVEREIGN_UPDATES.md §3.3)
   const protectedBranches = cfg.protectedBranches && typeof cfg.protectedBranches === 'object' ? cfg.protectedBranches : null;
   if (branch && protectedBranches && protectedBranches[branch]) {
-    const reqCap = protectedBranches[branch];
-    if (typeof reqCap === 'string' && reqCap.length > 0) {
-      if (isPublisherOrAdmin(ctx, author) || safeCan(ctx, reqCap, author, 'branch:' + branch) || safeCan(ctx, 'scope:' + reqCap, author)) {
-        return { ok: true };
-      }
+    const word = protectedBranches[branch];
+    if (typeof word === 'string' && word.length > 0) {
+      const at = 'branch:' + branch;
+      if (publicPush(ctx) || ctx.can('bind') || holds(ctx, tx, word, { at }, cfg.guests === true)) return { ok: true };
+      needWord(ctx, word, { at });
       return { ok: false, code: 'branch_protected' };
     }
   }
-  if (typeof ref === 'string' && ref.startsWith('refs/releases/')) {
-    return isPublisherOrAdmin(ctx, author) ? { ok: true } : { ok: false, code: 'publisher_required' };
-  }
-  return tx.guest !== undefined || mayPush(ctx, author) ? { ok: true } : { ok: false, code: 'writer_required' };
+  if (typeof ref === 'string' && ref.startsWith('refs/releases/') && !publicPush(ctx)) ctx.need('bind');
+  return { ok: true };
 }
 
 function conflictRefFor(ref, opId) {
@@ -431,9 +419,7 @@ function push(db, ctx, tx, input) {
   if (expected !== null && !SHA1_HEX.test(expected)) return { ok: false, code: 'source:invalid_sha' };
   const force = input.force === true;
   const cas = input.cas === true;
-  if (force && ref === 'refs/heads/' + defaultBranch(db, ctx) && !ctx.can('administrator', tx.author)) {
-    return { ok: false, code: 'source:admin_required_for_force' };
-  }
+  if (force && ref === 'refs/heads/' + defaultBranch(db, ctx)) ctx.need('bind');
   const current = refSha(db, ref);
   if (ctx.config?.releaseTopic && ref.startsWith('refs/tags/v') && current !== null && current !== newSha) {
     return { ok: false, code: 'source:immutable_release_tag' };
@@ -521,11 +507,9 @@ export const sourceRepo = {
       return { ok: true, state: next, events };
     }
     if (!['push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
-    if (action === 'setDefaultBranch') {
-      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
-    } else if (action === 'setMirror') {
-      if (!isPublisherOrAdmin(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
-    } else {
+    if (action === 'setMirror') {
+      if (!publicPush(ctx)) ctx.need('bind');
+    } else if (action !== 'setDefaultBranch') {
       const auth = checkRefWriteAuth(ctx, tx, input.ref);
       if (!auth.ok) return auth;
     }
@@ -669,5 +653,25 @@ export const sourceRepo = {
       }
       return null;
     });
+  },
+
+  describe() {
+    const text = { type: 'string' }, flag = { type: 'boolean' }, list = { type: 'array', items: true };
+    const nullable = { anyOf: [text, { type: 'null' }] };
+    const command = (name, description, properties, required, needs) => ({
+      name, description, ...(needs === undefined ? {} : { needs }),
+      input: { type: 'object', properties: { action: { type: 'string', enum: [name] }, ...properties }, required: ['action', ...required] },
+    });
+    return {
+      commands: [
+        command('push', 'Store commits and move a ref to one of them. Forcing the default branch and `refs/releases/` need `bind`; a branch may have rules of its own.',
+          { ref: text, newSha: text, expectedOldSha: nullable, expectedRevision: nullable, force: flag, cas: flag, commits: list, tags: list }, []),
+        command('deleteRef', 'Delete a ref, by the rules for pushing to it.', { ref: text, expectedOldSha: text }, ['ref']),
+        command('setDefaultBranch', 'Choose the branch that everybody gets.', { branch: text }, ['branch'], 'bind'),
+        command('setMirror', 'Say of which remote this is a mirror, or with null of none. That needs `bind`, unless the config says `allowPublicPush`.', { url: nullable, lastSha: text }, ['url']),
+        command('applyFrom', 'What another topic of this domain sends (`applies`): only the fold hands it over', { commands: list }, ['commands']),
+      ],
+      queries: [],
+    };
   },
 };

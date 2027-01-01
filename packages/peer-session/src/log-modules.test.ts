@@ -106,13 +106,13 @@ describe('topics bound on-log to pinned modules', () => {
     await a.session.bootFromHost()
     const source = `export default {
       reduce(state, tx, ctx) {
-        if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'board:admin_only' };
+        ctx.need('bind');
         const s = Array.isArray(state) ? state : [];
-        return { ok: true, state: [...s, { by: tx.author.slice(0, 8), text: String(tx.payload.text), writer: ctx.can('writer', tx.author) }] };
+        return { ok: true, state: [...s, { by: tx.author.slice(0, 8), text: String(tx.payload.text), writer: ctx.can('write', { who: tx.author }) }] };
       },
       query(state, input, ctx) {
-        if (input.ask !== undefined) return ctx.can(input.ask, input.who);
-        return { size: Array.isArray(state) ? state.length : 0, readerIsMember: ctx.can('member', input.who), publisher: ctx.can('publisher', input.who) };
+        if (input.ask !== undefined) return ctx.can(input.ask, { who: input.who });
+        return { size: Array.isArray(state) ? state.length : 0, reads: ctx.can('read', { who: input.who }), binds: ctx.can('bind', { who: input.who }) };
       },
     };`
     const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
@@ -121,23 +121,20 @@ describe('topics bound on-log to pinned modules', () => {
     expect(posted.provisionalOutcome?.status).toBe('accepted')
     await a.session.syncWithHost()
     expect(a.session.getEngine().getTopicState('board')).toEqual([{ by: owner.id.slice(0, 8), text: 'hello', writer: true }])
-    expect(await a.session.query('board', { who: reader.id })).toEqual({ size: 1, readerIsMember: true, publisher: false })
-    // Whoever may bind publishes releases: a publisher
-    expect(await a.session.query('board', { who: owner.id })).toMatchObject({ publisher: true })
-    // One grammar: a name outside it (an authority action, a v2 scope or guardian, a typo) is a
-    // program error, never a silent no
-    expect(await a.session.query('board', { who: owner.id, ask: 'administrator' })).toBe(true)
-    for (const ask of ['admin', 'adminstrator']) {
+    expect(await a.session.query('board', { who: reader.id })).toEqual({ size: 1, reads: true, binds: false })
+    expect(await a.session.query('board', { who: owner.id })).toMatchObject({ binds: true })
+    // What is no word of the log (a role, a typo) is a program error, never a silent no
+    expect(await a.session.query('board', { who: owner.id, ask: 'govern' })).toBe(true)
+    for (const ask of ['admin', 'administrator', 'agent', 'bnid']) {
       await expect(a.session.query('board', { who: owner.id, ask })).rejects.toThrow(/capability:unknown/u)
     }
 
-    // A writer who is no administrator: the log lets it write, the program refuses it (a principal
-    // the log does not let write never reaches the program: the fold rejects it as UNAUTHORIZED_WRITE)
+    // A writer who may not bind: the log lets it write, and the program says what it lacks
     const r = await device(host, genesis, reader)
     await r.session.bootFromHost()
     await r.session.syncWithHost()
     const refused = await r.session.authorCommand({ topic: 'board', command: 'post', input: { text: 'nope' } })
-    expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected', reason: 'board:admin_only' })
+    expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected', reason: 'AUTHORITY_ASK:bind@topic:board', lacks: { word: 'bind', at: 'topic:board' } })
     expect(r.session.getEngine().getTopicState('board')).toHaveLength(1)
   }, 120_000)
 
@@ -149,8 +146,8 @@ describe('topics bound on-log to pinned modules', () => {
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
     const source = `export default {
-      reduce(state, tx, ctx) { return { ok: true, state: [...state, ctx.can('escrow.arbiter', tx.payload.who)] } },
-      query(state, input, ctx) { return input.ask ? ctx.can(input.ask, input.who) : state },
+      reduce(state, tx, ctx) { return { ok: true, state: [...state, ctx.can('escrow.arbiter', { who: tx.payload.who })] } },
+      query(state, input, ctx) { return input.ask ? ctx.can(input.ask, { who: input.who }) : state },
     };`
     const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
     expect((await a.session.bindTopic({ topic: 'deals', module, initialState: [] })).ok).toBe(true)
@@ -166,7 +163,7 @@ describe('topics bound on-log to pinned modules', () => {
     await act({ relation: 'role', name: 'arbiter', label: 'Arbiter', caps: ['read'] })
     await act({ relation: 'capability', name: 'escrow.arbiter', label: 'Settle disputes', defaultRoles: ['arbiter', 'owner'] })
     expect(await ask('escrow.arbiter')).toBe(false)
-    await expect(ask('escrow.arbitre')).rejects.toThrow(/capability:unknown.*escrow\.arbiter/u)
+    await expect(ask('escrow.arbitre')).rejects.toThrow(/capability:unknown.*escrow\.arbitre/u)
     await judge()
     await judge(owner.id)
     await act({ relation: 'grant', subject: deviceSubjectOf(arbiter.publicKeyHex), role: 'arbiter', target: 'page' })

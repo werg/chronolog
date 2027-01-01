@@ -8,7 +8,8 @@ import type { ApplicationCommand, ApplicationDefinition, ApplicationInputSchema,
 export interface ApplicationRouteDoc {
   readonly name: string
   readonly kind: 'command' | 'query'
-  readonly access: 'read' | 'write'
+  /** The word of the log that it takes at `topic`: `read` for a query; for a command what the topic's program declares, else `write`. */
+  readonly needs: string
   readonly topic: string
   readonly target: string
   readonly description: string
@@ -23,6 +24,20 @@ export interface ApplicationIntrospection {
   readonly commands: readonly ApplicationRouteDoc[]
   readonly queries: readonly ApplicationRouteDoc[]
   readonly routes: readonly ApplicationRouteDoc[]
+}
+
+/** The words that commands need, by the names a definition gives them. A definition says none: the programs of a log do (`commandNeeds`). */
+export type CommandNeeds = Readonly<Record<string, string>>
+
+/**
+ * What the programs of a log say that a definition's commands need, `write` where they say nothing. One whose program can't be asked now (its topic isn't
+ * there yet, say) is left out: nobody knows.
+ */
+export async function commandNeeds(definition: Pick<ApplicationDefinition, 'commands'>, session: { needOf(topic: string, command: string): Promise<string | null> }): Promise<CommandNeeds> {
+  const known = await Promise.all(Object.entries(definition.commands).map(async ([name, { topic, command }]) => {
+    try { return [[name, await session.needOf(topic, command) ?? 'write']] } catch { return [] }
+  }))
+  return Object.fromEntries(known.flat()) as CommandNeeds
 }
 
 const MAX_EXAMPLE_DEPTH = 6
@@ -76,11 +91,11 @@ export function exampleFromInputSchema(schema: unknown, depth = 0): unknown {
   return {}
 }
 
-function describeCommand(name: string, cmd: ApplicationCommand<unknown>): ApplicationRouteDoc {
+function describeCommand(name: string, cmd: ApplicationCommand<unknown>, needs: CommandNeeds): ApplicationRouteDoc {
   return Object.freeze({
     name,
     kind: 'command',
-    access: 'write',
+    needs: Object.hasOwn(needs, name) ? needs[name]! : 'write',
     topic: cmd.topic,
     target: cmd.command,
     description: cmd.description,
@@ -93,7 +108,7 @@ function describeQuery(name: string, query: ApplicationQuery<unknown>): Applicat
   return Object.freeze({
     name,
     kind: 'query',
-    access: 'read',
+    needs: 'read',
     topic: query.topic,
     target: query.query,
     description: query.description,
@@ -103,12 +118,12 @@ function describeQuery(name: string, query: ApplicationQuery<unknown>): Applicat
 }
 
 /**
- * Produce a sorted, deterministic self-description of a Chronolog `ApplicationDefinition`.
+ * Produce a sorted, deterministic self-description of a Chronolog `ApplicationDefinition`, with what its commands need on some log (`commandNeeds`).
  */
-export function introspectApplication(definition: ApplicationDefinition): ApplicationIntrospection {
+export function introspectApplication(definition: ApplicationDefinition, needs: CommandNeeds = {}): ApplicationIntrospection {
   const commandNames = Object.keys(definition.commands ?? {}).sort()
   const queryNames = Object.keys(definition.queries ?? {}).sort()
-  const commands = commandNames.map(name => describeCommand(name, definition.commands[name]!))
+  const commands = commandNames.map(name => describeCommand(name, definition.commands[name]!, needs))
   const queries = queryNames.map(name => describeQuery(name, definition.queries[name]!))
   const topics = [...new Set([...commands.map(c => c.topic), ...queries.map(q => q.topic)])].sort()
   const routes = [...queries, ...commands]
@@ -126,13 +141,14 @@ export function introspectApplication(definition: ApplicationDefinition): Applic
 export function describeApplicationRoute(
   definition: ApplicationDefinition,
   name: string,
+  needs: CommandNeeds = {},
 ): ApplicationRouteDoc | null {
   const trimmed = String(name ?? '').trim()
   if (!trimmed) return null
   if (trimmed.startsWith('command:')) {
     const key = trimmed.slice('command:'.length)
     const cmd = Object.prototype.hasOwnProperty.call(definition.commands ?? {}, key) ? definition.commands[key] : undefined
-    return cmd ? describeCommand(key, cmd) : null
+    return cmd ? describeCommand(key, cmd, needs) : null
   }
   if (trimmed.startsWith('query:')) {
     const key = trimmed.slice('query:'.length)
@@ -143,7 +159,7 @@ export function describeApplicationRoute(
     return describeQuery(trimmed, definition.queries[trimmed]!)
   }
   if (Object.prototype.hasOwnProperty.call(definition.commands ?? {}, trimmed)) {
-    return describeCommand(trimmed, definition.commands[trimmed]!)
+    return describeCommand(trimmed, definition.commands[trimmed]!, needs)
   }
   return null
 }

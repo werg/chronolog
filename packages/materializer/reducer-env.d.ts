@@ -229,6 +229,18 @@ declare module 'chronolog/reducer' {
     /** Strings only. */
     readonly pattern?: string
   }
+  /** What somebody may do: a word that every log has, `do:` with a command's name for that one alone, or a word that the log declares, such as `escrow.arbiter`. */
+  export type Word =
+    | 'read' | 'write' | 'introduce' | 'admit' | 'courier' | 'bind' | 'govern' | 'seal' | 'anchor' | 'decide' | 'moderate'
+    | `do:${string}`
+    | `${string}.${string}`
+  /** Where a right is asked about, and whose it is. */
+  export interface Asking {
+    /** A topic by its name, `/` for the whole page, or `topic:`, `branch:` or `keys:` with a name. Default: the topic that runs. */
+    readonly at?: string
+    /** A principal id. Default: the author. A query has none, and there nobody holds anything by default. */
+    readonly who?: string
+  }
   export interface ReducerEvent {
     readonly type: string
     readonly payload?: unknown
@@ -267,13 +279,22 @@ declare module 'chronolog/reducer' {
      * What the topics above this one say to the write, the highest first: those whose program has `config.phases` with `admit` in it and gave something (`given` in its result).
      */
     readonly above?: readonly { readonly topic: string; readonly given: unknown }[]
+    /** The author's account is an agent's. Absent where it isn't. */
+    readonly agent?: true
+    /** More than a sign-in says that the author's device is its person's. Absent where nothing does. */
+    readonly confirmed?: true
   }
   export interface ReducerContext<TConfig = unknown> {
     readonly logId: string | null
     readonly config: TConfig
     topic<T = unknown>(name: string): T | undefined
     query<T = unknown>(topic: string, input?: unknown): T
-    can(capability: string, actor?: string): boolean
+    /** Whether somebody has a right somewhere. A word that the log doesn't know is an error, and not a no. */
+    can(word: Word, asking?: Asking): boolean
+    /** As `can`, and refuses the command where the answer is no: the refusal says which word is missing where (`AUTHORITY_ASK:<word>@<place>`). */
+    need(word: Word, asking?: Asking): void
+    /** Whether somebody is in a circle, by its id (`circle:…`). `who`: a principal id, by default the author. */
+    inCircle(id: string, who?: string): boolean
     reject(code: string, detail?: string): never
     /** Inside a write, as before it. Page log: a fact id (compare with `tx.factId`). */
     topicLastOpId(topic: string): string | null
@@ -343,8 +364,8 @@ declare module 'chronolog/reducer' {
   export interface CommandSpec<TState = unknown, TArgs = Record<string, unknown>, TSchema extends InputSchema = InputSchema> {
     readonly description?: string
     readonly input?: TSchema
-    readonly requiredCapability?: string
-    readonly requiredScope?: string
+    /** The word that the command needs at its topic besides `write`. The log asks before the program runs. */
+    readonly needs?: Word
     readonly pre?: unknown
     readonly post?: unknown
     run(state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext): TState | ReducerOutcome<TState> | { readonly state: TState; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly TopicCommands[] }
@@ -352,8 +373,6 @@ declare module 'chronolog/reducer' {
   export interface QuerySpec<TState = unknown, TArgs = Record<string, unknown>, TOut = unknown, TSchema extends InputSchema = InputSchema> {
     readonly description?: string
     readonly input?: TSchema
-    readonly requiredCapability?: string
-    readonly requiredScope?: string
     run(state: TState, args: TArgs, ctx: ReducerContext): TOut
   }
   export type CommandHandler<TState = unknown, TArgs = Record<string, unknown>> =
@@ -383,7 +402,7 @@ declare module 'chronolog/reducer' {
     reduce(state: TState | null, tx: ReducerTx, ctx: ReducerContext): ReducerOutcome<TState>
     query(state: TState | null, envelope: unknown, ctx: ReducerContext): unknown
     describe(): {
-      readonly commands: readonly { readonly name: string; readonly description: string; readonly input: InputSchema }[]
+      readonly commands: readonly { readonly name: string; readonly description: string; readonly input: InputSchema; readonly needs?: Word }[]
       readonly queries: readonly { readonly name: string; readonly description: string; readonly input: InputSchema }[]
     }
   }
@@ -410,7 +429,7 @@ declare module 'chronolog/reducer' {
     reduce?(state: unknown, tx: ReducerTx, ctx: ReducerContext): unknown
     query?(state: unknown, input: unknown, ctx: ReducerContext): unknown
     /** `input` is an `InputSchema`; typed `object` so plain JavaScript literals (`type: string`) fit. */
-    describe(): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object }[] }
+    describe(): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object; readonly needs?: string }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object }[] }
   }): BuiltReducer
   export default defineReducer
 }
@@ -452,7 +471,7 @@ declare module 'chronolog/sql' {
 
 declare module 'chronolog/sqlite-helpers' {
   import type { SqliteDb, SqliteQueryResult } from 'chronolog:sqlite'
-  import type { BuiltReducer, InputSchema, ReducerContext, ReducerTx } from 'chronolog/reducer'
+  import type { BuiltReducer, InputSchema, ReducerContext, ReducerTx, Word } from 'chronolog/reducer'
   export interface SqlReducerState {
     readonly dbRoot: string | null
     readonly initialized?: boolean
@@ -460,7 +479,8 @@ declare module 'chronolog/sqlite-helpers' {
   export interface SqlCommandSpec<TArgs = Record<string, unknown>, TSchema extends InputSchema = InputSchema> {
     readonly description?: string
     readonly input?: TSchema
-    readonly adminOnly?: boolean
+    /** The word that the command needs at its topic besides `write`. The log asks before the program runs. */
+    readonly needs?: Word
     run(db: SqliteDb, args: TArgs, tx: ReducerTx, ctx: ReducerContext): unknown
   }
   export interface SqlQuerySpec<TArgs = Record<string, unknown>, TOut = unknown, TSchema extends InputSchema = InputSchema> {
@@ -480,7 +500,6 @@ declare module 'chronolog/sqlite-helpers' {
   > {
     readonly setup?: (db: SqliteDb) => void
     readonly policies?: Readonly<Record<string, { readonly insert?: string; readonly update?: string; readonly delete?: string }>>
-    readonly allowPublicWrite?: boolean
     readonly commands?: TCommands
     readonly queries?: TQueries
   }
@@ -565,8 +584,8 @@ declare module 'chronolog/quotas' {
     readonly buckets?: Record<string, unknown>
   }
   export function consumeTokenBucket(buckets: unknown, actor: string, nowMs: number, options?: { readonly capacity?: number; readonly refillPerSec?: number; readonly cost?: number; readonly maxBuckets?: number }): TokenBucketResult
-  export function enforcePublicQuota(buckets: unknown, tx: unknown, ctx: unknown, config?: Record<string, unknown> & { readonly moderator?: string | null }): unknown
-  export function moderateItem(hidden: unknown, itemId: string, hide: boolean, tx: unknown, ctx: unknown, reason?: string, options?: { readonly moderator?: string | null }): unknown
+  export function enforcePublicQuota(buckets: unknown, tx: unknown, ctx: unknown, config?: Record<string, unknown> & { readonly moderator?: string | null; readonly guests?: boolean }): unknown
+  export function moderateItem(hidden: unknown, itemId: string, hide: boolean, tx: unknown, ctx: unknown, reason?: string, options?: { readonly moderator?: string | null; readonly guests?: boolean }): unknown
   export const tokenBucketQuotas: BuiltReducer
   export default tokenBucketQuotas
 }

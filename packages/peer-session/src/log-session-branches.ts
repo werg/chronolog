@@ -77,6 +77,7 @@ export interface LogSessionBranchesAccess {
   queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs?: ModulePrograms | null): Promise<unknown>
   readonly captureSnapshot: LogSession['captureSnapshot']
   readonly queryAtSnapshot: LogSession['queryAtSnapshot']
+  readonly needAtSnapshot: LogSession['needAtSnapshot']
   commitmentParts(engines: ReadonlyMap<string, DomainFoldEngine>): Pick<StateSnapshot, 'authorityRoot' | 'bindingsRoot' | 'stateRoot'>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
@@ -398,8 +399,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     options: Parameters<SessionBranchEngine['apply']>[1],
   ) => {
     if (!parts.length) throw new SessionError('BRANCH_EMPTY')
-    // Local writes are admitted as guests without granting any ctx.can capability. Existing
-    // membership and role checks and program policy still apply. Include
+    // Local writes are admitted as guests', which gives no word: what a program asks for and what a
+    // command needs still hold. Include
     // instance-template children (e.g. proc-tree/<pid>) so
     // private persisted branches can spawn processes on read-only logs.
     const elevated = (rules: LogRules): LogRules => ({
@@ -407,8 +408,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       admit: (entry, topic) => {
         const standing = rules.admit(entry, topic)
         if (standing?.guest !== undefined || standing?.joins !== undefined || (engine.getBinding(topic) === undefined && engine.instanceTemplate(topic) === undefined)) return standing
-        const account = rules.person(entry)
-        return { ...standing, ...(account === null ? {} : { account }), guest: { account } }
+        const who = rules.standsAs(entry)
+        return { ...standing, ...who, guest: { account: who.account ?? null } }
       },
     })
     // Branch commands are always for this log alone. A caller cannot name a
@@ -468,7 +469,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     return { factId, accepted, stored, outcomes, topicStates }
   }
   /** A read that may need content of the log which neither it nor the branch has here: that goes into the overlay. */
-  const reading = async (read: () => Promise<unknown>): Promise<unknown> => {
+  const reading = async <T>(read: () => Promise<T>): Promise<T> => {
     const programs = overlayPrograms, tried = new Set<string>()
     for (;;) {
       abort.signal.throwIfAborted()
@@ -500,7 +501,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       const cut = domainCut(session.claimed.states, engine, hash => programs?.get(hash, domain)), now = session.captureSnapshot()
       const snapshot: StateSnapshot = { ...now, ...session.commitmentParts(new Map([[domain, engine]])), domains: new Map([[domain, cut]]) }
       const beside: StateSnapshot = { ...snapshot, domains: new Map([...now.domains, [domain, cut]]) }
-      return { snapshot, cas, query: (topic, input) => reading(() => session.queryAtSnapshot(beside, topic, input)) }
+      return { snapshot, cas, query: (topic, input) => reading(() => session.queryAtSnapshot(beside, topic, input)), needOf: (topic, command) => reading(() => session.needAtSnapshot(beside, topic, command)) }
     },
     openPreview: () => {
       let head = active()

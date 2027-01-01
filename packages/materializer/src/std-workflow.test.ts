@@ -3,6 +3,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
+import { mayAll } from './who-may.fixture.js'
+import { oneProgram } from './std/one-program.fixture.js'
 
 const ADMIN = 'ab'.repeat(1952), HOUR = 3_600_000
 
@@ -14,7 +16,7 @@ it('a step has the time that held when the item came into its state, and each su
     const res = await sandbox.invoke({
       imports, builtins: {}, moduleSpecifier: 'chronolog/workflow', exportName: 'stateMachine', method: 'reduce', logId: '12'.repeat(32), state, payload, topics: {},
       tx: { logId: '12'.repeat(32), author: ADMIN, authorTimestampMs: atMs, operationId: opId, opId, updates: [{ topic: 't', input: payload }], updateIndex: 0, visibility: 'public' },
-      authorityGrants: { [ADMIN]: ['read', 'write', 'reader', 'writer', 'admin', 'administrator'] }, cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
+      topic: 't', whoMay: mayAll({ [ADMIN]: ['read', 'write', 'bind'] }), cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
     if (!res.ok) return [res.code]
     const out = res.value as { ok: boolean; code?: string; state?: JsonValue }
@@ -30,4 +32,37 @@ it('a step has the time that held when the item came into its state, and each su
   expect(await send('transition', { id: 'b', transition: 'answer' }, 10 + HOUR)).toEqual(['workflow:sla_expired'])
   expect(await send('expire', { id: 'c' }, 9 + HOUR)).toEqual(['workflow:not_yet_expired'])
   expect(await send('expire', { id: 'c' }, 10 + HOUR)).toEqual(['ok'])
+})
+
+it('a transition is for whom its roles name, and for no guest unless the config lets guests in', async () => {
+  const BINDER = 'a'.repeat(64), WRITER = 'b'.repeat(64), ARBITER = 'c'.repeat(64), FRIEND = 'd'.repeat(64), GUEST = 'e'.repeat(64), CIRCLE = `circle:${'1'.repeat(64)}:${'2'.repeat(32)}`
+  // The log lets guests write here too, and puts one into the circle
+  const program = await oneProgram('chronolog/workflow', 'stateMachine',
+    { [BINDER]: ['bind', 'write'], [WRITER]: ['write'], [ARBITER]: ['write', 'escrow.arbiter'], [FRIEND]: ['write'], [GUEST]: ['write'] }, { [CIRCLE]: [FRIEND, GUEST] })
+  type Who = readonly [string, { readonly guest?: boolean; readonly agent?: boolean }?]
+  const everybody: readonly Who[] = [[BINDER], [WRITER], [ARBITER], [FRIEND], [WRITER, { agent: true }], [GUEST, { guest: true }]]
+  const may = async (roles: JsonValue | undefined, config?: JsonValue) => {
+    const definition = { states: ['open', 'done'], initialState: 'open', transitions: [{ name: 'end', from: 'open', to: 'done', ...(roles === undefined ? {} : { roles }) }] }
+    const { state } = await program.reduce(WRITER, 'create', { command: 'create', arguments: { id: 'x' } }, { state: { definition, items: {} } })
+    const answers: boolean[] = []
+    for (const [who, more] of everybody) {
+      const out = await program.reduce(who, 'transition', { command: 'transition', arguments: { id: 'x', transition: 'end' } }, { state: state!, ...(config === undefined ? {} : { config }), ...more })
+      if (!out.ok) expect(out.code).toBe('workflow:role_required')
+      answers.push(out.ok)
+    }
+    return answers
+  }
+  try {
+    //                               binder writer arbiter friend agent guest
+    expect(await may(undefined)).toEqual([true, true, true, true, true, true])
+    expect(await may(['write'])).toEqual([true, true, true, true, true, false])
+    expect(await may(['write'], { guests: true })).toEqual([true, true, true, true, true, true])
+    expect(await may(['bind'], { guests: true })).toEqual([true, false, false, false, false, false])
+    expect(await may(['escrow.arbiter'])).toEqual([false, false, true, false, false, false])
+    expect(await may([CIRCLE])).toEqual([false, false, false, true, false, false])
+    expect(await may([CIRCLE], { guests: true })).toEqual([false, false, false, true, false, true])
+    expect(await may(['agent'])).toEqual([false, false, false, false, true, false])
+    // A word that the log doesn't know is a mistake in the definition, and not a no
+    await expect(may(['nobody.knows'])).rejects.toThrow('capability:unknown')
+  } finally { program.dispose() }
 })

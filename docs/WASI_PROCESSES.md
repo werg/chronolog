@@ -887,7 +887,7 @@ step, as its author ([derived applies](PARALLEL_FOLDS.md#derived-applies)). None
 drive and each such topic name the tree in their binding (`config: { takesFrom: ['procs'] }`), or the step is refused
 with `APPLY_NOT_TAKEN:<topic>`. A
 topic that refuses a write (its reason, then the topic's name), one that
-nothing is bound to at that time (`TOPIC_UNBOUND_AT_TIME:<topic>`), and one the author may not write to (`UNAUTHORIZED_WRITE:<topic>`)
+nothing is bound to at that time (`TOPIC_UNBOUND_AT_TIME:<topic>`), and one the author may not write to (`AUTHORITY_ASK:write@topic:<topic>`)
 refuse the whole step: the process stands where it was before it, so it
 never goes on as if it had written, and the refusal is the caller's to see, not the program's. The
 commands of one sync are one transaction, also when they were written over several steps: a process
@@ -1480,12 +1480,13 @@ between a look at the drive and the wait after it, whenever and however often it
 Each proc-tree process has four permissions, set at `spawn`: `compute` (step it, default
 `writers`), `deliver` (type into it or send it messages, default `owner`), `signal` (default
 `owner`) and `fork` (default `owner`). Each is one of `owner` (the account or key that spawned
-it), `writers` (whoever may write the topic: members with the writer role and, where the log
-takes guest writes, guests), `members` (members with the writer role only, never a guest),
-`admins`, `anyone`, or `{ principals: [...] }`. An administrator may always.
+it), `writers` or `anyone` (whoever may write the topic, guests too where the log lets them),
+`members` (the same without guests), `binders` (nobody more than those who may always), or
+`{ principals: [...] }`. Whoever may `bind` at the topic may always. The binding can name another place to
+ask at, and another word that does: `config: { policy: { at: 'vm/one', word: 'os.admin' } }`.
 
 `setPermissions { pid, permissions }` changes some of them on a process that has not ended: only
-its owner or an administrator may (`proc:permissions_denied`), only with those four names and
+its owner or whoever may always (`proc:permissions_denied`), only with those four names and
 rules (`proc:invalid_permissions`). So a
 shared terminal spawned with `deliver: 'writers'` becomes read-only for guests with
 `setPermissions { pid, permissions: { deliver: 'members', signal: 'members' } }`, while members go

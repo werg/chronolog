@@ -2,7 +2,7 @@ import { rootNamed, type WrongRoot } from './signed-root.js'
 import { SET_REDUCER } from '@chronolog/kernel'
 import type { AudienceQuestion } from './authority-seats.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
-import { operationError, unknownTopic } from './operation-error.js'
+import { errorDetails, operationError, unknownTopic } from './operation-error.js'
 import { domainLabel, domainsOf, domainWith, topicSettingsOf } from './domain-records.js'
 import type { LogTopicInterestsApi, TopicAffinityOptions } from './log-topic-affinity.js'
 import { observeOperation } from './operation-observer.js'
@@ -29,16 +29,16 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest, OutboxTarget } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest, Lacks, OutboxTarget } from '@chronolog/kernel'
 import { SOURCE_TOPICS, isComputeRunner, type VerifierJetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, ROOT_TOPIC, type KeyHex, type Path, type PrincipalId, type Step, type StepName } from '@chronolog/canonical'
-import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
+import { importSigningPrivateKey, isCircle, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadRights } from '@chronolog/authority/rights'
 import { preloadStateTree } from '@chronolog/state-tree'
 import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
 import { heardOf } from './authority-sources.js'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
-import { grantsHeld } from './grants-held.js'
+import { askedRight, type AskingRight, mayBy, mayWithout, rightsBehind } from './asked-right.js'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
@@ -193,6 +193,9 @@ export interface LogMember {
   readonly seats?: readonly SeatOfPerson[]
   /** The same person's lost device whose place it took by a word of their passkey or recovery code: somebody replaced a device, and nobody new came. */
   readonly replaces?: string
+  /** Its account is an agent's. */
+  readonly agent?: true
+  /** Its words on the page, sorted. At one topic it may have others (`LogApplicationSession.rights`). */
   readonly capabilities: readonly string[]
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
   readonly wrapKey: boolean
@@ -577,6 +580,8 @@ export interface LogMaterialized {
   readonly revision: LogRevision
   readonly outcome: 'accepted' | 'rejected'
   readonly rejectionCode: string | null
+  /** The right that was missing, where that is why (`AUTHORITY_ASK`). */
+  readonly lacks?: Lacks
   /** The topic whose program refused it, if that is one below the topic it was written to. */
   readonly rejectedAt?: string
   /** What whoever refused it says beside the code, such as the content that is missing and where was looked for it. */
@@ -615,8 +620,11 @@ export interface LogOperationInspection {
    * (`late`: its window had closed; the session wrote it again in the open one, as `opId`).
    * Empty for a write never written again.
    */
-  readonly revisions: readonly { readonly factId: string; readonly code: string }[]
+  readonly revisions: readonly RefusedRevision[]
 }
+
+/** A fact that a write was signed as before, and why it was refused. */
+export interface RefusedRevision { readonly factId: string; readonly code: string; readonly lacks?: Lacks }
 
 /** A submitted write: durable here, folded provisionally, final once its domain's signers decide it (docs/FINALITY.md). */
 export interface LogOperation {
@@ -654,7 +662,7 @@ export interface LogReadViewQuery {
 /** One outcome of a batched read-view query (`LogReadView.queryMany`). */
 export type LogReadViewQueryResult<T = unknown> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly code: string; readonly message: string }
+  | { readonly ok: false; readonly code: string; readonly message: string; /** The right that the program found missing (`ctx.need`). */ readonly lacks?: Lacks }
 
 export { MAX_READ_VIEW_QUERY_MANY }
 
@@ -708,7 +716,10 @@ export interface LogReadView {
    * capture. `undefined` for a domain the view does not show (the authority domain: `finality`).
    */
   evidenceForDomain(name?: string): DomainReadEvidence | undefined
-  can(capability: string, principalHex?: string): boolean
+  /** Whether somebody had this word there at this revision (`LogApplicationSession.can`). */
+  can(word: string, asking?: AskingRight): boolean
+  /** `LogApplicationSession.needOf`, of the program that answers at this revision. */
+  needOf(topic: string, command: string): Promise<string | null>
   release(): void
 }
 
@@ -719,8 +730,6 @@ export type LogPlaceView = Omit<LogReadView, 'readEvents' | 'evidenceForDomain'>
 export interface LogMomentView extends LogReadView {
   readonly at: LogMoment
   readonly cost: LogMomentCost
-  /** Each member's capabilities at the moment (`can` answers from these). */
-  readonly grants: Readonly<Record<string, readonly string[]>>
 }
 
 /** One update of a write a revision folded (`LogReadView.readEvents`). */
@@ -742,6 +751,8 @@ export interface LogEvent {
   /** Its outcome in this revision's fold. */
   readonly outcome: 'accepted' | 'rejected' | 'fuel_exhausted'
   readonly reason: string | null
+  /** The right that was missing, where that is why. */
+  readonly lacks?: Lacks
   /** The topic whose program refused it, if that is one below `topic`. */
   readonly at?: string
   /** Whether it is final (inside its domain's final cut; its outcome can no longer change). */
@@ -768,6 +779,7 @@ export interface LogEvents {
 /** Alias naming the immutable captured-revision contract. */
 export type SnapshotHandle = LogReadView
 
+export type { AskingRight } from './asked-right.js'
 export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry, LogPresenceMember, LogSignalSiblings, LogSignalSiblingsFactory } from './log-signals.js'
 export { LOG_PRESENCE_TOPIC, LOG_RTC_SIGNAL_TOPIC, LOG_ALL_TOPICS, MAX_PRESENCE_STATE_BYTES } from './log-signal-constants.js'
 
@@ -964,7 +976,7 @@ interface StoredOperation {
   readonly authorTimeMs: number
   readonly visibility: 'public' | 'encrypted'
   /** Facts it was signed as before (`LogOperationInspection.revisions`). */
-  readonly revisions?: readonly { readonly factId: string; readonly code: string }[]
+  readonly revisions?: readonly RefusedRevision[]
 }
 
 /** A command `LogApplicationSession.history()` lists: final, or provisional in the current fold. */
@@ -1254,7 +1266,7 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
     ?? outcomes.find(o => o.status !== 'accepted')
   return refused === undefined
     ? { opId, revision, outcome: 'accepted', rejectionCode: null }
-    : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status, ...(refused.at === undefined ? {} : { rejectedAt: refused.at }) }
+    : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status, ...(refused.lacks === undefined ? {} : { lacks: refused.lacks }), ...(refused.at === undefined ? {} : { rejectedAt: refused.at }) }
 }
 
 /**
@@ -1281,6 +1293,7 @@ function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
         payload: part.input === undefined ? null : structuredClone(part.input),
         outcome: part.outcome,
         reason: part.reason ?? null,
+        ...(part.lacks === undefined ? {} : { lacks: part.lacks }),
         ...(part.at === undefined ? {} : { at: part.at }),
         final: c.final,
       }))
@@ -1679,7 +1692,7 @@ export class LogApplicationSession {
           // content, a public checkpoint among it); private content still needs the group's key.
           // While starting from checkpoints the authority is not pulled yet: the group key the boot
           // answer's lockbox gave is what opens a private bundle
-          isReader: pk => this.isReader(pk) || this.#readingCheckpoints > 0 || this.session.domains.some(d => domainLabel(d) === 'public'),
+          isReader: pk => this.can('read', { who: pk }) || this.#readingCheckpoints > 0 || this.session.domains.some(d => domainLabel(d) === 'public'),
           currentEpoch: group => {
             const g = group ?? defaultGroup()
             return g === undefined ? null : this.session.authority?.latest().registers.groups.get(g)?.currentEpoch ?? null
@@ -2109,11 +2122,11 @@ export class LogApplicationSession {
         if (spec === undefined) return false
         return domainLabel(spec) === 'public'
           ? app.canPeerLink(device)
-          : app.isReader(device) && (app.holdsGroup(domainLabel(spec), device) || app.session.votesOnDomain(domain, device))
+          : app.can('read', { who: device }) && (app.holdsGroup(domainLabel(spec), device) || app.session.votesOnDomain(domain, device))
       },
       peerReads: (device, domain) => {
         const label = domainLabel(app.session.peerDomain(domain))
-        return label !== undefined && app.isReader(device) && app.holdsGroup(label, device)
+        return label !== undefined && app.can('read', { who: device }) && app.holdsGroup(label, device)
       },
       selfReads: domain => app.#takes(domain) && !app.session.heldForCheckpoint(domain),
       connect: async (peer, peerSession, signal, initialPeerNonce) => {
@@ -2240,17 +2253,17 @@ export class LogApplicationSession {
       digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:at:${at.authorTimeMs}`,
       stateRoot: snapshot.stateRoot,
       evidence: readEvidenceDigest([...snapshot.domains.values()].map(d => d.evidence)),
-    })
-    return Object.assign(view, { at, cost, grants: snapshot.authorityGrants ?? {} })
+    }, at.authorTimeMs)
+    return Object.assign(view, { at, cost })
   }
 
-  #viewOf(snapshot: LogSessionSnapshot, revision: LogRevision): LogReadView {
+  #viewOf(snapshot: LogSessionSnapshot, revision: LogRevision, atMs?: number): LogReadView {
     const open = { released: false }
     let events: readonly LogEvent[] | null = null
     const eventsOf = (): readonly LogEvent[] => (events ??= foldedEvents([...snapshot.domains.keys()].flatMap(d => this.session.foldedCommands(snapshot, d))))
     return Object.assign(this.#placeView(snapshot, revision, {
-      cas: this.cas, query: (topic, input) => this.session.queryAtSnapshot(snapshot, topic, input),
-      finalThroughMs: domain => snapshot.domains.get(domain)?.evidence.ordering.finalThroughMs ?? null,
+      cas: this.cas, query: (topic, input) => this.session.queryAtSnapshot(snapshot, topic, input), needOf: (topic, command) => this.session.needAtSnapshot(snapshot, topic, command),
+      finalThroughMs: domain => snapshot.domains.get(domain)?.evidence.ordering.finalThroughMs ?? null, atMs,
     }, open), {
       evidenceForDomain: (name = ROOT_TOPIC): DomainReadEvidence | undefined => {
         if (open.released) throw new Error('READ_VIEW_RELEASED')
@@ -2276,17 +2289,20 @@ export class LogApplicationSession {
     })
   }
 
-  #placeView(snapshot: StateSnapshot, revision: LogRevision, { cas, query, finalThroughMs }: {
+  /** `atMs`: the moment of the log's authority that the snapshot goes by, if that isn't the newest. */
+  #placeView(snapshot: StateSnapshot, revision: LogRevision, { cas, query, needOf, finalThroughMs, atMs = Number.MAX_SAFE_INTEGER }: {
     readonly cas: ContentAddressedStore
     readonly query: (topic: string, input: unknown) => Promise<unknown>
+    readonly needOf: (topic: string, command: string) => Promise<string | null>
     readonly finalThroughMs: (domain: string) => number | null
+    readonly atMs?: number | undefined
   }, open = { released: false }): LogPlaceView {
     let topics: readonly string[] | null = null
-    const selfHex = this.id
+    const self = this.id, { whoMay } = snapshot
     /** What the domain of a topic was, where the topic was there. */
     const domainAt = (topic: string) => domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true)
     const capturedAt = (topic: string) => snapshot.domains.get(domainAt(topic) ?? '')
-    return {
+    const view: LogPlaceView = {
       applicationId: this.applicationId,
       revision,
       stateRoot: snapshot.stateRoot,
@@ -2316,8 +2332,8 @@ export class LogApplicationSession {
             const code = typeof (err as { code?: unknown } | null)?.code === 'string'
               ? (err as { code: string }).code
               : 'READ_VIEW_QUERY_ERROR'
-            const message = err instanceof Error ? err.message : String(err)
-            return { ok: false, code, message }
+            const message = err instanceof Error ? err.message : String(err), { lacks } = errorDetails(err)
+            return { ok: false, code, message, ...(lacks === undefined ? {} : { lacks }) }
           }
         }))
       },
@@ -2355,13 +2371,21 @@ export class LogApplicationSession {
           lastOpId: here.foldHeads.topics.get(topic) ?? null,
         }
       },
-      can: (capability: string, principalHex = selfHex): boolean => {
+      can: (word: string, asking?: AskingRight): boolean => {
         if (open.released) throw new Error('READ_VIEW_RELEASED')
-        if (snapshot.authorityGrants === undefined) return true
-        return grantsHeld(snapshot.authorityGrants, principalHex).includes(capability)
+        const asked = askedRight(asking, self)
+        return whoMay === undefined ? mayWithout(true, word) : mayBy(whoMay, word, asked)
+      },
+      needOf: async (topic: string, command: string): Promise<string | null> => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        if (capturedAt(topic) === undefined) throw unknownTopic(topic)
+        return needOf(topic, command)
       },
       release: () => { open.released = true },
     }
+    const at = this.session.authority?.atTime(atMs)
+    if (whoMay !== undefined && at !== undefined) rightsBehind.set(view, { whoMay, at })
+    return view
   }
 
   // --- reads ---
@@ -2872,7 +2896,7 @@ export class LogApplicationSession {
         if (newest) return { state: { kind: 'pending' }, attempts }
         continue
       }
-      rejected = { kind: 'rejected', factId, code: outcome.rejectionCode ?? 'rejected', final }
+      rejected = { kind: 'rejected', factId, code: outcome.rejectionCode ?? 'rejected', ...(outcome.lacks === undefined ? {} : { lacks: outcome.lacks }), final }
     }
     return { state: rejected ?? { kind: 'pending' }, attempts }
   }
@@ -2944,7 +2968,7 @@ export class LogApplicationSession {
   }
 
   /** Sign write `own` again on the current state, as the same request (`onLateRefusal: 'rebase'`). */
-  async #rebase(own: OwnWriteRecord, refused: { readonly factId: string; readonly code: string }): Promise<string> {
+  async #rebase(own: OwnWriteRecord, refused: RefusedRevision): Promise<string> {
     const [first, ...rest] = decodeLogWire(own.updates) as { readonly topic: string; readonly command: string; readonly input: unknown }[]
     const authorTimeMs = this.session.nextAuthorTime(own.domain)
     const authored = await this.session.authorCommand({
@@ -2974,7 +2998,7 @@ export class LogApplicationSession {
       commandIds: commandIdsOf(authored.entry),
       authorTimeMs,
       visibility: known?.visibility ?? (domainLabel(this.session.peerDomain(domain)) === 'public' ? 'public' : 'encrypted'),
-      revisions: [...(known?.revisions ?? []), { factId: refused.factId, code: refused.code }],
+      revisions: [...(known?.revisions ?? []), refused],
     }
     this.#operations.set(own.operationId, record)
     await writeBytesMany(this.#store, this.#operationIndexes(own.operationId, record))
@@ -3319,13 +3343,14 @@ export class LogApplicationSession {
    * new fact by the session (`LogSession.revisedWrite`); the record follows it (and is kept so), and
    * the facts it replaced are its revisions.
    */
-  #current(operationId: string, first: StoredOperation): { readonly record: StoredOperation; readonly revisions: readonly { readonly factId: string; readonly code: string }[] } {
+  #current(operationId: string, first: StoredOperation): { readonly record: StoredOperation; readonly revisions: readonly RefusedRevision[] } {
     const known = this.#operations.get(operationId) ?? first
     const revisions = [...(known.revisions ?? [])]
     let record = known
     for (let next = this.session.revisedWrite(record.factId); next !== undefined && next !== record.factId; next = this.session.revisedWrite(record.factId)) {
       // Refused as late (`late`), or rebased after a refusal in the fold
-      revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? this.#outcomes(record)?.rejectionCode ?? 'late' })
+      const refused = this.session.refusalOf(record.factId), folded = refused === undefined ? this.#outcomes(record) : null
+      revisions.push({ factId: record.factId, code: refused?.code ?? folded?.rejectionCode ?? 'late', ...(folded?.lacks === undefined ? {} : { lacks: folded.lacks }) })
       const entry = this.session.knownFact(record.domain, next)
       record = { ...record, factId: next, authorTimeMs: entry?.head.at ?? record.authorTimeMs, revisions }
     }
@@ -3442,26 +3467,28 @@ export class LogApplicationSession {
 
   // --- roles (the log's authority as this device folded it) ---
 
-  #grants(principalHex: string): readonly string[] {
-    return grantsHeld(this.session.authority?.grants(Number.MAX_SAFE_INTEGER), principalHex)
+  /**
+   * Whether somebody has `word` at a place: one of `LOG_WORDS`, one that the log declares (`<ns>.<name>`), or `do:<command>`. `at` is a topic by its name, `/`
+   * for the whole page (the default), or `topic:`, `branch:`, `keys:` with a name; `who` a key or its id (default: this device). It is what the log goes by
+   * when it takes a write there, and throws at a word that the log doesn't know (`capability:unknown`). What a command needs says `needOf`.
+   */
+  can(word: string, asking?: AskingRight): boolean {
+    const asked = askedRight(asking, this.id), whoMay = this.session.authority?.whoMay(Number.MAX_SAFE_INTEGER)
+    return whoMay === undefined ? mayWithout(false, word) : mayBy(whoMay, word, asked)
   }
 
-  /** Whether `principalHex` holds `capability`, a name from the log's vocabulary (`LOG_CAPABILITIES`) or one the log declares, or is in the circle of that id. */
-  can(capability: string, principalHex: string = this.id): boolean {
-    if (!LOG_CAPABILITIES.has(capability) && !isCircle(capability) && !this.session.authority?.latest().registers.capabilities.has(capability)) throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a log capability (one of ${[...LOG_CAPABILITIES].join(', ')})`)
-    return this.#grants(principalHex).includes(capability)
+  /** All words of somebody at a place, sorted (`can`). */
+  rights(asking?: AskingRight): readonly string[] {
+    const { at, who } = askedRight(asking, this.id)
+    return this.session.authority?.whoMay(Number.MAX_SAFE_INTEGER).words(who, at) ?? []
   }
 
-  isAdministrator(principalHex: string = this.id): boolean {
-    return this.can('admin', principalHex)
-  }
-
-  isWriter(principalHex: string = this.id): boolean {
-    return this.can('write', principalHex)
-  }
-
-  isReader(principalHex: string = this.id): boolean {
-    return this.can('read', principalHex)
+  /**
+   * The word that `command` of `topic` needs besides `write`, as the topic's program declares it, or null. The log refuses the command without it, so with
+   * `can(word, { at: topic })` a screen knows beforehand whether a button is of use.
+   */
+  needOf(topic: string, command: string): Promise<string | null> {
+    return this.session.needOf(topic, command)
   }
 
   /**
@@ -3470,7 +3497,7 @@ export class LogApplicationSession {
    * domains only; private domains remain restricted to group-holding members).
    */
   canPeerLink(principalHex: string = this.id): boolean {
-    if (this.isReader(principalHex)) return true
+    if (this.can('read', { who: principalHex })) return true
     if (domainLabel(domainRecordOf(this.genesis, ROOT_TOPIC)) !== 'public') return false
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) return false
@@ -3483,30 +3510,31 @@ export class LogApplicationSession {
    * write, or one not linkable now: only an authority change moves those).
    */
   #peerLinkUntil(principalHex: PrincipalId): number | null {
-    if (this.isReader(principalHex)) return null
+    if (this.can('read', { who: principalHex })) return null
     const regs = this.session.authority?.latest().registers
     if (regs === undefined || opensWrites(regs, ANYONE)) return null
     return this.session.signedInGuest(principalHex)?.expiresAtMs ?? null
   }
 
+  /** Whether somebody is in: they have any word on the whole page. */
   isMember(principalHex: string = this.id): boolean {
-    return this.#grants(principalHex).length > 0
+    return this.rights({ who: principalHex }).length > 0
   }
 
   // --- members and keys ---
 
   /** The log's members as this device folded its authority. */
   members(): readonly LogMember[] {
-    const at = this.session.authority?.latest()
-    if (at === undefined) return []
-    const grants = this.session.authority!.grants(Number.MAX_SAFE_INTEGER)
+    const view = this.session.authority
+    if (view === null) return []
+    const at = view.latest(), { words } = view.whoMay(Number.MAX_SAFE_INTEGER)
     const out: LogMember[] = [], seats = new Map<string, Map<string, SeatOfPerson>>(), places = new Map<string, string>()
     for (const { group, member, seen, replaces } of at.registers.groupMembers.values()) if (seen !== undefined) {
       if (replaces !== undefined) places.set(member, replaces)
       const { source } = fromOf(group)!
       seats.set(member, (seats.get(member) ?? new Map<string, SeatOfPerson>()).set(`${source}/${seen.seat}`, [source, seen.seat]))
     }
-    for (const [principalHex, capabilities] of (Object.entries(grants) as [PrincipalId, readonly string[]][])) {
+    for (const principalHex of view.members(Number.MAX_SAFE_INTEGER)) {
       const accountId = at.registers.accounts.get(principalHex)
       const keyringScope = at.registers.keyringScopes.get(principalHex)
       const displayName = at.registers.displayNames.get(displayNameKey(principalHex, accountId))
@@ -3522,7 +3550,8 @@ export class LogApplicationSession {
         ...(at.registers.returned.has(principalHex) ? { returned: at.registers.returned.get(principalHex)! } : {}),
         ...(from !== undefined ? { seats: [...from.values()] } : {}),
         ...(places.has(deviceSubjectOf(principalHex)) ? { replaces: places.get(deviceSubjectOf(principalHex))! } : {}),
-        capabilities: capabilities.filter(c => !isCircle(c)),
+        ...(/^agent:./u.test(at.registers.accountOf(principalHex) ?? '') ? { agent: true as const } : {}),
+        capabilities: words(principalHex, PAGE),
         wrapKey: at.registers.wrapKeys.has(principalHex),
         ...(displayName !== undefined ? { displayName } : {}),
       })
@@ -3715,7 +3744,7 @@ export class LogApplicationSession {
   holdsGroup(group: string, principalHex: string = this.id): boolean {
     const at = this.session.authority?.latest()
     if (at === undefined) return false
-    return this.can('read', principalHex) && groupAdmits(this.#authorityGenesis, at.registers, group, principalHex, this.#keyTime(at))
+    return this.can('read', { who: principalHex }) && groupAdmits(this.#authorityGenesis, at.registers, group, principalHex, this.#keyTime(at))
   }
 
   /**
@@ -3866,7 +3895,7 @@ export class LogApplicationSession {
     this.#followPending()
     const at = this.session.authority?.latest()
     if (at === undefined) return []
-    const keyer = this.can('admit') || this.can('deliver_keys')
+    const keyer = this.can('admit') || this.can('courier')
     // A writer may rekey stale or expired groups only (the log lets it heal a group a removed or
     // expired device reads), and any member those of its circles
     const may = (group: string): boolean => keyer || isCircle(group) || this.can('write')
@@ -4770,8 +4799,8 @@ export class LogApplicationSession {
   async sayOutcome(proposalId: string, shown: ShownWithKeys): Promise<void> { await this.#authority([{ relation: 'outcome', proposalId }], { shown }) }
 
   async #lands(write: ReturnType<LogApplicationSession['submit']>): Promise<void> {
-    const { outcome, rejectionCode } = await (await write).materialized()
-    if (outcome !== 'accepted') throw Object.assign(new Error(rejectionCode ?? outcome), { code: rejectionCode ?? outcome })
+    const { outcome, rejectionCode, lacks } = await (await write).materialized()
+    if (outcome !== 'accepted') throw Object.assign(new Error(rejectionCode ?? outcome), { code: rejectionCode ?? outcome, ...(lacks === undefined ? {} : { lacks }) })
   }
   #proposal(id: string): ProposalRegister | undefined { return this.session.authority?.latest().registers.proposals.get(id) }
 
@@ -5500,7 +5529,7 @@ export class LogApplicationSession {
   }
 
   /** After a step on the way in: read on where the log is open to this device now, or show that it waits. `has`: whether what was read has the step. */
-  async #hear(standing?: LogStanding, has: () => boolean = () => this.isReader()): Promise<void> {
+  async #hear(standing?: LogStanding, has: () => boolean = () => this.can('read')): Promise<void> {
     if (standing !== undefined) this.session.takeStanding(standing)
     if (this.session.outside === null) await this.#readOn(has)
     else { this.#syncError = null; this.#emitStatus() }
@@ -5545,7 +5574,7 @@ export class LogApplicationSession {
 
   #wrapKeyDue(): boolean {
     const at = this.session.authority?.latest()
-    return at !== undefined && this.isReader() && at.registers.wrapKeys.get(this.id) !== bytesToHex(this.identity.wrapPublicKey)
+    return at !== undefined && this.can('read') && at.registers.wrapKeys.get(this.id) !== bytesToHex(this.identity.wrapPublicKey)
   }
 
   /**
@@ -5569,7 +5598,7 @@ export class LogApplicationSession {
   }
 
   /** Whether this device hands keys to everybody who may have them. */
-  get #isCourier(): boolean { return this.can('admit') || this.can('deliver_keys') }
+  get #isCourier(): boolean { return this.can('admit') || this.can('courier') }
 
   /** To whom this device hands the key of a group: a courier to everybody who may have it, others to what works for their person. */
   #delivers(at: AuthorityAt, group: string, to: LogMember): boolean {
@@ -5692,7 +5721,7 @@ export class LogApplicationSession {
       const circle = isCircle(group) ? new Set(this.#recipients(group).map(m => m.principalHex)) : null, late = circle === null && !this.#isCourier
       const before = own ? 0 : online.length > 0
         ? this.members().filter(m => m.principalHex !== this.id && (late || m.principalHex < this.id) && m.keyringScope === undefined && online.includes(m.principalHex) &&
-          (circle?.has(m.principalHex) ?? (m.capabilities.includes('admit') || m.capabilities.includes('deliver_keys')))).length
+          (circle?.has(m.principalHex) ?? (m.capabilities.includes('admit') || m.capabilities.includes('courier')))).length
         : this.#pushed ? Math.random() : 0
       this.#keyTurns.set(name, at = Date.now() + Math.min(before, KEY_TURNS_MAX) * KEY_TURN_MS)
     }
@@ -6614,7 +6643,7 @@ export class LogApplicationSession {
       this.#reading?.end()
       this.#reading = null
       await this.#addToRestored()
-      if (this.isAdministrator()) for (const { domain, ids, height } of this.session.entriesToForget()) await this.#forget(domain, ids, height)
+      if (this.can('govern')) for (const { domain, ids, height } of this.session.entriesToForget()) await this.#forget(domain, ids, height)
       await this.session.finishCheckpoints()
       await this.#checkpointIfDue()
       this.#scheduleOutbox()
@@ -7146,7 +7175,7 @@ export class LogApplicationSession {
     for (const [there, at] of this.#beside) {
       // Nothing is looked at twice: neither log has moved since
       const now = [there.session.rightsMark, this.session.authority?.latest().registers]
-      if (this.#closed || there.#closed || !(this.isReader() || this.session.owesSeat) || now.every((v, i) => v === at.heard[i])) continue
+      if (this.#closed || there.#closed || !(this.can('read') || this.session.owesSeat) || now.every((v, i) => v === at.heard[i])) continue
       try {
         if (await this.session.hearFrom(there.session) > 0) { this.#hearSoon(); continue }
       } catch (error) {
@@ -7402,7 +7431,7 @@ export class LogApplicationSession {
    * too, when it writes as a guest.
    */
   #mayUseSignals(author: string): boolean {
-    if (this.isReader(author)) return true
+    if (this.can('read', { who: author })) return true
     // This device before it read the log's authority from anywhere (a cold device the service does
     // not answer): it cannot know its own admission yet, so it announces itself; every receiver (and
     // the relay) judges its frames by its own authority, so a link that brings the authority starts
@@ -7855,9 +7884,9 @@ export class LogApplicationSession {
       shared: async (domain, at) => (await sharedBranches()).openSharedBranch(this.#sharedBranchParent(), domain, at),
       checkExpectations: (domain, expects) => this.#checkExpectations(domain, expects),
       // Nothing on a branch is final
-      view: ({ snapshot, cas, query }, last) => this.#placeView(snapshot, {
+      view: ({ snapshot, cas, query, needOf }, last) => this.#placeView(snapshot, {
         digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:branch:${last}`, stateRoot: snapshot.stateRoot, evidence: readEvidenceDigest([]),
-      }, { cas, query, finalThroughMs: () => null }),
+      }, { cas, query, needOf, finalThroughMs: () => null }),
     })
   }
 

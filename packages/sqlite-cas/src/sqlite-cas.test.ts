@@ -7,6 +7,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { seedStandardModules } from '@chronolog/materializer'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from './driver.js'
+import type { SqliteIntrospectionHooks } from '../../materializer/src/sqlite-driver.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
 
 type Identity = ReturnType<typeof createLogIdentity>
@@ -101,24 +102,24 @@ const RLS_PROGRAM = `
 
       export default {
         reduce(state, tx, ctx) {
-          if (!ctx.can('writer')) return { ok: false, code: 'unauthorized' };
-          const isAdmin = ctx.can('administrator');
+          ctx.need('write');
+          const binds = ctx.can('bind');
           const db = openDb(state?.dbRoot ?? null);
 
           if (tx.payload.action === 'adminMigrate') {
-            if (!isAdmin) return { ok: false, code: 'admin_required' };
+            ctx.need('bind');
             db.exec(tx.payload.sql, tx.payload.params || [], { mode: 'admin' });
             if (tx.payload.rls) applyRls(db, tx.payload.rls);
             return { ok: true, state: { dbRoot: db.commit() } };
           }
 
           if (tx.payload.action === 'userSql') {
-            const owned = isAdmin ? [] : getOwnedTables(db, tx.author);
+            const owned = binds ? [] : getOwnedTables(db, tx.author);
             const res = db.exec(tx.payload.sql, tx.payload.params || [], {
-              mode: isAdmin ? 'admin' : 'user',
+              mode: binds ? 'admin' : 'user',
               ddl: { createTable: true, alterTable: owned, dropTable: owned, indexOn: owned },
             });
-            if (!isAdmin && (res.createdTables.length > 0 || res.droppedTables.length > 0)) {
+            if (!binds && (res.createdTables.length > 0 || res.droppedTables.length > 0)) {
               recordTableOwners(db, res.createdTables, res.droppedTables, tx.author);
               // Default owner-only RLS on newly created user tables
               const defaults = {};
@@ -134,7 +135,7 @@ const RLS_PROGRAM = `
           if (tx.payload.action === 'setPolicy') {
             ensureTableOwners(db);
             const owned = getOwnedTables(db, tx.author);
-            if (!isAdmin && !owned.includes(tx.payload.table)) return { ok: false, code: 'table_owner_required' };
+            if (!binds && !owned.includes(tx.payload.table)) return { ok: false, code: 'table_owner_required' };
             applyRls(db, { [tx.payload.table]: tx.payload.policy });
             return { ok: true, state: { dbRoot: db.commit() } };
           }
@@ -167,6 +168,57 @@ const ATOMIC_PROGRAM = `
         query(state) { return state === null ? [] : openDb(state.dbRoot).query('SELECT v FROM t ORDER BY rowid').rows.map(r => r[0]); },
       };
     `
+
+describe('rights and circles asked from SQL', () => {
+  it('hands the hooks the word or circle, who and the place, with the actor where nobody is named', async () => {
+    const driver = await createSqliteCasDriver()
+    const actor = 'b'.repeat(64), other = 'c'.repeat(64)
+    const asked: unknown[][] = []
+    const db = driver.openDb({
+      dbRoot: null, cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), partition: 'private',
+      actor, opId: 'a'.repeat(64), opTimeMs: 1n, readOnly: true,
+      onMissingCas: hash => { throw new Error(hash) },
+      introspection: {
+        can: (word, who, at) => { asked.push(['can', word, who, at]); return who === actor },
+        inCircle: (circle, who) => { asked.push(['inCircle', circle, who]); return who === other },
+      },
+    })
+    const ask = (call: string): readonly [unknown, unknown[][]] => {
+      const answer = db.query(`SELECT ${call}`).rows[0]![0]
+      return [answer, asked.splice(0)]
+    }
+    expect(ask("chronolog_can('bind')")).toEqual([1, [['can', 'bind', actor, undefined]]])
+    expect(ask(`chronolog_can('bind', '${other}')`)).toEqual([0, [['can', 'bind', other, undefined]]])
+    expect(ask("chronolog_can('bind', NULL, 'crm')")).toEqual([1, [['can', 'bind', actor, 'crm']]])
+    expect(ask(`chronolog_can('bind', '${other}', '/')`)).toEqual([0, [['can', 'bind', other, '/']]])
+    expect(ask("chronolog_can('bind', NULL, NULL)")).toEqual([1, [['can', 'bind', actor, undefined]]])
+    expect(ask("chronolog_in_circle('finance')")).toEqual([0, [['inCircle', 'finance', actor]]])
+    expect(ask("chronolog_in_circle('finance', NULL)")).toEqual([0, [['inCircle', 'finance', actor]]])
+    expect(ask(`chronolog_in_circle('finance', '${other}')`)).toEqual([1, [['inCircle', 'finance', other]]])
+    // What is no text names no word, nobody and no place: no, and nothing is asked about the actor or this topic
+    for (const call of ['chronolog_can(NULL)', "chronolog_can('bind', 7)", "chronolog_can('bind', NULL, 7)", 'chronolog_in_circle(NULL)', "chronolog_in_circle('finance', 7)"]) {
+      expect(ask(call)).toEqual([0, []])
+    }
+    db.close()
+  })
+
+  it('raises what a hook throws after the statement, and answers no without a hook', async () => {
+    const driver = await createSqliteCasDriver()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const open = (introspection: SqliteIntrospectionHooks) => driver.openDb({
+      dbRoot: null, cas, partition: 'private', actor: 'b'.repeat(64), opId: 'a'.repeat(64), opTimeMs: 1n, readOnly: true,
+      onMissingCas: hash => { throw new Error(hash) }, introspection,
+    })
+    const refuse = () => { throw new Error('capability:unknown') }
+    const throwing = open({ can: refuse, inCircle: refuse })
+    expect(() => throwing.query("SELECT chronolog_can('nobody')")).toThrow('capability:unknown')
+    expect(() => throwing.query("SELECT chronolog_in_circle('nobody')")).toThrow('capability:unknown')
+    throwing.close()
+    const silent = open({})
+    expect(silent.query("SELECT chronolog_can('bind'), chronolog_in_circle('finance')").rows).toEqual([[0, 0]])
+    silent.close()
+  })
+})
 
 describe('sqlite-cas.wasm + RLS', () => {
   it('runs deterministic SQL + sqlite-vec + fts5, refolds a late authored write and reaches the same dbRoot cold', async () => {

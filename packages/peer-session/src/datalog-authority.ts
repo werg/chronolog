@@ -535,13 +535,24 @@ export function introducing(genesis: AuthorityGenesis, regs: AuthorityRegisters,
 export type GuestEntry = Pick<LogEntry, 'by' | 'head' | 'notes' | 'family'>
 
 /**
+ * The author of `entry` as what it acts in it where its key has not joined: the account that the sign-in it carries names (null: none), and the state
+ * that its rights are asked of. Undefined for a joined device, which acts as itself, and for an entry that no visitor makes.
+ */
+export function visitorOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: GuestEntry, timeMs: number): { readonly account: string | null; readonly state: AuthorityState } | undefined {
+  // What its family may take over is its members' to write
+  if (entry.family !== null || bytesToHex(entry.head.log) !== genesis.logId || isJoined(regs, entry.by)) return undefined
+  const account = signedInAs(trusting(genesis, regs), entry, timeMs)
+  return { account, state: visitorState(regs, authorityStateOf(genesis, regs), deviceSubjectOf(entry.by), account, timeMs) }
+}
+
+/**
  * How a key that has not joined may write `topic` at authority time `timeMs` (a joined device gets
  * `undefined`: it writes as itself), judged from the grants: by its key, the account its credential
  * signs it in as (`@signed-in`), or `@anyone`. Where its join would wait for approval, it is a
  * guest and no more (`visitorState`).
  * - Where the page is open to it (one of those holds `write` on the page itself: an open page), its
- *   write joins the page: `joins` lists the capabilities its role gives it there, and it writes as
- *   a member under them, with no guest budget.
+ *   write joins the page (`joins`): it writes as a member under what its role gives it there, with no
+ *   guest budget.
  * - Where only `write` on the topic is granted (guest writes), it writes as a guest.
  * Returns `{ account, displayName?, joins? }` (`account: null` without a credential) or `undefined`.
  */
@@ -551,17 +562,12 @@ export function guestStanding(
   entry: GuestEntry,
   topic: string,
   timeMs: number,
-): { readonly account: string | null; readonly displayName?: string; readonly joins?: { readonly caps: readonly string[] } } | undefined {
-  // What its family may take over is its members' to write
-  if (entry.family !== null || bytesToHex(entry.head.log) !== genesis.logId) return undefined
-  const authorHex = entry.by
-  // A joined device writes as itself, never as a guest
-  if (isJoined(regs, authorHex)) return undefined
-  const account = guestCredential(trusting(genesis, regs), authorHex, credentialOf(entry), timeMs)
-  const device = deviceSubjectOf(authorHex)
-  const state = visitorState(regs, authorityStateOf(genesis, regs), device, account, timeMs)
-  if (!can(state, device, 'write', `topic:${topic}`, timeMs)) return undefined
-  if (can(state, device, 'write', PAGE, timeMs)) return { account, joins: { caps: capsOf(state, device, PAGE, timeMs) } }
+): { readonly account: string | null; readonly displayName?: string; readonly joins?: true } | undefined {
+  const visitor = visitorOf(genesis, regs, entry, timeMs)
+  if (visitor === undefined) return undefined
+  const { account, state } = visitor, device = deviceSubjectOf(entry.by)
+  if (!can(state, device, 'write', topicTarget(topic), timeMs)) return undefined
+  if (can(state, device, 'write', PAGE, timeMs)) return { account, joins: true }
   if (account === null) return { account: null }
   // A signed-in guest may write under a name it chose (or stay anonymous: none)
   const name = guestNameOf(entry)
@@ -3337,21 +3343,6 @@ export function epochReaderExpired(genesis: AuthorityGenesis, regs: AuthorityReg
     perGroup.set(group, first)
   }
   return t > first
-}
-
-/**
- * How many expiries of `regs` lie before authority time `at` (a right holds through its own expiry).
- * Between two authority facts, rights change only where this number does.
- */
-export function expiriesBefore(regs: AuthorityRegisters, at: number): number {
-  const expiries = endsOf(regs)
-  let lo = 0
-  for (let hi = expiries.length; lo < hi;) {
-    const mid = (lo + hi) >> 1
-    if (expiries[mid]! < at) lo = mid + 1
-    else hi = mid
-  }
-  return lo
 }
 
 /** Whether some expiry `u` in sorted `expiries` passed between authority times `from` and `to`: `from <= u < to`. */

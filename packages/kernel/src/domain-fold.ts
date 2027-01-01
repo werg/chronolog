@@ -1,10 +1,11 @@
 import { SharedMap, SharedSet } from './shared-map.js'
 import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './own-topics.js'
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
-import type { Ballot, GuestStanding, LawStands, LogRules, Standing } from './log-rules.js'
+import { askReason } from './log-rules.js'
+import type { Ballot, GuestStanding, Lacks, LawStands, LogRules, Standing, WhoMay } from './log-rules.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
-import { topicView, withEntry } from './topic-view.js'
+import { topicView } from './topic-view.js'
 import { bytesToHex, CanonicalError, equalBytes, hexToBytes, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
@@ -38,6 +39,8 @@ export interface CommandOutcomeRecord {
   readonly reason?: string
   /** The topic whose program refused it, where that is another one than `topic`: a program below the one that was called. */
   readonly at?: string
+  /** The right that was missing, where that is why (`AUTHORITY_ASK`). */
+  readonly lacks?: Lacks
   readonly usage: UsageVector
   readonly totalFuel: number
   /** What the command returned as its `result`, while its topic keeps it. */
@@ -213,7 +216,7 @@ const TORN = Symbol('torn')
 function requestMarks({ rules, withdrawn }: FoldRow, writing: LogEntry): readonly string[] {
   const { by, head, request, commands } = writing
   if (request?.ends === undefined || (commands.length === 0 && withdrawn !== true)) return []
-  const { id, ends } = request, person = rules.person(writing) ?? hexToBytes(by)
+  const { id, ends } = request, person = rules.standsAs(writing).account ?? hexToBytes(by)
   return [markName({ place: `${bytesToHex(head.log)}/${head.domain}`, mark: requestMark(person, head, { id, ends }), ends })]
 }
 
@@ -229,6 +232,18 @@ function mayOf({ rules }: FoldRow, { of, proof }: ShownRows): ShownMay | undefin
   if (!own && !hidden) return undefined
   return { early: false, barred: [], ...(own ? { selfSigners: rules.signers?.() ?? null } : {}), ...(hidden && rules.proven !== undefined ? { verifyZk: rules.proven.bind(rules) } : {}) }
 }
+
+/** The log's rights. Of an author whose key hasn't joined, those of the sign-in that its entry carries (`Standing.may`). */
+const rightsFor = (rules: LogRules, author: string, may: Standing['may']): WhoMay => may === undefined ? rules : {
+  can: (who, word, at) => (who === author ? may : rules).can(who, word, at),
+  words: (who, at) => (who === author ? may : rules).words(who, at),
+  holders: (word, at) => [...rules.holders(word, at).filter(who => who !== author), ...(may.can(author, word, at) === true ? [author] : [])].sort(),
+  inCircle: (who, circle) => rules.inCircle(who, circle),
+}
+/** What an outcome says where a right was missing. */
+const refusedFor = (lacks: Lacks): Pick<CommandOutcomeRecord, 'lacks'> & { readonly reason: string } => ({ reason: askReason(lacks), lacks })
+/** The right to write `topic`. */
+const toWrite = (topic: string): Lacks => ({ word: 'write', at: `topic:${topic}` })
 
 /** What `entry` asks for that counts once: another with the same waits for it. */
 const askedOnce = ({ request, shown }: LogEntry): string[] => [
@@ -447,6 +462,11 @@ export interface DomainProgram {
   /** How many of its topic's newest results the fold keeps (`result`; default `RESULTS_KEPT`, 0: none). */
   readonly results?: number
   readonly hash: string
+  /**
+   * The words that a command needs besides `write`, as the program declares them, for each name the command goes by. Asked before the program runs, at no
+   * cost to the entry. A program that doesn't declare them readably refuses (`ProgramRejectedError`).
+   */
+  needsOf?(command: string, input: unknown, label: string): MaybePromise<readonly string[]>
   /** `state`, and what `ctx` reads of other topics, are the fold's own objects and never change: a new state shares with the old one whatever stayed as it was. */
   reduce(
     state: unknown,
@@ -583,15 +603,12 @@ export interface DomainFoldContext {
   readonly meter: SovereignFuelMeter
   /** Every topic this command may read under the flow rule, by name (states are copies). */
   readableTopics(): Readonly<Record<string, unknown>>
-  /** Each principal's capabilities at the command's authority position (absent: no authority). */
-  authorityGrants(): Readonly<Record<string, readonly string[]>> | undefined
-  /** The capabilities the log declares at that position, which programs may ask for (absent: no authority). */
-  declaredCapabilities(): readonly string[] | undefined
+  /** Rights at the entry's place in the log. About the author it goes by the entry's own sign-in where the key hasn't joined. */
+  readonly whoMay: WhoMay
   /** The program hash each topic of this domain runs, for nested reads of other topics. */
   topicPrograms(): ReadonlyMap<string, string>
   /** The domain's topic and author heads before this write (the whole fact: its parts commit together). */
   foldHeads(): DomainFoldHeads
-  can(action: string, resource: string, principalHex?: string): boolean
   /** Whether `program` is shown to keep `law` where this command stands (`LogRules.lawShown`). */
   lawShown?(program: string, law: string): LawStands | null
   /** Present when the author wrote as a guest: a key that has not joined the log. */
@@ -601,6 +618,10 @@ export interface DomainFoldContext {
    * guest's. Absent for a device that joined without one and for anyone's write.
    */
   readonly account?: string
+  /** Its account is an agent's (`Standing.agent`). */
+  readonly agent?: true
+  /** More than a sign-in says whose the key is (`Standing.confirmed`). */
+  readonly confirmed?: true
   /** Where some of what the topic holds changes only with an approval: whether this entry has one that counts (`Standing.approved`). Absent elsewhere. */
   readonly approved?: boolean
   /** Where voices on the log's own proposals stand: which vote the topic is of, and who speaks (`Standing.ballot`). */
@@ -692,11 +713,13 @@ export class FlowRuleViolationError extends Error {
  * (`FoldInterruptedError`) and never becomes an outcome.
  */
 export class ProgramRejectedError extends Error {
-  constructor(readonly code: string, readonly detail?: string) {
+  constructor(readonly code: string, readonly detail?: string, readonly lacks?: Lacks) {
     super(detail === undefined ? code : `${code}: ${detail}`)
     this.name = 'ProgramRejectedError'
   }
 }
+/** Refused because a right is missing. */
+export const lacking = (lacks: Lacks): ProgramRejectedError => new ProgramRejectedError(askReason(lacks), undefined, lacks)
 
 /**
  * What `program` made, as the fold keeps it: cutting a title in the middle of an emoji is ordinary
@@ -2253,8 +2276,8 @@ export class DomainFoldEngine {
 
         /** The records of other logs that this fact changes, and what it shows, before any command runs. */
         const given: Given[] = [], marks = new Set(requestMarks(row, writing))
-        const refuseShown = (index: number, topic: string, reason: string): void => {
-          for (const [i, c] of (writing.commands.length > 0 ? writing.commands.map((c, i) => [i, c.topic] as const) : [[index, topic] as const])) outcomes.push({ factId, index: i, topic: c, status: 'rejected', reason, usage: ZERO_USAGE, totalFuel: 0 })
+        const refuseShown = (index: number, topic: string, reason: string, lacks?: Lacks): void => {
+          for (const [i, c] of (writing.commands.length > 0 ? writing.commands.map((c, i) => [i, c.topic] as const) : [[index, topic] as const])) outcomes.push({ factId, index: i, topic: c, status: 'rejected', reason, ...(lacks === undefined ? {} : { lacks }), usage: ZERO_USAGE, totalFuel: 0 })
           // To check what it shows is the most work of all, so a guest's entry counts for that too
           if (guests === undefined) return
           run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: [], guests }
@@ -2277,8 +2300,9 @@ export class DomainFoldEngine {
             const taken = this.#shown.take(shown, this.#sourceFor(row, shown, held), clockOf(row), mayOf(row, shown))
             const refused = 'refused' in taken ? taken.refused : taken.ended && writing.commands.length > 0 ? 'shown:ended' : null
             // Without a command nothing else asks whether its author may write here
-            const mayNot = writing.commands.length > 0 || topic === null || row.rules.can(authorHex, 'write', topic) ? null : `UNAUTHORIZED_WRITE:${topic}`
-            if (refused !== null || mayNot !== null) { refuseShown(i, topic ?? '', refused ?? mayNot!); return }
+            const mayNot = writing.commands.length > 0 || topic === null || rules.can(authorHex, 'write', `topic:${topic}`) === true ? null : toWrite(topic)
+            if (refused !== null) { refuseShown(i, topic ?? '', refused); return }
+            if (mayNot !== null) { refuseShown(i, topic ?? '', askReason(mayNot), mayNot); return }
             if ('refused' in taken) return
             for (const taking of taken.takes) {
               const name = markName(taking)
@@ -2339,8 +2363,18 @@ export class DomainFoldEngine {
           return null
         }
 
+        /** What of `needs` the author lacks at `topic`, as a refusal, or null. */
+        const unmet = (needs: readonly string[], topic: string, { may }: Standing): ProgramRejectedError | null => {
+          const rights = rightsFor(rules, authorHex, may), at = `topic:${topic}`
+          for (const word of needs) {
+            const held = rights.can(authorHex, word, at)
+            if (held === null) return new ProgramRejectedError(`COMMAND_NEED_UNKNOWN:${word}`, topic)
+            if (!held) return lacking({ word, at })
+          }
+          return null
+        }
         /** What the program of `topic` is told, whoever's turn it is: a command of the entry, or what another topic sent it. */
-        const contextOf = (topic: string, { guest, account, joins, approved, ballot }: Standing, part: Pick<DomainFoldContext, 'opId' | 'from' | 'updates' | 'updateIndex' | 'resultOf' | 'clockMs' | 'meter'>): DomainFoldContext => ({
+        const contextOf = (topic: string, { guest, account, may, agent, confirmed, approved, ballot }: Standing, part: Pick<DomainFoldContext, 'opId' | 'from' | 'updates' | 'updateIndex' | 'resultOf' | 'clockMs' | 'meter'>): DomainFoldContext => ({
           ...part,
           beforeWork,
           authorHex,
@@ -2354,10 +2388,8 @@ export class DomainFoldEngine {
           domain: this.domain,
           label: this.label,
           topic,
-          declaredCapabilities: () => rules.declared?.(),
+          whoMay: rightsFor(rules, authorHex, may),
           lawShown: (program, law) => rules.lawShown?.(program, law) ?? null,
-          // A key whose write joins an open page holds its role's words from this write on
-          authorityGrants: () => (joins === undefined || joins.length === 0 ? rules.words?.() : withEntry(rules.words?.(), authorHex, joins)),
           // Each of these is of the moment it is asked for, whatever commits while the program runs
           foldHeads: () => {
             const cut = copyRows(this.#at)
@@ -2382,9 +2414,10 @@ export class DomainFoldEngine {
               note: t => { note(t, cut) },
             }, residentValue)
           },
-          can: (action, resource, principal) => rules.can(principal ?? authorHex, action, resource),
           ...(guest !== undefined ? { guest } : {}),
           ...(account !== undefined ? { account } : {}),
+          ...(agent === true ? { agent } : {}),
+          ...(confirmed === true ? { confirmed } : {}),
           ...(approved !== undefined ? { approved } : {}),
           ...(ballot !== undefined ? { ballot } : {}),
           readTopic: target => {
@@ -2407,21 +2440,21 @@ export class DomainFoldEngine {
           asking.get(name)!.below.push({ index, topic, command, input: input instanceof Uint8Array ? bytesToHex(input) : input })
         }
         /** Asks those above of one phase, a layer at a time: a layer is finished, and after a no in it the next isn't asked. Returns why not, or null. */
-        const askAbove = async (phase: Phase, more: (topic: string, index?: number) => object): Promise<string | null> => {
+        const askAbove = async (phase: Phase, more: (topic: string, index?: number) => object): Promise<Pick<CommandOutcomeRecord, 'reason' | 'lacks'> | null> => {
           const depth = (topic: string): number => topic.split('/').length, layers = [...new Set([...asking.keys()].map(depth))].sort((a, b) => (phase === 'admit' ? a - b : b - a))
           for (const layer of layers) {
-            let no: string | null = null
+            let no: Pick<CommandOutcomeRecord, 'reason' | 'lacks'> | null = null
             for (const [topic, { program, below }] of [...asking].filter(([topic, { program }]) => depth(topic) === layer && program.phases!.includes(phase)).sort(([a], [b]) => (a < b ? -1 : 1))) {
-              const most = Math.min(rules.fuel(topic), factFuel(rules.fuel(topic), this.#costSchedule) - fuelUsed), why = (reason: string): string => `${phase === 'admit' ? 'NOT_ADMITTED' : 'NOT_SETTLED'}:${topic}: ${reason}`
+              const most = Math.min(rules.fuel(topic), factFuel(rules.fuel(topic), this.#costSchedule) - fuelUsed), why = (reason: string, lacks?: Lacks) => ({ reason: `${phase === 'admit' ? 'NOT_ADMITTED' : 'NOT_SETTLED'}:${topic}: ${reason}`, ...(lacks === undefined ? {} : { lacks }) })
               if (most <= 0) { no ??= why('FACT_FUEL_EXCEEDED'); continue }
-              const meter = new SovereignFuelMeter({ budget: most, schedule: this.#costSchedule }), person = rules.person(writing)
+              const meter = new SovereignFuelMeter({ budget: most, schedule: this.#costSchedule })
               const unshown = this.#unshown(row, topic, program.hash)
               if (unshown !== null) { no ??= why(unshown); continue }
               note(topic)
               try {
                 meter.charge('jsTicks', 5)
                 const asks = below.filter(b => phase === 'admit' || !stagedOutcomes.some(o => o.index === b.index && o.status !== 'accepted'))
-                const ctx = contextOf(topic, rules.admit(writing, topic) ?? (person === null ? {} : { account: person }), {
+                const ctx = contextOf(topic, rules.admit(writing, topic) ?? rules.standsAs(writing), {
                   opId: commandIdOf(entry, writing.commands.length + PHASES.indexOf(phase), layer, [...asking.keys()].indexOf(topic)), updates: writing.commands, updateIndex: 0, resultOf: () => undefined, clockMs: clockFor(program.hash), meter,
                 })
                 const { res, commit } = await reduceStaged(program, topic, getStagedState(topic), phase, { command: phase, arguments: { below: asks.map(b => ({ ...b, ...more(b.topic, b.index) })), ...more(topic) } }, ctx, true)
@@ -2432,7 +2465,7 @@ export class DomainFoldEngine {
                 if (given !== undefined) for (const b of below) above.set(b.topic, [...above.get(b.topic) ?? [], ...above.get(b.topic)?.some(a => a.topic === topic) === true ? [] : [{ topic, given }]])
               } catch (error) {
                 if (!isDeterministicOutcome(error)) throw error
-                no ??= why(error instanceof Error ? error.message : String(error))
+                no ??= why(error instanceof Error ? error.message : String(error), error instanceof ProgramRejectedError ? error.lacks : undefined)
               }
               fuelUsed += meter.totalFuel
             }
@@ -2445,7 +2478,7 @@ export class DomainFoldEngine {
         const admitted = { states: new Map([...stagedState].filter(([topic]) => asking.has(topic))), deadlines: new Map([...stagedDeadlines].filter(([topic]) => asking.has(topic))) }
         if (noAdmission !== null) {
           factFailed = true
-          for (const [index, { topic }] of writing.commands.entries()) stagedOutcomes.push({ factId, index, topic, status: 'rejected', reason: noAdmission, usage: ZERO_USAGE, totalFuel: 0 })
+          for (const [index, { topic }] of writing.commands.entries()) stagedOutcomes.push({ factId, index, topic, status: 'rejected', ...noAdmission, usage: ZERO_USAGE, totalFuel: 0 })
         }
 
         /** What it made of its topics. Of a refused one that is all that stays of the entry. */
@@ -2479,7 +2512,7 @@ export class DomainFoldEngine {
               index,
               topic,
               status: 'rejected',
-              reason: `UNAUTHORIZED_WRITE:${topic}`,
+              ...refusedFor(toWrite(topic)),
               usage: ZERO_USAGE,
               totalFuel: 0,
             })
@@ -2532,6 +2565,11 @@ export class DomainFoldEngine {
             if (unshown !== null) throw new ProgramRejectedError(unshown)
             if (prog.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${topic}`)
             if (prog.phases?.includes(command as Phase) === true) throw new ProgramRejectedError(`PHASE_ONLY_BY_FOLD:${topic}`)
+            // What the program declares is asked before it runs, and costs the entry nothing: whether this device has looked already must not show
+            if (command !== ACK_OUTBOX) {
+              const unmetHere = unmet(await prog.needsOf?.(command, input, this.label) ?? [], topic, standing)
+              if (unmetHere !== null) throw unmetHere
+            }
             if (command === ACK_OUTBOX || command === APPLY_OUTBOX) {
               const items = (input as { readonly items?: unknown } | null)?.items
               const shownFrom = given.map(({ of, rows }) => ({ from: outboxOrigin(of, name => { note(SOURCE_TOPICS + name); return getStagedState(SOURCE_TOPICS + name) }), rows }))
@@ -2576,7 +2614,7 @@ export class DomainFoldEngine {
               const closedTarget = this.#elsewhere(row, target) ?? openTopic(target, APPLY)
               if (closedTarget !== null) throw new ProgramRejectedError(closedTarget)
               const targetStanding = rules.admit(writing, target)
-              if (targetStanding === null) throw new ProgramRejectedError(`UNAUTHORIZED_WRITE:${target}`)
+              if (targetStanding === null) throw lacking(toWrite(target))
               const targetSince = stagedBindings.has(target) ? undefined : this.#boundSince.get(target)
               const targetHash = getStagedBinding(target)
               // The log binds it later or not at all: a part may name any topic, so that is a refusal
@@ -2592,6 +2630,11 @@ export class DomainFoldEngine {
               const ownSender = getOwn(topic), ofFamily = ownSender === undefined || rules.introduces?.(authorHex, standing.account ?? null, topic).owner === ownSender.owner
               if (taken?.includes(topic) !== true && (!ofFamily || sender === undefined || taken?.includes(sender) !== true)) throw new ProgramRejectedError(`APPLY_NOT_TAKEN:${target}`, `from ${topic}`)
               if (commands.some(c => targetProg.phases?.includes(c.command as Phase) === true)) throw new ProgramRejectedError(`PHASE_ONLY_BY_FOLD:${target}`)
+              // Taking them in is a command of its own, and each of them is one
+              for (const c of [{ command: APPLY, arguments: null }, ...commands]) {
+                const unmetThere = unmet(await targetProg.needsOf?.(c.command, c.arguments, this.label) ?? [], target, targetStanding)
+                if (unmetThere !== null) throw unmetThere
+              }
               // Whoever stands above it was asked about this entry before anything ran, or it doesn't get there
               for (const { topic: name } of await this.#having(target, getOwn, note)) if (!asking.has(name)) throw new ProgramRejectedError(`APPLY_NOT_ADMITTED:${target}`, `${name} was not asked`)
               sent.push({ from: topic, topic: target, commands })
@@ -2604,8 +2647,8 @@ export class DomainFoldEngine {
               })
               meter.charge('jsTicks', 5)
               const { res: applied, commit: commitApplied } = await reduceStaged(targetProg, target, before, APPLY, applyInput, applyCtx).catch((error: unknown) => {
-                // The part's outcome is all its author sees of it: it says which topic refused
-                throw error instanceof ProgramRejectedError ? new ProgramRejectedError(error.message, `topic ${target}`) : error
+                // The part's outcome is all its author sees of it: it says which topic refused. A missing right says so itself (`Lacks.by`), and its reason ends with the place
+                throw error instanceof ProgramRejectedError && error.lacks === undefined ? new ProgramRejectedError(error.message, `topic ${target}`) : error
               })
               // An apply is final: it sends nothing further, neither in this domain nor out of it
               if ((applied.applies?.length ?? 0) > 0 || (applied.outbox?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
@@ -2643,6 +2686,7 @@ export class DomainFoldEngine {
                 topic: topic,
                 status: 'rejected',
                 reason: err instanceof Error ? err.message : String(err),
+                ...(err instanceof ProgramRejectedError && err.lacks !== undefined ? { lacks: err.lacks } : {}),
                 usage: meter.snapshotUsage(),
                 totalFuel: meter.totalFuel,
               }
@@ -2691,7 +2735,7 @@ export class DomainFoldEngine {
             // An accepted batch command's mutations must not commit when `settle` refuses the fact;
             // only a fee charged by a batch command that refused itself stays.
             if (batchLeft !== undefined && !batchLeft.refused) batchLeft = undefined
-            for (const [i, o] of stagedOutcomes.entries()) stagedOutcomes[i] = { factId, index: o.index, topic: o.topic, status: 'rejected', reason: refused, usage: o.usage, totalFuel: o.totalFuel }
+            for (const [i, o] of stagedOutcomes.entries()) stagedOutcomes[i] = { factId, index: o.index, topic: o.topic, status: 'rejected', ...refused, usage: o.usage, totalFuel: o.totalFuel }
           }
         }
 

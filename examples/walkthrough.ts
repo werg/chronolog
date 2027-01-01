@@ -168,7 +168,10 @@ const engine = new DomainFoldEngine({
 engine.registerProgram(counter)
 engine.bindInitial('counter', counter.hash, { count: 4 })
 
-const everybody: LogRules = { admit: () => ({}), person: () => null, can: () => true, fuel: () => 1_000 }
+const everybody: LogRules = {
+  admit: () => ({}), standsAs: () => ({}), fuel: () => 1_000,
+  can: () => true, words: () => ['write'], holders: () => [], inCircle: () => false,
+}
 
 // A command that runs out of fuel leaves the state as it was, and is still charged
 const [signed] = signDrafts(alice, [{

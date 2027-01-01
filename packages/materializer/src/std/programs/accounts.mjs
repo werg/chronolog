@@ -1,8 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
-function hasCap(ctx, cap, author) {
-  return ctx.can(cap, author);
-}
 
 /** Ids are data: none is found that was not put there, `constructor` neither. */
 const byId = entries => Object.assign(Object.create(null), entries);
@@ -49,18 +46,17 @@ export const doubleEntryAccountsComponent = {
     const cur = normalizeState(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
-    const isAdmin = hasCap(ctx, 'administrator', tx.author);
-    const isWriter = tx.guest !== undefined || isAdmin || hasCap(ctx, 'writer', tx.author);
+    // Whoever may bind here may do anything to any account
+    const binds = ctx.can('bind');
     const nowMs = Number(tx.authorTimestampMs || 0);
     const action = typeof input.action === 'string' ? input.action : 'post';
 
     if (action === 'createAccount') {
-      if (!isWriter) return { ok: false, code: 'writer_required' };
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : null;
       if (!id) return { ok: false, code: 'accounts:invalid_account_id' };
       if (Object.hasOwn(cur.accounts, id)) return { ok: false, code: 'accounts:account_exists' };
       const allowNegative = input.allowNegative === true;
-      if (allowNegative && !isAdmin) return { ok: false, code: 'admin_required' };
+      if (allowNegative) ctx.need('bind');
       cur.accounts[id] = {
         id,
         currency: typeof input.currency === 'string' && input.currency.length > 0 ? input.currency : 'USD',
@@ -72,7 +68,6 @@ export const doubleEntryAccountsComponent = {
     }
 
     if (action === 'post') {
-      if (!isWriter) return { ok: false, code: 'writer_required' };
       if (!Array.isArray(input.postings) || input.postings.length < 2) return { ok: false, code: 'accounts:postings_required' };
       let sum = 0;
       const currencies = new Set();
@@ -91,7 +86,7 @@ export const doubleEntryAccountsComponent = {
       if (sum !== 0) return { ok: false, code: 'accounts:unbalanced' };
       for (const [acctId, delta] of Object.entries(deltas)) {
         const acct = getOwn(cur.accounts, acctId);
-        if (delta < 0 && !isAdmin && acct.owner !== tx.author) {
+        if (delta < 0 && !binds && acct.owner !== tx.author) {
           return { ok: false, code: 'accounts:owner_required', detail: acctId };
         }
         const nextBalance = acct.balance + delta;
@@ -115,7 +110,6 @@ export const doubleEntryAccountsComponent = {
     }
 
     if (action === 'hold') {
-      if (!isWriter) return { ok: false, code: 'writer_required' };
       const holdId = typeof input.holdId === 'string' && input.holdId.length > 0 ? input.holdId : tx.opId;
       if (Object.hasOwn(cur.holds, holdId)) return { ok: false, code: 'accounts:hold_exists' };
       const amount = Number(input.amount);
@@ -123,7 +117,7 @@ export const doubleEntryAccountsComponent = {
       const fromAcct = getOwn(cur.accounts, input.from);
       const toAcct = getOwn(cur.accounts, input.to);
       if (!fromAcct || !toAcct) return { ok: false, code: 'accounts:account_not_found' };
-      if (!isAdmin && fromAcct.owner !== tx.author) return { ok: false, code: 'accounts:owner_required', detail: fromAcct.id };
+      if (!binds && fromAcct.owner !== tx.author) return { ok: false, code: 'accounts:owner_required', detail: fromAcct.id };
       if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'accounts:currency_mismatch' };
       if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, ctx) < amount) {
         return { ok: false, code: 'accounts:insufficient_funds', detail: fromAcct.id };
@@ -145,10 +139,9 @@ export const doubleEntryAccountsComponent = {
     }
 
     if (action === 'captureHold') {
-      if (!isWriter) return { ok: false, code: 'writer_required' };
       const h = getOwn(cur.holds, input.holdId);
       if (!h || h.status !== 'active') return { ok: false, code: 'accounts:hold_not_active' };
-      if (!isAdmin && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
+      if (!binds && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
       if (h.expiresAtMs !== null && !ctx.before(h.expiresAtMs)) return { ok: false, code: 'accounts:hold_expired' };
       const captureAmt = input.amount === undefined ? h.amount : Number(input.amount);
       if (!Number.isSafeInteger(captureAmt) || captureAmt <= 0 || captureAmt > h.amount) {
@@ -171,16 +164,14 @@ export const doubleEntryAccountsComponent = {
     }
 
     if (action === 'releaseHold') {
-      if (!isWriter) return { ok: false, code: 'writer_required' };
       const h = getOwn(cur.holds, input.holdId);
       if (!h || h.status !== 'active') return { ok: false, code: 'accounts:hold_not_active' };
-      if (!isAdmin && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
+      if (!binds && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
       cur.holds[h.holdId] = { ...h, status: 'released' };
       return { ok: true, state: cur, events: [{ topic: 'accounts.hold_released', payload: { holdId: h.holdId } }] };
     }
 
     if (action === 'grantAllowance') {
-      if (!isAdmin) return { ok: false, code: 'admin_required' };
       const allowanceId = typeof input.allowanceId === 'string' && input.allowanceId.length > 0 ? input.allowanceId : tx.opId;
       if (Object.hasOwn(cur.allowances, allowanceId)) return { ok: false, code: 'accounts:allowance_exists' };
       const amount = Number(input.amount);
@@ -211,7 +202,7 @@ export const doubleEntryAccountsComponent = {
     if (action === 'spendFromAllowance') {
       const al = getOwn(cur.allowances, input.allowanceId);
       if (!al || al.status !== 'active') return { ok: false, code: 'accounts:allowance_not_active' };
-      if (al.grantee !== tx.author && !isAdmin) return { ok: false, code: 'accounts:grantee_required' };
+      if (al.grantee !== tx.author && !binds) return { ok: false, code: 'accounts:grantee_required' };
       if (al.expiresAtMs !== null && !ctx.before(al.expiresAtMs)) return { ok: false, code: 'accounts:allowance_expired' };
       const amount = Number(input.amount);
       if (!Number.isSafeInteger(amount) || amount <= 0 || amount > al.remaining) {
@@ -239,7 +230,6 @@ export const doubleEntryAccountsComponent = {
     }
 
     if (action === 'reclaimAllowance') {
-      if (!isAdmin) return { ok: false, code: 'admin_required' };
       const al = getOwn(cur.allowances, input.allowanceId);
       if (!al || al.status !== 'active') return { ok: false, code: 'accounts:allowance_not_active' };
       cur.allowances[al.allowanceId] = { ...al, status: 'reclaimed', remaining: 0 };
@@ -283,9 +273,9 @@ export const doubleEntryAccountsComponent = {
         { name: 'hold', description: 'Reserve funds in an expiring hold/escrow.', input: { type: 'object', properties: { holdId: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, amount: { type: 'integer' }, expiresAtMs: optInt }, required: ['from', 'to', 'amount'] } },
         { name: 'captureHold', description: 'Settle an active hold.', input: { type: 'object', properties: { holdId: { type: 'string' }, amount: { type: 'integer' } }, required: ['holdId'] } },
         { name: 'releaseHold', description: 'Release an active hold.', input: { type: 'object', properties: { holdId: { type: 'string' } }, required: ['holdId'] } },
-        { name: 'grantAllowance', description: 'Reserve an offline Escrow CRDT spending allowance for a peer or agent.', input: { type: 'object', properties: { allowanceId: { type: 'string' }, fromAccount: { type: 'string' }, grantee: { type: 'string' }, amount: { type: 'integer' }, expiresAtMs: optInt }, required: ['fromAccount', 'grantee', 'amount'] } },
+        { name: 'grantAllowance', needs: 'bind', description: 'Reserve an offline Escrow CRDT spending allowance for a peer or agent.', input: { type: 'object', properties: { allowanceId: { type: 'string' }, fromAccount: { type: 'string' }, grantee: { type: 'string' }, amount: { type: 'integer' }, expiresAtMs: optInt }, required: ['fromAccount', 'grantee', 'amount'] } },
         { name: 'spendFromAllowance', description: 'Spend offline from a granted allowance without global consensus.', input: { type: 'object', properties: { allowanceId: { type: 'string' }, toAccount: { type: 'string' }, amount: { type: 'integer' }, memo: { type: 'string' } }, required: ['allowanceId', 'toAccount', 'amount'] } },
-        { name: 'reclaimAllowance', description: 'Reclaim unused funds from an allowance.', input: { type: 'object', properties: { allowanceId: { type: 'string' } }, required: ['allowanceId'] } },
+        { name: 'reclaimAllowance', needs: 'bind', description: 'Reclaim unused funds from an allowance.', input: { type: 'object', properties: { allowanceId: { type: 'string' } }, required: ['allowanceId'] } },
       ],
       queries: [
         { name: 'account', description: 'Read one account and its available balance.', input: { type: 'object', properties: { id: { type: 'string' }, atMs: { type: 'integer' } }, required: ['id'] } },

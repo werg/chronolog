@@ -123,9 +123,9 @@ describe('the application session over a log service', () => {
     const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await a.sync()
     await b.sync()
-    expect(a.isAdministrator()).toBe(true)
-    expect(b.isWriter()).toBe(true)
-    expect(b.isAdministrator()).toBe(false)
+    expect(a.can('govern')).toBe(true)
+    expect(b.can('write')).toBe(true)
+    expect(b.can('govern')).toBe(false)
 
     const changed: string[][] = []
     b.onChange(change => { changed.push([...change.changedTopics]) })
@@ -162,8 +162,8 @@ describe('the application session over a log service', () => {
     expect((await dup.materialized()).outcome).toBe('rejected')
     expect((await dup.finalized()).outcome).toBe('rejected')
 
-    // SQL reads the log's authority: chronolog_can() as ctx.can (an admin's row, not a writer's)
-    const guarded = (id: string) => ({ command: 'exec', arguments: { statements: [{ sql: "INSERT INTO tasks(id) SELECT ? WHERE chronolog_can('administrator')", params: [id] }] } })
+    // SQL reads the log's authority: chronolog_can() as ctx.can (the row of whoever may bind, not a writer's)
+    const guarded = (id: string) => ({ command: 'exec', arguments: { statements: [{ sql: "INSERT INTO tasks(id) SELECT ? WHERE chronolog_can('bind')", params: [id] }] } })
     expect((await (await a.write('tasks', 'exec', guarded('admin-row'))).finalized()).outcome).toBe('accepted')
     expect((await (await b.write('tasks', 'exec', guarded('writer-row'))).finalized()).outcome).toBe('accepted')
     await b.sync()
@@ -335,7 +335,7 @@ describe('the application session over a log service', () => {
     await app.close()
   }, 60_000)
 
-  it('tells programs which writers are agents (ctx.can(\'agent\')): an agent account\'s devices, not people', async () => {
+  it('tells programs which writers are agents (tx.agent): an agent account\'s devices, not people', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const agent = createLogIdentity()
@@ -347,7 +347,7 @@ describe('the application session over a log service', () => {
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
       modules: { cas, sandbox: (await import('@chronolog/materializer')).createInProcessSandbox() } })
     await setup.bootFromHost()
-    const program = 'export default { reduce(state, tx, ctx) { if (tx.payload === "decide" && ctx.can("agent", tx.author)) return { ok: false, code: "agent_cannot_decide" }; return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const program = 'export default { reduce(state, tx, ctx) { if (tx.payload === "decide" && tx.agent === true) return { ok: false, code: "agent_cannot_decide" }; return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
     expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
     const person = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -1568,7 +1568,7 @@ describe('keyrings', () => {
     expect(res.ok).toBe(true)
     await n.sync()
     expect(n.isMember()).toBe(true)
-    expect(n.isWriter()).toBe(true)
+    expect(n.can('write')).toBe(true)
     expect(await n.unlockWith(recovery())).toBeGreaterThanOrEqual(1)
     expect(n.topic('notes')).toEqual([{ text: 'before' }])
     await (await n.write('notes', 'add', { text: 'from the new laptop' })).finalized()
@@ -1683,7 +1683,7 @@ describe('enrolling a keyring again', () => {
     await through.close()
     await a.sync()
     // Known to this device, and it goes all the same
-    expect(a.isWriter(theirs.id)).toBe(true)
+    expect(a.can('write', { who: theirs.id })).toBe(true)
     const entries = () => a.session.authority!.entries().size, before = entries(), first = newestNo(a.session, group)
     expect(await a.enrollKeyring(right, { scope: 'home', role: 'owner', insteadOf: wrong.id })).toMatchObject({ created: true, sent: true })
     expect(entries() - before).toBe(1)
@@ -2022,7 +2022,7 @@ describe('joining a log', () => {
     // The invited account gets the invite's role, not the log's default
     const b = await open(ada)
     await b.join({ inviteToken: invite.token, ...attested(ada, 'mail:ada@example.org') })
-    expect(b.isWriter()).toBe(true)
+    expect(b.can('write')).toBe(true)
     await a.sync()
     expect(a.invites()).toMatchObject([{ inviteId: invite.inviteId, uses: 1 }])
     expect(a.members().find(m => m.principalHex === ada.id)).toMatchObject({ accountId: 'mail:ada@example.org', role: 'writer' })
@@ -2044,21 +2044,21 @@ describe('joining a log', () => {
     const [x, y] = [createLogIdentity(), createLogIdentity()]
     const bx = await open(x)
     await bx.join({ inviteToken: invite.token })
-    expect(bx.isReader()).toBe(false)
+    expect(bx.can('read')).toBe(false)
     await a.sync()
     // The inviter sees who holds its invite, with the invite's role, and lets them in
     expect(a.joinRequests()).toMatchObject([{ principalHex: x.id, inviteId: invite.inviteId, role: 'reader' }])
     await a.approveJoin(x.publicKeyHex)
     await bx.sync()
-    expect(bx.isReader()).toBe(true)
-    expect(bx.isWriter()).toBe(false)
+    expect(bx.can('read')).toBe(true)
+    expect(bx.can('write')).toBe(false)
     // Asking again spends nothing; once approval is off, a waiting holder's retry lets it in
     const by = await open(y)
     await by.join({ inviteToken: invite.token })
     await by.join({ inviteToken: invite.token })
     await a.setAdmissionMode('attested')
     await by.join({ inviteToken: invite.token })
-    expect(by.isReader()).toBe(true)
+    expect(by.can('read')).toBe(true)
     await a.sync()
     expect(a.invites()).toMatchObject([{ inviteId: invite.inviteId, uses: 2 }])
     for (const s of [a, bx, by]) await s.close()
@@ -2080,8 +2080,8 @@ describe('joining a log', () => {
     const [x, y, z] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const bx = await open(x)
     await bx.join({ inviteToken: invite.token })
-    expect(bx.isReader()).toBe(true)
-    expect(bx.isWriter()).toBe(false)
+    expect(bx.can('read')).toBe(true)
+    expect(bx.can('write')).toBe(false)
     // Joining again with it (a retry whose first answer was lost) is fine, and spends nothing
     await bx.join({ inviteToken: invite.token })
     await a.sync()
@@ -2104,7 +2104,7 @@ describe('joining a log', () => {
     // The host's sign-in attestation admits with what the page grants signed-in accounts (writer)
     const bz = await open(z)
     await bz.join({ accountId: 'acct:z', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: z.publicKeyHex, accountId: 'acct:z', issuedAtMs: Date.now() }) })
-    expect(bz.isWriter()).toBe(true)
+    expect(bz.can('write')).toBe(true)
     await a.sync()
     expect(a.members().find(m => m.principalHex === z.id)).toMatchObject({ accountId: 'acct:z', role: 'writer' })
     for (const s of [a, bx, by, bz]) await s.close()
@@ -2169,7 +2169,7 @@ describe('approval mode and the owner account', () => {
     await a.declineJoin(h.publicKeyHex)
     expect(a.joinRequests()).toEqual([])
     await bg.sync()
-    expect(bg.isWriter()).toBe(true)
+    expect(bg.can('write')).toBe(true)
     expect(a.members().find(m => m.principalHex === g.id)).toMatchObject({ accountId: 'acct:guest', role: 'writer' })
     await bh.sync()
     expect(bh.isMember()).toBe(false)
@@ -2179,12 +2179,12 @@ describe('approval mode and the owner account', () => {
     const laptop = createLogIdentity()
     const bl = await open(laptop)
     await bl.join(attested(laptop, 'acct:owner'))
-    expect([bl.isWriter(), bl.isAdministrator()]).toEqual([true, false])
+    expect([bl.can('write'), bl.can('govern')]).toEqual([true, false])
     await expect.poll(() => bl.status.confirm).toEqual({ by: ['device', 'days'] })
     await a.sync()
     await a.confirmDevice(laptop.id)
     await bl.sync()
-    expect([bl.isAdministrator(), bl.status.confirm]).toEqual([true, null])
+    expect([bl.can('govern'), bl.status.confirm]).toEqual([true, null])
     expect(a.joinRequests()).toEqual([])
     await bl.close()
 
@@ -2221,18 +2221,18 @@ describe('approval mode and the owner account', () => {
     await a.revokeGrant({ subject: 'acct:acct:owner', role: 'owner' })
     const bp = await open(phone)
     await bp.join(attested(phone, 'acct:owner'))
-    expect(bp.isWriter()).toBe(true)
-    expect(bp.isAdministrator()).toBe(false)
+    expect(bp.can('write')).toBe(true)
+    expect(bp.can('govern')).toBe(false)
     expect(bp.members().find(m => m.principalHex === phone.id)?.role).toBe('writer')
-    expect(a.isAdministrator()).toBe(false)
+    expect(a.can('govern')).toBe(false)
     // Granting the account owner again applies to all its devices
     await bs.sync()
     await bs.grant({ subject: 'acct:acct:owner', role: 'owner' })
     await a.sync()
-    expect(a.isAdministrator()).toBe(true)
+    expect(a.can('govern')).toBe(true)
     await a.confirmDevice(phone.id)
     await bp.sync()
-    expect(bp.isAdministrator()).toBe(true)
+    expect(bp.can('govern')).toBe(true)
     // A writer can change neither
     await expect(bg.setAdmissionMode('approval')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
     await expect(bg.grant({ subject: 'acct:acct:owner', role: 'admin' })).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
@@ -2359,7 +2359,7 @@ describe('a session served over a message port', () => {
     })
     const remote = await connectLogApplication(port2)
     expect(remote.topic('notes')).toEqual([])
-    expect(remote.isAdministrator()).toBe(true)
+    expect(remote.can('govern')).toBe(true)
     const changed = new Promise<readonly string[]>(resolve => { const off = remote.onChange(c => { off(); resolve(c.changedTopics) }) })
     const op = await remote.write('notes', 'add', { text: 'over the port' }, { operationId: 'port-1' })
     expect(await op.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
@@ -2984,7 +2984,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     await ag.submit({ updates: [{ topic: 'notes', command: 'add', input: { text: 'from the agent' } }] })
     await expect(ag.write('diary', 'add', { text: 'no' })).rejects.toMatchObject({ code: 'GROUP_NOT_HELD' })
     // The agent handed the page to the owner account at genesis: an admin, it does not govern
-    expect(ag.isAdministrator()).toBe(false)
+    expect(ag.can('govern')).toBe(false)
     expect(ag.can('admit')).toBe(true)
     // The owner account's device signs in
     const ownerDevice = createLogIdentity()

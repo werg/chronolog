@@ -3,6 +3,7 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, contentResourceHashes, decodeCasNode, MemoryBytesStore } from '@chronolog/records'
 import type { ReducerOutcome } from '../../materializer/src/reducer-types.js'
+import { mayAll } from '../../materializer/src/who-may.fixture.js'
 import { createSqliteCasDriver } from '../../sqlite-cas/src/driver.js'
 
 const ADMIN = 'aa'.repeat(32), BOB = 'bb'.repeat(32), EVE = 'ee'.repeat(32)
@@ -18,7 +19,7 @@ async function topic(moduleSpecifier: string, exportName: string) {
   const invoke = async (method: 'reduce' | 'query', payload: JsonValue, author: string) => {
     const result = await sandbox.invoke({
       imports, builtins: { ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:sqlite': sqliteDriver.builtinId },
-      moduleSpecifier, exportName, method, logId: 'ab'.repeat(32), state, payload, topics: {}, authorityGrants: { [ADMIN]: ['administrator', 'writer', 'publisher'], [BOB]: ['writer'], [EVE]: ['writer'] },
+      moduleSpecifier, exportName, method, logId: 'ab'.repeat(32), state, payload, topics: {}, topic: 't', whoMay: mayAll({ [ADMIN]: ['bind', 'write'], [BOB]: ['write'], [EVE]: ['write'] }),
       ...(method === 'query' ? {} : { tx: { opId: (++seq).toString(16).padStart(64, '0'), author, authorTimestampMs: 10 * seq, operationId: `op-${seq}` } }),
       contentReads: { declared: contentResourceHashes([payload]) }, cas, casPartition: 'public', readOnly: method === 'query', maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 5_000_000,
     })

@@ -221,7 +221,7 @@ describe('fork families: following and merging with the original facts', () => {
     await give(child.session, '/', [byReader, ofOutsider])
     const outcome = (fact: typeof byReader) => child.session.provisionalCommands('/').find(c => c.factId === fact.said.id)?.parts[0]
     expect(outcome(byReader)).toMatchObject({ outcome: 'rejected', reason: 'UNAUTHORIZED_IMPORT:board' })
-    expect(outcome(ofOutsider)).toMatchObject({ outcome: 'rejected', reason: expect.stringMatching(/^UNAUTHORIZED_WRITE/u) })
+    expect(outcome(ofOutsider)).toMatchObject({ outcome: 'rejected', reason: 'AUTHORITY_ASK:write@topic:board', lacks: { word: 'write', at: 'topic:board' } })
     expect(await board(child.session)).toEqual([])
     // A command written in the copy is its own: never imported there, at the service or from a peer
     await post(child.session, 'on the copy', root)

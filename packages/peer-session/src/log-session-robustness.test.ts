@@ -358,7 +358,7 @@ describe('log session robustness', () => {
     await ownerSession.syncWithHost()
     expect(texts(ownerSession)).toEqual([])
     const outcomes = ownerSession.getEngine().listOutcomes()
-    expect(outcomes.map(o => o.reason)).toEqual(['UNAUTHORIZED_WRITE:notes'])
+    expect(outcomes.map(o => o.reason)).toEqual(['AUTHORITY_ASK:write@topic:notes'])
   })
 
   // A guard, not a deterministic reproduction: whether the two rebuilds interleave depends on timing

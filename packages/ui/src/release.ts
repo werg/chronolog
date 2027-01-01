@@ -7,7 +7,7 @@
  * Or they offer it beside the log's own (`offer`), for whoever would rather use that one. Nobody has looked at it then, and it costs nobody anything: the device of whoever picks it checks
  * it against the log's spec before it runs (`chosen` in `local-verify.ts`).
  */
-import { lawId, putLawChecker, type Law, type LogApplicationSession } from '@chronolog/peer-session/log-service'
+import { askReason, lawId, putLawChecker, type Lacks, type Law, type LogApplicationSession } from '@chronolog/peer-session/log-service'
 import { casRef, type ContentAddressedStore, parseCasRef, putBlobDag, putTreeDag, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/peer-session/kernel'
 import { makeApp, type AppModule } from './app.js'
 import { isBound } from './bind.js'
@@ -74,13 +74,13 @@ export default {
     const { release, holds, handIn, spec, over, offer, title, takeBack } = tx.payload && typeof tx.payload === 'object' ? tx.payload : {};
     if (handIn !== undefined) {
       if (!isRef(handIn) || !isRef(spec)) return { ok: false, code: 'app:not_a_release' };
-      if (!ctx.can('writer')) return { ok: false, code: 'app:not_yours_to_hand_in' };
+      if (tx.guest !== undefined) return { ok: false, code: 'app:not_yours_to_hand_in' };
       if (state === null) return { ok: false, code: 'app:nothing_released' };
       return { ok: true, state: { ...state, waits: { release: handIn, spec, by: tx.account ?? tx.author, at: tx.authorTimestampMs } } };
     }
     if (offer !== undefined) {
       if (!isRef(offer) || typeof title !== 'string' || !TITLE.test(title)) return { ok: false, code: 'app:not_an_offer' };
-      if (!ctx.can('writer')) return { ok: false, code: 'app:not_yours_to_hand_in' };
+      if (tx.guest !== undefined) return { ok: false, code: 'app:not_yours_to_hand_in' };
       if (state === null) return { ok: false, code: 'app:nothing_released' };
       const others = state.others ?? {}, by = tx.account ?? tx.author, all = Object.entries(others);
       if (Object.hasOwn(others, offer) && others[offer].by !== by) return { ok: false, code: 'app:offered_already' };
@@ -90,17 +90,17 @@ export default {
     if (takeBack !== undefined) {
       const { [takeBack]: it, ...others } = state?.others ?? {};
       if (!isRef(takeBack) || it === undefined) return { ok: false, code: 'app:not_offered' };
-      if (it.by !== (tx.account ?? tx.author) && !ctx.can('publisher')) return { ok: false, code: 'app:not_yours_to_take_back' };
+      if (it.by !== (tx.account ?? tx.author) && !ctx.can('bind')) return { ok: false, code: 'app:not_yours_to_take_back' };
       return { ok: true, state: { ...state, others } };
     }
     if (over !== undefined) {
-      if (!ctx.can('publisher')) return { ok: false, code: 'app:not_yours_to_release' };
+      ctx.need('bind');
       if (!state || !state.waits || state.waits.release !== over) return { ok: false, code: 'app:does_not_wait' };
       const { waits, ...rest } = state;
       return { ok: true, state: rest };
     }
     if (!isRef(release)) return { ok: false, code: 'app:not_a_release' };
-    if (!ctx.can('publisher')) return { ok: false, code: 'app:not_yours_to_release' };
+    ctx.need('bind');
     // Unified letting-in (Spec 28 §4.2 part 1): accepted ONLY if shown (by verified proof or L+1 claims) under the log's app law.
     const releaseHash = release.slice('cas:sha256-'.length);
     const shown = ctx.lawShown(releaseHash, ctx.config.law);
@@ -162,17 +162,20 @@ export async function bindReleases(app: LogApplicationSession, topic: string, ch
   else await app.bindTopic(bound)
 }
 
+/** What the log said no with. `lacks`: the right that was missing, where that is why. */
+const refusedFor = (code: string, lacks?: Lacks): Error => Object.assign(new Error(`The log refused this release: ${code}`), { code, ...(lacks === undefined ? {} : { lacks }) })
+
 /** Writes to the topic, and says why if the log refuses it. */
 async function say(app: LogApplicationSession, topic: string, id: string, command: string, input: { readonly [name: string]: string | boolean }, content: readonly string[]): Promise<Released> {
   const done = await (await app.submit({ updates: [{ topic, command, input }], operationId: id, content: [...content] })).materialized()
   if (done.outcome === 'rejected') {
     await app.acknowledgeRefusal(id)
-    throw Object.assign(new Error(`The log refused this release: ${done.rejectionCode ?? ''}`), { code: done.rejectionCode })
+    throw refusedFor(done.rejectionCode ?? '', done.lacks)
   }
   return (await queryReleased(app, topic))!
 }
 const put = async (app: LogApplicationSession, topic: string, bytes: Uint8Array): Promise<string> => (await putBlobDag(app.cas, bytes, app.content.visibilityFor(app.session.domainOf(topic)))).hash
-/** Show `(hash, appLaw(asks))` through Chronolog's unified `showLaw` FIRST; throws `app:not_proved` or `app:not_yours_to_release` on failure. */
+/** Show `(hash, appLaw(asks))` through Chronolog's unified `showLaw` FIRST; throws `app:not_proved`, or that `bind` at the topic is missing. */
 async function showAppRelease(app: LogApplicationSession, topic: string, hash: string, asks: Asks): Promise<string> {
   const law = asks.law ?? lawId(appLaw(asks))
   const existing = app.session.isLawShown(hash, law) ? app.session.shownLaw(hash, law) : null
@@ -194,7 +197,8 @@ async function showAppRelease(app: LogApplicationSession, topic: string, hash: s
   } catch (error) {
     const err = error as { readonly code?: string; readonly detail?: string; readonly message?: string }
     if (err.code === 'AUTHORITY_UNAUTHORIZED') {
-      throw Object.assign(new Error('The log refused this release: app:not_yours_to_release'), { code: 'app:not_yours_to_release' })
+      const lacks = { word: 'bind', at: `topic:${topic}`, who: app.id }
+      throw refusedFor(askReason(lacks), lacks)
     }
     if (err.code === 'AUTHORITY_LAW_PROOF_INVALID') {
       const detail = err.detail ?? err.message ?? ''

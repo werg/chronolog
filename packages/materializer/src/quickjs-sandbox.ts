@@ -4,7 +4,7 @@ import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule }
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { effectId } from '@chronolog/kernel'
-import { isCircle, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
+import { COMMAND_WORD, isCircle, isLogWord, LOG_WORDS, placeOf } from '@chronolog/protocol'
 import {
   checkRuntimeManifestCompatibility,
   canonicalEventPayload,
@@ -46,8 +46,8 @@ import {
   HOST_CALL_FUEL,
   hostBytesFuel,
 } from './fuel.js'
-import type { ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, UsageVector } from '@chronolog/kernel'
-import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
+import type { ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, Lacks, UsageVector, WhoMay } from '@chronolog/kernel'
+import { AUTHORITY_ASK, askReason, TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { CommandDeadlines } from './command-deadlines.js'
 import { JsonBridge } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
@@ -310,13 +310,15 @@ export interface ReducerInvocationInput {
   /** Told when the query asks for one of `domains`: a worker isn't given them, so its answer doesn't count then (`WorkerReducerHost`). */
   readonly onDomainRead?: () => void
   /**
-   * The log's authority as data: each principal's capabilities at the command's authority height.
-   * `ctx.can(capability, actor)` and SQL `chronolog_can()` answer from it; without it no principal
-   * holds any capability.
+   * The topic whose program runs: where `ctx.can` asks without `at`. In a query also the topic that `state` is of, so a worker that holds it isn't sent it
+   * again. Absent for `derive` and `describe`.
    */
-  readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
-  /** The capabilities the log declares (`capability` facts), sorted: programs may ask for these besides the standard words. */
-  readonly declaredCapabilities?: readonly string[] | undefined
+  readonly topic?: string
+  /**
+   * Who may do what, and where, at the command's place in the log: what `ctx.can`, `ctx.need`, `ctx.inCircle` and their SQL functions answer from. Without it
+   * nobody holds anything, and only the words that every log has are known.
+   */
+  readonly whoMay?: WhoMay | undefined
   /** Live lookup into `AuthorityRegisters.shown` (`ctx.lawShown(program, law)`). */
   readonly lawShown?: ((program: string, law: string) => { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null) | undefined
   /**
@@ -359,8 +361,6 @@ export interface ReducerInvocationInput {
    */
   readonly logId: string | null
   readonly state: JsonValue
-  /** The topic `state` is, if the caller knows: a worker that holds it isn't sent it again. */
-  readonly stateTopic?: string
   readonly payload: JsonValue
   readonly tx?: {
     readonly logId?: string
@@ -384,6 +384,10 @@ export interface ReducerInvocationInput {
     readonly updates?: readonly { readonly topic: string; readonly input: JsonValue }[]
     /** What the write shows of other logs, checked. */
     readonly shown?: readonly JsonValue[]
+    /** The author's account is an agent's. */
+    readonly agent?: true
+    /** More than a sign-in says whose the author's key is. */
+    readonly confirmed?: true
   }
   /** Visible topic states; read lazily by `ctx.topic()` / `ctx.query()` through host calls. */
   readonly topics: Readonly<Record<string, JsonValue>>
@@ -455,8 +459,8 @@ export interface ReducerInvocationInput {
 }
 
 export type ReducerInvocationResult =
-  | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector; /** What a command asked `ctx.before` and `ctx.deadline`. */ readonly deadlines?: Deadlines }
-  | { readonly ok: false; readonly code: string; readonly detail?: string; readonly usage?: UsageVector }
+  | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector; /** What a command asked `ctx.before` and `ctx.deadline`. */ readonly deadlines?: Deadlines; /** As below, of a command that its program refused. */ readonly lacks?: Lacks }
+  | { readonly ok: false; readonly code: string; readonly detail?: string; readonly usage?: UsageVector; /** The right that is missing, where the code is `AUTHORITY_ASK:…`. Only `ctx.need` sets it. */ readonly lacks?: Lacks }
 
 const CRYPTO_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
@@ -487,17 +491,32 @@ export function size(ref) { return _size(ref); }
 export function read(ref, offset, length) { return new _U8(_read(ref, _Num(offset), _Num(length))); }
 `
 
+/** What a program got wrong as it asked about rights: its own error, unlike one of whoever answers. */
+class AskedWrongError extends Error {}
+
 /**
- * Whether `actor` holds `capability` on the log: what `ctx.can` and SQL `chronolog_can()` answer. A
- * name that is neither a standard word (`LOG_PROGRAM_CAPABILITY_NAMES`), nor one the log declares, nor a circle's is a
- * program error, not a no.
+ * Whether `who` holds `word` at `at` (as a program writes it): what `ctx.can`, `ctx.need` and SQL `chronolog_can()` answer. A word that the log doesn't know
+ * is a program error and not a no, and so is a place that is none.
  */
-function programCan(input: ReducerInvocationInput, capability: string, actor: string): boolean {
-  const { authorityGrants: grants, declaredCapabilities: declared = [] } = input
-  if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability) && !declared.includes(capability) && !isCircle(capability)) {
-    throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a program capability on this log (one of ${[...LOG_PROGRAM_CAPABILITY_NAMES, ...declared].join(', ')})`)
-  }
-  return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability)
+function programCan(input: ReducerInvocationInput, word: string, who: string, at: string | undefined): { readonly held: boolean; readonly place: string } {
+  const place = placeOf(at, input.topic)
+  if (place === null) throw new AskedWrongError(at === undefined ? 'capability:place: no topic runs here, so the place has to be named' : `capability:place: ${JSON.stringify(at)} names no place`)
+  const held = input.whoMay === undefined ? (isLogWord(word) || COMMAND_WORD.test(word) ? false : null) : input.whoMay.can(who, word, place)
+  // What the log declares isn't listed: a worker would have to ask for it, and the text is the same everywhere
+  if (held === null) throw new AskedWrongError(`capability:unknown: ${JSON.stringify(word)} is no word of this log (one of ${LOG_WORDS.join(', ')}, do:<command>, or what the log declares)`)
+  return { held, place }
+}
+
+/** Whether `who` is in `circle`: `ctx.inCircle` and SQL `chronolog_in_circle()`. What is no circle's id is a program error. */
+function programInCircle(input: ReducerInvocationInput, circle: string, who: string): boolean {
+  if (!isCircle(circle)) throw new AskedWrongError(`capability:circle: ${JSON.stringify(circle)} is no circle's id`)
+  return input.whoMay?.inCircle(who, circle) ?? false
+}
+
+/** A program's refusal as the host gives it on. That a right is missing only `ctx.need` can say (`lacks`): written by hand it is another code. */
+function refusalOf(code: string, detail: string | undefined, lacks: Lacks | undefined): { readonly code: string; readonly detail?: string; readonly lacks?: Lacks } {
+  if (!code.startsWith(AUTHORITY_ASK)) return { code, ...(detail === undefined ? {} : { detail }) }
+  return code === AUTHORITY_ASK && lacks !== undefined ? { code: askReason(lacks), lacks } : { code: 'program:reserved_code' }
 }
 
 /** Carries a VM exception out of a host-side coercion so a host `ctx` method can rethrow it unchanged. */
@@ -546,7 +565,7 @@ function deriveView(input: ReducerInvocationInput): DeriveView {
 function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string, enclosingStackBytes: number): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   // The enclosing runtimes' stack decides the nested one's (`quickjsNestedStackBytes`).
-  // What `ctx.can()` answers from isn't in it: a query that asked is not remembered (`PurityProbe`).
+  // `whoMay` and `topic` aren't in it: only `ctx.can`, `ctx.need` and `ctx.inCircle` go by them, and a query that asked one is not remembered (`PurityProbe`).
   // Nor is what content the call may name: `namesOwnContent`.
   return JSON.stringify([
     depth, enclosingStackBytes, input.local === true, input.domains !== undefined, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
@@ -581,7 +600,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'lawShown', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'need', 'inCircle', 'lawShown', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -1082,8 +1101,9 @@ export class QuickJsSandbox {
       exportName: binding.export ?? 'default',
       method: 'query',
       logId: input.logId,
-      ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
-      ...(input.declaredCapabilities === undefined ? {} : { declaredCapabilities: input.declaredCapabilities }),
+      // It asks for rights where it is itself, and not where its caller is
+      topic: topicName,
+      ...(input.whoMay === undefined ? {} : { whoMay: input.whoMay }),
       ...(input.lawShown === undefined ? {} : { lawShown: input.lawShown }),
       ...(input.foldHeads === undefined ? {} : { foldHeads: input.foldHeads }),
       ...(input.contentReads === undefined ? {} : { contentReads: input.contentReads }),
@@ -1859,7 +1879,8 @@ export class QuickJsSandbox {
                   return null
                 }
               },
-              can: (capability: string, actor: string) => programCan(input, capability, actor),
+              can: (word, who, at) => programCan(input, word, who, at).held,
+              inCircle: (circle, who) => programInCircle(input, circle, who),
               get topics() {
                 if (cachedTopicsList === undefined) {
                   cachedTopicsList = Object.keys(input.topics).sort().map(name => ({
@@ -2618,6 +2639,24 @@ export class QuickJsSandbox {
           return target
         }
 
+        /** What `ctx.need` and `ctx.can` were given beside the word: an object of `at` and `who`, or nothing. Anything else is a mistake, above all a principal by itself. */
+        const askingOf = (askingH: QuickJSHandle | undefined): { readonly at?: string; readonly who?: string } => {
+          if (askingH === undefined || ctx.typeof(askingH) === 'undefined') return {}
+          const text = ctx.typeof(askingH) === 'object' ? vmStringifyInput(askingH) : 'undefined'
+          const asking = text === 'undefined' ? null : JSON.parse(text) as unknown
+          if (asking === null || typeof asking !== 'object' || Array.isArray(asking) || !Object.entries(asking).every(([key, value]) => (key === 'at' || key === 'who') && typeof value === 'string')) {
+            throw new VmThrow(ctx.newError('capability:asking: beside the word goes { at, who }, both strings'))
+          }
+          return asking
+        }
+        /** An answer about rights. Only what the program got wrong is its error: an answer that the host still has to fetch ends the attempt. */
+        const asked = <T>(answer: () => T): T => {
+          try { return answer() } catch (error) {
+            throw error instanceof AskedWrongError ? new VmThrow(ctx.newError(error.message)) : error
+          }
+        }
+        /** What the last `ctx.need` that refused found missing. It counts only together with that refusal (`refusalOf`), so a program may catch it and go on. */
+        let lacks: Lacks | undefined
         let deadlines: CommandDeadlines | undefined
         // Host-implemented `ctx` methods dispatched directly without allocating a Map or per-call closures.
         const dispatchMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
@@ -2673,19 +2712,23 @@ export class QuickJsSandbox {
               }
               return vmView(this.#nestedQuery(domainInput, depth, fuel, stack, topicName, vmStringifyInput(args[2])))
             }
-            case 'can': {
-              const capability = vmString(args[0])
-              const actorH = args[1]
-              const actor = actorH === undefined || ctx.typeof(actorH) === 'undefined'
-                ? (input.tx?.author ?? '')
-                : vmString(actorH)
-              let held: boolean
-              try { held = programCan(input, capability, actor) } catch (error) {
-                // Only the name is the program's error; an answer the host still has to fetch ends the attempt
-                throw error instanceof HostReadPendingError ? error : new VmThrow(ctx.newError((error as Error).message))
-              }
-              fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
+            case 'can': case 'need': {
+              const word = vmString(args[0])
+              const { at, who } = askingOf(args[1])
+              const author = input.tx?.author, whom = who ?? author ?? ''
+              if (name === 'need' && who === undefined && author === undefined) throw new VmThrow(ctx.newError('capability:nobody: a query has no author, so who needs it has to be named'))
+              const { held, place } = asked(() => programCan(input, word, whom, at))
+              fuel.charge(hostBytesFuel(utf8(word).length + utf8(whom).length + utf8(place).length))
+              if (!held && name === 'need') lacks = { word, at: place, ...(who === undefined || who === author ? {} : { who }), ...(input.topic === undefined ? {} : { by: input.topic }) }
               return held ? ctx.true : ctx.false
+            }
+            case 'inCircle': {
+              const circle = vmString(args[0]), whoH = args[1]
+              if (whoH !== undefined && ctx.typeof(whoH) !== 'undefined' && ctx.typeof(whoH) !== 'string') throw new VmThrow(ctx.newError('capability:asking: who is in a circle is asked by a principal id'))
+              const who = whoH === undefined || ctx.typeof(whoH) === 'undefined' ? input.tx?.author ?? '' : exactString(whoH)
+              const inside = asked(() => programInCircle(input, circle, who))
+              fuel.charge(hostBytesFuel(utf8(circle).length + utf8(who).length))
+              return inside ? ctx.true : ctx.false
             }
             case 'lawShown': {
               const program = vmString(args[0])
@@ -2917,13 +2960,9 @@ export class QuickJsSandbox {
             const rej = dumped as { readonly code?: unknown; readonly detail?: unknown }
             const code = typeof rej.code === 'string' && rej.code.length > 0 ? rej.code : 'rejected'
             const detail = typeof rej.detail === 'string' && rej.detail.length > 0 ? rej.detail : undefined
-            if (input.method === 'query' || input.method === 'describe' || input.method === 'derive') {
-              return { ok: false, code, ...(detail === undefined ? {} : { detail }) }
-            }
-            return {
-              ok: true,
-              value: { ok: false, code, ...(detail === undefined ? {} : { detail }) },
-            }
+            const { lacks: missing, ...refusal } = refusalOf(code, detail, lacks)
+            const asks = missing === undefined ? {} : { lacks: missing }
+            return input.method === 'reduce' ? { ok: true, value: { ok: false, ...refusal }, ...asks } : { ok: false, ...refusal, ...asks }
           }
           const detail = formatJsError(dumped)
           // Errors QuickJS itself raises, by their class and the pinned engine's exact words (never
@@ -2966,8 +3005,15 @@ export class QuickJsSandbox {
           const undeclared = contentResourceHashes([value]).find(hash => !contentAdmitted(hash))
           if (undeclared !== undefined) return { ok: false, code: 'content:undeclared', detail: undeclared, ...withUsage }
         }
-        const asked = deadlines?.asked
-        return { ok: true, value, ...withUsage, ...(asked === undefined ? {} : { deadlines: asked }) }
+        const until = deadlines?.asked, refused = input.method === 'reduce' ? value as { readonly ok?: unknown; readonly code?: unknown } | null : null
+        let missing: Lacks | undefined
+        // A refusal that the program returned goes by the same rule as one that it threw
+        if (refused?.ok === false && typeof refused.code === 'string' && refused.code.startsWith(AUTHORITY_ASK)) {
+          const { lacks: found, ...refusal } = refusalOf(refused.code, undefined, lacks)
+          value = { ok: false, ...refusal }
+          missing = found
+        }
+        return { ok: true, value, ...withUsage, ...(until === undefined ? {} : { deadlines: until }), ...(missing === undefined ? {} : { lacks: missing }) }
       } catch (err) {
         // A host-native overflow escaping a QuickJS call unwound its WASM frames without cleanup.
         if (isHostStackOverflow(err)) stack.corrupted = true

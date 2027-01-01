@@ -106,8 +106,8 @@ async function begin(app: LogApplicationSession, child: LogApplicationSession, p
   // What the state names is sealed anew for the branch, so all of it has to be here
   const named = contentResourceHashes([params.state, params.module ?? null, params.imports ?? {}, params.config ?? null])
   if (named.length > 0) await app.session.fetchContent(named)
-  const op = await child.setReducer(params), { outcome, rejectionCode } = await op.materialized()
-  if (outcome !== 'accepted') throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${params.topic}:${rejectionCode ?? outcome}`)
+  const op = await child.setReducer(params), { outcome, rejectionCode, lacks } = await op.materialized()
+  if (outcome !== 'accepted') throw Object.assign(new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${params.topic}:${rejectionCode ?? outcome}`), lacks === undefined ? {} : { lacks })
   return op.id
 }
 
@@ -293,6 +293,7 @@ function wrapSharedBranch(parent: SharedBranchParent, domain: string, child: Log
           command: p.command,
           outcome: o?.status === 'accepted' || (o === undefined && done.outcome === 'accepted') ? 'accepted' : 'rejected',
           reason: o?.reason ?? done.rejectionCode,
+          ...(o?.lacks === undefined ? {} : { lacks: o.lacks }),
           fuel: o?.totalFuel ?? 0,
           ...(o?.result !== undefined ? { result: o.result } : {}),
         }

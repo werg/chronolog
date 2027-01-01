@@ -1,6 +1,7 @@
 import { withDb as withDbRoot } from './shared/sqlite-db.mjs';
 const withDb = (state, run) => withDbRoot(state?.dbRoot, run);
 import { defineReducer } from 'chronolog/reducer';
+import { holds, needWord } from './shared/holds.mjs';
 import { normalizeEffectProgram, normalizeEffectIntention, effectPayloadDigest } from '../../../../protocol/src/effect-values.ts';
 
 /** @type {import('chronolog/reducer').InputSchema} */
@@ -23,7 +24,10 @@ export const effects = defineReducer({
       run(state, input, tx, ctx) {
         /** @type {any} */
         const config = normalizeEffectProgram(ctx.config);
-        if (!ctx.can(config.capability)) ctx.reject('effect_capability_required', config.capability);
+        if (!holds(ctx, tx, config.word, {}, config.guests === true)) {
+          needWord(ctx, config.word);
+          ctx.reject('effect_word_required', config.word);
+        }
         if (tx.logId !== ctx.logId) ctx.reject('effect_original_required');
         if (!config.destinations.includes(input.destination)) ctx.reject('effect_destination_denied');
         return withDb(state, db => {

@@ -8,6 +8,37 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: one vocabulary for rights, asked at a place** ([who may do what, in programs and apps](docs/RIGHTS_IN_PROGRAMS.md)). Programs, SQL, sessions and declarations ask for the words of the log
+  (`read write introduce admit courier bind govern seal anchor decide moderate`, `do:<command>`, and what the log declares as `<ns>.<name>`), at a topic, a branch, a key group or the whole page. A command says beforehand what it `needs`, and
+  a refusal says what was missing (`lacks`). Names of roles are only for giving roles (`grant({ role: 'writer' })`, `admitMember`): these stay. No old name is understood any more: each is an error.
+
+  | Until now | From now on |
+  | --- | --- |
+  | `ctx.can('administrator')`, `ctx.can('publisher')` | `ctx.can('bind')` |
+  | `ctx.can('writer')` | `ctx.can('write')` |
+  | `ctx.can('member')`, `ctx.can('reader')` | `ctx.can('read')`. To tell members from guests: `tx.guest === undefined` |
+  | `ctx.can('scope:x')`, `requiredScope: 'x'` | a word that the log declares (`{ relation: 'capability', name: 'crm.x', … }`): `ctx.can('crm.x')`, `needs: 'crm.x'` |
+  | `ctx.can('agent')`, `ctx.can('confirmed')` | `tx.agent === true`, `tx.confirmed === true` |
+  | `ctx.can('circle:…')`, `chronolog_can('circle:…')` | `ctx.inCircle(id)`, `chronolog_in_circle(id)` |
+  | `ctx.can(word, who)` | `ctx.can(word, { who })`. A second argument that is a text is an error |
+  | `ctx.can(word)` meant the whole page | it means the topic that runs. The whole page: `{ at: '/' }`, in SQL `chronolog_can(word, NULL, '/')` |
+  | `defineReducer` commands with `requiredCapability: 'administrator'`, `adminOnly: true` | `needs: 'bind'`. `defineReducer` refuses a field it doesn't know (`REDUCER_SPEC_INVALID`) |
+  | `if (!ctx.can(…)) ctx.reject('admin_required')` | still works. `ctx.need('bind')` says what was missing |
+  | `UNAUTHORIZED_WRITE:<topic>` | `AUTHORITY_ASK:write@topic:<topic>`, with `lacks: { word, at }` |
+  | codes `admin_required`, `writer_required`, `publisher_required`, `source:admin_required_for_force` of standard programs | `AUTHORITY_ASK:<word>@<place>` |
+  | a program's own code that begins with `AUTHORITY_ASK` | not possible: `program:reserved_code` |
+  | `app.can('administrator')`, `app.can('publisher')` | `app.can('bind')` |
+  | `app.can('admin')`, `app.isAdministrator()` | `app.can('govern')` |
+  | `app.can('deliver_keys')` | `app.can('courier')` |
+  | `app.can('writer')`, `app.isWriter()` | `app.can('write')`. At a topic: `{ at: 'crm' }` |
+  | `app.can('reader')`, `app.isReader()` | `app.can('read')`, or `app.isMember()` |
+  | `app.can(word, who)` | `app.can(word, { who })` |
+  | `access` of a route in `introspectApplication` | `needs`, the word. `list()` of an application's tools is a promise |
+  | `LogAuthorityView.grants(cut)`, `authorityGrants` and `declaredCapabilities` of contexts, snapshots and `ReducerInvocationInput` | `whoMay(cut)`, `whoMay`: `can`, `words`, `holders`, `inCircle`. `stateTopic` is `topic` |
+  | `BranchAdmission.isAdministrator(id)`, `administrator` of its members | `binds(id)`, `binds` |
+
+  New besides: `ctx.need`, `ctx.inCircle`, `needs` of a command, `app.needOf(topic, command)`, `app.rights({ at, who })`, `agent` in `app.members()`. A client in another window answers `can` at once for itself everywhere and for others on the
+  page; for others elsewhere it throws `RIGHTS_NOT_HERE`, and `await client.rights({ who, at })` has it.
 - **New package `@chronolog/he`:** [computing on encrypted data](docs/HOMOMORPHIC.md). `loadHe()` gives a person's own key, sealing to windows and labels, and contributions; `Keyholder` and `Duties` say what a keyholder posts and when.
 - Private content that names a `topic` (`app.content.put(x, { topic })`) is sealed for the readers of that topic's own domain. In a log with several private domains it went to the readers of the first one. `group` no longer needs `deduplicate: true`.
 - A device's courier tries each outbox row on its own state first. A row that its receiver refuses rests (a minute, doubling to an hour) and is not written, and no longer holds up the rows beside it.
@@ -49,6 +80,30 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- **Breaking: programs ask for words at a place** (the table above), so all devices of a log need this release, and every program that asks for a role needs a new version.
+  - The runtimes are `sqlite-bridge@2` and `quickjs-bridge@2`. A binding that names version 1 is refused by name (`UNSUPPORTED_REDUCER_RUNTIME`): bind its topic again with this release's builtins and the new program. The state stays.
+  - A right that somebody has on one topic alone counts there, where programs had seen only what was given on the page. And below a cut (`setTargetPolicy(…, { inherit: false })`) what was given on the page no longer counts for a program either, except by a role that gives `govern`.
+  - Before a command the log asks for the word that the program declares for it, by every name that the entry gives the command, also for `applies`. A program whose `describe()` can't be read takes no command.
+- **Breaking: standard programs** have new versions, and their settings take words:
+
+  | Until now | From now on |
+  | --- | --- |
+  | branch policy `write: { mode: 'admins' }`, `{ mode: 'publishers' }` | `{ mode: 'bind' }`, the default. `{ mode: 'restricted', keys, words }` lists others |
+  | `scopes` of a branch policy | `words`, asked at `branch:<name>` |
+  | `allowPublicPush: true` left branches with mode `admins` closed | it opens those with `mode: 'bind'`. **A branch that is to stay closed needs `mode: 'restricted'`** |
+  | `permissions: { signal: 'admins' }` of a process | `'binders'` |
+  | `writers` of a process: members and guests by the role `writer` | whoever may write the topic. `members`: the same without guests |
+  | `roles: ['administrator', 'x']` in transitions of `chronolog/workflow` | words: `bind`, or one that the log must declare (`crm.x`), a circle's id, `agent`, `confirmed`. A name that is none of these is an error |
+  | administrators and publishers of the page stage, approve, yank and give advisories in `chronolog/release-channel` | who may `bind` at the topic. `configure`: they and maintainers |
+  | `allowPublicWrite: true` | nothing: who may write is the log's to say. Where guests shall count for more than that: `guests: true` |
+  | `exec: { requiredScope }` of `chronolog/sql` | the log's own `write`, or a program with `needs` |
+  | `capability: 'administrator'` of effects | `word: 'bind'` |
+  | `adds: 'publisher'` of `chronolog/private-state` | `adds: 'bind'` |
+  | `moderator` of quotas: a role, and nobody if left out | a word, and `moderate` if left out. `null`: nobody but who may `bind` |
+  | `protectedBranches: { main: 'scope:release' }` of `chronolog/source` | a word such as `'crm.release'`, asked at `branch:main` |
+  | administrators of the page stand above `vfs`, `proc-tree` and `registry` | whoever may `bind` at the topic. `policy: { at, word }` names another place, or a word more |
+
+  Guests are refused by `builders`, `release-channel`, transitions with `roles`, `adds`, effects and branch writes, as before, unless the config says `guests: true`.
 - Batch programs have a new word, `declared(hash)`: whether the fact's entry declares that content, answered from the entry alone and nothing is loaded ([Batch programs](docs/BATCH_PROGRAMS.md)). A runner from before refuses a module that imports it, so all devices of a log that binds one need this release.
 - The fold judges outbox messages anew, so all devices of a log that uses them should have this release: an item of `applyOutbox` may hold `id`, `payload`, `source` and `entry`, and the last two have to be the row's (`OUTBOX_ITEM_MISMATCH`). `ackOutbox` takes an expired row without a mark. A number that doesn't fit into a message's head is refused (`OUTBOX_INVALID`) where it was cut off.
 - The fold judges these anew too, so all devices of a log should have this release: a batch command gets the same answer on a device that started from a checkpoint and had not loaded the program of a topic above it; a batch program asks `lawShown` of the law at the entry's place, not of what this device knows by now; a guest's entry for batch programs alone is never counted, and one whose `shown` is refused is; a batch command that only adds becomes its author's last one.

@@ -32,8 +32,8 @@ const show = (n: number, word: boolean, more: Partial<ShownRows> = {}): ShownRow
 interface Rule { readonly rule: number | null }
 const rule = (rule: number | null = 1): Rule => ({ rule })
 
-const oracle = (may: (action: string, resource: string, who: string) => boolean = () => true): LogRules =>
-  openRules({ admit: ({ by }, topic) => (may('write', topic, by) ? {} : null), can: (who, action, resource) => may(action, resource, who) })
+const oracle = (may: (word: string, at: string, who: string) => boolean = () => true): LogRules =>
+  openRules({ admit: ({ by }, topic) => (may('write', `topic:${topic}`, by) ? {} : null), can: (who, word, at) => may(word, at, who) })
 function engine(parallel = true) {
   const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG, shown: check })
   const program: DomainProgram = { hash: PROG, parallel, reduce: async (state, command, _input, ctx) => {
@@ -97,9 +97,9 @@ describe('what an entry shows of another log', () => {
   })
 
   it('brings a root alone only where its author may write', async () => {
-    const e = engine(), only = oracle((action, resource) => action === 'write' && resource === 'a')
+    const e = engine(), only = oracle((word, at) => word === 'write' && at === 'topic:a')
     const out = await e.fold(rows([rule(), fact({ commands: [], shown: [show(1, true)] }), does('a', 'x', [show(1, true)])], only))
-    expect(said(out)).toEqual(['UNAUTHORIZED_WRITE:source/shop', 'accepted'])
+    expect(said(out)).toEqual(['AUTHORITY_ASK:write@topic:source/shop', 'accepted'])
     expect((e.getTopicState('source/shop') as Held).roots).toEqual([hex(1)])
   })
 

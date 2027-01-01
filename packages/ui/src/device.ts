@@ -1,7 +1,7 @@
 /**
  * What a Worker does for each tab that shows an app: it keeps the app's rules and the key, and is the only one who writes. The app itself runs apart (`workers.ts`).
  */
-import type { LogApplicationSession } from '@chronolog/peer-session/log-service'
+import type { Lacks, LogApplicationSession } from '@chronolog/peer-session/log-service'
 import type { AppModule, Node, Read } from './app.js'
 import { AppHost, type Apart, type Loaded } from './apart.js'
 import { isBound } from './bind.js'
@@ -84,11 +84,14 @@ export interface World {
 }
 export type MakeWorld<C extends WorkerContext = WorkerContext> = (context: C, later: Heard) => Promise<World> | World
 
+/** A missing right, for whoever pressed. */
+const missing = ({ word, at }: Lacks): string => `This takes the right \u201c${word}\u201d ${at === 'page' ? 'on the whole page' : `at \u201c${at.replace(/^topic:/u, '')}\u201d`}, and that is missing here.`
+
 /** For an app over a topic that has its rules (`Ui.Rules`, `bindRules`). */
 export const ofTopic = (topic: string): MakeWorld => ({ app }, later) => {
-  const why = (code: string): string => (code.startsWith(REFUSED) ? code.slice(REFUSED.length) : code)
-  const refused = async (id: string, code: string): Promise<string> => { await app.acknowledgeRefusal(id); return why(code) }
-  const deaf = app.onRefusal(({ operationId, code, withdrawn }) => { if (!withdrawn && mine.has(operationId)) refused(operationId, code).then(said => later(operationId, said)).catch(() => {}) }), mine = new Set<string>()
+  const why = (code: string, lacks?: Lacks): string => (lacks !== undefined ? missing(lacks) : code.startsWith(REFUSED) ? code.slice(REFUSED.length) : code)
+  const refused = async (id: string, code: string, lacks?: Lacks): Promise<string> => { await app.acknowledgeRefusal(id); return why(code, lacks) }
+  const deaf = app.onRefusal(({ operationId, code, lacks, withdrawn }) => { if (!withdrawn && mine.has(operationId)) refused(operationId, code, lacks).then(said => later(operationId, said)).catch(() => {}) }), mine = new Set<string>()
   return {
     known: async () => isBound(app, topic) ? { state: await app.query<Data>(topic, null), me: app.members().find(m => m.principalHex === app.identity.id)?.accountId ?? app.identity.id } : null,
     concerns: topics => topics.includes(topic),
@@ -96,7 +99,7 @@ export const ofTopic = (topic: string): MakeWorld => ({ app }, later) => {
       mine.add(id)
       for (const old of [...mine].slice(0, -SENT)) mine.delete(old)
       const done = await (await app.submit({ updates: [{ topic, command: COMMAND, input: command }], operationId: id, approved: true })).materialized()
-      return done.outcome === 'rejected' ? await refused(id, done.rejectionCode ?? 'The log refused it') : null
+      return done.outcome === 'rejected' ? await refused(id, done.rejectionCode ?? 'The log refused it', done.lacks) : null
     },
     close: deaf,
   }

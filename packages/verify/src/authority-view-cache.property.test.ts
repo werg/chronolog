@@ -61,7 +61,7 @@ function authoredFacts(changes: readonly Change[], gaps: readonly number[]): Log
 }
 
 function answer(view: LogAuthorityView, timeMs: number) {
-  const at = view.atTime(timeMs)
+  const at = view.atTime(timeMs), rights = view.whoMay(timeMs)
   return {
     // Rights, seats and audiences are all in it
     root: authorityRoot(at.registers),
@@ -69,7 +69,7 @@ function answer(view: LogAuthorityView, timeMs: number) {
     devices: [...at.registers.devices.keys()].sort(),
     grantRows: [...at.registers.grants.keys()].sort(),
     revoked: [...at.registers.revoked].sort(),
-    grants: view.grants(timeMs),
+    words: view.members(timeMs).map(who => [who, rights.words(who, 'page')]),
     can: DEVICES.map(d => view.can(d, 'write', genesis.logId, timeMs)),
   }
 }

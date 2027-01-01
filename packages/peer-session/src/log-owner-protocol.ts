@@ -35,13 +35,24 @@ export interface Request {
   readonly args: readonly unknown[]
 }
 
+/**
+ * What a client is told beforehand of who may do what, so that `can` answers at once: what this device may at every place there is, and what everybody
+ * may on the whole page. The rest it asks for (`rights`). Null: nobody has read the log's authority here.
+ */
+export interface WireRights {
+  readonly mine: Readonly<Record<string, readonly string[]>>
+  readonly page: Readonly<Record<string, readonly string[]>>
+  /** The words that the log declares. */
+  readonly declared: readonly string[]
+}
+
 export interface Snapshot {
   readonly logId: string
   readonly publicKeyHex: string
   readonly topics: Readonly<Record<string, unknown>>
   /** Each topic's last accepted write (`topicLastOpId`), null while none. */
   readonly lastOps: Readonly<Record<string, string | null>>
-  readonly grants: Readonly<Record<string, readonly string[]>>
+  readonly rights: WireRights | null
   readonly revision: LogRevision
   readonly status: LogApplicationStatus
   readonly presence: {
@@ -75,13 +86,13 @@ export type OwnerMessage =
       readonly topics: Readonly<Record<string, unknown>>
       readonly lastOps: Readonly<Record<string, string | null>>
       readonly topicRoots?: Readonly<Record<string, string | null>>
-      readonly grants?: Readonly<Record<string, readonly string[]>>
+      readonly rights?: WireRights | null
     }
   | {
       readonly protocol: typeof LOG_OWNER_PROTOCOL
       readonly event: 'status'
       readonly status: LogApplicationStatus
-      readonly grants?: Readonly<Record<string, readonly string[]>>
+      readonly rights?: WireRights | null
     }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'extension'; readonly message: unknown }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'refusal'; readonly refusal: LogRefusal }
@@ -113,7 +124,7 @@ export const approverPort = () => import(/*! @chronolog-lazy */ './approver-port
 /** What a client calls of the session as it is, and what it needs for that. Whoever gives the session a method for clients too writes it here, and nowhere else. */
 export const PLAIN = {
   queryFinal: 'read', queryOptional: 'read', hasTopic: 'read', caughtUp: 'read', results: 'read', keepPastCheckpoints: 'read', refusals: 'read', givenUp: 'read', leftOut: 'read', ordererToFollow: 'read',
-  members: 'read', circles: 'read', openSealed: 'read', invites: 'read', releases: 'read', history: 'read', routes: 'read', approval: 'read',
+  members: 'read', rights: 'read', needOf: 'read', circles: 'read', openSealed: 'read', invites: 'read', releases: 'read', history: 'read', routes: 'read', approval: 'read',
   approvalObject: 'read', signersWaiting: 'read', takenOver: 'read', branchPolicies: 'read', sync: 'read', listPersistedBranches: 'read', warmCompute: 'read', setFirstQueries: 'read',
   acknowledgeRefusal: 'write', acknowledgeGivenUp: 'write', followOrderer: 'write', sealFor: 'write', join: 'write', setDisplayName: 'write', setOnline: 'write',
   startCircle: 'admin', changeCircle: 'admin', shareCircleHistory: 'admin', createInvite: 'admin', revokeInvite: 'admin', admitMember: 'admin', removeDevice: 'admin', removePerson: 'admin',

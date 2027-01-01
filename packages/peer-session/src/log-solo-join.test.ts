@@ -115,9 +115,9 @@ async function joinAlone(page: Awaited<ReturnType<typeof ownerGone>>, how: (iden
   const identity = createLogIdentity()
   const device = await LogApplicationSession.open({ genesis: page.genesis, identity, host: proxy, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   try {
-    expect(device.isWriter()).toBe(false)
+    expect(device.can('write')).toBe(false)
     await device.join(how(identity))
-    expect(device.isWriter()).toBe(true)
+    expect(device.can('write')).toBe(true)
     const op = await device.write('notes', 'add', { text: 'alone' })
     // Accepted by the device's own fold at once, and stored on the host: no peer, no finality waited for
     expect((await op.materialized()).outcome).toBe('accepted')
@@ -295,7 +295,7 @@ describe('a device joins and writes with no other device online', () => {
     calls.length = 0
     await device.join(how())
     // It reads and writes. For the rest the owner's first device has to say that it is theirs
-    expect([device.isWriter(), device.isAdministrator()]).toEqual([true, false])
+    expect([device.can('write'), device.can('govern')]).toEqual([true, false])
     // One `selfAdmit` answer piggybacks the boot response (including cold reducer programs), so join + boot + programs complete in 1 RTT. What an owner's device does for others comes after that
     expect(calls.filter(name => name !== 'watchSignals')).toEqual(['selfAdmit'])
     // The stream opens all the same, and at once
@@ -310,7 +310,7 @@ describe('a device joins and writes with no other device online', () => {
     // Somebody who came in with nobody there to give them the key
     const waiting = await LogApplicationSession.open({ genesis: page.genesis, identity: createLogIdentity(), host: page.host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await waiting.join({ accountId: 'acct:ben', attestation: page.host.issueJoinAttestation(page.genesis.logId, { deviceHex: waiting.identity.publicKeyHex, accountId: 'acct:ben', issuedAtMs: Date.now() }) })
-    expect([waiting.isWriter(), waiting.status.awaitingKeys]).toEqual([true, true])
+    expect([waiting.can('write'), waiting.status.awaitingKeys]).toEqual([true, true])
 
     const { calls, open, how, fails, identity } = ownersDevice(page, { delayMs: 100 })
     for (const name of closes ? [] : ['submitEntries', 'submitTogether', 'lockboxPresence', 'storeLockboxes']) fails.add(name)
@@ -379,7 +379,7 @@ describe('a device joins and writes with no other device online', () => {
     let timer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([device.join({ open: true }), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('the join waited for the checkpoint')), 10_000) })])
     clearTimeout(timer)
-    expect(device.isWriter()).toBe(true)
+    expect(device.can('write')).toBe(true)
     expect(device.session.heldForCheckpoint('/')).toBe(true)
     const op = await device.write('notes', 'add', { text: 'alone' })
     let outcome: string | undefined

@@ -1,13 +1,14 @@
 import { KEY_ID } from './shared/key-id.mjs';
 import { derivationVerifiable } from './shared/drv-node.mjs';
-import { branchAdmissionOf, branchWriteAllowed, evaluateBranchRead, resolveBranchForPrincipal } from '../../../../protocol/src/branch-policy.ts';
+import { branchRefusal, branchWrite } from './shared/branch-write.mjs';
+import { branchAdmissionOf, evaluateBranchRead, resolveBranchForPrincipal } from '../../../../protocol/src/branch-policy.ts';
+import { isWord } from '../../../../protocol/src/standard-constants.ts';
 
 const branchOwn = (obj, key) => obj !== null && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
 const HEX32 = /^[0-9a-f]{64}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const ROUTE_TARGET = /^(?:acct:[A-Za-z0-9_.:-]{1,128}|pid:[0-9a-f]{64}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
-const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 // An org group a host attests (e.g. `github-team:acme/infra`, `google-domain:acme.com`); lowercase.
 const GROUP_ID = /^[a-z0-9][a-z0-9_.:/-]{0,191}$/;
@@ -46,7 +47,7 @@ function checkProvenance(input, tx, builders) {
 function defaultBranchPolicy(kind) {
   return kind === 'personal'
     ? { kind: 'personal', write: { mode: 'restricted' }, read: { mode: 'restricted' } }
-    : { kind: 'shared', write: { mode: 'publishers' }, read: { mode: 'all' } };
+    : { kind: 'shared', write: { mode: 'bind' }, read: { mode: 'all' } };
 }
 
 function cleanStringList(raw, re, max) {
@@ -88,14 +89,14 @@ function cleanBranchPolicy(raw) {
     if (raw.description.trim()) out.description = raw.description.trim();
   }
   const wIn = raw.write && typeof raw.write === 'object' && !Array.isArray(raw.write) ? raw.write : defaultBranchPolicy(kind).write;
-  if (!['admins', 'publishers', 'restricted'].includes(wIn.mode)) return null;
+  if (!['bind', 'restricted'].includes(wIn.mode)) return null;
   const write = { mode: wIn.mode };
   const wKeys = cleanStringList(wIn.keys, KEY_ID, 64);
   if (wKeys === null) return null;
   if (wKeys && wKeys.length) write.keys = wKeys;
-  const wScopes = cleanStringList(wIn.scopes, SCOPE_NAME, 32);
-  if (wScopes === null) return null;
-  if (wScopes && wScopes.length) write.scopes = wScopes;
+  const words = cleanStringList(wIn.words, /./, 32);
+  if (words === null || words?.some(word => !isWord(word))) return null;
+  if (words && words.length) write.words = words;
   if (wIn.allowOwnerAccount === false) write.allowOwnerAccount = false;
   out.write = write;
 
@@ -119,15 +120,10 @@ function cleanBranchPolicy(raw) {
   return out;
 }
 
-
-
-
-
-function canWriteBranch(ctx, author, policy) {
-  return branchWriteAllowed(ctx, branchAdmissionOf(ctx), author, policy || defaultBranchPolicy('shared'), a => ctx.can('publisher', a));
-}
-
 /**
+ * Releases of a page, branch by branch. A branch's policy says who writes it: whoever may `bind`, here or at the branch, and with `restricted` also who is
+ * listed. The config can let guests be among those (`guests: true`).
+ *
  * The stored state: `{ defaultBranch, branches: { [name]: { name, revision, current, history,
  * policy } }, routes }`. Each release lives once, under its branch; `query` derives the default
  * branch's `revision` / `current` / `history` view from it.
@@ -182,12 +178,10 @@ export const signedReleases = {
     if (input.action === 'configureBranch') {
       if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
       const existing = branchOwn(cur.branches, input.branch) || null;
-      const isAdmin = ctx.can('administrator', tx.author);
-      if (!isAdmin) {
-        // A branch owner may update label/description only on an existing branch they own.
-        if (!existing || !canWriteBranch(ctx, tx.author, existing.policy).ok) return { ok: false, code: 'admin_required' };
+      if (!ctx.can('bind')) {
+        // Who writes a branch may change what it is called there, and no more
         const p = input.policy && typeof input.policy === 'object' ? input.policy : null;
-        if (!p || Object.keys(p).some(k => k !== 'label' && k !== 'description')) return { ok: false, code: 'admin_required' };
+        if (!existing || !p || Object.keys(p).some(k => k !== 'label' && k !== 'description') || !branchWrite(ctx, tx, existing.policy, input.branch).ok) return ctx.need('bind');
         const merged = cleanBranchPolicy({ ...existing.policy, ...p });
         if (!merged) return { ok: false, code: 'invalid_branch_policy' };
         const branches = { ...cur.branches, [input.branch]: { ...existing, policy: merged } };
@@ -212,7 +206,6 @@ export const signedReleases = {
     }
 
     if (input.action === 'deleteBranch') {
-      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
       if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
       if (input.branch === cur.defaultBranch) return { ok: false, code: 'cannot_delete_default_branch' };
       if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
@@ -228,7 +221,6 @@ export const signedReleases = {
     }
 
     if (input.action === 'setDefaultBranch') {
-      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
       if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
       if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
       return {
@@ -239,7 +231,6 @@ export const signedReleases = {
     }
 
     if (input.action === 'setRoute' || input.action === 'deleteRoute') {
-      if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
       if (typeof input.target !== 'string' || !ROUTE_TARGET.test(input.target)) return { ok: false, code: 'invalid_route_target' };
       if (input.action === 'deleteRoute') {
         const routes = {};
@@ -268,8 +259,8 @@ export const signedReleases = {
     const existing = branchOwn(cur.branches, branch) || null;
     if (!existing && Object.keys(cur.branches).length >= MAX_BRANCHES) return { ok: false, code: 'too_many_branches' };
     const branchEntry = existing || { name: branch, revision: 0, current: null, history: [], policy: defaultBranchPolicy('shared') };
-    const auth = canWriteBranch(ctx, tx.author, branchEntry.policy);
-    if (!auth.ok) return auth;
+    const auth = branchWrite(ctx, tx, branchEntry.policy, branch);
+    if (!auth.ok) return branchRefusal(ctx, auth);
     const maxHistory = branch === cur.defaultBranch ? MAX_HISTORY_DEFAULT : MAX_HISTORY_BRANCH;
 
     if (input.action === 'rollback') {
@@ -411,6 +402,26 @@ export const signedReleases = {
       }
     }
     return stateView(cur);
+  },
+  describe() {
+    const text = { type: 'string' }, open = { type: 'object', properties: {}, additionalProperties: true };
+    const command = (name, description, properties, required, needs) => ({
+      name, description, ...(needs === undefined ? {} : { needs }),
+      input: { type: 'object', properties: { action: { type: 'string', enum: [name] }, ...properties }, required: ['action', ...required] },
+    });
+    return {
+      commands: [
+        command('publish', 'Release files on a branch (default: the default one).',
+          { branch: text, entry: text, files: { type: 'array', items: open }, treeRoot: text, derivation: text, claim: text, expectedRevision: { type: 'integer' } }, ['entry', 'files', 'treeRoot']),
+        command('rollback', 'Release again what was out before, by its revision or `opId`.', { branch: text, revision: { type: 'integer' }, opId: text }, []),
+        command('configureBranch', 'Make a branch, or change its policy. That needs `bind`; who writes the branch may change its label and description.', { branch: text, policy: open }, ['branch', 'policy']),
+        command('deleteBranch', 'Delete a branch and the routes to it.', { branch: text }, ['branch'], 'bind'),
+        command('setDefaultBranch', 'Choose the branch that everybody gets.', { branch: text }, ['branch'], 'bind'),
+        command('setRoute', 'Give somebody a branch of their own: `acct:`, `pid:`, `invite:` or `link:` with an id.', { target: text, branch: text }, ['target', 'branch'], 'bind'),
+        command('deleteRoute', 'Take a route away.', { target: text }, ['target'], 'bind'),
+      ],
+      queries: [],
+    };
   },
 };
 

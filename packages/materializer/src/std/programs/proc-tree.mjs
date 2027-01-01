@@ -2,6 +2,7 @@ import { canonicalJson, sha256 } from 'chronolog:crypto';
 import { derive } from 'chronolog:derive';
 import { componentProgram } from 'chronolog/reducer';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
+import { binds } from './shared/holds.mjs';
 
 /**
  * `chronolog/proc-tree` (`chronolog-proc-spec/v1`): Declarative Process Tree Reducer.
@@ -11,9 +12,10 @@ import { getOwn } from '../../../../canonical/src/own-key.ts';
  * - Declarative `spawn` specifying `lifecycle` (`ephemeral` | `resident`), deterministic `halt`
  *   policy (`runToCompletion` | `quantum` with `quantumFuel`, `maxFuel`, `fuelPolicy`, `onSuspend`),
  *   and fine-grained per-process `permissions` (`compute`, `deliver`, `signal`, `fork`), each one
- *   of `owner`, `writers` (members and guests that may write), `members` (members only, never a
- *   guest), `admins`, `anyone` or `{ principals }`; the process owner or an administrator changes
- *   them on a running process (`setPermissions`).
+ *   of `owner`, `writers` and `anyone` (whoever writes to the topic, guests too), `members` (never a
+ *   guest), `binders` (nobody more) or `{ principals }`. Whoever may `bind`, here or at the config's `policy.at`,
+ *   or holds its `policy.word` there, may do all of it. They and the process owner change the rules of a
+ *   running process (`setPermissions`).
  * - Deterministic `deliver` inbox (`stdin` | `message`) driving incoming information into a
  *   suspended continuation (with optional immediate `step: true` in the same fact).
  * - A process's typed input is a stream: `lastInput` names the fact of the last input that reached
@@ -140,16 +142,9 @@ function principalOf(tx) {
   return typeof tx.account === 'string' && tx.account !== '' ? tx.account : String(tx.author);
 }
 
-function canWrite(ctx, tx) {
-  if (tx.guest !== undefined) return true;
-  const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
-  if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', tx.author);
-}
-
 function parseRule(raw, fallback) {
   if (raw === undefined || raw === null) return fallback;
-  if (raw === 'owner' || raw === 'writers' || raw === 'members' || raw === 'admins' || raw === 'anyone') return raw;
+  if (raw === 'owner' || raw === 'writers' || raw === 'members' || raw === 'binders' || raw === 'anyone') return raw;
   if (typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.principals)) {
     const list = raw.principals.filter(p => typeof p === 'string' && p.length > 0).slice(0, 64);
     return { principals: list };
@@ -158,14 +153,12 @@ function parseRule(raw, fallback) {
 }
 
 function checkPermission(rule, proc, tx, ctx) {
-  if (ctx.can('administrator', tx.author)) return true;
+  if (binds(ctx, tx, ctx.config?.policy)) return true;
   const who = principalOf(tx);
-  if (rule === 'anyone') return true;
+  if (rule === 'anyone' || rule === 'writers') return true;
   if (rule === 'owner') return who === proc.owner || tx.author === proc.ownerKey;
-  if (rule === 'writers') return canWrite(ctx, tx);
-  // A member that may write: never a guest, whatever the log lets guests write
-  if (rule === 'members') return tx.guest === undefined && ctx.can('writer', tx.author);
-  if (rule === 'admins') return false;
+  // Never a guest, whatever the log lets guests write
+  if (rule === 'members') return tx.guest === undefined;
   if (rule && typeof rule === 'object' && Array.isArray(rule.principals)) {
     return rule.principals.includes(who) || rule.principals.includes(String(tx.author));
   }
@@ -770,7 +763,6 @@ export const procTreeComponent = {
     const cur = normalizeState(state);
 
     if (action === 'spawn') {
-      if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
       const pid = typeof input.pid === 'string' && input.pid.length > 0 ? input.pid : tx.opId.slice(0, 16);
       if (!PID_RE.test(pid)) return { ok: false, code: 'proc:invalid_pid' };
       if (cur.procs[pid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
@@ -906,7 +898,7 @@ export const procTreeComponent = {
     const nowMs = clockOf(tx, existing);
 
     if (action === 'setPermissions') {
-      // The owner or an administrator, on a process that has not ended
+      // On a process that has not ended
       if (!checkPermission('owner', existing, tx, ctx)) {
         return { ok: false, code: 'proc:permissions_denied' };
       }
@@ -1202,7 +1194,7 @@ export const procTreeComponent = {
           resize: { description: 'Resize virtual TTY dimensions (cols, rows) and optionally deliver SIGWINCH + step' },
           signal: { description: 'Send SIGKILL or enqueue a catchable interrupt (SIGINT/SIGTERM/SIGUSR1/SIGHUP/SIGWINCH)' },
           fork: { description: 'O(1) CoW fork a live process into a child PID sharing checkpointRoot and ramRoot' },
-          setPermissions: { description: 'Change a running process\'s permissions (its owner or an administrator)' },
+          setPermissions: { description: 'Change a running process\'s permissions (its owner, or who may `bind`)' },
         },
       };
     }
@@ -1224,7 +1216,7 @@ export const procTreeComponent = {
         { name: 'resize', description: 'Resize virtual TTY dimensions (cols, rows) and optionally deliver SIGWINCH', input: anyObj },
         { name: 'signal', description: 'Deliver SIGKILL or catchable interrupt signal', input: anyObj },
         { name: 'fork', description: 'O(1) CoW fork a live process into a child PID', input: anyObj },
-        { name: 'setPermissions', description: 'Change a running process\'s permissions (owner or administrator)', input: anyObj },
+        { name: 'setPermissions', description: 'Change a running process\'s permissions (its owner, or who may `bind`)', input: anyObj },
       ],
       queries: [
         { name: 'list', description: 'List all processes in the tree', input: anyObj },

@@ -5,25 +5,22 @@
  * Pure data and checks: no Node or DOM imports, so it runs in browsers, Workers, Node and the
  * kernel worker alike.
  */
-import { encodeCanonicalCbor  } from '@chronolog/canonical'
+import { encodeCanonicalCbor } from '@chronolog/canonical'
+import { isLogWord, LOG_WORDS, PROGRAM_WORD, type LogWord } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash } from '@chronolog/records'
 
-/** The eleven capabilities the runtime enforces (§2.3). Runtime names have no dot. */
-export const RUNTIME_CAPABILITIES = Object.freeze([
-  'read', 'write', 'introduce', 'admit', 'courier', 'bind', 'govern', 'seal', 'anchor', 'decide', 'moderate',
-] as const)
-export type RuntimeCapability = (typeof RUNTIME_CAPABILITIES)[number]
-const RUNTIME_SET: ReadonlySet<string> = new Set(RUNTIME_CAPABILITIES)
-
-export const isRuntimeCapability = (cap: string): cap is RuntimeCapability => RUNTIME_SET.has(cap)
+/** The eleven capabilities the runtime enforces (§2.3), which are the words that programs ask for. Runtime names have no dot. */
+export const RUNTIME_CAPABILITIES = LOG_WORDS
+export type RuntimeCapability = LogWord
+export const isRuntimeCapability = isLogWord
 
 /** A program capability: `<ns>.<name>` (`os.login`, `escrow.arbiter`), declared by a `capability` fact. */
-export const PROGRAM_CAPABILITY = /^[a-z][a-z0-9]{0,31}\.[a-z][a-z0-9_.-]{0,63}$/u
+export const PROGRAM_CAPABILITY = PROGRAM_WORD
 
 /** Why `cap` is not a capability name (runtime or program), or null. */
 export function capabilityProblem(cap: unknown): string | null {
   if (typeof cap !== 'string') return 'a capability is a string'
-  if (RUNTIME_SET.has(cap) || PROGRAM_CAPABILITY.test(cap)) return null
+  if (isRuntimeCapability(cap) || PROGRAM_CAPABILITY.test(cap)) return null
   return `unknown capability ${cap}: runtime names are ${RUNTIME_CAPABILITIES.join(', ')}; program names are <ns>.<name>`
 }
 

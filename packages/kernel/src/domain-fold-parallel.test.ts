@@ -187,7 +187,7 @@ describe('DomainFoldEngine: the parallel window', () => {
     const apart = []
     for (const row of rows) apart.push(...await one.e.fold([row]))
     expect(together).toEqual(apart)
-    expect(together.map(o => [o.status, o.reason])).toEqual([['accepted', undefined], ['accepted', undefined], ['rejected', 'UNAUTHORIZED_WRITE:t3']])
+    expect(together.map(o => [o.status, o.reason])).toEqual([['accepted', undefined], ['accepted', undefined], ['rejected', 'AUTHORITY_ASK:write@topic:t3']])
     expect(par.e.exportState()).toEqual(one.e.exportState())
   })
 })
@@ -249,7 +249,7 @@ describe('DomainFoldEngine: derived applies', () => {
   it('refuses the part, and commits nothing of it, when an apply refuses or its author may not write the topic', async () => {
     const cases = [
       ['dst refuses', fact(1, [{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'deny' } }]), oracle(), 'dst:denied: topic dst'],
-      ['no write on dst', fact(2, [{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'v' } }]), oracle(t => t !== 'dst'), 'UNAUTHORIZED_WRITE:dst'],
+      ['no write on dst', fact(2, [{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'v' } }]), oracle(t => t !== 'dst'), 'AUTHORITY_ASK:write@topic:dst'],
       ['its own topic', fact(4, [{ topic: 'src', command: 'run', input: { applies: ['src'], value: 'v' } }]), oracle(), 'APPLY_INVALID: src'],
     ] as const
     for (const [name, f, authority, reason] of cases) {

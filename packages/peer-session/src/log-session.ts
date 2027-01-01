@@ -1,6 +1,6 @@
-import type { JsonValue } from '@chronolog/protocol'
-import { SET_REDUCER, type DomainProgram, type OwnTopic, type TopicIntroducer } from '@chronolog/kernel'
-import type { KeptProgram, SetReducerInput } from './introduced-topics.js'
+import { isWord, LOG_WORDS, type JsonValue } from '@chronolog/protocol'
+import { ACK_OUTBOX, ProgramRejectedError, SET_REDUCER, type DomainProgram, type OwnTopic, type TopicIntroducer } from '@chronolog/kernel'
+import type { KeptProgram, ReducerProgram, SetReducerInput } from './introduced-topics.js'
 import { type DomainFoldHeads, type DomainRows, type SharedMap, TopicPageMiss, decodeAnyEntry, draftOf, flowRulePermitsRead, isZkShownProof } from '@chronolog/kernel'
 import type { ZkSeatRuntime } from '@chronolog/zk-seat'
 import type { DomainReadSnapshot } from '@chronolog/materializer'
@@ -91,7 +91,7 @@ import type { Approver } from './log-approver.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, reportFault, sha256Sync, principalOf, type PrincipalId, hexToBytes, ROOT_TOPIC, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
-import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
+import { PAGE, USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
 import { preloadRights } from '@chronolog/authority/rights'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
@@ -641,7 +641,7 @@ const trials = () => import('./log-session-trials.js')
 /** Whether what an entry names is neither here nor at the service: a mistake of who made it, and no wait helps. */
 const namesNothing = (err: unknown): boolean => /^CONTENT_(?:MISSING|NOT_PUBLIC|UNAVAILABLE|INVALID)\b/u.test(errorMessage(err))
 /** What stands beside a topic that somebody introduced, as a binding of the log's authority says it: programs are made of those. */
-function bindingOfOwn({ programHash, program, revision }: OwnTopic, domain: string): BindRegister {
+function bindingOfOwn({ programHash, program, revision }: Pick<OwnTopic, 'programHash' | 'program' | 'revision'>, domain: string): BindRegister {
   const { interpreterHash, ...named } = program as KeptProgram
   return { topics: [], domain, ...named, interpreterRef: `cas:sha256-${interpreterHash}`, initialState: null, programHash, revision, boundMs: [], sinceMs: 0 }
 }
@@ -3263,14 +3263,13 @@ export class LogSession {
       bindingEntries.push([domain, this.#bindingsRootOf(engine)])
     }
     const bindingsRoot = bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bindings/v2', bindingEntries])))
-    const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(grantsAtMs) : undefined
-    const authorityRoot = rawGrants === undefined
+    const view = this.#authorityView, whoMay = view?.whoMay(grantsAtMs)
+    // Everybody who is in, with their words on the page
+    const authorityRoot = whoMay === undefined
       ? null
       : bytesToHex(sha256Sync(encodeKernelCbor([
-          'chronolog/authority-cut/v1',
-          Object.entries(rawGrants)
-            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-            .map(([p, caps]) => [p, [...caps].sort()]),
+          'chronolog/authority-cut/v2',
+          view!.members(grantsAtMs).map(who => [who, [...whoMay.words(who, PAGE)].sort()]),
         ])))
     const stateRoot = bytesToHex(sha256Sync(encodeKernelCbor([
       'chronolog/session-state/v2',
@@ -3548,18 +3547,13 @@ export class LogSession {
       const folded: FoldedCut = { ...(this.#shownFolds.get(domain) ?? NOTHING_FOLDED), engine }
       domains.set(domain, { ...domainCut(this.#states, engine, hash => modules?.get(hash, domain)), folded, evidence: this.readEvidence(domain) })
     }
-    const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(Number.MAX_SAFE_INTEGER) : undefined
-    const authorityGrants = rawGrants === undefined
-      ? undefined
-      : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])])))
     const parts = this.#computeCommitmentParts()
     return {
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
       domains,
-      authorityGrants,
-      declaredCapabilities: this.#authorityView?.declaredCapabilities(Number.MAX_SAFE_INTEGER),
+      whoMay: this.#authorityView?.whoMay(Number.MAX_SAFE_INTEGER),
     }
   }
 
@@ -3582,12 +3576,39 @@ export class LogSession {
       // Those of the capture, so nested reads run the programs bound then
       topicPrograms: captured.topicPrograms,
       label: captured.label,
-      authorityGrants: snapshot.authorityGrants,
-      declaredCapabilities: snapshot.declaredCapabilities,
+      whoMay: snapshot.whoMay,
       foldHeads: captured.foldHeads,
       results: captured.results(topic),
       ...(domains === undefined ? {} : { domains }),
     }), read))
+  }
+
+  /** The word that `command` of `topic` needs besides `write`, as the program says that runs it now. Null: none, and always so for a batch program, whose entries no right of the log decides. */
+  async needOf(topic: string, command: string): Promise<string | null> {
+    this.#assertOpen()
+    const domain = this.readDomainOf(topic) ?? this.domainOf(topic)
+    if (this.#arriving.has(domain)) await this.arrived([domain])
+    if (this.#deferredFoldDomains.has(domain)) await this.flushDeferredFolds(domain)
+    const engine = this.#engines.get(domain)?.ahead
+    if (engine === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    const hash = engine.programAt(topic)
+    return this.#needIn(hash === undefined ? undefined : this.#modulePrograms?.get(hash, domain), topic, command, { label: engine.label, topicStates: () => engine.topicStates() })
+  }
+
+  /** `needOf`, of the program that runs `topic` in a captured snapshot. */
+  async needAtSnapshot(snapshot: StateSnapshot, topic: string, command: string): Promise<string | null> {
+    this.#assertOpen()
+    const domain = domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true) ?? this.domainOf(topic), captured = snapshot.domains.get(domain)
+    if (captured === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    return this.#needIn(captured.programOf(topic), topic, command, { label: captured.label, topicStates: () => captured.states })
+  }
+
+  async #needIn(program: LogProgram | undefined, topic: string, command: string, source: ReadSource): Promise<string | null> {
+    // The fold does these itself: no program of the topic runs
+    if (command === SET_REDUCER || command === ACK_OUTBOX) return null
+    if (program === undefined) throw topicNotQueryable(topic)
+    if (isBatch(program)) return null
+    return this.#requested(() => this.#faultingIn(source, async () => (await program.needsOf?.(command, null, source.label) ?? [])[0] ?? null, new Set([topic])))
   }
 
   /**
@@ -5300,9 +5321,27 @@ export class LogSession {
       ...(state === undefined ? {} : { state }), ...(sealed === undefined ? {} : { sealed }), ...(owner === undefined ? {} : { owner }), ...(below === undefined ? {} : { below }),
     }
     const content = contentResourceHashes([input]), isPrivate = this.#modulePrograms !== null && this.#states.epochs(this.domainOf(topic)) !== null
+    if (input.program !== undefined) await this.#refuseUnreadableNeeds(topic, input.program)
     // In a private domain it goes out with the write, what is private of it as sealed copies (`authorCommand`)
     if (content.length > 0 && !isPrivate) await this.#contentAhead(content)
     return { topic, command: SET_REDUCER, input, content }
+  }
+
+  /**
+   * Refuses a program whose needs nobody could read (`COMMAND_NEEDS_INVALID`) before it is signed: all its commands would be refused, by every device. The log
+   * decides that for itself, so what this device can't look at here says nothing.
+   */
+  async #refuseUnreadableNeeds(topic: string, program: ReducerProgram): Promise<void> {
+    const domain = this.domainOf(topic)
+    const ref = this.#rulesAt(domain, { position: Number.MAX_SAFE_INTEGER, dateMs: this.#now() }).interpreter?.(program.interpreter) ?? null
+    if (this.#modulePrograms === null || ref === null || ref === BATCH_INTERPRETER_REF) return
+    const kept: KeptProgram = { ...program, interpreterHash: ref.slice('cas:sha256-'.length) }
+    try {
+      const made = await this.#ownProgram(bindingOfOwn({ programHash: bindingProgramHash({ ...program, interpreterRef: ref }), program: kept, revision: 0 }, domain))
+      if (!isBatch(made)) await made.needsOf?.('', null, domainLabel(this.#domainSpecs.get(domain)!))
+    } catch (error) {
+      if (error instanceof ProgramRejectedError) throw error
+    }
   }
 
   /**
@@ -7110,7 +7149,7 @@ export class LogSession {
     const view = this.#authorityView, unread = this.readRules ? {} : { unread: true as const }
     const fuel = this.#factFuel(domain, view?.atTime(place.position, place.placeMs).registers)
     if (view === null) return {
-      ...unread, fuel: () => fuel, admit: () => ({}), can: () => true, person: () => null, domainOf: name => this.domainOf(name),
+      ...unread, fuel: () => fuel, admit: () => ({}), standsAs: () => ({}), can: (_who, word) => (isWord(word) ? true : null), words: () => [...LOG_WORDS].sort(), holders: () => [], inCircle: () => false, domainOf: name => this.domainOf(name),
       introduces: (author, account) => ({ holds: true, free: true, binds: false, owner: account === null ? deviceSubjectOf(author) : `acct:${account}`, trusted: true, key: deviceSubjectOf(author) }),
       interpreter: name => (name === DEFAULT_INTERPRETER ? this.#genesis.interpreter : null),
     }
@@ -7373,8 +7412,7 @@ export class LogSession {
       label: engine.label,
       topics: queryTopics(states, name => read.add(name)),
       topicPrograms,
-      authorityGrants: this.#authorityView?.grants(authorityTimeMs),
-      declaredCapabilities: this.#authorityView?.declaredCapabilities(authorityTimeMs),
+      whoMay: this.#authorityView?.whoMay(authorityTimeMs),
       foldHeads: engine.foldHeads(),
       results: engine.getTopicResults(topic),
       ...(domains === undefined ? {} : { domains }),
@@ -14504,6 +14542,7 @@ export class LogSession {
       queryEngine: (...args) => this.#queryEngine(...args),
       captureSnapshot: () => this.captureSnapshot(),
       queryAtSnapshot: (...args) => this.queryAtSnapshot(...args),
+      needAtSnapshot: (...args) => this.needAtSnapshot(...args),
       commitmentParts: engines => this.#computeCommitmentParts(engines),
       now: this.#now,
       getGroupKey: (...args) => this.getGroupKey(...args),
@@ -15110,6 +15149,6 @@ function commandView(entry: LogEntry): { readonly writing: LogEntry; readonly im
 function commandParts({ commands }: LogEntry, hidden: boolean, outcomeOf: (index: number) => CommandOutcomeRecord | undefined): SettledCommand['parts'] {
   return commands.map(({ topic, command, input }, index) => {
     const outcome = outcomeOf(index)
-    return { topic, command, ...(hidden ? {} : { input }), ...(outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}), ...(outcome.at !== undefined ? { at: outcome.at } : {}) }) }
+    return { topic, command, ...(hidden ? {} : { input }), ...(outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}), ...(outcome.lacks !== undefined ? { lacks: outcome.lacks } : {}), ...(outcome.at !== undefined ? { at: outcome.at } : {}) }) }
   })
 }

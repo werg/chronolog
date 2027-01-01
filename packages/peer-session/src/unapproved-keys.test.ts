@@ -70,7 +70,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const phone = createLogIdentity()
     const c = await p.open(phone)
     await c.join({ accountId: OWNER, attestation: p.attest(phone) })
-    expect(c.isWriter()).toBe(false)
+    expect(c.can('write')).toBe(false)
     await p.a.sync()
     await p.a.approveJoin(phone.publicKeyHex)
     await c.sync()

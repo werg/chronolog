@@ -1,0 +1,73 @@
+import { expect, it } from 'vitest'
+import { checkedApplicationInputSchema, type ApplicationInputSchema } from '@chronolog/authority'
+import { isWord } from '@chronolog/protocol'
+import { STANDARD_PROGRAMS } from '../std-modules.js'
+import { oneProgram } from './one-program.fixture.js'
+
+/** What is no program of a topic: other programs import it. */
+const LIBRARIES = ['chronolog/reducer', 'chronolog/schema', 'chronolog/rls', 'chronolog/sqlite-helpers']
+/** It keeps a state and takes no commands. */
+const SILENT = 'chronolog/upgrade-planner'
+/** Every command of every standard program, and the word that it needs besides `write`. Where that depends on what the command is given, the program asks itself. */
+const NEEDS: Readonly<Record<string, Readonly<Record<string, string | null>>>> = {
+  'chronolog/publications signedReleases': { publish: null, rollback: null, configureBranch: null, deleteBranch: 'bind', setDefaultBranch: 'bind', setRoute: 'bind', deleteRoute: 'bind' },
+  'chronolog/sql sqlDatabase': { exec: null, migrate: 'bind', setRls: 'bind', setPolicies: 'bind', setConfig: 'bind', resolveConflict: null, applyFrom: null },
+  'chronolog/sql sqlDatabaseComponent': { exec: null, migrate: 'bind', setRls: 'bind', setPolicies: 'bind', setConfig: 'bind', resolveConflict: null, applyFrom: null },
+  'chronolog/crdt lwwMap': { set: null, delete: null, merge: null },
+  'chronolog/crdt orSet': { add: null, remove: null },
+  'chronolog/crdt pnCounter': { increment: null, decrement: null },
+  'chronolog/crdt orderedList': { insert: null, update: null, move: null, delete: null },
+  'chronolog/text collaborativeText': { insert: null, delete: null, insertAt: null, deleteRange: null, setAnchor: null },
+  'chronolog/accounts doubleEntryAccounts': { createAccount: null, post: null, hold: null, captureHold: null, releaseHold: null, grantAllowance: 'bind', spendFromAllowance: null, reclaimAllowance: 'bind' },
+  'chronolog/workflow stateMachine': { configure: 'bind', create: null, transition: null, expire: null },
+  'chronolog/vfs default': { assertReads: null, mkdir: null, writeFile: null, writeRange: null, append: null, truncate: null, writeTree: null, symlink: null, chmod: null, utimes: null, move: null, delete: null, resolveConflict: null, applyFrom: null },
+  'chronolog/proc-tree default': { spawn: null, step: null, deliver: null, resize: null, signal: null, fork: null, setPermissions: null },
+  'chronolog/source sourceRepo': { push: null, deleteRef: null, setDefaultBranch: 'bind', setMirror: null, applyFrom: null },
+  'chronolog/builders attestedBuilders': { configure: 'bind', addBuilder: 'bind', removeBuilder: 'bind', claim: null, challenge: null, vote: null, reopen: null, fault: 'bind', pardon: 'bind' },
+  'chronolog/registry packageRegistry': { publish: null, attest: null, revoke: null, applyFrom: null },
+  'chronolog/registry packageRegistryComponent': { publish: null, attest: null, revoke: null, applyFrom: null },
+  'chronolog/release-channel releaseChannel': { configure: null, recordBuild: null, recordAudit: null, stage: 'bind', approve: 'bind', publishAdvisory: 'bind', yank: 'bind' },
+  'chronolog/votes default': { voice: null, count: null },
+  'chronolog/private-state default': { advance: null, spend: null, keep: null, vouch: null, add: null },
+  'chronolog/quotas tokenBucketQuotas': { consume: null },
+  'chronolog/effects effects': { release: null },
+}
+const programOf = (key: string): readonly [string, string] => key.split(' ') as [string, string]
+
+it('no standard program is left out of the table', () => {
+  expect([...new Set([...Object.keys(NEEDS).map(key => programOf(key)[0]), ...LIBRARIES, SILENT])].sort()).toEqual(Object.keys(STANDARD_PROGRAMS).sort())
+})
+
+it.each(Object.keys(NEEDS))('%s says what each of its commands needs', async key => {
+  const program = await oneProgram(...programOf(key))
+  try {
+    const { commands } = await program.describe()
+    expect(Object.fromEntries(commands.map(({ name, needs }) => [name, needs ?? null]))).toEqual(NEEDS[key])
+    expect(new Set(commands.map(({ name }) => name)).size).toBe(commands.length)
+    for (const { needs } of commands) if (needs !== undefined) expect(isWord(needs)).toBe(true)
+  } finally { program.dispose() }
+})
+
+it.each(['publications signedReleases', 'source sourceRepo', 'builders attestedBuilders', 'release-channel releaseChannel', 'quotas tokenBucketQuotas'])('chronolog/%s describes what its commands take', async key => {
+  const program = await oneProgram(...programOf(`chronolog/${key}`))
+  try {
+    for (const { name, input } of (await program.describe()).commands) expect(() => checkedApplicationInputSchema(input as ApplicationInputSchema), name).not.toThrow()
+  } finally { program.dispose() }
+})
+
+it('the upgrade planner describes nothing, since it takes no commands', async () => {
+  const program = await oneProgram(SILENT)
+  try { await expect(program.describe()).rejects.toThrow('vm:missing_method:describe') } finally { program.dispose() }
+})
+
+const reducerWith = (entry: string) => `import { defineReducer } from 'chronolog/reducer'; export default defineReducer({ commands: { retire: { ${entry} run: state => state }, add: state => state } });`
+const sqlWith = (entry: string) => `import { defineSqlReducer } from 'chronolog/sqlite-helpers'; export default defineSqlReducer({ commands: { retire: { ${entry} run: () => undefined }, add: () => undefined } });`
+it.each([['defineReducer', reducerWith], ['defineSqlReducer', sqlWith]] as const)('%s gives a need on as it was written, and takes no condition that it doesn\'t know', async (_name, source) => {
+  for (const [entry, needs] of [[`needs: 'bind',`, 'bind'], [`needs: ['bind'],`, ['bind']], ['', undefined]] as const) {
+    const program = await oneProgram(source(entry))
+    // What is no word goes on too, so that the host refuses it: left out it would be a command for everybody
+    try { expect((await program.describe()).commands.map(({ name, needs: said }) => [name, said])).toEqual([['retire', needs], ['add', undefined]]) } finally { program.dispose() }
+  }
+  const program = await oneProgram(source(`onlyFor: 'bind',`))
+  try { await expect(program.describe()).rejects.toThrow(/INVALID: retire\.onlyFor/u) } finally { program.dispose() }
+})

@@ -5,7 +5,7 @@ import { evaluateLogAuthority } from './log-entries.js'
 import { describe, expect, it } from 'vitest'
 import { ANYONE, NEVER, PAGE, SIGNED_IN, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { RIGHTS_REF, rightsWork } from '@chronolog/authority/rights'
-import { cohortUntil } from './authority-rights.js'
+import { capsOf, cohortUntil } from './authority-rights.js'
 import {
   admitAs,
   admitKeyringAs,
@@ -31,6 +31,7 @@ import {
   signInviteRedeem,
   signJoinAttestation,
   verifyHostRequestSignature,
+  visitorOf,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
@@ -655,7 +656,7 @@ describe('a page that holds every account back', () => {
     const attestation = { issuerHex: issuer.publicKeyHex, issuedAtMs: 1_000, expiresAtMs: 61_000,
       signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: fresh.publicKeyHex, accountId: 'acct:owner', issuedAtMs: 1_000, expiresAtMs: 61_000 }) }
     const fact = written(fresh, { logId: LOG, domain: 'app', at: 1_000, commands: [{ topic: 'book', command: 'sign', input: 1 }], notes: [credentialNote('acct:owner', attestation)] })
-    const standing = (regs = s.regs()) => [guestStanding(genesis, regs, fact.said, 'book', 1_000)?.joins?.caps.includes('write') ?? false,
+    const standing = (regs = s.regs()) => [guestStanding(genesis, regs, fact.said, 'book', 1_000)?.joins ?? false,
       pageOpensTo(genesis, regs, fresh.publicKeyHex, 'acct:owner', 1_000), canDecideDerivation(genesis, regs, fresh.publicKeyHex, { entry: fact.said, timeMs: 1_000 }),
       canDecideDerivation(genesis, regs, fresh.publicKeyHex), opensWrites(regs)]
     expect(standing()).toEqual([false, false, false, false, false])
@@ -1946,7 +1947,9 @@ describe('the decide capability', () => {
     // An open page: @anyone's writer grant decides for any key, whose first write joins as a writer
     expect(s.submit(s.owner, [grant(ANYONE, 'writer')]).ok).toBe(true)
     expect(decides(anon)).toBe(true)
-    expect(guestStanding(s.genesis, s.regs(), written(anon, { logId: LOG, domain: 'notes', at: 1_000 }).said, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'introduce', 'read', 'write'] } })
+    const first = written(anon, { logId: LOG, domain: 'notes', at: 1_000 }).said, visitor = visitorOf(s.genesis, s.regs(), first, 1_000)!
+    expect(guestStanding(s.genesis, s.regs(), first, 'notes', 1_000)).toEqual({ account: null, joins: true })
+    expect([visitor.account, capsOf(visitor.state, pidOf(anon), PAGE, 1_000)]).toEqual([null, ['decide', 'introduce', 'read', 'write']])
     expect(s.submit(s.owner, [revokeGrant(ANYONE, 'writer')]).ok).toBe(true)
     expect(decides(anon)).toBe(false)
 
@@ -1975,7 +1978,7 @@ describe('the decide capability', () => {
     const s = setup({ grants: OPEN })
     const guest = createLogIdentity()
     const fact = written(guest, { logId: LOG, domain: 'notes', at: 1_000 }).said
-    expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'introduce', 'read', 'write'] } })
+    expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toEqual({ account: null, joins: true })
     expect(s.submit(s.owner, [{ relation: 'ban', subject: `pid:${guest.id}`, banned: true }]).ok).toBe(true)
     expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toBeUndefined()
   })

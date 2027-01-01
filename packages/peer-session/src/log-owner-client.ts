@@ -4,7 +4,7 @@ import type { LogDraft, LogDraftOptions, LogDraftsApi } from './log-drafts.js'
 import { errorDetails, operationError, SessionError, unknownTopic } from './operation-error.js'
 import { otherBuild } from './port-protocol.js'
 import { assertKnownOptions, bytesToHex, domainLookup, optionKeys, ROOT_TOPIC, type PrincipalId, type StepName } from '@chronolog/canonical'
-import { grantsHeld } from './grants-held.js'
+import { askedRight, type AskingRight, mayByWire, mayWithout } from './asked-right.js'
 import type { BlobReference } from './content.js'
 import type {
   LogApplicationSession,
@@ -75,6 +75,7 @@ import {
   type Snapshot,
   type WireLease,
   type WireOperation,
+  type WireRights,
 } from './log-owner-protocol.js'
 
 /** A lease the owner holds for this client (`LogDemand`): the same calls, each a round trip. */
@@ -138,10 +139,11 @@ export interface RemoteLogApplication extends Omit<PlainCalls, 'results' | 'crea
     retry(operationId: string): Promise<RemoteLogOperation | null>
     subscribe(params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection>
   }
-  can(capability: string, principalHex?: string): boolean
-  isAdministrator(principalHex?: string): boolean
-  isWriter(principalHex?: string): boolean
-  isReader(principalHex?: string): boolean
+  /**
+   * `LogApplicationSession.can`, at once, from what the owner told this client: of its own device everywhere, of others on the whole page. Of others at one
+   * topic, and of a place where nothing is, it knows nothing and throws `RIGHTS_NOT_HERE`: `rights` asks the owner.
+   */
+  can(word: string, asking?: AskingRight): boolean
   isMember(principalHex?: string): boolean
   /** The log's signed facts with the statements that settled them, for `verifyLogHistory` (`LogApplicationSession.exportHistory`). */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport>
@@ -281,7 +283,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>()
   let topics: Record<string, unknown> = {}
   let lastOps: Record<string, string | null> = {}
-  let grants: Readonly<Record<string, readonly string[]>> = {}
+  let rights: WireRights | null = null
   let revision: LogRevision
   let status: LogApplicationStatus
   const changeListeners = new Set<(change: LogChange) => void>()
@@ -339,7 +341,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         }
         topics = nextTopics
         lastOps = nextLastOps
-        if (m.grants !== undefined) grants = m.grants
+        if (m.rights !== undefined) rights = m.rights
         revision = m.change.revision
         each(changeListeners, m.change)
       } else if (m.event === 'refusal') {
@@ -365,7 +367,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         branchChangeListeners.get(m.branchId)?.(m.pending)
       } else {
         // Membership changes (a join, a removal) arrive with the status that follows them
-        if (m.grants !== undefined) grants = m.grants
+        if (m.rights !== undefined) rights = m.rights
         status = m.status
         each(statusListeners, status)
       }
@@ -463,7 +465,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   }).finally(() => clearTimeout(timer))
   topics = { ...first.topics }
   lastOps = { ...first.lastOps }
-  grants = first.grants
+  rights = first.rights
   revision = first.revision
   status = first.status
   // Presence and links arrive atomically in the initial snapshot (1 RTT, covered by timeoutMs)
@@ -509,7 +511,11 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
           materialized: options => abortableCall<LogMaterialized>('operation.materialized', options ?? {}, w.operationId).catch(error => { throw operationError(error, w.operationId, 'materialized') }),
           finalized: options => abortableCall<LogMaterialized>('operation.finalized', options ?? {}, w.operationId).catch(error => { throw operationError(error, w.operationId, 'finalized') }),
         }
-  const can = (capability: string, principalHex: string = first.publicKeyHex) => grantsHeld(grants, principalHex).includes(capability)
+  /** `without`: what holds where nobody has read the log's authority, as the owner's session and its views say it. */
+  const mayIn = (known: WireRights | null, without: boolean, word: string, asking: AskingRight | undefined): boolean => {
+    const asked = askedRight(asking, first.publicKeyHex)
+    return known === null ? mayWithout(without, word) : mayByWire(known, first.publicKeyHex, word, asked)
+  }
   const onChange = (listener: (change: LogChange) => void) => {
     changeListeners.add(listener)
     return () => {
@@ -642,7 +648,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly bindingsRoot: string
       readonly topics: readonly string[]
       readonly states: Readonly<Record<string, unknown>>
-      readonly grants: Readonly<Record<string, readonly string[]>>
+      readonly rights: WireRights | null
       readonly at?: LogMomentView['at']
       readonly cost?: LogMomentView['cost']
     }>('readView.open', target, revision.stateRoot, of === undefined ? undefined : { branch: of.id, since: of.last?.id ?? null }, options)
@@ -695,16 +701,20 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         const domain = domainLookup(new Set(opened.begin))(name)
         return Object.hasOwn(opened.evidence, domain) ? opened.evidence[domain] : undefined
       },
-      can: (capability: string, principalHex = first.publicKeyHex) => {
+      can: (word: string, asking?: AskingRight) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        return grantsHeld(opened.grants, principalHex).includes(capability)
+        return mayIn(opened.rights, true, word, asking)
       },
+      needOf: (topic: string, command: string) =>
+        released
+          ? Promise.reject(new Error('READ_VIEW_RELEASED'))
+          : call<string | null>('readView.needOf', opened.id, topic, command),
       release: () => {
         if (released) return
         released = true
         void call('readView.release', opened.id).catch(() => {})
       },
-      ...(opened.at !== undefined ? { at: opened.at, cost: opened.cost!, grants: opened.grants } : {}),
+      ...(opened.at !== undefined ? { at: opened.at, cost: opened.cost! } : {}),
     }
   }
 
@@ -830,11 +840,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         },
       }),
     },
-    can,
-    isAdministrator: p => can('admin', p),
-    isWriter: p => can('write', p),
-    isReader: p => can('read', p),
-    isMember: (p = first.publicKeyHex) => grantsHeld(grants, p).length > 0,
+    can: (word, asking) => mayIn(rights, false, word, asking),
+    isMember: who => rights !== null && Object.hasOwn(rights.page, askedRight(who === undefined ? {} : { who }, first.publicKeyHex).who),
     exportHistory: request => call('exportHistory', request),
     simulate: submission => abortableCall<LogTrial>('simulate', submission),
     whoSigns: () => call('whoSigns'),

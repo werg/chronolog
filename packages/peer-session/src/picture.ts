@@ -9,6 +9,7 @@
  * never read one.
  */
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import type { AskingRight } from './asked-right.js'
 import type { LogReadEventsOptions, LogReadView, LogReadViewQuery, LogReadViewQueryResult, ReadTopicSource } from './log-application.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import { profilePictures, type PictureStore } from './browser-profile.js'
@@ -157,6 +158,7 @@ export function pictureView(pictures: readonly Picture[]): { readonly view: LogR
     readEvents: () => Promise.resolve().then(() => miss('readEvents')),
     evidenceForDomain: () => miss('evidenceForDomain'),
     can: () => miss('can'),
+    needOf: () => Promise.resolve().then(() => miss('needOf')),
     release: () => {},
   }
   return { view, missed: () => first }
@@ -193,7 +195,8 @@ export function askedOf<View extends LogReadView>(live: View): {
     topicLastOpId: (topic: string) => { note(topic, undefined); return live.topicLastOpId(topic) },
     readEvents: (options?: LogReadEventsOptions) => { answerable = false; return live.readEvents(options) },
     evidenceForDomain: (name?: string) => { answerable = false; return live.evidenceForDomain(name) },
-    can: (capability: string, principalHex?: string) => { answerable = false; return live.can(capability, principalHex) },
+    can: (word: string, asking?: AskingRight) => { answerable = false; return live.can(word, asking) },
+    needOf: (topic: string, command: string) => { answerable = false; return live.needOf(topic, command) },
   }
   return {
     view,

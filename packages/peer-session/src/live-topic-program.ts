@@ -3,7 +3,7 @@
  * digest of a saved state. A bound reducer is one as it stands (`reducerProgram`): its state is a value nobody changes, so a save is
  * that value.
  */
-import { SovereignFuelMeter, type DomainFoldContext, type DomainFoldHeads, type FactLabel } from '@chronolog/kernel'
+import { SovereignFuelMeter, type DomainFoldContext, type DomainFoldHeads, type FactLabel, type WhoMay } from '@chronolog/kernel'
 import type { ModuleProgram } from './log-programs.js'
 
 /** So many equal ones after another. */
@@ -112,7 +112,7 @@ export function reducerProgram(reduce: LiveReduce): LiveProgram {
  * told nothing that would be otherwise in the log: no author, no time, no other topic and no rights. `heavy` hears the fuel of a tick.
  */
 export function boundReduce(programOf: () => ModuleProgram, at: { readonly domain: string; readonly topic: string; readonly label: FactLabel; readonly command: string; readonly named?: boolean; readonly maxFuel: number }, spent?: (fuelPerTick: number) => void): LiveReduce {
-  const none: ReadonlyMap<string, string> = new Map(), heads = { known: false, topics: new Map(), authors: new Map() } as unknown as DomainFoldHeads
+  const none: ReadonlyMap<string, string> = new Map(), nobody: WhoMay = { can: () => false, words: () => [], holders: () => [], inCircle: () => false }, heads = { known: false, topics: new Map(), authors: new Map() } as unknown as DomainFoldHeads
   const { domain, topic, label, command, named, maxFuel } = at
   return async (state, said) => {
     const input = named === true ? { command, arguments: said } : said
@@ -121,8 +121,8 @@ export function boundReduce(programOf: () => ModuleProgram, at: { readonly domai
       authorHex: '0'.repeat(64) as DomainFoldContext['authorHex'], factId: '0'.repeat(64), request: { id: 'live' }, opId: '0'.repeat(64),
       updates: [{ topic, command, input }], updateIndex: 0, expects: [], content: [], above: [], shown: [], resultOf: () => undefined,
       effectiveTimeMs: 0, clockMs: 0, domain, label, topic, meter,
-      readableTopics: () => ({}), authorityGrants: () => undefined, declaredCapabilities: () => undefined, topicPrograms: () => none,
-      foldHeads: () => heads, can: () => false, readTopic: () => undefined, beforeWork: () => { /* nothing before it can still change */ },
+      readableTopics: () => ({}), whoMay: nobody, topicPrograms: () => none,
+      foldHeads: () => heads, readTopic: () => undefined, beforeWork: () => { /* nothing before it can still change */ },
     }
     const out = await programOf().reduce(state, command, input, ctx)
     let ticks = 0

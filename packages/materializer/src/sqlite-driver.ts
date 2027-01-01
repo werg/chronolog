@@ -50,7 +50,9 @@ export interface SqliteIntrospectionHooks {
   readonly topicLastOpId?: (name: string) => string | null
   readonly authorLastOpId?: (author: string) => string | null
   readonly topicQueryJson?: (topic: string, inputJson: string) => string | null
-  readonly can?: (capability: string, actor: string) => boolean
+  /** `at`: a place as a program writes it, or undefined for the topic that runs. It throws for what is no word or no place. */
+  readonly can?: (word: string, who: string, at?: string) => boolean
+  readonly inCircle?: (circle: string, who: string) => boolean
   readonly topics?: readonly { readonly topic: string; readonly lastOpId: string | null; readonly stateJson: string }[]
 }
 

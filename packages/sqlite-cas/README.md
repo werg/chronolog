@@ -9,9 +9,10 @@ Deterministic stock SQLite with FTS5 and `sqlite-vec`, compiled to a static `sql
   - `random()` and `randomblob()` are disabled.
   - `xCurrentTime` and `localtime` resolve to the signed operation's UTC `op_time()`.
   - `changes()` and `last_insert_rowid()` reset on every `openDb()`.
-- **Introspection bound by the kernel:** scalar functions `actor()`, `op_id()`, `operation_id()`, `op_time()`, `tx_visibility()`, `chronolog_can(capability[, actor])`, `chronolog_topic(name)`, `chronolog_topic_last_op(name)`, `chronolog_author_last_op([author])` and `chronolog_topic_query(topic[, input_json])`, plus two eponymous read-only virtual tables:
+- **Introspection bound by the kernel:** scalar functions `actor()`, `op_id()`, `operation_id()`, `op_time()`, `tx_visibility()`, `chronolog_can(word[, who[, at]])`, `chronolog_in_circle(id[, who])`, `chronolog_topic(name)`, `chronolog_topic_last_op(name)`, `chronolog_author_last_op([author])` and `chronolog_topic_query(topic[, input_json])`, plus two eponymous read-only virtual tables:
   - `chronolog_tx(op_id, author, author_timestamp_ms, operation_id, visibility, fact_id)`: the current transaction. `fact_id` is the id the fold's last-write lookups (`chronolog_topic_last_op`, `chronolog_author_last_op`) name the write by once it is accepted: a page log's `tx.factId` (shared by every part of a multi-part write), or the operation id (`op_id`) when the caller passes no fact id;
   - `chronolog_topics`: cross-topic reducer state.
+  `chronolog_can` and `chronolog_in_circle` answer as `ctx.can` and `ctx.inCircle` do: `who` is a principal id, absent or NULL the actor; `at` is a place as in `ctx.can`, absent or NULL the topic that runs. A `who` or `at` that is no text gets 0.
   `actor()` and `author` are the id of the writer's key (64 hex digits, `tx.author` in a reducer), never the key itself.
   The `chronolog_*` namespace is reserved against user DDL and DML.
 - **Last writes:** `chronolog_topic_last_op` and `chronolog_author_last_op` answer from the heads the fold keeps, as `ctx.topicLastOpId` and `ctx.authorLastOpId` do. Reading `chronolog_topics.topic` does not load its revision column. Row revisions such as `_last_op_id`, audit tables and conflict rows are ordinary application data.

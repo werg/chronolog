@@ -2,9 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
 import { effectId } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
-import type { DomainAuthorHead } from '@chronolog/kernel'
+import type { DomainAuthorHead, WhoMay } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, OperationalTimeoutError, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
+import { mayAll } from './who-may.fixture.js'
 
 const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
 
@@ -140,22 +141,115 @@ describe('QuickJsSandbox ctx', () => {
     expect(await sandbox.invoke(input({ exportName: 'deep' }))).toMatchObject({ ok: false, code: 'vm:stack_exhausted' })
   })
 
-  it('binds grants and effect identity to each invocation', async context => {
+  it('binds rights and effect identity to each invocation', async context => {
     const { sandbox, input } = await setup(`
       export default { reduce(state, tx, ctx) {
-        if (!ctx.can('writer')) ctx.reject('denied');
+        if (!ctx.can('write')) ctx.reject('denied');
         return { ok: true, state: [ctx.topic('t'), ctx.effectId('send'), ctx.effectId('other')] };
       } };
     `)
     context.onTestFinished(() => sandbox.dispose())
-    const run = (grants: string[]) => value(sandbox, input({
-      topics: { t: 3 }, authorityGrants: { [TX.author]: grants },
+    const run = (words: string[]) => value(sandbox, input({
+      topic: 't', topics: { t: 3 }, whoMay: mayAll({ [TX.author]: words }),
       tx: { ...TX, factId: 'cd'.repeat(32), updateIndex: 2 },
     }))
-    expect(await run(['writer'])).toEqual({ ok: true, state: [
+    expect(await run(['write'])).toEqual({ ok: true, state: [
       3, ...['send', 'other'].map(slot => bytesToHex(effectId(hexToBytes('cd'.repeat(32)), 2, slot))),
     ] })
     expect(await run([])).toMatchObject({ ok: false, code: 'denied' })
+  })
+
+  const ANN = 'a1'.repeat(32), CIRCLE = `circle:${'c'.repeat(64)}:${'d'.repeat(32)}`
+  /** Rights that differ by the place. */
+  const mayAt = (places: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>): WhoMay => {
+    const at = (place: string) => mayAll(places[place] ?? {})
+    return { can: (who, word, place) => at(place).can(who, word, place), words: (who, place) => at(place).words(who, place), holders: (word, place) => at(place).holders(word, place), inCircle: () => false }
+  }
+
+  it('asks for a right where the program runs, and in a nested query where that one is', async context => {
+    const { sandbox, input } = await setup(`
+      export default {
+        reduce(state, tx, ctx) {
+          return { ok: true, state: [ctx.can('bind'), ctx.can('bind', { at: 'b' }), ctx.can('bind', { at: '/' }), ctx.can('bind', { at: 'keys:k' }),
+            ctx.query('a', tx.author), ctx.query('b', tx.author), ctx.query('b', '${ANN}')] };
+        },
+        query(state, who, ctx) { return [ctx.can('bind'), ctx.can('bind', { who })]; },
+      };
+    `)
+    context.onTestFinished(() => sandbox.dispose())
+    // Both topics have the same program and the same state: an answer that was remembered for one would be taken for the other
+    const binding = { module: 'app/m' }
+    expect(await value(sandbox, input({
+      topic: 'a', topics: { a: 1, b: 1 }, topicBindings: { a: binding, b: binding },
+      whoMay: mayAt({ 'topic:a': { [TX.author]: ['bind'] }, 'topic:b': { [ANN]: ['bind'] }, 'keys:k': { [TX.author]: ['bind'] } }),
+    }))).toEqual({ ok: true, state: [true, false, false, true, [false, true], [false, false], [false, true]] })
+  })
+
+  it('says which right is missing where a program needs one, and lets no program say so by itself', async context => {
+    const { sandbox, input } = await setup(`
+      const does = {
+        need: ctx => ctx.need('bind'),
+        other: ctx => ctx.need('bind', { at: '/', who: '${ANN}' }),
+        second: ctx => { try { ctx.need('bind') } catch {} ctx.need('govern', { at: 'u' }) },
+        returned: ctx => { try { ctx.need('bind') } catch (error) { return { ok: false, code: error.code } } },
+        bare: ctx => ctx.reject('AUTHORITY_ASK'),
+        written: ctx => ctx.reject('AUTHORITY_ASK:govern@page', 'said'),
+        writtenAfter: ctx => { try { ctx.need('bind') } catch {} ctx.reject('AUTHORITY_ASK:govern@page') },
+        writtenReturned: () => ({ ok: false, code: 'AUTHORITY_ASK:govern@page', detail: 'said' }),
+        afterNested: ctx => { try { ctx.query('t', '${ANN}') } catch {} ctx.reject('AUTHORITY_ASK') },
+        held: ctx => ctx.need('write'),
+        caught: ctx => { try { ctx.need('bind') } catch {} },
+        otherCode: ctx => { try { ctx.need('bind') } catch {} ctx.reject('not_today', 'x') },
+      };
+      export default {
+        reduce(state, tx, ctx) { return does[tx.payload](ctx) ?? { ok: true, state: 1 }; },
+        query(state, who, ctx) { ctx.need('bind', who === null ? undefined : { who }); return 1; },
+      };
+    `)
+    context.onTestFinished(() => sandbox.dispose())
+    const over = { topic: 't', topics: { t: 1 }, topicBindings: { t: { module: 'app/m' } }, whoMay: mayAll({ [TX.author]: ['read', 'write'] }) }
+    const run = (payload: string) => sandbox.invoke(input({ ...over, payload }))
+    const missing = (code: string, lacks: object) => ({ ok: true, value: { ok: false, code }, lacks }), here = { word: 'bind', at: 'topic:t', by: 't' }
+    expect(await run('need')).toEqual(missing('AUTHORITY_ASK:bind@topic:t', here))
+    expect(await run('returned')).toEqual(missing('AUTHORITY_ASK:bind@topic:t', here))
+    expect(await run('other')).toEqual(missing('AUTHORITY_ASK:bind@page', { word: 'bind', at: 'page', who: ANN, by: 't' }))
+    expect(await run('second')).toEqual(missing('AUTHORITY_ASK:govern@topic:u', { word: 'govern', at: 'topic:u', by: 't' }))
+    for (const forged of ['bare', 'written', 'writtenAfter', 'writtenReturned', 'afterNested']) expect(await run(forged), forged).toEqual({ ok: true, value: { ok: false, code: 'program:reserved_code' } })
+    for (const fine of ['held', 'caught']) expect(await run(fine), fine).toEqual({ ok: true, value: { ok: true, state: 1 } })
+    expect(await run('otherCode')).toEqual({ ok: true, value: { ok: false, code: 'not_today', detail: 'x' } })
+    // A query has no author: it needs something of somebody it names
+    const { tx: _tx, ...query } = input({ ...over, method: 'query' })
+    expect(await sandbox.invoke({ ...query, payload: ANN })).toEqual({ ok: false, code: 'AUTHORITY_ASK:bind@topic:t', lacks: { ...here, who: ANN } })
+    expect(await sandbox.invoke(query)).toMatchObject({ ok: false, code: 'reducer:crash', detail: expect.stringContaining('capability:nobody') as string })
+  })
+
+  it('takes only words, places and circles that there are, and a principal only by its name', async context => {
+    const { sandbox, input } = await setup(`
+      export default { reduce(state, tx, ctx) {
+        const ask = fn => { try { return fn(); } catch (error) { return error.message.split(': ')[0]; } };
+        return { ok: true, state: {
+          unknown: ['administrator', 'scope:x', 'agent', 'crm.nowhere', '${CIRCLE}'].map(word => ask(() => ctx.can(word))),
+          known: ['bind', 'do:post', 'crm.sales'].map(word => ask(() => ctx.can(word))),
+          asking: [tx.author, null, ['x'], 5, () => 1, { topic: 't' }, { who: 5 }, { at: null }].map(asking => ask(() => ctx.can('write', asking))),
+          fine: [undefined, {}, { at: 't' }, { who: tx.author }].map(asking => ask(() => ctx.can('write', asking))),
+          place: ask(() => ctx.can('write', { at: '' })),
+          circle: [ask(() => ctx.inCircle('${CIRCLE}')), ask(() => ctx.inCircle('${CIRCLE}', '${ANN}')), ask(() => ctx.inCircle('friends')), ask(() => ctx.inCircle('${CIRCLE}', { who: tx.author }))],
+          tx: [tx.agent, tx.confirmed === undefined],
+        } };
+      } };
+    `)
+    context.onTestFinished(() => sandbox.dispose())
+    const over = { topic: 't', tx: { ...TX, agent: true } } as const
+    const wrong = { unknown: Array(5).fill('capability:unknown') as string[], asking: Array(8).fill('capability:asking') as string[], place: 'capability:place', tx: [true, true] }
+    expect(await value(sandbox, input({ ...over, whoMay: mayAll({ [TX.author]: ['write'], [ANN]: ['crm.sales'] }, { [CIRCLE]: [TX.author] }) }))).toEqual({ ok: true, state: {
+      ...wrong, known: [false, true, false], fine: [true, true, true, true], circle: [true, false, 'capability:circle', 'capability:asking'],
+    } })
+    // Without rights nobody holds anything, and no word of a log's own is known
+    expect(await value(sandbox, input(over))).toEqual({ ok: true, state: {
+      ...wrong, known: [false, false, 'capability:unknown'], fine: [false, false, false, false], circle: [false, false, 'capability:circle', 'capability:asking'],
+    } })
+    // And where no topic runs, a place has to be named
+    expect(await sandbox.invoke(input({ tx: over.tx, whoMay: mayAll({}) }))).toMatchObject({ ok: true, value: { state: { known: ['capability:place', 'capability:place', 'capability:place'] } } })
   })
 
   it('reads the last writes of the fold, and fails where the fold keeps none', async context => {

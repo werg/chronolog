@@ -236,7 +236,6 @@ describe('fuel usage is a function of the call alone', () => {
           label: 'public', domain: 'app', topic: 'w', settled: true, meter,
           beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: 3 }),
           topicPrograms: () => new Map([['other', other.programHash]]),
-          authorityGrants: () => undefined, declaredCapabilities: () => undefined,
           foldHeads: () => undefined,
           factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: `cmd${i}` },
           effectiveTimeMs: 1_000 + i, clockMs: 1_000 + i, updates: [{ topic: 'w', command: 'w', input: payload }], updateIndex: 0, content: [], above: [], shown: [],

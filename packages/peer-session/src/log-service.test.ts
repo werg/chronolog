@@ -9,7 +9,7 @@ import { LogApplicationSession } from './log-application.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { notaryPolicy } from './log-anchors.js'
 import { admitAs, createAuthorityEntry } from './datalog-authority.js'
-import { ANYONE, SIGNED_IN } from '@chronolog/authority'
+import { ANYONE, PAGE, SIGNED_IN } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import { contentInStore } from './content-host.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, createPseudonym, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
@@ -124,9 +124,8 @@ describe('hosted log service', () => {
     transport.requests.length = 0
     expect(await session.submitAuthority(admitAs(second, 'reader'))).toMatchObject({ ok: true })
     expect(transport.requests).toEqual(['/log/submitEntries'])
-    const grants = session.authority!.grants(Number.MAX_SAFE_INTEGER)
-    expect(grants[first]).toContain('write')
-    expect(grants[second]).toContain('read')
+    const whoMay = session.authority!.whoMay(Number.MAX_SAFE_INTEGER)
+    expect([whoMay.can(first, 'write', PAGE), whoMay.can(second, 'read', PAGE), whoMay.can(second, 'write', PAGE)]).toEqual([true, true, false])
     await session.close()
   })
 

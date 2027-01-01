@@ -114,7 +114,7 @@ import { makeApp } from '@chronolog/ui/app'
 
 await bindRules(app, 'board', makeApp(program, 'Board').reducer)   // once, for an app with `Rules`
 await bindReleases(app, 'releases', await checkers(), spec)        // once
-await release(app, 'releases', id, file)                           // each version, by whoever has the capability `publisher`
+await release(app, 'releases', id, file)                           // each version, by whoever may `bind`
 ```
 
 Two kernels that share no code have to take the proofs, on the log as on this computer: nanoda in `lean-program.wasm` and con-ron in `lean-second.wasm`.

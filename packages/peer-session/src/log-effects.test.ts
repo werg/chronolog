@@ -33,7 +33,7 @@ const PAYMENTS = `export default {
 };`
 
 const CONFIG: EffectProgramConfig = {
-  format: 'chronolog-effect-program/v1', source: { topic: 'payments', query: 'intention' }, capability: 'administrator', destinations: ['audit', 'ledger'],
+  format: 'chronolog-effect-program/v1', source: { topic: 'payments', query: 'intention' }, word: 'bind', destinations: ['audit', 'ledger'],
 }
 
 async function setup() {
@@ -86,11 +86,11 @@ describe('effects on the page log', () => {
     expect(released.release.record).toMatchObject({ effectId: intention!.id, destination: 'ledger', payload: { amount: 5, to: 'bob' } })
     expect(released.release.settlement).toMatchObject({ kind: 'log-final', logId: app.logId, domain: '/' })
 
-    // A writer is not the configured capability: its release is refused by the program
+    // A writer lacks the word that the config names: the program refuses its release
     const other = await open(writer, new MemoryBytesStore())
     await other.sync()
     const refused = await createSessionEffects(other).request({ ...request, destination: 'ledger' })
-    expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'effect_capability_required: administrator' })
+    expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'AUTHORITY_ASK:bind@topic:effects', lacks: { word: 'bind', at: 'topic:effects' } })
 
     // A payment asked for again, on this device or another of the same person, counts once and has one effect
     const again = await app.session.authorCommand({ topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, request: app.session.requestNamed('pay-1', null) })

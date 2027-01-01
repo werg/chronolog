@@ -3,6 +3,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/reco
 import { expect, it, type TestContext } from 'vitest'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
+import { mayAll } from './who-may.fixture.js'
 
 // What `chronolog/proc-tree` keeps of a step whose output is only the end of what it wrote
 // (docs/WASI_PROCESSES.md): the whole lengths and the blob of the bytes.
@@ -27,7 +28,7 @@ async function harness(context: TestContext) {
       imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'chronolog/proc-tree', exportName: 'default',
       method: 'reduce', state, logId: LOG, topics: {}, cas, casPartition: 'public',
       config: { derive: { descriptors: [ROOT(500)] } },
-      tx: { logId: LOG, author: OWNER, authorTimestampMs: time, opId, operationId: opId }, authorityGrants: { [OWNER]: ['writer'] },
+      tx: { logId: LOG, author: OWNER, authorTimestampMs: time, opId, operationId: opId }, topic: 'procs', whoMay: mayAll({ [OWNER]: ['write'] }),
       payload: { command, arguments: args }, maxFuel: 1_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
       derive: {
         answer(request) {

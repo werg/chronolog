@@ -25,7 +25,7 @@ const PAYMENTS = `export default {
 };`
 
 const CONFIG: EffectProgramConfig = {
-  format: 'chronolog-effect-program/v1', source: { topic: 'payments', query: 'intention' }, capability: 'administrator', destinations: ['audit', 'ledger'],
+  format: 'chronolog-effect-program/v1', source: { topic: 'payments', query: 'intention' }, word: 'bind', destinations: ['audit', 'ledger'],
 }
 
 describe('ordinary pinned effect decisions', () => {

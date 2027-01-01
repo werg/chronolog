@@ -3,16 +3,17 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QuickJsSandbox, type ReducerInvocationInput } from '../quickjs-sandbox.js'
 import type { ReducerOutcome } from '../reducer-types.js'
 import { seedStandardModules } from '../std-modules.js'
+import { mayAll } from '../who-may.fixture.js'
 
 /**
- * Invoke individual standard programs, carrying forward only successful reductions. `grants` is the
- * log's authority as data (principal -> capability words), which `ctx.can` answers from.
+ * Invoke individual standard programs, carrying forward only successful reductions. `grants`: which words each
+ * principal has, at every place.
  */
 export async function standardSandbox(initial: Record<string, JsonValue>, grants: Readonly<Record<string, readonly string[]>> = {}) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const imports = await seedStandardModules(cas)
   const sandbox = new QuickJsSandbox()
-  const logId = 'ab'.repeat(32)
+  const logId = 'ab'.repeat(32), whoMay = mayAll(grants)
   const topicBindings = {
     $publications: { module: 'chronolog/publications', export: 'signedReleases' },
   }
@@ -24,7 +25,7 @@ export async function standardSandbox(initial: Record<string, JsonValue>, grants
     const result = await sandbox.invoke({
       imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
       topicBindings, moduleSpecifier: binding.module, exportName: binding.export, method, logId,
-      state: topics[topic] ?? null, payload, topics, authorityGrants: grants, ...(tx === undefined ? {} : { tx }),
+      state: topics[topic] ?? null, payload, topics, topic, whoMay, ...(tx === undefined ? {} : { tx }),
       cas, casPartition: 'public', readOnly: method !== 'reduce',
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })

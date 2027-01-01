@@ -1,4 +1,5 @@
 import { getOwn } from '../../../../canonical/src/own-key.ts';
+import { holds, needWord } from './shared/holds.mjs';
 
 /**
  * Deterministic per-author token-bucket rate limiter, payload-size quota & moderation helpers
@@ -38,15 +39,15 @@ export function consumeTokenBucket(buckets, actor, nowMs, { capacity = 60, refil
 
 /**
  * One-line guard for open/public collaborative reducers: enforces payload size cap and
- * per-author cooldown/token bucket. Administrators are exempt; so are holders of `moderator`, a
- * capability the application names (`ctx.can(moderator, author)`), when it names one.
+ * per-author cooldown/token bucket. Whoever may `bind` is exempt, and whoever holds `moderator` (a word,
+ * `moderate` if the application names none; null: nobody more) is from the cooldown. A guest is no moderator, unless `guests` is true.
  */
-export function enforcePublicQuota(buckets, tx, ctx, { maxPayloadBytes = 16384, minIntervalMs = 0, capacity = 0, refillPerSec = 1, maxBuckets = 2048, moderator = null } = {}) {
-  if (ctx.can('administrator', tx.author)) return { ok: true, buckets: buckets || {} };
+export function enforcePublicQuota(buckets, tx, ctx, { maxPayloadBytes = 16384, minIntervalMs = 0, capacity = 0, refillPerSec = 1, maxBuckets = 2048, moderator = 'moderate', guests = false } = {}) {
+  if (ctx.can('bind')) return { ok: true, buckets: buckets || {} };
   if (maxPayloadBytes > 0 && JSON.stringify(tx.payload ?? null).length > maxPayloadBytes) {
     return { ok: false, code: 'quota:payload_too_large' };
   }
-  const isMod = typeof moderator === 'string' && ctx.can(moderator, tx.author);
+  const isMod = typeof moderator === 'string' && holds(ctx, tx, moderator, {}, guests);
   const nowMs = Number(tx.authorTimestampMs || 0);
   if (!isMod && minIntervalMs > 0 && typeof ctx.authorLastOpTime === 'function') {
     const prev = ctx.authorLastOpTime(tx.author);
@@ -60,9 +61,10 @@ export function enforcePublicQuota(buckets, tx, ctx, { maxPayloadBytes = 16384, 
   return { ok: true, buckets: buckets || {} };
 }
 
-/** Hide or tombstone helper for public collaborative feeds: administrators, and holders of `moderator` (see `enforcePublicQuota`). */
-export function moderateItem(hidden, itemId, hide, tx, ctx, reason = '', { moderator = null } = {}) {
-  if (!ctx.can('administrator', tx.author) && !(typeof moderator === 'string' && ctx.can(moderator, tx.author))) {
+/** Hide or tombstone helper for public collaborative feeds: for whoever may `bind`, and holders of `moderator` (see `enforcePublicQuota`). */
+export function moderateItem(hidden, itemId, hide, tx, ctx, reason = '', { moderator = 'moderate', guests = false } = {}) {
+  if (!ctx.can('bind') && !(typeof moderator === 'string' && holds(ctx, tx, moderator, {}, guests))) {
+    needWord(ctx, moderator ?? 'bind');
     return { ok: false, code: 'moderator_required' };
   }
   if (typeof itemId !== 'string' || itemId.length === 0) return { ok: false, code: 'invalid_item_id' };
@@ -107,6 +109,12 @@ export const tokenBucketQuotas = {
       };
     }
     return cur;
+  },
+  describe() {
+    return {
+      commands: [{ name: 'consume', description: 'Take `cost` tokens (default 1) out of your bucket.', input: { type: 'object', properties: { cost: { type: 'number' } } } }],
+      queries: [],
+    };
   },
 };
 

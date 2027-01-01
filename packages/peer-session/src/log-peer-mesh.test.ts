@@ -234,8 +234,8 @@ describe('the peer mesh of a page log', () => {
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
     await page.apps[0]!.removeDevice(page.identities[2]!.publicKeyHex)
     await page.apps[1]!.sync()
-    expect(page.apps[0]!.isReader(page.identities[2]!.id)).toBe(false)
-    expect(page.apps[1]!.isReader(page.identities[2]!.id)).toBe(false)
+    expect(page.apps[0]!.can('read', { who: page.identities[2]!.id })).toBe(false)
+    expect(page.apps[1]!.can('read', { who: page.identities[2]!.id })).toBe(false)
     // Both members close their links as soon as their authority shows the removal
     await new Promise(resolve => setTimeout(resolve, 1_500))
     expect(page.network.links()).toEqual(['0|1'])

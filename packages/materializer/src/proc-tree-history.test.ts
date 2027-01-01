@@ -3,6 +3,7 @@ import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, contentResourceHashes, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
+import { mayAll } from './who-may.fixture.js'
 
 const ROOT = (n: number) => casRef(n.toString(16).padStart(64, '0'))
 const LOG = 'a'.repeat(64)
@@ -29,7 +30,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
       method: 'reduce', state, logId: LOG, topics: {}, cas, casPartition: 'public',
       config: { derive: { descriptors: [ROOT(500)] }, ...(capabilities === undefined ? {} : { capabilities }) },
       tx: { logId: LOG, author, authorTimestampMs: time, ...(clock !== undefined ? { clockMs: clock } : {}), opId, operationId: opId, ...(guest !== undefined ? { guest } : {}) },
-      authorityGrants: { ['a'.repeat(64)]: ['administrator', 'writer'], ['b'.repeat(64)]: ['writer'], ['c'.repeat(64)]: ['writer'] },
+      topic: 'procs', whoMay: mayAll({ ['a'.repeat(64)]: ['bind', 'write'], ['b'.repeat(64)]: ['write'], ['c'.repeat(64)]: ['write'] }),
       payload: { command, arguments: args }, maxFuel: 1_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
       derive: {
         answer(asked: { readonly inputs: JsonValue }) {
@@ -280,7 +281,7 @@ describe('chronolog/proc-tree checkpoints and what it sends', () => {
 })
 
 describe('chronolog/proc-tree permissions on a running process', () => {
-  const OWNER = 'b'.repeat(64), MEMBER = 'c'.repeat(64), ADMIN = 'a'.repeat(64), GUEST = 'd'.repeat(64)
+  const OWNER = 'b'.repeat(64), MEMBER = 'c'.repeat(64), BINDER = 'a'.repeat(64), GUEST = 'd'.repeat(64)
   const anonymous = { account: null }
 
   it('shows the processes of a job where there are several, and drops them when only the first remains', async context => {
@@ -298,12 +299,12 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     for (const key of ['processes', 'leader']) expect(state().procs.p).not.toHaveProperty(key)
   })
 
-  it('lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not', async context => {
+  it('lets its owner or whoever may bind change who may type into a terminal, so members keep it and guests do not', async context => {
     const { run, state } = await harness(context)
     expect(await run('spawn', { pid: 'term', permissions: { deliver: 'writers', signal: 'writers' } })).toMatchObject({ ok: true })
     // Where guests write, `writers` lets a guest type
     expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'x' }, GUEST, anonymous)).toMatchObject({ ok: true })
-    // Only its owner or an administrator changes it: a member that may write may not
+    // Only its owner or whoever may bind changes it: a member that may write may not
     expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'members' } }, MEMBER)).toMatchObject({ ok: false, code: 'proc:permissions_denied' })
     expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'members' } }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:permissions_denied' })
     expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'nobody' } })).toMatchObject({ ok: false, code: 'proc:invalid_permissions' })
@@ -314,8 +315,8 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'x' }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:deliver_denied' })
     expect(await run('signal', { pid: 'term', signal: 'SIGINT' }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:signal_denied' })
     expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'y' }, MEMBER)).toMatchObject({ ok: true })
-    // An administrator opens it again
-    expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'writers' } }, ADMIN)).toMatchObject({ ok: true })
+    // Whoever may bind opens it again
+    expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'writers' } }, BINDER)).toMatchObject({ ok: true })
     expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'z' }, GUEST, anonymous)).toMatchObject({ ok: true })
     // An ended process keeps its permissions
     expect(await run('signal', { pid: 'term', signal: 'SIGKILL' })).toMatchObject({ ok: true })

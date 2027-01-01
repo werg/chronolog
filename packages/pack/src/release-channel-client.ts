@@ -261,7 +261,7 @@ export class ReleaseChannelClient {
     })
     const res = await op.materialized()
     if (res.outcome !== 'accepted') {
-      throw new Error(`RELEASE_CHANNEL_REJECTED:${res.rejectionCode ?? res.outcome}`)
+      throw Object.assign(new Error(`RELEASE_CHANNEL_REJECTED:${res.rejectionCode ?? res.outcome}`), res.lacks === undefined ? {} : { lacks: res.lacks })
     }
     this.#last = op
     await this.session.sync()

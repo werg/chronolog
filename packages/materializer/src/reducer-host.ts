@@ -11,8 +11,8 @@
  * - A caller may pass a bare `QuickJsSandbox` as `sandbox`.
  */
 import { CasMissingNodeError } from '@chronolog/records'
-import { assertKnownOptions, getOwn, HostFaultError, optionKeys, perfCount } from '@chronolog/canonical'
-import { TopicPage, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type TopicSource } from '@chronolog/kernel'
+import { assertKnownOptions, HostFaultError, optionKeys, perfCount } from '@chronolog/canonical'
+import { TopicPage, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type TopicSource, type WhoMay } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
@@ -173,27 +173,27 @@ export interface WireTopics {
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive' | 'authorityGrants' | 'lawShown'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'derive' | 'whoMay' | 'lawShown'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
-  /** What the command's author holds (`authorityGrants`): about anybody else the call asks (`grants`). */
-  readonly authorHolds: readonly string[]
+  /** The author's words at the topic that runs (`whoMay`), or null: the call brought no rights. About anybody or anywhere else it asks (`can`). */
+  readonly authorWords: readonly string[] | null
   readonly imports?: ReducerInvocationInput['imports']
   readonly builtins?: ReducerInvocationInput['builtins']
   /** Topics have programs that answer queries (`WireTopic.binding`). */
   readonly bound: boolean
   readonly observeReads: boolean
-  /** A query that may ask for other domains. Their states stay with the session: one that does ask ends with `DOMAINS_ELSEWHERE`, and runs again in process. */
+  /** A query that may ask for other domains. Their states stay with the session: one that does ask ends with `IN_PROCESS_ONLY`. */
   readonly domains?: true
 }
 
-/** The code a query ends with that asked a worker for another domain (`WireInvocation.domains`). */
-export const DOMAINS_ELSEWHERE = 'REDUCER_DOMAINS_ELSEWHERE'
+/** The code a call ends with that a worker can't answer, and that runs again in process: a query that asked for another domain (`WireInvocation.domains`), or a call that asks about very many rights. */
+export const IN_PROCESS_ONLY = 'REDUCER_IN_PROCESS_ONLY'
 
 /**
  * Messages to a worker. `loopback` fields are set only for the in-process endpoint (never cloned):
- * its sandbox is opened with the session's own options and reads and writes the session's CAS.
+ * its sandbox is opened with the session's own options, reads and writes the session's CAS, and asks the call's own `whoMay`.
  */
 export type ToWorker =
   | { readonly t: 'open'; readonly sid: number; readonly options: WireSandboxOptions; readonly quickjs?: WebAssembly.Module; readonly loopback?: QuickJsSandboxOptions }
@@ -203,7 +203,7 @@ export type ToWorker =
   /** About the programs a worker keeps between their steps: how long from now on, and at once at most `bytes` of them. */
   | { readonly t: 'keep'; readonly idleMs?: number; readonly bytes?: number }
   | { readonly t: 'merkle-memory'; readonly rootHash: string; readonly bytes: Uint8Array; readonly leafPages?: readonly (readonly [string, number])[] }
-  | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly loopback?: { readonly cas: ContentAddressedStore; readonly domains?: ReducerInvocationInput['domains'] } }
+  | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly loopback?: { readonly cas: ContentAddressedStore; readonly domains?: ReducerInvocationInput['domains']; readonly whoMay?: ReducerInvocationInput['whoMay'] } }
   /** A derivation run (`ReducerSandbox.runJob`); `hostReads` names the session callbacks it may ask. */
   | { readonly t: 'job'; readonly id: number; readonly sid: number; readonly cid: number; readonly job: DerivationJob; readonly hostReads: readonly HostReadKind[]; readonly packs?: boolean; readonly loopback?: { readonly cas: ContentAddressedStore } }
   /** A compute task (`@chronolog/kernel` compute-pool.ts): no sandbox, CAS or host reads; answered with `done`. */
@@ -251,7 +251,8 @@ export type FromWorker =
  *   `{ topics, topicBindings, imports }`. The sandbox's pending-derivation retry runs it again.
  * - `topicState`: a topic the call's mirror doesn't hold. `topicList`: all of them, for a call that
  *   lists the topics (`chronolog_topics` in SQL).
- * - `grants`: what `who` holds by the call's `authorityGrants`, or without `who` all of them.
+ * - `can`: whether `who` holds `word` at `at` by the call's `whoMay`, or null for a word that the log doesn't know. `holders`:
+ *   everybody who does, for a call that asks about many. `inCircle`: whether `who` is in `circle`.
  * - `topicQuery`: a WASI derivation job's `chronolog_proc.log_query`, answered by the job's
  *   `queryTopic(topic, query)` (the asking reducer's view, through the topic's program).
  * - `programBuild`: a WASI derivation job's builds (`WasiProgramBuilds`): with `key` (and
@@ -271,7 +272,9 @@ export interface HostReadPayloads {
   readonly derive: { readonly request: DeriveRequest }
   readonly topicState: { readonly name: string }
   readonly topicList: Record<string, never>
-  readonly grants: { readonly who?: string }
+  readonly can: { readonly who: string; readonly word: string; readonly at: string }
+  readonly holders: { readonly word: string; readonly at: string }
+  readonly inCircle: { readonly who: string; readonly circle: string }
   readonly lawShown: { readonly program: string; readonly law: string }
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string; readonly own?: true } | { readonly key: string; readonly programRef: string; readonly format?: string }
@@ -335,6 +338,11 @@ async function topicFor(source: TopicSource, bindings: ReducerInvocationInput['t
 const wireTopic = (exists: boolean, value: unknown, binding: TopicBinding | undefined): WireTopic =>
   ({ exists, value: exists ? value as JsonValue : null, ...(binding === undefined ? {} : { binding }) })
 
+function rightsOf({ input }: HostReadContext): WhoMay {
+  if (input?.whoMay === undefined) throw new Error('REDUCER_RIGHTS_MISSING')
+  return input.whoMay
+}
+
 export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = Object.freeze({
   derive: {
     offered: (context: HostReadContext): boolean => context.input?.derive !== undefined,
@@ -363,11 +371,17 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
       return out
     },
   },
-  grants: {
-    offered: (context: HostReadContext): boolean => context.input !== undefined,
-    async serve({ input }: HostReadContext, { who }: HostReadPayloads['grants']): Promise<Readonly<Record<string, readonly string[]>> | readonly string[]> {
-      return who === undefined ? { ...input?.authorityGrants } : getOwn(input?.authorityGrants, who) ?? []
-    },
+  can: {
+    offered: (context: HostReadContext): boolean => context.input?.whoMay !== undefined,
+    async serve(context: HostReadContext, { who, word, at }: HostReadPayloads['can']): Promise<boolean | null> { return rightsOf(context).can(who, word, at) },
+  },
+  holders: {
+    offered: (context: HostReadContext): boolean => context.input?.whoMay !== undefined,
+    async serve(context: HostReadContext, { word, at }: HostReadPayloads['holders']): Promise<readonly string[]> { return rightsOf(context).holders(word, at) },
+  },
+  inCircle: {
+    offered: (context: HostReadContext): boolean => context.input?.whoMay !== undefined,
+    async serve(context: HostReadContext, { who, circle }: HostReadPayloads['inCircle']): Promise<boolean> { return rightsOf(context).inCircle(who, circle) },
   },
   lawShown: {
     offered: (context: HostReadContext): boolean => context.input?.lawShown !== undefined,
@@ -509,8 +523,8 @@ class WorkersUnavailableError extends Error {
   constructor(cause: string) { super(`REDUCER_WORKERS_UNAVAILABLE: ${cause}`); this.name = 'WorkersUnavailableError' }
 }
 
-/** A query asked a worker for another domain: it runs again in process, where they are. */
-class DomainsElsewhere extends Error {}
+/** A worker couldn't answer a call (`IN_PROCESS_ONLY`): it runs again in process. */
+class InProcessOnly extends Error {}
 
 type Done = Extract<FromWorker, { t: 'done' }>
 
@@ -979,17 +993,17 @@ class WorkerSandbox implements ReducerSandbox {
   get backgroundRuns(): number { return this.#host.parallel ? Math.min(MAX_BACKGROUND_RUNS, this.#host.cap >> 1) : 0 }
 
   async invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
-    let domainsHere = false
+    let inProcess = false
     for (;;) {
       if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
       if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
-      const worker = await this.#host.acquire(invocationPriority(input), { inProcess: domainsHere, nested: input.nested === true, module: input.moduleSpecifier })
+      const worker = await this.#host.acquire(invocationPriority(input), { inProcess, nested: input.nested === true, module: input.moduleSpecifier })
       try {
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
         return await this.#invokeOn(worker, input)
       } catch (error) {
-        if (error instanceof DomainsElsewhere) { domainsHere = true; continue }
+        if (error instanceof InProcessOnly) { inProcess = true; continue }
         // Workers proved unable to start while the call waited on one: it runs in process
         if (!(error instanceof WorkersUnavailableError) || worker.loopback) throw error
       } finally {
@@ -1008,12 +1022,12 @@ class WorkerSandbox implements ReducerSandbox {
     const mirror = worker.open(this.#sid, this.#options), source = topicSource(input.topics)
     const wire = encodeInvocation(input, mirror, this.#options.builtins)
     const message: ToWorker = worker.loopback
-      ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas, ...(input.domains === undefined ? {} : { domains: input.domains }) } }
+      ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas, ...(input.domains === undefined ? {} : { domains: input.domains }), ...(input.whoMay === undefined ? {} : { whoMay: input.whoMay }) } }
       : { t: 'invoke', id, sid: this.#sid, cid, input: input.domains === undefined ? wire : { ...wire, domains: true } }
     const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid, {
       topicsRead: names => { want(mirror, names); for (const name of names) source?.note?.(name) },
     })
-    if (reply.error?.kind === 'error' && reply.error.code === DOMAINS_ELSEWHERE) throw new DomainsElsewhere(reply.error.message)
+    if (reply.error?.kind === 'error' && reply.error.code === IN_PROCESS_ONLY) throw new InProcessOnly(reply.error.message)
     settle(input.cas, reply, input.onCasRead)
     this.#host.ran(this, input)
     return answer(reply, hostFailure) as ReducerInvocationResult
@@ -1107,7 +1121,8 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, lawShown: _lawShown, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, authorityGrants, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, lawShown: _lawShown, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, imports, builtins, topicBindings, whoMay, ...rest } = input
+  const { topic, tx } = input, stateTopic = input.method === 'query' ? topic : undefined
   if (stateTopic !== undefined) want(mirror, [stateTopic])
   const sent = topicDelta(mirror, topics, topicBindings)
   const stateRef: WireInvocation['state'] = stateTopic !== undefined && state !== null && typeof state === 'object' && mirror.topics.get(stateTopic)?.value === state
@@ -1117,7 +1132,7 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, 
     hostReads: hostReadKinds({ input, builtins: runtime }),
     state: stateRef,
     topics: sent,
-    authorHolds: getOwn(authorityGrants, input.tx?.author ?? '') ?? [],
+    authorWords: whoMay === undefined ? null : topic === undefined || tx === undefined ? [] : whoMay.words(tx.author, `topic:${topic}`),
     bound: topicBindings !== undefined,
     observeReads: input.onCasRead !== undefined,
   }

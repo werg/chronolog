@@ -50,11 +50,11 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
 describe('the device that made the page', () => {
   it('goes on the word of another device of its account, of nobody else, and does not come back', async () => {
     const p = await page()
-    expect([p.phone.isMember(), p.ben.can('admin')]).toEqual([true, true])
+    expect([p.phone.isMember(), p.ben.can('govern')]).toEqual([true, true])
     expect(await p.does(p.ben, p.remove)).toBe('AUTHORITY_UNAUTHORIZED')
     expect(await p.does(p.ben, { relation: 'ban', subject: `pid:${p.laptop.id}`, banned: true })).not.toBe('done')
     await p.phone.removeDevice(p.laptop.publicKeyHex)
-    expect([await p.isIn(p.phone), await p.isIn(p.ben), p.phone.can('admin')]).toEqual([false, false, true])
+    expect([await p.isIn(p.phone), await p.isIn(p.ben), p.phone.can('govern')]).toEqual([false, false, true])
     await p.a.sync()
     // It neither writes, nor lets itself in, nor signs in again; and nobody else brings it back
     expect(p.a.isMember()).toBe(false)

@@ -2,6 +2,7 @@ import type { LogApplicationSession, LogReadView, LogRevision, LogSubmission, Re
 import {
   applicationCommand,
   applicationQuery,
+  commandNeeds,
   defineApplication,
   describeApplication,
   type ApplicationCommand,
@@ -21,7 +22,13 @@ export interface BindableApplicationSession {
   submit(input: LogSubmission): Promise<unknown>
   command?(name: string, input?: unknown, options?: LogCommandOptions): Promise<unknown>
   query(name: string, input: unknown): Promise<unknown>
+  needOf?(topic: string, command: string): Promise<string | null>
   readView(options?: ReadViewOptions): Promise<Pick<LogReadView, 'revision' | 'query'> & { release(): void | Promise<void> }>
+}
+
+/** An application's interface as it is on one log: with the word that each command needs there, where its topic's program can be asked (`commandNeeds`). */
+export interface BoundApplicationDescription extends Omit<ApplicationDescription, 'commands'> {
+  readonly commands: readonly (ApplicationDescription['commands'][number] & { readonly needs?: string })[]
 }
 
 export type BoundApplicationSession<
@@ -29,7 +36,7 @@ export type BoundApplicationSession<
   D extends ApplicationDefinition = ApplicationDefinition,
 > = {
   readonly definition: D
-  describe(): Promise<ApplicationDescription>
+  describe(): Promise<BoundApplicationDescription>
   command<K extends keyof D['commands'] & string>(
     name: K,
     input?: CommandInputOf<D['commands'][K]>,
@@ -64,12 +71,16 @@ export function bindApplicationSession<S extends BindableApplicationSession, D e
     try { return { applicationId: session.applicationId, revision: view.revision, value: await view.query(route.topic, route.input) } }
     finally { await view.release() }
   }
+  const describe = async (): Promise<BoundApplicationDescription> => {
+    const needs = session.needOf === undefined ? {} : await commandNeeds(checked, { needOf: (topic, name) => session.needOf!(topic, name) }), { commands, ...rest } = structuredClone(description)
+    return { ...rest, commands: commands.map(entry => Object.hasOwn(needs, entry.name) ? { ...entry, needs: needs[entry.name]! } : entry) }
+  }
   return new Proxy(session, {
     get(target, property) {
       if (property === 'definition') return checked
       if (property === 'command') return command
       if (property === 'query') return query
-      if (property === 'describe') return async () => structuredClone(description)
+      if (property === 'describe') return describe
       if (methods.has(property)) return methods.get(property)
       const value = Reflect.get(target, property, target) as unknown
       if (typeof value !== 'function') return value

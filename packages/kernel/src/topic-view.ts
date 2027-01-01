@@ -43,15 +43,6 @@ export function lazyRecord<T>(of: { has(name: string): boolean; names(): Iterabl
   return record
 }
 
-/** `record`, with `value` under `name` in place of what it has there: whatever else it has is made as before, when it is asked for. */
-export function withEntry<T>(record: Readonly<Record<string, T>> = {}, name: string, value: T): Readonly<Record<string, T>> {
-  return lazyRecord({
-    has: key => key === name || Object.hasOwn(record, key),
-    names: () => new Set([...Object.keys(record), name]),
-    get: key => key === name ? value : record[key]!,
-  })
-}
-
 /** What was read of a `lazyRecord` so far, by name, in the order it was read (undefined for a plain record). */
 export function readSoFar(record: object): ReadonlyMap<string, unknown> | undefined { return made.get(record) }
 

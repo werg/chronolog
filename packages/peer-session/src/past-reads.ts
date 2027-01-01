@@ -380,14 +380,12 @@ export class PastReads {
       domains.set(domain, { ...domainCut(this.#at.states, engine, program, cut.t), folded: at.folded, evidence })
     }
     const parts = this.#at.commitmentParts(engines, cut.t)
-    const rawGrants = view?.grants(cut.t)
     const snapshot: LogSessionSnapshot = {
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
       domains,
-      authorityGrants: rawGrants === undefined ? undefined : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])]))),
-      declaredCapabilities: view?.declaredCapabilities(cut.t),
+      whoMay: view?.whoMay(cut.t),
     }
     const factId = 'factId' in target ? target.factId : last?.id ?? null
     return {

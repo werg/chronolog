@@ -309,7 +309,7 @@ describe('a program over several topics', () => {
     expect([program.calls - calls, digestOf(e)]).toEqual([0, root])
     // Who may not write the page pays for nothing there either
     const outsider = createLogIdentity(), alone = without(principalIdHexSync(outsider.publicKey))
-    expect((await e.fold([{ ...row(mixed(1003, pay, 'x', true, outsider)), rules: alone }])).map(o => o.reason)).toEqual(['ATOMIC_FACT_SKIPPED_AFTER_FAILURE', 'UNAUTHORIZED_WRITE:page'])
+    expect((await e.fold([{ ...row(mixed(1003, pay, 'x', true, outsider)), rules: alone }])).map(o => o.reason)).toEqual(['ATOMIC_FACT_SKIPPED_AFTER_FAILURE', 'AUTHORITY_ASK:write@topic:page'])
     expect([program.calls - calls, digestOf(e)]).toEqual([0, root])
 
     // The program refuses: it keeps its fee, and nothing else stays

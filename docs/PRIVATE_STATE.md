@@ -16,14 +16,14 @@ says so ([Without a proof](#without-a-proof)).
 ```js
 await app.session.bindTopic({ topic: 'purse', module: STANDARD_MODULE_IMPORTS['chronolog/private-state'],
   initialState: { head: privateHead(key, state) },              // notes: {}
-  config: { program: PRIVATE_BALANCE_REF, checker, adds: 'publisher', derive: { descriptors: [checker] } } })   // checker: the descriptor of `zk`
+  config: { program: PRIVATE_BALANCE_REF, checker, adds: 'bind', derive: { descriptors: [checker] } } })   // checker: the descriptor of `zk`
 ```
 
 | Command | |
 |---|---|
 | `advance { proof, says? }`, `spend { proof, says? }` | `proof` is a blob: the bundle of a hidden run's proof. `says` are public words that the proof was made for, such as whom a payment is for |
 | `advance { run, says? }`, `spend { run, says? }` | says what a run came to before its proof is there. The state has it under `unproven`, by its author, and doesn't move |
-| `add { notes }` | puts in notes without a proof, for whoever holds the capability `adds`. What a note is worth is then that person's word |
+| `add { notes }` | puts in notes without a proof, for whoever holds the word that `adds` names (or is in the circle, or `agent`, `confirmed`). Guests don't count, unless the config says `guests: true`. What a note is worth is then that person's word |
 
 A proof counts if the run is by `program`, ended well, and was made **for this topic, by this author and for these words**. So nobody can hand in somebody else's proof, and it can't be used in another topic. It counts once:
 the head has moved on, or the notes have their marks. For `advance` the head has to be the one the run began with (`private-state:stale`). For `spend` any root that the topic ever had will do, since a proof takes

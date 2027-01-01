@@ -3,9 +3,11 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
+import { mayAll } from './who-may.fixture.js'
+import { oneProgram } from './std/one-program.fixture.js'
 
 const ADMIN = 'ab'.repeat(1952), ANN = 'cd'.repeat(1952), BEN = 'ef'.repeat(1952)
-const WRITER = ['read', 'write', 'reader', 'writer']
+const WRITER = ['read', 'write']
 
 /** A book of accounts: `send` applies a command and says `ok` or why not, `balances` what each account has and may spend. */
 async function book() {
@@ -16,7 +18,7 @@ async function book() {
     const res = await sandbox.invoke({
       imports, builtins: {}, moduleSpecifier: 'chronolog/accounts', exportName: 'doubleEntryAccounts', method: 'reduce', logId: '12'.repeat(32), state, payload, topics: {},
       tx: { logId: '12'.repeat(32), author, authorTimestampMs: atMs, operationId: opId, opId, updates: [{ topic: 't', input: payload }], updateIndex: 0, visibility: 'public' },
-      authorityGrants: { [ADMIN]: [...WRITER, 'admin', 'administrator'], [ANN]: WRITER, [BEN]: WRITER }, cas, casPartition: 'public', readOnly: false,
+      topic: 't', whoMay: mayAll({ [ADMIN]: [...WRITER, 'bind'], [ANN]: WRITER, [BEN]: WRITER }), cas, casPartition: 'public', readOnly: false,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
     if (!res.ok) return res.code
@@ -58,11 +60,20 @@ it('what a hold reserves cannot be spent until it ends, and is paid out once', a
 it('an allowance is spent by whom it was granted to, up to its amount', async () => {
   const { send, pay, balance } = await book()
   const spend = (author: string, amount: number) => send(author, 'spendFromAllowance', { allowanceId: 'a', toAccount: 'ben', amount })
-  expect(await send(BEN, 'grantAllowance', { allowanceId: 'a', fromAccount: 'ann', grantee: BEN, amount: 60 })).toBe('admin_required')
   expect(await send(ADMIN, 'grantAllowance', { allowanceId: 'a', fromAccount: 'ann', grantee: BEN, amount: 60 })).toBe('ok')
   expect(await pay(ANN, 'ann', 'ben', 41)).toBe('accounts:insufficient_funds')
   expect(await spend(ANN, 1)).toBe('accounts:grantee_required')
   expect(await spend(BEN, 50)).toBe('ok')
   expect(await spend(BEN, 11)).toBe('accounts:allowance_exceeded')
   expect([balance('ann'), balance('ben')]).toEqual([50, 50])
+})
+
+it('only whoever may bind gives allowances, takes them back, and opens an account that may go below zero', async () => {
+  const { send } = await book(), program = await oneProgram('chronolog/accounts', 'doubleEntryAccounts')
+  try {
+    // The log asks for these before the program runs
+    expect((await program.describe()).commands.filter(({ needs }) => needs === 'bind').map(({ name }) => name).sort()).toEqual(['grantAllowance', 'reclaimAllowance'])
+  } finally { program.dispose() }
+  expect(await send(ANN, 'createAccount', { id: 'mint', allowNegative: true })).toBe('AUTHORITY_ASK:bind@topic:t')
+  expect(await send(ANN, 'createAccount', { id: 'mint' })).toBe('ok')
 })

@@ -5,6 +5,7 @@ import { MissingDependencyError } from './sandbox-errors.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
+import { mayAll } from './who-may.fixture.js'
 import { normalizeWasiProcessInvocation } from './wasi-process-statement.js'
 import { putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import {
@@ -266,7 +267,7 @@ describe('wasi-proc-v3 persistent /tmp snapshots', () => {
           method: 'reduce', state: treeState, logId, topics: {}, cas, casPartition: 'public',
           config: { derive: { descriptors: [descRef] } },
           tx: { logId, author, authorTimestampMs: opSeq * 1000, clockMs: opSeq * 1000, opId, operationId: opId },
-          authorityGrants: { [author]: ['writer'] },
+          topic: 'procs', whoMay: mayAll({ [author]: ['write'] }),
           payload: { command, arguments: args }, maxFuel: 1_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
           derive: {
             answer(asked: { readonly inputs: JsonValue }) {

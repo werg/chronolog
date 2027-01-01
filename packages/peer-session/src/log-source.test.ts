@@ -70,9 +70,9 @@ describe('chronolog/source on the page log', () => {
       app.query<{ opId: string; outcome: string; sha: string } | null>('source', { kind: 'request', author, operationId })
     const main = async (app: LogApplicationSession) => (await app.query<{ sha: string | null }>('source', { kind: 'resolve', ref: 'main' })).sha
     try {
-      // The capability grammar on the page log: the admin role binds, so it publishes and administers
-      expect([o, a, w].map(app => ['administrator', 'publisher', 'writer', 'reader'].filter(c => o.can(c, app.id))))
-        .toEqual([['administrator', 'publisher', 'writer', 'reader'], ['administrator', 'publisher', 'writer', 'reader'], ['writer', 'reader']])
+      // The admin role binds, which is all that the program asks for beyond writing
+      expect([o, a, w].map(app => ['govern', 'bind', 'write', 'read'].filter(word => o.can(word, { who: app.id, at: 'source' }))))
+        .toEqual([['govern', 'bind', 'write', 'read'], ['bind', 'write', 'read'], ['write', 'read']])
 
       const c0 = await commit(setupCas, [], 1_700_000_000, 'Base\n')
       const c1 = await commit(setupCas, [c0.sha], 1_700_000_100, 'Writer\n')
@@ -87,7 +87,7 @@ describe('chronolog/source on the page log', () => {
       // ... but neither picks the default branch nor force-pushes it: an administrator does
       const setDefault = async (app: LogApplicationSession, id: string) =>
         (await (await app.submit({ operationId: id, updates: [{ topic: 'source', input: { action: 'setDefaultBranch', branch: 'main' } }] })).finalized())
-      expect(await setDefault(w, 'writer-default')).toMatchObject({ outcome: 'rejected', rejectionCode: 'admin_required' })
+      expect(await setDefault(w, 'writer-default')).toMatchObject({ outcome: 'rejected', rejectionCode: 'AUTHORITY_ASK:bind@topic:source', lacks: { word: 'bind', at: 'topic:source' } })
       await a.sync()
       expect(await setDefault(a, 'admin-default')).toMatchObject({ outcome: 'accepted' })
 

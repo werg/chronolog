@@ -191,6 +191,20 @@ each returned operation for materialization and finality. A selection limits
 the commands submitted. Publication can copy other public overlay nodes
 into the parent device's CAS too.
 
+### Who may do what
+
+`app.can(word, { at, who })` says what the log goes by: whether this device, or `who`, has `write`, `bind` or another word on the whole page or at the topic `at`. `await app.needOf(topic, command)` is the
+word that a command needs besides `write`, or null. So a screen knows beforehand whether a button is of use:
+
+```ts
+const need = await app.needOf('crm', 'retire')
+const usable = app.can('write', { at: 'crm' }) && (need === null || app.can(need, { at: 'crm' }))
+```
+
+What is refused for want of a right has it in `lacks` (`{ word, at }`), and its code is `AUTHORITY_ASK:<word>@<place>`. `rights({ at, who })` has all words of somebody at a place, `isMember(who)` whether they are
+in, and `members()` everybody. Views and clients have the same. A client knows its own rights everywhere and everybody's on the page, and for others elsewhere `can` throws `RIGHTS_NOT_HERE`: ask
+`await client.rights({ who, at })`. [Who may do what, in programs and apps](../../docs/RIGHTS_IN_PROGRAMS.md) has the whole of it.
+
 ### People and rows from another log
 
 A page can take in whoever may write in a team's log, its programs can go by rows of another log, and its bindings can follow a release line. All three

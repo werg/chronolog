@@ -5,6 +5,7 @@ import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { connectLogApplication, serveLogApplication, type LogOwnerPort } from './log-owner.js'
+import type { WireRights } from './log-owner-protocol.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
 
 const KV_MODULE = `
@@ -95,7 +96,7 @@ async function openMultiTopicSession() {
 }
 
 describe('log-owner MessagePort IPC optimizations', () => {
-  it('sends only changedTopics on event:change, omits unchanged grants, and sends grants when authority changes', async () => {
+  it('sends only changedTopics on event:change, leaves out unchanged rights, and sends them when the authority changes', async () => {
     const { app, remote, serverSpy } = await openMultiTopicSession()
 
     expect(remote.topic('alpha')).toEqual({ seed: 'alpha' })
@@ -113,7 +114,7 @@ describe('log-owner MessagePort IPC optimizations', () => {
     await alphaChanged
 
     const changeFrames = serverSpy.posts
-      .map(p => p.message as { event?: string; topics?: Record<string, unknown>; lastOps?: Record<string, unknown>; grants?: Record<string, readonly string[]> })
+      .map(p => p.message as { event?: string; topics?: Record<string, unknown>; lastOps?: Record<string, unknown>; rights?: WireRights })
       .filter(m => m.event === 'change')
     expect(changeFrames.length).toBeGreaterThan(0)
     for (const frame of changeFrames) {
@@ -121,26 +122,26 @@ describe('log-owner MessagePort IPC optimizations', () => {
       expect(Object.keys(frame.topics ?? {})).not.toContain('gamma')
       expect(Object.keys(frame.lastOps ?? {})).not.toContain('beta')
       expect(Object.keys(frame.lastOps ?? {})).not.toContain('gamma')
-      // Authority grants did not change on a normal topic write, so they are omitted
-      expect(frame.grants).toBeUndefined()
+      // A write to a topic changes nobody's rights, so they are left out
+      expect(frame.rights).toBeUndefined()
     }
     // Client merged only the changed topic while keeping untouched topics intact
     expect(remote.topic('alpha')).toEqual({ seed: 'alpha', k1: 'v1' })
     expect(remote.topic('beta')).toEqual({ seed: 'beta' })
     expect(remote.topic('gamma')).toEqual({ seed: 'gamma' })
 
-    // When authority DOES change, grants are pushed and the client updates its capabilities
+    // When the authority changes the rights come, and the client answers by them
     const bob = createLogIdentity()
-    expect(remote.isReader(bob.id)).toBe(false)
+    expect(remote.can('read', { who: bob.id })).toBe(false)
     serverSpy.posts.length = 0
     await app.admitMember({ principalHex: bob.id, role: 'reader' })
     await app.sync()
     await new Promise(resolve => setTimeout(resolve, 20))
-    const framesWithGrants = serverSpy.posts
-      .map(p => p.message as { event?: string; grants?: Record<string, readonly string[]> })
-      .filter(m => (m.event === 'change' || m.event === 'status') && m.grants !== undefined)
-    expect(framesWithGrants.length).toBeGreaterThan(0)
-    expect(remote.isReader(bob.id)).toBe(true)
+    const framesWithRights = serverSpy.posts
+      .map(p => p.message as { event?: string; rights?: WireRights })
+      .filter(m => (m.event === 'change' || m.event === 'status') && m.rights !== undefined)
+    expect(framesWithRights.length).toBeGreaterThan(0)
+    expect(remote.can('read', { who: bob.id })).toBe(true)
   })
 
   it('a client that closes leaves nothing held at the owner, which goes on', async () => {

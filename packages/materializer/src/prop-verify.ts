@@ -1,6 +1,6 @@
 import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
 import { utf8 } from '@chronolog/canonical'
-import type { JsonValue } from '@chronolog/protocol'
+import { COMMAND_WORD, LOG_WORDS, PROGRAM_WORD, type JsonValue } from '@chronolog/protocol'
 import {
   decodePackageNode,
   decodeVerifyResultNode,
@@ -64,13 +64,23 @@ function deepCloneJson(v) {
   return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
 }
 
+// Whoever calls holds every word here. What is no word is refused.
+const LOG_WORDS = ${JSON.stringify(LOG_WORDS)};
+const isWord = word => typeof word === 'string' && (LOG_WORDS.includes(word) || ${String(PROGRAM_WORD)}.test(word) || ${String(COMMAND_WORD)}.test(word));
+function hold(word, asking) {
+  if (!isWord(word)) __reject('capability:unknown', word);
+  if (asking !== undefined && (asking === null || typeof asking !== 'object' || Array.isArray(asking)
+    || !Object.keys(asking).every(key => key === 'at' || key === 'who'))) __reject('capability:asking');
+  return true;
+}
+
 function makeFakeCtx(logId, config, tx) {
   return Object.freeze({
     logId: logId || '0'.repeat(64),
     config: config === undefined ? null : config,
-    can(cap) {
-      return cap === 'writer' || cap === 'reader' || cap === 'member' || cap === 'administrator';
-    },
+    can: hold,
+    need(word, asking) { hold(word, asking); },
+    inCircle() { return false; },
     reject: __reject,
     effectId(slot) {
       if (typeof slot !== 'string' || slot.length === 0 || slot.length > 128) __reject('effect:slot_invalid');
@@ -208,6 +218,12 @@ export function runPropSuite(targetMod, suiteMod, payload) {
     if (description && Array.isArray(description.commands)) {
       describedCommands = description.commands.filter(entry => entry && typeof entry.name === 'string')
         .slice().sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      // What the log asks for before the command runs. With another need it refuses every command of the program
+      const wrong = describedCommands.find(entry => entry.needs !== undefined && (!isWord(entry.needs) || entry.needs.startsWith('do:')));
+      if (wrong !== undefined) {
+        obligationMap.command_needs = 'failed';
+        failure = { reason: 'describe_needs:' + wrong.name };
+      }
     }
   } catch (error) {
     obligationMap.no_crash_on_fuzz = 'failed';

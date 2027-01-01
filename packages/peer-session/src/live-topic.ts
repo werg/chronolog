@@ -236,13 +236,13 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
       const { kept, until, ...input } = part
       asked ??= until
       session.keepLive(topic, kept)
-      const { outcome, rejectionCode } = await (await app.write(topic, command, named === true ? { command, arguments: input } : input)).materialized({ signal: stop.signal })
+      const { outcome, rejectionCode, lacks } = await (await app.write(topic, command, named === true ? { command, arguments: input } : input)).materialized({ signal: stop.signal })
       if (outcome === 'accepted') { counts.commands += 1; refusals = 0 }
       else {
         // The topic went on otherwise: this run follows it, and tries again from there a little later
         counts.refused += 1
         notBefore = view.tick + Math.ceil(segment / 8) * 2 ** Math.min(refusals++, 6)
-        fault(new Error(`LIVE_SEAL_REFUSED:${rejectionCode ?? ''}`))
+        fault(Object.assign(new Error(`LIVE_SEAL_REFUSED:${rejectionCode ?? ''}`), lacks === undefined ? {} : { lacks }))
       }
       follow()
       await following

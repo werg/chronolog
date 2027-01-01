@@ -41,6 +41,22 @@ describe('bounded property verification of the named ABI', () => {
     expect(result.scope).toMatchObject({ coverage: { accepted: 16, rejected: 16, namedInvocations: 16 } })
   })
 
+  it('gives whoever calls every word, and refuses what is no word and a need that is none', async () => {
+    const program = (word: string, needs: string) => `
+      import { defineReducer } from 'chronolog/reducer';
+      const made = defineReducer({ initialState: 0, commands: { retire: { input: { type: 'object', properties: {} },
+        run(state, args, tx, ctx) { ctx.need('bind'); return ctx.can(${JSON.stringify(word)}, { at: '/' }) ? state + 1 : state; } } } });
+      export default { reduce: made.reduce, describe: () => ({ commands: [{ name: 'retire', needs: ${JSON.stringify(needs)} }] }) };
+    `
+    expect(await verify(program('crm.sales', 'bind'))).toMatchObject({ verdict: 'passed-bounded', scope: { coverage: { accepted: 16 } } })
+    expect(await verify(program('administrator', 'bind'))).toMatchObject({ verdict: 'passed-bounded', scope: { coverage: { accepted: 0 } } })
+    for (const needs of ['administrator', 'do:retire']) {
+      const result = await verify(program('bind', needs))
+      expect(result).toMatchObject({ verdict: 'refuted', reason: 'describe_needs:retire' })
+      expect(result.obligations).toContainEqual({ name: 'command_needs', status: 'failed' })
+    }
+  })
+
   it('finds a crash in a named command that malformed-only fuzzing cannot reach', async () => {
     const result = await verify(`
       import { defineReducer } from 'chronolog/reducer';

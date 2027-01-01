@@ -70,7 +70,7 @@ describe('a log that asks for a proof', () => {
     const direct = await (await ann.submit({ updates: [{ topic: 'app', command: 'release', input: { release: fakeRef } }], operationId: id() })).materialized()
     expect(direct).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringContaining('app:not_proved') })
     // Whoever may write in the app may not say what the app is
-    await expect(release(ben, 'app', id(), good)).rejects.toThrow('app:not_yours_to_release')
+    await expect(release(ben, 'app', id(), good)).rejects.toMatchObject({ code: 'AUTHORITY_ASK:bind@topic:app', lacks: { word: 'bind', at: 'topic:app' } })
   }, 60_000)
 
   it('has it in a private log too, on a device that never ran the check', async () => {

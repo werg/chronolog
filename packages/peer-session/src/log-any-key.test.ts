@@ -114,5 +114,5 @@ it('a tab and a simulation take a topic of any name, and nobody has rights by an
     expect(read.topic('toString')).toBeUndefined()
   }
   expect([tab.isMember(), tab.can('write'), view.can('write')]).toEqual([true, true, true])
-  for (const key of KEYS) expect([key, app.isMember(key), tab.isMember(key), ...[app, own, tab, view].map(read => read.can('read', key))]).toEqual([key, ...Array<boolean>(6).fill(false)])
+  for (const key of KEYS) expect([key, app.isMember(key), tab.isMember(key), ...[app, own, tab, view].map(read => read.can('read', { who: key }))]).toEqual([key, ...Array<boolean>(6).fill(false)])
 }, 120_000)

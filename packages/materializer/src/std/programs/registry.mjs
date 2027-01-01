@@ -1,17 +1,10 @@
 import { componentProgram } from 'chronolog/reducer';
 import { nameContent } from './shared/content-map.mjs';
+import { binds } from './shared/holds.mjs';
 import { withDb } from './shared/sqlite-db.mjs';
 import { canonicalJson, sha256 } from 'chronolog:crypto';
 
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
-
-function isWriter(ctx, actor) {
-  return ctx.can('writer', actor);
-}
-
-function isAdmin(ctx, actor) {
-  return ctx.can('administrator', actor);
-}
 
 function ensureSchema(db) {
   db.exec(`
@@ -52,10 +45,12 @@ function ensureSchema(db) {
   `, [], { mode: 'admin' });
 }
 
-
+/**
+ * Packages and what people say of them. A package is its first publisher's: besides them only whoever may `bind` adds versions to it, and revokes them. The
+ * config may name another place to ask at, and another word that does: `policy: { at, word }`.
+ */
 export const packageRegistryComponent = {
   reduce(state, tx, ctx) {
-    if (tx.guest === undefined && !isWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_registry_input' };
     // Where releases decide, only their topic publishes: the fold says who sent a command (`tx.from`)
@@ -98,7 +93,7 @@ export const packageRegistryComponent = {
           return { ok: false, code: 'invalid_package_release' };
         }
         const existingPkg = db.query('SELECT publisher FROM packages WHERE name = ?', [name]);
-        if (existingPkg.rows.length > 0 && existingPkg.rows[0][0] !== tx.author && !isAdmin(ctx, tx.author)) {
+        if (existingPkg.rows.length > 0 && existingPkg.rows[0][0] !== tx.author && !binds(ctx, tx, ctx.config?.policy)) {
           return { ok: false, code: 'package_owner_mismatch' };
         }
         const existingVer = db.query('SELECT pkg_ref FROM versions WHERE name = ? AND version = ?', [name, version]);
@@ -151,7 +146,7 @@ export const packageRegistryComponent = {
         const version = typeof input.version === 'string' ? input.version.trim() : '';
         const existing = db.query('SELECT publisher FROM versions WHERE name = ? AND version = ?', [name, version]);
         if (existing.rows.length === 0) return { ok: false, code: 'version_not_found' };
-        if (existing.rows[0][0] !== tx.author && !isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_or_owner_required' };
+        if (existing.rows[0][0] !== tx.author && !binds(ctx, tx, ctx.config?.policy)) return { ok: false, code: 'admin_or_owner_required' };
         db.exec('UPDATE versions SET revoked = 1 WHERE name = ? AND version = ?', [name, version], { mode: 'admin' });
         return { ok: true, state: next(db), events: [{ topic: 'registry.revoked', payload: { name, version } }] };
       }

@@ -4,11 +4,12 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QuickJsSandbox } from '../quickjs-sandbox.js'
 import type { ReducerOutcome } from '../reducer-types.js'
 import { seedStandardModules } from '../std-modules.js'
+import { mayAll } from '../who-may.fixture.js'
 
 const ref = (c: string) => `cas:sha256-${c.repeat(64)}`
 const DAY = 24 * 3600 * 1000, RUNTIME = 'quickjs-ng@0.32.0'
 const [admin, ann, bob, cas1, dan, eve] = ['a', 'b', 'c', 'd', 'e', 'f'].map(c => c.repeat(64)) as [string, string, string, string, string, string]
-const grants = { [admin]: ['administrator', 'writer'], ...Object.fromEntries([ann, bob, cas1, dan, eve].map(id => [id, ['writer']])) }
+const whoMay = mayAll({ [admin]: ['bind', 'write'], ...Object.fromEntries([ann, bob, cas1, dan, eve].map(id => [id, ['write']])) })
 interface State {
   readonly claims: Record<string, { readonly signer: string; readonly kind: string }>
   readonly challenges: Record<string, { readonly status: string }>
@@ -18,17 +19,17 @@ interface State {
 const sandbox = new QuickJsSandbox()
 afterAll(() => sandbox.dispose())
 
-/** A standard program as a page log binds it: grants as data, no kernel in between. */
+/** A standard program as a page log binds it, with no kernel in between: what a command needs as the program declares it is not asked here. */
 async function bound(moduleSpecifier: string, exportName: string, start: JsonValue = null) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), imports = await seedStandardModules(cas)
   let state = start, seq = 0
   return {
     state: () => state as unknown as State,
-    async reduce(author: string, payload: JsonValue, { topics = {}, atMs = 10 * ++seq }: { readonly topics?: Record<string, JsonValue>; readonly atMs?: number } = {}): Promise<ReducerOutcome> {
+    async reduce(author: string, payload: JsonValue, { topics = {}, atMs = 10 * ++seq, guest = false, config }: { readonly topics?: Record<string, JsonValue>; readonly atMs?: number; readonly guest?: boolean; readonly config?: JsonValue } = {}): Promise<ReducerOutcome> {
       const result = await sandbox.invoke({
         imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
-        moduleSpecifier, exportName, method: 'reduce', logId: 'ab'.repeat(32), state, payload, topics, authorityGrants: grants,
-        tx: { opId: (++seq).toString(16).padStart(64, '0'), author, authorTimestampMs: atMs, operationId: `op-${seq}` },
+        moduleSpecifier, exportName, method: 'reduce', logId: 'ab'.repeat(32), state, payload, topics, topic: 't', whoMay, ...(config === undefined ? {} : { config }),
+        tx: { opId: (++seq).toString(16).padStart(64, '0'), author, authorTimestampMs: atMs, operationId: `op-${seq}`, ...(guest ? { guest: { account: null } } : {}) },
         cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 5_000_000,
       })
       if (!result.ok) throw new Error(`${result.code}: ${result.detail ?? ''}`)
@@ -44,7 +45,7 @@ const says = (output: string) => ({ action: 'claim', kind: 'build', drvRef: ref(
 /** Ann claims that recipe 1 gives 2, and Bob got 3. */
 async function disputed() {
   const vm = await builders()
-  expect(await vm.reduce(admin, { builders: [ann], verifiers: [cas1, dan] })).toMatchObject({ ok: true })
+  expect(await vm.reduce(admin, { action: 'configure', builders: [ann], verifiers: [cas1, dan] })).toMatchObject({ ok: true })
   expect(await vm.reduce(ann, says('2'))).toMatchObject({ ok: true })
   const [claim] = Object.keys(vm.state().claims) as [string]
   expect(await vm.reduce(bob, { action: 'challenge', claim, recomputedOutput: ref('3') })).toMatchObject({ ok: true })
@@ -56,8 +57,14 @@ describe('chronolog/builders on a page log', () => {
     const vm = await builders()
     for (const who of [ann, ann, bob]) expect(await vm.reduce(who, { ...says('2'), signer: eve })).toMatchObject({ ok: true })
     expect(Object.values(vm.state().claims).map(c => c.signer).sort()).toEqual([ann, bob])
-    expect(await vm.reduce('9'.repeat(64), says('2'))).toMatchObject(no('writer_required'))
+    expect(await vm.reduce('9'.repeat(64), says('2'), { guest: true })).toMatchObject(no('guests'))
+    expect(await vm.reduce('9'.repeat(64), says('2'), { guest: true, config: { guests: true } })).toMatchObject({ ok: true })
     for (const bad of [{ kind: 'audit' }, { drvRef: 'x' }, { outputRef: null }, { runtime: '' }]) expect(await vm.reduce(ann, { ...says('2'), ...bad })).toMatchObject(no('invalid_claim'))
+  })
+
+  it('takes no write without an action: the log couldn\'t tell what it needs', async () => {
+    const vm = await builders()
+    for (const who of [admin, ann]) expect(await vm.reduce(who, { builders: [ann] })).toMatchObject(no('unknown_builders_action'))
   })
 
   it('two verifiers who agree settle a challenge, and nobody else has a voice in it', async () => {
@@ -92,7 +99,7 @@ describe('chronolog/builders on a page log', () => {
     expect(await challenge(ann, {})).toMatchObject(no('self_challenge'))
     expect(await challenge(eve, {})).toMatchObject(no('challenge_exists'))
     // A verdict that a writer brings along is none
-    expect(await vm.reduce(bob, { action: 'prove', claim, verified: { status: 'step-invalid' } })).toMatchObject(no('admin_required'))
+    expect(await vm.reduce(bob, { action: 'prove', claim, verified: { status: 'step-invalid' } })).toMatchObject(no('unknown_builders_action'))
   })
 
   it('a settled one opens again only for something new, and then takes back what it did', async () => {
@@ -103,7 +110,7 @@ describe('chronolog/builders on a page log', () => {
     expect(await reopen(eve)).toMatchObject(no('reopen_not_new'))
     expect(await reopen(cas1, { outputRef: ref('2'), runtime: RUNTIME })).toMatchObject(no('reopen_not_new'))
     expect(await reopen(eve, { outputRef: ref('2'), runtime: RUNTIME })).toMatchObject(no('verifier_not_eligible'))
-    // The administrator hasn't voted on it before
+    // Whoever may bind is a verifier, and hasn't voted on it before
     expect(await reopen(admin, { outputRef: ref('2'), runtime: RUNTIME })).toMatchObject({ ok: true })
     expect(vm.state().challenges[claim]).toMatchObject({ status: 'open', votes: { [admin]: ref('2') } })
     expect(Object.keys(vm.state().distrusted)).toEqual([ann])
@@ -140,7 +147,7 @@ describe('chronolog/publications and a claim', () => {
   })
   it('takes a release from source with a claim that stands in $builders, or by the publisher\'s own word where there are no builders', async () => {
     const vm = await builders()
-    await vm.reduce(admin, { builders: [ann] })
+    await vm.reduce(admin, { action: 'configure', builders: [ann] })
     for (const who of [ann, eve]) await vm.reduce(who, { ...says('2'), kind: 'publication' })
     await vm.reduce(ann, says('2'))
     const claims = Object.entries(vm.state().claims)

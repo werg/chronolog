@@ -11,6 +11,7 @@ import {
 import { sha256 } from 'chronolog:crypto';
 import { componentProgram } from 'chronolog/reducer';
 import { causeOf } from './shared/cause.mjs';
+import { binds } from './shared/holds.mjs';
 
 const VFS_FORMAT = 'chronolog-vfs/v2';
 const VFS_PROLLY_DOMAIN = 'chronolog/vfs/dentry/v1';
@@ -22,13 +23,6 @@ const REF_COPY_BYTES = 1024 * 1024;
 const PATH_LIST_BYTES = 4 * 1024 * 1024;
 /** Where `applyFrom` holds back the entries it writes: path → `{ value, changed }`. No stored state can carry it. */
 const STAGED = Symbol('staged');
-
-function canWrite(ctx, tx) {
-  if (tx.guest !== undefined) return true;
-  const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
-  if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', tx.author);
-}
 
 function normalizePath(raw) {
   if (typeof raw !== 'string' || !raw.startsWith('/') || raw.includes('\0') || raw.includes('\\')) return null;
@@ -89,13 +83,15 @@ function pathPolicy(ctx) {
       locks.push({ prefix, topic: entry.topic, flag: entry.flag });
     }
   }
+  if (policy.at !== undefined && (typeof policy.at !== 'string' || policy.at === '')) return null;
+  if (policy.word !== undefined && typeof policy.word !== 'string') return null;
   const max = policy.maxFileBytes;
   if (max !== undefined && (!Number.isSafeInteger(max) || max < 0)) return null;
-  return { home, accountsTopic: policy.accountsTopic, admins, locks, max };
+  return { home, accountsTopic: policy.accountsTopic, admins, locks, max, at: policy.at, word: policy.word };
 }
 
 function pathDenial(policy, path, tx, ctx, action) {
-  if (policy.admins === undefined || ctx.can('administrator', tx.author)) return null;
+  if (policy.admins === undefined || binds(ctx, tx, policy)) return null;
   // Removing or moving a directory also touches every protected prefix below it.
   const subtree = action === 'delete' || action === 'move';
   const touches = prefix => beneath(path, prefix) || (subtree && beneath(prefix, path));
@@ -320,12 +316,13 @@ function checkReadSet(cur, basedOnReads) {
  * - File content crosses as `base64`, `text` (UTF-8) or `bytes` (byte arrays, small writes);
  *   `readRange` answers base64 (or `text` with `encoding: 'utf8'`), so files of any size round-trip.
  * - Mode bits are metadata only (projected to Git as 100644/100755 and to guests); the reducer never
- *   enforces them. The optional binding policy constrains admitted writes by path and file size.
+ *   enforces them. The optional binding policy constrains admitted writes by path and file size. Whoever
+ *   may `bind` is above its paths: here, or at `policy.at` if the drive is part of something larger.
+ *   So is who holds `policy.word` there, if it names one.
  * - Projects to/from `chronolog/source` Git remotes without requiring Linux.
  */
 export const vfsComponent = {
   reduce(state, tx, ctx) {
-    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     // The clock of whoever ran what writes here. What takes a file's place is never older than that one was, since two
@@ -367,7 +364,7 @@ export const vfsComponent = {
       return { ok: false, code: 'vfs:stale_read', detail: stalePath };
     }
 
-    /** @type {{ admins?: any, locks?: any, home?: string | undefined, accountsTopic?: string, max?: number } | null} */
+    /** @type {{ admins?: any, locks?: any, home?: string | undefined, accountsTopic?: string, max?: number, at?: string, word?: string } | null} */
     const policy = pathPolicy(ctx);
     if (policy === null) return { ok: false, code: 'vfs:invalid_policy' };
     const denied = path => {
@@ -420,9 +417,9 @@ export const vfsComponent = {
       if (typeof input.tree !== 'string' || !TREE_ROOT_REF.test(input.tree)) return { ok: false, code: 'vfs:invalid_ref' };
       const refusal = denied(path);
       if (refusal) return refusal;
-      const isAdmin = policy.admins === undefined || ctx.can('administrator', tx.author);
-      const adminPrefixes = isAdmin ? [] : policy.admins.filter(p => beneath(p, path));
-      const lockedPrefixes = isAdmin ? [] : policy.locks
+      const above = policy.admins === undefined || binds(ctx, tx, policy);
+      const adminPrefixes = above ? [] : policy.admins.filter(p => beneath(p, path));
+      const lockedPrefixes = above ? [] : policy.locks
         .filter(({ prefix, topic, flag }) => {
           if (!beneath(prefix, path)) return false;
           const source = ctx.topic(topic);
@@ -433,7 +430,7 @@ export const vfsComponent = {
       let homePrefix = null;
       /** @type {string | null} */
       let homeUserPrefix = null;
-      if (!isAdmin && policy.home !== undefined && beneath(policy.home, path)) {
+      if (!above && policy.home !== undefined && beneath(policy.home, path)) {
         homePrefix = policy.home;
         const id = typeof tx.account === 'string' && tx.account !== '' ? tx.account : String(tx.author);
         const principal = /^[A-Za-z0-9_.-]{1,128}$/.test(id) ? id : 'sha256-' + sha256(id);

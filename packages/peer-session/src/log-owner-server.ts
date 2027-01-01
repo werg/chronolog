@@ -2,6 +2,10 @@ import type { LogDraft, LogDraftOptions, LogDraftsApi, LogDraftText } from './lo
 import { errorDetails, SessionError } from './operation-error.js'
 import { otherBuild } from './port-protocol.js'
 import { ROOT_TOPIC, setOwn, type StepName } from '@chronolog/canonical'
+import { PAGE, topicTarget } from '@chronolog/authority'
+import type { WhoMay } from '@chronolog/kernel'
+import { rightsBehind } from './asked-right.js'
+import type { AuthorityAt } from './log-authority-view.js'
 import type { BlobReference } from './content.js'
 import type {
   LogAnswer,
@@ -53,11 +57,12 @@ import {
   type Snapshot,
   type WireLease,
   type WireOperation,
+  type WireRights,
 } from './log-owner-protocol.js'
 
 const signersOf = (session: LogApplicationSession, { approved, device = true }: SignersBy): readonly OwnersKey[] => [...device ? [session.identity] : [], ...approved === undefined ? [] : [approved]]
 
-const READ_METHODS = new Set(['whoSigns', 'snapshot', 'query', 'readView.open', 'readView.query', 'readView.queryMany', 'readView.sqlJoin', 'readView.readEvents', 'readView.release',
+const READ_METHODS = new Set(['whoSigns', 'snapshot', 'query', 'readView.open', 'readView.query', 'readView.needOf', 'readView.queryMany', 'readView.sqlJoin', 'readView.readEvents', 'readView.release',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'signals.send', 'signals.subscribe', 'deviceNumbers', 'unsubscribe',
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.state', 'presence.list', 'presence.members', 'peers.list',
@@ -81,10 +86,15 @@ function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Re
   return out
 }
 
-const EMPTY_GRANTS: Readonly<Record<string, readonly string[]>> = Object.freeze({})
-
-function grantsOf(session: LogApplicationSession): Record<string, readonly string[]> {
-  return { ...(session.session.authority?.grants(Number.MAX_SAFE_INTEGER) ?? EMPTY_GRANTS) }
+/** What a client learns beforehand of `whoMay`: of `self` at each of `topics` and wherever a grant or a cut is, of the others on the page. */
+function wireRights(self: string, { whoMay, at: { registers } }: { readonly whoMay: WhoMay; readonly at: AuthorityAt }, topics: readonly string[]): WireRights {
+  const mine: Record<string, readonly string[]> = {}, page: Record<string, readonly string[]> = {}
+  for (const at of new Set([PAGE, ...topics.map(topicTarget), ...[...registers.grants.values()].map(({ target }) => target), ...registers.cuts])) setOwn(mine, at, whoMay.words(self, at))
+  for (const who of registers.devices.keys()) {
+    const words = whoMay.words(who, PAGE)
+    if (words.length > 0) setOwn(page, who, words)
+  }
+  return { mine, page, declared: [...registers.capabilities.keys()] }
 }
 
 const TRANSFER_REPLY = Symbol('chronolog.logOwner.transferReply')
@@ -310,15 +320,17 @@ export function serveLogApplication(
     aborts.set(token, controller)
     try { return await run({ signal: controller.signal }) } finally { aborts.delete(token) }
   }
-  /** Last authority grants table reference sent to this client; unchanged tables are omitted on events. */
-  let lastSentGrants: Readonly<Record<string, readonly string[]>> | undefined
-  const currentGrants = (): Readonly<Record<string, readonly string[]>> =>
-    session.session.authority?.grants(Number.MAX_SAFE_INTEGER) ?? EMPTY_GRANTS
-  const grantsIfChanged = (): Record<string, readonly string[]> | undefined => {
-    const current = currentGrants()
-    if (current === lastSentGrants) return undefined
-    lastSentGrants = current
-    return { ...current }
+  /** What the rights sent last rest on: an event brings them only where that is another. */
+  let sentFor: { readonly version: number | null; readonly topics: readonly string[] } | undefined
+  const currentRights = (): WireRights | null => {
+    const view = session.session.authority, topics = session.session.topicNames()
+    sentFor = { version: view?.version ?? null, topics }
+    return view === null ? null : wireRights(session.id, { whoMay: view.whoMay(Number.MAX_SAFE_INTEGER), at: view.latest() }, topics)
+  }
+  const rightsIfChanged = (): { readonly rights?: WireRights | null } => {
+    const topics = session.session.topicNames()
+    if (sentFor?.version === (session.session.authority?.version ?? null) && sentFor.topics.length === topics.length && topics.every((name, i) => name === sentFor!.topics[i])) return {}
+    return { rights: currentRights() }
   }
   const plain = Object.fromEntries((Object.keys(PLAIN) as (keyof typeof PLAIN)[]).map(method => [method, (...args: never[]) => Reflect.apply(session[method], session, args) as unknown]))
   const methods: Record<string, (...args: never[]) => unknown> = {
@@ -326,14 +338,12 @@ export function serveLogApplication(
     snapshot: (): Snapshot => {
       const names = session.session.topicNames()
       const topics = topicValues(names)
-      const current = currentGrants()
-      lastSentGrants = current
       return {
       logId: session.logId,
       publicKeyHex: session.publicKeyHex,
       topics,
       lastOps: lastOpsOf(session, names),
-      grants: { ...current },
+      rights: currentRights(),
       revision: session.revision,
       status: session.status,
       presence: {
@@ -350,9 +360,9 @@ export function serveLogApplication(
     query: (topic: string, input: unknown) => session.query(topic, input),
     // A past moment (`readViewAt`) when `target` names one, or a branch, of which the client has the view `since`
     'readView.open': async (target?: LogMomentTarget, mirrorRoot?: string, of?: { readonly branch: number; readonly since: number | null }, options?: ReadViewOptions) => {
-      const view: LogPlaceView & Partial<Pick<LogReadView, 'evidenceForDomain'> & Pick<LogMomentView, 'at' | 'cost' | 'grants'>> =
+      const view: LogPlaceView & Partial<Pick<LogReadView, 'evidenceForDomain'> & Pick<LogMomentView, 'at' | 'cost'>> =
         of !== undefined ? await logBranch(of.branch).readView() : target === undefined ? await session.readView(options) : await session.readViewAt(target)
-      const id = nextViewId++
+      const id = nextViewId++, behind = rightsBehind.get(view)
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
       const sources: Record<string, ReadTopicSource> = {}
@@ -388,14 +398,15 @@ export function serveLogApplication(
         reuse,
         since: held !== undefined,
         absent,
-        // A past view's capability checks answer as of its moment
-        grants: view.grants ?? grantsOf(session),
+        // As of the view's moment, whatever holds now
+        rights: behind === undefined ? null : wireRights(session.id, behind, view.topics),
         ...(view.at !== undefined ? { at: view.at, cost: view.cost } : {}),
       }
     },
     'readView.query': async (viewId: number, topic: string, input: unknown) => {
       return openView(viewId).query(topic, input)
     },
+    'readView.needOf': (viewId: number, topic: string, command: string) => openView(viewId).needOf(topic, command),
     'readView.queryMany': async (viewId: number, requests: readonly LogReadViewQuery[]) => {
       return openView(viewId).queryMany(requests)
     },
@@ -710,23 +721,21 @@ export function serveLogApplication(
   port.addEventListener('message', onMessage)
   port.start?.()
   const stopChange = session.onChange(change => {
-    const grants = grantsIfChanged()
     post({
       protocol: LOG_OWNER_PROTOCOL,
       event: 'change',
       change,
       topics: topicValues(change.changedTopics),
       lastOps: lastOpsOf(session, change.changedTopics),
-      ...(grants !== undefined ? { grants } : {}),
+      ...rightsIfChanged(),
     })
   })
   const stopStatus = session.onStatus(status => {
-    const grants = grantsIfChanged()
     post({
       protocol: LOG_OWNER_PROTOCOL,
       event: 'status',
       status,
-      ...(grants !== undefined ? { grants } : {}),
+      ...rightsIfChanged(),
     })
   })
   const stopRefusals = session.onRefusal(refusal => post({ protocol: LOG_OWNER_PROTOCOL, event: 'refusal', refusal }))

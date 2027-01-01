@@ -1,5 +1,6 @@
 import { writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { utf8 } from '@chronolog/canonical'
+import type { Lacks } from '@chronolog/kernel'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 
 /**
@@ -27,6 +28,8 @@ export interface LogRefusal {
   readonly updates: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   /** The rejection code (`ASSUMPTION_FAILED:<topic>`, a program's code, `late`, a service code). */
   readonly code: string
+  /** The right that was missing, where that is why. */
+  readonly lacks?: Lacks
   readonly reason?: string
   /** It was accepted (or pending) in this device's fold first: the app had been told it applied. */
   readonly late: boolean
@@ -46,7 +49,7 @@ type StoredRefusal = LogRefusal & { readonly own: OwnWriteRecord }
 export type OwnWriteState =
   | { readonly kind: 'pending' }
   | { readonly kind: 'accepted'; readonly final: boolean }
-  | { readonly kind: 'rejected'; readonly factId: string; readonly code: string; readonly reason?: string; readonly final: boolean }
+  | { readonly kind: 'rejected'; readonly factId: string; readonly code: string; readonly lacks?: Lacks; readonly reason?: string; readonly final: boolean }
 
 /** A followed write as stored (`la/<log>/own/<operation>`). */
 export interface OwnWriteRecord {
@@ -93,7 +96,7 @@ export interface OwnWritesAccess {
   /** What the write is now, given its attempts (the access follows rewrites the session made). */
   state(record: OwnWriteRecord): { readonly state: OwnWriteState; readonly attempts: readonly string[] }
   /** Sign the write again on the current state, as the same request: the new fact's id. */
-  rebase(record: OwnWriteRecord, refused: { readonly factId: string; readonly code: string }): Promise<string>
+  rebase(record: OwnWriteRecord, refused: { readonly factId: string; readonly code: string; readonly lacks?: Lacks }): Promise<string>
 }
 
 /** Whether a rejection `code` is one of `codes` (equal, or `<code>:<detail>`). */
@@ -190,14 +193,14 @@ export class OwnWrites {
     await this.settled()
     const store = this.#access.store, key = this.#refusedKey(operationId), bytes = await store.get(key)
     if (bytes === null) return false
-    const { own, code, final } = decode(bytes) as StoredRefusal
+    const { own, code, lacks, final } = decode(bytes) as StoredRefusal
     if (!final || code === 'withdrawn' || this.#open.has(operationId)) return false
     const record: OwnWriteRecord = { ...own, first: null, claim: { attempt: own.attempts.length, at: Date.now() } }, claimed = encode(record)
     if (store.compareAndSwap === undefined) await store.put(this.#ownKey(operationId), claimed)
     else if (!await store.compareAndSwap(this.#ownKey(operationId), null, claimed)) return false
     // Followed only once it is signed: until then the refusal stands
     let factId: string
-    try { factId = await this.#access.rebase(own, { factId: own.attempts.at(-1)!, code }) } catch (error) {
+    try { factId = await this.#access.rebase(own, { factId: own.attempts.at(-1)!, code, ...(lacks === undefined ? {} : { lacks }) }) } catch (error) {
       await store.delete?.(this.#ownKey(operationId))
       throw error
     }
@@ -314,7 +317,7 @@ export class OwnWrites {
       const claimed = this.#open.get(operationId)!
       let factId: string
       try {
-        factId = await this.#access.rebase(record, { factId: state.factId, code: state.code })
+        factId = await this.#access.rebase(record, { factId: state.factId, code: state.code, ...(state.lacks === undefined ? {} : { lacks: state.lacks }) })
       } catch (error) {
         // Not signed again: reported, and not tried again
         const { claim: _claim, ...rest } = record
@@ -343,6 +346,7 @@ export class OwnWrites {
       domain: record.domain,
       updates: decodeLogWire(record.updates) as LogRefusal['updates'],
       code: state.code,
+      ...(state.lacks === undefined ? {} : { lacks: state.lacks }),
       ...(state.reason !== undefined ? { reason: state.reason } : {}),
       late,
       final: state.final,

@@ -187,7 +187,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     await reader.sync()
     const programHash = wasmRef.slice('cas:sha256-'.length)
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
-    expect(reader.isWriter()).toBe(false)
+    expect(reader.can('write')).toBe(false)
     // Its own fold of the log, kept a moment after the sync folds it (`#captureFold`), is written now,
     // not at some point during the scratchpad's run below
     await reader.session.flush()

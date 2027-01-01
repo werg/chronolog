@@ -11,6 +11,7 @@ export { rowsToObjects, withContent, withDb };
 /**
  * Build a concise, self-describing chronolog:sqlite ES Module reducer with automatic
  * schema/tables/read-only SQL query introspection, permission checks, and write RLS.
+ * A command with `needs: 'bind'` (or another word) is for whoever holds that: the log asks before the program runs.
  * `content`: by table, the columns whose values name content (`{ photos: ['image'] }`). It is kept as long as a row names it.
  */
 export function defineSqlComponent(spec) {
@@ -20,10 +21,10 @@ export function defineSqlComponent(spec) {
   const policies = (spec && spec.policies) || null;
   const content = contentColumns((spec && spec.content) || {});
   if (content === null) throw new Error('SQL_CONTENT_COLUMNS_INVALID');
-  const allowPublicWrite = Boolean(spec && spec.allowPublicWrite);
-
-  function checkCap(ctx, cap, actor) {
-    return ctx.can(cap, actor);
+  for (const [name, entry] of Object.entries(commands)) {
+    // A condition under a name that nobody reads would be none
+    const unknown = typeof entry === 'object' && entry !== null ? Object.keys(entry).find(key => !['description', 'input', 'needs', 'run'].includes(key)) : undefined;
+    if (unknown !== undefined) throw new Error('SQL_COMMAND_INVALID: ' + name + '.' + unknown);
   }
 
   return {
@@ -36,12 +37,6 @@ export function defineSqlComponent(spec) {
       const action = typeof input.action === 'string' ? input.action : null;
       const handler = action && Object.prototype.hasOwnProperty.call(commands, action) ? commands[action] : null;
       if (!handler) return { ok: false, code: 'unknown_action' };
-      const reqAdmin = Boolean(handler.adminOnly);
-      if (reqAdmin) {
-        if (!checkCap(ctx, 'administrator', tx.author)) return { ok: false, code: 'admin_required' };
-      } else if (tx.guest === undefined && !allowPublicWrite && !checkCap(ctx, 'writer', tx.author)) {
-        return { ok: false, code: 'writer_required' };
-      }
       const db = openDb(cur.dbRoot ?? null);
       try {
         if (!cur.initialized) {
@@ -114,6 +109,7 @@ export function defineSqlComponent(spec) {
           name,
           description: (entry && entry.description) || '',
           input: (entry && entry.input) || { type: 'object', properties: {} },
+          ...(entry && entry.needs !== undefined ? { needs: entry.needs } : {}),
         })),
         queries: [
           ...Object.entries(queries).map(([name, entry]) => ({

@@ -154,7 +154,7 @@ describe('a writer gives a new topic a reducer of its own', () => {
     await a.set('duel', 1)
     await sync()
     const program = { module: await a.module(1), exportName: 'default', imports: {}, builtins: {}, interpreter: DEFAULT_INTERPRETER }
-    expect((await e.session.authorCommand({ topic: 'mine', command: SET_REDUCER, input: { program } })).provisionalOutcome).toMatchObject({ status: 'rejected', reason: 'UNAUTHORIZED_WRITE:mine' })
+    expect((await e.session.authorCommand({ topic: 'mine', command: SET_REDUCER, input: { program } })).provisionalOutcome).toMatchObject({ status: 'rejected', reason: 'AUTHORITY_ASK:write@topic:mine', lacks: { word: 'write', at: 'topic:mine' } })
   }, 120_000)
 
   it('no name that is the log\'s, or by which another topic knows whose commands it takes', async () => {

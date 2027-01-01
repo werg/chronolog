@@ -3,7 +3,7 @@
  * one body, named by its content-addressed blob-DAG ref (`cas:sha256-...`).
  *
  * The body is `sqlite-cas.wasm` with one trailing custom section (`chronolog.builtin`) holding
- * `${bridge}\n${shim}` (`sqlite-bridge@1\n<QuickJS ES module shim>`). When a binding names this
+ * `${bridge}\n${shim}` (`sqlite-bridge@2\n<QuickJS ES module shim>`). When a binding names this
  * build's own `SQLITE_BUILTIN_REF`, the device runs its own copy with zero CAS reads or downloads
  * (fast path). When a log pins another `cas:sha256-...` ref, any replica fetches the body from
  * the log's public CAS, checks its hash, bridge, imports, exports and memory bounds identically,
@@ -33,7 +33,7 @@ const SQLITE_MEMORY_INITIAL = 256 // 16 MiB
 const SQLITE_MEMORY_MAX = 2048 // 128 MiB
 
 const IMPORTS = 'js_chronolog_topic_json=i:i js_chronolog_topic_last_op=i:i js_chronolog_author_last_op=i:i '
-  + 'js_chronolog_topic_query=ii:i js_chronolog_can=ii:i js_ddl_authorize=iii:i js_progress=:i '
+  + 'js_chronolog_topic_query=ii:i js_chronolog_can=iii:i js_chronolog_in_circle=ii:i js_ddl_authorize=iii:i js_progress=:i '
   + 'js_cas_filesize=:d js_cas_read=dii:i js_cas_write=dii:i js_cas_truncate=d:i '
   + 'js_chronolog_topics_count=:i js_chronolog_topics_col=ii:i emscripten_resize_heap=i:i'
 

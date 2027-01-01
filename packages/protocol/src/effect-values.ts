@@ -5,11 +5,14 @@ export { EffectReleaseError } from './effect-errors.js'
 
 export interface EffectOwner { readonly logId: string; readonly owner: 'application' }
 export interface EffectIntention { readonly id: string; readonly topic: string; readonly payload: JsonValue }
-/** An ordinary pinned application program, governed by the existing admission capabilities. */
+/** An ordinary pinned application program, governed by the rights of the log. */
 export interface EffectProgramConfig {
   readonly format: 'chronolog-effect-program/v1'
   readonly source: { readonly topic: string; readonly query: string }
-  readonly capability: string
+  /** Who releases: a word of the log, a circle by its id, `agent` or `confirmed`. */
+  readonly word: string
+  /** Guests may be among them. Absent: a guest never is, whatever the log has given to everybody. */
+  readonly guests?: true
   readonly destinations: readonly string[]
 }
 /** An immutable on-log decision. Its existence alone does not assert settlement. */
@@ -56,7 +59,9 @@ export function normalizeEffectIntention(value: unknown): EffectIntention {
   return { id: reference(entry.id), topic: label(entry.topic), payload }
 }
 export function normalizeEffectProgram(value: unknown): EffectProgramConfig {
-  const entry = object(value, ['format', 'source', 'capability', 'destinations'])
+  const open = value !== null && typeof value === 'object' && Object.hasOwn(value, 'guests')
+  const entry = object(value, ['format', 'source', 'word', 'destinations', ...(open ? ['guests'] : [])])
+  if (open && entry.guests !== true) throw new EffectReleaseError('EFFECT_VALUE_INVALID', 'guests')
   if (entry.format !== 'chronolog-effect-program/v1') throw new EffectReleaseError('EFFECT_VALUE_INVALID', 'program')
   const source = object(entry.source, ['topic', 'query'])
   if (!list(entry.destinations) || entry.destinations.length < 1 || entry.destinations.length > 256)
@@ -65,7 +70,7 @@ export function normalizeEffectProgram(value: unknown): EffectProgramConfig {
   if (destinations.some((value, index) => index > 0 && destinations[index - 1]! >= value))
     throw new EffectReleaseError('EFFECT_VALUE_INVALID', 'destinations-order')
   return { format: entry.format, source: { topic: label(source.topic), query: label(source.query) },
-    capability: label(entry.capability), destinations }
+    word: label(entry.word), ...(open ? { guests: true as const } : {}), destinations }
 }
 export function effectPayloadDigest(payload: JsonValue): string { return effectHash('payload', payload) }
 export function normalizeEffectReleaseRecord(value: unknown): EffectReleaseRecord {

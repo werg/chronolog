@@ -93,7 +93,7 @@ describe('a person puts a keyring of theirs in the place of another', () => {
     expect(await old.enrollKeyring(next, { scope: 'home', role: 'owner', insteadOf: p.adaKey.id, keep: true, hostHeld: false })).toMatchObject({ created: true, sent: true, accountId: ADA })
     // With what the entry brought: nobody else has been online since
     const fresh = await p.open(next)
-    expect(fresh.can('admin')).toBe(true)
+    expect(fresh.can('govern')).toBe(true)
     // Both keys of the group: the one from before, and the one that came with the change
     expect(fresh.session.authority!.latest().registers.groups.get(GROUP)!.epochs.size).toBeGreaterThan(1)
     expect(lacking(fresh)).toEqual([])

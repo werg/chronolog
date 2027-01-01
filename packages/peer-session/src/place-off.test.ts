@@ -68,7 +68,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
   it('a device is let in', async () => {
     const page = await linked(), other = createLogIdentity()
     await page.apps[0]!.admitMember({ principalHex: other.id, role: 'writer' })
-    for (const app of page.apps) await expect.poll(() => app.isWriter(other.id), SOON).toBe(true)
+    for (const app of page.apps) await expect.poll(() => app.can('write', { who: other.id }), SOON).toBe(true)
   }, 60_000)
 
   it('a device is removed: the others go on under a new key, which it never gets', async () => {
@@ -88,7 +88,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
       const page = await linked(4, closed), gone = page.identities[2]!.id
       await page.apps[0]!.removeDevice(gone)
       await expect.poll(() => registers(page.apps[2]!).revoked.has(gone), SOON).toBe(true)
-      expect(page.apps[2]!.isReader()).toBe(false)
+      expect(page.apps[2]!.can('read')).toBe(false)
       expect(page.apps[2]!.status.standing?.removed).toBe(closed ? true : undefined)
       // That was the last it heard
       await page.apps[0]!.write('feed', 'say', 'without them')

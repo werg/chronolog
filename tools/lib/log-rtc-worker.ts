@@ -116,7 +116,7 @@ async function handle(action: string, input: unknown): Promise<unknown> {
       await open(true)
       app!.session.setGroupKey(openInput.group, hexToBytes(openInput.key))
       await app!.sync()
-      return app!.isWriter()
+      return app!.can('write')
     }
     case 'connect': {
       if (!app?.peers.enabled) await open(true)

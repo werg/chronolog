@@ -99,17 +99,17 @@ describe('Milestone 3: narrow courier role', () => {
     }
     await agentApp.join({ accountId: 'agent:helper', attestation: agentAttest })
     // Only the service says so far that this device is the agent's
-    expect(agentApp.can('deliver_keys')).toBe(false)
+    expect(agentApp.can('courier')).toBe(false)
     await ownerApp.sync()
     await ownerApp.confirmDevice(agent.id)
     await keysOut(ownerApp) // Owner delivers current epoch key to the agent once its join is final
     await agentApp.sync()
 
-    // Verify capability boundary: agent CAN deliver_keys/write/read, CANNOT admin/bind/admit!
-    expect(agentApp.can('deliver_keys')).toBe(true)
+    // Verify capability boundary: the agent has `courier`, `write` and `read`, and none of `govern`, `bind` and `admit`
+    expect(agentApp.can('courier')).toBe(true)
     expect(agentApp.can('write')).toBe(true)
     expect(agentApp.can('read')).toBe(true)
-    expect(agentApp.can('admin')).toBe(false)
+    expect(agentApp.can('govern')).toBe(false)
     expect(agentApp.can('bind')).toBe(false)
     expect(agentApp.can('admit')).toBe(false)
 

@@ -49,7 +49,7 @@ async function effectFixture() {
   const module = `cas:sha256-${await session.cas.put(utf8(PAYMENTS), [], 'public')}`
   if (!(await session.session.bindTopic({ topic: 'payment', module, initialState: { intentions: {} } })).ok) throw new Error('PAYMENT_BIND_REFUSED')
   await bindLogEffects(session, { format: 'chronolog-effect-program/v1', source: { topic: 'payment', query: 'intention' },
-    capability: 'administrator', destinations: ['ledger', 'other'] })
+    word: 'bind', destinations: ['ledger', 'other'] })
   await session.sync()
   const put = await session.write('payment', 'put', { amount: 17, memo: 'invoice \ud83d\udcb6' })
   if ((await put.materialized()).outcome !== 'accepted') throw new Error('PAYMENT_FIXTURE_REJECTED')

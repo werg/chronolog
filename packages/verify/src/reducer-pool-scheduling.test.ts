@@ -531,7 +531,7 @@ describe('one pool: scheduling', () => {
     const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: [0], sinceMs: 0 }) as ModuleProgram
     // `reduce` may answer synchronously (MaybePromise): an async wrapper calls it at once and catches either way
     const fold = (authorHex: string) => (async () => program.reduce(null, 'add', authorHex, {
-      label: 'public', meter: { remaining: 1_000 }, beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
+      label: 'public', meter: { remaining: 1_000 }, beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({}), topicPrograms: () => new Map(), foldHeads: () => undefined,
       factId: '3'.repeat(64), authorHex, request: { id: 'c' }, effectiveTimeMs: 1, clockMs: 1,
       updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, expects: [], content: [], above: [], shown: [],
     } as unknown as DomainFoldContext))().catch(() => undefined)

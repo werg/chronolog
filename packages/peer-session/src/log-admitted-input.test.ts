@@ -59,7 +59,7 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     const tabB = await open(page.genesis, bob, page.host, bobStore)
     await tabB.sync()
     tabB.writeAsGuest({ accountId: 'acct:bob', attestation: page.host.issueJoinAttestation(page.genesis.logId, { deviceHex: bob.publicKeyHex, accountId: 'acct:bob', issuedAtMs: Date.now() }) })
-    expect(tabB.isWriter()).toBe(false)
+    expect(tabB.can('write')).toBe(false)
     const fork = await write(tabB, 'fork', { pid: 'pi', childPid: 'bob-fork' })
     await page.ada.admitMember({ principalHex: bob.id, role: 'writer' })
     await page.ada.sync()

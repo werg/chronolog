@@ -2,7 +2,7 @@ import { domainLabel } from './domain-records.js'
 import { checkPullProgress, checkedEntry, compareAuthored } from './log-entries.js'
 import type { GivenEntry, SubmitEntryResult, DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import { bytesToHex, hexToBytes, KEY_SCHEME } from '@chronolog/canonical'
-import { decodeEntry, encodeEntry, readEntry, signDrafts, type CommandOutcomeRecord, type LogEntry } from '@chronolog/kernel'
+import { decodeEntry, encodeEntry, readEntry, signDrafts, type CommandOutcomeRecord, type Lacks, type LogEntry } from '@chronolog/kernel'
 import { entryHolds, type EntryLogs } from './entry-log.js'
 import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
 import { admitAs } from './datalog-authority.js'
@@ -96,7 +96,7 @@ export type FamilyImportResult =
       /** The import that carries it here (`SettledCommand.imported`), when this call imported it. */
       readonly importId?: string
     }
-  | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string }
+  | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string; /** The right that its author lacks in this log, where that is why. */ readonly lacks?: Lacks }
 
 /**
  * Take over command entries of another log of this log's fork family, with their original signatures
@@ -190,10 +190,10 @@ export async function importFamilyFacts(session: LogSessionFamilyAccess,
       if (r.importId === undefined) continue
       const outcome = session.outcomeOf(domain, r.importId, 0)
       if (outcome === undefined || outcome.status !== 'rejected') continue
-      const reason = outcome.reason ?? 'rejected'
+      const reason = outcome.reason ?? 'rejected', { lacks } = outcome
       // Another import carried it first: held once
       if (reason.startsWith('FAMILY_IMPORT_DUPLICATE')) results[index] = { factId: r.factId, ok: true, known: true }
-      else results[index] = { factId: r.factId, ok: false, code: reason.startsWith('UNAUTHORIZED_WRITE') ? 'UNAUTHORIZED' : reason.split(':')[0]!, reason }
+      else results[index] = { factId: r.factId, ok: false, code: lacks === undefined ? reason.split(':')[0]! : 'UNAUTHORIZED', reason, ...(lacks === undefined ? {} : { lacks }) }
     }
   }
   return results

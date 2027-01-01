@@ -78,8 +78,9 @@ standing to write: the reducer sends it on in `applies`, and the target authoriz
 
 On page logs, a guest's write (`write` on topics granted to `@anyone` or `@signed-in`) admits
 commands, not capabilities. Standard data commands accept the kernel-supplied `tx.guest`;
-`ctx.can('writer')`, explicit role/scope checks, administrative SQL and key/dispute governance
-retain their meaning. The `decide` capability controls which claims count;
+`ctx.can` answers for a guest by what the log gave to everybody, so a program that wants members only
+looks at `tx.guest`, and the standard ones that govern keys, disputes and releases refuse guests unless
+their config says `guests: true`. The `decide` capability controls which claims count;
 explicit guest accounts need a verified sign-in, and bans take precedence. A cached claim needs a
 still-eligible quorum when a later invocation uses it, without a policy-only rewind of settled results.
 
@@ -124,9 +125,10 @@ A `chronolog/vfs` binding may set `config.policy`:
 
 | Field | Effect |
 | --- | --- |
-| `accountsTopic` / `homePrefix` | Under the home prefix, a non-admin can write only in their registered user's directory. `ctx.topic(accountsTopic).accounts` maps principal IDs to `{ user, uid }`. The principal is the verified `tx.account`, or `tx.author`; IDs outside `[A-Za-z0-9_.-]{1,128}` are represented as `sha256-` plus their lowercase SHA-256. Creating the home prefix itself with `mkdir` is allowed. |
-| `adminPaths` | Absolute prefixes reserved for administrators. |
-| `lockedPaths` | `{ prefix, topic, flag }[]`: a truthy flag on the named topic locks the prefix to non-admin writes. |
+| `accountsTopic` / `homePrefix` | Under the home prefix, whoever isn't above the policy can write only in their registered user's directory. `ctx.topic(accountsTopic).accounts` maps principal IDs to `{ user, uid }`. The principal is the verified `tx.account`, or `tx.author`; IDs outside `[A-Za-z0-9_.-]{1,128}` are represented as `sha256-` plus their lowercase SHA-256. Creating the home prefix itself with `mkdir` is allowed. |
+| `at`, `word` | Who stands above the policy: whoever may `bind`, here or at the place `at`, and who holds `word` there, if it names one. |
+| `adminPaths` | Absolute prefixes reserved for them. |
+| `lockedPaths` | `{ prefix, topic, flag }[]`: a truthy flag on the named topic locks the prefix for everybody else. |
 | `maxFileBytes` | Limits resulting file bytes (UTF-8, decoded base64, sparse growth or inspectable CAS blob length). `writeFile` accepts `casRef` for a raw blob or blob DAG. |
 
 `writeFile { path, pageRoot }` copies a file by reference: the file takes the pages another file
@@ -137,7 +139,7 @@ those pages record, and no byte crosses again. It must come alone (no `text`, `b
 
 These are write ACLs, not read confidentiality. Direct commands and those another topic sends use the same
 policy and normalized absolute paths; `.` and `..` are not path segments. Moves and deletes cannot
-cross protected subtrees. Size checks also apply to administrators. Bind account and lock-flag
+cross protected subtrees. Size checks also apply to those above the policy. Bind account and lock-flag
 topics in the VFS domain, and govern changes to them separately from file writes.
 
 `chronolog/proc-tree` retains at most 64 step records per process. `fork` can select an existing
@@ -290,7 +292,7 @@ The command's author is the challenger, and `claim` is the id of a claim that st
 { action: 'vote', challenge: id, outputRef, runtime }
 ```
 
-Builders, auditors, `verifiers` and administrators are eligible. The claim's author, the challenger and any distrusted key are not. One verifier has one vote in a round. The first output that `quorum` (minimum 2) distinct verifiers agree on resolves the challenge:
+Builders, auditors, `verifiers` and whoever may `bind` there are eligible. Guests aren't, unless the config says `guests: true`. The claim's author, the challenger and any distrusted key are not. One verifier has one vote in a round. The first output that `quorum` (minimum 2) distinct verifiers agree on resolves the challenge:
 
 - `claim-refuted`: the challenger was right, and the claim's signer is sanctioned;
 - `claim-upheld`: the challenge was false, and the challenger is sanctioned;
@@ -308,7 +310,7 @@ The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.o
 - Signer sanctions affect whether its claims count under the relevant governance policy. They do not create a weaker computation-verification mode: every ordinary session snapshot candidate requires independent original-fact replay, regardless of the sealer's status.
 - `revoke-role` also removes the key from `builders`, `auditors` and `verifiers`.
 - A refuted host notary (`kind: 'checkpoint'`) is distrusted like any signer. `session.derivations.sanctions()` lists it with its kind so owner UIs can surface it.
-- Administrators can lift a sanction with `{ action: 'pardon', signer }`.
+- Whoever may `bind` there can lift a sanction with `{ action: 'pardon', signer }`.
 - Sanctions are reversible state, never deletions. Each `distrusted[pk]` entry lists the verdicts (`by`) that sanction the key and the roles it lost. Lifting the last one restores the key and its roles. `sanctionLog` keeps the history (sanction, lift, pardon). A cleared key's claims count again from that log position.
 
 ## Reopening verdicts and known bugs
@@ -316,7 +318,7 @@ The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.o
 A bug in a reducer, the replay engine, the bundler or a verifier can make honest parties disagree, so no verdict is final.
 
 - **Reopen:** `{ action: 'reopen', challenge, outputRef?, runtime?, evidence? }` reopens a settled or faulted verdict. It must bring something new: the vote of a verifier who has not voted on it before, a verifier `runtime` (version) not used before, or an `evidence` ref not cited before. An identical re-challenge is rejected (`reopen_not_new`). The new round needs its own quorum. When it settles, the previous round's sanctions are lifted, and everyone now shown wrong is sanctioned: the claim's signer, the challenger, or a voter of any round. At most 8 rounds per challenge.
-- **Fault, not fraud:** an administrator declares `{ action: 'fault', fn, challenges, notes? }`, naming the buggy function's hash. Every sanction those verdicts applied is lifted, no one is sanctioned instead, and the verdicts become `faulted`. `$builders.faults[fn]` flags every derivation using `fn`. Clients re-derive those whatever their policy, under the fixed version. A faulted verdict can be reopened once a fixed verifier exists.
+- **Fault, not fraud:** whoever may `bind` there declares `{ action: 'fault', fn, challenges, notes? }`, naming the buggy function's hash. Every sanction those verdicts applied is lifted, no one is sanctioned instead, and the verdicts become `faulted`. `$builders.faults[fn]` flags every derivation using `fn`. Clients re-derive those whatever their policy, under the fixed version. A faulted verdict can be reopened once a fixed verifier exists.
 - Every peer folds the same ops in canonical order, so all of them agree on each round, lift and fault.
 
 ## Non-reproducible derivations
@@ -326,7 +328,7 @@ A bug in a reducer, the replay engine, the bundler or a verifier can make honest
 ## Design notes and trade-offs
 
 - **Why there are no deadlines.** Nothing waits on a timeout. Author time is self-asserted and could be backdated anyway. An open quorum challenge simply stays open, and every verdict can be reopened.
-- **No single party flips state.** The quorum is at least 2 and excludes both parties, and one administrator vote counts as one vote. Until the quorum lands, a challenge changes nothing on-log. A client with a quorum-trust policy keeps its fast path: a lone false challenger cannot degrade it.
+- **No single party flips state.** The quorum is at least 2 and excludes both parties, and the vote of somebody who may `bind` counts as one vote. Until the quorum lands, a challenge changes nothing on-log. A client with a quorum-trust policy keeps its fast path: a lone false challenger cannot degrade it.
 - **Local before global.** Each client acts on its own recomputation at once (it uses its own output and distrusts the signer locally). The on-log sanction comes later and applies to everyone.
 - **Rejected alternatives.** Administrator-only confirmation lets one key flip a verdict. In-consensus re-derivation for small derivations would split the fuel and dependency model into two cases. Timeouts that settle unanswered challenges are not objective.
 - **Future work: proofs for disputes.** Claims are settled by quorum plus reopen, and cautious clients re-derive locally. Two options would let one bounded step settle a dispute:

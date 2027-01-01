@@ -7,6 +7,7 @@ import { casRef, ContentAddressedStore, contentListNodes, MemoryBytesStore, pars
 import { HostFaultError, MissingDependencyError, QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { seedStandardModules } from './std-modules.js'
+import { mayAll } from './who-may.fixture.js'
 import { deriveReadEntry } from './wasi-proc-v3.js'
 import { describeWasiProcV3Writes } from './wasi-proc-v3-writes.js'
 import { DRIVE_PATH_LIST_FORMAT, driveFileList, getCommittedVfsEntry, loadWasiFault, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
@@ -22,7 +23,7 @@ async function putFileList(cas: ContentAddressedStore, files: Files, linked = fi
 }
 
 /** A `chronolog/vfs` topic driven straight through the sandbox, one invocation per command. */
-async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: ContentAddressedStore; readonly state?: JsonValue; readonly policy?: JsonValue; readonly topics?: Record<string, JsonValue>; readonly administrator?: boolean } = {}) {
+async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: ContentAddressedStore; readonly state?: JsonValue; readonly policy?: JsonValue; readonly topics?: Record<string, JsonValue>; readonly binds?: boolean; readonly words?: readonly string[] } = {}) {
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
   const imports = await seedStandardModules(cas, ['chronolog/vfs'])
   const moduleRoots = Object.values(imports).map(ref => ref.slice('cas:sha256-'.length))
@@ -37,8 +38,9 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     exportName: 'default',
     logId: LOG,
     topics: options.topics ?? {},
-    config: { allowPublicWrite: true, ...(options.policy === undefined ? {} : { policy: options.policy }) },
-    ...(options.administrator === true ? { authorityGrants: { ['c'.repeat(64)]: ['administrator'] } } : {}),
+    config: options.policy === undefined ? {} : { policy: options.policy },
+    topic: 'drive',
+    whoMay: mayAll({ ['c'.repeat(64)]: ['write', ...(options.binds === true ? ['bind'] : []), ...options.words ?? []] }),
     cas,
     casPartition: 'public' as const,
     maxMemoryBytes: 256 * 1024 * 1024,
@@ -282,16 +284,21 @@ it('enforces VFS ACLs on applyFrom atomically using the writing principal', asyn
   expect(await h.query('stat', { path: '/home/alice/ok' })).toMatchObject({ size: 1 })
 })
 
-it('protects generated VFS conflict targets and permits authorized administrator maintenance', async () => {
+it('protects generated VFS conflict targets and lets whoever may bind, or holds the policy\'s word, write above its paths', async () => {
   const policy = { ...vfsPolicy, adminPaths: ['/system', '/file (conflict-cccccccc-000000)'] }
   const h = await vfsHarness({ policy, topics: vfsTopics })
   expect(await h.run('writeFile', { path: '/file', text: '1' })).toMatchObject({ ok: true })
   expect(await h.run('writeFile', { path: '/file', expectedVersion: 0, text: '2' })).toMatchObject({ code: 'vfs:admin_only' })
-  const admin = await vfsHarness({ policy, topics: vfsTopics, administrator: true })
-  for (const path of ['/home/other/p', '/system/p', '/demo/p']) {
-    expect(await admin.run('writeFile', { path, text: 'yes' })).toMatchObject({ ok: true })
-    expect(await admin.run('append', { path, text: '!!' })).toMatchObject({ code: 'vfs:file_too_large' })
+  for (const above of [{ binds: true }, { words: ['drive.keeper'], policy: { ...policy, word: 'drive.keeper' } }]) {
+    const keeper = await vfsHarness({ policy, topics: vfsTopics, ...above })
+    for (const path of ['/home/other/p', '/system/p', '/demo/p']) {
+      expect(await keeper.run('writeFile', { path, text: 'yes' })).toMatchObject({ ok: true })
+      expect(await keeper.run('append', { path, text: '!!' })).toMatchObject({ code: 'vfs:file_too_large' })
+    }
   }
+  // The word counts only where the policy names it
+  const other = await vfsHarness({ policy, topics: vfsTopics, words: ['drive.keeper'] })
+  expect(await other.run('writeFile', { path: '/system/p', text: 'yes' })).toMatchObject({ code: 'vfs:admin_only' })
   const unlocked = await vfsHarness({ policy, topics: { ...vfsTopics, wm: { demoLock: false } } })
   expect(await unlocked.run('writeFile', { path: '/demo/p', text: 'yes' })).toMatchObject({ ok: true })
 })
@@ -381,7 +388,7 @@ it('writes a tree at the root by the rules of single writes, all of it or nothin
 
   // Refused where the first single write would be, with its code; then nothing is written.
   const rules = { ...vfsPolicy, adminPaths: ['/system', '/locked-too/admin'] }
-  const open = (administrator = false) => vfsHarness({ maxFuel: 2_000_000, cas, policy: rules, topics: vfsTopics, administrator })
+  const open = (binds = false) => vfsHarness({ maxFuel: 2_000_000, cas, policy: rules, topics: vfsTopics, binds })
   for (const paths of [['a', 'system/x'], ['a', 'demo/x', 'system/x'], ['demo'], ['home/alice/x', 'home/bob/x'], ['home/alice/x', 'z'], ['home'], ['homes', 'systems'], ['locked-too/admin']]) {
     const singles = await open(), tree = await open()
     let code: string | undefined

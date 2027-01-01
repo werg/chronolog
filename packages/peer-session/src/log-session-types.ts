@@ -11,7 +11,7 @@ import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations/clean-fork'
 import type { ComputeRunner, DomainFoldEngine, GuestLimits, VerifierJetRegistry } from '@chronolog/kernel'
-import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, EntryStatement, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
+import type { Lacks, WhoMay, ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, EntryStatement, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { NegentropyMessage } from '@chronolog/kernel/negentropy'
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
@@ -716,9 +716,8 @@ export interface StateSnapshot {
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
   readonly domains: ReadonlyMap<string, DomainCut>
-  readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
-  /** The program capabilities the log declares, as of the capture. */
-  readonly declaredCapabilities: readonly string[] | undefined
+  /** Who may do what, as of the capture. Undefined: nobody has read the log's authority here. */
+  readonly whoMay: WhoMay | undefined
 }
 
 /** A snapshot of the log itself, which also knows what it folded and how final that is. */
@@ -1173,6 +1172,8 @@ export interface SettledCommand {
     /** Its outcome in the settled fold; absent until the fold reached it. */
     readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted'
     readonly reason?: string
+    /** The right that was missing, where that is why. */
+    readonly lacks?: Lacks
     /** The topic whose program refused it, if that is one below `topic` (docs/BATCH_PROGRAMS.md, "Programs below a program"). */
     readonly at?: string
   }[]

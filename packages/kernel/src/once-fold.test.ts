@@ -13,7 +13,7 @@ const [phone, laptop, ben] = [33, 34, 35].map(n => new Uint8Array(32).fill(n)) a
 const entry = (at: number, draft: EntryDraft = {}, by = phone): LogEntry => entryBy(by, START + at, { log: LOG, commands: [{ topic: 'a', command: 'add', input: {} }], ...draft })
 const asks = (at: number, id: string, ends: number | null | undefined, more: EntryDraft = {}, by = phone): LogEntry => entry(at, { request: { id, ...(ends === undefined ? {} : { ends: ends === null ? null : START + ends }) }, ...more }, by)
 const [ann, annToo] = [entry(1).by, entry(1, {}, laptop).by]
-const oracle: LogRules = openRules({ person: ({ by }) => (by === ann || by === annToo ? 'ann' : null) })
+const oracle: LogRules = openRules({ standsAs: ({ by }) => (by === ann || by === annToo ? { account: 'ann' } : {}) })
 function engine(parallel = true) {
   const e = new DomainFoldEngine({
     domain: 'app', label: 'public', logId: LOG,

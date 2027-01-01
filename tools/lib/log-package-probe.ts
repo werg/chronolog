@@ -87,7 +87,7 @@ try {
     await bindLogEffects(session, {
       format: 'chronolog-effect-program/v1',
       source: { topic: 'items', query: 'intention' },
-      capability: 'administrator',
+      word: 'bind',
       destinations: ['audit'],
     })
     await session.sync()

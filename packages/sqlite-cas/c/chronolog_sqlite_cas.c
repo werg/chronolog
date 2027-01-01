@@ -93,9 +93,13 @@ EM_JS(char*, js_chronolog_topics_col, (int row, int col), {
   stringToUTF8(res, ptr, len);
   return ptr;
 });
-EM_JS(int, js_chronolog_can, (const char* capability, const char* actor), {
+EM_JS(int, js_chronolog_can, (const char* word, const char* who, const char* at), {
   const fn = Module._casHooks && Module._casHooks.can;
-  return fn ? (fn(UTF8ToString(capability), UTF8ToString(actor)) ? 1 : 0) : 0;
+  return fn ? (fn(UTF8ToString(word), UTF8ToString(who), at ? UTF8ToString(at) : undefined) ? 1 : 0) : 0;
+});
+EM_JS(int, js_chronolog_in_circle, (const char* circle, const char* who), {
+  const fn = Module._casHooks && Module._casHooks.inCircle;
+  return fn ? (fn(UTF8ToString(circle), UTF8ToString(who)) ? 1 : 0) : 0;
 });
 
 /* gmtime/localtime in C (Emscripten's libc computes them in JavaScript, a host import), and the
@@ -323,12 +327,36 @@ static void fnChronologTopicQuery(sqlite3_context* ctx, int argc, sqlite3_value*
     ? (const char*)sqlite3_value_text(argv[1]) : "null";
   returnMallocTextOrNull(ctx, topic ? js_chronolog_topic_query(topic, inputJson) : NULL);
 }
+/* An argument of a rights question that may be left out: absent or NULL it stands for `fallback`. Anything else but
+ * text names nobody and no place: 0, and nothing is asked about the fallback in its stead. */
+static int optionalText(int argc, sqlite3_value** argv, int i, const char* fallback, const char** out) {
+  *out = fallback;
+  if (i >= argc || sqlite3_value_type(argv[i]) == SQLITE_NULL) return 1;
+  if (sqlite3_value_type(argv[i]) != SQLITE_TEXT) return 0;
+  *out = (const char*)sqlite3_value_text(argv[i]);
+  return *out != NULL;
+}
+/* chronolog_can(word[, who[, at]]): `who` defaults to the actor, `at` to the topic that runs (the host knows it). */
 static void fnChronologCan(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-  if (argc < 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT) { sqlite3_result_int(ctx, 0); return; }
-  const char* capability = (const char*)sqlite3_value_text(argv[0]);
-  const char* actor = (argc >= 2 && sqlite3_value_type(argv[1]) == SQLITE_TEXT)
-    ? (const char*)sqlite3_value_text(argv[1]) : g_actor;
-  sqlite3_result_int(ctx, (capability && actor) ? js_chronolog_can(capability, actor) : 0);
+  const char* who;
+  const char* at;
+  if (argc < 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT ||
+      !optionalText(argc, argv, 1, g_actor, &who) || !optionalText(argc, argv, 2, NULL, &at)) {
+    sqlite3_result_int(ctx, 0);
+    return;
+  }
+  const char* word = (const char*)sqlite3_value_text(argv[0]);
+  sqlite3_result_int(ctx, word ? js_chronolog_can(word, who, at) : 0);
+}
+/* chronolog_in_circle(id[, who]): `who` defaults to the actor. */
+static void fnChronologInCircle(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+  const char* who;
+  if (argc < 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT || !optionalText(argc, argv, 1, g_actor, &who)) {
+    sqlite3_result_int(ctx, 0);
+    return;
+  }
+  const char* circle = (const char*)sqlite3_value_text(argv[0]);
+  sqlite3_result_int(ctx, circle ? js_chronolog_in_circle(circle, who) : 0);
 }
 static void fnDisabledRandom(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
   (void)argc; (void)argv;
@@ -631,6 +659,9 @@ EMSCRIPTEN_KEEPALIVE sqlite3* chronolog_open(void) {
   sqlite3_create_function_v2(db, "chronolog_topic_query", 2, detFlags, NULL, fnChronologTopicQuery, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_can", 1, detFlags, NULL, fnChronologCan, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_can", 2, detFlags, NULL, fnChronologCan, NULL, NULL, NULL);
+  sqlite3_create_function_v2(db, "chronolog_can", 3, detFlags, NULL, fnChronologCan, NULL, NULL, NULL);
+  sqlite3_create_function_v2(db, "chronolog_in_circle", 1, detFlags, NULL, fnChronologInCircle, NULL, NULL, NULL);
+  sqlite3_create_function_v2(db, "chronolog_in_circle", 2, detFlags, NULL, fnChronologInCircle, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "random", 0, SQLITE_UTF8, NULL, fnDisabledRandom, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "randomblob", 1, SQLITE_UTF8, NULL, fnDisabledRandom, NULL, NULL, NULL);
   sqlite3_create_module(db, "chronolog_tx", &g_chronolog_vtab_module, (void*)(intptr_t)0);

@@ -1,3 +1,5 @@
+import type { Lacks } from '@chronolog/kernel'
+
 /** A session failure with a stable code across direct and owner-port calls. */
 export class SessionError extends Error {
   constructor(readonly code: string, message = code, options?: ErrorOptions) {
@@ -10,14 +12,27 @@ export const unknownTopic = (topic: string): SessionError => new SessionError('U
 /** The topic is there, and its program can't be asked here: it has none, or that isn't loaded. */
 export const topicNotQueryable = (topic: string): SessionError => new SessionError('SESSION_TOPIC_NOT_QUERYABLE', `SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
 
-/** Only scalar diagnostic fields cross an owner port. No inputs, stack or nested causes. */
-export function errorDetails(error: unknown): Partial<Record<'operationId' | 'reason' | 'outcome' | 'phase', string>> {
+type Said = 'operationId' | 'reason' | 'outcome' | 'phase'
+
+const isText = (v: unknown): v is string => typeof v === 'string'
+
+/** A right that was missing, as an error says it; nothing else that stands there. */
+function lacksOf(said: unknown): Lacks | undefined {
+  if (said === null || typeof said !== 'object') return undefined
+  const { word, at, who, by } = said as Record<string, unknown>
+  return isText(word) && isText(at) ? { word, at, ...(isText(who) ? { who } : {}), ...(isText(by) ? { by } : {}) } : undefined
+}
+
+/** Only scalar diagnostic fields and the missing right cross an owner port. No inputs, stack or nested causes. */
+export function errorDetails(error: unknown): { [key in Said]?: string } & { lacks?: Lacks } {
   const details: ReturnType<typeof errorDetails> = {}
   if (error !== null && typeof error === 'object') {
     for (const key of ['operationId', 'reason', 'outcome', 'phase'] as const) {
       const field = (error as Record<string, unknown>)[key]
       if (typeof field === 'string') details[key] = field
     }
+    const lacks = lacksOf((error as Record<string, unknown>)['lacks'])
+    if (lacks !== undefined) details.lacks = lacks
   }
   return details
 }

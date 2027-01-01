@@ -1,10 +1,11 @@
 import { utf8 } from '@chronolog/canonical'
-import { lazyRecord, topicView } from '@chronolog/kernel'
+import { topicView, type WhoMay } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
+import { mayAll } from '../../materializer/src/who-may.fixture.js'
 import { createSourceReducerHost } from './test-reducer-host.js'
 
 it('sends a worker the topics a call reads, however many there are', async () => {
@@ -75,30 +76,33 @@ it('answers what somebody may do as in process: the author\'s words come with a 
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const ref = 'cas:sha256-' + await cas.put(utf8(`import { openDb } from 'chronolog:sqlite'
     export default { reduce(state, tx, ctx) {
-      if (state === 'sql') return { ok: true, state: openDb(null).query("SELECT chronolog_can('writer', ?)", tx.payload).rows[0][0] }
-      return { ok: true, state: [tx.author, ...tx.payload].map(who => { try { return ctx.can('writer', who) } catch (error) { return error.message } }) }
+      if (state === 'sql') return { ok: true, state: openDb(null).query("SELECT chronolog_can('write', ?)", tx.payload).rows[0][0] }
+      return { ok: true, state: [tx.author, ...tx.payload].map(who => { try { return ctx.can('write', { who }) } catch (error) { return error.message } }) }
     } }`), [], 'public')
-    const people = Array.from({ length: 5_000 }, (_, i) => `p${i}`), may = (who: string) => Number(who.slice(1)) % 2 === 0
+    const people = Array.from({ length: 5_000 }, (_, i) => `p${i}`), may = (who: string) => Number(who.slice(1)) % 2 === 0, rights = mayAll(Object.fromEntries(people.filter(may).map(who => [who, ['write']])))
     const call = async (on: Pick<QuickJsSandbox, 'invoke'>, author: string, names: readonly string[], state: string | null = null) => {
-      const made = new Set<string>()
+      const asked = { words: 0, can: 0, holders: 0 }
+      const whoMay: WhoMay = {
+        ...rights,
+        words: (...of) => { asked.words++; return rights.words(...of) }, can: (...of) => { asked.can++; return rights.can(...of) }, holders: (...of) => { asked.holders++; return rights.holders(...of) },
+      }
       const reply = await on.invoke({
         imports: { 'app/asks': ref }, builtins, moduleSpecifier: 'app/asks', exportName: 'default',
-        method: 'reduce', logId: 'aa'.repeat(32), state, payload: names, topics: {},
+        method: 'reduce', logId: 'aa'.repeat(32), topic: 'crm', state, payload: names, topics: {}, whoMay,
         tx: { author, opId: 'bb'.repeat(32), operationId: 'op', authorTimestampMs: 1 },
-        authorityGrants: lazyRecord({ has: who => people.includes(who) && may(who), names: () => people.filter(may), get: who => { made.add(who); return ['writer'] } }),
         cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
       })
-      return { reply, made: made.size }
+      return { reply, asked }
     }
     await expect.poll(() => host.workersReady, { timeout: 30_000 }).toBe(true)
     const many = [...people.slice(0, 40), 'nobody', 'constructor']
-    for (const [author, names, made] of [['p2', [], 1], ['p1', ['p2', 'p3', 'p1', 'constructor'], 1], ['p4', many, 2_500]] as const) {
+    for (const [author, names, can, holders] of [['p2', [], 0, 0], ['p1', ['p2', 'p3', 'p1', 'constructor'], 3, 0], ['p4', many, 16, 1]] as const) {
       const [there, here] = [await call(sandbox, author, names), await call(alone, author, names)]
       expect(there.reply).toEqual(here.reply)
       expect(there.reply).toMatchObject({ ok: true, value: { state: [may(author), ...names.map(who => /^p\d/u.test(who) && may(who))] } })
-      expect(there.made).toBe(made)
+      expect(there.asked).toEqual({ words: 1, can, holders })
     }
-    for (const [who, held] of [['p2', 1], ['p3', 0]] as const) expect(await call(sandbox, 'p1', [who], 'sql')).toMatchObject({ reply: { ok: true, value: { state: held } }, made: held })
+    for (const [who, held] of [['p2', 1], ['p3', 0]] as const) expect(await call(sandbox, 'p1', [who], 'sql')).toMatchObject({ reply: { ok: true, value: { state: held } }, asked: { can: 1, holders: 0 } })
     expect(host.poolStats()).toMatchObject({ workerCalls: 5, inProcessCalls: 0 })
   } finally { sandbox.dispose(); alone.dispose(); await host.close() }
 }, 60_000)

@@ -1,6 +1,36 @@
 import type { GuestLimits } from './allowance.js'
 import type { LogEntry } from './log-entry.js'
 
+/** Who may do what, and where, at one moment of the log. `at` is a target: `topic:<name>`, `branch:<name>`, `keys:<group>` or `page`. */
+export interface WhoMay {
+  /** Null: the log knows no such word. */
+  readonly can: (who: string, word: string, at: string) => boolean | null
+  /** All words of somebody there, sorted. */
+  readonly words: (who: string, at: string) => readonly string[]
+  /** Everybody with the word there, by principal id, sorted. */
+  readonly holders: (word: string, at: string) => readonly string[]
+  readonly inCircle: (who: string, circle: string) => boolean
+}
+
+/** What somebody lacked. */
+export interface Lacks {
+  readonly word: string
+  /** A target, as in `WhoMay`. */
+  readonly at: string
+  /** Whose right it is, where that isn't the entry's author. */
+  readonly who?: string
+  /** The topic whose program asked for it. Absent: the log itself did. */
+  readonly by?: string
+}
+/** Why something is refused for want of a right: `AUTHORITY_ASK:<word>@<place>`. Only the host makes it, so it is always true. */
+export const AUTHORITY_ASK = 'AUTHORITY_ASK'
+export const askReason = ({ word, at }: Lacks): string => `${AUTHORITY_ASK}:${word}@${at}`
+/** The word and the place in a reason, where only that was kept (an entry history). No word has an `@`. */
+export function lacksIn(reason: string): Pick<Lacks, 'word' | 'at'> | null {
+  const found = /^AUTHORITY_ASK:([^@\s]+)@(\S.*)$/u.exec(reason)
+  return found === null ? null : { word: found[1]!, at: found[2]! }
+}
+
 /** An open vote on a proposal of the log, as its programs are told (`ReducerTx.ballot` of `@chronolog/materializer`). */
 export interface Ballot {
   readonly vote: string
@@ -26,11 +56,14 @@ export interface Standing {
   /** The account they signed in as, as a member or with the entry itself. */
   readonly account?: string
   readonly guest?: GuestStanding
-  /**
-   * The page is open to this key, which hasn't joined: its write joins the page, so it writes as a member under its role and never as a guest, and
-   * programs see the words that role gives it (`ctx.can`).
-   */
-  readonly joins?: readonly string[]
+  /** The page is open to this key, which hasn't joined: its write joins it, so it writes as a member and never as a guest. */
+  readonly joins?: true
+  /** Of a key that hasn't joined: what it may do by the sign-in its entry carries. The registers don't know it. */
+  readonly may?: Pick<WhoMay, 'can' | 'words'>
+  /** Its account is an agent's. */
+  readonly agent?: true
+  /** More than a sign-in says whose the key is. */
+  readonly confirmed?: true
   /** Whether an approver of the log was asked about just what the entry says (docs/APPROVALS.md). Absent where nothing of the topic needs that. */
   readonly approved?: boolean
   /** The vote on a proposal of the log that the topic belongs to, and who the author is there. Absent: none that is open. */
@@ -60,15 +93,13 @@ export interface LawStands {
 }
 
 /** What the root of a log says where an entry is folded: as of its place in the log, for the domain that is folded. */
-export interface LogRules {
+export interface LogRules extends WhoMay {
   /** This device hasn't read the log's rules yet: a name that nothing is bound to here may be a topic. */
   readonly unread?: true
   /** As what the author of `entry` writes `topic`, or null: they may not. Every device asks for itself, since whoever orders entries can't read a private one's author. */
   admit(entry: LogEntry, topic: string): Standing | null
-  /** The account the author of `entry` writes as, a member's or one they signed in as with the entry itself. */
-  person(entry: LogEntry): string | null
-  /** Whether somebody has a right on something, for programs that ask (`ctx.can`). */
-  can(principalHex: string, action: string, resource: string): boolean
+  /** Who the author of `entry` is, as a member or by the sign-in that the entry carries, without the question whether they may write. */
+  standsAs(entry: LogEntry): Pick<Standing, 'account' | 'may' | 'agent' | 'confirmed'>
   /** Most fuel that one command on `topic` may take. */
   fuel(topic: string): number
   /** The domain that a name is in. What another domain has nothing here writes: it began since, or hadn't begun yet (docs/ONE_TREE.md). */
@@ -92,8 +123,4 @@ export interface LogRules {
   lawShown?(program: string, law: string): LawStands | null
   /** Whether `topic` is held to a law that isn't shown of the program with this hash, or of which that was convicted. Then the program doesn't answer. */
   unshown?(topic: string, programHash: string): boolean
-  /** Each principal's words, as data for sandboxed programs. */
-  words?(): Readonly<Record<string, readonly string[]>>
-  /** The program capabilities that the log declares, sorted. */
-  declared?(): readonly string[]
 }

@@ -6,6 +6,7 @@
 import { hexToBytes, sameStep, templateOf, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine, type LogEntry, type Standing } from '@chronolog/kernel'
+import { PAGE, topicTarget } from '@chronolog/authority'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { AtHost } from './at-host.js'
 import { programsRoot, type AuthorityRoots } from './authority-roots.js'
@@ -13,7 +14,7 @@ import { AUTHORITY_DOMAIN, epochsByNumber, type AuthorityAssertion } from './dat
 import type { DeclaredContent } from './declared-content.js'
 import type { EntryLogs } from './entry-log.js'
 import type { DomainDecisions } from './log-anchors.js'
-import type { LogAuthorityView } from './log-authority-view.js'
+import { rightsChanged, type LogAuthorityView } from './log-authority-view.js'
 import { compareAuthored } from './log-entries.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
 import { commandTopics } from './log-session-derivations.js'
@@ -152,14 +153,16 @@ export class SessionOrdering {
 
   /** What an entry's author may do on each of its topics by the authority's changes up to `placeMs`: null where not all it asks, or where a topic runs nothing yet. */
   #standingAt(entry: LogEntry, placeMs: number): string | null {
-    const view = this.#s.authorityView!, t = entry.head.at!, said: unknown[] = [view.grants(t, placeMs)[entry.by] ?? null, view.account(entry.by, t, placeMs) ?? null]
+    const view = this.#s.authorityView!, t = entry.head.at!, rights = view.whoMay(t, placeMs), said: unknown[] = [rights.words(entry.by, PAGE), view.account(entry.by, t, placeMs) ?? null]
     for (const topic of new Set(entry.commands.map(c => c.topic))) {
       const domain = this.#s.domainOf(topic), bound = view.boundSince(domain)
       if ((bound.get(topic) ?? bound.get(templateOf(topic, domain) ?? '') ?? placeMs) > placeMs) return null
       const right = this.#rightOn(entry, topic, domain, placeMs)
       // Where a program decides itself what a key may do, everybody's entries stand
       if (right === null && !view.registersAt(placeMs).programsDecide(domain, [topic])) return null
-      said.push(right)
+      // Rights are asked for and not data: what they say here stands in for them
+      const stands: Standing = right ?? {}, { may = rights, ...who } = stands
+      said.push(right === null ? null : who, may.words(entry.by, PAGE), may.words(entry.by, topicTarget(topic)))
     }
     return JSON.stringify(said)
   }
@@ -176,12 +179,14 @@ export class SessionOrdering {
 
   /**
    * Whether these entries go alike by the authority's changes up to either time: by the same programs, keys and orderers, and with
-   * their authors' rights unchanged. Whatever else changed in between (a name, somebody who joined) holds nobody up.
+   * their authors' rights unchanged, and nobody's whom a program could ask for (`rightsChanged`). Whatever else changed in between (a name, somebody who
+   * joined) holds nobody up.
    */
   #goesAlike(domain: string, entries: readonly LogEntry[], a: number, b: number): boolean {
     const view = this.#s.authorityView!, before = view.registersAt(a), after = view.registersAt(b)
     if (before === after) return true
     return this.#s.sameBindings(domain, a, b) && view.finalityAt(domain, a) === view.finalityAt(domain, b) && sameStep(before.signers.step, after.signers.step) &&
+      (entries.every(entry => after.programsDecide(domain, commandTopics(entry))) || !rightsChanged(before, after)) &&
       entries.every(entry => this.#standingAt(entry, a) === this.#standingAt(entry, b))
   }
 

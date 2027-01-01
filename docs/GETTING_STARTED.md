@@ -33,6 +33,24 @@ export default {
 
 This code executes in the deterministic sandbox on each replica. The host chooses how to store bytes and when to submit or transmit an operation. To keep writes across restarts in Node, open a device with `openNativeDevice({ path, create: true })` from the native entrypoint. [Complete reducer example](../examples/reducer.ts) · [Device and genesis setup](../examples/local-log.ts)
 
+## Say who may do what
+
+Whoever may write to the topic may send every command. To keep one to those who may also change the topic's program, say what it needs:
+
+```js
+import { defineReducer } from 'chronolog/reducer'
+
+export default defineReducer({
+  initialState: 0,
+  commands: {
+    add: { run: (total, { by }) => ({ state: total + by }) },
+    reset: { needs: 'bind', run: () => ({ state: 0 }) },
+  },
+})
+```
+
+`app.can('bind', { at: 'counter' })` tells an app beforehand, and a refusal names the word and the place. [Who may do what, in programs and apps](RIGHTS_IN_PROGRAMS.md)
+
 ## Compare history admission
 
 Run `pnpm tsx examples/admission-trace.ts`. Alice's reservation reaches

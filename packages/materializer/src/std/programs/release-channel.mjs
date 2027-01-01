@@ -8,6 +8,8 @@
  *   2. >= `config.minBuilders` independent reproducible build claims agreeing on artifact hash;
  *   3. Every `config.requiredStagingVerifiers` has posted a `pass` audit verdict and zero
  *      un-pardoned `fail` verdicts exist for the candidate commit.
+ *
+ * Who builds and audits writes here as a member. The config can let guests do it too (`guests: true`): their word counts like anybody's then.
  */
 
 import { canonicalJson, sha256 } from 'chronolog:crypto';
@@ -39,13 +41,8 @@ function emptyState() {
   };
 }
 
-function isAdmin(ctx, author) {
-  return ctx.can('administrator', author);
-}
-
-function canPublish(ctx, author) {
-  return isAdmin(ctx, author) || ctx.can('publisher', author);
-}
+/** Why a guest can't say what it built or found, or null. */
+const barred = (ctx, tx) => (tx.guest !== undefined && ctx.config?.guests !== true ? { ok: false, code: 'release:guests' } : null);
 
 function nextSeqFor(seqCounters, stream, key) {
   const k = stream + '|' + key;
@@ -229,7 +226,7 @@ export const releaseChannel = {
     const { author } = tx;
     if (action === 'configure') {
       const { maintainers } = s.config;
-      if (!isAdmin(ctx, author) && !maintainers.includes(author)) return { ok: false, code: 'release:admin_required' };
+      if (!maintainers.includes(author)) ctx.need('bind');
       const cfg = {
         ...s.config,
         ...(Array.isArray(p.maintainers) ? { maintainers: idList(p.maintainers) } : {}),
@@ -270,7 +267,8 @@ export const releaseChannel = {
       if (['pkgRef', 'treeRoot', 'drvRef'].some(k => p[k] !== undefined && p[k] !== artifact[k])) {
         return { ok: false, code: 'release:artifact_mismatch' };
       }
-      if (!canPublish(ctx, author) && !ctx.can('writer', author)) return { ok: false, code: 'release:writer_required' };
+      const no = barred(ctx, tx);
+      if (no !== null) return no;
       if (typeof p.commitSha !== 'string' || !SHA1_OR_HEX64.test(p.commitSha)) return { ok: false, code: 'release:invalid_commit' };
       if (typeof p.key !== 'string' || !KEY_RE.test(p.key)) return { ok: false, code: 'release:invalid_key' };
       if (typeof p.artifactHash !== 'string' || p.artifactHash.length < 16) return { ok: false, code: 'release:invalid_artifact_hash' };
@@ -289,7 +287,8 @@ export const releaseChannel = {
     }
 
     if (action === 'recordAudit') {
-      if (!canPublish(ctx, author) && !ctx.can('writer', author)) return { ok: false, code: 'release:writer_required' };
+      const no = barred(ctx, tx);
+      if (no !== null) return no;
       if (typeof p.commitSha !== 'string' || !SHA1_OR_HEX64.test(p.commitSha)) return { ok: false, code: 'release:invalid_commit' };
       if (p.verdict !== 'pass' && p.verdict !== 'fail') return { ok: false, code: 'release:invalid_verdict' };
       const commitAudits = { ...(s.audits[p.candidateId] || {}) };
@@ -306,7 +305,6 @@ export const releaseChannel = {
     }
 
     if (action === 'stage') {
-      if (!canPublish(ctx, author)) return { ok: false, code: 'release:publisher_required' };
       const stream = typeof p.stream === 'string' ? p.stream : 'channel/staging';
       if (!STREAM_RE.test(stream)) return { ok: false, code: 'release:invalid_stream' };
       if (stream === 'channel/production') {
@@ -352,7 +350,6 @@ export const releaseChannel = {
     }
 
     if (action === 'approve') {
-      if (!canPublish(ctx, author)) return { ok: false, code: 'release:publisher_required' };
       const commitSha = p.commitSha;
       const fromStream = typeof p.fromStream === 'string' ? p.fromStream : 'channel/staging';
       const toStream = typeof p.toStream === 'string' ? p.toStream : 'channel/production';
@@ -374,7 +371,6 @@ export const releaseChannel = {
     }
 
     if (action === 'publishAdvisory') {
-      if (!canPublish(ctx, author)) return { ok: false, code: 'release:publisher_required' };
       const stream = typeof p.stream === 'string' ? p.stream : 'channel/production';
       if (!STREAM_RE.test(stream)) return { ok: false, code: 'release:invalid_stream' };
       if (typeof p.id !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(p.id)) return { ok: false, code: 'release:invalid_advisory_id' };
@@ -430,7 +426,6 @@ export const releaseChannel = {
     }
 
     if (action === 'yank') {
-      if (!isAdmin(ctx, author)) return { ok: false, code: 'release:admin_required' };
       const stream = typeof p.stream === 'string' ? p.stream : 'channel/production';
       const key = p.key;
       if (!STREAM_RE.test(stream) || typeof key !== 'string' || !KEY_RE.test(key)) return { ok: false, code: 'release:invalid_yank' };
@@ -510,6 +505,31 @@ export const releaseChannel = {
       return Object.keys(map).sort().filter(k => k.startsWith('advisory/') && map[k] && !map[k].revoked).map(k => map[k]);
     }
     return { config: s.config, asked: s.asked || {}, streams: Object.keys(s.streams || {}).sort() };
+  },
+
+  describe() {
+    const text = { type: 'string' }, ids = { type: 'array', items: text }, number = { type: 'integer', minimum: 1 };
+    const open = { type: 'object', properties: {}, additionalProperties: true };
+    const object = (properties, required = [], more = {}) => ({ type: 'object', properties, required, ...more });
+    const candidate = { candidateId: text, commitSha: text };
+    return {
+      commands: [
+        { name: 'configure', description: 'Say who maintains and what a release takes. That needs `bind` or to be a maintainer; once there are maintainers, as many of them as a release takes.',
+          input: object({ maintainers: ids, quorumThreshold: number, minBuilders: number, builders: ids, requiredStagingVerifiers: ids, streams: ids }) },
+        { name: 'recordBuild', description: 'Say what building a candidate gave you.',
+          input: object({ ...candidate, key: text, artifactHash: text, drvRef: text, treeRoot: text, pkgRef: text }, ['candidateId', 'commitSha', 'key', 'artifactHash']) },
+        { name: 'recordAudit', description: 'Say what you think of a candidate.',
+          input: object({ ...candidate, verdict: { type: 'string', enum: ['pass', 'fail'] }, stream: text, notes: text, traceRef: text }, ['candidateId', 'commitSha', 'verdict']) },
+        { name: 'stage', needs: 'bind', description: 'Put entries on a stream other than production.', input: object({ stream: text, entries: { type: 'array', items: open } }, ['entries']) },
+        { name: 'approve', needs: 'bind', description: 'Approve a staged candidate for production. It goes out with enough approvals, builds and audits.',
+          input: object({ ...candidate, fromStream: text, toStream: text }, ['candidateId', 'commitSha']) },
+        { name: 'publishAdvisory', needs: 'bind', description: 'Tell everybody of a stream something: an upgrade, a fault, a way back.',
+          input: object({ id: text, stream: text, kind: text, severity: text, title: text, summary: text, body: text }, ['id'], { additionalProperties: true }) },
+        { name: 'yank', needs: 'bind', description: 'Take a release back, or go back to an earlier one.',
+          input: object({ stream: text, key: text, rollbackToVersion: text, reason: text, reverseMigrationProgram: true }, ['key']) },
+      ],
+      queries: [],
+    };
   },
 };
 

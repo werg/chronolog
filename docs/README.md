@@ -11,6 +11,7 @@
 ## Guides
 
 - [Lifecycle of a write](authored-operation-set.md): what happens to a write on a page log, from authoring to a final outcome, with reactive views and checkpoints.
+- [Who may do what, in programs and apps](RIGHTS_IN_PROGRAMS.md): ask for a right at a place, say what a command needs, show why something was refused, and restrict it where you have to.
 - [Approvals](APPROVALS.md): what a log changes only when its owner agrees with a passkey, in a window that no page can reach.
 - [Apps with proofs](PROVABLE_APPS.md): an app in Lean that a log takes only with its proof, and a page where a command goes out only if its owner's words stood where somebody acted.
 - [Log templates](TEMPLATES.md): creating many page logs from one set of programs, and upgrading or freezing their bindings later.

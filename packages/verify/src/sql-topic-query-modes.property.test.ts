@@ -36,13 +36,13 @@ const PROBE = `import { openDb } from 'chronolog:sqlite';
 const ask = (input, ctx) => {
   const row = openDb(null).query(
     "SELECT chronolog_topic_query('counter', ?1), chronolog_topic('counter'), chronolog_topic_last_op('counter'), " +
-    "chronolog_can('writer', ?2), chronolog_can('administrator', ?2), " +
+    "chronolog_can('write', ?2), chronolog_can('bind', ?2, '/'), " +
     "(SELECT state_json FROM chronolog_topics WHERE topic = 'counter'), (SELECT last_op_id FROM chronolog_topics WHERE topic = 'counter'), " +
     "chronolog_topic_last_op('probe'), chronolog_author_last_op(?2)",
     [JSON.stringify(input), input.who]).rows[0];
   const json = (v) => v === null ? null : JSON.parse(v);
   return {
-    topicQuery: json(row[0]), topic: json(row[1]), lastOp: row[2], writer: row[3], admin: row[4],
+    topicQuery: json(row[0]), topic: json(row[1]), lastOp: row[2], writes: row[3], binds: row[4],
     topicsState: json(row[5]), topicsLastOp: row[6], vmQuery: ctx.query('counter', input),
     probeLastOp: row[7], authorLastOp: row[8],
     vm: { counter: ctx.topicLastOpId('counter'), probe: ctx.topicLastOpId('probe'), author: ctx.authorLastOpId(input.who), time: ctx.authorLastOpTime(input.who) },

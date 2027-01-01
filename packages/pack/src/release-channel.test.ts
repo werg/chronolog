@@ -125,7 +125,7 @@ describe('Chronolog-as-Git release channels', () => {
       await sM1.session.publishContent([pkg1Hash, pkg2Hash])
 
       await sB1.sync()
-      await expect(cB1.stage(RELEASE_STREAMS.staging, [{ key: 'std/notes', version: '1.0.0', commitSha }])).rejects.toThrow('release:publisher_required')
+      await expect(cB1.stage(RELEASE_STREAMS.staging, [{ key: 'std/notes', version: '1.0.0', commitSha }])).rejects.toMatchObject({ message: 'RELEASE_CHANNEL_REJECTED:AUTHORITY_ASK:bind@topic:releases', lacks: { word: 'bind', at: 'topic:releases' } })
       await expect(cM1.stage(RELEASE_STREAMS.production, [{ key: 'std/notes', version: '1.0.0', commitSha }])).rejects.toThrow('release:production_requires_quorum_promote')
 
       await cM1.stage(RELEASE_STREAMS.staging, [
