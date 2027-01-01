@@ -256,8 +256,15 @@ export class Screen {
       })
     }
     if (held) props[held.prop] = held.value
+    // The library's fields take it on the control inside, where Material UI's `TextField` has its own way in
+    const mode = props['inputMode']
+    if (mode !== undefined && kind.from === '@mui/material') {
+      delete props['inputMode']
+      if (node.el === 'TextField') props['slotProps'] = { htmlInput: { inputMode: mode } }
+      else props['inputProps'] = { inputMode: mode }
+    }
     // Material UI puts it on the box around the field, where nobody hears it
-    if ((node.el === 'TextField' || node.el === 'Select') && props['aria-label'] !== undefined) { props['slotProps'] = { htmlInput: { 'aria-label': props['aria-label'] } }; delete props['aria-label'] }
+    if ((node.el === 'TextField' || node.el === 'Select') && props['aria-label'] !== undefined) { props['slotProps'] = { htmlInput: { ...(props['slotProps'] as { htmlInput?: object } | undefined)?.htmlInput, 'aria-label': props['aria-label'] } }; delete props['aria-label'] }
     const lay = (all: readonly Inside[]): ReactNode[] => all.flatMap((x): ReactNode[] => {
       if (typeof x === 'string') return [this.#make(x)]
       if ('text' in x) return [x.text]
@@ -329,7 +336,12 @@ export class Screen {
     if (!byHand(!sending && event[0] === 'tells', event[0] === 'moves', event[0] === 'tells' && elements[this.#places.get(at)!.el]!.typed === true)) return
     const root = this.#at(at)
     // Scoped dwell check: only on click/pointer sending places (exempting dragging, direct inputs, and Enter-to-submit while typing)
-    if (sending && event[0] !== 'moves' && sendKind !== 'input' && name !== 'onEnter' && !this.#dwell.isStable(at, root)) return
+    if (sending && event[0] !== 'moves' && sendKind !== 'input' && name !== 'onEnter' && !this.#dwell.isStable(at, root)) {
+      // A press that does nothing without a word looks like a broken page
+      this.trouble = 'That had only just come up, so nothing was sent. Press it again.'
+      this.#draw()
+      return
+    }
     if (event[0] === 'here' && root) this.#last = root
     const count = ++this.#count, { is } = this.#places.get(at)!
     if (hold && [...is.says, ...is.looks].some(([n]) => n === hold[0])) { this.#held.set(at, { prop: hold[0], value: hold[1], after: count }); this.#stale(at); this.#draw() }
@@ -555,7 +567,9 @@ export async function show(element: Element, session: Session, options: ScreenOp
         (error: unknown) => { console.error(error); if (!closed && mine === generation) element.textContent = `The app did not start again: ${error instanceof Error ? error.message : String(error)}. Load this page anew.` },
       )
     }
-    element.classList.add('ui')
+      element.classList.add('ui')
+    // What is sent is what stood there, so nothing may put other words in their place. Dialogs and menus lie beside the element
+    element.ownerDocument.body.setAttribute('translate', 'no')
     root.render([createElement(Whole, { key: 'app', screen, theme, pictures, container: element, again: reload }), createElement(ApprovalSheet, { key: 'approval', approvals }), createElement(OtherApps, { key: 'others', call: (name, args) => session.extensions.call(name, args) }),
       createElement(Proofs, { key: 'proofs', screen, call: async () => await session.extensions.call('app.proofs', [tab]) as readonly Part[] })])
     try {

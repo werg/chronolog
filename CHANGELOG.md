@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Typing and pressing in a proved app** (`@chronolog/ui`): a field may say which keys a phone shows for it (`inputMode`: `decimal`, `numeric`, `tel`, `email`, `url`, `search`). A press that is left out because the button had only just come up now says so, instead of doing nothing. The page asks the browser not to translate it: a translated page would show words that nobody proved anything about.
 - **An ask can begin a topic unless it has begun** (`begins: { …, unlessBegun: true }`, [programs below a program](docs/BATCH_PROGRAMS.md)). Two entries that begin the same topic in the same way both count then, in any order. Without the word the second is refused as before (`program:begun`).
 - **Every command of a proved app is worked out twice** (`@chronolog/ui`): once with the shortcuts for texts, lists and bytes, once without. Nothing goes out where the two differ. It is always so, where an app is loaded from a release:
   `strictGuard` is gone, and `CommandGuard(lean, twin)` takes the second module, not a function.

@@ -6,7 +6,7 @@
 "RxText": {"from":"./radix.js","looks":{"aria-label":"text","muted":"flag","sx":"style","variant":{"one":["body1","body2","h4","h5","h6","overline"]}},"slots":[],"on":{}},
 "RxButton": {"from":"./radix.js","looks":{"aria-label":"text","sx":"style","tone":{"one":["error","neutral","primary"]},"variant":{"one":["contained","outlined","text"]}},"slots":["startIcon","endIcon"],"on":{"onClick":"here"},"off":true},
 "RxIconButton": {"from":"./radix.js","looks":{"aria-label":"text","sx":"style"},"slots":[],"on":{"onClick":"here"},"off":true},
-"RxTextField": {"from":"./radix.js","looks":{"aria-label":"text","error":"flag","multiline":"flag","placeholder":"text","sx":"style","type":{"one":["text","search","email","url","tel","number","date","time","datetime-local","month","week","password"]}},"slots":["label","helperText"],"on":{"onChange":"text","onEnter":"here"},"off":true,"typed":true},
+"RxTextField": {"from":"./radix.js","looks":{"aria-label":"text","error":"flag","inputMode":{"one":["decimal","numeric","tel","email","url","search"]},"multiline":"flag","placeholder":"text","sx":"style","type":{"one":["text","search","email","url","tel","number","date","time","datetime-local","month","week","password"]}},"slots":["label","helperText"],"on":{"onChange":"text","onEnter":"here"},"off":true,"typed":true},
 "RxTabs": {"from":"./radix.js","looks":{"aria-label":"text","value":"text"},"slots":[],"on":{"onChange":"picks"}},
 "RxTab": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":["label"],"on":{},"off":true,"known":"value"},
 "RxDialog": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":["title"],"on":{"onClose":"here"},"opens":"open","modal":true},
@@ -24,6 +24,6 @@
 "RxTable": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":[],"on":{}},
 "RxTableRow": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":[],"on":{}},
 "RxTableCell": {"from":"./radix.js","looks":{"align":{"one":["center","left","right"]},"aria-label":"text","header":"flag"},"slots":[],"on":{}},
-"RxAccordion": {"from":"./radix.js","looks":{"aria-label":"text","open":"flag"},"slots":["title"],"on":{}},
+"RxAccordion": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":["title"],"on":{}},
 "RxTooltip": {"from":"./radix.js","looks":{"aria-label":"text","title":"text"},"slots":[],"on":{}}
 }}

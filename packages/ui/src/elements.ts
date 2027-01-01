@@ -71,6 +71,8 @@ const STYLES = ['alignContent', 'alignItems', 'alignSelf', 'backgroundColor', 'b
 /** What an element may be given beside what its library says of it. */
 const ALSO: Readonly<Record<string, Shape>> = { 'aria-label': 'text' }
 const TYPES: Shape = { one: ['text', 'search', 'email', 'url', 'tel', 'number', 'date', 'time', 'datetime-local', 'month', 'week', 'password'] }
+/** Which keys a phone offers for a field. `decimal` has the sign of the device's own for what comes after the whole. */
+const KEYS: Shape = { one: ['decimal', 'numeric', 'tel', 'email', 'url', 'search'] }
 
 /** What may be one of these. Where a library names some texts and takes any, only those that it names are sure to look as it means them to. */
 function either(all: readonly Shape[]): Shape | null {
@@ -157,7 +159,7 @@ export function tableOf(libraries: readonly string[] = LIBRARIES): Table {
       // A tooltip comes and goes with the pointer
       if (name === 'Tooltip') for (const h of Object.keys(on)) delete on[h]
       if (on['onChange'] !== undefined) delete on['onClick']
-      if (typed) { looks['type'] = TYPES; delete looks['value']; on['onEnter'] = 'here' }
+      if (typed) { looks['inputMode'] = KEYS; looks['type'] = TYPES; delete looks['value']; on['onEnter'] = 'here' }
       if (name === 'Link' || name === 'RxLink' || (pressed && has('href'))) looks['href'] = 'text'
       out[name] = { from, looks: Object.fromEntries(Object.entries({ ...ALSO, ...looks }).sort(([a], [b]) => (a < b ? -1 : 1))), slots, on, ...(has('disabled') && name !== 'Radio' ? { off: true } : {}), ...(opens ? { opens } : {}), ...(MODALS.has(name) ? { modal: true } : {}), ...(closed ? { closed: true } : {}), ...(known ? { known } : {}), ...(place ? { place } : {}), ...(typed ? { typed: true } : {}) }
     }
