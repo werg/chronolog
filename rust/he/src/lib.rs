@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 extern crate alloc;
 // The module's allocator and panic handler. On wasm32-unknown-unknown std brings no imports
-#[cfg(feature = "module")]
+#[cfg(any(feature = "module", feature = "rounds"))]
 extern crate std;
 
 mod error;
@@ -28,6 +28,14 @@ pub mod pred;
 pub mod records;
 pub mod rkg;
 pub mod seal;
+
+// Rounds (§8, §9): contributions as shares that keyholders check
+pub mod kind;
+#[cfg(feature = "rounds")]
+pub mod round;
+pub mod round_records;
+#[cfg(feature = "rounds")]
+mod validity;
 
 #[cfg(feature = "module")]
 pub mod wasm;

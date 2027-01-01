@@ -19,6 +19,10 @@ pub enum HeError {
     Predicate,
     /// A circuit or job that makes no sense (§10.1).
     Job,
+    /// A value, an opening or contents of another round or kind (§8, §9).
+    Kind,
+    /// What somebody wants to contribute is not what the round's kind takes (§8.2).
+    Value,
 }
 
 impl HeError {

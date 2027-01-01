@@ -1,9 +1,9 @@
-//! Names, commitments, seeds, boxes and the roots of windows (docs/HOMOMORPHIC.md §5 and §6.3). `KeyRequest::kid` and `LabelRequest::lid` name keys and
-//! named labels.
+//! Names, commitments, seeds, boxes, intake keys and the roots of windows (docs/HOMOMORPHIC.md §5 and §6.3). `LabelRequest::lid` names a label, and
+//! `Round::rid` a round.
 
 use crate::codec::Seat;
 use crate::committee::{Committee, MAX_SUBSETS};
-use crate::hash::{h, prf, xof};
+use crate::hash::{h, prf, prf_xof, xof};
 use crate::HeError;
 use alloc::vec::Vec;
 
@@ -24,7 +24,7 @@ pub fn roster_digest(f: u8, seats: &[Seat]) -> [u8; 32] {
     }
     h("roster", &x)
 }
-/// `he_domain` is the `domain_id` of the `he` domain itself, so two of them never share a label or a key.
+/// `he_domain` is the `domain_id` of the `he` domain itself, so two of them never share a label, a key or a round.
 pub fn eid(he_domain: &[u8; 32], epoch: u64, roster_digest: &[u8; 32]) -> [u8; 32] {
     h("eid", &[&he_domain[..], &epoch.to_le_bytes(), roster_digest].concat())
 }
@@ -54,9 +54,44 @@ pub fn opened_digest(seeds: &[[u8; 32]]) -> [u8; 32] {
 pub fn key_seed(seed_a: &[u8; 32], kid: &[u8; 32]) -> [u8; 32] {
     prf(seed_a, "key", kid)
 }
+/// The subset's part of a round's check key. **Nobody may show it before the round's inputs are final** (§9.1).
+pub fn coin(seed_a: &[u8; 32], rid: &[u8; 32]) -> [u8; 32] {
+    prf(seed_a, "check", rid)
+}
+/// A round's check key from the coins of all subsets, by rank.
+pub fn check_key(coins: &[[u8; 32]]) -> [u8; 32] {
+    h("check-key", coins.as_flattened())
+}
 /// For a named label and for a window alike.
 pub fn label_seed(seed_a: &[u8; 32], lid: &[u8; 32]) -> [u8; 32] {
     prf(seed_a, "label", lid)
+}
+
+// Intake keys (§5.7)
+
+/// `d_A ‖ z_A`.
+fn intake_seed(seed_a: &[u8; 32]) -> [u8; 64] {
+    prf_xof(seed_a, "intake", &[]).take()
+}
+/// `ek_A`, to which contributors encrypt what is for the subset.
+pub fn intake_key(seed_a: &[u8; 32]) -> [u8; 1184] {
+    ek_from_seed(&intake_seed(seed_a))
+}
+/// The digest that seats confirm of `ek_{A_0} ‖ … ‖ ek_{A_{S−1}}`.
+pub fn intake_list_digest(list: &[u8]) -> [u8; 32] {
+    h("intake-list", list)
+}
+/// The subset's own half. Every member has the same, so one ciphertext gives all of them one secret, also where nobody made it by the rules.
+#[cfg(feature = "rounds")]
+pub(crate) struct Intake(kem::Pair);
+#[cfg(feature = "rounds")]
+impl Intake {
+    pub(crate) fn new(seed_a: &[u8; 32]) -> Self {
+        Intake(kem::Pair::new(&intake_seed(seed_a)))
+    }
+    pub(crate) fn open(&self, kemct: &[u8; KEMCT]) -> [u8; 32] {
+        self.0.decapsulate(kemct)
+    }
 }
 
 // Windows
@@ -139,7 +174,8 @@ pub fn part_counts(c: &Committee, rank: u32, window: u32, per_day: u32, part: &[
 
 // The box (§5.3)
 
-const KEMCT: usize = 1088;
+/// The bytes of an ML-KEM-768 ciphertext.
+pub const KEMCT: usize = 1088;
 /// How many seeds a box of this length has, if it is one: 1,120 + 32k bytes, k from 1 to 715.
 pub fn box_count(len: usize) -> Option<usize> {
     let body = len.checked_sub(KEMCT + 32)?;
@@ -198,7 +234,7 @@ fn open(
 }
 /// `dk_seed` is the seed of the seat's ML-KEM key, `d ‖ z`. The seeds still have to be held against their commitments.
 pub fn box_open(eid: &[u8; 32], from: u8, to: u8, dk_seed: &[u8; 64], bx: &[u8], count: usize) -> Result<Vec<[u8; 32]>, HeError> {
-    open(eid, from, to, bx, count, |kemct| Ok(kem::decapsulate(dk_seed, kemct)))
+    open(eid, from, to, bx, count, |kemct| Ok(kem::Pair::new(dk_seed).decapsulate(kemct)))
 }
 /// Opens it as anybody can once the dealer has shown the coins. Refuses a `kemct` that the coins do not give.
 pub fn box_open_with_coins(
@@ -235,7 +271,7 @@ fn sha256(x: &[u8]) -> [u8; 32] {
 }
 
 /// ML-KEM-768 as the crate `ml-kem` has it, and nothing of its types outside.
-mod kem {
+pub(crate) mod kem {
     use super::{ek_valid, HeError, KEMCT};
     use ml_kem::{Ciphertext, Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem768, Seed, B32};
 
@@ -243,12 +279,20 @@ mod kem {
         B32::try_from(x).expect("32 bytes")
     }
 
-    /// `KeyGen_internal(d, z)`.
-    fn pair(seed: &[u8; 64]) -> DecapsulationKey<MlKem768> {
-        DecapsulationKey::from_seed(Seed::try_from(&seed[..]).expect("64 bytes"))
+    pub struct Pair(DecapsulationKey<MlKem768>);
+    impl Pair {
+        /// `KeyGen_internal(d, z)`.
+        pub fn new(seed: &[u8; 64]) -> Self {
+            Pair(DecapsulationKey::from_seed(Seed::try_from(&seed[..]).expect("64 bytes")))
+        }
+        /// `Decaps`. For a `kemct` that nobody made by the rules it gives a secret that nobody knows, and that follows from the key.
+        pub fn decapsulate(&self, kemct: &[u8; KEMCT]) -> [u8; 32] {
+            let ct = Ciphertext::<MlKem768>::try_from(&kemct[..]).expect("1,088 bytes");
+            self.0.decapsulate(&ct).as_slice().try_into().expect("32 bytes")
+        }
     }
     pub fn public(seed: &[u8; 64]) -> [u8; 1184] {
-        pair(seed).encapsulation_key().to_bytes().as_slice().try_into().expect("1,184 bytes")
+        Pair::new(seed).0.encapsulation_key().to_bytes().as_slice().try_into().expect("1,184 bytes")
     }
 
     /// `Encaps_internal(ek, coins)`.
@@ -259,10 +303,5 @@ mod kem {
         let ek = EncapsulationKey::<MlKem768>::new(&(&ek[..]).try_into().expect("1,184 bytes")).map_err(|_| HeError::Box)?;
         let (ct, ss) = ek.encapsulate_deterministic(&b32(coins));
         Ok((ct.as_slice().try_into().expect("1,088 bytes"), ss.as_slice().try_into().expect("32 bytes")))
-    }
-    /// `Decaps` under the key of this seed. For a `kemct` that nobody made by the rules it gives a secret that nobody knows, and the tag fails.
-    pub fn decapsulate(seed: &[u8; 64], kemct: &[u8; KEMCT]) -> [u8; 32] {
-        let ct = Ciphertext::<MlKem768>::try_from(&kemct[..]).expect("1,088 bytes");
-        pair(seed).decapsulate(&ct).as_slice().try_into().expect("32 bytes")
     }
 }

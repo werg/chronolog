@@ -127,7 +127,7 @@ jobs:
       - run: node tools/build-finality-verifiers.ts --check
       - run: node tools/build-sealed-programs.ts --check
       - run: node tools/build-zk-seat.ts && git diff --exit-code -- packages/zk-seat packages/peer-session/src/program-registry.ts
-      - run: node tools/protocol-cargo.ts clippy --locked --manifest-path rust/he/Cargo.toml --all-targets -- -D warnings && node tools/protocol-cargo.ts test --locked --release --manifest-path rust/he/Cargo.toml
+      - run: node tools/protocol-cargo.ts clippy --locked --manifest-path rust/he/Cargo.toml --all-targets -- -D warnings && node tools/protocol-cargo.ts test --locked --release --manifest-path rust/he/Cargo.toml && node tools/protocol-cargo.ts clippy --locked --manifest-path rust/he/Cargo.toml --features rounds --all-targets -- -D warnings && node tools/protocol-cargo.ts test --locked --release --manifest-path rust/he/Cargo.toml --features rounds
       - run: node tools/build-he-wasm.ts && git diff --exit-code -- packages/he
       - run: node tools/protocol-cargo.ts clippy --locked --manifest-path rust/he/program/Cargo.toml --all-targets -- -D warnings && node tools/protocol-cargo.ts test --locked --manifest-path rust/he/program/Cargo.toml && node tools/build-he-program.ts --check
       - run: node tools/build-he-wasi.ts --check && for m in seal eval; do node tools/protocol-cargo.ts clippy --locked --manifest-path rust/he/$m/Cargo.toml --all-targets -- -D warnings && node tools/protocol-cargo.ts test --locked --release --manifest-path rust/he/$m/Cargo.toml || exit 1; done
