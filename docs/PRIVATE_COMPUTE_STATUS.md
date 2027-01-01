@@ -34,7 +34,7 @@ The system is to be opened for review as one whole (owner, 2027-01-01). This fil
 | Phase 6: secret programs, circuit compiler | new crates | being built |
 | Phase 7: logic on encrypted data | not started | after phase 6 |
 | Phase 8: hiding the collusion tolerance | not started | after phase 4 |
-| Cheaper proofs | `PROOF_COSTS.md` | being studied |
+| Cheaper proofs | `PROOF_COSTS.md` | studied, M2 run. To build: larger tables (4.1a, needs new pins), disputes by one proved step (4.2), a BLAKE3 call (4.3). To measure: M3 on a large machine |
 | Keyholder rounds (ballots, statistics, auctions) | `rust/he` | part built: no comparison with the draft's vectors, no bad-seat tests, no wasm operations, nothing in the `he` program, no second reference |
 | Sealed entries and condition release in sessions, preset `he` | `peer-session` | waits for the rights rewrite |
 | Ledger contracts: ballot, statistics, sealed-bid auction (Spec 30) | ledger | not started; Spec 30 is to follow `HOMOMORPHIC.md` |

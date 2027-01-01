@@ -279,6 +279,16 @@ node --import tsx tools/test-wasm-native-native-prover.ts
 
 **Decide by M2.** If the time for `private-notes` follows the class, 4.1 is the first thing to build. If it follows the rows, 4.3 is.
 
+**M2, run 2027-01-01** (i7-1360P, load about 11, one run each). `private-notes`, 335,305 steps:
+
+| class | shards | committed words | proved in | proof | memory at most |
+|---|---|---|---|---|---|
+| 23 | 4 | 33,554,432 | 5.6 s | 6.1 MB | 763 MB |
+| 24 | 2 | 33,554,432 | 4.5 s | 3.1 MB | 1,051 MB |
+| 25 | 1 | 33,554,432 | 3.1 s | 1.6 MB | 1,477 MB |
+
+The committed words are the same in all three, so this does **not** show what an empty row costs. It shows that each shard has a cost of its own: one shard is 1.8 times as fast as four, its proof a quarter as large, for twice the memory.
+
 ## 8. Order
 
 1. M2 and M3. Then 4.1a, with M6.
