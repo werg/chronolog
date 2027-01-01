@@ -346,8 +346,10 @@ Either way the decision becomes public to the readers of the ledger where it act
 
 - The executor claims `(request id, salted hash of the outcome, fuel, mode)` before a deadline, as a `$builders` claim extended to execution.
 - **Accepted** when the challenge window ends. No entry is needed for acceptance.
-- **Spot checks:** in phase 1 the asker's device re-runs by its own coin, after the claim. Later: after the claim is final, the next presence seed picks it for a re-check with probability `spot` (for example 2%). A checker drawn the same way re-runs it. Because the pick comes after the claim, an executor can't know which runs are checked. To keep checkers from being lazy (the verifier's dilemma [lit.]), checkers are paid for every check from the task's fee, and Truebit's forced errors stay an option.
-- **Bond** at least `gain / (spot · (1 − c))`, where `c` is the challenger's share of a lost bond: who cheats can challenge themselves and save that share. Then a cheat is a loss in expectation. At `spot` = 2% and `c` = 1/2 that is 100 times the gain, so smaller bonds deter only together with the bar after a few faults.
+- **Spot checks by peers, paid.** After the claim a coin decides, with a chance that the asker chose, whether other executors run it again. In phase 1 the coin comes from a secret of the asker and the claim ([phase 1](PRIVATE_COMPUTE_PHASE1.md) §5.3); for standing tasks from the presence seed of the second period after the claim, which programs can't read yet. Because the pick comes after the claim, an executor can't know which runs are checked.
+- **Checkers are paid for every check** from what the asker paid, whether or not they find anything, and stake only what an honest one never loses. Claims and reports are hidden until all are fixed, so nobody is paid without running it (the verifier's dilemma [lit.]), and Truebit's forced errors aren't needed.
+- **A checker of a `trusted` run reads the input.** So the asker says beforehand whether peers may, and how many, and is shown what that means. Without them only the asker's own device can look.
+- **Bond** for each claim by itself. Cheating pays less than working if `(1 − s) · pay − s · bond < pay − cost`, where `s` is the chance of a check times the share of checkers who are honest and awake. At a pay of 100, a cost of 60 and 72 % such checkers that is a bond over 733 for a check of one run in ten, and over 4,067 for one in fifty (calculated).
 
 ### 8.2 What can be re-run, and by whom
 
@@ -358,7 +360,7 @@ Either way the decision becomes public to the readers of the ledger where it act
 | `trusted`, deterministic | plaintext | another server the user named, or the owner's device when online | the checker sees the data |
 | `trusted`, not reproducible (model calls, outside services) | §8.4 | sampled repeats | the repeater sees the data |
 
-A deterministic re-run that differs is **an objective fault**. The ledger's contract can't re-run it: `watch` re-executes one small batch step, not a WASI process. It compares the claim with what enough of the market's checkers recorded after running it. Then the bond is lost, a share to the challenger and the rest to the buyer (so challenging oneself doesn't pay), the executor gets a fault, and the run is redone by another. A proof of the run that the contract can check by itself could take the checkers' place later.
+A deterministic re-run that differs is **an objective fault**. The ledger's contract can't re-run it: `watch` re-executes one small batch step, not a WASI process. If a drawn peer differs from the claim, it goes by what enough of the market's judges recorded after running it. Then the bond is lost, a share to the challenger and the rest to the buyer (so challenging oneself doesn't pay), the executor gets a fault, and the run is redone by another. A proof of the run that the contract can check by itself could take the checkers' place later.
 
 ### 8.3 What reputation can and cannot protect
 
@@ -646,7 +648,7 @@ Who commissions a run should not be recognisable to executors, to the ledger's m
 | Amounts | fixed price classes | overpaying up to the next class |
 | Program hash | popular programs, the kit's shared ones. A program used only by one patron names them. A program sealed as a private input of a public interpreter hides it, at the cost of running the interpreter privately (`split` or `keyed`, far slower) | — |
 | Sizes | padding to powers of two | up to ×2 bytes |
-| Network address | the relay, run by somebody else (PROOFS_BY_DESIGN.md §10.3) | the relay's trust: it must not compare notes with the ledger's readers or the desk |
+| Network address | the relay ([`@chronolog/relay`](../packages/relay/README.md)), run by somebody else (PROOFS_BY_DESIGN.md §10.3) | the relay's trust: it must not compare notes with the ledger's readers or the desk |
 
 ### 13.4 How large the crowd is
 

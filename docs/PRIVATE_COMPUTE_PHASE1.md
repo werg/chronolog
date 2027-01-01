@@ -8,8 +8,9 @@ Status: plan, 1 January 2027. Nothing here is built. It makes row 1 of [PRIVATE_
 - **One content key per request** seals the input to the executor. From it follow the salt that hides the run and its result, and the key of the output. Whoever can open the input can open the output and check both.
 - **Two places to ask,** with the same request, executor and checkers: `$builders` for unpaid work (one's own server, friends), and the ledger's contract `compute` for paid work.
 - **What is claimed is 40 bytes:** a hash of the outcome and the units of fuel. Whoever runs the request again gets the same 40 bytes, or the claim is wrong.
-- **Nobody arbitrates.** In `$builders` enough verifiers who ran it again decide. In the ledger enough checkers of the market's account do. If they say nothing, nobody is paid out of the escrow.
-- **Not in phase 1:** `split` and `keyed`, standing tasks, batched pay, drawn executors or checkers, pay for checkers, standbys, model calls, outside services, anonymous asks, padding of sizes.
+- **Peers check each other, and are paid for it.** In the paid market a coin that nobody knew before the claim decides whether other executors run the job again. They are paid whether or not they find anything, and risk only a stake that an honest one never loses (§5.3).
+- **Nobody arbitrates alone.** In `$builders` enough verifiers who ran it again decide. In the ledger enough checkers of the market's account do. If they say nothing, nobody is paid out of the escrow.
+- **Not in phase 1:** `split` and `keyed`, standing tasks, batched pay, drawn executors, standbys, model calls, outside services, anonymous asks, padding of sizes.
 
 ## 2. What the design said that the code does not
 
@@ -26,7 +27,7 @@ These are corrected in PRIVATE_COMPUTE.md too.
 | Execution claims are new | Entry notes have had `execution` claims for the log's own steps (`@chronolog/derivations`). `$builders` has none | The notes stay. `$builders` gets the kind |
 | Half of the lost bond is destroyed (§8.2) | Not needed: the rest goes to the buyer, so challenging oneself costs that half as well | `slash_split` and its proof stay |
 | Bond of at least `gain / spot` (§8.1) | By challenging oneself one saves the challenger's share `c` | `gain / (spot · (1 − c))` |
-| A presence seed picks the spot checks (§8.1) | Groups and seeds serve votes alone so far, and a drawn stranger can't read a sealed input | The asker's device picks with its own coin, after the claim (§5.3) |
+| A presence seed picks the spot checks (§8.1) | No contract can read that seed: nothing in a program's question has it. It is also public an hour before its period, so a cheat could wait for an hour in which it isn't picked | The buyer's secret and the claim make the coin (§5.3) |
 | Docs disagree (§2) | Threads are built: WASI_PROCESSES.md line 272 is out of date. Private domains run derivations: PROC_HTTP.md line 115 is out of date | Package B corrects both lines |
 
 **No change is needed in** `domain-fold.ts`, `log-rules.ts`, the kernel, the codec, `peer-session`, or the records package.
@@ -34,6 +35,10 @@ These are corrected in PRIVATE_COMPUTE.md too.
 ## 3. Formats
 
 All are in `@chronolog/derivations/runs` (package A), pure TypeScript, for browsers too. `canonicalJson` and SHA-256 as everywhere. `tag ‖ 0x00` stands before what is hashed. Exactly the named fields, or refused. Lowercase hex; `ref` is `cas:sha256-<64 hex>`.
+
+- **Ids in hashes and in `aad`** (run id, draft id, request id, `to`) are their 32 bytes, not their hex text. `HKDF` is HKDF-SHA256 of the key, the salt and the info, in that order.
+- **JSON content** (work, output, opening) is refused if it isn't canonical to the byte, holds more than 1,000,000 values, or is more than 34 deep. Base64 is the standard alphabet with its padding. `nodes` stand in the order of their hashes, each once.
+- **One content** is at most 16 MiB as it is stored, so a work that is to be sealed is at most 16 MiB less the 1,185 bytes that the box adds.
 
 ### 3.1 The work: `chronolog-run-work/v1`
 
@@ -43,7 +48,7 @@ What the executor needs, as canonical JSON:
 { format, record: RunRecord, nodes: [{ hash, links, base64 }] }
 ```
 
-It is a run bundle without an outcome (`RunBundle` has to name one, and `exportRun` finds the nodes by running, which is what the asker wants to avoid). `nodes` are all nodes reached from `record.fn` and from the references in `inputs` and `context`, by links. What the OS image has is left out. At most 16 MiB (`MAX_BLOB_BYTES`), sealed or not.
+It is a run bundle without an outcome (`RunBundle` has to name one, and `exportRun` finds the nodes by running, which is what the asker wants to avoid). `nodes` are all nodes reached from `record.fn` and from the references in `inputs` and `context`, by links. What the OS image has is left out. At most 16 MiB (`MAX_BLOB_BYTES`), sealed or not. Whether a node's bytes are those of its hash shows when it is stored.
 
 ### 3.2 The request: `chronolog-run-request/v1`
 
@@ -52,7 +57,7 @@ It is a run bundle without an outcome (`RunBundle` has to name one, and `exportR
   run:     64 hex     the run id; if sealed, its commitment
   work:    ref        public: the work. Sealed: the box
   sealed:  boolean
-  maxFuel: integer    the most units that may be claimed
+  maxFuel: integer    the most units that may be claimed, 1 to 2^53 - 1
   runs:    { mode: 'trusted', executor: 64 hex } }
 ```
 
@@ -63,7 +68,7 @@ It is a run bundle without an outcome (`RunBundle` has to name one, and `exportR
 | salt | sealed: `HKDF-SHA256(key, salt = '', info = 'chronolog-run-salt/v1', 32)`. Public: 32 zero bytes |
 | `run`, sealed | `sha256('chronolog-run-commit/v1' ‖ 0 ‖ salt ‖ run id)` |
 
-`executor` is the id by which the place of the ask knows them: a key id in a log, a principal in a ledger. Price, deadline and who asks are no part of it: they are terms of the ask. A later mode gets its fields in `runs` with its own phase.
+`executor` is the id by which the place of the ask knows them: a key id in a log, a principal in a ledger. Price, deadline and who asks are no part of it: they are terms of the ask. A later mode gets its fields in `runs` with its own phase. Nothing here ranks modes: whether one request is weaker than another goes by who can read the input ([PRIVATE_COMPUTE_PROOFS.md](PRIVATE_COMPUTE_PROOFS.md) §5.1), and a device decides that before it seals.
 
 **Signed by** the entry that asks. There is no signature of its own.
 
@@ -78,6 +83,8 @@ The asker draws a random 32-byte `key` for each request.
   ‖ nonce    12 B   random
   ‖ AES-256-GCM(HKDF(key, '', 'chronolog-run-input/v1', 32), nonce, aad = draft id, work)
 ```
+
+The box's `ref` is known once it is stored. So `sealWork` gives a *draft* and the box, and `runRequest(draft, ref)` makes the request.
 
 Whoever opens it checks, in this order: the wrap, the tag, the form of the work, `runIdOf(record)`, and that the commitment with the salt *from this key* is the request's `run`. The last check matters: AES-GCM alone lets somebody make one ciphertext that opens to two texts under two keys, and so show the checkers another input than the executor got. The commitment fixes the key as well as the run.
 
@@ -112,11 +119,13 @@ Shows a sealed request to checkers, and is needed only for a check by others. Ma
 mlkemSealBase(checker's key, key, info = 'chronolog-run-opening/v1', aad = request id ‖ to)
 ```
 
-A false one shows itself by §3.3, and then counts as none. **Checkers who get an opening read the input.** Who asks with a sealed request at some place accepts that the checkers of that place can be shown it in a dispute. The CLI says so before it seals.
+From 1 to 16 wraps, each `to` once.
+
+A false one shows itself by §3.3, and then counts as none. **Checkers who get an opening read the input.** Who asks with a sealed request at some place accepts that the checkers of that place can be shown it in a dispute. In the paid market peers can be drawn to read it too, if the asker chose that (§5.3). The CLI says so before it seals.
 
 ### 3.7 What stays visible
 
-Who asked whom, when, the sizes of box and output, `maxFuel`, units, the deadline, and the price if paid. Fuel can depend on the input. Who minds that takes a program whose fuel doesn't.
+Who asked whom, when, the sizes of box and output, `maxFuel`, units, the deadline, and the price if paid. Fuel can depend on the input. Then whoever has a guess of the input can run the program on it and compare the units, so the salt hides a guess only as far as the fuel does. Who minds that takes a program whose fuel doesn't depend on it.
 
 ## 4. Unpaid: `$builders`
 
@@ -155,51 +164,114 @@ A declared content is at the service before the entry counts, so nobody can ask 
 
 ### 5.2 Paid
 
-The same with `offer`, `ask`, `claim`, `challenge`, `open` and `settle` of §6. The executor starts only when the `ask` is final. Checkers record by `recordResult` in their account. Anybody settles; kit and executor do it by themselves.
+| | Who | Posts | Content that the entry declares |
+|---|---|---|---|
+| 1 | buyer | `ask`, with the hash of a secret `coin` | the box, or the work |
+| 2 | executor, once the ask is final | runs, then `claim`: only a hash of what it claims | |
+| 3 | buyer, once the claim is final | `toss`: the coin. It says whether peers check, and which | |
+| 4 | executor, if they do | `open` for those drawn | the opening |
+| 5 | each of them | runs, then `report`: again only a hash | |
+| 6 | executor, when all have reported, or nobody was drawn | `show`: what it claimed | the output |
+| 7 | each of them | `show` | |
+| 8 | the judges, only if somebody differs | run it, and record it in their account (`recordResult`) | |
+| 9 | anybody; kit and executor do it by themselves | `settle` | |
 
-### 5.3 Spot checks
+Each step has its time. Without a draw the buyer waits two entries longer for the output than without this, and with one as long as the check takes.
 
-- **The asker's device** has the input. After the claim stands, it runs the request again with probability `--check` (0.02 unless said otherwise), by its own randomness. The executor can't tell beforehand. If it agrees, nothing is written.
-- **Public requests** can be checked by anybody: `chronolog serve --checker` does that for a part of them.
-- Nobody is paid for it in phase 1. So a bond deters only as far as somebody really checks: with a check of one run in 50 and half to the challenger, it would have to be 100 times what cheating gains. With smaller bonds it is the bar after a few faults that counts, and whom one names.
+### 5.3 Who checks, and why it pays
+
+**Unpaid** (`$builders`): the asker's device runs the request again with probability `--check` (0.02 unless said otherwise), by its own coin after the claim. `chronolog serve --checker` does it for public requests. Nobody is paid.
+
+**Paid: drawn peers.** Executors who offer `checks: true` stand in a list. The buyer chooses in the `ask`: `chanceBps`, and `peers` from 0 to 3.
+
+- **The coin.** `d = sha256('chronolog-ledger/compute/draw/v1' ‖ 0 ‖ job ‖ coin ‖ the claim's hash)`. The buyer fixed its part with the ask, the executor its own with the claim. So the executor can't know when it claims whether it will be checked. The first 8 bytes modulo 10,000 under `chanceBps`: a check. The next 8 bytes modulo the length of the list: where to begin. From there the next `peers` are taken that are not the executor, the buyer, barred, or short of free bond for the stake, looking at no more than 16.
+- **A buyer who tosses late or never** is not checked for, and the pay for checks goes to the executor. The executor learns this only after its claim, so the threat stands. A buyer who sees the outcome and keeps it back gives up their own check and saves nothing. Steering to a friend gains nothing either, since judges decide. A device that is mostly off weakens the threat by as much.
+- **Not presence.** Spec 10's seed would do without the buyer. It needs the seed in the question that programs get, and a wait for the second period after the claim, one to two hours. Worth it for standing tasks (phase 2), whose owner is away.
+
+**Nobody can copy.** `claim` and `report` are hashes (`sha256('chronolog-ledger/compute/said/v1' ‖ 0 ‖ job ‖ who ‖ the 40 bytes ‖ output, 32 bytes, of a report zeros ‖ 32 random bytes)`), and claim and output are shown after the reports. So whoever has not run it has nothing to say, and **forced errors aren't needed**. What stays: an executor may *tell* a drawn friend. Friends count as not checking (`h` below).
+
+**What they get to work with.** The public work, or an opening to their key, within `openMs`. No opening: the claim is lost as if it were wrong. Whoever gets one that doesn't open says so with 40 bytes `ee`. Since nobody can prove that to the contract, the judges run it, are paid with that checker's pay, and the checker gets its stake back and nothing else. So a false `ee` earns nothing, and a bad opening hides no wrong claim.
+
+**Delivery is checked too.** The output is there once the executor has shown. Each peer opens it before it shows its own report and says `delivered`. A right claim with an output that can't be had or opened counts as differing, and the judges then record `ff`.
+
+**What it costs in privacy.** A drawn peer **reads the input in plaintext**, as the executor does. Nobody can make them forget it, and nobody would notice if they passed it on. So for a sealed request there is no default: the kit and the command refuse until the asker said `peers`, and show before sealing: "the executor reads this. With chance 10 %, 2 more out of 40, whom you don't choose, read it too. In a dispute the 3 judges do." `peers: 0` means: only my own device checks. A public request has 1 peer at 10 % unless said otherwise.
+
+**Who judges.** If all drawn show what the executor claimed, nobody: it is settled. If one differs, the members of the market's `checkers` account run it, `m` of `n` have to agree, and the contract reads their note. Each whose 40 bytes differ from the note pays `judgeFee` into their account. So judges are paid for work and only by whoever was wrong. Later a proof of the run that the contract checks by itself can come before them (`PRIVATE_COMPUTE_PROOFS.md` §5.3).
+
+**The sums** (calculated). A job pays 100 and costs 60 to run. Pay for a check 100 (`checkPayBps` 10,000 of the most the job can cost), `judgeFee` 200, so a peer's stake is 300. The executor's bond for this job is 800, and a quarter of what is left after the judges goes to who found it.
+
+| A drawn peer | If the claim is right | If it is wrong |
+|---|---|---|
+| runs it and says what came out | +40 | +40, and 150 more: **+190** |
+| says something without running | −300 | −300 |
+| doesn't answer | −30 (`missBps` of the stake), no pay | −30 |
+| lies to harm the executor | −360 | |
+
+With sleeping judges each drawn peer is paid all the same and gets the stake back. Saying nonsense then pays 100, so nonsense is worse than work (+40) as long as the judges answer at least 15 times in 100.
+
+| The executor | |
+|---|---|
+| honest, all agree, or not drawn | +40, as without checks |
+| honest, a peer lies, judges answer | +140: pay, and the rest of the liar's stake |
+| honest, a peer lies *and* the judges sleep | −60: no pay, but no bond lost either. The one case in which an honest one loses |
+| doesn't run it and makes something up | +100 if nobody looks, −800 if somebody does |
+
+Cheating pays less than working if `bond > (60 − 100·s) / s`, where `s = chance · h · r`: `h` is the share of drawn peers who are honest and awake, `r` how often the buyer tosses. With `h` = 0.72 (a fifth are friends, a tenth are away) and `r` = 1:
+
+| Chance | Bond has to be over | The buyer pays for checks, on average |
+|---|---|---|
+| 25 % | 233 | 25 % more |
+| 10 % | 733 | 10 % more |
+| 2 % | 4,067 | 2 % more |
+
+The bond is locked for each job by itself, so many cheats at once don't share one. These numbers reckon with what one saves by not computing. Where a wrong answer is worth more than the job, chance and bond have to follow that, and the kit says so.
+
+**Others may still challenge** once the claim is shown and nobody was drawn: the buyer, who has the output, or anybody for a public request. They need a bond, since nobody picked them, and lose it if the judges sleep. Drawn peers have neither trouble.
 
 ## 6. Paid: the contract `compute`
 
 Rewritten in place (`crates/contracts/compute`, `compute_sla`), so that build, proofs and hashes keep their places. Amounts are whole numbers; a unit is one of fuel, and **prices are for 10^9 units**, since a price for 1,000 would be too coarse for any currency.
 
-**Opening** (`market`): `asset`, `checkers` (an account; its members run requests again), `windowMs`, `verdictMs`, `takeMs`, `challengerBps` (≤ 10,000), `challengeBondBps` (≥ 10,000), `bondBps`, `missBps` (≤ 10,000), `maxSlashes` (≥ 1). All times > 0.
+**Opening** (`market`): `asset`, `checkers` (an account; its members are the judges), the times `takeMs`, `tossMs`, `openMs`, `showMs`, `windowMs`, `verdictMs` (all > 0), `finderBps` (≤ 10,000), `checkPayBps`, `judgeFee`, `challengeBondBps` (≥ 10,000), `bondBps`, `missBps` (≤ 10,000), `maxSlashes` (≥ 1). For a check a peer has as long as the executor had: from ask to deadline.
 
-**State:** `exec/<id>` `{ bond, locked, longestMs, leastPrice, completed, late, missed, slashes, sinceMs }`; `kem/<id>` the 1,184 bytes, in a row of its own so that settling doesn't read it; `buyer/<id>` how many jobs they asked for; `job/<job id>`.
+**State:** `exec/<id>` `{ bond, locked, longestMs, leastPrice, slot, completed, checked, late, missed, slashes, sinceMs }`; `peer/<slot>` who checks, without gaps (the last one moves into a place that gets free), and `peers` how many; `kem/<id>` the 1,184 bytes, in a row of its own so that settling doesn't read it; `buyer/<id>` how many jobs they asked for; `job/<job id>`.
 
 **Job id** as now: a hash of market, buyer and the buyer's next number. A name never comes again, so an old verdict never meets a new job. The checkers' note is therefore `result/<base64 of the job id>`, not of the request.
 
 | Operation | Who | Input | Does | Refused with |
 |---|---|---|---|---|
-| `offer` | executor | `{ executor, key, bond, longestMs, leastPrice }` | takes the bond, sets the offer. A checker publishes its key with `bond: 0, longestMs: 0` | 2, 3, 5 |
+| `offer` | executor | `{ executor, key, bond, longestMs, leastPrice, checks }` | takes the bond, sets the offer, puts them on the list or takes them off. A judge publishes its key with `bond: 0, longestMs: 0` | 2, 3, 5, 7 (leaves the list while drawn) |
 | `withdraw` | executor | `{ executor, amount }` | pays free bond out | 2, 3, 4, 6 |
-| `ask` | buyer | `{ buyer, number, request, work, executor, maxUnits, price, escrow, deadlineMs, lateMs, lateBps, wait }`, `wait` 0: window, 1: verdict | takes the escrow, locks `bond_required(escrow, effective_bond_bps)` | 2, 3, 4, 5, 6, 10, 11, 12 |
-| `refuse` | executor, open job, within `takeMs` | `{ job, code }` | escrow back, bond free, job gone. No fault | 3, 4, 7, 9 |
-| `claim` | executor, open job, before the deadline | `{ job, result, units, output }` | keeps it, and the time | 2 (`ff`), 3, 4, 7, 9, 10 (`units > maxUnits`) |
+| `ask` | buyer | `{ buyer, number, request, work, executor, maxUnits, price, escrow, deadlineMs, lateMs, lateBps, chanceBps, peers, coin: hash, wait }`, `wait` 0: window, 1: judges always | takes the escrow and `peers` times the pay for a check; locks the executor's bond, at least `bond_required(escrow, effective_bond_bps)` and `judgeFee` | 2, 3, 4, 5, 6, 10, 11, 12 |
+| `refuse` | executor, open job, within `takeMs` | `{ job, code }` | all back, bond free, job gone. No fault | 3, 4, 7, 9 |
+| `claim` | executor, open job, before the deadline | `{ job, said: hash }` | keeps it, and the time | 3, 4, 7, 9 |
+| `toss` | anybody with the coin, claimed job, within `tossMs` | `{ job, coin }` | works out the draw. Not drawn, or nobody fit: the pay for checks goes back to the buyer. Drawn: locks each one's stake, which is the pay for a check and `judgeFee` | 2, 4, 7, 9 |
 | `open` | buyer or executor | `{ job, party, opening }` | keeps one of each | 3, 4 |
-| `challenge` | anybody but the executor, claimed job, within `windowMs` | `{ job, challenger }` | takes `bond_required(escrow, challengeBondBps)` | 3, 4, 7, 9 |
+| `report` | a drawn peer, in the time for a check | `{ job, peer, said: hash }` | keeps it | 3, 4, 7, 9 |
+| `show` | executor: once all reported or their time is over, or nobody is drawn, within `showMs`. Peers: within `showMs` after that | `{ job, who, result, units, output, nonce }`, a peer `delivered` in place of `output` | compares it with the hash | 2 (other hash; an executor's `ff` or `ee`), 3, 4, 7, 8, 9, 10 (`units > maxUnits`) |
+| `challenge` | anybody but the executor, shown job where nobody was drawn, within `windowMs` | `{ job, challenger }` | takes the larger of `bond_required(escrow, challengeBondBps)` and `judgeFee` | 3, 4, 7, 9 |
 | `settle` | anybody | `{ job }` | below | 1, 4, 8 |
 
 Codes: 1 not named, 2 malformed, 3 not authorized, 4 not found, 5 barred, 6 not enough bond, 7 wrong state, 8 too early, 9 too late, 10 bill, 11 not offered (longer than `longestMs`, or under the least price), 12 out of turn. Barred is who has `maxSlashes`; they can still claim, settle and withdraw.
 
-**`settle`, the one end.** For a claimed job it always reads the checkers' note, and an entry that doesn't name that row is refused (1). So nobody can settle and leave a verdict out.
+**`settle`, the one end.** Where judges have to say something it reads their note, and an entry that doesn't name that row is refused (1). So nobody can settle and leave a verdict out. Lost bond is divided so: `judgeFee` to the judges' account if they recorded anything, of the rest `finderBps` to the peers who were right (equally), or to the challenger, and what is left to the buyer.
 
-| Job | Note | Time | Escrow | Executor's bond | Challenger's bond |
-|---|---|---|---|---|---|
-| open | – | deadline passed | to the buyer | `missBps` of what is locked to the buyer, the rest free; `missed + 1` | – |
-| claimed | the claim's 40 bytes | any | bill, less for lateness, to the executor; rest to the buyer | free; `completed + 1` | to the executor, if there is one |
-| claimed | other 40 bytes | any | to the buyer | lost: `challengerBps` to the challenger, rest to the buyer (all to the buyer if nobody challenged); `slashes + 1` | back |
-| claimed, `wait` 0, no challenge | none | `windowMs` passed | as if agreed | free | – |
-| challenged, or `wait` 1 | none | `verdictMs` passed | to the buyer | free, no fault | to the executor |
-| else | none | | refused: 8 | | |
+| Job | When | Escrow | Executor's bond | Peers, or challenger |
+|---|---|---|---|---|
+| open | deadline passed | to the buyer | `missBps` of it to the buyer, the rest free; `missed + 1` | pay for checks back to the buyer |
+| claimed, no toss | the executor has shown, `windowMs` passed | bill, less for lateness, to the executor; rest to the buyer | free; `completed + 1` | pay for checks to the executor |
+| shown, nobody drawn, no challenge | `windowMs` passed | the same | the same | – |
+| all who were drawn showed the same as the executor, and `delivered` | at once | the same | the same, `checked + 1` | each its pay and stake |
+| not opened for those drawn, or not shown | that time passed | to the buyer | lost, as above; `slashes + 1` | each its pay and stake |
+| somebody differs, or a challenge, or `wait` 1: the note is the claim | note there | as if agreed | free; `completed + 1`, `checked + 1` | who differs loses stake or challenge bond: `judgeFee` to the judges, the rest to the executor |
+| the same: the note is something else | note there | to the buyer | lost; `slashes + 1` | who agrees with the note: pay, stake, and the finder's part. Who doesn't: loses the stake |
+| the same: no note | `verdictMs` passed | to the buyer | free, no fault | drawn peers: pay and stake. Challenger's bond: to the executor |
 
-**Why silence ends so.** Today it pays the provider, so whoever can keep the arbitrator quiet is paid for anything. Now nobody earns from the escrow by silence. A buyer can't use that either: the challenge bond is at least the escrow and goes to the executor, who can also show the checkers the input (`open`). With `wait: 1` there is no such bond, and the executor bears that risk; one that doesn't want it refuses. What is left: a third person who challenges rightly loses the bond if the checkers sleep.
+A drawn peer who doesn't report or show loses `missBps` of the stake to the buyer, and its pay goes back to the buyer. If nobody of those drawn answers, the job goes on as one where nobody was drawn. Who said `ee` always gets its stake back, and its pay goes to the judges.
 
-**The table is one function.** `end(job, note, now) → Option<End>` in `compute_sla`, without state, strings or I/O, where `End` has the sums for buyer, executor and challenger, what of the bond is lost and what is free, and which counter rises. `next(phase, operation, times) → Result<phase, code>` beside it says which operation may follow which. `compute` only reads rows, asks who speaks, calls the two and pays. So what is proved is what runs.
+**Why silence ends so.** Today it pays the provider, so whoever can keep the arbitrator quiet is paid for anything. Now nobody earns from the escrow by silence, and judges earn only by speaking. A buyer can't use that either: a challenge costs them at least the escrow. With `wait: 1` the executor bears that risk; one that doesn't want it refuses.
+
+**The table is one function.** `end(job, answers, note, now) → Option<End>` in `compute_sla`, without state, strings or I/O (`answers`: at most three, each same, other, not delivered, `ee` or none), where `End` has the sums for buyer, executor, each peer, challenger and judges, what of the bond is lost and what is free, and which counter rises. `draw(d, chanceBps, peers) → Option<place>` says who is checked. `next(phase, operation, times) → Result<phase, code>` beside it says which operation may follow which. `compute` only reads rows, asks who speaks, calls the two and pays. So what is proved is what runs.
 
 **Laws** (`compute_sla/proof`, in Lean over the Rust, by Aeneas):
 
@@ -210,9 +282,13 @@ Codes: 1 not named, 2 malformed, 3 not authorized, 4 not found, 5 barred, 6 not 
 | `miss_says`, new: `miss_split(locked, escrow, bps) → (buyer, freed)` | sums to `locked + escrow`; the executor loses at most `locked` |
 | `reputation_says`, `known_le`, `known_worse` | of `completed, late, missed, slashes`: a missed job counts as one tried and not good |
 | `ratchet_says` | of slashes alone |
-| `end_keeps`, new | what everybody gets, and what is lost and freed, sums to escrow, locked bond and challenge bond |
+| `end_keeps`, new | what everybody gets, and what is lost and freed, sums to escrow, pay for checks, locked bond, stakes and challenge bond |
 | `end_wrong`, new | with a note other than the claim the executor gets nothing of the escrow |
-| `end_silent`, new | challenged or `wait: 1`, and no note: the executor gets nothing of the escrow |
+| `end_silent`, new | judges needed and no note: the executor gets nothing of the escrow, and loses nothing |
+| `end_checker`, new | a drawn peer who shows what the note says gets its whole pay and stake, whatever the others say; so does any who showed something, if no note comes |
+| `end_lazy`, new | with a note, a peer who showed anything else but `ee` gets nothing and loses the stake; `ee` gets no pay |
+| `draw_says`, new | of 10,000 remainders exactly `chanceBps` are drawn, and the place lies in the list |
+| `cheat_says`, new | for whole numbers, with `s` as counted cases: under the inequality of §5.3 cheating pays less than working, for any number of jobs side by side |
 | `end_honest`, new | with a note equal to the claim the executor gets the bill less lateness, and loses no bond |
 | `end_comes`, new | for every job there is a time, worked out from its row, from which `end` never says "too early". No money is stuck |
 | `end_buyer`, new | a buyer who challenges and then meets silence has no more than if they had paid the whole escrow |
@@ -236,14 +312,14 @@ Codes: 1 not named, 2 malformed, 3 not authorized, 4 not found, 5 barred, 6 not 
 ## 7. On the server and at the asker's
 
 ```text
-chronolog serve --executor --session host.mjs [--max-fuel N] [--parallel N] [--memory MB]
+chronolog serve --executor --session host.mjs [--max-fuel N] [--parallel N] [--memory MB] [--no-checks]
 chronolog serve --checker  --session host.mjs [--part 0.02]
 chronolog run ./score.wasm [args…] [--in file] [--fuel N] [--out file]                      here
 chronolog run ./score.wasm [args…] --on <executor> --session host.mjs [--within 1h]
-                                    [--check 0.02] [--public] [--out file]                  there
+                                    [--check 0.02] [--peers N --chance 0.1] [--public] [--out file]      there
 ```
 
-- `--on` seals. `--public` doesn't, and is refused on a private domain. Before sealing the command shows that `<executor>` will read the input, and who could in a dispute. `chronolog run` tells `export` and `check` from a program as it does now: a program is a path, or a package's name.
+- `--on` seals. `--public` doesn't, and is refused on a private domain. Before sealing the command shows that `<executor>` will read the input, and who could in a dispute. In a paid market it also shows how many drawn peers may read it and with what chance, and refuses a sealed request without `--peers`, 0 included. `chronolog run` tells `export` and `check` from a program as it does now: a program is a path, or a package's name.
 - **The executor** watches the desk (below), fetches the box, checks §3.3 and the terms (`maxUnits = maxFuel`, price, time), and runs. If it fails it refuses with the code. An entry for the same request is never claimed twice: after a crash it reads the desk first.
 - **Strangers' programs run in a process of their own,** without the keys, the session or the environment: Node's `--permission`, a limit on memory, one job each, the work in and the output out by messages. The program has no network, because `rerun` gives it none. A run that needs rows of another log or a receipt has them in its record.
 - The executor's ML-KEM key is made for this and kept in the session's store. It is not the device's wrap key: that one opens key groups. A new key means another `serve`; old seeds are kept until the last deadline has passed, then erased.
@@ -266,6 +342,19 @@ export interface RunDesk {
 }
 ```
 
+A place with drawn peers has a second one. An executor offers to check unless told not to, with what it has locked already: otherwise there are no peers to draw.
+
+```ts
+export interface RunCheckDesk {
+  /** Those for which I am drawn. `opening` is null for a public request. */
+  checks(signal: AbortSignal): AsyncIterable<RunAsk & { readonly opening: Uint8Array | null, readonly untilMs: number }>
+  /** The 40 bytes, or `null`: the opening doesn't open. Hides them, and shows them when it is time, with whether the output is the one they stand for. */
+  report(ask: RunAsk, said: Uint8Array | null, delivered: (output: Uint8Array | null) => Promise<boolean>): Promise<void>
+}
+```
+
+Hiding, showing, tossing and opening are the desk's work, so the executor's loop has the same four calls everywhere. The random bytes are derived from a secret of the device and the job, so that a crash between `claim` and `show` loses nothing.
+
 In a ledger's `ask` the request itself is content, and its id and `work` stand in the input; the desk checks that they fit.
 
 **From the relay** (`packages/relay`, built by others) phase 1 needs one thing: a `fetch` in the form `(input, init?) => Promise<Response>` that the session's host is given in place of the usual one (`CliOwner.fetchFn`, `openSession`). Entries and content go through it. Nothing waits for it: without it the service sees the address.
@@ -284,22 +373,37 @@ In a ledger's `ask` the request itself is content, and its id and `work` stand i
 
 ### A. Formats and desk — now, no collision
 
-- **Owns** (chronolog): `packages/derivations/src/runs.ts`, `runs.test.ts`, `runs.vectors.json`, `packages/derivations/package.json` (export `./runs`, dependency `@chronolog/crypto`), `packages/derivations/README.md`, `specs/crypto/sealed_run.pv` and its control files, `specs/crypto/README.md`, `tools/verify-crypto.ts`, the `@chronolog/derivations/runs` lines of `tsconfig.base.json`, and its entry in `pnpm-lock.yaml`.
+- **Owns** (chronolog): `packages/derivations/src/runs.ts`, `runs.test.ts`, `runs.vectors.json`, `packages/derivations/package.json` (export `./runs`, dependencies `@chronolog/crypto` and, for `canonicalJson`, `@chronolog/protocol`), `packages/derivations/README.md`, `specs/crypto/sealed_run.pv` (its controls are edits that `verify-crypto.ts` makes to a copy, as for the other models), `specs/crypto/README.md`, `tools/verify-crypto.ts`, the `@chronolog/derivations/runs` lines of `tsconfig.base.json`, and its entry in `pnpm-lock.yaml`.
 - **Uses** `hkdfSha256`, `mlkemSealBase`, `mlkemOpenBase` and AES-GCM of `@chronolog/crypto`, `canonicalJson`. No new npm package, so nobody has to set one up.
-- **Gives** `readRunRequest`, `runRequestId`, `runDraftId`, `runCommitment`, `sealWork`, `openWork`, `openWorkWith(key)`, `sealOutput`, `openOutput`, `makeOpening`, `readOpening`, `saidOf(salt, resultOfRun, units)`, the work's form, the types of §7. The run id is given to it, since `runIdOf` is in Chronolog OS.
+- **Gives** `readRunRequest`, `runRequestId`, `runDraftId`, `runCommitment`, `sealWork`, `openWork`, `openWorkWith(key)`, `sealOutput`, `openOutput`, `makeOpening`, `readOpening`, `saidOf(salt, resultOfRun, units)`, the work's form, the types of §7. For drawn peers only the type `RunCheckDesk` is added: **no format changes.** The run id is given to it, since `runIdOf` is in Chronolog OS.
+
+  ```ts
+  sealWork(work, runId, { maxFuel, runs }, executorKey)             → { key, salt, draft, box }
+  runRequest(draft, ref)                                            → RunRequest
+  openWork(request, content, secretKey, runIdOf)                    → { key, salt, work }     key null if public
+  openWorkWith(key | null, request, content, runIdOf)               → the same
+  sealOutput(key | null, requestId, { output, nodes })              → bytes
+  openOutput(key | null, requestId, content)                        → { format, output, nodes }
+  makeOpening(requestId, key, [{ to, key }])                        → bytes
+  readOpening(opening, requestId, to, secretKey)                    → key, or null if it counts as none
+  encodeRunWork(work), readRunWork(bytes), runSalt(key | null), unitsOf(output, maxFuel), saidUndelivered()
+  ```
+
+  Sealing and opening are asynchronous. `runIdOf(record: unknown)` has to read the record as well: `record => runIdOf(readRunRecord(record))`. What is refused is a `RunFormatError` whose `code` is `unreadable` or `other_run` where an executor refuses with it. A fault of the device is a `HostFaultError`, and no reason to refuse.
 - **Proved,** in ProVerif (`sealed_run.pv`), with a service, an asker and other executors that may all lie:
   - work and output stay secret from everybody but the asker, the executor and who got an opening;
   - whoever guesses the input can't confirm it from request, claim and boxes (as a weak secret). Control: without the salt it must fail;
-  - a box opens under its own request alone; executor and checkers who both accept have the same run and key. AES-GCM is modelled as what it is, *not* bound to its key. Control: without the commitment it must fail.
+  - a box opens under its own request alone; executor and checkers who both accept have the same run and key. AES-GCM is modelled as what it is, *not* bound to its key. Controls: without the commitment, and without the draft id in the box, it must fail. A fourth gives an opening to anybody who asks, and then secrecy must fail;
+  - not shown: the units are left out of the model (§3.7), and that two inputs of one length look alike is a test here and no proof.
 - **A second reading:** the vectors are checked by a reader of §3 written from this document on `node:crypto`, sharing nothing with `runs.ts`. Only the KEM is the same code.
-- **Tests:** vectors with fixed randomness; each changed byte of a box refused; a box under another request; two keys for one box (fails at the commitment); an opening for another checker; another order of JSON keys gives the same id; no eager Node import.
+- **Tests:** vectors with fixed randomness; each changed byte of a box refused; a box under another request; two keys for one box (fails at the commitment); an opening for another checker; another order of JSON keys gives the same id; no eager Node import. A box that really opens under two keys isn't built in a test: the test gives one of its two readers a key other than the one committed to, and the model has the whole attack.
 
 ### B. `$builders` — now (free since 1f33d8dd3)
 
 - **Owns** (chronolog): `packages/derivations/src/execution-rules.ts`, `execution-rules.test.ts`, `specs/tla/RunRequests*`, `packages/verify/src/tla-specs.test.ts`, `packages/verify/src/run-requests.property.test.ts`, `docs/VERIFICATION.md`, `packages/materializer/src/std/programs/shared/execution.mjs`, `programs/builders.mjs`, its line in `programs/manifest.ts` (release 9), `std/text/builders.generated.ts`, the builders' lines of `std-programs.generated.ts` and of `protocol/src/std-program-refs.generated.ts`, `std/builders.test.ts`, `std/builders-execution.test.ts`, `docs/DERIVATIONS.md`, `docs/PACKAGES_AND_DERIVATIONS.md`, the two stale lines of `docs/WASI_PROCESSES.md` and `docs/PROC_HTTP.md`.
 - **Careful:** `pnpm std:generate` also rewrites votes and upgrade-planner from their half-done state. Leave those two texts and their lines out of the commit.
 - **Uses** `deciding.ts` as it is (`readRules`, `decide`, `fewest`); A's vectors, for the request id.
-- **Gives** the actions and queries of §4.
+- **Gives** the actions and queries of §4. **Drawn peers change nothing here.**
 - **Proved,** by a model that runs `execution-rules.ts` itself, as the ledger's `formal/tla/Wake.tla.ts` does (two executors, two askers, entries in any order, dates set back, voters closing late):
   - a claim counts only from the named executor, in the request's mode, before the deadline, once;
   - a request ends in one way: claimed, refused or late; late only when no claim can count any more;
@@ -315,12 +419,12 @@ In a ledger's `ask` the request itself is content, and its id and `work` stand i
 
 - **Owns** (chronolog-os): `packages/wasm-os/src/run-work.ts`, `run-sandbox.ts`, `run-sandbox-child.ts`, `executor.ts`, `executor-step.ts`, `verification/tla/RunExecutor*`, `scripts/verify-models.ts`, `tests/run-work.test.ts`, `tests/executor.test.ts`.
 - **Uses** `rerun`, `resultOfRun`, `runIdOf` of `run-record.ts`, unchanged; a desk in memory for its tests.
-- **Gives** `workOf(program, args, input, limits)` and its nodes without running it; `runWork`; `executor(desk, options)`; `checker(desk, options)`; `evaluateRequests(find, seed)`, which answers 40 bytes or null, for the ledger's `checkProcessResult`.
+- **Gives** `workOf(program, args, input, limits)` and its nodes without running it; `runWork`; `executor(desk, options)`; `checker(desk, options)` for a `RunCheckDesk`, which runs in the same sandbox and under the same limits; `evaluateRequests(find, seed)`, which answers 40 bytes or null, for the ledger's `checkProcessResult`.
 - **Proved,** by a model over `executor-step.ts`, a pure `step(state, event) → [state, effects]` that the loop only carries out (crash at every point, lost and repeated answers, the clock past the deadline):
   - never two different claims for one ask, and none after it was refused;
   - a claim only for what the sandbox gave for that very request;
   - work begins only when the ask is final; each ask is at last claimed, refused or past its time;
-  - a checker says nothing about what it could not run.
+  - a checker reports only what it ran itself, and says `null` only where the opening gives no work. What it can't run for another reason it leaves unanswered.
 - **Compared:** the same runs on Node, in the child and in a browser worker, and the native runner where it does such a run, give the same 40 bytes.
 - **Tests:** the same 40 bytes here, in the child and through the box; a program that fails, is rejected, runs out of fuel, asks for memory; missing content is refused with `incomplete` and never claimed; a crash between run and claim; the child can't read the host's files or environment; an output that wasn't delivered gives `ff`.
 
@@ -343,9 +447,12 @@ After A and B, with typecheck green again. Until then C and D try A with `node t
   - Who did the work and answers in time is paid, unless the checkers sleep.
   - No verdict meets another job than its own.
   - Every job ends, if somebody settles.
+  - Whether a job is checked is open until its claim is final, and no peer can learn the claim or another's report before its own is fixed.
+  - Who was drawn and is honest loses nothing, whatever buyer, executor, other peers and judges do; an honest executor loses no bond.
 
-  Must fail: a job id by request instead of by number; `settle` that need not name the note; silence that pays; a challenge bond below the escrow.
-- **Tests:** in Rust each row of the settle table and each code; money in equals money out in random sequences of operations, with a check that `locked ≤ bond` and that open jobs' locks add up to `locked`; `scripts/contracts.sh prove`.
+  Must fail: a job id by request instead of by number; `settle` that need not name the note; silence that pays; a challenge bond below the escrow; a coin known before the claim; a claim shown before the reports; no penalty for a missing opening; peers who don't look at the delivery.
+- **Order:** `compute_sla` with its laws first, then `compute`. It is about half more than the contract without drawn peers.
+- **Tests:** in Rust each row of the settle table and each code; lists of 0, 1, 2 and 40 peers, one leaving in between; money in equals money out in random sequences of operations, with a check that `locked ≤ bond` and that open jobs' locks add up to `locked`; `scripts/contracts.sh prove`.
 
 ### F. Kit and runtime — side by side with E, landing in one commit with it
 
@@ -354,6 +461,7 @@ After A and B, with typecheck green again. Until then C and D try A with `node t
 - **Change in `ledger-session.ts`:** `submit` takes further `content` that the entry declares. Now it declares only programs, so box and output would have no place. Whoever finds 0.17.0 has this already drops it.
 - **Proved,** by LemmaScript and Dafny over the TypeScript that shows people the sums: `bondRequired`, `reputation`, and new `bill` and `missSplit`, each with the law that Lean has for the Rust.
 - **Compared:** `conformance/compute-market.test.ts` runs random jobs through the module, the Rust built for this machine and the functions of the kit. It joins `VECTOR_SUITES`; that line in `check-all.ts` is E's.
+- **The desk** also keeps the coin and tosses once the claim is final, opens for those drawn, hides and shows, and is a `RunCheckDesk`. The kit has one function that turns `peers`, `chanceBps` and the list into the sentence of §5.3, with the numbers by LemmaScript; `ask` for a sealed request takes no call without `peers`.
 - **Gives** plans `offer`, `ask`, … `settle` (which names the note by itself), the desk of a ledger, `reputation` and `bondRequired` in Dafny as in Lean.
 - **Tests:** the desk with a scripted executor, and a crash before and after each entry; contract and kit on the scenarios of E; slash with and without a challenger; silence; settling without naming the note is refused; the demo runs. Then `pnpm check:all`.
 
@@ -363,7 +471,7 @@ Waits for E, F **and** the rebuilding of `agent` on powers (docs/POWERS.md §12)
 
 ### H. All of it once — last
 
-Owns `chronolog-ledger/examples/paid-run/**`. Its entries are also played against `ComputeMarket.tla`, so that the model is held to what really happens. A real program through `chronolog serve --executor`, paid in a ledger, once honest, once lying, once silent. After R2 (a release of chronolog-os) and F.
+Owns `chronolog-ledger/examples/paid-run/**`. Its entries are also played against `ComputeMarket.tla`, so that the model is held to what really happens. A real program through `chronolog serve --executor`, paid in a ledger, once honest, once with a lying executor that a drawn peer finds, once with a lying peer, once with judges asleep. After R2 (a release of chronolog-os) and F.
 
 ### Order
 
@@ -388,5 +496,6 @@ after powers                          G
 ## 9. For the owner
 
 1. **Who the checkers of a market are** (the L1's above all), and how many of them agree. Together they can take a bond, as the arbitrator could alone. The account's rule decides it; the code needs no default. Proposed: the kit opens markets with three people, two of whom agree, and lets who opens one choose.
-2. **That silence pays nobody** (§6) instead of the provider.
+2. **That silence of the judges pays the executor nothing** (§6). It is the one case in which an honest executor can lose its work.
 3. **That model calls are not covered by the paid market until phase 2** (§6.1), or that E waits for a second kind of verdict.
+4. **Chance and bond that a market begins with.** Proposed: 10 % and 8 times the escrow, one peer. And that a sealed job asks each time whether strangers may be drawn to read it, with no default.
