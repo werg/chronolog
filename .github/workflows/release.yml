@@ -67,6 +67,7 @@ jobs:
             packages/materializer/package.json
             packages/derivations/package.json
             packages/ui/package.json
+            packages/he/package.json
           )
           changed=false
           for manifest in "${manifests[@]}"; do
@@ -222,7 +223,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-fetch-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
+          key: cargo-fetch-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/he/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
           restore-keys: |
             cargo-fetch-${{ runner.os }}-
       - name: Install pinned Rust toolchain and fetch protocol crates
@@ -377,7 +378,8 @@ jobs:
             'evidence/standalone/materializer/*.tgz' \
             'evidence/standalone/derivations/*.tgz' \
             'evidence/pack/chronolog-pack-*.tgz' \
-            'evidence/standalone/ui/*.tgz'; do
+            'evidence/standalone/ui/*.tgz' \
+            'evidence/standalone/he/*.tgz'; do
             matches=($pattern)
             test "${#matches[@]}" -eq 1
             publish_archive "${matches[0]}"
@@ -509,7 +511,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-fetch-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
+          key: cargo-fetch-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/he/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
           restore-keys: |
             cargo-fetch-${{ runner.os }}-
       - name: Install pinned Rust toolchain and fetch bundled WASM crates
@@ -541,7 +543,8 @@ jobs:
             'artifacts/standalone/materializer/*.tgz' \
             'artifacts/standalone/derivations/*.tgz' \
             'artifacts/pack/chronolog-pack-*.tgz' \
-            'artifacts/standalone/ui/*.tgz'; do
+            'artifacts/standalone/ui/*.tgz' \
+            'artifacts/standalone/he/*.tgz'; do
             matches=($pattern)
             test "${#matches[@]}" -eq 1
             archive="${matches[0]}"

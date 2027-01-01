@@ -14,6 +14,7 @@ pub use error::HeError;
 pub mod ceremony;
 pub mod codec;
 pub mod committee;
+pub mod content;
 pub mod hash;
 pub mod lkem;
 pub mod params;

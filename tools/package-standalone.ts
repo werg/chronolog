@@ -4,6 +4,7 @@ import { buildStandalonePackage, REPO_ROOT, type BuildStandaloneResult, type Sta
 import { cargoNotices } from './lib/cargo-notices.ts'
 import { STANDALONE_PACKAGES } from './lib/packages.ts'
 import { UI_PACKAGE } from './lib/ui-package.ts'
+import { HE_CARGO_MANIFEST } from './lib/wasm-artifacts.ts'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -310,6 +311,39 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
   },
 
   ui: UI_PACKAGE,
+
+  he: {
+    name: '@chronolog/he',
+    slug: 'chronolog-he',
+    description: 'Computing on encrypted data on Chronolog: sealed entries, threshold keys without a trusted dealer, and the duties of a keyholder',
+    repositoryDirectory: 'packages/he',
+    workspacePackageJson: 'packages/he/package.json',
+    readmePath: 'packages/he/README.md',
+    entries: { index: 'packages/he/src/index.ts' },
+    portableEntries: ['index'],
+    assets: [
+      { src: 'packages/he/wasm/he.wasm', dest: 'wasm/he.wasm' },
+      { src: 'packages/he/wasm/he.manifest.json', dest: 'wasm/he.manifest.json' },
+    ],
+    extraExports: { './he.wasm': './wasm/he.wasm' },
+    extraInputs: [HE_CARGO_MANIFEST, HE_CARGO_MANIFEST.replace(/toml$/u, 'lock'), 'rust/core/tree/Cargo.toml', 'tools/lib/cargo-notices.ts'],
+    extraNotices: root => cargoNotices(root, HE_CARGO_MANIFEST, 'wasm32-unknown-unknown'),
+    keywords: ['chronolog', 'homomorphic-encryption', 'bgv', 'threshold', 'post-quantum', 'wasm'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import { readFile } from 'node:fs/promises'
+        import { fileURLToPath } from 'node:url'
+        import { loadHe } from '@chronolog/he'
+        const given = new WebAssembly.Module(await readFile(fileURLToPath(import.meta.resolve('@chronolog/he/he.wasm'))))
+        for (const he of [await loadHe(), await loadHe(given)]) {
+          const { secretKey, publicKey } = he.keygen({ set: 'B12' })
+          const { values } = he.decrypt(secretKey, he.mulPlain(he.encrypt(publicKey, Int32Array.of(3, -4)), Int32Array.of(2)))
+          assert.deepEqual([...values.slice(0, 3)], [6n, -8n, 0n])
+        }
+      `)
+    },
+  },
 }
 
 const isMain = process.argv[1] !== undefined && join(process.argv[1]) === join(import.meta.filename)

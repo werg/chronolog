@@ -89,6 +89,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/home-identity`](../packages/home-identity/README.md): Design S faceted identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll` and Sign in with Home.
 - [`@chronolog/zk-seat`](../packages/zk-seat/README.md): Plonky3 BLAKE3 STARK seat prover and verifier (`zk-seat.wasm`).
 - [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
+- [`@chronolog/he`](../packages/he/README.md): [computing on encrypted data](HOMOMORPHIC.md) over `he.wasm`: sealing, contributions, and the duties of a keyholder.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`LogApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.
 - [`@chronolog/materializer`](../packages/materializer/README.md): the kernel, the JavaScript and WebAssembly sandboxes, fuel and stack limits, derivations and the standard modules.

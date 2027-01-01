@@ -112,8 +112,8 @@ fn records_have_one_spelling() {
     for kind in CONFIRM_KINDS {
         there_and_back(HeConfirm { kind: kind.into(), reference: d, seat: 1, digest: d, content: cas() });
     }
-    there_and_back(HeDayRoot { epoch: 1, seat: 2, domain: d, day: 20_000, root: d });
-    there_and_back(HeWant { domain: d, day: 9, window: 86_399_999 });
+    there_and_back(HeDayRoot { epoch: 1, seat: 2, domain: d, window_ms: 10_000, day: 20_000, root: d });
+    there_and_back(HeWant { domain: d, window_ms: 1, day: 9, window: 86_399_999 });
     there_and_back(HeReveal { seat: 2, labels: vec![([1; 32], vec![(3, d)]), ([2; 32], vec![(0, d), (3, d)])] });
     let kem = LkemCt { lid: d, c1: vec![0; 3328], c0: vec![0; 832] };
     there_and_back(kem.clone());
@@ -208,7 +208,9 @@ fn values_out_of_range_are_refused() {
     assert!(no(HeComplain { epoch: 1, seat: 13, dealer: 0, deal: 0 }) && no(HeComplain { epoch: 1, seat: 0, dealer: 13, deal: 0 }));
     let label = |lid: u8| ([lid; 32], vec![(0, d)]);
     assert!(no(HeReveal { seat: 0, labels: vec![] }) && no(HeReveal { seat: 0, labels: vec![label(2), label(1)] }) && no(HeReveal { seat: 0, labels: vec![([1; 32], vec![])] }));
-    assert!(no(HeWant { domain: d, day: 0, window: 86_400_000 }));
+    let want = |window_ms, window| HeWant { domain: d, window_ms, day: 0, window };
+    assert!(!no(want(10_000, 8639)) && no(want(10_000, 8640)) && no(want(7, 0)) && no(want(0, 0)));
+    assert!(no(HeDayRoot { epoch: 1, seat: 2, domain: d, window_ms: 7, day: 0, root: d }));
     let kem = LkemCt { lid: d, c1: vec![0; 3328], c0: vec![0; 832] };
     assert!(no(HeUnseal { kems: vec![] }) && no(HeUnseal { kems: vec![kem; 9] }));
     assert!(no(WindowOpen { day: 1, window: 2, seeds: vec![d; 5] }));

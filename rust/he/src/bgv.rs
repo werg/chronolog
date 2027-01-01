@@ -389,9 +389,9 @@ impl Wide {
     }
     fn plus(self, b: Wide) -> Self {
         let (mut out, mut carry) = ([0; 3], 0u128);
-        for i in 0..3 {
+        for (i, o) in out.iter_mut().enumerate() {
             let x = self.0[i] as u128 + b.0[i] as u128 + carry;
-            out[i] = x as u64;
+            *o = x as u64;
             carry = x >> 64;
         }
         Wide(out)
@@ -399,18 +399,18 @@ impl Wide {
     fn minus(self, b: Wide) -> Self {
         // −b = !b + 1
         let (mut out, mut carry) = ([0; 3], 1u128);
-        for i in 0..3 {
+        for (i, o) in out.iter_mut().enumerate() {
             let x = self.0[i] as u128 + !b.0[i] as u128 + carry;
-            out[i] = x as u64;
+            *o = x as u64;
             carry = x >> 64;
         }
         Wide(out)
     }
     fn times(self, k: u32) -> Self {
         let (mut out, mut carry) = ([0; 3], 0u128);
-        for i in 0..3 {
+        for (i, o) in out.iter_mut().enumerate() {
             let x = self.0[i] as u128 * k as u128 + carry;
-            out[i] = x as u64;
+            *o = x as u64;
             carry = x >> 64;
         }
         Wide(out)
@@ -823,7 +823,7 @@ pub fn combine_residues(set: Set, level: u8, subsets: u32, c0: &[u32], shares: &
     let count = c0.len() / level as usize;
     let crt = Crt::new(set, level);
     let fits = |x: &[u32]| x.len() == count * level as usize && x.iter().enumerate().all(|(i, r)| *r < crt.m[i / count].q);
-    if count == 0 || !fits(c0) || !shares.iter().all(|s| fits(*s)) {
+    if count == 0 || !fits(c0) || !shares.iter().all(|s| fits(s)) {
         return Err(HeError::NotCanonical);
     }
     let sum = |i: usize, j: usize| shares.iter().fold(c0[i * count + j], |x, s| crt.m[i].add(x, s[i * count + j]));

@@ -116,8 +116,9 @@ jobs:
             ~/.cargo/git/db
             protocols/target
             rust/core/target
+            rust/he/target
             rust/zk-seat/target
-          key: cargo-protocols-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
+          key: cargo-protocols-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/he/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
           restore-keys: |
             cargo-protocols-${{ runner.os }}-
       - run: node tools/protocol-cargo.ts clippy --locked --manifest-path protocols/Cargo.toml --all-targets -- -D warnings
@@ -126,6 +127,9 @@ jobs:
       - run: node tools/build-finality-verifiers.ts --check
       - run: node tools/build-sealed-programs.ts --check
       - run: node tools/build-zk-seat.ts && git diff --exit-code -- packages/zk-seat packages/peer-session/src/program-registry.ts
+      - run: node tools/protocol-cargo.ts clippy --locked --manifest-path rust/he/Cargo.toml --all-targets -- -D warnings && node tools/protocol-cargo.ts test --locked --release --manifest-path rust/he/Cargo.toml
+      - run: node tools/build-he-wasm.ts && git diff --exit-code -- packages/he
+      - run: node tools/protocol-cargo.ts clippy --locked --manifest-path rust/he/program/Cargo.toml --all-targets -- -D warnings && node tools/protocol-cargo.ts test --locked --manifest-path rust/he/program/Cargo.toml && node tools/build-he-program.ts --check
       - run: node tools/build-tree-wasm.ts && git diff --exit-code -- packages/state-tree
       - run: node tools/protocol-cargo.ts test --locked --manifest-path rust/file-view/Cargo.toml && node tools/build-file-view.ts --check
       - run: node tools/protocol-cargo.ts test --locked --manifest-path rust/kernel-parts/Cargo.toml && node tools/build-kernel-parts.ts --check
@@ -186,7 +190,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-fetch-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
+          key: cargo-fetch-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/he/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
           restore-keys: |
             cargo-fetch-${{ runner.os }}-
       - name: Install pinned Rust toolchain and fetch protocol crates

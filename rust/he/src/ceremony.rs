@@ -70,7 +70,7 @@ pub fn window_of(time: u64, window_ms: u32) -> Result<(u64, u32), HeError> {
 }
 pub fn windows_per_day(window_ms: u32) -> Result<u32, HeError> {
     const DAY: u32 = DAY_MS as u32;
-    if window_ms > 0 && DAY % window_ms == 0 { Ok(DAY / window_ms) } else { Err(HeError::NotCanonical) }
+    if window_ms > 0 && DAY.is_multiple_of(window_ms) { Ok(DAY / window_ms) } else { Err(HeError::NotCanonical) }
 }
 /// The label of a window. `window_ms` is in it, since a window with another end is another label.
 pub fn window_lid(eid: &[u8; 32], domain: &[u8; 32], window_ms: u32, day: u64, window: u32) -> [u8; 32] {

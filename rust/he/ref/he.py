@@ -1000,6 +1000,28 @@ MOST_INPUTS = MOST_COEFFICIENTS = 16_384
 def path_bytes(steps): return cbor.encode(list(steps))
 
 
+CAS_CHUNK, CAS_FANOUT = 65536, 64
+
+
+def content_root(data):
+    """The root of content in Chronolog's store (§11.1): what its name has and what `declared` takes."""
+    def node(raw, links):
+        x = b"chronolog/cas/v1\0" + cbor.encode([raw, sorted(set(links))])
+        return sha256((16).to_bytes(4, "big") + x).digest()
+    level = [(node(x, []), len(x)) for x in (data[i:i + CAS_CHUNK] for i in range(0, max(len(data), 1), CAS_CHUNK))]
+    while len(level) > 1:
+        above = []
+        for i in range(0, len(level), CAS_FANOUT):
+            part = level[i:i + CAS_FANOUT]
+            size = sum(n for _, n in part)
+            above.append((node(cbor.encode({"format": "chronolog-blob/v1", "bytes": size, "children": [[h.hex(), n] for h, n in part]}), [h for h, _ in part]), size))
+        level = above
+    return level[0][0]
+
+
+def content_name(data): return "cas:sha256-" + content_root(data).hex()
+
+
 def under(prefix, paths, begins=None):
     """The rows that a job's prefix takes, in its order. Steps are compared whole, since a path's first byte has its
     length. With `begins` the step after them has to be of its kind and begin with its bytes (§10.1)."""
@@ -1092,7 +1114,7 @@ def messages(job, n, preds, plain=lambda x: x):
 def plain_of(sh, arg, contents):
     """The coefficients of a `Plaintext` given by its bytes, or by the name of content that has them."""
     data = contents.get(arg) if isinstance(arg, str) else arg
-    if data is None or isinstance(arg, str) and arg != "cas:sha256-" + sha256(data).hexdigest():
+    if data is None or isinstance(arg, str) and arg != content_name(data):
         raise Lacks(arg)
     x = cbor.decode(data)
     if not isinstance(x, dict) or not isinstance(x.get("coeffs"), bytes):

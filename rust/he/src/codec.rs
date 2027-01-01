@@ -359,7 +359,7 @@ fn sealed_box(v: Val) -> Result<Vec<u8>> {
     let b = v.bytes()?.into_owned();
     if box_count(b.len()).is_some() { Ok(b) } else { Err(BAD) }
 }
-/// The name of content, `cas:sha256-` and 64 digits.
+/// The name of content, `cas:sha256-` and the 64 digits of its root in Chronolog's store. That is no SHA-256 of the bytes alone (§11.1).
 pub(crate) fn content_name(v: Val) -> Result<String> {
     let name = v.text()?;
     let good = name.strip_prefix("cas:sha256-").is_some_and(|d| d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
@@ -951,6 +951,7 @@ pub struct HeDayRoot {
     pub epoch: u64,
     pub seat: u8,
     pub domain: [u8; 32],
+    pub window_ms: u32,
     pub day: u64,
     pub root: [u8; 32],
 }
@@ -961,6 +962,7 @@ impl Record for HeDayRoot {
             ("epoch", self.epoch.into()),
             ("seat", self.seat.into()),
             ("domain", (&self.domain).into()),
+            ("windowMs", self.window_ms.into()),
             ("day", self.day.into()),
             ("root", (&self.root).into()),
         ])
@@ -972,10 +974,12 @@ impl Record for HeDayRoot {
             epoch: f.take("epoch")?.uint()?,
             seat: seat(f.take("seat")?)?,
             domain: f.take("domain")?.fixed()?,
+            window_ms: f.take("windowMs")?.u32()?,
             day: f.take("day")?.uint()?,
             root: f.take("root")?.fixed()?,
         };
         f.done()?;
+        windows_per_day(msg.window_ms)?;
         Ok(msg)
     }
 }
@@ -984,19 +988,32 @@ impl Record for HeDayRoot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeWant {
     pub domain: [u8; 32],
+    /// What the window was sealed under, which the config may not say any more.
+    pub window_ms: u32,
     pub day: u64,
     pub window: u32,
 }
 impl Record for HeWant {
     fn to_val(&self) -> Val<'_> {
-        map(alloc::vec![("v", 1u8.into()), ("domain", (&self.domain).into()), ("day", self.day.into()), ("window", self.window.into())])
+        map(alloc::vec![
+            ("v", 1u8.into()),
+            ("domain", (&self.domain).into()),
+            ("windowMs", self.window_ms.into()),
+            ("day", self.day.into()),
+            ("window", self.window.into()),
+        ])
     }
     fn from_val(v: Val<'_>) -> Result<Self> {
         let mut f = Fields::of(v)?;
         f.version()?;
-        let want = HeWant { domain: f.take("domain")?.fixed()?, day: f.take("day")?.uint()?, window: window(f.take("window")?)? };
+        let want = HeWant {
+            domain: f.take("domain")?.fixed()?,
+            window_ms: f.take("windowMs")?.u32()?,
+            day: f.take("day")?.uint()?,
+            window: f.take("window")?.u32()?,
+        };
         f.done()?;
-        Ok(want)
+        if want.window < windows_per_day(want.window_ms)? { Ok(want) } else { Err(BAD) }
     }
 }
 

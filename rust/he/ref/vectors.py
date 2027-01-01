@@ -403,7 +403,7 @@ def b13():
 def contribution(ct, pred, who):
     """(the row, its bytes): `proof` is a name of nothing."""
     ctx = he.contribution_ctx(seed("scope-topic"), seed("round"), seed(who))
-    return cbor.encode({"v": 1, "ctx": ctx, "ctid": ct.ctid(), "pred": he.pred_bytes(pred), "cas": "cas:sha256-" + sha256(ct.bytes()).hexdigest(), "proof": "cas:sha256-" + seed("proof/" + who).hex()})
+    return cbor.encode({"v": 1, "ctx": ctx, "ctid": ct.ctid(), "pred": he.pred_bytes(pred), "cas": he.content_name(ct.bytes()), "proof": "cas:sha256-" + seed("proof/" + who).hex()})
 
 
 def run_job(sh, pk, sigmas, given, circuit, outputs, want):
@@ -426,13 +426,13 @@ def run_job(sh, pk, sigmas, given, circuit, outputs, want):
     values = [he.combine(ct, js, [mine[i] for mine in shares], signed) for i, (ct, js, signed) in enumerate(outs)]
     assert values == want, values
     content = b"".join(b"".join(data[r]) for r in com.ranks_of(2))
-    cas = "cas:sha256-" + sha256(content).hexdigest()
+    cas = he.content_name(content)
     return job, inputs, {
         "inputs": [{"m": m, "pred": p, "seed": seed(f"contribution/{i}").hex(), "ok": ok, "row": x.hex(), "ct": dump_ct(c)} for i, ((m, p, ok), x, c) in enumerate(zip(given, rows, cts))],
         "topic": SCOPE["topic"], "path": he.path_bytes(steps).hex(), "job": row.hex(), "job_ref": ref.hex(), "header": hb.hex(), "header_digest": hd.hex(),
         "outputs": [dump_ct(ct) | {"j": js, "signed": signed} for ct, js, signed in outs], "share_bytes": [[x.hex() for x in mine] for mine in data], "share_digests": [x.hex() for x in digests],
         "values": values,
-        "he_header": cbor.encode({"v": 1, "job": ref, "seat": 2, "header": hd, "content": "cas:sha256-" + sha256(hb).hexdigest(), "inputs": header["inputs"], "included": header["included"], "bits": header["bits"],
+        "he_header": cbor.encode({"v": 1, "job": ref, "seat": 2, "header": hd, "content": he.content_name(hb), "inputs": header["inputs"], "included": header["included"], "bits": header["bits"],
                                   "coefficients": sum(len(js) for _, js, _ in outs)}).hex(),
         "he_share": cbor.encode({"v": 1, "job": ref, "seat": 2, "header": hd, "items": [[r, digests[r]] for r in com.ranks_of(2)], "content": cas}).hex(), "he_share_content": content.hex(),
         "he_result": cbor.encode({"v": 1, "job": ref, "seat": 2, "header": hd, "values": values}).hex()}
@@ -572,6 +572,15 @@ def absent(sh, pk, job, inputs, out):
             "header": hb.hex(), "header_digest": he.header_digest(hb).hex(), "cases": [{"what": w, "row": None if r is None else r.hex()} for w, r in cases]}
 
 
+def contents():
+    """Names of content at the edges of its cutting. Byte i is i mod 251, or all are 0, so that pieces are equal."""
+    k, out = he.CAS_CHUNK, []
+    for size, step in ((0, 1), (1, 1), (k, 1), (k + 1, 1), (3 * k, 0), (64 * k, 0), (64 * k + 1, 1)):
+        data = (bytes(range(251)) * (size // 251 + 1))[:size] if step else bytes(size)
+        out.append({"len": size, "fill": "i mod 251" if step else "zero", "name": he.content_name(data)})
+    return out
+
+
 def turns():
     """Deals and passes over a committee of 7, one after the other: which ranks of each count, and whose turn it is after it."""
     t = he.Turns(he.Committee(7, 2))
@@ -629,7 +638,7 @@ def jobs():
             assert isinstance(e, he.Bound) == ("can pass" in what), (what, e)
         refused.append({"what": what, "job": cbor.encode(bad).hex(), "ok": flags})
     # the same plaintext by the name of content: another job, the same outputs
-    name = "cas:sha256-" + sha256(p).hexdigest()
+    name = he.content_name(p)
     named = {**job, "circuit": job["circuit"][:-1] + [["pmul", 4, 1, name]]}
     assert he.plaintexts_named(named) == [name] and not he.plaintexts_named(job)
     (h1, _), (h2, _) = he.evaluate(job, bytes(32), sh, inputs), he.evaluate(named, bytes(32), sh, inputs, contents={name: p})
@@ -689,8 +698,8 @@ def records():
         "HeSeen": {"v": 1, "seat": 1, "kind": "job", "domain": "team", "topic": "team/votes", "path": he.path_bytes(["job", 7]), "row": d("row")},
         "HeSubsetMsg": {"v": 1, "kind": "lk-part", "ref": d("lid"), "seat": 1, "items": own, "content": cas},
         "HeConfirm": {"v": 1, "kind": "rkg1", "ref": d("kid"), "seat": 3, "digest": d("sum"), "content": cas},
-        "HeDayRoot": {"v": 1, "epoch": 7, "seat": 3, "domain": SCOPE["domain"], "day": 20454, "root": d("root")},
-        "HeWant": {"v": 1, "domain": SCOPE["domain"], "day": 20454, "window": 8639},
+        "HeDayRoot": {"v": 1, "epoch": 7, "seat": 3, "domain": SCOPE["domain"], "windowMs": 10_000, "day": 20454, "root": d("root")},
+        "HeWant": {"v": 1, "domain": SCOPE["domain"], "windowMs": 10_000, "day": 20454, "window": 8639},
         "HeReveal": {"v": 1, "seat": 0, "labels": [[x, [[r, d(f"seed/{r}")] for r in com.ranks_of(0)]] for x in lids]},
         "HeUnseal": {"v": 1, "kems": [lk, {**lk, "lid": d("lid/2")}]},
         "HeHeader": {"v": 1, "job": d("job"), "seat": 2, "header": d("header"), "content": cas, "inputs": 9, "included": 8, "bits": b"\xfd\x01", "coefficients": 6},
@@ -716,6 +725,7 @@ def records():
            ("HePass", "no ranks", but("HePass/ranks", on={"ranks": []})), ("HePass", "ranks out of order", but("HePass/ranks", on={"ranks": [1, 0]})), ("HePass", "a rank twice", but("HePass/ranks", on={"ranks": [0, 0]})),
            ("HePass", "on nothing", but("HePass/ranks", on={})), ("HePass", "on nothing at all", but("HePass/ranks", on="gone")), ("HePass", "a deal and nobody it was to", but("HePass/box", on={"deal": 0})),
            ("HePass", "ranks and a box", but("HePass/box", on={"ranks": dealt, "deal": 0, "to": 2})), ("HePass", "dealer 13", but("HePass/ranks", dealer=13)), ("HePass", "a box to seat 13", but("HePass/box", on={"deal": 0, "to": 13})),
+           ("HeDayRoot", "no windowMs", but("HeDayRoot", windowMs="gone")), ("HeWant", "no windowMs", but("HeWant", windowMs="gone")), ("HeWant", "a window that the day does not have", but("HeWant", window=8640)),
            ("HeConfig", "a domain twice", but("HeConfig", windows=[{"domain": "team", "windowMs": 60_000}] * 2)),
            ("HeEpoch", "the ceremony would begin after the start day", but("HeEpoch", beginsMs=20454 * he.DAY_MS + 1)), ("HeEpoch", "a turn below a minute", but("HeEpoch", turnMs=59_999)),
            ("HeEpoch", "no days", but("HeEpoch", days=0)),
@@ -742,7 +752,7 @@ def records():
     return {"good": {k: cbor.encode(v).hex() for k, v in out.items()}, "refused": [{"record": r, "why": w, "bytes": b.hex()} for r, w, b in bad]}
 
 
-SECTIONS = {"params": params, "hash": hashes, "samplers": samplers, "ntt": ntts, "pack": packing, "committee": committees, "turns": turns, "ceremony": ceremony, "box": boxes,
+SECTIONS = {"params": params, "hash": hashes, "samplers": samplers, "ntt": ntts, "pack": packing, "committee": committees, "content": contents, "turns": turns, "ceremony": ceremony, "box": boxes,
             "windows": windows, "lkem": lkem, "bounds": bounds, "deltas": deltas, "b12_n4": b12, "b12_n7": lambda: b12(7, 2), "b13_n4": b13, "single": single,
             "predicates": predicates, "seal": seal, "reseal": reseals, "job": jobs, "records": records}
 
@@ -762,7 +772,7 @@ def main():
     FULL = a.full
     if a.toy:
         use_toys()
-    out = {"format": "chronolog-he-vectors/6", "toy": a.toy}
+    out = {"format": "chronolog-he-vectors/7", "toy": a.toy}
     for name in a.only.split(",") if a.only else SECTIONS:
         t = time.time()
         out[name] = SECTIONS[name]()

@@ -46,7 +46,7 @@ Liveness needs `2f + 1` keyholders online and honest. If more than `f` are away,
 
 ### 2.2 What this does not give
 
-- **No protection once `f + 1` keyholders collude.** This is what any threshold scheme gives. Seeds are erased after use (§5.8), so a later collusion cannot read what was sealed or encrypted under keys that were erased before.
+- **No protection once `f + 1` keyholders collude.** This is what any threshold scheme gives. Seeds are erased with their epoch (§5.8), so a later collusion cannot read what was sealed or encrypted under keys that were erased before.
 - **Keyholders are few.** Replicated sharing costs `C(n, f)` secrets, so `n` stays at 13 or below (§4.5). A roster of that size drawn at random from members is not safe: with 5% of members corrupt, 7 drawn seats have more than 2 corrupt ones with probability 3.8·10^-3 per draw, and 2.6·10^-2 with 10% corrupt. So with this scheme somebody has to say who the seats are. That stands against "never a fixed list of operators" and **is not decided here** (§18, R1).
 - **A result is the word of `f + 1` keyholders.** Anybody with the content can check that the evaluated ciphertexts are the right ones (`he-eval`), and that the posted shares add up to the values. Whether a share is right only those with its seed can say. Nobody can run the whole of it again, and nothing on the log checks it before it counts.
 - **No receipt-freeness.** A voter can prove how they voted by showing their coins. Coercion is not defended.
@@ -196,6 +196,10 @@ A seat of a roster is one device with its ML-KEM-768 wrap key, its *keyholder de
 
 The epochs stand in the config of the `he` program (§12.1), with rising numbers and days that do not overlap, and change as any program changes: by a rebind. So there is no right `keyholder`. A program is told an entry's author and no rights, and looks the author up in the roster: an entry for seat `i` counts only if seat `i`'s device signed it. What an epoch was when its ceremony began is kept in the state, and no later config changes it.
 
+- **No epoch begins, or gets ready, that shares a day with a ready one.** So each day has one epoch in force at most, whatever later configs say.
+- **A ready epoch stays in the config until a day after its tail.** The program reckons from the config how much work an entry may make, before it sees any state. If a larger committee is taken out too early, entries for it may be stopped for lack of fuel; nothing false comes of it. The preset that changes the config refuses that.
+- **One that failed, or is not ready, may be taken out at once,** and has to be before another with the next number takes its days.
+
 ```text
 rosterDigest = H("roster", u8(f) ‖ for each seat in order: seatId[32] ‖ SHA-256(ek)[32])
 eid          = H("eid", domainId(the he domain)[32] ‖ u64le(epochNumber) ‖ rosterDigest)
@@ -298,7 +302,7 @@ It depends on the ciphertext and the coefficient, not on the job, so asking twic
 
 ### 5.8 Erasure
 
-A seat erases `seed_A` a day after the epoch's tail has ended, and `seed_{A,kid}` a day after key `kid` has, by its own clock (§12.5) and once every job that was taken is answered; `seed_{A,lid}` once the label is open or re-sealed. Nothing checks erasure. It bounds what a later collusion gets: until the tail ends, `seed_A` gives all the others.
+A seat stores the seeds `seed_A` and nothing that follows from them: what it needs for a key or a label it derives anew. So there is one erasure, of the whole epoch: a day after its tail has ended, by the seat's own clock (§12.5), and once every job that was taken is answered. To erase a key's seeds earlier would gain nothing, as `seed_A` gives them. Nothing checks erasure. It bounds what a later collusion gets.
 
 ### 5.9 Why one dealer is enough, and why there is no rogue key
 
@@ -344,9 +348,11 @@ A domain with windows is named in the config of the `he` program, with its `wind
 
 **Public keys of windows without a log entry each.** Each seat computes, for every window `w` of the day and every subset `A_r` it is in, the part `b̂_{A_r,w}` (§6.1) and posts one `HeDayRoot`: the Merkle root over the leaves `H("win-leaf", u16le(r) ‖ u32le(w) ‖ H("win-part", pack_26(b̂_{A_r,w})))`, ordered by its ranks ascending and then by window, padded to a power of two with 32 zero bytes, inner nodes `H("merkle", left ‖ right)`; the root of a single leaf is the leaf. Parts are served when asked for and need not be stored. An author of window `w` takes, for each rank `r`, the part from anybody, and proofs of its leaf under the roots of `f + 1` different members of `A_r`. A proof is the nodes beside the way, from the leaf up; their number follows from the seat's ranks and `W`. The part counts only then, and the window's public key is the sum of the `S` parts.
 
-So a part has an honest member behind it before anybody encrypts to it, and this alone makes it good. **A root may be posted at any time,** before the day or during it, and a late seat is useful at once; its first root for a domain and day counts. `f` absent seats stop nothing, since every subset has `2f + 1` members. After a reveal anybody recomputes the parts from the seeds, and a root with a wrong leaf is evidence against its seat. For `windowMs = 10,000` and `n = 7` a seat has 129,600 leaves a day, about a second to compute natively **[est.]**; the log holds `n` roots a day for each such domain, and an author fetches 70 KB of parts for a window.
+So a part has an honest member behind it before anybody encrypts to it, and this alone makes it good. **A root may be posted at any time,** before the day or during it, and a late seat is useful at once; its first root for a domain, day and `windowMs` counts. `f` absent seats stop nothing, since every subset has `2f + 1` members. After a reveal anybody recomputes the parts from the seeds, and a root with a wrong leaf is evidence against its seat. For `windowMs = 10,000` and `n = 7` a seat has 129,600 leaves a day, about a second to compute natively **[est.]**; the log holds `n` roots a day for each such domain, and an author fetches 70 KB of parts for a window.
 
-**Windows are revealed when somebody wants one.** `HeWant` names a window; any member may post it, and it counts once. A seat posts it itself when it sees a sealed entry in a window that nobody wanted yet (§7). Once the domain is closed through the window's end, each seat reveals the window's label as in §6.2. One `HeReveal` may open several labels, so seats that come back after hours catch up with one entry. What nobody wants is never opened, and costs nothing.
+**`windowMs` may change at any time.** The config says for which length new roots are taken. Seats then post roots for the new one, also for the day that has begun, and authors seal under it once they have them. What was sealed under the old one still opens: `HeWant` names its `windowMs`, and goes by the roots and not by the config.
+
+**Windows are revealed when somebody wants one.** `HeWant` names a window; any member may post it, and it counts once. The program takes it if `f + 1` seats posted roots for that domain, day and `windowMs`, without which nobody can have sealed to it. A seat posts it itself when it sees a sealed entry in a window that nobody wanted yet (§7). Once the domain is closed through the window's end, each seat reveals the window's label as in §6.2. One `HeReveal` may open several labels, so seats that come back after hours catch up with one entry. What nobody wants is never opened, and costs nothing.
 
 ### 6.4 Encapsulation
 
@@ -393,7 +399,7 @@ A named label whose condition has not held when its epoch ends is **re-sealed** 
 
 ### 7.1 Which domains seal whole entries
 
-`privacy.sealable: { he, windowMs }` in the domain's record: the `he` domain that has its windows, and their length as the config there says it. Entries of such a domain may be sealed; others fold as usual. If the two lengths differ, the labels differ, and no device seals until they agree.
+`privacy.sealable: { he, windowMs }` in the domain's record: the `he` domain that has its windows, and their length as the config there says it. Entries of such a domain may be sealed; others fold as usual. If the two lengths differ, the labels differ, and no device seals until they agree. Which length an entry was sealed under is that of the record in force at its author time.
 
 **Not for every domain.** Of a sealed entry nobody can say before it opens what it touches, what it costs or whether it pays for itself. A domain whose programs are held to what follows from an entry's bytes, as every batch program is (`bound`, docs/BATCH_PROGRAMS.md), cannot be sealable: the binding of one and `sealable` refuse each other. And in a sealable domain everything final waits for the keyholders (§7.3). So it is for domains in which nobody's money waits. Everybody else seals a field (§7.5).
 
@@ -403,7 +409,9 @@ A sealed entry is an ordinary entry whose payload is replaced by (§11.1 `Sealed
 
 - the window `(d, i)`, which must be the window of the entry's author time, or the entry is void;
 - `kem`: an `LkemCt` to that window's label;
-- `body`: the payload sealed with Chronolog's existing envelope encryption (`hkdf-aes-256-gcm/v2`, `packages/crypto/src/epoch.ts`) with `K` as its content key; the additional data are the entry's header and `kem`.
+- `body`: the payload sealed with Chronolog's existing envelope encryption (`hkdf-aes-256-gcm/v2`, `packages/crypto/src/epoch.ts`) with `K` as its content key. `body = nonce[24] ‖ ciphertext`, as that function gives the two (it puts the byte 0 before the payload: no padding), and the additional data are the canonical CBOR of `[header, kem]`, both as byte strings: the entry's header and `bytes(LkemCt)`.
+
+What is sealed to a label that is no window's, such as §13.2 stores, is a `SealedContent` (§11.1): the same without a window, and with bytes of the caller's choice in place of the header.
 
 Author time stays in clear: voters close times by it. In a private domain the payload is first sealed to the group as today, then sealed to the window.
 
@@ -450,7 +458,7 @@ pk      = PublicKey { set, kid, t, s: S, b: pack(b̂) }        pkid = H("pk", by
 
 `t` and `S` lie under `pkid`, so a contributor cannot prove a ciphertext with a smaller bound than the key's. `κ` and the scope lie under `kid`.
 
-It counts as for labels (§6.2): settled digests per subset with the parts as content, then `f + 1` confirmations of the sum. B13 also needs a relinearisation key (§8.5), and counts when that does. The key lives `life` from then on, and never beyond its epoch's tail. It ends with that, or when a job no longer fits in `jobs` or `dmax`. A request is refused (§12.3) if its epoch is not ready or its tail is over before `life` is, or if not even one fresh ciphertext, taken down to the decryption level, could be decrypted under it (§8.6).
+It counts as for labels (§6.2): settled digests per subset with the parts as content, then `f + 1` confirmations of the sum. B13 also needs a relinearisation key (§8.5), and counts when that does. The key lives `life` from then on, and never beyond its epoch's tail. A job that no longer fits in `jobs` or `dmax` is refused (`budget`), and the key goes on for smaller ones. A request is refused (§12.3) if its epoch is not ready or its tail is over before `life` is, or if not even one fresh ciphertext, taken down to the decryption level, could be decrypted under it (§8.6).
 
 ### 8.2 Encryption
 
@@ -704,7 +712,11 @@ A refusal is settled like everything else, and is a row too: a program that wait
 
 All records are Chronolog canonical CBOR maps with these text keys; `v` is 1. `bstrN` is a byte string of exactly `N` bytes. Polynomial fields are `pack_w` of their values, prime-major. Every reader refuses a record that is not canonical, has an unknown key, or holds a value out of range.
 
-**Ranges that hold everywhere.** `seat`, `dealer`, `to` are below 13 and below the epoch's `n`. `rank` is below `S`. A list of `[rank, …]`, `[to, …]` or plain ranks is not empty and strictly ascending, and its ranks are subsets that the posting seat is in (for `HeDeal`, that it may deal now; for `HePass`, any of the epoch's). `J` is not empty, strictly ascending and below `N`. `window` is below `W`. `content` is the text `cas:sha256-<hex>` of content that the entry declares.
+**An entry's payload is the canonical CBOR of `[name, record]`:** the record's name as it stands in the tables below, such as `"HeDeal"`, and the record itself as a map. The name is part of the payload alone: a record's own bytes, and every digest and id over them, have none.
+
+**Ranges that hold everywhere.** `seat`, `dealer`, `to` are below 13 and below the epoch's `n`. `rank` is below `S`. A list of `[rank, …]`, `[to, …]` or plain ranks is not empty and strictly ascending, and its ranks are subsets that the posting seat is in (for `HeDeal`, that it may deal now; for `HePass`, any of the epoch's). `J` is not empty, strictly ascending and below `N`. `window` is below `W`. `content` names content that the entry declares.
+
+**Content is named as Chronolog's store names it,** everywhere here (`content`, `cas`, `proof`, a `pmul`'s plaintext): the text `cas:sha256-` and the hex of the root that `computeBlobDagHash` of `packages/records` gives. That is no SHA-256 of the bytes alone. A node's hash is `SHA-256(u32be(16) ‖ "chronolog/cas/v1" ‖ 0x00 ‖ CBOR([bytes, links]))`, `links` being the 32-byte hashes of its children, ascending and each once. Up to 65,536 bytes are one node without links. More are cut into such pieces, and each 64 nodes get one above them, level by level until one is left; its bytes are the canonical CBOR of `{format: "chronolog-blob/v1", bytes: <all below it>, children: [[<hex>, <bytes>], …]}`. `declared(hash)` takes the 32 bytes of this root, as `BatchFact.content` has them. In a private domain the entry declares sealed copies, and the program is still told the content's own root, so the name is the same there. Whoever fetches content checks it against its name.
 
 Of an epoch:
 
@@ -736,8 +748,8 @@ What seats and members post in the `he` domain:
 | `HeSeen` | `v, seat, kind: "key" \| "label" \| "job", domain: text, topic: text, path: bstr, row: bstr` (the row's bytes) |
 | `HeSubsetMsg` | `v, kind: "lk-part" \| "bgv-part" \| "rkg1" \| "rkg2" \| "reseal", ref: bstr32, seat, items: [[rank: uint, digest: bstr32]], content: text` |
 | `HeConfirm` | `v, kind: "lk" \| "bgv" \| "rkg1" \| "rlk", ref: bstr32, seat, digest: bstr32, content: text` |
-| `HeDayRoot` | `v, epoch: u64, seat, domain: bstr32, day: u64, root: bstr32` |
-| `HeWant` | `v, domain: bstr32, day: u64, window: uint` |
+| `HeDayRoot` | `v, epoch: u64, seat, domain: bstr32, windowMs: uint, day: u64, root: bstr32` |
+| `HeWant` | `v, domain: bstr32, windowMs: uint, day: u64, window: uint` |
 | `HeReveal` | `v, seat, labels: [[lid: bstr32, [[rank: uint, seed: bstr32]]]]` (ascending `lid`, at least one, all of one epoch) |
 | `HeUnseal` | `v, kems: [LkemCt]` (1 to 8) |
 | `HeHeader` | `v, job: bstr32, seat, header: bstr32, content: text, inputs: uint, included: uint, bits: bstr, coefficients: uint` |
@@ -756,6 +768,7 @@ Cryptographic objects:
 | `RelinKey` | `v, kid: bstr32, r: bstr` (`rlk_j0, rlk_j1` for `j = 0..4`, over `QP`) |
 | `LkemCt` | `v, lid: bstr32, c1: bstr3328, c0: bstr832` |
 | `SealedPayload` | `v, day: u64, window: uint, kem: LkemCt, body: bstr` |
+| `SealedContent` | `v, kem: LkemCt, body: bstr` (§7.2) |
 | `WindowOpen` | `v, day: u64, window: uint, seeds: [bstr32]` (`S` of them, by rank; §7.3) |
 | `Predicate` | `v, kind: text`, and the fields of §9.3 as `uint` or `int` |
 | `SealInput` | `v, pk: bstr, m: bstr, seed: bstr32, pred: bstr, ctx: bstr32` (`pk`, `m`, `pred` are the canonical bytes of those records) |
@@ -782,6 +795,7 @@ confirmation:
       rlk       H("rlk", content)                 content = bytes(RelinKey)
 header digest = H("header", bytes(JobHeader))     content = bytes(JobHeader)
 inputsDigest  = H("inputs", ctid_0 ‖ ctid_1 ‖ …)          32 zero bytes where there is no Contribution
+post digest   = H("post", name ‖ 0x00 ‖ bytes(record with seat 0))    for what is settled as a whole
 opened label  = H("seeds", seed_{A_0,lid} ‖ … ‖ seed_{A_{S−1},lid})
 boxId         = H("lk-ct", bytes(LkemCt))
 ```
@@ -795,7 +809,7 @@ boxId         = H("lk-ct", bytes(LkemCt))
 
 Every `T(tag)` of this document, all under `chronolog/he/v1/`:
 
-`domain`, `roster`, `eid`, `kid`, `lid`, `lid-win`, `key`, `label`, `own`, `win-leaf`, `win-part`, `merkle`, `sk-s`, `sk-e`, `smudge`, `seed-commit`, `seen`, `seeds`, `box`, `box-stream`, `box-mac`, `lk-crs`, `lk-pk`, `lk-part`, `lk-coins`, `lk-ct`, `lk-key`, `reseal`, `reseal-msg`, `reseal-stream`, `bgv-crs`, `bgv-part`, `pk`, `ct`, `enc-u`, `enc-e0`, `enc-e1`, `rkg-crs`, `rkg-u`, `rkg-e0`, `rkg-e1`, `rkg-e2`, `rkg-e3`, `rkg1`, `rkg2`, `rkg-sum`, `rlk`, `pred`, `ctx`, `job`, `row`, `inputs`, `header`, `share`.
+`domain`, `roster`, `eid`, `kid`, `lid`, `lid-win`, `key`, `label`, `own`, `win-leaf`, `win-part`, `merkle`, `sk-s`, `sk-e`, `smudge`, `seed-commit`, `seen`, `seeds`, `box`, `box-stream`, `box-mac`, `lk-crs`, `lk-pk`, `lk-part`, `lk-coins`, `lk-ct`, `lk-key`, `reseal`, `reseal-msg`, `reseal-stream`, `bgv-crs`, `bgv-part`, `pk`, `ct`, `enc-u`, `enc-e0`, `enc-e1`, `rkg-crs`, `rkg-u`, `rkg-e0`, `rkg-e1`, `rkg-e2`, `rkg-e3`, `rkg1`, `rkg2`, `rkg-sum`, `rlk`, `pred`, `ctx`, `job`, `row`, `inputs`, `header`, `share`, `post`.
 
 A tag has one meaning under `H` and `XOF`, and may have another under `PRF` with a secret key (`kid`). A new use takes a new tag. A change of any rule after the first release takes `v2`.
 
@@ -818,7 +832,7 @@ Each such domain has its roster, its ceremony and its keys; the same seats may s
 
 No fold of one domain reads the state of another (docs/CROSS_DOMAIN.md §2). Both ways across go by `f + 1` keyholders, so nobody is trusted beyond §2.1.
 
-**In.** A program asks for a key, a label or a job by writing a row of its own state, and sends nothing. Each keyholder folds that domain as any member does. Once the row is final there, it posts `HeSeen` with the row's place and bytes, if the program that stands at that topic is the one that the request's scope names. The program of `he` takes it in when `f + 1` seats of the epoch posted the same. Which epoch that is, the row says itself: `eid` of a request, and the key's epoch for a job. Only a label that is handed over (§6.7) is seen by the seats of the epoch in force.
+**In.** A program asks for a key, a label or a job by writing a row of its own state, and sends nothing. Each keyholder folds that domain as any member does. Once the row is final there, it posts `HeSeen` with the row's place and bytes, if the program that stands at that topic is the one that the request's scope names. The program of `he` takes it in when `f + 1` seats of the epoch posted the same. Which epoch that is, the row says itself: `eid` of a request, and the key's epoch for a job. If the key's row is not there, nothing names an epoch, and the seats of the epoch in force answer, so that the job gets its refusal. Only a label that is handed over (§6.7) is seen by the seats of the epoch in force.
 
 **Out.** The log has a list of signers `roots:<he domain>`: the seats of the epoch in force, a weight of 1 each, `quorum: f + 1`, `liars: f`. An honest seat signs a root only once it has folded the domain itself. So a root with `f + 1` votes is what the program gives, and whoever could forge one could have posted the false result as well. An entry elsewhere shows rows under that root (`of: ['self', <he domain>]`, docs/SHOWN.md), and a program reads them there. This is the only way out, for results, for opened fields and for `WindowOpen`.
 
@@ -835,16 +849,26 @@ Each is under a table and a key, as in docs/STATE_TREE.md. The program writes a 
 | `epoch`, `u64be number` | `{eid, f, n, startDay, days, tailDays}` | ready (§5.4) |
 | `failed`, `u64be number` | `{why}`: `convicted` or `dealers` | the ceremony has failed |
 | `convicted`, `u64be number ‖ u8 seat` | `{dealer, deal, to}` | §5.4 |
-| `root`, `domainId ‖ u64be day ‖ u8 seat` | `{root}` | the seat's first `HeDayRoot` |
+| `root`, `domainId ‖ u64be day ‖ u32be windowMs ‖ u8 seat` | `{root}` | the seat's first `HeDayRoot` |
 | `key`, `kid` | `{pkid, cas, endsMs}`, and `rlk` (a content name) for B13 | the public key counts |
 | `label`, `lid` | `{kind: "named", eid, pkid, cas}` or `{kind: "window", eid, domain, day, window, windowMs, endsMs}`; then, once, `open`: the digest of §11.2 | the key counts, or the window is wanted; open |
 | `open`, `boxId` | `{lid, key: bstr32 \| null}`. Null: it opens to nothing, for everybody alike | `HeUnseal` |
 | `result`, `jobRef` | `{kid, header, inputs, included, bits, count}` | `f + 1` equal `HeResult` |
 | `values`, `jobRef ‖ u16be c` | `[int]`, values `1,024·c …` of `count`, all outputs one after the other | with it |
 | `refused`, `kid`, `lid` or `jobRef` | `{why}`: `scope`, `ended`, `bound`, `job`, `few` or `budget` | §8.1, §10.3 |
-| `dissent`, `ref ‖ u8 seat` | the digest of the post that differs from what settled | §5.5 |
+| `dissent`, `ref ‖ u8 seat` | 32 bytes: what the seat said first that differs from what settled. For what counts by subset, the digest or seed of that item; else the post digest (§11.2) | §5.5 |
 
-An epoch's rows but for `convicted` and `dissent` go when its tail has ended. What the program keeps besides (counts, commitments, boxes' hashes, seeds by rank) is its own matter.
+An epoch's rows but for `convicted` and `dissent` go from a day after its tail on, when its seeds are erased (§5.8). Each later entry takes away some of them, since all would be too much for one; until its turn comes a row may still stand, and it is as true as before. At most 16 epochs are in the state at once, with those that are being taken away; another begins only when one is gone. A number never begins twice. What the program keeps besides (counts, commitments, boxes' hashes, seeds by rank) is its own matter.
+
+**What a seat asks the program.** A batch program answers questions about its state by named interfaces (docs/BATCH_PROGRAMS.md). Question and answer are canonical CBOR:
+
+| Interface | Asked | Answered |
+|---|---|---|
+| `he/read/1` | `[table: text, key: bstr]` of the table above | the row's bytes; empty if there is none |
+| `he/ceremony/1` | the epoch's number | null if nobody posted anything of it; else `{phase: "dealing" \| "ready" \| "failed", convicted: [seat], checked: [seat], next: [uint], slots, complaints, lacks}` |
+| `he/settled/1` | `[name: bstr32, kind: text]`: a `kid`, `lid` or `jobRef`, and `part`, `rkg1`, `rkg2`, `reseal`, `reveal`, `share`, `confirm`, `header` or `result` | null if it was not taken in; else a list with what settled, null where nothing did: by rank, for `confirm` of the public key, the sum of round 1 and the relinearisation key, for `header` and `result` one |
+
+`next` has the number of each seat's next deal. `slots` has for each rank `[dealer, deal, C_A]`, or `[dealer]` whose turn it is, or `[]` if nobody is left. `complaints` are the open ones, `[dealer, deal, to, [seats that passed]]`, and `lacks` are `[seat, [rank]]`. So a seat keeps nothing but its seeds, and works out nothing again that the program has decided.
 
 ### 12.4 Entries and what the program does with them
 
@@ -856,11 +880,11 @@ An epoch's rows but for `convicted` and `dissent` go when its tail has ended. Wh
 | `HeOpen` | a complaint of that box is open and the box has the hash | opens the box, judges all of it by that deal's commitments, convicts one of the two, voids what still stands of it. That runs ML-KEM-768 encapsulation and BLAKE3, and is rare |
 | `HePass` | the epoch is not ready, and the complaint or the turn of at least one rank is open | at `f + 1`: the next dealer's turn, or the box's subsets are voided |
 | `HeLack`, `HeHand` | the epoch is ready and the seats are in the subsets; for `HeHand`, `to` lacks them | keeps the lack. A hand changes nothing: it is for its receiver |
-| `HeSeen` | the seat is of the epoch that the row names | at `f + 1`: a request's scope has to be the domain and topic it stood in (`scope`), its epoch ready with enough time left (`ended`), and the key possible (`bound`); a job's likewise against its key, where a key that is not here counts as `scope` |
+| `HeSeen` | the seat is of the epoch that the row names | at `f + 1`: a request's epoch has to be ready with enough time left (`ended`), and the key possible (`bound`); a job has to stand in the domain and topic of its key's scope, and the key's row has to be there (else `scope`), and the key not ended (`ended`). **A request that stood elsewhere than its scope says is refused as an entry and leaves no row:** its `kid` or `lid` is that of the real one, so whoever copied it into a topic of their own could block that |
 | `HeSubsetMsg` | its `ref` was taken in; for `rkg2`, the sum of round 1 is confirmed; for `reseal`, the tail has begun and `lid'` has its key | counts for each `(kind, ref, rank)` |
 | `HeConfirm` | every subset of that kind is settled (`rlk`: `rkg2`) | at `f + 1`: the sum, the label's or the key's row |
-| `HeDayRoot` | the domain has windows, the day is the epoch's, and it is the seat's first | the row |
-| `HeWant` | the domain has windows, the day is one of a ready epoch whose tail has not ended | the label's row, if there is none |
+| `HeDayRoot` | the config has the domain with this `windowMs`, the epoch is ready, the day is one of its days, and it is the seat's first | the row |
+| `HeWant` | the day is one of a ready epoch whose tail has not ended, and `f + 1` of its seats have a root for the domain, day and `windowMs` | the label's row, if there is none |
 | `HeReveal` | each label has its row | counts for each `(lid, rank)`; when all are settled, `open` in the label's row |
 | `HeUnseal` | the label of each `kem` is open | opens each by §6.5 and writes `open/<boxId>`. The one place where the program does ring arithmetic: one key from `S` seeds, and a few NTTs of size 1,024 for each box |
 | `HeHeader`, `HeRefuse` | the job was taken in and neither is settled | §10.3: takes the budget, or refuses |
@@ -1163,35 +1187,43 @@ export interface He {
   // sealing
   windowOf(epoch: HeEpoch, domain: Uint8Array, windowMs: number, timeMs: bigint): WindowAt               // { day, window, lid }
   windowKey(epoch: HeEpoch, at: WindowAt, parts: PartWithProofs[]): LabelKey                             // refuses a part without f + 1 roots
-  sealEntry(key: LabelKey, at: WindowAt, payload: Uint8Array, aad: Uint8Array): Uint8Array               // SealedPayload
+  sealEntry(key: LabelKey, at: WindowAt, payload: Uint8Array, aad: Uint8Array): Promise<Uint8Array>      // SealedPayload; `aad`: the entry's header
   encaps(key: LabelKey): { kem: Uint8Array; K: Uint8Array; boxId: Uint8Array }                           // for a sealed field (§7.5)
-  openWindow(lid: Uint8Array, seeds: Uint8Array[], sealed: Uint8Array[]): (Uint8Array | null)[]
-  sealToLabel(key: LabelKey, content: Uint8Array, aad: Uint8Array): Uint8Array
+  openWindow(at: WindowAt, seeds: Uint8Array[], sealed: Sealed[]): Promise<(Uint8Array | null)[]>        // Sealed: { payload, aad }; null: void
+  sealToLabel(key: LabelKey, content: Uint8Array, aad: Uint8Array): Promise<Uint8Array>                  // SealedContent
+  openLabel(lid: Uint8Array, seeds: Uint8Array[], sealed: Sealed[]): Promise<(Uint8Array | null)[]>
   // contributions
   contribution(opts: { publicKey: Uint8Array; coefficients: Int32Array; predicate: Predicate; ctx: Uint8Array }):
-    { ciphertext: Uint8Array; ctid: Uint8Array; runRequest: WasiRunRequest }                           // for the prover
+    { ciphertext: Uint8Array; ctid: Uint8Array; run: { stdin: Uint8Array; stdout: Uint8Array } }       // for the prover: `he-seal` gives stdout for stdin, which has the plaintext
   // a keyholder's duties
-  keyholder(seat: KeyholderSeat): Keyholder
+  keyholder(epoch: HeEpoch, seat: KeyholderSeat): Keyholder
 }
+type Commits = (Uint8Array | null)[]                                                                     // by rank, what stands now
+interface Post<T> { message: T; content: Uint8Array }                                                    // the entry declares the content
+/** One seat in one epoch. Where `ranks` may be given, those that are settled already are left out. */
 export interface Keyholder {
-  deal(epoch: HeEpoch, ranks: number[]): HeDeal                                                          // those whose turn it has
-  check(epoch: HeEpoch, deals: HeDeal[]): { check: HeCheck | null; complaints: HeComplain[]; seeds: SeedStore }
+  deal(ranks: number[], deal: number): HeDeal                                                            // asked again, the same
+  check(commits: Commits, deals: HeDeal[]): { check: HeCheck | null; complaints: HeComplain[] }
   open(complaint: HeComplain): HeOpen
-  pass(epoch: HeEpoch, dealer: number, on: { ranks: number[] } | { deal: number; to: number }): HePass      // after `turnMs` by this device's clock
-  lack(epoch: HeEpoch): HeLack | null
-  hand(epoch: HeEpoch, lack: HeLack): HeHand | null
-  seen(row: { kind: 'key' | 'label' | 'job'; domain: string; topic: string; path: Uint8Array; row: Uint8Array }): HeSeen
-  keyParts(request: KeyRequest): { message: HeSubsetMsg; content: Uint8Array }
-  labelParts(request: LabelRequest): { message: HeSubsetMsg; content: Uint8Array }
-  confirm(kind: 'lk' | 'bgv' | 'rkg1' | 'rlk', ref: Uint8Array, settled: Uint8Array[]): { message: HeConfirm; content: Uint8Array }
+  lack(commits: Commits): HeLack | null
+  hand(lack: HeLack, commits: Commits): HeHand | null
+  handed(hand: HeHand, commits: Commits): void
+  keyParts(request: KeyRequest, ranks?: number[]): Post<HeSubsetMsg>
+  labelParts(request: LabelRequest, ranks?: number[]): Post<HeSubsetMsg>
+  relinParts(request: KeyRequest, sum: Uint8Array | null, ranks?: number[]): Post<HeSubsetMsg>           // round 1, or 2 with the sum
+  confirm(kind: 'lk' | 'bgv' | 'rkg1' | 'rlk', of: KeyRequest | LabelRequest, settled: Uint8Array[], sum1?: Uint8Array): Post<HeConfirm>
   dayRoot(domain: Uint8Array, windowMs: number, day: bigint): { root: HeDayRoot; part: (rank: number, w: number) => Uint8Array; proof: (rank: number, w: number) => Uint8Array[] }
-  reveal(lids: Uint8Array[]): HeReveal
-  header(job: Job, inputs: EvalInput[]): HeHeader | HeRefuse
-  shares(header: JobHeader, outputs: Uint8Array[]): { share: HeShare; content: Uint8Array }              // for a job that is taken
-  result(header: JobHeader, settled: Uint8Array[][]): HeResult
-  erase(until: { epoch?: bigint; kid?: Uint8Array; lid?: Uint8Array }): void
+  reveal(labels: { lid: Uint8Array; ranks?: number[] }[]): HeReveal
+  reseal(lid: Uint8Array, next: { lid: Uint8Array; b: Uint8Array }, ranks?: number[]): Post<HeSubsetMsg>
+  evaluate(ref: Uint8Array, job: Job, key: EvalKey, inputs: EvalInput[], plaintext: (name: string) => Uint8Array): Evaluated | null    // null: refused
+  header(ref: Uint8Array, run: Evaluated | null): { message: HeHeader | HeRefuse; content: Uint8Array | null }
+  shares(request: KeyRequest, run: Evaluated, ranks?: number[]): Post<HeShare>                           // for a job that is taken
+  result(request: KeyRequest, header: Uint8Array, settled: Uint8Array[]): HeResult
+  erase(): void                                                                                          // the whole epoch (§5.8)
 }
 ```
+
+`HePass` and `HeSeen` need no secret. `Duties` makes them, and says from the program's state and the device's clock what a seat posts when.
 
 Seeds live in the device's key store, never in page storage, and are erased by §5.8.
 

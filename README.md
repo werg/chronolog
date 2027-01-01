@@ -130,6 +130,7 @@ Most applications need only `@chronolog/peer-session`. The other packages are it
 | [`@chronolog/state-tree`](packages/state-tree/README.md) | Binary Merkle state tree (`tree.wasm`), single-place proofs, seats, `shown` and authority trees (not on npm; exported via `@chronolog/peer-session/shown`) |
 | [`@chronolog/home-identity`](packages/home-identity/README.md) | Faceted Home identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll`, and Sign in with Home (exported via `@chronolog/peer-session/home-identity`) |
 | [`@chronolog/zk-seat`](packages/zk-seat/README.md) | Plonky3 BLAKE3 STARK seat prover and verifier over `zk-seat.wasm` (exported via `@chronolog/peer-session/zk-seat`) |
+| [`@chronolog/he`](packages/he/README.md) | Computing on encrypted data: sealed entries, threshold keys, a keyholder's duties ([how](docs/HOMOMORPHIC.md)) |
 | [`@chronolog/derivations`](packages/derivations/src/index.ts) | Derivation claims, challenges and clean-fork reconstruction |
 | [`@chronolog/crypto`](packages/crypto/README.md) | ML-DSA-65 signatures, ML-KEM-768, envelope encryption |
 | [`@chronolog/protocol`](packages/protocol/README.md) | ML-DSA-65 signing, canonical JSON, claims, effect identities |

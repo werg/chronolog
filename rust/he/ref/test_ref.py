@@ -361,7 +361,7 @@ class Attacks(unittest.TestCase):
             job = {"v": 1, "kid": k, "inputs": {"prefix": he.path_bytes(["bid"])}, "circuit": [["input", 0, 0], ["pmul", 0, 0, name]], "outputs": [[0, [0]]]}
             (c, js, signed), = he.evaluate(job, bytes(32), sh, [he.Input(ct.ctid(), pred, ct, True)], contents=contents)[1]
             return he.combine(c, js, [he.share(c, sigma, js)], signed)
-        name = lambda b: "cas:sha256-" + sha256(b).hexdigest()
+        name = lambda b: he.content_name(b)
         self.assertEqual(run(name(good), {name(good): good}), [21])
         for contents in ({}, {name(good): other}):
             self.assertRaises(he.Lacks, run, name(good), contents)

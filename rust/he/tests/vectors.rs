@@ -19,6 +19,7 @@ use chronolog_he::ceremony::*;
 use chronolog_he::circuit::{eval, Begins, Input, Inputs, Job, JobHeader, JobOutput, Op, Operand, OutputHeader, Source};
 use chronolog_he::codec::*;
 use chronolog_he::committee::Committee;
+use chronolog_he::content::content_name;
 use chronolog_he::hash::{h, prf, prf_xof, tag_key, xof, Xof};
 use chronolog_he::lkem::*;
 use chronolog_he::params::{params, Set};
@@ -40,9 +41,9 @@ use std::sync::OnceLock;
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // Reading the file
 
-const SECTIONS: [&str; 22] = [
+const SECTIONS: [&str; 23] = [
     "params", "hash", "samplers", "ntt", "pack", "committee", "turns", "ceremony", "box", "windows", "lkem", "bounds", "deltas", "b12_n4", "b12_n7", "b13_n4",
-    "single", "predicates", "seal", "reseal", "job", "records",
+    "single", "predicates", "seal", "reseal", "content", "job", "records",
 ];
 
 fn vectors() -> &'static Value {
@@ -51,7 +52,7 @@ fn vectors() -> &'static Value {
         let path = std::env::var("HE_VECTORS").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/ref/vectors.json").into());
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}. `python3 ref/vectors.py` makes it"));
         let all: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
-        assert_eq!(all["format"], "chronolog-he-vectors/6", "{path}: another format");
+        assert_eq!(all["format"], "chronolog-he-vectors/7", "{path}: another format");
         assert_eq!(all["toy"], false, "{path}: these are of toy rings and no vectors");
         all
     })
@@ -217,7 +218,7 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 || !s.is_ascii() {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
@@ -933,7 +934,7 @@ fn check_threshold(want: &At, key: &Key, ct: &Ciphertext) {
     let shares: Vec<Vec<u32>> = key.sigmas.iter().map(|s| share(&key.shape, ct, s, &j).unwrap()).collect();
     want.at("shares").each(shares.len()).iter().zip(&shares).for_each(|(x, s)| x.is_rows(s, j.len()));
     want.at("share_bytes").is_all_bytes(&shares.iter().map(|s| pack_residues(ct.set, s)).collect::<Vec<_>>());
-    let digests: Vec<_> = (0..).zip(&shares).map(|(r, s)| share_digest(ct.set, r, &[s.clone()])).collect();
+    let digests: Vec<_> = (0..).zip(&shares).map(|(r, s)| share_digest(ct.set, r, std::slice::from_ref(s))).collect();
     want.at("share_digests").is_all_bytes(&digests);
     want.at("values").is_list(&combine(ct, &j, &shares.iter().map(|s| &s[..]).collect::<Vec<_>>()).unwrap());
 }
@@ -1112,6 +1113,19 @@ fn seal_section() {
     check_ct(&s.at("ct"), &ct);
 }
 
+#[test]
+fn content_section() {
+    for c in section("content").items() {
+        let size: usize = c.at("len").num();
+        let bytes: Vec<u8> = match c.at("fill").text() {
+            "zero" => vec![0; size],
+            "i mod 251" => (0..size).map(|i| (i % 251) as u8).collect(),
+            other => c.fail(format_args!("nothing here fills with {other}")),
+        };
+        c.at("name").is(content_name(&bytes));
+    }
+}
+
 /// A job from its row to its result, with these operations and outputs. Gives the inputs back, for other jobs over them.
 fn check_job(s: &At, key: &Key, rlk: Option<&RelinKey>, circuit: Vec<Op>, outputs: Vec<JobOutput>) -> Vec<(Contribution, Vec<u8>)> {
     let (set, pkid) = (key.shape.set, key.pk.id());
@@ -1128,7 +1142,7 @@ fn check_job(s: &At, key: &Key, rlk: Option<&RelinKey>, circuit: Vec<Op>, output
                 ctx: context(&seed("scope-topic"), &seed("round"), &seed(&who)),
                 ctid: ct.id(),
                 pred: predicate(&c.at("pred")),
-                cas: format!("cas:sha256-{}", hex(&Sha256::digest(&content))),
+                cas: content_name(&content),
                 proof: format!("cas:sha256-{}", hex(&seed(&format!("proof/{who}")))),
             };
             c.at("row").is_record(&row);
@@ -1170,13 +1184,12 @@ fn check_job(s: &At, key: &Key, rlk: Option<&RelinKey>, circuit: Vec<Op>, output
     s.at("values").each(values.len()).iter().zip(&values).for_each(|(x, v)| x.is_list(v));
 
     // What seat 2 posts
-    let cas = |b: &[u8]| format!("cas:sha256-{}", hex(&Sha256::digest(b)));
-    s.at("he_header").is_record(&HeHeader::of(&header, 2, cas(&header.encode())));
+    s.at("he_header").is_record(&HeHeader::of(&header, 2, content_name(&header.encode())));
     let ranks = Committee::new(4, 1).unwrap().ranks_of(2);
     let content: Vec<u8> = ranks.iter().flat_map(|r| bytes[*r as usize].concat()).collect();
     s.at("he_share_content").is_bytes(&content);
     let items = ranks.iter().map(|r| (*r, digests[*r as usize])).collect();
-    s.at("he_share").is_record(&HeShare { job: reference, seat: 2, header: header.digest(), items, content: cas(&content) });
+    s.at("he_share").is_record(&HeShare { job: reference, seat: 2, header: header.digest(), items, content: content_name(&content) });
     s.at("he_result").is_record(&HeResult { job: reference, seat: 2, header: header.digest(), values });
     given
 }
@@ -1214,7 +1227,7 @@ fn job_section() {
     let (named, job) = (s.at("named"), Job::decode(&s.at("job").hex()).unwrap());
     let (name, content) = (named.at("name").text(), plain(Set::B12, T16, &[(1, 2)]).encode());
     named.at("content").is_bytes(&content);
-    named.at("name").is(format!("cas:sha256-{}", hex(&Sha256::digest(&content))));
+    named.at("name").is(content_name(&content));
     let mut by_name = job.clone();
     let Some(Op::Pmul { plain, .. }) = by_name.circuit.last_mut() else { s.fail("its last operation is no pmul") };
     *plain = Operand::Content(name.into());
@@ -1299,6 +1312,8 @@ fn records_section() {
             "LabelRequest" => refusal::<LabelRequest>(&b),
             "HeSubsetMsg" => refusal::<HeSubsetMsg>(&b),
             "HeConfirm" => refusal::<HeConfirm>(&b),
+            "HeDayRoot" => refusal::<HeDayRoot>(&b),
+            "HeWant" => refusal::<HeWant>(&b),
             "HeReveal" => refusal::<HeReveal>(&b),
             "HeUnseal" => refusal::<HeUnseal>(&b),
             "HeHeader" => refusal::<HeHeader>(&b),
@@ -1395,8 +1410,8 @@ fn good_records(s: &At) {
     s.at("HeSeen").is_record(&HeSeen { seat: 1, kind: "job".into(), domain: "team".into(), topic: "team/votes".into(), path: job_path, row: d("row").to_vec() });
     s.at("HeSubsetMsg").is_record(&HeSubsetMsg { kind: "lk-part".into(), reference: d("lid"), seat: 1, items: ranked(1, "digest"), content: content.clone() });
     s.at("HeConfirm").is_record(&HeConfirm { kind: "rkg1".into(), reference: d("kid"), seat: 3, digest: d("sum"), content: content.clone() });
-    s.at("HeDayRoot").is_record(&HeDayRoot { epoch: 7, seat: 3, domain: team, day: 20454, root: d("root") });
-    s.at("HeWant").is_record(&HeWant { domain: team, day: 20454, window: 8639 });
+    s.at("HeDayRoot").is_record(&HeDayRoot { epoch: 7, seat: 3, domain: team, window_ms: 10_000, day: 20454, root: d("root") });
+    s.at("HeWant").is_record(&HeWant { domain: team, window_ms: 10_000, day: 20454, window: 8639 });
     let mut lids = [d("lid"), d("lid/2")];
     lids.sort();
     s.at("HeReveal").is_record(&HeReveal { seat: 0, labels: lids.iter().map(|lid| (*lid, ranked(0, "seed"))).collect() });

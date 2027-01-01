@@ -151,6 +151,9 @@
       "chronolog-db": [
         "./packages/sqlite-cas/src/index.ts"
       ],
+      "@chronolog/he": [
+        "./packages/he/src/index.ts"
+      ],
       "@chronolog/records": [
         "./packages/records/src/index.ts"
       ],

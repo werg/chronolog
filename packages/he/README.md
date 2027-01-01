@@ -1,0 +1,34 @@
+# `@chronolog/he`
+
+Computing on encrypted data ([docs/HOMOMORPHIC.md](../../docs/HOMOMORPHIC.md)): entries that nobody reads before their window is closed, contributions that are added up without being seen, and the duties of those who hold the keys. The arithmetic is the crate `rust/he` as WebAssembly (`he.wasm`, no imports). Randomness comes from the device.
+
+```ts
+import { loadHe } from '@chronolog/he'
+
+const he = await loadHe()                                     // on Workers: loadHe(module), from '@chronolog/he/he.wasm'
+const { secretKey, publicKey } = he.keygen({ set: 'B12' })
+const query = he.encrypt(publicKey, Int32Array.of(3, -4))
+const { values } = he.decrypt(secretKey, he.mulPlain(query, Int32Array.of(2)))    // 6, -8, 0, …
+```
+
+| What | Where |
+| --- | --- |
+| A person's own key, sealing to a window or label, opening, contributions | `He` |
+| What a keyholder posts, one function for each record | `he.keyholder(epoch, seat)`: `Keyholder` |
+| When it posts it | `Duties`: `take` every entry that the program of the `he` domain took, then `await due(situation)` |
+| What that program answers about its state | `HeState`; `finalState(session, topic)` gives it at a session's final cut |
+| Every record of §11.1 and every row of §12.3, read and written strictly | `encode(HeCheck, …)`, `decode(HeCheck, bytes)`, `readEntry`, `writeEntry`, `ROWS` |
+| Names, commitments, digests | `keyId`, `labelId`, `jobRef`, `contributionContext`, … |
+
+## What a caller has to keep to
+
+- **Seeds lie in the device's own key store** (`SecretStore`), never in a page's. Write it down before you post anything that `due` gave.
+- **Everything that a `Situation` says of the `he` domain is at one closed cut.** Reveals and shares rest on it and cannot be taken back. On a log: `finalState`, then `take` what `finalCommands` has, then `due`. If more gets final meanwhile, `due` throws `StateMovedError`: begin again.
+- `sealed` names a window with the `windowMs` that was in force at the entry's author time, and not with the one of now.
+- `asks` has only rows that are final, from domains whose readers are those of the `he` domain.
+- An answer to one's own key that a server could have made up is checked before it is decrypted (§8.9).
+- `contribution` gives `run.stdin`, which has the plaintext. Only the prover on the same device gets it.
+
+## Building
+
+`node tools/build-he-wasm.ts` writes `wasm/he.wasm`, its manifest and `src/he-wasm.ts`; `--check` says whether they are those of the sources.

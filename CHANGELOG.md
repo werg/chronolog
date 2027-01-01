@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **New package `@chronolog/he`:** [computing on encrypted data](docs/HOMOMORPHIC.md). `loadHe()` gives a person's own key, sealing to windows and labels, and contributions; `Keyholder` and `Duties` say what a keyholder posts and when.
 - Private content that names a `topic` (`app.content.put(x, { topic })`) is sealed for the readers of that topic's own domain. In a log with several private domains it went to the readers of the first one. `group` no longer needs `deduplicate: true`.
 - A device's courier tries each outbox row on its own state first. A row that its receiver refuses rests (a minute, doubling to an hour) and is not written, and no longer holds up the rows beside it.
 - An outbox row whose end is past is no longer delivered. A device that may write its topic takes it out (`ackOutbox`), also one for a log that isn't linked. `app.status.outbox` counts it under `ackDue`, not `pending`.

@@ -123,6 +123,11 @@ export const WASM_ARTIFACTS: readonly WasmArtifact[] = [
 /** What the two proof checkers in `@chronolog/ui` are built of. */
 export const LEAN_CHECKER_MANIFESTS = ['program', 'second'].map(name => `specs/lean/${name}/Cargo.toml`)
 
+/** What `he.wasm` in `@chronolog/he` is built of. */
+export const HE_CARGO_MANIFEST = 'rust/he/Cargo.toml'
+/** The program of the `he` domain, which no package carries yet. */
+export const HE_PROGRAM_CARGO_MANIFEST = 'rust/he/program/Cargo.toml'
+
 /** Deduplicated Cargo manifests + targets backing bundled WASM artifacts. */
 export const WASM_CARGO_MANIFESTS: readonly WasmCargoManifest[] = (() => {
   const seen = new Map<string, WasmCargoManifest>()
@@ -175,7 +180,7 @@ const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === res
 if (isMain) {
   const root = resolve(import.meta.dirname, '../..')
   if (process.argv.includes('--fetch')) {
-    const manifests = [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS])]
+    const manifests = [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST])]
     for (const manifest of manifests) {
       process.stdout.write(`Fetching locked Cargo crates for ${manifest}...\n`)
       execFileSync(process.execPath, ['tools/protocol-cargo.ts', 'fetch', '--locked', '--manifest-path', manifest], {
@@ -184,7 +189,7 @@ if (isMain) {
       })
     }
   } else if (process.argv.includes('--list-manifests')) {
-    for (const manifest of [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS])]) {
+    for (const manifest of [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST])]) {
       process.stdout.write(`${manifest}\n`)
     }
   } else {

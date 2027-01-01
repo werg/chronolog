@@ -30,7 +30,7 @@ Taken as meant: integers in samplers are little-endian; samplers that share a st
 
 ## The layout of `vectors.json`
 
-`{format: "chronolog-he-vectors/6", toy: false, <section>: …}`, keys sorted, always the same bytes. A reader must refuse `toy: true`.
+`{format: "chronolog-he-vectors/7", toy: false, <section>: …}`, keys sorted, always the same bytes. A reader must refuse `toy: true`.
 
 - **Bytes** are a hex string, or `{len, sha256, head}` above 4,096 bytes (`head`: the first 32 bytes in hex). With `--full` all are hex strings.
 - **Integers** that can pass 2^53 (`nu…`, `noise`, smudging, deltas, `t` in `bounds` and `single`) are decimal strings. All others are numbers, also the fields of a predicate, which go up to 2^64 − 1: whoever reads JSON numbers as floats takes the predicate from its `bytes`.
@@ -47,6 +47,7 @@ Taken as meant: integers in samplers are little-endian; samplers that share a st
 | `ntt` | for each prime: `a`, `ntt_a`, `b`, `a_times_b` in the coefficient domain, and the NTT of `X` |
 | `pack` | values, bytes, and bytes to refuse since the first value is `q` |
 | `committee` | for each `n`: subsets by rank, `dealers`, `redealers` (the next after the first is voided), `dealers_without_seat_0` (it posted no Deal), `ranks_of` each seat |
+| `content` | the `name` (root in Chronolog's store, no plain SHA-256) of `len` bytes, each 0 or its index mod 251, at the edges of 65,536 bytes and 64 pieces. Every `cas` and `content` of the other sections is made so |
 | `turns` | deals and passes over 7 seats, one after the other: `turns` at the start, then `steps` of `kind` `deal` or `pass`, by `seat`, a pass against `dealer`, with the `ranks` it names, those that it `counts` for (empty: the program refuses the entry) and `turns` after it (by rank; null: dealt) |
 | `ceremony` | an epoch of 4 seats with real ML-KEM keys: digests, `domains` (`[name, domainId, eid]`: two `he` domains with one roster), commitments, `seen` by seat, a `key_request` and a `label_request` with `kid` and `lid`, derived seeds of subset 0 |
 | `box` | `cases` with 1, 3 and 40 seeds: `coins`, `ss`, `box`, `box_hash`, and a box to refuse; `refused_ek`: a key that `box_seal` refuses |
