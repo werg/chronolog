@@ -8,6 +8,7 @@
     "./app": "./src/app.ts",
     "./device": "./src/device.ts",
     "./guard": "./src/guard.ts",
+    "./proofs": "./src/proofs.ts",
     "./guard-wasm": "./src/guard-wasm.ts",
     "./workers": "./src/workers.ts",
     "./check": "./src/check.ts",

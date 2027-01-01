@@ -184,7 +184,7 @@ describe('the Guard', () => {
   })
 
   it('waits no longer for an app that does not answer, and sends nothing of it', async () => {
-    const { port1, port2 } = new MessageChannel(), now = known(task('a', 'Old draft')), guard = new GuardWorkerController(lean, port1 as unknown as PortLike, undefined, 50)
+    const { port1, port2 } = new MessageChannel(), now = known(task('a', 'Old draft')), guard = new GuardWorkerController({ lean, twin: null }, port1 as unknown as PortLike, undefined, 50)
     closing.push(() => { port1.close(); port2.close() })
     await expect(guard.told(now)).rejects.toThrow('does not answer')
     await expect(guard.answered(['remove', 'a', 'Old draft'], null)).rejects.toThrow('does not answer')
@@ -257,8 +257,8 @@ describe('an app in a Worker of its own, as a browser runs it', () => {
 
   it('draws what it draws anywhere', async () => {
     vi.stubGlobal('Worker', TextWorker)
-    const host = new AppHost({ lean, code: made.device }), of = known(task('a', 'Water the plants'))
-    const apart = host.open(why => { guard.stopped(why) }), guard = new GuardWorkerController(lean, apart.port)
+    const host = new AppHost({ lean, code: made.device, twin: null }), of = known(task('a', 'Water the plants'))
+    const apart = host.open(why => { guard.stopped(why) }), guard = new GuardWorkerController({ lean, twin: null }, apart.port)
     closing.push(() => { apart.close() })
     const there = await guard.told(of), here = await open(lean, of)
     expect([...there.places]).toEqual([...here.places])

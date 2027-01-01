@@ -69,14 +69,14 @@ export async function buildTry(asked: TryAsked): Promise<Readonly<Record<string,
   if (made.reducer === null && !over) throw new Error(`${asked.module} is over no topic of its own, so it has to be said what it is over`)
   const more = Object.keys(over?.files ?? {}), checked = given ? ['checker', 'second', ...Object.keys(given)] : []
   const code = [
-    "import * as lean from 'made:device'", "import code from 'made:code'", `import quickJs from ${JSON.stringify(quickJs)}`, `import { overTopic, tryApp } from ${JSON.stringify(part('try'))}`,
+    "import * as lean from 'made:device'", "import * as twin from 'made:twin'", "import code from 'made:code'", `import quickJs from ${JSON.stringify(quickJs)}`, `import { overTopic, tryApp } from ${JSON.stringify(part('try'))}`,
     ...over ? [`import { over } from ${JSON.stringify(over.module)}`, ...more.map((file, i) => `import f${i} from ${JSON.stringify(`made:${file}`)}`)] : ["import reducer from 'made:reducer'"],
     ...checked.map(file => `import ${file} from 'made:${file}'`),
     // A Worker that fails while it starts tells its tab nothing by itself
-    `await tryApp({ lean, code }, ${over ? `over({ ${more.map((file, i) => `${JSON.stringify(file)}: f${i}`).join(', ')} }, ${name})` : "overTopic('app', reducer)"}, { module: ${name}${given ? `, release: { ${checked.join(', ')} }` : ''} }, quickJs).catch(error => { self.postMessage(String(error?.stack ?? error)); throw error })`,
+    `await tryApp({ lean, code, twin }, ${over ? `over({ ${more.map((file, i) => `${JSON.stringify(file)}: f${i}`).join(', ')} }, ${name})` : "overTopic('app', reducer)"}, { module: ${name}${given ? `, release: { ${checked.join(', ')} }` : ''} }, quickJs).catch(error => { self.postMessage(String(error?.stack ?? error)); throw error })`,
   ].join('\n')
   const [worker, page] = await Promise.all([
-    bundle(code, { ...(given ? { ...given, ...await checkers() } : {}), ...over?.files, device: made.device, code: `export default ${JSON.stringify(made.device)}`, reducer: `export default ${JSON.stringify(made.reducer)}` }),
+    bundle(code, { ...(given ? { ...given, ...await checkers() } : {}), ...over?.files, device: made.device, twin: makeApp(asked.program, asked.module, { quick: false }).device, code: `export default ${JSON.stringify(made.device)}`, reducer: `export default ${JSON.stringify(made.reducer)}` }),
     inTab({ page: part('try-page') }, '.mjs'),
   ])
   const title = asked.title.replace(/[&<>]/gu, c => `&#${c.charCodeAt(0)};`)

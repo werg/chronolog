@@ -29,7 +29,7 @@ const RELEASES = 'releases'
 export interface Ask { readonly person: 0 | 1; readonly port: MessagePort }
 
 /** `release`: what a log asks of releases and one of them, to go the whole way that a page's app goes. Without it nobody checks the app. */
-export async function tryApp({ lean, code }: { readonly lean: AppModule; readonly code: string }, over: TryWorld, { module, release: given }: { readonly module: string; readonly release?: Given }, quickJs: Uint8Array): Promise<void> {
+export async function tryApp({ lean, code, twin }: { readonly lean: AppModule; readonly code: string; readonly twin: AppModule }, over: TryWorld, { module, release: given }: { readonly module: string; readonly release?: Given }, quickJs: Uint8Array): Promise<void> {
   const asked: Ask[] = []
   let answer = (ask: Ask): void => { asked.push(ask) }
   self.onmessage = (event: MessageEvent<Ask>) => answer(event.data)
@@ -48,7 +48,7 @@ export async function tryApp({ lean, code }: { readonly lean: AppModule; readonl
   if (given?.other) { await offer(apps[1]!, RELEASES, '2'.repeat(32), given.other, 'Another board'); await apps[1]!.sync(); await apps[0]!.sync() }
   // Both people are in one browser here, so what each picked is kept apart
   const keeps = (): Kept => { const all = new Map<string, string>(); return { get: async key => all.get(key) ?? null, set: async (key, value) => { if (value === null) all.delete(key); else all.set(key, value) } } }
-  const served = await Promise.all(apps.map((app, i) => provedApp(given ? chosen(RELEASES, module, { kept: keeps() }) : bundled(lean, code), world)({ app, identity: people[i]! })))
+  const served = await Promise.all(apps.map((app, i) => provedApp(given ? chosen(RELEASES, module, { kept: keeps() }) : bundled(lean, code, twin), world)({ app, identity: people[i]! })))
   answer = ({ person, port }) => { serveApp(apps[person]!, port, served[person]!) }
   asked.splice(0).forEach(answer)
 }

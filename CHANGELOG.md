@@ -9,6 +9,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - **An ask can begin a topic unless it has begun** (`begins: { …, unlessBegun: true }`, [programs below a program](docs/BATCH_PROGRAMS.md)). Two entries that begin the same topic in the same way both count then, in any order. Without the word the second is refused as before (`program:begun`).
+- **Every command of a proved app is worked out twice** (`@chronolog/ui`): once with the shortcuts for texts, lists and bytes, once without. Nothing goes out where the two differ. It is always so, where an app is loaded from a release:
+  `strictGuard` is gone, and `CommandGuard(lean, twin)` takes the second module, not a function.
+- **A page says what is proved of it and what is left to trust** (`@chronolog/ui/proofs`, `app.proofs`, a fold below each app). What is left is worked out from what runs, and a theorem is named only if this very release was shown
+  to keep the law that the page asks for now. `World.proofs` adds the programs that the app's commands go to. It takes the place of `ReleaseAttestation`, which said the same of every app.
+- **Breaking:** `verifyAlternativeUi` takes `{ module, release, specs, checkers }` alone and gives `{ program, code }`. An app that somebody picked for themselves is kept as it was checked (`chosen`), so it isn't checked again each time it is opened.
+  `cache`, `quick` and `fallbackRenderer` are gone. To draw an app without a library there is a button in the same fold.
+- Fixed in `@chronolog/ui`: whoever pressed “Use it” for a newer version of an app got an empty page.
+- Fixed in `@chronolog/ui`: the first press on a button in a dialog did nothing if something there had changed or scrolled since it was drawn.
 - **Breaking: one vocabulary for rights, asked at a place** ([who may do what, in programs and apps](docs/RIGHTS_IN_PROGRAMS.md)). Programs, SQL, sessions and declarations ask for the words of the log
   (`read write introduce admit courier bind govern seal anchor decide moderate`, `do:<command>`, and what the log declares as `<ns>.<name>`), at a topic, a branch, a key group or the whole page. A command says beforehand what it `needs`, and
   a refusal says what was missing (`lacks`). Names of roles are only for giving roles (`grant({ role: 'writer' })`, `admitMember`): these stay. No old name is understood any more: each is an error.

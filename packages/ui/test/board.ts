@@ -34,6 +34,17 @@ try {
   }
   // Both kernels look at the release here first
   await step('open', async () => { await page.goto('http://localhost:8123/'); for (const who of [a, b]) await who.getByText('New card').waitFor({ timeout: 60_000 }) })
+  await step('what is proved here and what is left to trust', async () => {
+    const fold = a.locator('.ui-proofs'), says = (text: RegExp) => fold.getByRole('listitem').filter({ hasText: text }).waitFor()
+    await fold.getByText('What is proved here').click()
+    await says(/^The app Board: .*proved of the very terms that run, Board\./u); await says(/^The guard: .*proved of the very bytes that run, Passes/u); await says(/^The library/u)
+    assert.equal(await fold.getByText('has seen no proof').count(), 0)
+    // Drawn plainly there is no library to trust, and the app is the same
+    await fold.getByRole('button', { name: 'Draw it plainly' }).click(); await a.getByText('New card').waitFor()
+    await fold.getByRole('button', { name: 'usual components' }).waitFor(); assert.equal(await fold.getByText('The library').count(), 0)
+    await fold.getByRole('button', { name: 'usual components' }).click(); await says(/^The library/u)
+    await fold.getByText('What is proved here').click()
+  })
   for (const title of ['Write the plan', 'Read the proofs', 'Try it on a phone']) await step(`Ada adds “${title}”`, async () => {
     await a.getByRole('button', { name: 'New card' }).click()
     await dialog.waitFor(); await page.waitForTimeout(260)

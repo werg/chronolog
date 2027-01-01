@@ -6,6 +6,7 @@ import type { AppModule, Node, Read } from './app.js'
 import { AppHost, type Apart, type Loaded } from './apart.js'
 import { isBound } from './bind.js'
 import { sameData, type Known, type PendingSheet, type Refusal, type Sign } from './guard.js'
+import { appParts, type Part } from './proofs.js'
 import type { Data } from './translate.js'
 import { GuardWorkerController, type Did, type GuardFrame, type GuardStepResult } from './workers.js'
 
@@ -80,7 +81,14 @@ export interface World {
   /** If something of it lies outside this page's log: `changed` is called when that is another. Gives how to end that. */
   readonly watch?: ((changed: () => void) => () => void) | undefined
   send(id: string, command: Data, sign: Sign, ask: Ask): Promise<string | null>
+  /** What is proved of the programs that its commands go to, such as a ledger's. Nothing: it says nothing of them. */
+  proofs?(): Promise<readonly Part[]>
   close(): void
+}
+/** Of several worlds, each part once. */
+const partsOf = async (worlds: readonly World[]): Promise<readonly Part[]> => {
+  const all = (await Promise.all(worlds.map(async w => await w.proofs?.() ?? []))).flat()
+  return all.filter((p, i) => all.findIndex(x => same(x, p)) === i)
 }
 export type MakeWorld<C extends WorkerContext = WorkerContext> = (context: C, later: Heard) => Promise<World> | World
 
@@ -121,6 +129,7 @@ export function together<C extends WorkerContext>(ledger: MakeWorld<C>, topic: M
         const [to, it] = command as readonly [keyof typeof worlds, Data]
         return await worlds[to].send(id, it, sign, ask)
       },
+      proofs: async () => partsOf(all),
       close() { for (const w of all) w.close() },
     }
   }
@@ -165,6 +174,7 @@ export function several<C extends WorkerContext>(those: (context: C) => Promise<
         const { name, it } = command as { readonly name: string; readonly it: Data }, to = open.get(name)
         return to ? await to.world.send(id, it, sign, ask) : `${name} isn\u2019t there any more`
       },
+      proofs: async () => partsOf([...open.values()].map(it => it.world)),
       close() { for (const name of [...open.keys()]) drop(name); watching.clear() },
     }
   }
@@ -184,8 +194,8 @@ export interface Source {
   ask?(app: LogApplicationSession, law: Uint8Array | string): Promise<void>
 }
 export interface Others { readonly others: Readonly<Record<string, { readonly title: string; readonly by: string; readonly at: number }>>; readonly chosen: string | null; /** This person's own, by name. Absent where there can be none. */ readonly laws?: readonly string[] }
-/** `code`: the text of the same module, which a browser runs apart. */
-export const bundled = (lean: AppModule, code: string | null = null): Source => { const it: Loaded = { lean, code }; return { get: async () => it } }
+/** `code`: the text of the same module, which a browser runs apart. `twin`: the same without shortcuts. */
+export const bundled = (lean: AppModule, code: string | null = null, twin: AppModule | null = null): Source => { const it: Loaded = { lean, code, twin }; return { get: async () => it } }
 
 /** All that a page's Worker needs: `export default provedApp(released(…), ofTopic(…))`. */
 export function provedApp<C extends WorkerContext>(source: Source, makeWorld: MakeWorld<C>) {
@@ -238,7 +248,7 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
         // Nobody may wait for an answer just now. The tab hears it all the same
         const it = tabs.get(id)
         if (it?.controller === controller) { it.trouble = stopped(new Error(why)); emitFrame(id, it, controller.frame) }
-      }), controller = new GuardWorkerController(host.loaded.lean, apart.port, () => { host.stop('It does not answer any more.') })
+      }), controller = new GuardWorkerController(host.loaded, apart.port, () => { host.stop('It does not answer any more.') })
       dropTab(id)
       tabs.set(id, { host, apart, controller, answered: 0, places: new Map(), top: [], trouble: null })
       for (const old of [...tabs.keys()].slice(0, -TABS)) dropTab(old)
@@ -341,6 +351,11 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       passkey: async (id: string): Promise<PasskeyHere | null> => { if (!waiting.has(id)) open(id); return world.passkey ? { creator: world.passkey.creator, has: world.passkey.has } : null },
       usePasskey: async (id: string, publicKey: Uint8Array): Promise<void> => { if (!waiting.has(id)) open(id); await world.passkey?.use(publicKey); await refresh() },
       close: async (id: string): Promise<void> => { dropTab(id); waiting.delete(id) },
+      /** What is proved of what runs here, and by what it is known (`proofs.ts`). */
+      proofs: async (id: string): Promise<readonly Part[]> => {
+        const { lean, twin, proofs } = open(id).host.loaded
+        return [...await proofs?.() ?? appParts({ module: lean.app.replace(/\.app$/u, ''), release: null, theorems: [], here: false }, twin !== null), ...await partsOf([world])]
+      },
       others: async (): Promise<Others> => { return await source.others?.(app) ?? { others: {}, chosen: null } },
       /** For this device alone. It rejects if the app has no proof of what the log asks, and then all stays as it is. The tab has it once it opens the app again. */
       choose: async (release: string | null): Promise<void> => {
@@ -358,8 +373,8 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       },
     }
     return {
-      methods: { 'app.open': methods.open, 'app.did': methods.did, 'app.confirm': methods.confirm, 'app.cancel': methods.cancel, 'app.propose': methods.propose, 'app.answer': methods.answer, 'app.passkey': methods.passkey, 'app.usePasskey': methods.usePasskey, 'app.picture': picture, 'app.close': methods.close, 'app.others': methods.others, 'app.choose': methods.choose, 'app.ask': methods.ask },
-      access: { 'app.open': 'read', 'app.did': 'write', 'app.confirm': 'write', 'app.cancel': 'write', 'app.propose': 'write', 'app.answer': 'write', 'app.passkey': 'read', 'app.usePasskey': 'write', 'app.picture': 'read', 'app.close': 'read', 'app.others': 'read', 'app.choose': 'read', 'app.ask': 'read' } as const,
+      methods: { 'app.open': methods.open, 'app.did': methods.did, 'app.confirm': methods.confirm, 'app.cancel': methods.cancel, 'app.propose': methods.propose, 'app.answer': methods.answer, 'app.passkey': methods.passkey, 'app.usePasskey': methods.usePasskey, 'app.picture': picture, 'app.close': methods.close, 'app.proofs': methods.proofs, 'app.others': methods.others, 'app.choose': methods.choose, 'app.ask': methods.ask },
+      access: { 'app.open': 'read', 'app.did': 'write', 'app.confirm': 'write', 'app.cancel': 'write', 'app.propose': 'write', 'app.answer': 'write', 'app.passkey': 'read', 'app.usePasskey': 'write', 'app.picture': 'read', 'app.close': 'read', 'app.proofs': 'read', 'app.others': 'read', 'app.choose': 'read', 'app.ask': 'read' } as const,
       subscribe(tell: (shown: unknown) => void) { hear.add(tell); return () => { hear.delete(tell) } },
       close() { over = true; stop(); elsewhere?.(); world.close(); for (const id of [...tabs.keys()]) dropTab(id) },
     }

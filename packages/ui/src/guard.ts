@@ -40,36 +40,34 @@ const no = (why: Refusal): Decision => ({ go: 'no', why })
 export class CommandGuard {
   readonly #means: Value
   readonly #bytes: Value
-  readonly #pureMeans: Value
-  readonly #pureBytes: Value
+  readonly #twinMeans: Value
+  readonly #twinBytes: Value
   /** What each tab's last press sent, and where. */
   readonly #last = new Map<string, { readonly press: number; readonly at: string; readonly kind: PlaceKind }>()
   readonly #sheets = new Map<string, Waiting>()
   readonly #states = new WeakMap<Known, Value>()
-  readonly #pureStates = new WeakMap<Known, Value>()
+  readonly #twinStates = new WeakMap<Known, Value>()
   #sheet = 0
 
   /**
-   * `pureLean`: optional zero-shortcut (`makeApp(..., { quick: false })`) mirror of the same app.
-   * When supplied, every `means` and `sign` verdict is cross-checked against pure Lean kernel
-   * reduction and fails closed (`null`) on any mismatch, removing all `QUICK` JS shims from the
-   * signing-path TCB.
+   * `twin`: the same app without the shortcuts of `QUICK` (`makeApp(…, { quick: false })`). With it, each sentence and each signed byte is worked out a second time, and nothing goes out
+   * where the two differ. So a shortcut that is wrong can stop a command, but can't say or sign another.
    */
   constructor(
     private readonly lean: AppModule,
+    private readonly twin: AppModule | null = null,
     private readonly wasm: ProvedGuardWasm = defaultProvedGuardWasm(),
-    private readonly pureLean: AppModule | null = null,
   ) {
     const { call, read, roots, rulesName, kind } = lean, rules = roots[rulesName], both = kind === 'Ui.Together'
     this.#means = read('Ui.World', both ? call(roots['Ui.Together.toWorld'], rules) : read(kind, rules)[1])[3]
     this.#bytes = kind === 'Ui.Rules' ? null : read('Ui.Signed', both ? read(kind, rules)[1] : rules)[2]!
-    if (pureLean) {
-      const pr = pureLean.roots[pureLean.rulesName], pb = pureLean.kind === 'Ui.Together'
-      this.#pureMeans = pureLean.read('Ui.World', pb ? pureLean.call(pureLean.roots['Ui.Together.toWorld'], pr) : pureLean.read(pureLean.kind, pr)[1])[3]
-      this.#pureBytes = pureLean.kind === 'Ui.Rules' ? null : pureLean.read('Ui.Signed', pb ? pureLean.read(pureLean.kind, pr)[1] : pr)[2]!
+    if (twin) {
+      const pr = twin.roots[twin.rulesName], pb = twin.kind === 'Ui.Together'
+      this.#twinMeans = twin.read('Ui.World', pb ? twin.call(twin.roots['Ui.Together.toWorld'], pr) : twin.read(twin.kind, pr)[1])[3]
+      this.#twinBytes = twin.kind === 'Ui.Rules' ? null : twin.read('Ui.Signed', pb ? twin.read(twin.kind, pr)[1] : pr)[2]!
     } else {
-      this.#pureMeans = null
-      this.#pureBytes = null
+      this.#twinMeans = null
+      this.#twinBytes = null
     }
   }
 
@@ -79,9 +77,9 @@ export class CommandGuard {
     return state
   }
 
-  #pureState(known: Known): Value {
-    let state = this.#pureStates.get(known)
-    if (state === undefined) this.#pureStates.set(known, state = this.pureLean!.into('state', known.state))
+  #twinState(known: Known): Value {
+    let state = this.#twinStates.get(known)
+    if (state === undefined) this.#twinStates.set(known, state = this.twin!.into('state', known.state))
     return state
   }
 
@@ -96,11 +94,11 @@ export class CommandGuard {
       if ((error as { code?: unknown }).code === 'NOT_OF_ITS_FORM') return null
       throw error
     }
-    if (this.pureLean && this.#pureMeans !== null) {
-      const p = this.pureLean
+    if (this.twin && this.#twinMeans !== null) {
+      const p = this.twin
       let check: Sentence | null
       try {
-        const [is, said] = p.read('Option', p.call(this.#pureMeans, this.#pureState(known), known.me, p.into('command', command)))
+        const [is, said] = p.read('Option', p.call(this.#twinMeans, this.#twinState(known), known.me, p.into('command', command)))
         check = is === 'some' && p.out('yes', p.call(p.roots[SAFE], said)) === true ? p.out('sentence', said) as unknown as Sentence : null
       } catch (error) {
         if ((error as { code?: unknown }).code === 'NOT_OF_ITS_FORM') check = null
@@ -133,15 +131,15 @@ export class CommandGuard {
       }
       const [is, made] = read('Option', call(this.#bytes, state, what, once))
       const primary = is === 'some' ? bytesOf(made) : null
-      if (this.pureLean && this.#pureBytes !== null) {
-        const p = this.pureLean
-        let pState = this.#pureState(known), pWhat = p.into('command', command)
+      if (this.twin && this.#twinBytes !== null) {
+        const p = this.twin
+        let pState = this.#twinState(known), pWhat = p.into('command', command)
         if (p.kind === 'Ui.Together') {
           const [to, it] = p.read('Ui.One', pWhat)
           if (to !== 'ledger') return null
           pWhat = it!; pState = p.read('Ui.Each', pState)[1]!
         }
-        const [pis, pmade] = p.read('Option', p.call(this.#pureBytes, pState, pWhat, once))
+        const [pis, pmade] = p.read('Option', p.call(this.#twinBytes, pState, pWhat, once))
         const check = pis === 'some' ? p.bytesOf(pmade) : null
         if (primary === null || check === null || primary.length !== check.length) return null
         for (let i = 0; i < primary.length; i++) if (primary[i] !== check[i]) return null

@@ -3,35 +3,11 @@
  * same Guard and the same words of the owner's on what sends, without the right to hand in releases there. Who or what wrote the app doesn't matter.
  */
 import type { LogApplicationSession } from '@chronolog/peer-session/log-service'
+import { parseCasRef } from '@chronolog/peer-session/kernel'
 import { makeApp, type AppModule } from './app.js'
 import { check } from './check.js'
 import type { Loaded, Source } from './device.js'
-import { GUARD_WASM_SHA256 } from './guard-wasm.js'
-import { askedOf, loadApp, offered, queryReleased, released, type Checkers } from './release.js'
-
-async function sha256Hex(...parts: readonly Uint8Array[]): Promise<string> {
-  const total = parts.reduce((n, p) => n + p.byteLength, 0)
-  const buf = new Uint8Array(total)
-  let off = 0
-  for (const p of parts) { buf.set(p, off); off += p.byteLength }
-  const digest = await crypto.subtle.digest('SHA-256', buf)
-  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
-}
-
-/** Structured dual-checker attestation computed from a verified release + specs (Spec 18 §4 & §7 #6). */
-export interface ReleaseAttestation {
-  readonly module: string
-  readonly releaseHash: string
-  readonly specHashes: readonly string[]
-  readonly guardWasmHash: string
-  readonly theorems: readonly string[]
-  readonly checkers: readonly ['nanoda', 'con-ron']
-  readonly cached: boolean
-  readonly translatorMode: 'quick' | 'pure-lean'
-  readonly strictGuard: boolean
-  readonly fallbackRenderer: boolean
-  readonly residualTcb: readonly string[]
-}
+import { askedOf, loadApp, loadWithTwin, offered, queryReleased, released, theoremOf, type Checkers } from './release.js'
 
 export interface Asked {
   readonly module: string
@@ -40,61 +16,10 @@ export interface Asked {
   /** What it is held to: the log's spec, and whatever this person asks beside it. Each has to pass. */
   readonly specs: readonly Uint8Array[]
   readonly checkers: Checkers
-  /** Optional persistent cache (`Kept` / IndexedDB) keyed by SHA-256 of release, specs, and both checkers. */
-  readonly cache?: Kept
-  /** Set `false` to compile the app itself with zero `QUICK` JS shims (pure Lean reduction). Defaults to `true`. */
-  readonly quick?: boolean
-  /** Set `true` to additionally emit `guardCode` compiled with `{ quick: false }` (removes all `QUICK` shims from the signing-path Guard TCB). */
-  readonly strictGuard?: boolean
-  /** Set `true` when running under the zero-library plain HTML Fallback Display (`?fallback=1`), removing MUI/Radix from `residualTcb`. */
-  readonly fallbackRenderer?: boolean
 }
 
-/** `code`: the app for a device, if it has a proof of what every spec asks for. Otherwise it throws what a log would say. */
-export async function verifyAlternativeUi({ module, release, specs, checkers, cache, quick = true, strictGuard = false, fallbackRenderer = false }: Asked): Promise<{ readonly program: string; readonly code: string; readonly guardCode?: string; readonly attestation: ReleaseAttestation }> {
-  if (specs.length === 0) throw new Error('Nothing is asked of this app, so nobody would have checked it')
-  const [releaseHash, specHashes, cacheKey] = await Promise.all([
-    sha256Hex(release),
-    Promise.all(specs.map(s => sha256Hex(s))),
-    cache ? sha256Hex(new TextEncoder().encode(`chronolog-ui-verified/v1:${module}:`), release, checkers.checker, checkers.second, ...specs) : Promise.resolve(null),
-  ])
-  const theorems = specs.map(s => {
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(s)) as { readonly theorem?: unknown }
-      return typeof parsed.theorem === 'string' ? parsed.theorem : 'spec'
-    } catch { return 'spec' }
-  })
-  const translatorMode: 'quick' | 'pure-lean' = quick ? 'quick' : 'pure-lean'
-  const residualTcb: string[] = [
-    'Browser engine, OS, and device hardware',
-    'Passkey / WebAuthn authenticator hardware and ML-DSA / SHA-256 cryptography',
-    'Dual independent Lean proof checkers (nanoda + con-ron Wasm) and AnTT checker for Rattle guard.wasm',
-  ]
-  if (quick && !strictGuard) {
-    residualTcb.push('Lean-to-JS translator and QUICK stdlib shims (use strictGuard: true or quick: false to drop QUICK shims from Guard)')
-  } else {
-    residualTcb.push('Core Lean-to-JS lambda/constructor reducer (all QUICK stdlib shims bypassed on signing path)')
-  }
-  if (!fallbackRenderer) {
-    residualTcb.push('UI component library rendering internals (restricted prop surface; pass fallbackRenderer: true / ?fallback=1 to eliminate)')
-  }
-  const emit = (program: string, cached: boolean) => {
-    const code = makeApp(program, module, { quick }).device
-    const guardCode = strictGuard ? (quick ? makeApp(program, module, { quick: false }).device : code) : undefined
-    return {
-      program,
-      code,
-      ...(guardCode !== undefined ? { guardCode } : {}),
-      attestation: {
-        module, releaseHash, specHashes, guardWasmHash: GUARD_WASM_SHA256, theorems,
-        checkers: ['nanoda', 'con-ron'] as const, cached, translatorMode, strictGuard, fallbackRenderer, residualTcb,
-      },
-    }
-  }
-  if (cache && cacheKey) {
-    const hit = await cache.get(`verified:${cacheKey}`)
-    if (hit !== null) return emit(hit, true)
-  }
+/** The app's program, if it has a proof of what every spec asks for. Otherwise it throws what a log would say. `code`: made for a device. */
+export async function verifyAlternativeUi({ module, release, specs, checkers }: Asked): Promise<{ readonly program: string; readonly code: string }> {
   let program: string | null = null
   for (const spec of specs) {
     const is = new TextDecoder().decode(await check(checkers, release, spec))
@@ -102,8 +27,7 @@ export async function verifyAlternativeUi({ module, release, specs, checkers, ca
     program = is
   }
   if (program === null) throw new Error('Nothing is asked of this app, so nobody would have checked it')
-  if (cache && cacheKey) await cache.set(`verified:${cacheKey}`, program).catch(() => {})
-  return emit(program, false)
+  return { program, code: makeApp(program, module).device }
 }
 
 /** Where a device keeps what it chose. */
@@ -186,13 +110,22 @@ function lawOf(bytes: Uint8Array): Law {
  * checkers. Both are held to this person's own laws too, if there are any. If the log asks for something else one day and the app has no proof of that, or another version of the page's own
  * app has none of such a law, the tab says so and shows nothing: another app than somebody picked, or one without what they ask for, is never shown in silence.
  */
-export function chosen(topic: string, module: string, { kept = keptHere, load = loadApp, verifyCache }: { readonly kept?: Kept; readonly load?: (code: string) => Promise<AppModule>; readonly verifyCache?: Kept } = {}): Source {
-  const own = released(topic, module, load), keyOf = (app: LogApplicationSession) => `${app.logId}/${topic}`, lawsAt = (app: LogApplicationSession) => `${keyOf(app)}/laws`
+export function chosen(topic: string, module: string, { kept = keptHere, load = loadApp }: { readonly kept?: Kept; readonly load?: (code: string) => Promise<AppModule> } = {}): Source {
+  const own = released(topic, module, load), keyOf = (app: LogApplicationSession) => `${app.logId}/${topic}`, lawsAt = (app: LogApplicationSession) => `${keyOf(app)}/laws`, checkedAt = (app: LogApplicationSession) => `${keyOf(app)}/checked`
   const lawsOf = async (app: LogApplicationSession) => JSON.parse(await kept.get(lawsAt(app)) ?? '[]') as readonly Law[]
   let last: { readonly of: string; readonly made: Promise<Loaded> } | null = null
+  /** The checks take seconds, so what came of the last ones is kept, by all that they were about. It lies where the choice itself does: whoever can write there can choose too. */
+  const checkedOnce = async (app: LogApplicationSession, of: string, asked: Asked): Promise<string> => {
+    const had = JSON.parse(await kept.get(checkedAt(app)) ?? 'null') as { readonly of: string; readonly program: string } | null
+    if (had?.of === of) return had.program
+    const { program } = await verifyAlternativeUi(asked)
+    await kept.set(checkedAt(app), JSON.stringify({ of, program })).catch(() => {})
+    return program
+  }
+  const forget = async (app: LogApplicationSession): Promise<void> => { if (await kept.get(keyOf(app)) === null && (await lawsOf(app)).length === 0) await kept.set(checkedAt(app), null) }
   const made = async (app: LogApplicationSession, release: string, laws: readonly Law[]): Promise<Loaded> => {
     const it = await askedOf(app, topic, release), of = JSON.stringify([release, it.of, laws])
-    if (last?.of !== of) last = { of, made: verifyAlternativeUi({ module, release: it.release, specs: [it.spec, ...laws.map(x => new TextEncoder().encode(x.spec))], checkers: it.checkers, ...(verifyCache ? { cache: verifyCache } : {}) }).then(async ({ code }) => ({ lean: await load(code), code })) }
+    if (last?.of !== of) last = { of, made: checkedOnce(app, of, { module, release: it.release, specs: [it.spec, ...laws.map(x => new TextEncoder().encode(x.spec))], checkers: it.checkers }).then(program => loadWithTwin(program, module, load, async () => ({ module, release: parseCasRef(release), theorems: [theoremOf(it.spec), ...laws.map(x => x.theorem)], here: true }))) }
     const { made } = last
     try { return await made } catch (error) { if (last?.made === made) last = null; throw error }
   }
@@ -218,6 +151,7 @@ export function chosen(topic: string, module: string, { kept = keptHere, load = 
         await made(app, release, await lawsOf(app))
       }
       await kept.set(keyOf(app), release)
+      await forget(app)
     },
     async ask(app, law) {
       const laws = await lawsOf(app), next = typeof law === 'string' ? laws.filter(x => x.theorem !== law) : [...laws.filter(x => x.theorem !== lawOf(law).theorem), lawOf(law)]
@@ -226,6 +160,7 @@ export function chosen(topic: string, module: string, { kept = keptHere, load = 
         await now(app, await kept.get(keyOf(app)), next)
       }
       await kept.set(lawsAt(app), next.length > 0 ? JSON.stringify(next) : null)
+      await forget(app)
     },
   }
 }

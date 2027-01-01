@@ -5,7 +5,7 @@ import { createLog, LogApplicationSession, LogService } from '@chronolog/peer-se
 import { afterEach, beforeAll, expect, it } from 'vitest'
 import { makeApp, type AppModule } from './app.js'
 import { bindRules } from './bind.js'
-import { bundled, provedApp, type Others } from './device.js'
+import { bundled, provedApp, type Loaded, type Others } from './device.js'
 import { checkers } from './lean.js'
 import { ownerOf, type Members } from './owner.js'
 import { chosen } from './local-verify.js'
@@ -111,19 +111,29 @@ it('has other apps beside its own, and a device runs one only after it checked i
   expect(await source.others!(a)).toMatchObject({ chosen: good })
   const is = await source.get(a)
   expect(is).not.toBe(pageOwn); expect(is!.code).toBe(pageOwn!.code); expect(await source.get(a)).toBe(is)
+  // The Guard has the same app without shortcuts beside it, and the page says what is known of either
+  expect((is!.twin as unknown as { code: string }).code).not.toBe(is!.code)
+  const known = async (of: Loaded | null) => { const [app] = await of!.proofs!(); return [app!.hash, app!.gives.map(g => g.theorem), app!.relies.map(x => x.id).filter(id => id.startsWith('app:'))] }
+  expect([await known(pageOwn), await known(is)]).toEqual([[own.slice(-64), ['Board.keeps'], ['app:word']], [good.slice(-64), ['Board.keeps'], []]])
+  // Opened again it isn't checked again, but taken as it was kept, for just what it was checked for
+  const CHECKED = [...store.keys()].find(k => k.endsWith('/checked'))!, was = store.get(CHECKED)!, { of } = JSON.parse(was) as { of: string }, again = async () => (await chosen('app', 'Board', { kept, load }).get(a))!.code
+  store.set(CHECKED, JSON.stringify({ of, program: 'nothing' })); await expect(again()).rejects.toThrow('The app that you picked for this page is not used')
+  store.set(CHECKED, JSON.stringify({ of: `${of} `, program: 'nothing' })); expect(await again()).toBe(is!.code); expect(store.get(CHECKED)).toBe(was)
   // Somebody's own law counts beside the log's. One that the app has no proof of isn't taken, and what is no spec is none
   const mine_ = changed(it => { Object.assign(it, { theorem: 'Board.mine' }) }), asks = async () => (await source.others!(a)).laws
   await expect(source.ask!(a, mine_)).rejects.toThrow('missing:Board.mine'); await expect(source.ask!(a, first)).rejects.toThrow('This file is no spec'); expect(await asks()).toEqual([])
   await source.ask!(a, spec); expect(await asks()).toEqual(['Board.keeps']); await source.get(a)
   // It holds for the page's own app as well, and says so if that has another version one day
   await source.choose!(a, null); expect((await source.get(a))!.code).toBe(pageOwn!.code)
-  const [at] = [...store.keys()], had = store.get(at!)!; store.set(at!, JSON.stringify([{ theorem: 'Board.mine', spec: new TextDecoder().decode(mine_) }]))
+  const at = [...store.keys()].find(k => k.endsWith('/laws')), had = store.get(at!)!; store.set(at!, JSON.stringify([{ theorem: 'Board.mine', spec: new TextDecoder().decode(mine_) }]))
   await expect(source.get(a)).rejects.toThrow('The app of this page is not used: missing:Board.mine')
-  store.set(at!, had); await source.choose!(a, good); await source.ask!(a, 'Board.keeps'); expect(await asks()).toEqual([]); expect(store.size).toBe(1)
+  store.set(at!, had); await source.choose!(a, good); await source.ask!(a, 'Board.keeps'); expect(await asks()).toEqual([]); expect(store.size).toBe(2)
   // The log asks for something else by now. Then the app that was picked isn't shown, and nobody gets another one in silence
   await bindReleases(a, 'app', await checkers(), changed(({ pins }) => { pins['Board.promise'] = pins['Ui.Sentence.safe']! }))
   await expect(source.get(a)).rejects.toThrow('The app that you picked for this page is not used: not_as_pinned:Board.promise')
-  await source.choose!(a, null); expect(await source.get(a)).toBe(pageOwn)
+  await source.choose!(a, null); expect(await source.get(a)).toBe(pageOwn); expect(store.size).toBe(0)
+  // Nobody has shown of the page's own that it keeps what is asked for now
+  expect(await known(pageOwn)).toEqual([own.slice(-64), [], ['app:unchecked']])
   // It stays after a release, and whoever offered it or may release takes it back
   await bindReleases(a, 'app', await checkers(), spec); await release(a, 'app', id(), first); expect((await mine()).length).toBe(4)
   await takeBack(a, 'app', id(), bad); await sync(); await takeBack(b, 'app', id(), good); await sync()

@@ -48,8 +48,8 @@ export class Trial {
   press = 0
   readonly #ports: { close(): void }[]
   private constructor(readonly guard: GuardWorkerController, first: GuardFrame, ports: { close(): void }[]) { this.frame = first; this.#ports = ports }
-  static async of(lean: AppModule, known: Known): Promise<Trial> {
-    const { port1, port2 } = new MessageChannel(), guard = new GuardWorkerController(lean, port1 as unknown as PortLike)
+  static async of(lean: AppModule, known: Known, twin: AppModule | null = null): Promise<Trial> {
+    const { port1, port2 } = new MessageChannel(), guard = new GuardWorkerController({ lean, twin }, port1 as unknown as PortLike)
     serveView(lean, port2 as unknown as PortLike)
     return new Trial(guard, await guard.told(known), [port1, port2])
   }

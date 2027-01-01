@@ -57,8 +57,8 @@ export class GuardWorkerController {
   }
 
   /** `stuck`: is told if the app doesn't answer any more. */
-  constructor(lean: AppModule, private readonly appPort: PortLike, private readonly stuck: () => void = () => { this.stopped('The app does not answer any more') }, private readonly patience = PATIENCE_MS) {
-    this.guard = new CommandGuard(lean)
+  constructor({ lean, twin }: { readonly lean: AppModule; readonly twin: AppModule | null }, private readonly appPort: PortLike, private readonly stuck: () => void = () => { this.stopped('The app does not answer any more') }, private readonly patience = PATIENCE_MS) {
+    this.guard = new CommandGuard(lean, twin)
     appPort.addEventListener('message', (event: MessageEvent<AppToGuard>) => {
       const msg = event.data, it = this.#waiting.get(msg.id)
       this.#waiting.delete(msg.id)

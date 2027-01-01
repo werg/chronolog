@@ -7,20 +7,19 @@ import { LOG_OWNER_PROTOCOL, serveLogApplication, type LogApplicationSession, ty
 import type { provedApp } from './device.js'
 
 export type Served = Awaited<ReturnType<ReturnType<typeof provedApp>>>
-const CALLS: ReadonlySet<string> = new Set([
-  'snapshot', 'presence.list', 'presence.members', 'presence.state', 'peers.list',
-  'ext:app.open', 'ext:app.did', 'ext:app.confirm', 'ext:app.cancel', 'ext:app.propose', 'ext:app.answer', 'ext:app.passkey', 'ext:app.usePasskey', 'ext:app.picture', 'ext:app.close', 'ext:app.others', 'ext:app.choose', 'ext:app.ask',
-])
+/** What a tab may ask of the session itself. */
+const CALLS: readonly string[] = ['snapshot', 'presence.list', 'presence.members', 'presence.state', 'peers.list']
 
 /** Until the answer is called. */
 export function serveApp(session: LogApplicationSession, port: LogOwnerPort, served: Served): () => void {
-  const heard = new Map<(event: MessageEvent) => void, (event: MessageEvent) => void>()
+  // All that is served is the Guard's own, so this can't fall behind it
+  const calls = new Set([...CALLS, ...Object.keys(served.methods).map(name => `ext:${name}`)]), heard = new Map<(event: MessageEvent) => void, (event: MessageEvent) => void>()
   const only: LogOwnerPort = {
     postMessage: (message, transfer) => port.postMessage(message, transfer),
     addEventListener(type, listener) {
       const hear = (event: MessageEvent): void => {
         const { id, method } = (event.data ?? {}) as { readonly id?: unknown; readonly method?: unknown }
-        if (typeof method !== 'string' || CALLS.has(method)) return listener(event)
+        if (typeof method !== 'string' || calls.has(method)) return listener(event)
         port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, ok: false, code: 'LOG_OWNER_METHOD_REFUSED', message: `${method} is not available here: only the Guard writes` })
       }
       heard.set(listener, hear); port.addEventListener(type, hear)

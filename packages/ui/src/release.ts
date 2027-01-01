@@ -12,6 +12,7 @@ import { casRef, type ContentAddressedStore, parseCasRef, putBlobDag, putTreeDag
 import { makeApp, type AppModule } from './app.js'
 import { isBound } from './bind.js'
 import type { Loaded, Source } from './device.js'
+import { appParts, type Checked } from './proofs.js'
 import { KNOWN } from './translate.js'
 
 /**
@@ -27,8 +28,12 @@ export function released(topic: string, module: string, load: (code: string) => 
     // The check wrote it. A device that went by what others say came of it has yet to get it
     const bytes = await bytesOf(app, topic, program)
     if (!bytes) throw new Error('This device does not have the released app yet')
-    const code = makeApp(new TextDecoder().decode(bytes), module).device
-    return { lean: await load(code), code }
+    return await loadWithTwin(new TextDecoder().decode(bytes), module, load, async () => {
+      const { spec, law } = boundTo(app, topic).config as Asks, is = await queryReleased(app, topic), release = is?.program === program ? parseCasRef(is.release) : null
+      // The page may ask for something else by now than when this was released. Only what was shown of this very release is said
+      const bytes = release !== null && app.session.isLawShown(release, law) ? await app.content.get(parseCasRef(spec)) ?? await bytesOf(app, topic, spec) : null
+      return { module, release, theorems: bytes ? [theoremOf(bytes)] : [], here: false }
+    })
   }
   return { topic, async get(app) {
     const is = await queryReleased(app, topic)
@@ -48,6 +53,13 @@ const bytesOf = async (app: LogApplicationSession, topic: string, ref: string): 
   if (app.content.visibilityFor(app.session.domainOf(topic)) === 'public') return app.content.get(hash)
   return (await app.content.get({ hash, visibility: 'private' } as unknown as Parameters<typeof app.content.get>[0]))
     ?? (await app.content.get(hash, { localOnly: true }))
+}
+/** What a spec asks for, by the theorem's name. */
+export const theoremOf = (spec: Uint8Array): string => (JSON.parse(new TextDecoder().decode(spec)) as { readonly theorem: string }).theorem
+/** An app of a checked program, and the same without shortcuts beside it. */
+export async function loadWithTwin(program: string, module: string, load: (code: string) => Promise<AppModule>, checked: () => Promise<Checked>): Promise<Loaded> {
+  const code = makeApp(program, module).device
+  return { lean: await load(code), code, twin: await load(makeApp(program, module, { quick: false }).device), proofs: async () => appParts(await checked(), true) }
 }
 /** A module of text that was made here. */
 export async function loadApp(code: string): Promise<AppModule> {

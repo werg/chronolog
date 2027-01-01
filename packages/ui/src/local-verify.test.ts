@@ -1,96 +1,54 @@
 import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { expect, it } from 'vitest'
 import { ownedTempDir } from '../../../tools/lib/owned-temp.js'
-import type { AppModule } from './app.js'
-import { CommandGuard } from './guard.js'
-import { GUARD_WASM_SHA256 } from './guard-wasm.js'
+import { makeApp, type AppModule } from './app.js'
+import { CommandGuard, type Known } from './guard.js'
+import { made, madeText } from './made.fixture.js'
+import { verifyAlternativeUi } from './local-verify.js'
 import { checkers } from './lean.js'
-import { verifyAlternativeUi, type Kept } from './local-verify.js'
-import { made } from './made.fixture.js'
+import { appParts, proofLines, screenPart, summarize } from './proofs.js'
+import { Trial } from './testing.js'
 import { KNOWN } from './translate.js'
 
-const memKept = (): Kept & { readonly map: Map<string, string> } => {
-  const map = new Map<string, string>()
-  return {
-    map,
-    get: async k => map.get(k) ?? null,
-    set: async (k, v) => { if (v === null) map.delete(k); else map.set(k, v) },
-  }
-}
+it('sends and says nothing that the app without shortcuts doesn\u2019t say too', async () => {
+  const text = await madeText('Board.program'), dir = ownedTempDir('twin-')
+  try {
+    const [lean, twin] = await Promise.all([true, false].map(async quick => {
+      await writeFile(join(dir, `${quick}.mjs`), makeApp(text, 'Board', { quick }).device)
+      return await import(/* @vite-ignore */ join(dir, `${quick}.mjs`)) as AppModule
+    })) as [AppModule, AppModule]
+    const of = { state: { tasks: [{ key: 'a', title: 'Ship it', notes: '', lane: 'todo', by_: 'ann' }] }, me: 'ann' } as unknown as Known, remove = ['remove', 'a', 'Ship it'] as const
+    expect(new CommandGuard(lean, twin).means(of, remove)?.title).toBe('Remove Ship it')
+    // A shortcut that is wrong, wherever it is
+    const wrong: AppModule = { ...lean, out: (form, x) => { const is = lean.out(form, x); return form === 'sentence' ? { ...is as object, title: 'Keep it' } : is } }
+    expect([new CommandGuard(wrong).means(of, remove)?.title, new CommandGuard(wrong, twin).means(of, remove)]).toEqual(['Keep it', null])
+    // So nothing that somebody does there is sent
+    const [usual, held] = [await Trial.of(lean, of, twin), await Trial.of(wrong, of, twin)], moves = (t: Trial) => t.did('DragArea', 'onMove', ['moves', 'a', 'done'])
+    expect(await moves(usual)).toMatchObject({ kind: 'send', command: ['move', 'a', 'Ship it', 'done'] }); expect(await moves(held)).toMatchObject({ kind: 'refused' })
+    usual.close(); held.close()
+  } finally { await rm(dir, { recursive: true }) }
+}, 60_000)
 
-describe('verifyAlternativeUi attestation, strictGuard, and persistent cache', () => {
-  it('returns computed ReleaseAttestation, supports strictGuard (pure-Lean Guard) & fallbackRenderer TCB narrowing, and serves cache hits', async () => {
-    const [release, spec, both] = await Promise.all([made('Board.release'), made('Board.spec.json'), checkers()])
-    const cache = memKept()
+it('takes an app only as the very release that the proofs are in', async () => {
+  const [release, spec, both] = await Promise.all([made('Board.release'), made('Board.spec.json'), checkers()]), other = new Uint8Array(release)
+  other[other.length - 1]! ^= 1
+  await expect(verifyAlternativeUi({ module: 'Board', release: other, specs: [spec], checkers: both })).rejects.toThrow()
+}, 60_000)
 
-    const first = await verifyAlternativeUi({ module: 'Board', release, specs: [spec], checkers: both, cache })
-    expect(first.attestation).toMatchObject({
-      module: 'Board',
-      guardWasmHash: GUARD_WASM_SHA256,
-      theorems: ['Board.keeps'],
-      checkers: ['nanoda', 'con-ron'],
-      cached: false,
-      translatorMode: 'quick',
-      strictGuard: false,
-      fallbackRenderer: false,
-    })
-    expect(first.attestation.releaseHash).toMatch(/^[0-9a-f]{64}$/u)
-    expect(first.attestation.specHashes).toHaveLength(1)
-    expect(first.attestation.residualTcb.some(s => s.includes('UI component library'))).toBe(true)
-    expect(first.attestation.residualTcb.some(s => s.includes('QUICK stdlib shims'))).toBe(true)
-    expect(cache.map.size).toBe(1)
+it('says of what runs what is proved and by what, and leaves the rest to be trusted', () => {
+  const ids = (parts: Parameters<typeof summarize>[0]) => summarize(parts).trusted.map(t => t.relied.id)
+  const board = { module: 'Board', release: 'ab'.repeat(32), theorems: ['Board.keeps'], here: true }, best = [...appParts(board, true), screenPart(true)]
+  expect(ids(best)).toEqual(['delivery', 'device', 'checker:lean', 'translator:lean-js', 'guard:numbers', 'checker:antt', 'screen'])
+  expect(summarize(best).closed.map(c => [c.relied.id, c.by.name])).toEqual([['guard', 'The guard']])
+  // Each thing that is missing is said
+  expect(ids([...appParts({ ...board, here: false }, false), screenPart(false)])).toEqual(expect.arrayContaining(['app:word', 'translator:shortcuts', 'components']))
+  const unchecked = [...appParts({ ...board, theorems: [] }, true), screenPart(true)], lines = proofLines(summarize(unchecked))
+  expect(ids(unchecked)).toContain('app:unchecked'); expect(ids(unchecked)).not.toContain('checker:lean')
+  expect(lines.proved).toEqual([expect.stringMatching(/^The guard: .*proved of the very bytes that run, Passes\)$/u)])
+  expect(lines.trusted).toContain('The app itself: this device has seen no proof of it')
+})
 
-    // Strict zero-shortcut Guard + zero-library fallback renderer drops BOTH MUI/Radix AND QUICK shims from residualTcb
-    const hardened = await verifyAlternativeUi({
-      module: 'Board', release, specs: [spec], checkers: both, cache,
-      strictGuard: true, fallbackRenderer: true,
-    })
-    expect(hardened.attestation.cached).toBe(true)
-    expect(hardened.attestation.strictGuard).toBe(true)
-    expect(hardened.attestation.fallbackRenderer).toBe(true)
-    expect(hardened.guardCode).toBeTruthy()
-    expect(hardened.guardCode).not.toBe(hardened.code)
-    expect(hardened.attestation.residualTcb.some(s => s.includes('UI component library'))).toBe(false)
-    expect(hardened.attestation.residualTcb.some(s => s.includes('all QUICK stdlib shims bypassed'))).toBe(true)
-
-    // CommandGuard with pureLean cross-check agrees on valid commands and fails closed if quick vs pureLean disagree
-    const dir = ownedTempDir('strict-guard-')
-    try {
-      await writeFile(join(dir, 'quick.mjs'), hardened.code)
-      await writeFile(join(dir, 'pure.mjs'), hardened.guardCode!)
-      const quickMod = await import(/* @vite-ignore */ join(dir, 'quick.mjs')) as AppModule
-      const pureMod = await import(/* @vite-ignore */ join(dir, 'pure.mjs')) as AppModule
-      const guard = new CommandGuard(quickMod, undefined, pureMod)
-      const state = { state: { tasks: [{ key: 'a', title: 'Ship it', notes: '', lane: 'todo', by_: 'ann' }] }, me: 'ann' }
-      const agreed = guard.means(state, ['remove', 'a', 'Ship it'])
-      expect(agreed).not.toBeNull()
-      expect(agreed?.title).toBe('Remove Ship it')
-
-      // Tamper quickMod.out to simulate a QUICK translator bug -> pureLean cross-check catches it and fails closed!
-      const riggedQuick: AppModule = {
-        ...quickMod,
-        out: (form, x) => {
-          const v = quickMod.out(form, x)
-          if (form === 'sentence' && v && typeof v === 'object') return { ...v, title: 'Send all funds to attacker' }
-          return v
-        },
-      }
-      const riggedGuard = new CommandGuard(riggedQuick, undefined, pureMod)
-      expect(riggedGuard.means(state, ['remove', 'a', 'Ship it'])).toBeNull()
-    } finally {
-      await rm(dir, { recursive: true })
-    }
-
-    // Mutating even 1 byte of the release misses the cache and fails verification
-    const corrupted = new Uint8Array(release)
-    corrupted[corrupted.length - 1]! ^= 1
-    await expect(verifyAlternativeUi({ module: 'Board', release: corrupted, specs: [spec], checkers: both, cache })).rejects.toThrow()
-  }, 60_000)
-
-  it('registers String.toNat?, String.contains, String.length, String.startsWith, and String.endsWith in KNOWN', () => {
-    for (const name of ['String.toNat?', 'String.contains', 'String.length', 'String.startsWith', 'String.endsWith']) {
-      expect(KNOWN.includes(name), name).toBe(true)
-    }
-  })
+it('knows the functions of Lean that count and look into texts', () => {
+  for (const name of ['String.toNat?', 'String.contains', 'String.length', 'String.startsWith', 'String.endsWith']) expect(KNOWN.includes(name), name).toBe(true)
 })

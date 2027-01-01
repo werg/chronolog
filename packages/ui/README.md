@@ -4,6 +4,8 @@ Apps over a log, written and proved in Lean, with the elements of Material UI an
 through only if just these words stood where somebody acted. That holds for every app, proved or not. What an author proves is what their app does over time. What all this trusts, and what
 it doesn't promise, is in [PROVABLE_APPS.md](https://github.com/werg/chronolog/blob/main/docs/PROVABLE_APPS.md).
 
+Every sentence and every byte to sign is worked out twice, with the shortcuts of `src/translate.ts` and without them, and nothing goes out where the two differ. Below each app a page shows what is proved of what runs there and what is left to trust (`src/proofs.ts`). That is worked out from the parts that run: a theorem is named only if this very release was shown to keep the law that the page asks for now, and a world tells of its own programs in `World.proofs`.
+
 ## An app of your own
 
 It needs Node 24.5 and Lean by [elan](https://github.com/leanprover/elan).

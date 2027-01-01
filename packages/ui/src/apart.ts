@@ -3,10 +3,14 @@
  * where the device's keys are. An app that crashes or never comes to an end stops there, and the log goes on.
  */
 import type { AppModule } from './app.js'
+import type { Part } from './proofs.js'
 import { serveView, VIEWS_WITH, type PortLike } from './app-side.js'
 
-/** An app as this device made it. `code`: the text of the module, or null in a test without a browser. */
-export interface Loaded { readonly lean: AppModule; readonly code: string | null }
+/**
+ * An app as this device made it. `code`: the text of the module, or null in a test without a browser. `twin`: the same without shortcuts, by which the Guard checks each thing that goes out
+ * (`CommandGuard`). `proofs`: what this device knows of it.
+ */
+export interface Loaded { readonly lean: AppModule; readonly code: string | null; readonly twin: AppModule | null; readonly proofs?: () => Promise<readonly Part[]> }
 export interface Apart { readonly port: PortLike; close(): void }
 
 /** What the Worker runs. What packs `serveView` may have put calls of `__name` into it, which only names functions. */

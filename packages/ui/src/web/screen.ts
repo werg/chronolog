@@ -16,6 +16,7 @@ import radixTable from '../../lean/Ui/radix.json' with { type: 'json' }
 import type { HandlerKind, Inside, Node, PlaceKind, Read, SentenceField, Val } from '../app.js'
 import type { Asked, Did, PendingSheet, Others, Shown } from '../device.js'
 import type { Elements, Kind, Shape, Table } from '../elements.js'
+import { proofLines, screenPart, summarize, type Part } from '../proofs.js'
 import * as extra from './extra.js'
 import { FallbackView } from './fallback.js'
 import { Pictures, PicturesOf } from './pictures.js'
@@ -449,15 +450,15 @@ function Whole({ screen, theme, pictures, container, again }: { readonly screen:
   const all = useSyncExternalStore(screen.on, screen.whole)
   useEffect(() => { screen.observeDwell() }, [all, screen])
   useEffect(() => {
-    const settle = () => { screen.observeDwell() }
-    const mo = new MutationObserver(settle)
-    mo.observe(container, { childList: true, characterData: true, subtree: true })
-    container.addEventListener('transitionend', settle, { capture: true, passive: true })
-    container.addEventListener('animationend', settle, { capture: true, passive: true })
+    // Dialogs and menus lie beside the container, not in it. What changes or moves unnoticed is first noticed when somebody presses it, and that press would be lost
+    const page = container.ownerDocument, settle = () => { screen.observeDwell() }, mo = new MutationObserver(settle), how = { capture: true, passive: true }, moves = ['transitionend', 'animationend', 'scroll']
+    mo.observe(page.body, { childList: true, characterData: true, subtree: true })
+    for (const name of moves) page.addEventListener(name, settle, how)
+    page.defaultView?.addEventListener('resize', settle, how)
     return () => {
       mo.disconnect()
-      container.removeEventListener('transitionend', settle, true)
-      container.removeEventListener('animationend', settle, true)
+      for (const name of moves) page.removeEventListener(name, settle, how)
+      page.defaultView?.removeEventListener('resize', settle, how)
     }
   }, [screen, container])
   const content = screen.isFallback
@@ -502,6 +503,17 @@ function OtherApps({ call }: { readonly call: (name: 'app.others' | 'app.choose'
     says !== null && createElement('p', { role: 'status' }, says))
 }
 
+/** What is proved of what runs here and what somebody has to trust, folded up. Like the list of apps it is the page's, so no app can say anything in it. */
+function Proofs({ screen, call }: { readonly screen: Screen; readonly call: () => Promise<readonly Part[]> }) {
+  const [parts, setParts] = useState<readonly Part[] | null>(null), [failed, setFailed] = useState<string | null>(null), [plain, setPlain] = useState(screen.isFallback)
+  useEffect(() => screen.on(() => { setPlain(screen.isFallback) }), [screen])
+  const look = () => { call().then(is => { setParts(is); setFailed(null) }).catch((error: unknown) => { setFailed(error instanceof Error ? error.message : String(error)) }) }
+  const lines = parts && proofLines(summarize([...parts, screenPart(plain)])), list = (title: string, all: readonly string[]) => createElement(Fragment, null, createElement('p', null, title), createElement('ul', null, ...all.map(line => createElement('li', { key: line }, line))))
+  return createElement('details', { className: 'ui-proofs', onToggle: look }, createElement('summary', null, 'What is proved here, and what you have to trust'),
+    lines && list('Proved:', lines.proved), lines && list('Trusted:', lines.trusted), failed !== null && createElement('p', { role: 'status' }, failed),
+    createElement('button', { type: 'button', onClick: () => { if (plain) screen.exitFallback(); else screen.useFallback(null) } }, plain ? 'Draw it with the usual components' : 'Draw it plainly, without a library'))
+}
+
 export interface Session { readonly extensions: { call(name: string, args: unknown[]): Promise<unknown>; subscribe(tell: (message: unknown) => void): () => void } }
 
 /** Show the app that the page's Guard Worker serves (`provedApp`) in an element. */
@@ -536,13 +548,16 @@ export async function show(element: Element, session: Session, options: ScreenOp
     const reload = () => {
       if (closed) return
       close()
-      void start().then(
-        next => { if (closed || myGen !== generation) next(); else close = next },
-        (error: unknown) => console.error(error),
+      // It counts itself up at once, so this is the number of the one that starts here
+      const next = start(), mine = generation
+      next.then(
+        end => { if (closed || mine !== generation) end(); else close = end },
+        (error: unknown) => { console.error(error); if (!closed && mine === generation) element.textContent = `The app did not start again: ${error instanceof Error ? error.message : String(error)}. Load this page anew.` },
       )
     }
     element.classList.add('ui')
-    root.render([createElement(Whole, { key: 'app', screen, theme, pictures, container: element, again: reload }), createElement(ApprovalSheet, { key: 'approval', approvals }), createElement(OtherApps, { key: 'others', call: (name, args) => session.extensions.call(name, args) })])
+    root.render([createElement(Whole, { key: 'app', screen, theme, pictures, container: element, again: reload }), createElement(ApprovalSheet, { key: 'approval', approvals }), createElement(OtherApps, { key: 'others', call: (name, args) => session.extensions.call(name, args) }),
+      createElement(Proofs, { key: 'proofs', screen, call: async () => await session.extensions.call('app.proofs', [tab]) as readonly Part[] })])
     try {
       await session.extensions.call('app.open', [tab])
       await approvals.passkey()
