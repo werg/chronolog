@@ -1,0 +1,48 @@
+# Private computing: what is done and what is open
+
+The system is to be opened for review as one whole (owner, 2027-01-01). This file is the list.
+
+## When a piece counts as done
+
+1. Built as its document says, with no stub and no part that only tests call. A document that says otherwise is corrected.
+2. Its tests, models and proofs run in the checks of its repository, and pass. Each rule has a control that fails without it.
+3. It is reached end to end from what a person uses (a command of Chronolog OS, a page, a ledger), in a test that runs the real parts together.
+4. Somebody who did not write it has reviewed it.
+5. What it assumes, what it hides and what it does not is written where a user and a reviewer find it.
+
+## For the review as a whole (last)
+
+- One entry document: the claims, and for each what holds it (proof, model, test, or nothing but argument).
+- Every construction of our own listed for a cryptographer, with the code and vectors.
+- The threat model, what is not defended, and what was never measured (phones above all).
+- One command for each repository that runs every check from a clean checkout.
+
+## Open
+
+| Item | Where | State |
+|---|---|---|
+| Phase 1 A: run requests and sealing | Chronolog `derivations` | being built |
+| Phase 1 B: execution claims | `$builders` | being built |
+| Phase 1 C: executor and sandbox | chronolog-os | being built |
+| Phase 1 D: commands, `--on` | chronolog-os | after A |
+| Phase 1 E, F: one compute contract, kit | ledger | after ledger 0.17.0 |
+| Phase 1 G, H: agent subtasks, one paid run end to end | ledger | after E, F |
+| Relay, with other relays and Tor as settings | `packages/relay`, tendriller | being built |
+| Phases 2 to 4: standing tasks, split, drawn groups | `PRIVATE_COMPUTE_PHASE2-4.md` | being planned |
+| Hidden payments and unlinkable names for commissioners | ledger Spec 13, 28 §6 and §7 | in the phase plan |
+| Phase 5: matching and scoring under one's own key | `rust/he`, `packages/he` | being built |
+| Phase 6: secret programs, circuit compiler | new crates | being built |
+| Phase 7: logic on encrypted data | not started | after phase 6 |
+| Phase 8: hiding the collusion tolerance | not started | after phase 4 |
+| Cheaper proofs | `PROOF_COSTS.md` | being studied |
+| Keyholder rounds (ballots, statistics, auctions) | `rust/he` | part built: no comparison with the draft's vectors, no bad-seat tests, no wasm operations, nothing in the `he` program, no second reference |
+| Sealed entries and condition release in sessions, preset `he` | `peer-session` | waits for the rights rewrite |
+| Ledger contracts: ballot, statistics, sealed-bid auction (Spec 30) | ledger | not started; Spec 30 is to follow `HOMOMORPHIC.md` |
+| `he` and `he-keyholder` tools, scoring | chronolog-os | not started |
+| `he-seal` and the proved-ciphertext path | `rust/he/seal` | superseded by rounds: remove, unless the proof study gives it a use |
+| CI steps for all of the above | both | partly |
+| Releases, then pins downstream (Namlu, tendriller, browser, OS) | all | Chronolog waits for a first npm publish of `@chronolog/he` |
+
+## Only outside this work
+
+A cryptographer's review; times on real phones; a lawyer on payments nobody can see; people who run the first executors and checkers.
