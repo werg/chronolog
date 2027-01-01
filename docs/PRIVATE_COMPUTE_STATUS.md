@@ -28,7 +28,7 @@ The system is to be opened for review as one whole (owner, 2027-01-01). This fil
 | Phase 1 E, F: one compute contract, kit | ledger | after ledger 0.17.0 |
 | Phase 1 G, H: agent subtasks, one paid run end to end | ledger | after E, F |
 | Relay, with other relays and Tor as settings | `packages/relay`, tendriller | built in both, tests pass; a replay fault its model found is fixed. Open: full tendriller suite, push, gateway keys and `RELAY_READY`; laws of `rules.ts` unproved |
-| Phases 2 to 4: standing tasks, split, drawn groups | `PRIVATE_COMPUTE_PHASE2-4.md` | planned; own engine recommended |
+| Phases 2 to 4: standing tasks, split, drawn groups | `PRIVATE_COMPUTE_PHASE2-4.md` | cores built and proved: `rust/private/{runs,standing,shares,draw}`, `packages/{runs,standing}`, not in CI. Not built: program `tasks`, runner, contracts, MPC engine, group sessions and programs, executor app |
 | Hidden payments and unlinkable names for commissioners | ledger Spec 13, 28 §6 and §7 | in the phase plan |
 | Phase 5: matching and scoring under one's own key | `rust/he`, `packages/he` | built, tests pass; laws tested not proved; two-party transport and command not built; not reviewed |
 | Phase 6: secret programs, circuit compiler | `rust/secret` | built; tests, random programs against wasmi and 3 Lean theorems pass; interpreter translates with Aeneas but 11 std axioms remain and nothing is proved over it |
