@@ -1,6 +1,6 @@
 {
   "name": "chronolog-db",
-  "version": "0.22.3",
+  "version": "0.22.4",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

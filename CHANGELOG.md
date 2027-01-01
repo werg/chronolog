@@ -10,6 +10,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.22.4] - 2027-01-01
+
+### Outer shell
+
+- Imported `DerivationRefusedError` and `evaluateDerivation` from `@chronolog/peer-session/kernel` instead of `@chronolog/materializer/derivation` in `packages/pack/src/agentic-upgrade.ts`, and asserted in `tools/package-pack.ts` that `@chronolog/pack` bundles no `@chronolog/materializer` runtime modules (cutting `@chronolog/pack` chunks from 4.5 MB to 296 KB).
+- Treated `lawProof` as `sealed` in authority-only `LogSession` instances without `modules` (`#modulePrograms === null`), preventing `FOLD_INTERRUPTED: LAW_PROOF_PENDING` during keyring joins.
+- Fell back to `app.content.get(hash, { localOnly: true })` in `@chronolog/ui` `released()` `bytesOf` on private logs when `runLawProofCheck` cached the checked program in the local `'public'` partition.
+
+### On-log modules
+
 ## [0.22.3] - 2026-12-31
 
 ### Outer shell
