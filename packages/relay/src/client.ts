@@ -180,7 +180,7 @@ export function createRelayClient(options: RelayClientOptions): RelayClient {
   return {
     review,
     fetch: async (input, init) => { const { ask, signal } = await asked(input, init); return perform(ask, signal) },
-    pickUp: async (input, init, { everyMs = 30_000, forMs = 3_600_000, ready = ({ status }) => status !== 202 && status !== 404, signal } = {}) => {
+    pickUp: async (input, init, { everyMs = 30_000, forMs = 3_600_000, ready = ({ status }: Response) => status !== 202 && status !== 404, signal } = {}) => {
       const { ask, signal: own } = await asked(input, init), until = now() + forMs, stop = AbortSignal.any([own, ...(signal ? [signal] : [])])
       for (;;) {
         // Also before the first try: fetched right after it was asked for, a result would point back to the asking
