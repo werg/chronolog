@@ -345,6 +345,34 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       `)
     },
   },
+
+  relay: {
+    name: '@chronolog/relay',
+    slug: 'chronolog-relay',
+    description: "Hides a client's network address from a log service or executor: Oblivious HTTP with ML-KEM-768, relay chains and Tor",
+    repositoryDirectory: 'packages/relay',
+    workspacePackageJson: 'packages/relay/package.json',
+    readmePath: 'packages/relay/README.md',
+    entries: {
+      index: 'packages/relay/src/index.ts',
+      relay: 'packages/relay/src/relay.ts',
+      socks: 'packages/relay/src/socks.ts',
+    },
+    portableEntries: ['index', 'relay'],
+    keywords: ['chronolog', 'oblivious-http', 'ml-kem-768', 'relay', 'tor', 'privacy'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import { createRelayClient, defaultPath } from '@chronolog/relay'
+        import { createRelay } from '@chronolog/relay/relay'
+        import { socks5Transport } from '@chronolog/relay/socks'
+        assert.deepEqual([typeof createRelayClient, typeof socks5Transport], ['function', 'function'])
+        assert.deepEqual(defaultPath([{ id: 'a', operator: 'a', url: 'https://a.example/' }]).relays, ['a'])
+        const relay = createRelay({ gateways: [], address: () => null })
+        assert.equal((await relay(new Request('https://a.example/?gateway=x', { method: 'POST' }))).status, 404)
+      `)
+    },
+  },
 }
 
 const isMain = process.argv[1] !== undefined && join(process.argv[1]) === join(import.meta.filename)

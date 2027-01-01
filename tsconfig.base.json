@@ -157,6 +157,15 @@
       "@chronolog/he": [
         "./packages/he/src/index.ts"
       ],
+      "@chronolog/relay": [
+        "./packages/relay/src/index.ts"
+      ],
+      "@chronolog/relay/relay": [
+        "./packages/relay/src/relay.ts"
+      ],
+      "@chronolog/relay/socks": [
+        "./packages/relay/src/socks.ts"
+      ],
       "@chronolog/records": [
         "./packages/records/src/index.ts"
       ],

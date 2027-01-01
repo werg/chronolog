@@ -68,6 +68,7 @@ jobs:
             packages/derivations/package.json
             packages/ui/package.json
             packages/he/package.json
+            packages/relay/package.json
           )
           changed=false
           for manifest in "${manifests[@]}"; do

@@ -165,6 +165,18 @@ export const WORKSPACE_PACKAGES: readonly WorkspacePackage[] = [
     artifactDir: 'artifacts/standalone/he',
     evidenceDir: 'standalone/he',
   },
+  {
+    id: 'relay',
+    name: '@chronolog/relay',
+    dir: 'packages/relay',
+    manifest: 'packages/relay/package.json',
+    kind: 'standalone',
+    publishable: true,
+    coordinatedVersion: true,
+    slug: 'chronolog-relay',
+    artifactDir: 'artifacts/standalone/relay',
+    evidenceDir: 'standalone/relay',
+  },
 
   // Internal-only unpublished packages (bundled into peer-session / standalone archives)
   {

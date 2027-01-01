@@ -131,6 +131,7 @@ Most applications need only `@chronolog/peer-session`. The other packages are it
 | [`@chronolog/home-identity`](packages/home-identity/README.md) | Faceted Home identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll`, and Sign in with Home (exported via `@chronolog/peer-session/home-identity`) |
 | [`@chronolog/zk-seat`](packages/zk-seat/README.md) | Plonky3 BLAKE3 STARK seat prover and verifier over `zk-seat.wasm` (exported via `@chronolog/peer-session/zk-seat`) |
 | [`@chronolog/he`](packages/he/README.md) | Computing on encrypted data: sealed entries, threshold keys, a keyholder's duties ([how](docs/HOMOMORPHIC.md)) |
+| [`@chronolog/relay`](packages/relay/README.md) | Hides the network address of whoever asks: Oblivious HTTP with ML-KEM-768, chains of relays, Tor |
 | [`@chronolog/derivations`](packages/derivations/src/index.ts) | Derivation claims, challenges and clean-fork reconstruction |
 | [`@chronolog/crypto`](packages/crypto/README.md) | ML-DSA-65 signatures, ML-KEM-768, envelope encryption |
 | [`@chronolog/protocol`](packages/protocol/README.md) | ML-DSA-65 signing, canonical JSON, claims, effect identities |

@@ -48,6 +48,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
   New besides: `ctx.need`, `ctx.inCircle`, `needs` of a command, `app.needOf(topic, command)`, `app.rights({ at, who })`, `agent` in `app.members()`. A client in another window answers `can` at once for itself everywhere and for others on the
   page; for others elsewhere it throws `RIGHTS_NOT_HERE`, and `await client.rights({ who, at })` has it.
+- **New package `@chronolog/relay`:** [a log service or executor sees what is asked and not from which address](packages/relay/README.md). Oblivious HTTP with ML-KEM-768 over a relay, a chain of relays or Tor, as the person sets it. Not reviewed from outside.
 - **New package `@chronolog/he`:** [computing on encrypted data](docs/HOMOMORPHIC.md). `loadHe()` gives a person's own key, sealing to windows and labels, and contributions; `Keyholder` and `Duties` say what a keyholder posts and when.
 - Private content that names a `topic` (`app.content.put(x, { topic })`) is sealed for the readers of that topic's own domain. In a log with several private domains it went to the readers of the first one. `group` no longer needs `deduplicate: true`.
 - A device's courier tries each outbox row on its own state first. A row that its receiver refuses rests (a minute, doubling to an hour) and is not written, and no longer holds up the rows beside it.
