@@ -8,3 +8,4 @@ export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_S
 export * from './seats.js'
 export * from './signers.js'
 export * from './deciding.js'
+export * from './rule.js'
