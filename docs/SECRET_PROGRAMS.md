@@ -146,7 +146,7 @@ The file begins with `"clgmix01"` and is otherwise built like §4.2. An output i
 |---|---|
 | If there is a circuit, the program goes the same way and uses the same memory for every secret, and the circuit gives its result | **Lean, over a model** of the interpreter: `same` and `nothing_shown` in `rust/secret/proof/SecretPrograms.lean` |
 | A program that branches on a secret has no circuit | the same file (`refused`, one program); `tests/refused.rs`, one test for each kind of steering |
-| The Rust interpreter is that model | **not proved.** The Rust is written so that Charon and Aeneas may take it. `check.sh aeneas` tries the translation |
+| The Rust interpreter is that model | **not proved.** Charon and Aeneas translate every function of `wires`; eleven functions of the standard library come out as axioms, so `check.sh aeneas` still fails, and no law is proved over the translation |
 | Each simplified gate gives what the gate gives (the proof's premise) | **tested:** 3,000 random graphs, each on all 512 inputs |
 | The interpreter does what WebAssembly does | **tested** against wasmi: every instruction, and 400 random programs |
 | The mixed form and the bits give what the gates give | **tested** on all of the above, and each gate on all inputs up to 5 bits |

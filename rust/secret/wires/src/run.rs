@@ -102,6 +102,14 @@ pub fn piece<X: Values>(x: &mut X, value: X::V, i: u8) -> X::V {
     word::slice(x, value, 8 * i, 8)
 }
 
+/// Where a branch table goes: to its `i`th place, or past its end to `default`.
+fn table_target(targets: &[u32], start: u32, len: u32, default: u32, i: u64) -> u32 {
+    if i < len as u64 {
+        return targets[start as usize + i as usize];
+    }
+    default
+}
+
 impl<V: Copy> Machine<V> {
     pub fn new<X: Values<V = V>>(x: &mut X, program: &Program, steps: u64) -> Self {
         let mut memory = Vec::with_capacity(program.memory.len());
@@ -180,6 +188,16 @@ impl<V: Copy> Machine<V> {
         }
     }
 
+    /// `memory.grow`: the pages there were, or `u32::MAX` where there may be no more.
+    fn grow<X: Values<V = V>>(&mut self, x: &mut X, more: u64, max_pages: u32, zero: V) -> V {
+        let now = (self.memory.len() / PAGE) as u64;
+        if now + more > max_pages as u64 {
+            return x.number(u32::MAX as u64);
+        }
+        self.memory.resize((now + more) as usize * PAGE, zero);
+        x.number(now)
+    }
+
     fn step<X: Values<V = V>>(&mut self, x: &mut X, program: &Program, zero: V) -> Result<(), Why> {
         if self.left == 0 || x.full() {
             return Err(Why::TooLong);
@@ -229,7 +247,7 @@ impl<V: Copy> Machine<V> {
             }
             Op::BrTable { idx, start, len, default } => {
                 let i = steer(x, self.slots[base + idx as usize], Why::Branch)?;
-                self.frames[top].pc = if i < len as u64 { func.targets[start as usize + i as usize] } else { default };
+                self.frames[top].pc = table_target(&func.targets, start, len, default, i);
             }
             Op::Return { src, count } => {
                 let rets = self.frames[top].rets;
@@ -289,13 +307,7 @@ impl<V: Copy> Machine<V> {
             }
             Op::MemoryGrow { dst, delta } => {
                 let more = steer(x, self.slots[base + delta as usize], Why::Length)?;
-                let now = (self.memory.len() / PAGE) as u64;
-                let v = if now + more > program.max_pages as u64 {
-                    x.number(u32::MAX as u64)
-                } else {
-                    self.memory.resize((now + more) as usize * PAGE, zero);
-                    x.number(now)
-                };
+                let v = self.grow(x, more, program.max_pages, zero);
                 self.slots[base + dst as usize] = v;
             }
             Op::MemoryCopy { dst, src, len } => {
