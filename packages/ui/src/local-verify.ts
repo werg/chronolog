@@ -186,13 +186,13 @@ function lawOf(bytes: Uint8Array): Law {
  * checkers. Both are held to this person's own laws too, if there are any. If the log asks for something else one day and the app has no proof of that, or another version of the page's own
  * app has none of such a law, the tab says so and shows nothing: another app than somebody picked, or one without what they ask for, is never shown in silence.
  */
-export function chosen(topic: string, module: string, { kept = keptHere, load = loadApp }: { readonly kept?: Kept; readonly load?: (code: string) => Promise<AppModule> } = {}): Source {
+export function chosen(topic: string, module: string, { kept = keptHere, load = loadApp, verifyCache }: { readonly kept?: Kept; readonly load?: (code: string) => Promise<AppModule>; readonly verifyCache?: Kept } = {}): Source {
   const own = released(topic, module, load), keyOf = (app: LogApplicationSession) => `${app.logId}/${topic}`, lawsAt = (app: LogApplicationSession) => `${keyOf(app)}/laws`
   const lawsOf = async (app: LogApplicationSession) => JSON.parse(await kept.get(lawsAt(app)) ?? '[]') as readonly Law[]
   let last: { readonly of: string; readonly made: Promise<Loaded> } | null = null
   const made = async (app: LogApplicationSession, release: string, laws: readonly Law[]): Promise<Loaded> => {
     const it = await askedOf(app, topic, release), of = JSON.stringify([release, it.of, laws])
-    if (last?.of !== of) last = { of, made: verifyAlternativeUi({ module, release: it.release, specs: [it.spec, ...laws.map(x => new TextEncoder().encode(x.spec))], checkers: it.checkers, cache: kept }).then(async ({ code }) => ({ lean: await load(code), code })) }
+    if (last?.of !== of) last = { of, made: verifyAlternativeUi({ module, release: it.release, specs: [it.spec, ...laws.map(x => new TextEncoder().encode(x.spec))], checkers: it.checkers, ...(verifyCache ? { cache: verifyCache } : {}) }).then(async ({ code }) => ({ lean: await load(code), code })) }
     const { made } = last
     try { return await made } catch (error) { if (last?.made === made) last = null; throw error }
   }
