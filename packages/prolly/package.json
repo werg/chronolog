@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/prolly",
-  "version": "0.22.5",
+  "version": "0.22.6",
   "type": "module",
   "sideEffects": false,
   "exports": {

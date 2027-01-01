@@ -10,6 +10,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.22.6] - 2027-01-01
+
+### Outer shell
+
+- Added `ReleaseAttestation`, persistent SHA-256-keyed `Kept` verification caching, `strictGuard` (pure-Lean `quick: false` Guard code), and dynamic `residualTcb` narrowing (`fallbackRenderer` / `strictGuard`) to `@chronolog/ui/local-verify`.
+- Added optional `pureLean` cross-checking to `CommandGuard` in `@chronolog/ui/guard` so signing-path `means` and `sign` fail closed on any divergence between `quick` and pure-Lean kernel reduction.
+- Added `String.toNat?`, `String.contains`, `String.length`, `String.startsWith`, and `String.endsWith` to `@chronolog/ui/translate` `QUICK`/`KNOWN`, and expanded Radix catalog with 8 primitives (`RxBadge`, `RxChip`, `RxProgress`, `RxTable`, `RxTableRow`, `RxTableCell`, `RxAccordion`, `RxTooltip`).
+
+### On-log modules
+
 ## [0.22.5] - 2027-01-01
 
 ### Outer shell
