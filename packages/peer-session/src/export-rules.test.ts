@@ -2,6 +2,7 @@
 // the same entries: whoever holds the older checkpoint reads it all the same, and goes by the entries once it has them.
 import { bytesToHex } from '@chronolog/canonical'
 import { noRows, SharedMap, type DomainExportData, type DomainRows } from '@chronolog/kernel'
+import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
 import type * as ExportRules from '@chronolog/protocol/export-data'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -15,7 +16,7 @@ vi.mock('@chronolog/protocol/export-data', async original => {
 })
 
 for (const sealed of [false, true]) it(`a checkpoint made by former rules opens the page, and the next one follows it (${sealed ? 'private' : 'public'})`, async () => {
-  const p = await tallyPage(sealed, { exports: { all: {} } }), first = await p.open(p.owner)
+  const p = await tallyPage(sealed, { exports: { all: {} } }), kept = new MemoryBytesStore(), first = await p.open(p.owner, 0, kept)
   await first.write('tally', 'vote', 'ann')
   await p.settle(first)
   p.clock.t++
@@ -35,8 +36,8 @@ for (const sealed of [false, true]) it(`a checkpoint made by former rules opens 
   expect(await reader.query('tally', null)).toEqual({ ann: 1 })
   const former = reader.status.wrongRoots[0]!.stateRoot
 
-  // Its signer goes on from it too, and what it signs next is what the entries give
-  const owner = await p.open(p.owner, 60_000)
+  // Its signer goes on from it too, and what it signs next is what the entries give. (By the same store: a key signs nothing more without the journal of what it signed)
+  const owner = await p.open(p.owner, 60_000, kept)
   await owner.write('tally', 'vote', 'ben')
   await p.settle(owner, reader)
   expect(await reader.query('tally', null)).toEqual({ ann: 1, ben: 1 })

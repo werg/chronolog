@@ -228,6 +228,9 @@ export function createPeerMediaAndStreams(
   let makingOffer = false
   let ignoreOffer = false
   let isSettingRemoteAnswerPending = false
+  // `negotiationneeded` came before there was anybody to send an offer to. Werift says it once until an answer settles it, also for the
+  // fixed channels that the first answer settled: the next change would go unsaid, so it asks for its offer itself (`changed`).
+  let missedNeed = false
   let pendingCandidates: Array<PeerIceCandidate | null> = []
   let negotiateTail: Promise<void> = Promise.resolve()
   let restartTimer: ReturnType<typeof setTimeout> | undefined
@@ -400,9 +403,16 @@ export function createPeerMediaAndStreams(
   const progressEvents = ['signalingstatechange', 'icegatheringstatechange', 'connectionstatechange'] as const
 
   const onNegotiationNeeded: EventListener = guarded(() => {
-    if (!inBand || closed || sessionSignal.aborted) return
-    void enqueueOffer(false)
+    if (closed || sessionSignal.aborted) return
+    missedNeed = inBand === null
+    if (!missedNeed) void enqueueOffer(false)
   }, reportError)
+  /** The application's media changed. What it does to its sender in the same turn is done before the offer. */
+  const changed = (): void => {
+    if (!missedNeed) return
+    missedNeed = false
+    void enqueueOffer(false)
+  }
 
   const onIceCandidate: EventListener = guarded((event: Event) => {
     if (!inBand || closed || sessionSignal.aborted) return
@@ -516,15 +526,20 @@ export function createPeerMediaAndStreams(
     },
     addTrack(track, ...streams) {
       if (!this.available || !inBand) throw new Error('WEBRTC_MEDIA_UNAVAILABLE')
-      return connection.addTrack!(track, ...streams)
+      const sender = connection.addTrack!(track, ...streams)
+      changed()
+      return sender
     },
     removeTrack(sender) {
       if (!this.available || !inBand) throw new Error('WEBRTC_MEDIA_UNAVAILABLE')
       connection.removeTrack!(sender)
+      changed()
     },
     addTransceiver(kindOrTrack, init) {
       if (!this.available || !inBand) throw new Error('WEBRTC_MEDIA_UNAVAILABLE')
-      return connection.addTransceiver!(kindOrTrack, init)
+      const transceiver = connection.addTransceiver!(kindOrTrack, init)
+      changed()
+      return transceiver
     },
     getTransceivers() {
       return connection.getTransceivers?.() ?? []

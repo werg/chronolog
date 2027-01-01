@@ -71,7 +71,8 @@ const transformRtp: NonNullable<RtcPeerConnection['transformRtp']> = (end, direc
     // One that fails is lost, like one on the network
     return tail = tail.then(async () => {
       try {
-        const payload = await transform(packet.payload)
+        // (A Node Buffer's `slice` and `buffer` are of the memory that it shares with others: a transform gets bytes of its own)
+        const payload = await transform(new Uint8Array(packet.payload))
         if (payload === null) return
         packet.payload = Buffer.from(payload)
         await give(packet)

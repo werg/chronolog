@@ -156,6 +156,18 @@ describe('native WebRTC interoperability', () => {
     } finally { await Promise.all([left.close(), right.close()]) }
   })
 
+  it('gives the transform of a packet bytes of its own, and none of the memory that Node buffers share', async () => {
+    const connection = createNativePeerConnection({}, { iceUseTcp: false }), given: Uint8Array[] = [], out: number[][] = []
+    try {
+      const receiver = { kind: 'audio', emitReceiveRtp: (_track: unknown, packet: RtpPacket) => { out.push([...packet.payload]) } }
+      connection.transformRtp!(receiver, 'receive', async payload => { given.push(payload); return payload.slice(1) })
+      const shared = Buffer.from([9, 9, 9, 1, 2, 3, 9])
+      receiver.emitReceiveRtp({}, new RtpPacket(new RtpHeader({ payloadType: 96 }), shared.subarray(3, 6)))
+      await vi.waitFor(() => { expect(out).toEqual([[2, 3]]) })
+      expect([Buffer.isBuffer(given[0]), given[0]!.byteOffset, given[0]!.buffer.byteLength]).toEqual([false, 0, 3])
+    } finally { await connection.close() }
+  })
+
   it('aborting the native session wakes a blocked frame reader and closes its channel', async () => {
     const signals = signalingPair(), controller = new AbortController()
     const factory = () => createNativePeerConnection({}, { iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceUseIpv6: false, iceUseTcp: false })

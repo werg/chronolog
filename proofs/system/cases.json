@@ -29195,6 +29195,61 @@
    "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
    "maxFuel": 50000000,
    "maxMemoryBytes": 16777216
-  }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "posix-v1/dup-free.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-d232acd2c3272602fe2e82ce3bea80e396c88747a80791d553bb11c304e16435",
+     "bin": "prog",
+     "module": "posix-v1/dup-free.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "run": "db8307e63109dc963c7e9cd24417d6dfd428cbb3c05e4704820abe214f6508a3",
+  "leaves": [
+   "0301af32e124c02391831b3d581026ea560b5ce07837a2836cf3d279781144f2",
+   "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
+   "cafb09732380cb016820a5b8d9224a5d55be70d42c3c73597956e0fb63dc957e",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "e6fe7456138677876afc84d978b7b736f10b2d6fdd588d226539246212be7cc3",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "b80a6224f702b30dfcbeecd9c2af9cb2688a3ab660db03cc4649445f2524fe47",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "cb75864f4dd81b64b81c72fa016ddb7a7d696ed4e32a17cccf3eb2b55bd79f86",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "e37ed01137a5f31d53aeea149b56238e0e40b048ee3640aea3737e895379ff6f",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "11e32fcc6ea1c7db68262306d29ffedbf5160af0b42e9ff4f6338cf1e0cc0cf4"
  }
 ]

@@ -458,14 +458,15 @@ describe('a live run on a log', () => {
     serveLiveTopic(port2)
     const options = { topic: 'feed', neutral: 0, hz: 100, segment: 1000 }, la = await openLiveTopic<Game>(a, options)
     lives.push(la)
-    await expect.poll(async () => { await la.step(2); return la.tick }, { interval: 5 }).toBeGreaterThan(5)
-    // From here on the player does no step, so no frame of it can come
     for (const more of [{}, { worker: port1 }]) {
+      await expect.poll(async () => { await la.step(2); return la.tick }, { interval: 5 }).toBeGreaterThan(stateOf(a).tick + 5)
+      // From here on the player does no step. A frame of one would have whoever watches run ahead of the log, as they should while somebody plays
+      const { frames } = la.counts
       const lb = await openLiveTopic<Game>(b, { ...options, ...more })
       lives.push(lb)
       expect((await lb.step(0))!.picture).toEqual(stateOf(b))
-      await la.step(2)
       await la.seal()
+      expect(la.counts.frames).toBe(frames)
       const end = stateOf(a).tick
       expect(end).toBeGreaterThan(lb.sealed)
       await expect.poll(async () => { await b.sync(); return lb.sealed }, { timeout: 15_000 }).toBe(end)

@@ -12090,6 +12090,7 @@ export class LogSession {
     locked: (domain, run) => this.#withDomainLock(domain, run),
     ownBaseHolds: domain => this.#ownBaseHolds(domain),
     stateAsOf: (...args) => this.#stateAsOf(...args),
+    rowsWithExports: (...args) => this.#rowsWithExports(...args),
     makeOwnBase: (...args) => this.#makeOwnBase(...args),
     noteWrongRoot: wrong => { this.#noteWrongRoot(wrong) },
     keepPast: base => { this.#keepPastCheckpoint(base) },
@@ -12697,13 +12698,13 @@ export class LogSession {
     return { own, before }
   }
 
-  /** The state of `engine`, which folded `count` entries since the base, the last of them `entries`, as this device's own base; null where something before the cut may still change. */
-  #makeOwnBase(domain: string, facts: readonly FoldItem[], count: number, engine: DomainFoldEngine, throughMs: number | null, before: OwnBase | undefined): { readonly record: OwnBase; readonly base: LogBase } | null {
+  /** The state of `engine`, which folded `count` entries since the base, the last of them `entries`, as this device's own base; null where something before the cut may still change. `rows`: its rows, with the exports where the root is compared with a signed one. */
+  #makeOwnBase(domain: string, facts: readonly FoldItem[], count: number, engine: DomainFoldEngine, throughMs: number | null, before: OwnBase | undefined, rows = engine.rows()): { readonly record: OwnBase; readonly base: LogBase } | null {
     if (throughMs === null || (facts.length === 0 && before === undefined) || this.#entries.unread(domain) !== undefined || this.#at.prunedBehind.has(domain) || this.#rereading.has(domain) || this.#checkpointStale.has(domain) || this.#lacksHistory(domain) !== null || this.hasOwnUndecided(domain, throughMs)) return null
     const log = this.#logRows(domain, count), { cut, positionMs } = standingAt(this.#authorityView!, domain, throughMs, log)
     if (cut.authorityMs > (this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
     if (this.#lagsBehind(engine, domain, positionMs)) return null
-    const state = this.#states.save(domain, engine.rows(), positionMs, log), base = baseOf(this.logId, domain, { stateRoot: state.root, cut }, { log, state, before: this.#votesBefore(domain, throughMs) })
+    const state = this.#states.save(domain, rows, positionMs, log), base = baseOf(this.logId, domain, { stateRoot: state.root, cut }, { log, state, before: this.#votesBefore(domain, throughMs) })
     const earlier = earlierParts(facts.map(r => r.id), engine.listOutcomes(), ids => this.#keepSteps(ids.map(id => ({ id, t: 0 }))), before?.earlier)
     this.#states.parts(domain).put(earlier)
     const on = this.#publishedBase(domain)

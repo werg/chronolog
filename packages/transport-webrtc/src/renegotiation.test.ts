@@ -190,6 +190,24 @@ describe('W3C Perfect Negotiation and dynamic app:* streams', () => {
     stop.abort()
   })
 
+  it('offers a track although the connection said that it needs an offer before anybody could take one', async () => {
+    const stop = new AbortController(), pc = new MockPeerConnection(), sent: RtcSignalMessage[] = []
+    const runtime = createPeerMediaAndStreams(pc, stop.signal, { onUnexpectedPreAuthChannel() {} })
+    // Werift says it once, and not again for what changes before an answer came
+    pc.dispatchEvent(new Event('negotiationneeded'))
+    const handle = runtime.attachInBandSignaling({ polite: false, async send(msg) { sent.push(msg) } })
+    await new Promise(resolve => { setTimeout(resolve, 0) })
+    expect(sent).toEqual([])
+    runtime.media.addTrack({ kind: 'audio' })
+    await vi.waitFor(() => { expect(sent).toEqual([{ kind: 'description', description: { type: 'offer', sdp: 'v=0\r\no=offer\r\n' } }]) })
+    // From then on it is for the connection to say
+    await handle.receive({ kind: 'description', description: { type: 'answer', sdp: 'v=0\r\no=answer\r\n' } })
+    runtime.media.addTrack({ kind: 'audio' })
+    await new Promise(resolve => { setTimeout(resolve, 0) })
+    expect(sent).toHaveLength(1)
+    stop.abort()
+  })
+
   it('gives up an unanswered offer only after a full quiet window, rolls it back and reports it', async () => {
     vi.useFakeTimers()
     const stop = new AbortController()

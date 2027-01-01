@@ -1,5 +1,5 @@
 import { perfCount, nameInKey } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine, type DomainRows } from '@chronolog/kernel'
 import { BYTES_STORE_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { checkpointBaseRecord, type CheckpointBaseRecord, type LogBase, unsigned } from './log-session-checkpoint-format.js'
@@ -27,7 +27,7 @@ const HISTORY_ROOM_BYTES = 256 * 1024 * 1024
 export interface Piece { readonly until: ReadonlyMap<string, number>; pages: number }
 interface Base { readonly record: OwnBase; readonly base: LogBase }
 interface Unchecked { readonly domain: string; readonly base: LogBase }
-interface StateAsOf { readonly engine: DomainFoldEngine; readonly count: number }
+interface StateAsOf { readonly engine: DomainFoldEngine; readonly count: number; readonly positionMs: number }
 
 /** What the own reading takes of a session, of the one that shows the state as of the one that reads. */
 export interface OwnReadingAccess {
@@ -58,7 +58,9 @@ export interface OwnReadingAccess {
   locked<T>(domain: string, run: () => Promise<T>): Promise<T>
   ownBaseHolds(domain: string): Promise<boolean>
   stateAsOf(domain: string, throughMs: number, authorityMs: number): Promise<StateAsOf | 'later' | null>
-  makeOwnBase(domain: string, facts: readonly FoldItem[], count: number, engine: DomainFoldEngine, throughMs: number, before: OwnBase | undefined): Base | null
+  /** The rows of a state with what its topics export, as they are under a signed root. */
+  rowsWithExports(domain: string, engine: DomainFoldEngine, positionMs: number): Promise<DomainRows>
+  makeOwnBase(domain: string, facts: readonly FoldItem[], count: number, engine: DomainFoldEngine, throughMs: number, before: OwnBase | undefined, rows: DomainRows): Base | null
   noteWrongRoot(wrong: WrongRoot): void
   /** A signed state that reads of the past start from. */
   keepPast(base: LogBase): void
@@ -139,9 +141,11 @@ function whenQuiet(main: OwnReadingAccess, host: LogServiceApi): LogServiceApi {
 async function ownBaseAt(alone: OwnReadingAccess, domain: string, at: LogBase): Promise<{ readonly own: Base; readonly published: LogBase | undefined } | 'later' | null> {
   const { throughMs, authorityMs } = at.cut, state = await alone.stateAsOf(domain, throughMs, authorityMs)
   if (state === 'later' || state === null) return state
+  // Whoever signed the root signed the exports too, and they can take a while: nothing is read of the session before they are here
+  const exported = await alone.rowsWithExports(domain, state.engine, state.positionMs)
   const { settledHistory, startedOwn, ownBases, checkpointBases } = alone.own(), started = startedOwn.get(domain), made = ownBases.get(domain) ?? started?.own
   const rows = (settledHistory.get(domain) ?? []).map(({ factId, entry }) => ({ id: factId, t: entry.head.at! })), before = made === undefined || made === started?.own ? 0 : rows.findLastIndex(r => r.id === made.record.last) + 1
-  const own = alone.makeOwnBase(domain, rows.slice(before, state.count), state.count, state.engine, throughMs, made?.record)
+  const own = alone.makeOwnBase(domain, rows.slice(before, state.count), state.count, state.engine, throughMs, made?.record, exported)
   return own === null ? null : { own, published: started === undefined ? checkpointBases.get(domain) : started.published }
 }
 

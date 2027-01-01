@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createInputHasher, discoverTestFiles, lookupEntry, saveEntry, sliceShard } from '../../../tools/incremental-vitest.ts'
@@ -78,7 +78,8 @@ describe('incremental-vitest', () => {
       const digest = (): string => createInputHasher(dir, { platform: 'linux', arch: 'x64', nodeVersion: '24.0.0' }).digestOf('packages/ui/src/view.test.ts')
       let before = digest()
       for (const named of ['proofs/system/cases.json', 'scripts/help.ts', 'scripts/more.ts', 'specs/tla/Log.tla', 'packages/peer-session/src/session.ts']) {
-        write(named, `${named} is another one`)
+        // What it imports stays, since the next one is reached only by that
+        appendFileSync(join(dir, named), `// ${named} is another one\n`)
         const after = digest()
         expect(after, named).not.toBe(before)
         before = after

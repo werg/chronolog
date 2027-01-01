@@ -270,7 +270,8 @@ describe('batch program extensions (C10 spends, C11 over, C5 laws & tested, Give
   })
 
   it('charges a topic for what the checker of its tested law computes, and refuses what its fuel does not reach for', async () => {
-    const ABOVE = 'b1'.repeat(32), CHILD = MODULE, QUICK = 'cc'.repeat(32), SLOW = 'dd'.repeat(32), ENDLESS = 'ee'.repeat(32)
+    // Names that no other test here gives to other bytes: what is compiled is kept by its name
+    const ABOVE = 'b1'.repeat(32), CHILD = MODULE, QUICK = 'c1'.repeat(32), SLOW = 'c2'.repeat(32), ENDLESS = 'c3'.repeat(32)
     const [above, child] = await Promise.all([load(aboveOf(WASM), {}, ABOVE), load(WASM, {}, CHILD)])
     // One round, 1,000,000 and 2^31 - 1: the last takes more than any ask here gives
     const checkers = new Map([[QUICK, tinyCheckerWasm(1)], [SLOW, tinyCheckerWasm(1, [0xc0, 0x84, 0x3d])], [ENDLESS, tinyCheckerWasm(1, [0xff, 0xff, 0xff, 0xff, 0x07])]])

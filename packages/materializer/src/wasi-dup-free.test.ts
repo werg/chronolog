@@ -8,7 +8,7 @@ afterEach(() => { clearWarmContinuationInstances() })
 
 const BADF = 8, EXIST = 20, INVAL = 28, ONLY_FREE = 2, CLOEXEC = 0x80000
 const FUNCTIONS = '(import "wasi_ext" "fd_flags" (func $fd_flags (param i32 i32 i32) (result i32)))'
-const says = (...calls: string[]): Promise<string> => prints(calls.join(' '), 100, undefined, '', FUNCTIONS)
+const says = (...calls: string[]): Promise<string> => prints(calls.join(' '), 20, undefined, '', FUNCTIONS)
 const dup = (from: number, to: number, flags = ONLY_FREE) => num($('dup2', from, to, flags))
 
 it('takes a free number and leaves a taken one as it is', async () => {
