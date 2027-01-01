@@ -100,9 +100,10 @@ A rule holds back the words or acts it names, at its place and below. Its `ways`
 | none | nobody: sealed |
 
 - **Which rules are asked:** those from the place up to the nearest one that governs itself (§3), by the rows before the entry. For a power given above that, those from there up to `/` too. A rule without ways is always asked below its place. All that are asked must pass.
-- A rule below `/` without `above` can be written only by who governs above.
+- A rule below `/` that has ways but not `above` can be written only by who governs above.
 - `may` takes words and the names of acts: `settings.order`, `registry`, `words`, `release`. So whatever has a seal today still can have one.
 - What a place has decided by `agree` is done with the words that rule holds back, there and below, and nowhere else. So whoever makes such a rule must have those words, or the decision of the rule in force.
+- A rule without ways is written by whoever has `seal` or `govern` at its place, and is `fixed` by that. So a place can seal itself, somebody strictly above can lift it, and at `/` nobody can.
 - **`fixed`**: nobody at the place or below changes or ends it; those above can. All rules there have to pass, so a stricter one may be added and none gets around it. A fixed rule about `govern`, with its voters and its wait, is a **constitution**. Laws aren't enough for that: they speak of what programs answer, and a quorum could hand itself to one person.
 
 ## 3. A subtree that governs itself
@@ -132,7 +133,7 @@ Each has a test that fails without its guard, and a state in the models (§13).
 2. **Up through what the root relies on:** the topic where its votes are counted, a source it lets people in by, a release it follows. What stands above relies on is worked out from the rows. Whatever changes the program there, its settings, or whether those who count can write there, by whichever row, takes the rule of whoever relies on it too. Other grants there ask nobody. Otherwise a subtree that holds the topic of the root's votes could forbid the root to vote.
 3. **Its own judge.** Whether a program keeps a law is judged by the checkers of the place that asked for the law, and a name in a list is looked up where the list was written. A place may add checkers and names for what it asks itself.
 4. **Lockout as a veto.** If somebody's removal leaves a subtree too few voters, it is done all the same: those above can name new ones. Only the rule about `govern` at `/` refuses a change that leaves fewer than it needs, unless the same entry lowers the number or names others.
-5. **Noise.** Proposals and their clearing are for each place, within a share that the place above gives. Only another rule about who votes clears them, and no newcomer does.
+5. **Noise.** Proposals and their clearing are for each place, within a share that the place above gives. Ending or replacing a rule clears the proposals that have a ballot for it or were to replace it, and nothing else does: no newcomer, and no other rule.
 6. **A veto for ever.** Whoever a change removes can't stop it, and what was stopped and is decided again can't be stopped by the same people for 150 days after.
 7. **Beginning.** Whoever introduces a topic owns it by a power: `{ who: '@owner', may, at: 'games/*' }` says what children begin with.
 8. **Counting people in two places.** The name under which somebody votes is hashed with the place.
@@ -183,7 +184,7 @@ E = { of: who, need: number | { part, of }, least?, each?, acts?, keys?, notAuth
 `need` as a number is *at least*; as a part it is *strictly more than*, of all or of those who voted. It may be any number of them, `f + 1` included, and nobody assumes a majority. `together`: met by the signatures in one entry. `vote`: decided when the vote closes. `wait`: how long after; if voices fall away and others make up for them, it begins again. `stop`: who may stop it meanwhile. `acts`, `keys`: for which acts, and which kinds of keys (a passkey). `votes`: the topic where voices stand, if not here; more than 64 voters need one. `from`: the page that may ask, with `together`, so that no other site opens the window.
 
 - A proposal has one **ballot** for each rule that it needs: a fixed rule beside a place's own, or what the root relies on, asks two sets of people. A voice is given once and counts in each.
-- Nobody is added after the proposal. Whoever is gone when it is carried counts no more, and the number needed stays.
+- Nobody is added to a ballot after it opens. If a rule comes in that holds back what is still open, the proposal gets a ballot for it, in which voices already given count if they are theirs. Two proposals about the same thing are decided each by its own voices. Whoever is gone when it is carried counts no more, and the number needed stays.
 - **Where a rule counts people, each counts once,** together with their agents, and an agent can give its person's voice if it was lent. An agent that a rule names, itself or by a group, counts by itself. `each: 'agent'` counts all by the head. `notAuthor` leaves out the author and their agents.
 - **A voice is a power of the rule that counts it.** Letting somebody in among those who count takes that rule's own decision, unless a sign-in service vouches for them. Otherwise one person with `admit` lets in a hundred keys and decides.
 - A voice can be handed on. If too few are left at `/`, `fallback` puts new voters in their place, after a wait, and does nothing else.
@@ -351,6 +352,7 @@ Models before code. Each step lands whole and deletes what it replaces.
 In `specs/tla`, each with the head that says what its guards are and what it leaves out:
 
 - `PowersModel`, over `/`, `g`, `g/x`, `h`, with people, an agent, a tenant's newcomer and a group: `NoEscalation` (also of a thief with a stolen key), `EveryRightHasARoot`, `LoanLeavesNothing` for tied loans, `MadeByReachesAll` for the others, `LineIsLeast`, `ChildStaysBelow`, `RootReaches`, `TenantsPeopleStayThere`.
+- `PowersProposals`, with two proposals at one place, and with a seal between `/` and a place that governs itself: `DecidedByItsOwnVoices`, `NoBallotOfAnEndedRule`, `NothingElseIsCleared`, `RulesOfNowAreMet`, `ReplacesWhatStands`, `SealHolds`.
 - `PowersRules`, with rules at `/` and `g`: `DecidedWhereItCounts`, `OnlyVotersMakeVoters`, `OneBodyOneVoice`, `FixedRuleHolds`, `NoticeKept`, `RootIsNeverHeldUp`, `NoStopForEver`, `ReliedOnNeedsBoth`.
 - `PowersFinality`: what it would take to let a domain in its authors' order be final ahead of the authority. No code does that.
 - `PowersLimits`: a count is a function of the set of entries, in whatever order they came.

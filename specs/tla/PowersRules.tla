@@ -34,7 +34,7 @@
 \* Liveness is said as an invariant: `CanCarry` and `CanPropose` are the whole guards of these acts, but for the bounds of
 \* the model, which ENABLED would count as well.
 \*
-\* Left out: two proposals at one place at once, parts instead of numbers, `vote`, `least`, voices handed on, `fallback`, people who leave by themselves, and
+\* Left out: two proposals at one place at once and seals (PowersProposals), parts instead of numbers, `vote`, `least`, voices handed on, `fallback`, people who leave by themselves, and
 \* more than one clock. Nobody runs out of time within MaxTime: what needs more rounds of waiting isn't seen. MaxMade bounds
 \* the proposals, Acts what they are about.
 EXTENDS Naturals, FiniteSets
