@@ -54,6 +54,7 @@ Liveness needs `2f + 1` keyholders online and honest. If more than `f` are away,
 - **Metadata stays visible** to the readers of the domain: who contributed, when, to which round, and the size of everything. Whoever uses the same intake secrets twice (§8.3) shows that both are from one person.
 - **Adaptive corruption inside an epoch is not defended** beyond the bound `f`. Keyholders are known while they serve.
 - **Differencing is the program's business.** The keyholders enforce scope, how many numbers come out, whether single contributions may be opened, one fixed set of inputs for each round and a least number of them. Whether two releases together say more than each alone is decided by the program that the round is scoped to.
+- **`minContributions` counts contributions, not honest people.** Whoever brings all but one of them knows their own, and takes them off the sum: what is left is the one honest contribution. A least number helps only as far as the program sees to who may contribute and how often, and even then not against that many who collude.
 - **Only sums.** What comes out of a round is linear in what was checked: sums, weighted sums, sums of neighbouring places. No product of two people's numbers, no comparison, no answer of one bit ("under the limit or not") without the sum. §13.7 says what a product would take.
 - **A contribution is good for one round and one epoch.** What is asked of it is fixed before it is given.
 
@@ -533,7 +534,7 @@ The path of the row is in `give`. So a contribution copied into somebody else's 
 
 *Hidden.* Prio3 hides every contribution if one aggregator is honest, whatever the others and the contributors do ([DPRS23](https://petsymposium.org/popets/2023/popets-2023-0126.pdf), Theorem 4.3). With `f` corrupt seats there is a subset `H` without any of them (§5.2). It is the honest aggregator. Its seed is unknown to the adversary, as `K_H` is hidden by ML-KEM under a key that only its members have. The public share is one more corrupt aggregator. The theorem lets the adversary choose the check key, but demands that it is fixed before contributions are made: here it follows from seeds that are fixed when the epoch is ready.
 
-*Right.* Prio3 leaves every invalid contribution out if all aggregators follow the protocol and the contributors do not know the check key (Theorem 4.2). All follow it, since what a subset says is settled by `f + 1` equal posts and so is the correct value (§5.5), though `f` of its members may lie. The check key needs `coin_H`, which the adversary cannot have before an honest seat posts it, and that happens after the contributions are fixed (§9.1).
+*Right.* Prio3 leaves every invalid contribution out if all aggregators follow the protocol and the contributors do not know the check key (Theorem 4.2). All follow it, since what a subset says is settled by `f + 1` equal posts and so is the correct value (§5.5), though `f` of its members may lie. The check key needs `coin_H`, which the adversary cannot have before an honest seat posts it, and that happens after the program has fixed the inputs (§9.1).
 
 *Not stopped.* Every subset has `f + 1` honest members or more. What a contributor sends cannot split them: a key and a ciphertext give all of them the same bytes (§5.7), and content is the same for all.
 
@@ -582,7 +583,7 @@ By committee:
 | `least` of `choose`: no blank votes | yes | no, but one sees how many |
 | A whole demand curve in one bid | yes | one price and quantity in a contribution. A curve is several, each with its own budget (§13.4) |
 | `n = 13` | yes, with room for few ciphertexts | no |
-| Keyholders' steps | three before anybody can contribute (seen, parts, sum), then four (seen, header, shares, result) | none before, then five (seen with coins, checks, header, shares, result), and content for each contribution |
+| Keyholders' steps | three before anybody can contribute (seen, parts, sum), then four (seen, header, shares, result) | none before, then six (seen, coins, checks, header, shares, result), and content for each contribution |
 | Who can check that an input was valid | anybody, from its proof | keyholders. Others see that the posted shares say so |
 
 The last line gives away less than it seems: with ciphertexts, too, a result was the word of `f + 1` keyholders, and `f + 1` who collude read everything in either design.
@@ -595,15 +596,16 @@ The last line gives away less than it seems: with ciphertexts, too, a result was
 
 An **opening** is a row with the record `Opening` (§11.1): the round, its inputs, and what is to come out. **The first one of a round that is taken in closes it:** its inputs are those of every later one. Each step waits until the one before is settled and closed in the `he` domain.
 
-1. **Seen, and the check key.** When the opening's row is final, so that no input can change, the seats say so (`HeSeen`, §12.2). With it, if it is the round's first, each seat posts `coin_{A,rid}` for its subsets (`HeReveal`). Once every subset's coin is settled, the round has its check key
+1. **Seen.** When the opening's row is final, the seats say so (`HeSeen`, §12.2). With `f + 1` the program takes it in, and writes the first one of a round into the round's row (`first`, §12.3). That fixes the inputs (§9.3).
+2. **The check key.** Once `first` is closed in the `he` domain, each seat posts `coin_{A,rid}` for its subsets (`HeReveal`), and not with its own `HeSeen`: until the program has taken one in, another opening may become the first, with inputs that were written since. When every subset's coin is settled, the round has its check key
 
    ```text
    check = H("check-key", coin_{A_0,rid} ‖ … ‖ coin_{A_{S−1},rid})                    Prio3's verify_key
    ```
 
-   **No honest seat posts a coin before it has seen the inputs final.** That the contributors did not know the key rests on it.
-2. **Checked.** For each of its subsets `A_r` a seat derives `K_r`, and from it `seed_r`, `blind_r` for every input, runs `Prio3.verify_init` as aggregator `r + 1`, and posts the verifier shares of all whole inputs, one after the other, as one content (`HeSubsetMsg`, kind `verify`).
-3. **Counted.** When all subsets are settled, everybody can say which inputs count (§9.2). Each seat posts that (`HeHeader`), and it is settled by `f + 1`.
+   **No honest seat posts a coin before the inputs are fixed.** That the contributors did not know the key rests on it.
+3. **Checked.** For each of its subsets `A_r` a seat derives `K_r`, and from it `seed_r`, `blind_r` for every input, runs `Prio3.verify_init` as aggregator `r + 1`, and posts the verifier shares of all whole inputs, one after the other, as one content (`HeSubsetMsg`, kind `verify`).
+4. **Counted.** When all subsets are settled, everybody can say which inputs count (§9.2). Each seat posts that (`HeHeader`), and it is settled by `f + 1`.
 
 ### 9.2 Who counts
 
@@ -619,7 +621,7 @@ The header has the number of inputs, how many counted, the sum of their weights,
 
 **What a prefix takes:** every row whose path begins with the steps of `prefix` and has more, in ascending order of the bytes of the paths' canonical CBOR (so of two keys the shorter comes first). These steps are compared whole, since a path's CBOR begins with its length and none begins with the bytes of a shorter one. With `begins`, the step after them also has to be of the same kind, text or bytes, and its bytes have to begin with those of `begins`. That is for programs whose rows have one step, a key such as `cast/<round>/<person>`, as the contracts of the ledger do: `prefix` is then the empty list and `begins` the bytes `cast/<round>/`. A program ends `begins` with a separator or after parts of fixed length, so that `cast/1` does not take the rows of `cast/10`, and puts what people choose only behind it. Then nobody gets a row under the prefix of another round.
 
-Inputs are read from the final state that has the first opening's row, in the same topic. So a row that is not there is missing and not late. A program leaves the rows that an opening names as they are until its result or refusal is there. A round has at most 16,384 inputs; with more, or none, the header says that none counted.
+**Inputs are read from one state: the final one right after the entry that wrote the first opening's row,** in the same topic. (If several entries wrote that row with the same bytes, the earliest in the order.) Many later states have the row as well, and may have other contributions. So a row that is not there is missing and not late, and what changes afterwards changes no input. A program still leaves the rows that an opening names as they are until its result or refusal is there, so that a seat that comes later finds them. A round has at most 16,384 inputs; with more, or none, the header says that none counted.
 
 ```text
 openRef = H("opening", u32le(len topic) ‖ topic ‖ u32le(len path) ‖ path ‖ H("row", bytes of the row's value))
@@ -638,11 +640,11 @@ A single place is `[j, j]`. A range says how many stand at a price or above with
 
 ### 9.4 From an opening to its result
 
-4. **Taken.** Once the round has its header, the program judges every opening that was seen, in the order of the log. It refuses it if the inputs are not those of the first (`inputs`), if fewer than `minContributions` counted (`few`), if the round has ended (`ended`), if it asks for `each` and the round says no, for more numbers than are left of `numbers`, or for more than 4,096 at once (`budget`), or if a range is none or a sum could reach `2^64` (`bound`): the sum of weights, 1 for `each`, times the most that a range of one input can have, which is `most` for `choose` and `order`, `most·(hi − lo + 1)` for `numbers`, and `2^bits + 2^{2·bits}` for `spread`. Otherwise its numbers are taken off and it is taken.
-5. **Shares.** For a taken opening alone, a seat posts for each of its subsets the same sums over the subset's output shares, in `Field128` (`HeSubsetMsg`, kind `share`).
-6. **Result.** When they are settled, each seat adds them to those of aggregator 0 and posts the numbers (`HeResult`). **The result counts when `f + 1` seats posted the same,** and the program writes its rows (§12.3).
+5. **Taken.** Once the round has its header, the program judges every opening that was seen, in the order of the log. It refuses it if the inputs are not those of the first (`inputs`), if fewer than `minContributions` counted (`few`), if the round has ended (`ended`), if it asks for `each` and the round says no, for more numbers than are left of `numbers`, or for more than 4,096 at once (`budget`), or if a range is none or a sum could reach `2^64` (`bound`): the sum of weights, 1 for `each`, times the most that a range of one input can have, which is `most` for `choose` and `order`, `most·(hi − lo + 1)` for `numbers`, and `2^bits + 2^{2·bits}` for `spread`. Otherwise its numbers are taken off and it is taken.
+6. **Shares.** For a taken opening alone, a seat posts for each of its subsets the same sums over the subset's output shares, in `Field128` (`HeSubsetMsg`, kind `share`).
+7. **Result.** When they are settled, each seat adds them to those of aggregator 0 and posts the numbers (`HeResult`). **The result counts when `f + 1` seats posted the same,** and the program writes its rows (§12.3).
 
-Later openings of the round begin with their `HeSeen` and go on with step 4: nothing is checked twice. An opening that is taken is finished, also when its round ends meanwhile. A refusal is settled as everything else, and is a row too: a program that waits learns that nothing will come.
+Later openings of the round begin with their `HeSeen` and go on with step 5: nothing is checked twice. An opening that is taken is finished, also when its round ends meanwhile. A refusal is settled as everything else, and is a row too: a program that waits learns that nothing will come.
 
 **Why no seat gives a share before the program has taken the opening.** Seats that each reckoned by what they know could start on two openings of which only one fits `numbers`, and one honest seat's shares are enough to have opened it.
 
@@ -829,7 +831,7 @@ Each is under a table and a key, as in docs/STATE_TREE.md. The program writes a 
 | `convicted`, `u64be number ‖ u8 seat` | `{dealer, deal, to}` | §5.4 |
 | `root`, `domainId ‖ u64be day ‖ u32be windowMs ‖ u8 seat` | `{root}` | the seat's first `HeDayRoot` |
 | `intake`, `u64be number` | `{eid, digest, cas}`: the list of §5.7 | confirmed; only with `n ≤ 10` |
-| `round`, `rid` | `{eid, endsMs}`; then, once, `check`: the check key; then, once, `header: {inputs, included, weight, bits}` | the round is taken in; all coins are settled; `f + 1` equal `HeHeader` |
+| `round`, `rid` | `{eid, endsMs}`; then, once, `first`: the `openRef` of its first opening; then, once, `check`: the check key; then, once, `header: {inputs, included, weight, bits}` | the round is taken in; an opening of it is taken in; all coins are settled; `f + 1` equal `HeHeader` |
 | `label`, `lid` | `{kind: "named", eid, pkid, cas}` or `{kind: "window", eid, domain, day, window, windowMs, endsMs}`; then, once, `open`: the digest of §11.2 | the key counts, or the window is wanted; open |
 | `open`, `boxId` | `{lid, key: bstr32 \| null}`. Null: it opens to nothing, for everybody alike | `HeUnseal` |
 | `result`, `openRef` | `{round, count}` | `f + 1` equal `HeResult` |
@@ -859,12 +861,12 @@ An epoch's rows but for `convicted` and `dissent` go from a day after its tail o
 | `HeOpen` | a complaint of that box is open and the box has the hash | opens the box, judges all of it by that deal's commitments, convicts one of the two, voids what still stands of it. That runs ML-KEM-768 encapsulation and BLAKE3, and is rare |
 | `HePass` | the epoch is not ready, and the complaint or the turn of at least one rank is open | at `f + 1`: the next dealer's turn, or the box's subsets are voided |
 | `HeLack`, `HeHand` | the epoch is ready and the seats are in the subsets; for `HeHand`, `to` lacks them | keeps the lack. A hand changes nothing: it is for its receiver |
-| `HeSeen` | the seat is of the epoch that the row names | at `f + 1`: a request's epoch has to be ready with enough time left (`ended`), and a round possible (`bound`); an opening has to stand in the domain and topic of its round's scope, and the round's row has to be there (else `scope`). A round that has its header judges it at once, another keeps it (§9.4). **A request that stood elsewhere than its scope says is refused as an entry and leaves no row:** its `rid` or `lid` is that of the real one, so whoever copied it into a topic of their own could block that |
+| `HeSeen` | the seat is of the epoch that the row names | at `f + 1`: a request's epoch has to be ready with enough time left (`ended`), and a round possible (`bound`); an opening has to stand in the domain and topic of its round's scope, and the round's row has to be there (else `scope`). The first that is taken in goes into the round's row as `first`. A round that has its header judges it at once, another keeps it (§9.4). **A request that stood elsewhere than its scope says is refused as an entry and leaves no row:** its `rid` or `lid` is that of the real one, so whoever copied it into a topic of their own could block that |
 | `HeSubsetMsg` | its `ref` was taken in, or is a ready epoch for `intake`; for `verify`, the round has its check key; for `share`, the opening is taken; for `reseal`, the tail has begun and `lid'` has its key | counts for each `(kind, ref, rank)` |
 | `HeConfirm` | every subset of that kind is settled | at `f + 1`: the label's row, or `intake` |
 | `HeDayRoot` | the config has the domain with this `windowMs`, the epoch is ready, the day is one of its days, and it is the seat's first | the row |
 | `HeWant` | the day is one of a ready epoch whose tail has not ended, and `f + 1` of its seats have a root for the domain, day and `windowMs` | the label's row, if there is none |
-| `HeReveal` | each name has its row as a label or a round; for a round, its first opening was seen | counts for each `(name, rank)`; when all are settled, `open` in the label's row or `check` in the round's |
+| `HeReveal` | each name has its row as a label or a round; for a round, it has its `first` | counts for each `(name, rank)`; when all are settled, `open` in the label's row or `check` in the round's |
 | `HeUnseal` | the label of each `kem` is open | opens each by §6.5 and writes `open/<boxId>`. The one place where the program does ring arithmetic: one key from `S` seeds, and a few NTTs of size 1,024 for each box |
 | `HeHeader` | every subset's `verify` is settled, and the round has no header | at `f + 1` the header; then the openings that were kept are judged |
 | `HeResult` | every subset's `share` is settled, and `values` has as many numbers as the opening asks for | at `f + 1` the rows of the result |
@@ -1220,7 +1222,7 @@ Seeds live in the device's key store, never in page storage, and are erased by �
 
 - A contribution changed in any byte of `keys` or `share`, one made for another round, path, budget or epoch, and one that is copied into another's row with `keys` and all: does not count, and the rest of the round is as without it.
 - A contribution whose content was not declared (the program refuses it); content that is not what its name says; rows that are no canonical `Contribution`, and `share` of a wrong length or with an element not below the modulus: not whole.
-- **A contributor who knows the check key:** the test makes an invalid contribution that passes with it, and shows that it fails with any other. So it documents why no coin is posted before the inputs are final.
+- **A contributor who knows the check key:** the test makes an invalid contribution that passes with it, and shows that it fails with any other. So it documents why no coin is posted before the inputs are fixed. Two openings seen in different orders by different seats, with a contribution written between them: no coin before the program has `first`, and all seats read the same inputs.
 - `f` corrupt seats with everything that they have and all public content: what they see is the same function of what comes out for two different sets of contributions.
 - One contribution checked under two keys: refused by every function that a seat runs. Two contributions with one nonce: the test shows what it gives away.
 - A dealer that gives two members different seeds; a false complaint; a complaint of a box that there never was, and one after ready (neither is taken); a box whose `kemct` is not from the coins; an opening with the box of another deal. An honest dealer that is away when it should open: passed over, not convicted. A complaint dated back by more than `turnMs`, and `f` passes: the dealer still opens. A box with a wrong seed for one subset and a right one for another, where another complaint voids the first one before: the dealer is convicted, and not who complained.
@@ -1234,7 +1236,7 @@ Seeds live in the device's key store, never in page storage, and are erased by �
 
 ### 16.5 Protocol
 
-- **TLA+** (`specs/tla`, TLC and TLA-ts, as Chronolog's other models), each rule with a mutant that leaves it out and breaks an invariant. *Ceremony:* whoever is convicted is corrupt, also where a box is judged after some of its subsets were voided; no honest dealer that is there is passed over; honest holders agree; from ready on no seed is public or replaced and each subset has an honest holder; with `2f + 1` honest seats there it gets ready, and every honest seat that is back holds all its seeds. *Labels:* at most one value settles for a subset, the honest one; nobody encrypts to a key with a chosen part; no window opens before an honest seat saw it closed; everything that is wanted opens. *Rounds:* no coin of an honest seat before the inputs are fixed; no contribution is checked under two sets of inputs; what counts and what comes out is the sum over valid contributions, whatever `f` seats post; no more numbers come out than the round says; every opening that is taken comes to its result.
+- **TLA+** (`specs/tla`, TLC and TLA-ts, as Chronolog's other models), each rule with a mutant that leaves it out and breaks an invariant. *Ceremony:* whoever is convicted is corrupt, also where a box is judged after some of its subsets were voided; no honest dealer that is there is passed over; honest holders agree; from ready on no seed is public or replaced and each subset has an honest holder; with `2f + 1` honest seats there it gets ready, and every honest seat that is back holds all its seeds. *Labels:* at most one value settles for a subset, the honest one; nobody encrypts to a key with a chosen part; no window opens before an honest seat saw it closed; everything that is wanted opens. *Rounds:* no coin of an honest seat before the program has the round's first opening, also where seats see two openings in another order; no contribution is checked under two sets of inputs; what counts and what comes out is the sum over valid contributions, whatever `f` seats post; no more numbers come out than the round says; every opening that is taken comes to its result.
 - End to end on two real logs: a sealed auction round, a ballot of 1,000 votes with `n = 7`, a private domain whose tally no outsider can read, a window with `f` seats absent and one whose seat posts a wrong root.
 
 ### 16.6 Measurements to record here
@@ -1284,7 +1286,7 @@ Nothing here is offered for real value before phase 0's review is answered, §16
 | R5 | VDAF is a draft of a research group and not yet an RFC. `prio` has no audit that we know of. **The gate of the earlier design failed** (§2.3), and nothing here waits for `wasm-native` any more | pin the draft by its vectors; take a new version only with a new tag; an audit of `prio` in the parts used |
 | R6 | Keyholders' work for short windows (129,600 leaves a day each for 10 s windows with `n = 7`, and parts served when asked) | measure; only for domains that have windows, and nothing is posted for a window that nobody wants |
 | R7 | Side channels on devices that hold seeds | the constant-time rule of §4.3, and a review of the crate's secret paths |
-| R8 | Liveness when more than `f` keyholders are away: rounds and windows wait. Each of the five steps of §9 needs `f + 1` seats of every subset | programs have a time after which everybody is where they were; governance can void a window of a sealable domain |
+| R8 | Liveness when more than `f` keyholders are away: rounds and windows wait. Each of the six posts of §9 needs `f + 1` seats of every subset | programs have a time after which everybody is where they were; governance can void a window of a sealable domain |
 | R9 | Encrypted scoring by a server that nobody can check | rule 2 of §10.3 bounds the leak and does not end it; a proof of the answer would |
 | R10 | **If finality of the domain that is served fails, a contributor can learn the check key and then change what they gave.** So a round is as sound as that finality | it is the assumption of everything else here too; programs with money wait for their domain's final cut |
 | R11 | No phone was measured, nor a seat with thousands of contributions | §16.6, in phase 3 |
