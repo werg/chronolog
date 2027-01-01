@@ -1,7 +1,7 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.js'
 import type { AppModule } from './app.js'
 import { CommandGuard } from './guard.js'
 import { GUARD_WASM_SHA256 } from './guard-wasm.js'
@@ -55,7 +55,7 @@ describe('verifyAlternativeUi attestation, strictGuard, and persistent cache', (
     expect(hardened.attestation.residualTcb.some(s => s.includes('all QUICK stdlib shims bypassed'))).toBe(true)
 
     // CommandGuard with pureLean cross-check agrees on valid commands and fails closed if quick vs pureLean disagree
-    const dir = await mkdtemp(join(tmpdir(), 'strict-guard-'))
+    const dir = ownedTempDir('strict-guard-')
     try {
       await writeFile(join(dir, 'quick.mjs'), hardened.code)
       await writeFile(join(dir, 'pure.mjs'), hardened.guardCode!)
