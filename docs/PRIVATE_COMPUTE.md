@@ -1,6 +1,6 @@
 # Private computing: runs that nobody who executes them can read
 
-Status: design, 1 January 2027. Nothing here is built. No cryptographer has reviewed it. **[est.]** marks an estimate, **[lit.]** a result of the literature (sources in §17), **[ours]** a composition of our own that needs review before anything of value rests on it. It builds on [HOMOMORPHIC.md](HOMOMORPHIC.md) (keyholders, rounds, a person's own BGV key) and does not change it.
+Status: design, 1 January 2027. Nothing here is built. No cryptographer has reviewed it. **[est.]** marks an estimate, **[lit.]** a result of the literature (sources in §17), **[ours]** a composition of our own that needs review before anything of value rests on it. It builds on [HOMOMORPHIC.md](HOMOMORPHIC.md) (keyholders, rounds, a person's own BGV key) and does not change it. Phase 1 is worked out in [PRIVATE_COMPUTE_PHASE1.md](PRIVATE_COMPUTE_PHASE1.md), which decides where the two differ in detail.
 
 The owner's words that set it: "we want a generalized compute system first and foremost"; "the idea of homomorphic encryption is that the executor's operator can *not* see your data — we do want a private system ... otherwise we use a trusted server"; "the split data setting is acceptable though we need to think about how to robustly distribute it"; "the goal is to cheaply be able to have the ongoing ledger perform coordinatable tasks for me"; "this should be natively integrated with the computational capabilities that chronolog offers, including the OS".
 
@@ -8,7 +8,7 @@ The owner's words that set it: "we want a generalized compute system first and f
 
 ## 1. In short
 
-- **No second job system.** A private run is a Chronolog run: a derivation node, a WASI process, a command of Chronolog OS, with the same run id, the same claims and challenges (docs/DERIVATIONS.md) and the same content. What is new is *where and how* it runs: a field `runs` that everybody signs (§3).
+- **No second job system.** A private run is a Chronolog run: a derivation node, a WASI process, a command of Chronolog OS, with the same run id, the same claims and challenges (docs/DERIVATIONS.md) and the same content. What is new is *where and how* it runs: a **run request** that names the run, with a field `runs`, which everybody signs (§3).
 - **Three ways to run, named in what people sign:**
 
   | Mode | Who can read the data | Speed against native | Programs |
@@ -26,7 +26,7 @@ The owner's words that set it: "we want a generalized compute system first and f
 - **Collusion tolerance is a parameter of the run** (§12.7): how many colluders and dropouts it withstands, with domain defaults and minimums. It is signed and never lowered by a redo or a replacement, and can be hidden from everybody outside the group (§12.8).
 - **Every admitted person's devices execute by default** (§6.7), phones included. They take private modes only, never plaintext, are drawn per person, and work under a name used for nothing else.
 - **The commissioner can stay unrecognisable (§13):** paid from hidden coins, asked with a one-use key through the relay, refunded to a sealed name. What still identifies them is listed there.
-- **Build first (§15):** the `runs` field, sealed inputs to one executor, optimistic checks and bonds in Chronolog and the ledger, and `trusted`. Then `split` with three drawn executors of a reviewed library. Then `keyed` matching and scoring on B12, which exists. TFHE-style logic last.
+- **Build first (§15):** the run request with `runs`, sealed inputs to one executor, optimistic checks and bonds in Chronolog and the ledger, and `trusted`. Then `split` with three drawn executors of a reviewed library. Then `keyed` matching and scoring on B12, which exists. TFHE-style logic last.
 
 ---
 
@@ -39,7 +39,7 @@ Read for this design (paths in Chronolog unless said otherwise):
 | `chronolog-drv/v2` (docs/DERIVATIONS.md) | a pinned `fn`, `profile`, inputs (private ones salted and sealed to a key group and epoch), limits; `drvHash → output` | a way to say *who* runs it and how privately; inputs sealed to one executor rather than to a whole key group, whose new readers get every past epoch |
 | Run records (chronolog-os `docs/VERIFIABLE_COMPUTING.md`, `run-record.ts`) | a run id that leaves nothing open; `chronolog run check` re-runs it: confirmed, refuted, incomplete | nothing private: the record shows what the run read |
 | `wasi-proc-v3`, process trees (docs/WASI_PROCESSES.md, JOB_ENGINE.md) | resumable steps with fuel counts as step ends, checkpoints over 4 KiB Merkle pages | an executor that is not the owner's device |
-| `$builders` (packages/materializer `std/programs/builders.mjs`) | claim → challenge → vote → upheld or refuted; `distrust`, `revoke-role`, `pardon` | bonds, deadlines, random selection of what is checked, choice of executor, reassignment. `spot-check` there is an m-of-n quorum, not sampling |
+| `$builders` (packages/materializer `std/programs/builders.mjs`) | claim → challenge → vote → upheld or refuted; `distrust`, `revoke-role`, `pardon` | execution claims, bonds, deadlines (`ctx.before` of docs/FINALITY.md gives sound ones), random selection of what is checked, choice of executor, reassignment. `spot-check` there is an m-of-n quorum, not sampling |
 | `/dev/http` (docs/PROC_HTTP.md) | a request fetched by the asker's own device, a receipt that replicas share | a fetch while the owner is away; any check of the receipt |
 | Keyholders (HOMOMORPHIC.md §5) | a ceremony of replicated seeds among `n = 3f + 1` seats, boxes opened on complaint, settlement by `f + 1` equal posts, epochs and erasure | products, comparisons, general programs (§5.4 lists them) |
 | Presence and the draw (ledger Spec 10 §5, §6) | an unpredictable seed each hour, one place per person, groups cut from those present | use for anything but votes |
@@ -51,7 +51,7 @@ Read for this design (paths in Chronolog unless said otherwise):
 
 **Nothing fires by itself anywhere.** Time is an entry's `atMs`, and a condition is checked when somebody submits an entry (§9.2 answers it).
 
-**Docs that disagree**, to settle by reading code before building: PROC_HTTP.md says the derivation runtime refuses private domains, WASI_PROCESSES.md and DERIVATIONS.md say private runs work. WASI_PROCESSES.md says "no threads", THREADS.md says they are built. Rights and powers are being redone now (docs/POWERS.md, docs/RIGHTS_IN_PROGRAMS.md); §3.4 is written against powers and adapts to whatever lands.
+**Docs that disagreed**, settled by the code: private domains do run derivations (PROC_HTTP.md line 115 is out of date), and threads are built (WASI_PROCESSES.md line 272 is out of date). Rights and powers are being redone now (docs/POWERS.md, docs/RIGHTS_IN_PROGRAMS.md); §3.4 is written against powers and adapts to whatever lands.
 
 ---
 
@@ -68,7 +68,7 @@ Two forms of a program are one program:
 
 ### 3.2 The field `runs`
 
-Added to what the asker signs: the derivation node for one-shot runs, the step request for processes, the task record for standing ones (§9).
+It stands in a **run request** (`chronolog-run-request/v1`) that names the run, and in the task record of a standing one (§9). It is *not* in the derivation node or the run record: their hashes are the memo key and the run id, which must be the same in every mode (§3.1). A step of a process is a run record already, so it needs no request of its own kind. Phase 1 has `mode` and `executor` alone; each later phase adds its fields.
 
 ```text
 runs = {
@@ -85,15 +85,16 @@ runs = {
 ```
 
 - `runs` is hashed into the request's id. **A request in another mode is another request.** Its sealed inputs are bound to that id (the sealing of §6.4 names it), so they are noise under any other.
+- **Run id and output hash are salted in a sealed request.** As plain hashes they would confirm a guess of the input.
 - **A mode is never lowered by anybody but the person whose data it is.** A device keeps a floor for each kind of data (default: no `trusted` without asking). It refuses to seal an input to a request below its floor, and shows the mode before it seals. A program that wants a weaker mode writes a new request, and the device asks again.
 - **Every claim names the mode it was executed in.** A claim in another mode than the request's is refused by the same reducer that takes claims today. So a user can see afterwards at which mode their data was treated, from the log alone.
 
 ### 3.3 What a user types, what a program calls
 
-In Chronolog OS the commands that exist take one more option. Nothing else changes.
+In Chronolog OS. `chronolog run <program>`, `every` and `serve` are new; so far there are `run export` and `run check`.
 
 ```text
-chronolog run ./score.wasm --in prefs.bin                       # as now: on this device
+chronolog run ./score.wasm --in prefs.bin                       # on this device
 chronolog run ./score.wasm --in prefs.bin --private             # split, the default private mode
 chronolog run ./score.wasm --in prefs.bin --private keyed       # under this device's own key
 chronolog run ./score.wasm --in prefs.bin --on <server>         # trusted: this named server sees it
@@ -109,7 +110,7 @@ chronolog run check run.json                                    # as now; for sp
 
 | In Chronolog | In the ledger |
 |---|---|
-| `runs` in derivation nodes, step requests and run records; claims that name their mode | bonds, pay, penalties: one contract over run ids that replaces `compute`, `compute_sla`, the agent's `Subtask` and `jobs` (§8.5) |
+| run requests with `runs`; claims that name their mode | bonds, pay, penalties: one contract over run requests that replaces `compute`, `compute_sla` and the agent's `Subtask` (§8.5) |
 | sealing inputs to executors (§6.4), and to a group's shares | what a standing task may spend and to whom: an account's rights or powers |
 | the draw of executor groups, from presence (§6.2) | the mark for one place per person (Spec 13) as a requirement of a group |
 | claims with a deadline, random spot checks, execution claims challengeable on the log (extending `$builders`) | reputation counters that act on bonds and eligibility |
@@ -117,7 +118,7 @@ chronolog run check run.json                                    # as now; for sp
 | executors as a role of Chronolog OS: `chronolog serve --executor` | — |
 | the opening of named outputs by keyholders (HOMOMORPHIC.md §9, one more kind: a decision) | — |
 
-**Refactors this asks for:** `$builders` takes execution claims with an on-log challenge, not only build and publication claims. `compute` and `compute_sla` lose their `arbitrator`; a dispute is decided by the challenge verdict on the run id (re-execution for deterministic runs, §8.2), and silence no longer pays. `refundExpired` records a fault. Salted inputs keep their key groups for members, and gain a second form sealed to one executor or one share (§6.4), because admitting an executor to a key group gives it the whole history of the group.
+**Refactors this asks for:** `$builders` takes execution claims with an on-log challenge, not only build and publication claims. `compute` and `compute_sla` lose their `arbitrator`; a dispute is decided by what the market's checkers got when they ran the request again (§8.2), and silence no longer pays. An expired job is a fault. Salted inputs keep their key groups for members, and gain a second form sealed to one executor or one share (§6.4), because admitting an executor to a key group gives it the whole history of the group.
 
 ---
 
@@ -343,10 +344,10 @@ Either way the decision becomes public to the readers of the ledger where it act
 
 ### 8.1 Optimistic acceptance
 
-- The executor claims `(run id, output hash, mode)` with a deadline, as a `$builders` claim extended to execution.
+- The executor claims `(request id, salted hash of the outcome, fuel, mode)` before a deadline, as a `$builders` claim extended to execution.
 - **Accepted** when the challenge window ends. No entry is needed for acceptance.
-- **Spot checks:** after the claim is final, the next presence seed picks it for a re-check with probability `spot` (for example 2%). A checker drawn the same way re-runs it. Because the pick comes after the claim, an executor can't know which runs are checked. To keep checkers from being lazy (the verifier's dilemma [lit.]), checkers are paid for every check from the task's fee, and Truebit's forced errors stay an option.
-- **Bond** at least `gain / spot`, so a cheat is a loss in expectation.
+- **Spot checks:** in phase 1 the asker's device re-runs by its own coin, after the claim. Later: after the claim is final, the next presence seed picks it for a re-check with probability `spot` (for example 2%). A checker drawn the same way re-runs it. Because the pick comes after the claim, an executor can't know which runs are checked. To keep checkers from being lazy (the verifier's dilemma [lit.]), checkers are paid for every check from the task's fee, and Truebit's forced errors stay an option.
+- **Bond** at least `gain / (spot · (1 − c))`, where `c` is the challenger's share of a lost bond: who cheats can challenge themselves and save that share. Then a cheat is a loss in expectation. At `spot` = 2% and `c` = 1/2 that is 100 times the gain, so smaller bonds deter only together with the bar after a few faults.
 
 ### 8.2 What can be re-run, and by whom
 
@@ -357,7 +358,7 @@ Either way the decision becomes public to the readers of the ledger where it act
 | `trusted`, deterministic | plaintext | another server the user named, or the owner's device when online | the checker sees the data |
 | `trusted`, not reproducible (model calls, outside services) | §8.4 | sampled repeats | the repeater sees the data |
 
-A deterministic re-run that differs is **an objective fault**. The ledger program compares output hashes, as `watch` decides by re-execution and not by anybody's word: the bond is lost, half to the challenger and half destroyed (so challenging oneself doesn't pay), the executor gets `distrust`, and the run is redone by the next in the draw.
+A deterministic re-run that differs is **an objective fault**. The ledger's contract can't re-run it: `watch` re-executes one small batch step, not a WASI process. It compares the claim with what enough of the market's checkers recorded after running it. Then the bond is lost, a share to the challenger and the rest to the buyer (so challenging oneself doesn't pay), the executor gets a fault, and the run is redone by another. A proof of the run that the contract can check by itself could take the checkers' place later.
 
 ### 8.3 What reputation can and cannot protect
 
@@ -373,15 +374,15 @@ A deterministic re-run that differs is **an objective fault**. The ledger progra
 
 ### 8.5 One contract in the ledger
 
-`compute`, `compute_sla`, the agent's `Subtask` and `jobs` become one contract keyed by run id:
+`compute`, `compute_sla` and the agent's `Subtask` become one contract over run requests. `jobs` stays: it lists things to do outside, such as a bank payout, which nobody can run again. `Subtask` goes when the agent is rebuilt on powers.
 
 - **`offer`** (executor: bond, price per fuel or per token, modes, domains);
 - **`ask`** (the run or the task, escrow, `runs`);
 - **`claim`** (with the deadline);
-- **`challenge`** / **`verdict`** (by re-execution, or by the checkers' quorum of `results.ts` for sampled non-reproducible work);
-- **`settle`**, batched per executor and period (§9.4).
+- **`challenge`** / **`verdict`** (the checkers' quorum of `results.ts`, who ran it again or, for non-reproducible work, sampled it);
+- **`settle`**, later batched per executor and period (§9.4).
 
-Its laws are those of `compute_sla` (proved in Lean), minus the arbitrator.
+Its laws are those of `compute_sla` (proved in Lean), and one for a missed deadline. There is no arbitrator.
 
 ---
 
@@ -683,7 +684,7 @@ Anonymous commissioning needs the `hidden` contract. Its list before any ledger 
 - the single-coefficient extraction with the largest flood, and its bound of `log2(Q / (2B + 1))` bits per query against any A (§10.3);
 - RSS multiplication with abort on the keyholders' subsets (§6.6);
 - the statistical check of Shamir dealings and its use of the ceremony's boxes (§6.4);
-- the `runs` field, its floors and claims (§3.2);
+- the run request, the sealing of its work, result and output under one key, and `runs` with its floors and claims (§3.2, [phase 1](PRIVATE_COMPUTE_PHASE1.md) §3);
 - the Wasm-to-circuit compiler (§5.3);
 - scheme switching from B12 to a TFHE-style key (§7.3);
 - task keys opened only for named outputs (§7.1);
@@ -699,7 +700,7 @@ Anonymous commissioning needs the `hidden` contract. Its list before any ledger 
 
 | Phase | What | Usable for |
 |---|---|---|
-| **1** | `runs` in derivation nodes, step requests, run records; claims naming the mode; inputs sealed to one executor (§6.4); `chronolog serve --executor`; `--on <server>`; `$builders` execution claims with deadline, challenge by re-run and spot checks; the ledger's one compute contract with bonds and no arbitrator; **the relay** (§13.7) | **trusted** runs of any program, checked and paid |
+| **1** ([plan](PRIVATE_COMPUTE_PHASE1.md)) | run requests with `runs`; claims naming the mode; inputs sealed to one executor (§6.4); `chronolog serve --executor`; `--on <server>`; `$builders` execution claims with deadline, challenge by re-run and spot checks; the ledger's one compute contract with bonds and no arbitrator; **the relay** (§13.7) | **trusted** runs of any program, checked and paid |
 | **2** | standing tasks: firing as paid work, hourly roots, batched pay, powers; standbys for trusted inputs; receipts and TOPLOC for model calls; one-use keys in asks and refunds to sealed names (§13) | the owner's ongoing tasks, in `trusted` |
 | **3** | `split` with three named executors on MP-SPDZ (`sy-rep-ring`), programs in its language; abort and redo; **the `hidden` contract through Spec 28 §6.6** for anonymous funding | private general work among trusted-not-to-collude operators; anonymous asks |
 | **4** | drawn groups of 21 (Shamir, ATLAS-style, with abort), one place per person, domains, resharing for long-lived secrets, dispute control; `withstand` with domain defaults and minimums (§12.7); **executing on by default** on every admitted person's devices, with tiers, caps and names used for nothing else (§6.7); group keeping and seat replacement (§12.4) | **private by default** (`split`) without naming anybody, with wide participation |
