@@ -2,11 +2,11 @@
  * What the runner knows of topics with programs of their own below a program ("Programs below a program" in docs/BATCH_PROGRAMS.md): whose a topic is by its name,
  * what a fact may touch altogether, and the row by which each such topic is held.
  */
-import { bytesToHex, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, utf8, type CborMapKey, type CborValue } from '@chronolog/canonical'
+import { bytesToHex, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes, hexToBytes, utf8, type CborMapKey, type CborValue } from '@chronolog/canonical'
 import { MESSAGE_LIMITS } from './batch-messages.js'
 import type { TopicNow } from './batch-state.js'
 import { Stopped } from './batch-stopped.js'
-import { MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, type BatchAsk, type BatchBound, type BatchHeld, type BatchNext, type BatchTestedLaw, type BatchUse } from './batch-types.js'
+import { MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, type BatchAsk, type BatchBegins, type BatchBound, type BatchHeld, type BatchNext, type BatchTestedLaw, type BatchUse } from './batch-types.js'
 
 const wrong = (what: string): Stopped => new Stopped('message', what)
 
@@ -130,6 +130,11 @@ function readRow(bytes: Uint8Array): Row {
       ...(n.get('end') === true ? { end: true as const } : {}),
     } }),
   }
+}
+/** Whether a topic stands as `begins` would have it: with this program and config, and with all that was promised of it or more. */
+export function standsSo(held: BatchHeld, program: string, { config, notice, laws = [], tested = [] }: BatchBegins): boolean {
+  return !held.ended && held.program === program && equalBytes(held.config, config) && held.notice >= notice && laws.every(law => held.laws?.includes(law) === true)
+    && tested.every(t => held.tested?.some(has => has.module === t.module && has.law === t.law) === true)
 }
 /** What a topic is held by at a time, which is a fact's and never this device's. Null: nothing began there. */
 export function heldAt(topic: TopicNow, atMs: number): BatchHeld | null {

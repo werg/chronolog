@@ -26,14 +26,14 @@ beforeAll(async () => {
 /** The top of one topic in the evidence, with its row and the salts and keys of these. */
 const TOP_BYTES = 9_300
 
-interface More { begins?: { notice?: number; config?: Uint8Array }; fuel?: number; uses?: unknown[] | null; config?: Uint8Array }
+interface More { begins?: { notice?: number; config?: Uint8Array; laws?: Uint8Array[]; unlessBegun?: unknown }; fuel?: number; uses?: unknown[] | null; config?: Uint8Array }
 /** An ask as whoever writes the entry makes it: the program asked says what it needs. */
 function ask(topic: string, program: string, input: Uint8Array, { begins, fuel, uses, config: under = PUBLIC.config }: More = {}): CborValue {
   const says = programs.get(program)!.needs({ ...PUBLIC, config: under }, input)
   const word = (u: BatchAsk['uses'][number]): string => u.fixed ? 'fixed' : u.spends ? 'spend' : u.how
   const all = uses === null ? undefined : uses ?? says!.uses.map(u => [u.name, word(u), ...u.turn === undefined ? [] : [u.turn]])
   return cbor({
-    topic, program: hexToBytes(program), fuel: fuel ?? says!.fuel, input, uses: all, begins: begins && { config: begins.config ?? PUBLIC.config, notice: begins.notice ?? 0 },
+    topic, program: hexToBytes(program), fuel: fuel ?? says!.fuel, input, uses: all, begins: begins && { config: begins.config ?? PUBLIC.config, notice: begins.notice ?? 0, laws: begins.laws, unlessBegun: begins.unlessBegun },
   })
 }
 let count = 0
@@ -69,7 +69,7 @@ class Here {
   /** Whoever knows nothing of what stands above `topic` comes to the same for it, and for all below. */
   #alone(before: World, after: World, fact: BatchFact, at: string, program: string): void {
     const { traces, bounds } = settle(above, before, [fact], this.store, { ...this.setting, trace: 'evidence', traceAt: at, neighbours: true, each: true }), { witness, keys, editKeys, topics, given } = traces![0]!
-    const { input, begins } = bounds[0]!.asks!.find(ask => ask.topic === at)!, whole = (name: string): string => name === '' ? at : `${at}/${name}`
+    const { input } = bounds[0]!.asks!.find(ask => ask.topic === at)!, whole = (name: string): string => name === '' ? at : `${at}/${name}`
     const held = above.held(topicOf(this.setting, before, at), fact.atMs, this.store)
     const step = {
       topics: topics!.map(name => { const root = before.get(whole(name))?.root; return { name, ...(root === undefined ? {} : { root }) } }), fact: { ...fact, payload: input, seal: NONE }, evidence: witness!, given: given!,
@@ -77,7 +77,7 @@ class Here {
     }
     const context = { place: this.setting.place, config: held?.config ?? PUBLIC.config }, judge = programs.get(program)!, verdict = judge.judge(context, step, this.store)
     // It is held to the program that stood there: before it began there was none
-    if (begins !== undefined) { expect(verdict).toEqual({ says: 'none' }); return }
+    if (held === null) { expect(verdict).toEqual({ says: 'none' }); return }
     expect(verdict).toMatchObject({ says: 'outcome', code: 'accepted', roots: topics!.map(name => after.get(whole(name))?.root ?? null) })
     expect(judge.verdict(judgeMessage(program, context, step), this.store)).toEqual(verdictMessage(verdict))
     expect(judge.judge({ ...context, config: config({ split: 1n }) }, step, this.store)).toEqual({ says: 'none' })
@@ -174,6 +174,30 @@ for (const [what, setting] of [['a public', PUBLIC], ['a private', privately(PUB
     expect(here.do(deal(HELLO, { begins: {} }))).toMatchObject({ code: 'program:begun', at: 'book' })
     const other = all('top', {}, ask('book', PLAIN, HELLO))
     expect(here.do(other)).toMatchObject({ code: 'program:other', at: 'book' })
+  })
+
+  it('go on where they have begun already, if the ask allows for it and they stand as it says', () => {
+    const here = new Here(setting), hour = 3_600_000, both = (input: Uint8Array, begins: NonNullable<More['begins']>, more: More = {}) => here.do(all('top', {}, ask('deal/1', PLAIN, input, { ...more, begins: { unlessBegun: true, ...begins } })))
+    expect(both(HELLO, { notice: hour }).code).toBe('accepted')
+    const row = here.held('deal/1'), judged = here.alone
+    // What stood there stays and is read, and others can judge the step as any other
+    expect(told(both(get(key('hello')), { notice: hour })).below).toMatchObject([{ answer: 'you' }])
+    expect([here.held('deal/1'), here.alone]).toEqual([row, judged + 1])
+    // Less notice than there is was asked for, and that is there
+    expect(both(HELLO, { notice: 0 }).code).toBe('accepted')
+    expect(here.held('deal/1')).toEqual(row)
+    for (const begins of [{ notice: hour + 1 }, { notice: hour, config: config({ split: 1n }) }, { notice: hour, laws: [new Uint8Array(32).fill(5)] }, { notice: hour, unlessBegun: undefined }]) {
+      expect(both(HELLO, begins)).toMatchObject({ code: 'program:begun', at: 'deal/1' })
+    }
+    expect(here.do(all('top', {}, ask('deal/1', BEFORE, HELLO, { begins: { notice: hour, unlessBegun: true } })))).toMatchObject({ code: 'program:begun', at: 'deal/1' })
+    // What was admitted in one that goes on stays admitted, as in any other ask
+    expect(here.do(deal(HELLO, { begins: { unlessBegun: true } })).code).toBe('accepted')
+    const admitted = Number(here.counts('book').split(',')[0])
+    expect(here.do(deal(HELLO, { begins: { unlessBegun: true }, book: { no: 'run' } })).code).toBe('no')
+    expect(Number(here.counts('book').split(',')[0])).toBe(admitted + 1)
+    // One that has ended isn't begun again
+    expect(here.do(all('top', { changes: [{ topic: 'deal/1', from: NOW + hour, end: true }] })).code).toBe('accepted')
+    expect(here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: { notice: 0, unlessBegun: true } })), NOW + hour)).toMatchObject({ code: 'program:begun' })
   })
 
   it('are exchanged as it was announced, by the time of the fact that asks', () => {

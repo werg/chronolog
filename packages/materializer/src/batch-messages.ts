@@ -403,7 +403,7 @@ const beginsOf = (r: Reader): BatchBegins => {
 const WRITES_ITSELF: readonly BatchUse[] = [{ name: '', how: 'write' }]
 const askOf = (r: Reader): BatchAsk => ({
   topic: nameOf(r.text('topic'), r.what), program: r.hex('program'), fuel: fuelOf(r), input: r.bytes('input'),
-  uses: r.has('uses') ? usesOf(r) : WRITES_ITSELF, signers: signersOf(r, true), ...(r.has('begins') ? { begins: r.map('begins', beginsOf) } : {}),
+  uses: r.has('uses') ? usesOf(r) : WRITES_ITSELF, signers: signersOf(r, true), ...(r.has('begins') ? { begins: r.map('begins', b => ({ ...beginsOf(b), ...(b.has('unlessBegun') ? { unlessBegun: b.only('unlessBegun', true) } : {}) })) } : {}),
 })
 function boundOf(r: Reader): BatchBound {
   const uses = usesOf(r), fuel = fuelOf(r), signers = signersOf(r), asks = r.maps('asks', askOf, { max: MAX_BATCH_ASKS, optional: true })

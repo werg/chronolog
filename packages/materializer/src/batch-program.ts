@@ -24,7 +24,7 @@ import { LEAST_NOTICE_MS, WASM_INSTRUCTIONS_PER_FUEL, wasmFuel } from '@chronolo
 import { verifyMLDSA65Sync } from '@chronolog/protocol'
 import { computeCasHash } from '@chronolog/records'
 import { stateParts, WitnessError, type NotShown, type PartsTree, type StateParts, type TreeWords, type WordEdits } from '@chronolog/state-tree'
-import { allows, apart, heldAt, nameAt, placeIn, rowBytes, withAsks } from './batch-below.js'
+import { allows, apart, heldAt, nameAt, placeIn, rowBytes, standsSo, withAsks } from './batch-below.js'
 import { batchCounters } from './batch-counters.js'
 import { BatchMachine, BatchMachines } from './batch-machine.js'
 import { ABOUT, adoptMessage, changesMessage, factBelow, factMessages, MESSAGE_LIMITS, partMessage, queryMessage, readJudge, startMessage, verdictMessage, type Admitted, type BatchAnswer, type BatchChange, type FactMessages, type FactParts, type SaidBelow, type SaidOutcome } from './batch-messages.js'
@@ -504,7 +504,7 @@ interface Part {
   /** What it has paid the evidence for: once for all of its calls, as the evidence has it once. */
   readonly shown: Set<string>
   /** Where it stands, for one below another, with the notice in force there and what the one above gave it. */
-  readonly under?: { readonly at: string; readonly ask: BatchAsk; readonly notice: number; readonly given: GivenBelow; readonly laws?: readonly string[]; readonly tested?: readonly BatchTestedLaw[] }
+  readonly under?: { readonly at: string; readonly ask: BatchAsk; /** It begins with this fact. */ readonly begins: boolean; readonly notice: number; readonly given: GivenBelow; readonly laws?: readonly string[]; readonly tested?: readonly BatchTestedLaw[] }
   gave?: Admitted
   said?: SaidOutcome
   readonly parts: Part[]
@@ -701,7 +701,9 @@ class Program implements BatchProgram {
       const at = nameAt(above.under?.at, ask.topic)
       let part: Part | null = null
       sure(at, () => {
-        const topic = used.get(at)!.now!, held = heldAt(topic, fact.atMs), { begins } = ask
+        const topic = used.get(at)!.now!, held = heldAt(topic, fact.atMs)
+        // Where it stands as this ask would begin it, and the ask allows for that, nothing begins
+        const begins = ask.begins?.unlessBegun === true && held !== null && standsSo(held, ask.program, ask.begins) ? undefined : ask.begins
         if (begins !== undefined && !topic.empty) { refuse(ofRunner('program:begun'), at); return }
         if (begins === undefined && (held === null || held.ended || held.program !== ask.program)) { refuse(ofRunner('program:other'), at); return }
         if (layer >= MAX_BATCH_LAYERS) throw new Stopped('message', 'too many programs one below another')
@@ -717,7 +719,7 @@ class Program implements BatchProgram {
         part = {
           program, context: below, fact: theirs, asks, uses: usesOf(program, (says.own ?? says).uses, at), left, shown: new Set(), parts: [],
           behind: { declared: behind.declared, signers: new Set([...says.signers, ...fact.author === undefined ? [] : [fact.author]].map(bytesToHex)) },
-          under: { at, ask, notice: Math.min(notice, above.under?.notice ?? Infinity), given: { ...(all === undefined ? {} : { all }), ...(mine === undefined ? {} : { each: mine }), fuel: ask.fuel }, ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }) },
+          under: { at, ask, notice: Math.min(notice, above.under?.notice ?? Infinity), begins: begins !== undefined, given: { ...(all === undefined ? {} : { all }), ...(mine === undefined ? {} : { each: mine }), fuel: ask.fuel }, ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }) },
         }
         if (begins !== undefined) { topic.setRow(rowBytes({ program: ask.program, config, notice, ...(laws === undefined ? {} : { laws }), ...(tested === undefined ? {} : { tested }) })); topic.prepare(now) }
         above.parts.push(part)
@@ -740,7 +742,7 @@ class Program implements BatchProgram {
       })
       if (!well) { open.length = from; for (const topic of topics) topic.drop(); return }
       // Nothing stays in a topic that hasn't begun
-      if (part.under?.ask.begins !== undefined) return
+      if (part.under?.begins === true) return
       kept.push(...open.splice(from))
       for (const topic of topics) {
         if (!marks.has(topic)) marks.set(topic, topic.mark())

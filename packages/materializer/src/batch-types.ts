@@ -170,8 +170,11 @@ export interface BatchAsk {
   /** What it may touch and whose signatures it holds, all below it included, by its own names for its topics. */
   readonly uses: readonly BatchUse[]
   readonly signers: readonly Uint8Array[]
-  /** The topic begins with this fact. */
-  readonly begins?: BatchBegins
+  /**
+   * The topic begins with this fact. `unlessBegun`: where it has begun already with this program and config, under no shorter notice and no fewer laws, the ask goes on there as one without `begins`.
+   * Whoever concludes from `begins` that the topic is fresh has to look for that word.
+   */
+  readonly begins?: BatchBegins & { readonly unlessBegun?: true }
 }
 /** A runtime-tested `'answer'` law on a child topic (Spec 17 §13, Spec 28 §4.2 part 3). Skipped when `law` is already shown (`lawShown`). */
 export interface BatchTestedLaw {

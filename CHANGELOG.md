@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **An ask can begin a topic unless it has begun** (`begins: { …, unlessBegun: true }`, [programs below a program](docs/BATCH_PROGRAMS.md)). Two entries that begin the same topic in the same way both count then, in any order. Without the word the second is refused as before (`program:begun`).
 - **Breaking: one vocabulary for rights, asked at a place** ([who may do what, in programs and apps](docs/RIGHTS_IN_PROGRAMS.md)). Programs, SQL, sessions and declarations ask for the words of the log
   (`read write introduce admit courier bind govern seal anchor decide moderate`, `do:<command>`, and what the log declares as `<ns>.<name>`), at a topic, a branch, a key group or the whole page. A command says beforehand what it `needs`, and
   a refusal says what was missing (`lacks`). Names of roles are only for giving roles (`grant({ role: 'writer' })`, `admitMember`): these stay. No old name is understood any more: each is an error.
