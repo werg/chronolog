@@ -519,7 +519,7 @@ Nothing defends a user against collusion of a large part of the whole pool. What
 
 ### 12.1 Threshold and group size
 
-The chance that a drawn group holds at least `k` colluders out of `n`, for a colluding share `f` of the pool (calculated, `private-compute/levers.py`):
+The chance that a drawn group holds at least `k` colluders out of `n`, for a colluding share `f` of the pool (calculated by `risk` of `rust/private/draw`, whose tests compare each number here):
 
 | `k`-of-`n` | `f = 0.05` | `f = 0.1` | `f = 0.2` | `f = 0.3` | protocol | liveness |
 |---|---|---|---|---|---|---|

@@ -205,12 +205,14 @@ A second line of defence that costs little: on request the group also runs the p
 |---|---|
 | **The answer decrypts to the score**: noise of product, fresh zero, flood and switching stays under the limit, for every allowed vector and shape (**before value**) | Lean over `rust/he/bounds`. `bgv.rs` states its bounds in comments and checks `Nu`; the theorem ties both to the ring: coefficient `d − 1` of `a · reverse(b)` is the dot product, and the norm of a product is at most the product of norms |
 | **What an asker can learn from the numbers**: whatever it sends, guessing `b` after `r` answers succeeds at most `(Q / (2B + 1))^r` times as often as before (**before value**) | Lean by counting: each answer is one of `Q` values and has the same chance `1/(2B+1)` or 0. This is stronger to act on than mutual information and covers askers who choose by earlier answers. With `t = 2^24` it is 24 bits an answer (calculated) |
-| How close an honest asker's view is to one without `b`'s noise: at most `X / (2B + 1)`, the 45.7 and 57.9 bits of PC §10.2 | Lean by counting, over the same function |
+| How close an honest asker's view is to one without `b`'s noise: at most `X / (2B + 1)`, the 47.7 and 59.9 bits of PC §10.2 | Lean by counting, over the same function |
 | No more than `r` answers for a person in a period, over all their devices and keys | Lean: `never_more_in_a_period` once more. **The count is B's own row**, written before the answer goes out. TLA-ts over the real function for a crash between the two |
 | One key for each query if anything computed from the answer goes back | by form: the key is taken by value and used up. A test that a second use doesn't compile or is refused |
 | The evaluation is the same everywhere, so anybody can check it | the Python reference, vectors, and the module in three engines |
 
 *Assumed:* RLWE with these parameters, for `α` and for A's vector. *Not given:* that B's answer is right (PC §10.4). `noise.py` stays a cross-check; no shown number comes from it.
+
+*Built, 1 January 2027:* the whole-number rules are `rust/he/src/bounds.rs`, `no_std`, no allocation, `u128` with checked operations, ready for Aeneas. Until the prove tool is in Chronolog (§6.2) their laws are **checked, not proved**, in `rust/he/tests/matching.rs`: the room is `bgv::nu_room` and the largest that decrypts; `X` is what `bgv`'s rules give; for every shape taken, decryption holds at `X + B` and fails one above, the distance is below 2^−40, and `Q/(2B + 1)` is `t` to within 2^−30; each value of `β` has probability `1/(2B + 1)` or 0, counted in full over small odd moduli; the cap never lets more than `cap` answers out in a period however the calls are split. The key is taken by value in `matching::open`. The same rules are written apart in `rust/he/ref` and compared byte for byte.
 
 ### 5.10 From Wasm to a circuit, and constant time (phase 6)
 
@@ -247,7 +249,7 @@ PC §5.3 has a checker in the manner of CT-Wasm, a compiler and a test. That wou
 |---|---|
 | The result is at least the share of all groups with `k` or more bad members | Lean by counting subsets. `bad_group_draws` exists and isn't enough: it counts draws with repetition by a sum that is too large, **7.4 times** for 11-of-21 at 20% and **38 times** for 13-of-31 (calculated). Too large is safe, but a page shouldn't frighten by that much, and comparing shapes by it gives a wrong order |
 | More draws: the chance over `K` groups is at most `K` times one's | Lean |
-| The table of PC §12.1 | calculated from the function, in a test. `levers.py` goes |
+| The table of PC §12.1 | compared with the function, in a test (`rust/private/draw/tests/draw.rs`) |
 | **What is shown before sealing has the mode, who can read, the shape, the risk at 1, 5 and 20%, the leaks by name and the price, and the number is this function's** (**before value** of `split`) | the page's `means`, with `noHiddenTerms` and `SameEffect` of `@chronolog/ui`: the command carries the `runs` that was read, so a changed one is refused |
 | "Nobody can read this" is never said; it says "unless 11 of these 21 work together" | the sentence follows from `readers` (§5.1), so it can't promise more than the field gives |
 | The terminal says the same | both print the sentence of one function |

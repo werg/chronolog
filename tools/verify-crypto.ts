@@ -23,6 +23,8 @@ const obligations: Readonly<Record<string, number>> = {
   'opaque_partition_settlement.pv': 3,
   'link_key.pv': 3,
   'sealed_run.pv': 6,
+  'split_dealing.pv': 4,
+  'standing_task.pv': 6,
 }
 const models = (readdirSync(cryptoDir, { recursive: true }) as string[]).filter(name => /\.(pv|spthy)$/u.test(name)).sort()
 for (const name of models) {
@@ -42,6 +44,13 @@ interface NegativeControl {
 const SAME_KEY = 'event(ExecutorAccepts(request, box, keyE, workE)) && event(CheckerAccepts(request, keyC, workC)) ==> keyE = keyC'
 const SAME_RUN = 'event(ExecutorAccepts(request, box, keyE, workE)) && event(CheckerAccepts(request, keyC, workC)) ==> workE = workC'
 const OWN_REQUEST = 'event(ExecutorAccepts(opened, box, keyE, workE)) && event(Sealed(asked, box)) ==> opened = asked'
+
+const SLOT_ALONE = 'event(OutputKnown(draft, slot)) ==> event(Opened(draft, slot))'
+const WORK_SHOWN = 'event(WorkKnown(draft)) ==> event(Opened(draft, slot))'
+const OWN_TASK = 'event(SeatOpens(opened, seat, wrap)) && event(Boxed(asked, other, wrap)) ==> opened = asked'
+const OWN_SEAT = 'event(SeatOpens(opened, seat, wrap)) && event(Boxed(asked, other, wrap)) ==> seat = other'
+const SEATS_KEY = 'event(SeatAccepts(draft, keyA, workA)) && event(SeatAccepts(draft, keyB, workB)) ==> keyA = keyB'
+const SEATS_WORK = 'event(SeatAccepts(draft, keyA, workA)) && event(SeatAccepts(draft, keyB, workB)) ==> workA = workB'
 
 // Require the specific refutations from each temporary model, never just a nonzero exit.
 const controls: Readonly<Record<string, readonly NegativeControl[]>> = {
@@ -85,6 +94,52 @@ const controls: Readonly<Record<string, readonly NegativeControl[]>> = {
       replace: 'let reader = kpk(skC) in',
       with: 'in(net, reader : kempk);',
       refuted: ['not attacker(secretInput)', 'not attacker(outputOf((program, secretInput)))', 'Weak secret secretInput'],
+    },
+  ],
+  'standing_task.pv': [
+    // One key for all slots: whoever is shown one slot has the outputs of all
+    {
+      replace: 'fun slotKey(key, bitstring) : key.',
+      with: 'fun oneKey(key) : key.\nletfun slotKey(k : key, slot : bitstring) = oneKey(k).',
+      refuted: [SLOT_ALONE],
+    },
+    // No seat in the wrap: that of one seat opens for another
+    {
+      replace: 'letfun seatIn(seat : bitstring) = seat.',
+      with: 'letfun seatIn(seat : bitstring) = boxTag.',
+      refuted: [OWN_SEAT],
+    },
+    // No task in the boxes: a seat takes them under other terms, and what it is asked to show there is that of the first task
+    {
+      replace: 'letfun taskIn(draft : bitstring) = draft.',
+      with: 'letfun taskIn(draft : bitstring) = boxTag.',
+      refuted: [SLOT_ALONE, WORK_SHOWN, OWN_TASK],
+    },
+    // Nobody compares the commitment: two seats can have two keys and two works, and a work that was shown can be boxed anew
+    {
+      replace: 'letfun fits(base : bitstring, k : key, work : bitstring) = (commit(saltOf(workKey(k)), runId(work)) = base).',
+      with: 'letfun fits(base : bitstring, k : key, work : bitstring) = true.',
+      refuted: [SLOT_ALONE, SEATS_KEY, SEATS_WORK],
+    },
+  ],
+  'split_dealing.pv': [
+    // A seat takes whatever its box has: each seat can get another part
+    {
+      replace: '= (partName(draft, part, k) = name).',
+      with: '= true.',
+      refuted: ['event(Takes(dealing, part, v)) && event(Takes(dealing, part, w)) ==> v = w'],
+    },
+    // The box doesn't say what it is for
+    {
+      replace: '= (draft, owner, attempt, seat).',
+      with: '= boxTag.',
+      refuted: ['event(Opened(opened, box)) && event(Boxed(sealed, box)) ==> opened = sealed'],
+    },
+    // A redo with the keys of the first attempt: the attacker's two seats have all three
+    {
+      replace: 'new l1 : key; new l2 : key; new l3 : key;',
+      with: 'let l1 = k1 in let l2 = k2 in let l3 = k3 in',
+      refuted: ['not attacker(secretInput)', 'Weak secret secretInput'],
     },
   ],
 }

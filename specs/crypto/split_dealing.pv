@@ -1,0 +1,146 @@
+(* Dealing a hidden input to three named seats (docs/PRIVATE_COMPUTE_PHASE2-4.md §5.4, rust/private/shares/src/dealing.rs).
+   The dealer draws three keys. Parts 1 and 2 are streams of keys 1 and 2, part 3 is what they leave, sealed under key 3. Seat i gets keys i and i + 1 in a box
+   for its ML-KEM-768 key, and the dealing names each key by a hash. All of it is content on the log.
+
+   The attacker is the log, the network, other dealers, and one seat of each dealing. The honest owner deals the same input three times, for a redo each, and the
+   attacker's seat is another each time.
+
+   AES-GCM is modelled as what it is, NOT bound to its key: `twoFaced` is a ciphertext that opens to two chosen texts under two keys. The KEM, the hashes and the
+   streams are ideal.
+
+   Proves:
+     1) The input stays secret from outsiders and from any one seat of each attempt, over all attempts.
+     2) Whoever guesses the input can't confirm it.
+     3) No dealer can give two honest seats different parts under one number of one dealing.
+     4) A box opens for its own draft, owner, attempt and seat alone.
+
+   Not modelled: that the parts are sums. `rest` is a text that says nothing without both keys; that it is so is proved about the Rust (one_says_nothing in
+   rust/private/shares/proof). Nor sizes, times, who deals to whom, and what seats do with their parts.
+
+   Negative controls in tools/verify-crypto.ts take out the comparison with the names (3 must fail), what a box is bound to (4), and new keys for a redo (1, 2). *)
+
+free net : channel.
+
+type kemsk.
+type kempk.
+type coins.
+type key.
+
+(* ML-KEM-768 in HPKE: what it is bound to, the text, fresh randomness *)
+fun kpk(kemsk) : kempk.
+fun wrapTo(kempk, bitstring, key, key, coins) : bitstring.
+reduc forall sk : kemsk, a : bitstring, k : key, l : key, r : coins; unwrap(sk, a, wrapTo(kpk(sk), a, k, l, r)) = (k, l).
+
+(* AES-256-GCM under a key that serves once. The rules are tried in order, so that opening gives one text *)
+fun seal(key, bitstring, bitstring) : bitstring.
+fun twoFaced(key, bitstring, bitstring, key, bitstring, bitstring) : bitstring.
+fun open(key, bitstring, bitstring) : bitstring
+reduc forall k : key, a : bitstring, m : bitstring;
+  open(k, a, seal(k, a, m)) = m
+otherwise forall k : key, a : bitstring, m : bitstring, k2 : key, a2 : bitstring, m2 : bitstring;
+  open(k, a, twoFaced(k, a, m, k2, a2, m2)) = m
+otherwise forall k : key, a : bitstring, m : bitstring, k2 : key, a2 : bitstring, m2 : bitstring;
+  open(k2, a2, twoFaced(k, a, m, k2, a2, m2)) = m2.
+
+(* The body's key of key 3, the stream of a key, and the name of a key *)
+fun bodyKey(key) : key.
+fun stream(key) : bitstring.
+fun partName(bitstring, bitstring, key) : bitstring.
+
+(* x - x1 - x2 *)
+fun rest(bitstring, key, key) : bitstring.
+reduc forall x : bitstring, k1 : key, k2 : key; whole(k1, k2, rest(x, k1, k2)) = x.
+
+const one : bitstring.
+const two : bitstring.
+const three : bitstring.
+const first : bitstring.
+const second : bitstring.
+const third : bitstring.
+const boxTag : bitstring.
+free draftX : bitstring.
+free ownerX : bitstring.
+free secretInput : bitstring [private].
+
+(* What a box is bound to, and the comparison of a key with its name *)
+letfun bound(draft : bitstring, owner : bitstring, attempt : bitstring, seat : bitstring) = (draft, owner, attempt, seat).
+letfun named(draft : bitstring, part : bitstring, k : key, name : bitstring) = (partName(draft, part, k) = name).
+
+event Boxed(bitstring, bitstring).
+event Opened(bitstring, bitstring).
+event Takes(bitstring, bitstring, bitstring).
+
+query attacker(secretInput).
+weaksecret secretInput.
+query dealing : bitstring, part : bitstring, v : bitstring, w : bitstring;
+  event(Takes(dealing, part, v)) && event(Takes(dealing, part, w)) ==> v = w.
+query opened : bitstring, sealed : bitstring, box : bitstring;
+  event(Opened(opened, box)) && event(Boxed(sealed, box)) ==> opened = sealed.
+
+let Deal(draft : bitstring, owner : bitstring, attempt : bitstring, x : bitstring, p1 : kempk, p2 : kempk, p3 : kempk, k1 : key, k2 : key, k3 : key,
+    r1 : coins, r2 : coins, r3 : coins) =
+  let b1 = wrapTo(p1, bound(draft, owner, attempt, one), k1, k2, r1) in
+  let b2 = wrapTo(p2, bound(draft, owner, attempt, two), k2, k3, r2) in
+  let b3 = wrapTo(p3, bound(draft, owner, attempt, three), k3, k1, r3) in
+  event Boxed((draft, owner, attempt, one), b1);
+  event Boxed((draft, owner, attempt, two), b2);
+  event Boxed((draft, owner, attempt, three), b3);
+  out(net, (partName(draft, one, k1), partName(draft, two, k2), partName(draft, three, k3), b1, b2, b3,
+    seal(bodyKey(k3), (draft, owner, attempt), rest(x, k1, k2)))).
+
+(* The three seats. An honest device may have any of them in any dealing *)
+let SeatOne(sk : kemsk) =
+  in(net, (draft : bitstring, owner : bitstring, attempt : bitstring, h1 : bitstring, h2 : bitstring, h3 : bitstring, b1 : bitstring, b2 : bitstring, b3 : bitstring, body : bitstring));
+  let dealing = (draft, owner, attempt, h1, h2, h3, b1, b2, b3, body) in
+  let (k1 : key, k2 : key) = unwrap(sk, bound(draft, owner, attempt, one), b1) in
+  event Opened((draft, owner, attempt, one), b1);
+  if named(draft, one, k1, h1) then
+  if named(draft, two, k2, h2) then
+  event Takes(dealing, one, stream(k1));
+  event Takes(dealing, two, stream(k2)).
+
+let SeatTwo(sk : kemsk) =
+  in(net, (draft : bitstring, owner : bitstring, attempt : bitstring, h1 : bitstring, h2 : bitstring, h3 : bitstring, b1 : bitstring, b2 : bitstring, b3 : bitstring, body : bitstring));
+  let dealing = (draft, owner, attempt, h1, h2, h3, b1, b2, b3, body) in
+  let (k2 : key, k3 : key) = unwrap(sk, bound(draft, owner, attempt, two), b2) in
+  event Opened((draft, owner, attempt, two), b2);
+  if named(draft, two, k2, h2) then
+  if named(draft, three, k3, h3) then
+  let x3 = open(bodyKey(k3), (draft, owner, attempt), body) in
+  event Takes(dealing, two, stream(k2));
+  event Takes(dealing, three, x3).
+
+let SeatThree(sk : kemsk) =
+  in(net, (draft : bitstring, owner : bitstring, attempt : bitstring, h1 : bitstring, h2 : bitstring, h3 : bitstring, b1 : bitstring, b2 : bitstring, b3 : bitstring, body : bitstring));
+  let dealing = (draft, owner, attempt, h1, h2, h3, b1, b2, b3, body) in
+  let (k3 : key, k1 : key) = unwrap(sk, bound(draft, owner, attempt, three), b3) in
+  event Opened((draft, owner, attempt, three), b3);
+  if named(draft, three, k3, h3) then
+  if named(draft, one, k1, h1) then
+  let x3 = open(bodyKey(k3), (draft, owner, attempt), body) in
+  event Takes(dealing, three, x3);
+  event Takes(dealing, one, stream(k1)).
+
+process
+  new skA : kemsk;
+  new skB : kemsk;
+  out(net, (kpk(skA), kpk(skB)));
+  (
+    (* The secret input. The attacker has one seat of each attempt, and names its key. All that is drawn is drawn first: else ProVerif takes it to depend on what came
+       in, and finds attacks in which one dealer draws twice, which no run can have *)
+    ( new k1 : key; new k2 : key; new k3 : key;
+      new l1 : key; new l2 : key; new l3 : key;
+      new m1 : key; new m2 : key; new m3 : key;
+      ( ( new r1 : coins; new r2 : coins; new r3 : coins; in(net, e1 : kempk);
+          Deal(draftX, ownerX, first, secretInput, e1, kpk(skA), kpk(skB), k1, k2, k3, r1, r2, r3) )
+      | ( new r1 : coins; new r2 : coins; new r3 : coins; in(net, e2 : kempk);
+          Deal(draftX, ownerX, second, secretInput, kpk(skA), e2, kpk(skB), l1, l2, l3, r1, r2, r3) )
+      | ( new r1 : coins; new r2 : coins; new r3 : coins; in(net, e3 : kempk);
+          Deal(draftX, ownerX, third, secretInput, kpk(skA), kpk(skB), e3, m1, m2, m3, r1, r2, r3) ) ) )
+    (* Other inputs, for whom and to whom the attacker likes *)
+  | ( !( new k1 : key; new k2 : key; new k3 : key; new r1 : coins; new r2 : coins; new r3 : coins;
+      in(net, (draft : bitstring, owner : bitstring, attempt : bitstring, x : bitstring, p1 : kempk, p2 : kempk, p3 : kempk));
+      Deal(draft, owner, attempt, x, p1, p2, p3, k1, k2, k3, r1, r2, r3) ) )
+  | ( !SeatOne(skA) ) | ( !SeatTwo(skA) ) | ( !SeatThree(skA) )
+  | ( !SeatOne(skB) ) | ( !SeatTwo(skB) ) | ( !SeatThree(skB) )
+  )

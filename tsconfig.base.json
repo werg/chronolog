@@ -157,6 +157,9 @@
       "@chronolog/he": [
         "./packages/he/src/index.ts"
       ],
+      "@chronolog/runs": [
+        "./packages/runs/src/index.ts"
+      ],
       "@chronolog/relay": [
         "./packages/relay/src/index.ts"
       ],
@@ -189,6 +192,9 @@
       ],
       "@chronolog/transport-webrtc/native": [
         "./packages/transport-webrtc/src/native.ts"
+      ],
+      "@chronolog/standing": [
+        "./packages/standing/src/index.ts"
       ],
       "@chronolog/state-tree": [
         "./packages/state-tree/src/index.ts"

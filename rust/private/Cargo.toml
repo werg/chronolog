@@ -1,0 +1,14 @@
+# Private computing (docs/PRIVATE_COMPUTE_PHASE2-4.md §7). Each crate stands by itself, so that its proofs can be made from it alone
+[workspace]
+resolver = "2"
+members = ["runs", "standing", "shares", "draw"]
+
+[profile.release]
+# As rust/core has it: a new device loads the modules before it shows anything
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+# What decides counts with checked numbers
+overflow-checks = true

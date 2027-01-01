@@ -1,0 +1,161 @@
+(* Standing tasks (docs/PRIVATE_COMPUTE_PHASE2-4.md §4.1, packages/standing/src/task-box.ts).
+   An owner draws one key for a task and wraps it to the ML-KEM-768 key of each seat: the executor and
+   its standbys. From it follow the key of the work and one key for each slot. A slot's output is sealed
+   under the slot's key, and its leaf is salted with it. In a dispute over slot n the owner or a seat
+   shows the work's key and that of slot n.
+
+   The attacker is the log, the network, every checker of a dispute, and any number of other owners and
+   seats. So what an opening shows, it shows to the attacker: how the opening is wrapped to checkers is
+   left out, which only makes the attacker stronger. Anybody may ask for an opening of any slot. The
+   attacker may ask the honest seats for anything, under any seat number, and have an honest owner seal
+   work of its choice to keys of its choice.
+
+   What a slot reads is a secret of that task and slot (rowsOf): whoever has the work can run it on rows
+   that they can read, and this is not about those.
+
+   AES-GCM is modelled as what it is, NOT bound to its key: `twoFaced` is a ciphertext that opens to
+   two chosen texts under two keys. The KEM, the hashes and HKDF are ideal. There is no signature here:
+   no property below rests on who posted a task.
+
+   Proves:
+     1) The output of a slot is known only if that slot was opened, whichever others were.
+     2) The work is known only if some slot of this task was opened.
+     3) A wrap made by an honest owner opens under that owner's task alone,
+     4) and for its own seat alone, also if one server holds both seats.
+     5) Two seats that accept one task have the same key,
+     6) and the same work.
+
+   A task is its draft here, which is all of it but the name of its box. Not modelled: sizes and
+   times, when which slot runs, what a beat shows by its count, and guesses of an output that has few
+   values by whoever has the slot's key.
+
+   Negative controls in tools/verify-crypto.ts give all slots one key (1 must fail), and take out the
+   task in the boxes (1, 2, 3), the seat in the wrap (4), and the comparison with the commitment: then
+   somebody who was shown the work has it run anew under a key of their own, on the task's rows (1, 5, 6). *)
+
+free net : channel.
+
+type kemsk.
+type kempk.
+type coins.
+type key.
+type nonce.
+
+(* ML-KEM-768 in HPKE: associated data, the task's key, fresh randomness *)
+fun kpk(kemsk) : kempk.
+fun wrapTo(kempk, bitstring, key, coins) : bitstring.
+reduc forall sk : kemsk, a : bitstring, k : key, r : coins; unwrap(sk, a, wrapTo(kpk(sk), a, k, r)) = k.
+
+(* AES-256-GCM. The rules are tried in order, so that opening gives one text *)
+fun seal(key, nonce, bitstring, bitstring) : bitstring.
+fun twoFaced(nonce, key, bitstring, bitstring, key, bitstring, bitstring) : bitstring.
+fun open(key, nonce, bitstring, bitstring) : bitstring
+reduc forall k : key, n : nonce, a : bitstring, m : bitstring;
+  open(k, n, a, seal(k, n, a, m)) = m
+otherwise forall k : key, n : nonce, a : bitstring, m : bitstring, k2 : key, a2 : bitstring, m2 : bitstring;
+  open(k, n, a, twoFaced(n, k, a, m, k2, a2, m2)) = m
+otherwise forall k : key, n : nonce, a : bitstring, m : bitstring, k2 : key, a2 : bitstring, m2 : bitstring;
+  open(k2, n, a2, twoFaced(n, k, a, m, k2, a2, m2)) = m2.
+
+(* HKDF: from the task's key, and from those of work and slot *)
+fun workKey(key) : key.
+fun slotKey(key, bitstring) : key.
+fun inputKey(key) : key.
+fun outputKey(key) : key.
+fun saltOf(key) : bitstring.
+
+(* SHA-256, by tag. A draft names the commitment, all other terms, and who holds the seats *)
+fun runId(bitstring) : bitstring.
+fun commit(bitstring, bitstring) : bitstring.
+fun draftId(bitstring, bitstring, kempk, kempk) : bitstring.
+fun hashOf(bitstring) : bitstring.
+fun leafOf(bitstring, bitstring, bitstring, bitstring) : bitstring.
+
+(* What a slot of a task reads, and what running a work on it gives *)
+fun rowsOf(bitstring, bitstring) : bitstring [private].
+fun outputOf(bitstring, bitstring) : bitstring.
+
+const boxTag : bitstring.
+const executorSeat : bitstring.
+const standbySeat : bitstring.
+free program : bitstring.
+
+(* The comparison with the task's commitment, and what a wrap and a body are bound to *)
+letfun fits(base : bitstring, k : key, work : bitstring) = (commit(saltOf(workKey(k)), runId(work)) = base).
+letfun taskIn(draft : bitstring) = draft.
+letfun seatIn(seat : bitstring) = seat.
+
+event Opened(bitstring, bitstring).
+event OutputKnown(bitstring, bitstring).
+event WorkKnown(bitstring).
+event Boxed(bitstring, bitstring, bitstring).
+event SeatOpens(bitstring, bitstring, bitstring).
+event SeatAccepts(bitstring, key, bitstring).
+
+query draft : bitstring, slot : bitstring; event(OutputKnown(draft, slot)) ==> event(Opened(draft, slot)).
+query draft : bitstring, slot : bitstring; event(WorkKnown(draft)) ==> event(Opened(draft, slot)).
+query opened : bitstring, asked : bitstring, seat : bitstring, other : bitstring, wrap : bitstring;
+  event(SeatOpens(opened, seat, wrap)) && event(Boxed(asked, other, wrap)) ==> opened = asked.
+query opened : bitstring, asked : bitstring, seat : bitstring, other : bitstring, wrap : bitstring;
+  event(SeatOpens(opened, seat, wrap)) && event(Boxed(asked, other, wrap)) ==> seat = other.
+query draft : bitstring, keyA : key, keyB : key, workA : bitstring, workB : bitstring;
+  event(SeatAccepts(draft, keyA, workA)) && event(SeatAccepts(draft, keyB, workB)) ==> keyA = keyB.
+query draft : bitstring, keyA : key, keyB : key, workA : bitstring, workB : bitstring;
+  event(SeatAccepts(draft, keyA, workA)) && event(SeatAccepts(draft, keyB, workB)) ==> workA = workB.
+
+let Owner(executor : kempk, standby : kempk, input : bitstring, terms : bitstring, k : key) =
+  new n : nonce;
+  new r1 : coins;
+  new r2 : coins;
+  let work = (program, input) in
+  let base = commit(saltOf(workKey(k)), runId(work)) in
+  let draft = draftId(base, terms, executor, standby) in
+  let wrap1 = wrapTo(executor, (boxTag, taskIn(draft), seatIn(executorSeat)), k, r1) in
+  let wrap2 = wrapTo(standby, (boxTag, taskIn(draft), seatIn(standbySeat)), k, r2) in
+  event Boxed(draft, executorSeat, wrap1);
+  event Boxed(draft, standbySeat, wrap2);
+  out(net, (base, wrap1, wrap2, n, seal(inputKey(workKey(k)), n, taskIn(draft), work)));
+  (* A dispute over any slot *)
+  !in(net, slot : bitstring);
+  event Opened(draft, slot);
+  out(net, (workKey(k), slotKey(k, slot))).
+
+(* Looks whether somebody has the work of this task, or what one of its slots gave *)
+let Watch(executor : kempk, standby : kempk, input : bitstring, terms : bitstring, k : key) =
+  let work = (program, input) in
+  let draft = draftId(commit(saltOf(workKey(k)), runId(work)), terms, executor, standby) in
+  ( ( in(net, known : bitstring); if known = input then event WorkKnown(draft) )
+  | ( in(net, (slot : bitstring, known : bitstring)); if known = outputOf(work, rowsOf(draft, slot)) then event OutputKnown(draft, slot) ) ).
+
+let Seat(sk : kemsk) =
+  in(net, (base : bitstring, terms : bitstring, executor : kempk, standby : kempk));
+  in(net, (seat : bitstring, wrap : bitstring, n : nonce, body : bitstring));
+  let draft = draftId(base, terms, executor, standby) in
+  let k = unwrap(sk, (boxTag, taskIn(draft), seatIn(seat)), wrap) in
+  event SeatOpens(draft, seat, wrap);
+  let work = open(inputKey(workKey(k)), n, taskIn(draft), body) in
+  if fits(base, k, work) then
+  event SeatAccepts(draft, k, work);
+  !in(net, slot : bitstring);
+  let output = outputOf(work, rowsOf(draft, slot)) in
+  new nOut : nonce;
+  let sealed = seal(outputKey(slotKey(k, slot)), nOut, draft, output) in
+  out(net, (nOut, sealed, leafOf(saltOf(slotKey(k, slot)), draft, slot, (hashOf(output), hashOf(sealed)))));
+  (* A dispute over this slot *)
+  in(net, asked : bitstring);
+  event Opened(draft, slot);
+  out(net, (workKey(k), slotKey(k, slot))).
+
+process
+  new sk1 : kemsk;
+  new sk2 : kemsk;
+  out(net, (kpk(sk1), kpk(sk2)));
+  (
+    (* Secret work to two honest servers, any number of times *)
+    ( !in(net, terms : bitstring); new input : bitstring; new k : key;
+      ( Owner(kpk(sk1), kpk(sk2), input, terms, k) | Watch(kpk(sk1), kpk(sk2), input, terms, k) ) )
+    (* Other work, to whom the attacker likes, also twice to one *)
+  | ( !in(net, (executor : kempk, standby : kempk, input : bitstring, terms : bitstring)); new k : key; Owner(executor, standby, input, terms, k) )
+  | ( !Seat(sk1) )
+  | ( !Seat(sk2) )
+  )

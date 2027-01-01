@@ -1,0 +1,15 @@
+[package]
+name = "chronolog-draw"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Who is drawn for a private run, who takes a seat that fell empty, and how likely such a group can read (docs/PRIVATE_COMPUTE_PHASE2-4.md §6)"
+
+[features]
+default = ["places"]
+# Everybody's place from the seed. The proofs are about the rest, so they go without it.
+places = ["dep:sha2"]
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false, optional = true }

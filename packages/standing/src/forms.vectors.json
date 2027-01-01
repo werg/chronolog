@@ -1,0 +1,215 @@
+{
+  "about": "docs/PRIVATE_COMPUTE_PHASE2-4.md §4, made by ref/vectors.py. Keys follow from `key`.",
+  "tasks": [
+    {
+      "task": {
+        "format": "chronolog-task/v1",
+        "work": "cas:sha256-5555555555555555555555555555555555555555555555555555555555555555",
+        "base": "6666666666666666666666666666666666666666666666666666666666666666",
+        "sealed": true,
+        "maxFuel": 5000000,
+        "runs": {
+          "mode": "trusted",
+          "executor": "1111111111111111111111111111111111111111111111111111111111111111",
+          "standby": [
+            "2222222222222222222222222222222222222222222222222222222222222222",
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ]
+        },
+        "when": {
+          "every": 3600000,
+          "first": 1767225600000
+        },
+        "reads": [
+          {
+            "log": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "domain": "/prices",
+            "path": [
+              "topic",
+              "prices",
+              "größe",
+              7
+            ]
+          }
+        ],
+        "fetch": [
+          "quotes"
+        ],
+        "carry": true,
+        "untilMs": 1769817600000,
+        "graceMs": 600000,
+        "act": {
+          "most": 1024,
+          "waitMs": 0,
+          "lateMs": 3600000
+        }
+      },
+      "id": "3b1dc6f1d9b86ef0e8e108db5470c395b1de99b27e75b0dcb7e4a8f590a7885a",
+      "draftId": "15b7d4acb9c1417c55838d63d01a0b1aee5c89ad4cef47db777a02095ea967a2"
+    },
+    {
+      "task": {
+        "format": "chronolog-task/v1",
+        "work": "cas:sha256-5555555555555555555555555555555555555555555555555555555555555555",
+        "base": "6666666666666666666666666666666666666666666666666666666666666666",
+        "sealed": false,
+        "maxFuel": 5000000,
+        "runs": {
+          "mode": "trusted",
+          "executor": "1111111111111111111111111111111111111111111111111111111111111111",
+          "standby": []
+        },
+        "when": {
+          "row": {
+            "log": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "domain": "/",
+            "path": [
+              "topic",
+              "orders",
+              [
+                5,
+                "open"
+              ],
+              [
+                4,
+                "gold"
+              ]
+            ]
+          },
+          "atMost": 10,
+          "per": 3600000
+        },
+        "reads": [],
+        "fetch": [],
+        "carry": false,
+        "untilMs": 1769817600000,
+        "graceMs": 600000,
+        "act": null
+      },
+      "id": "cf4c2ee7ad88391dca73aebd7485f5b60c2660f9dc6a731a5055b20d5bca41c1",
+      "draftId": "45aa2982c25df3d16ccdeb838286347cda1868f22baef4e674b2539bad698e27"
+    }
+  ],
+  "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "workKey": "e66143f5bd7399f32a40c10f36e4b434e98ec0454fb5176a544d8eb9bbf330db",
+  "slotKeys": [
+    {
+      "n": 0,
+      "key": "b56beaf3db7158f9ef1a9c518dd33ba008edf18234023a67ad79fa7385180212"
+    },
+    {
+      "n": 1,
+      "key": "88ead98cda73dcb2f25c07023e7a95ab6a717fbfceccb6323df8976f74f20ac6"
+    },
+    {
+      "n": 9007199254740991,
+      "key": "e3fc3e10cc5344d48806381ec80ad1677379e76ffbda98e455e6b209301395ea"
+    }
+  ],
+  "slots": [
+    {
+      "slot": {
+        "n": 7,
+        "due": 1767250800000,
+        "rows": [
+          {
+            "root": "7777777777777777777777777777777777777777777777777777777777777777",
+            "path": [
+              "topic",
+              "prices",
+              "größe",
+              7
+            ],
+            "value": "cas:sha256-8888888888888888888888888888888888888888888888888888888888888888"
+          },
+          {
+            "root": "7777777777777777777777777777777777777777777777777777777777777777",
+            "path": [
+              "topic",
+              "none"
+            ],
+            "value": null
+          }
+        ],
+        "receipts": [
+          "cas:sha256-9999999999999999999999999999999999999999999999999999999999999999"
+        ],
+        "carry": "cas:sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "fresh": "b388c5e8ef67e263272f510f2568587a8f06d3c5408a0f280cd45e8da6ff8238"
+    },
+    {
+      "slot": {
+        "n": 0,
+        "due": 1767225600000,
+        "rows": [],
+        "receipts": [],
+        "carry": null
+      },
+      "fresh": "7b27da5dd43835762736179be684d1bfde2d43e01796c455e57b8e23918d6c60"
+    }
+  ],
+  "record": {
+    "format": "chronolog-run-record/v1",
+    "fn": "cas:sha256-6666666666666666666666666666666666666666666666666666666666666666",
+    "inputs": {
+      "argv": [
+        "watch"
+      ],
+      "maxFuel": 5000000
+    },
+    "context": null,
+    "answers": []
+  },
+  "slotRecord": {
+    "format": "chronolog-run-record/v1",
+    "fn": "cas:sha256-6666666666666666666666666666666666666666666666666666666666666666",
+    "inputs": {
+      "argv": [
+        "watch"
+      ],
+      "maxFuel": 5000000,
+      "slot": {
+        "n": 7,
+        "due": 1767250800000,
+        "rows": [
+          {
+            "root": "7777777777777777777777777777777777777777777777777777777777777777",
+            "path": [
+              "topic",
+              "prices",
+              "größe",
+              7
+            ],
+            "value": "cas:sha256-8888888888888888888888888888888888888888888888888888888888888888"
+          },
+          {
+            "root": "7777777777777777777777777777777777777777777777777777777777777777",
+            "path": [
+              "topic",
+              "none"
+            ],
+            "value": null
+          }
+        ],
+        "receipts": [
+          "cas:sha256-9999999999999999999999999999999999999999999999999999999999999999"
+        ],
+        "carry": "cas:sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "context": null,
+    "answers": []
+  },
+  "act": {
+    "task": "3b1dc6f1d9b86ef0e8e108db5470c395b1de99b27e75b0dcb7e4a8f590a7885a",
+    "n": 7,
+    "what": {
+      "pay": {
+        "to": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "amount": "50"
+      }
+    },
+    "hash": "b087eecd1b5f1a21b379aa33c8e78e7057ba6120729df9ebe3c412913ed2fa87"
+  }
+}

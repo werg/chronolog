@@ -1,0 +1,15 @@
+{
+  "format": "chronolog-runs-wasm/v1",
+  "toolchain": "1.94.1",
+  "target": "wasm32-unknown-unknown",
+  "sources": [
+    "rust/private/runs/Cargo.toml",
+    "rust/private/runs/src/form.rs",
+    "rust/private/runs/src/lib.rs",
+    "rust/private/runs/src/readers.rs",
+    "rust/private/runs/src/shape.rs",
+    "rust/private/runs/src/wasm.rs"
+  ],
+  "sourceSha256": "71c778d3378dc0abb01c8c056b2419da275cc86ce6c695e0c3b85a8543d50ceb",
+  "wasmSha256": "cd81c97cfd7690d2aed5a94258db51e23ef01200a9235a3ab4ae6e83b1e102d5"
+}
