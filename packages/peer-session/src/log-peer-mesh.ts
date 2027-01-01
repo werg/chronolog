@@ -42,7 +42,7 @@ const MAX_GROUP_NEIGHBOURS = 8
 const MAX_LINKS = 16
 /** Links among those who settle something together and tag their votes: with so many each vote gets to 500 of them in three steps (vote-spread.ts). */
 const VOTER_NEIGHBOURS = 14
-const DIAL_CONCURRENCY = 3
+const DIAL_CONCURRENCY = 6
 /** Failures a protocol violation counts as: the violating peer is held `retry.baseMs · 2^5` (capped at `retry.maxMs`, less up to a quarter). */
 const VIOLATION_FAILURES = 5
 
@@ -124,7 +124,7 @@ export interface LogPeerMeshHost {
   /** Whether this device reads `domain`. */
   selfReads(domain: string): boolean
   /** Open a link to one session of `peer` (both ends call it with each other's key and session). */
-  connect(peer: PrincipalId, session: string, signal: AbortSignal): Promise<LogPeerLinkConnection>
+  connect(peer: PrincipalId, session: string, signal: AbortSignal, initialPeerNonce?: string): Promise<LogPeerLinkConnection>
   now(): number
 }
 
@@ -372,6 +372,8 @@ export class LogPeerMesh {
    */
   connect(peer: PrincipalId, options: { readonly signal?: AbortSignal; readonly session?: string } = {}): Promise<LogPeerLinkConnection> {
     if (peer === this.#host.id) return Promise.reject(new Error('LOG_RTC_SELF'))
+    // (Neither would tell of its abort again: the peer would stay asked for, and the caller waiting)
+    for (const over of [this.#stop.signal, options.signal]) if (over?.aborted === true) return Promise.reject(over.reason)
     if (this.#paused) return Promise.reject(Object.assign(new Error('LOG_NETWORK_PAUSED'), { code: 'LOG_NETWORK_PAUSED' }))
     if (!this.#host.isReader(peer)) return Promise.reject(Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' }))
     if (options.session !== undefined && !/^[0-9a-f]{32}$/u.test(options.session)) return Promise.reject(Object.assign(new Error('LOG_RTC_SESSION_INVALID'), { code: 'LOG_RTC_SESSION_INVALID' }))
@@ -389,13 +391,13 @@ export class LogPeerMesh {
     const open = options.session === undefined ? this.#linkTo(peer) : this.#links.get(key)
     if (open !== undefined) return Promise.resolve(open.connection)
     return new Promise((resolve, reject) => {
-      const waiter = { resolve }
+      const waiter = { resolve: (link: LogPeerLinkConnection) => { over.abort(); resolve(link) } }
+      const over = new AbortController()
       let set = this.#waiters.get(key)
       if (set === undefined) this.#waiters.set(key, set = new Set())
       set.add(waiter)
-      const abort = () => { set.delete(waiter); reject(options.signal?.reason ?? this.#stop.signal.reason) }
-      options.signal?.addEventListener('abort', abort, { once: true })
-      this.#stop.signal.addEventListener('abort', abort, { once: true })
+      const abort = () => { over.abort(); set.delete(waiter); reject(options.signal?.aborted === true ? options.signal.reason : this.#stop.signal.reason) }
+      for (const signal of [options.signal, this.#stop.signal]) signal?.addEventListener('abort', abort, { once: true, signal: over.signal })
     })
   }
 
@@ -571,7 +573,7 @@ export class LogPeerMesh {
   }
 
   #heardDial(s: LogSignal): void {
-    const body = (s.payload as { body?: { kind?: unknown }; peerNonce?: unknown; peerSession?: unknown } | null)
+    const body = (s.payload as { body?: { kind?: unknown }; nonce?: unknown; peerNonce?: unknown; peerSession?: unknown } | null)
     if (body?.body?.kind !== 'hello' || body.peerNonce !== null || this.#paused || !this.#host.signals.canSend) return
     // The hello dials another session of this device (the relay hands each of them the frame)
     if (body.peerSession !== undefined && body.peerSession !== this.#host.signals.session) return
@@ -589,7 +591,8 @@ export class LogPeerMesh {
       this.#answeredInHold.add(peer)
     }
     this.#accepted.add(peer)
-    void this.#dial(peer, true)
+    const initialPeerNonce = typeof body.nonce === 'string' ? body.nonce : undefined
+    void this.#dial(peer, true, initialPeerNonce)
   }
 
   /** Dials started (this device's own, and in answer to a peer's hello) and dials that failed. */
@@ -599,7 +602,7 @@ export class LogPeerMesh {
     return { ...this.#diag }
   }
 
-  async #dial(peer: string, answering = false): Promise<void> {
+  async #dial(peer: string, answering = false, initialPeerNonce?: string): Promise<void> {
     const device = signalMemberDevice(peer)
     const session = peer.slice(device.length + 1)
     if (answering) this.#diag.answered += 1
@@ -610,7 +613,7 @@ export class LogPeerMesh {
     const paused = this.#pauseStop.signal
     const signal = AbortSignal.any([stop.signal, this.#stop.signal, paused])
     try {
-      const connection = await this.#host.connect(device, session, signal)
+      const connection = await this.#host.connect(device, session, signal, initialPeerNonce)
       if (this.#stop.signal.aborted || paused.aborted || this.#links.has(peer)) { await connection.close(); return }
       this.#failures.delete(peer)
       this.#open(device, session, connection, answering)

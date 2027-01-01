@@ -481,6 +481,20 @@ describe('IndexedDbBytesStore', () => {
       const txSpy = vi.spyOn(FakeDatabase.prototype, 'transaction')
       expect(await store.getMany(keys)).toEqual([bytes(10), bytes(11), bytes(12), bytes(13)])
       expect(txSpy).not.toHaveBeenCalled()
+      // Across a fresh macrotask lease, getMany validates casGen alone and serves cached bodies without re-reading them
+      await new Promise(resolve => setTimeout(resolve, 10))
+      const gets = vi.spyOn(FakeObjectStore.prototype, 'get')
+      expect(await store.getMany(keys)).toEqual([bytes(10), bytes(11), bytes(12), bytes(13)])
+      expect(gets.mock.calls.filter(([k]) => k !== 'cas-generation' && k !== 'pack-removals')).toEqual([])
+      // Concurrent get() and getMany() share the lease and still observe writes from another handle
+      const other = await IndexedDbBytesStore.open('rw-barrier-and-cache')
+      try {
+        await other.put(keys[0]!, bytes(99))
+        await new Promise(resolve => setTimeout(resolve, 10))
+        const [single, batch] = await Promise.all([store.get(keys[0]!), store.getMany(keys)])
+        expect(single).toEqual(bytes(99))
+        expect(batch).toEqual([bytes(99), bytes(11), bytes(12), bytes(13)])
+      } finally { await other.close() }
     } finally { await store.close() }
   })
 

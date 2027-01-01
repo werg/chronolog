@@ -6,7 +6,7 @@
  *
  * None of it decides what a claim counts for. Whoever says something wrong costs the others an entry or a wait that has an end.
  */
-import type { PrincipalId } from '@chronolog/canonical'
+import { takeOldest, type PrincipalId } from '@chronolog/canonical'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 
 /** What a device that waits for claims says of itself. */
@@ -64,7 +64,7 @@ export function waitsForClaim(fuel: number, speed: number | null, cold: boolean)
 }
 
 /** Runs of a while are claimed in one entry, also when somebody asks. */
-export const CLAIMS_TOGETHER_MS = 1_500
+export const CLAIMS_TOGETHER_MS = 150
 /** Nothing ran for so long, and nobody came: whoever comes later finds all of it claimed. */
 export const CLAIMS_QUIET_MS = 15_000
 /** Where it never gets quiet. */
@@ -75,6 +75,8 @@ export const ASKED_MS = 60_000
 export const CLAIM_TURN_MS = 3_000
 /** An entry has at most so many claims. */
 export const MOST_CLAIMS = 256
+/** A device that stays while others are there claims nothing for hours: it remembers so many of its last runs. */
+const MOST_OWED = 4096
 
 /** A run that this device made for an entry, and that it could claim. */
 export interface OwedRun {
@@ -131,6 +133,7 @@ export class OwedClaims {
     if (before !== undefined && run.by !== id) return
     if (run.by !== id && !this.#host.mayClaim(id)) return
     const now = this.#host.now()
+    if (before === undefined && this.#runs.size >= MOST_OWED) takeOldest(this.#runs)
     this.#runs.set(key, { ...run, forLater: run.forLater || before?.forLater === true, sinceMs: before?.sinceMs ?? now })
     if (before !== undefined) return
     if (run.forLater) { this.#first ??= now; this.#last = now }

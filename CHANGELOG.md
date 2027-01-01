@@ -10,6 +10,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.22.5] - 2027-01-01
+
+### Outer shell
+
+### On-log modules
+
 ## [0.22.4] - 2027-01-01
 
 ### Outer shell

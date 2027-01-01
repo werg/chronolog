@@ -90,7 +90,7 @@ const MAX_DOMAIN_CHARS = 262
 const MAX_ROUNDS = 64
 const FACT_ID = /^[0-9a-f]{64}$/u
 /** How long a device gathers names of what it has before it tells them, how long whoever lacks one waits for another link to bring it, and how often it looks. */
-const HAVES_MS = 40, HAVE_WAIT_MS = 250, HAVE_TRIES = 8
+const HAVES_MS = 8, HAVE_WAIT_MS = 50, HAVE_TRIES = 8, ENOUGH_STREAK = 3
 const BODY_REF = /^cas:sha256-[0-9a-f]{64}$/u
 /** Largest program body a link carries (a pinned verifier or interpreter; the sequence verifier is ~1.5 MB). */
 export const PEER_BODY_MAX_BYTES = 16 << 20
@@ -902,6 +902,8 @@ export class PeerFactLink {
   readonly #told = new Set<string>()
   /** The domains of which this device said so to the peer. */
   readonly #enough = new Set<string>()
+  /** Consecutive all-duplicate live deliveries per domain before sending `enough`. */
+  readonly #dupStreak = new Map<string, number>()
   /** What the peer has to be told that this device has, for a moment: often more is about to come. */
   readonly #haves = new Map<string, string[]>()
   #tellHaves(domain: string, set: ItemSet, ids: readonly string[]): void {
@@ -928,9 +930,13 @@ export class PeerFactLink {
       await this.#pause(HAVE_WAIT_MS)
     }
   }
-  /** Something new came live. If all of it was here by way of another link, the peer needn't send it any more. */
+  /** Something new came live. If it arrived repeatedly by way of another link first, the peer needn't send it any more. */
   #cameTwice(domain: string, set: ItemSet, { accepted, added }: { readonly accepted: readonly string[]; readonly added: readonly string[] }): void {
-    if (accepted.length === 0 || added.length > 0 || this.#enough.has(domain) || !this.#o.session.cameByLinks(domain, set, accepted, this.#o.peer)) return
+    if (added.length > 0) { this.#dupStreak.delete(domain); return }
+    if (accepted.length === 0 || this.#enough.has(domain) || !this.#o.session.cameByLinks(domain, set, accepted, this.#o.peer)) return
+    const streak = (this.#dupStreak.get(domain) ?? 0) + 1
+    if (streak < ENOUGH_STREAK) { this.#dupStreak.set(domain, streak); return }
+    this.#dupStreak.delete(domain)
     this.#enough.add(domain)
     this.#send({ t: 'enough', d: domain })
   }
@@ -1179,7 +1185,7 @@ export class PeerFactLink {
       const entries = live && this.#o.peer !== undefined ? all.filter(({ entry }) => bytesToHex(decodeAnyEntry(entry).head.by) !== this.#o.peer) : all
       for (const id of ids) if (!keptBack.has(id)) this.#peerHas.add(`f:${id}`)
       if (live && this.#byName(domain, entries.map(({ entry }) => entry))) return this.#tellHaves(domain, 'f', entries.map(({ copy }) => copy))
-      for (const batch of batches(entries)) {
+      for (const batch of batches(entries, ({ entry }) => entry.byteLength + 5)) {
         const copies = batch.map(({ copy }) => copy), bytes = batch.map(({ entry }) => entry), results = session.peerResults(domain, copies, this.#remainingBudget(), this.#peerHasNodes)
         for (const node of results) this.#notePeerNode(node.hash)
         if (this.#send({ t: 'entries', d: domain, entries: bytes, ...live ? { live } : {}, ...this.#keysBeside(bytes), ...(results.length ? { results } : {}) })) {
@@ -1620,12 +1626,12 @@ function concat(chunks: readonly Uint8Array[], total: number): Uint8Array {
   return out
 }
 
-function batches<T>(items: readonly T[]): T[][] {
+function batches<T>(items: readonly T[], sizeOf?: (item: T) => number): T[][] {
   const out: T[][] = []
   let current: T[] = []
   let bytes = 0
   for (const item of items) {
-    const size = item instanceof Uint8Array ? item.byteLength + 5 : encodeKernelCbor(item).byteLength
+    const size = sizeOf !== undefined ? sizeOf(item) : (item instanceof Uint8Array ? item.byteLength + 5 : encodeKernelCbor(item).byteLength)
     if (current.length > 0 && (current.length >= BATCH_ITEMS || bytes + size > BATCH_BYTES)) {
       out.push(current)
       current = []

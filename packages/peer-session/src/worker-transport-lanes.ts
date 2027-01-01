@@ -9,7 +9,7 @@ const bounds = (lane: Lane) => lane !== 'live'
   : { frame: PEER_LIVE_MESSAGE_LIMITS.frameBytes, bytes: PEER_LIVE_MESSAGE_LIMITS.bufferedBytes, count: PEER_LIVE_MESSAGE_LIMITS.queueFrames }
 
 /** Bounded opaque-frame bridge. It never interprets a peer record or owns its keys. */
-export function workerRtcLanes(post: (value: Wire) => void, lifetime: AbortSignal, fail: (error: unknown) => void,
+export function workerRtcLanes(post: (value: Wire, transfer?: Transferable[]) => void, lifetime: AbortSignal, fail: (error: unknown) => void,
   timeoutMs: number, consume?: (lane: Lane, bytes: Uint8Array) => Promise<boolean>) {
   const lanes = (['reliable', 'live', 'data'] as const).map(lane => {
     const limit = bounds(lane), queue: Entry[] = []
@@ -53,7 +53,10 @@ export function workerRtcLanes(post: (value: Wire) => void, lifetime: AbortSigna
       const accepted = new Promise<boolean>((resolve, reject) => {
         const timer = setTimeout(() => fail(new Error('APPLICATION_WORKER_FRAME_TIMEOUT')), timeoutMs)
         pending.set(id, { bytes: bytes.length, resolve, reject, timer }); outgoingBytes += bytes.length
-        try { post({ action: 'frame', lane, sequence: id, bytes: bytes.slice() }) }
+        try {
+          const copy = bytes.slice()
+          post({ action: 'frame', lane, sequence: id, bytes: copy }, [copy.buffer])
+        }
         catch (error) { fail(error) }
       })
       // A cancelled dispatched send cannot be retracted. Fence the whole route,

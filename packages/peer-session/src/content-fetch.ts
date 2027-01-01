@@ -1,4 +1,4 @@
-import { compressedCasBodyPlainLength, decodeCasNode, hashCasNodes, inflateCasTransferFrame, isCompressedCasBody, type ContentAddressedStore } from '@chronolog/records'
+import { compressedCasBodyPlainLength, decodeCasNode, hashCasNodes, inflateCasTransferFrames, isCompressedCasBody, type ContentAddressedStore } from '@chronolog/records'
 import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, type ContentFetchLimits } from './content-limits.js'
 
 export { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, type ContentFetchLimits }
@@ -120,9 +120,14 @@ export async function fetchBoundedContent(
     cursor += batch.length
     const missing: string[] = []
     const held: string[] = []
-    for (const hash of batch) {
+    const unvisited = batch.filter(hash => !visited.has(hash))
+    const localEncoded = typeof cas.getRawMany === 'function'
+      ? await cas.getRawMany(unvisited.map(hash => ({ hash, partition: 'public' as const })))
+      : await Promise.all(unvisited.map(hash => cas.getRaw(hash, 'public')))
+    for (let i = 0; i < unvisited.length; i++) {
+      const hash = unvisited[i]!
       if (visited.has(hash)) continue
-      const encoded = await cas.getRaw(hash, 'public')
+      const encoded = localEncoded[i] ?? null
       if (encoded === null) { missing.push(hash); continue }
       held.push(...admit(hash, encoded, false))
       visited.add(hash)
@@ -157,7 +162,38 @@ export async function fetchBoundedContent(
       // Closure answers: what the answer may still carry, the links of the nodes admitted from it.
       const linked = new Set<string>()
       let unasked = 0
-      for (const item of response.nodes) {
+      // Copy response buffers up front and asynchronously inflate compressed transfer frames whose
+      // declared plain lengths fit within the remaining byte budget, preserving exact ordered validation.
+      const copies: (Uint8Array | null)[] = response.nodes.map(item => {
+        if (item === null || typeof item !== 'object' || !(item.encoded instanceof Uint8Array)) return null
+        if (Math.max(item.encoded.byteLength, compressedCasBodyPlainLength(item.encoded) ?? 0) > maxBytes - bytes) return null
+        return new Uint8Array(item.encoded)
+      })
+      const inflatedByIndex = new Map<number, { readonly ok: true; readonly bytes: Uint8Array } | { readonly ok: false }>()
+      let inflateBudget = maxBytes - bytes
+      const inflateIndices: number[] = []
+      for (let i = 0; i < copies.length; i++) {
+        const copy = copies[i]
+        if (copy === null || copy === undefined || !isCompressedCasBody(copy)) continue
+        const declared = compressedCasBodyPlainLength(copy)
+        if (declared === null || declared > inflateBudget) continue
+        inflateBudget -= declared
+        inflateIndices.push(i)
+      }
+      if (inflateIndices.length > 0) {
+        const results = await Promise.all(inflateIndices.map(async idx => {
+          const copy = copies[idx]!
+          try {
+            const [plain] = await inflateCasTransferFrames([copy], maxBytes - bytes)
+            return { idx, result: { ok: true as const, bytes: plain! } }
+          } catch {
+            return { idx, result: { ok: false as const } }
+          }
+        }))
+        for (const { idx, result } of results) inflatedByIndex.set(idx, result)
+      }
+      for (let nodeIndex = 0; nodeIndex < response.nodes.length; nodeIndex++) {
+        const item = response.nodes[nodeIndex]!
         if (item === null || typeof item !== 'object' || answered.has(item.hash) ||
             !(requested.has(item.hash) || (closure && linked.has(item.hash))) ||
             item.partition !== 'public' || !(item.encoded instanceof Uint8Array)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
@@ -172,10 +208,19 @@ export async function fetchBoundedContent(
         // verifies and stores, so a host cannot mutate bytes between inspection and persistence.
         // A compressed body is held to the budget by the plain length it declares, before inflating.
         if (Math.max(item.encoded.byteLength, compressedCasBodyPlainLength(item.encoded) ?? 0) > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
-        let encoded: Uint8Array = new Uint8Array(item.encoded)
+        let encoded: Uint8Array = copies[nodeIndex] ?? new Uint8Array(item.encoded)
         if (isCompressedCasBody(encoded)) {
           // The store keeps the frame as it came (`putManyVerified`), never compressing the node again
-          try { encoded = inflateCasTransferFrame(encoded, maxBytes - bytes) } catch { throw new Error('CONTENT_FETCH_NODE_INVALID') }
+          const pre = inflatedByIndex.get(nodeIndex)
+          if (pre !== undefined) {
+            if (!pre.ok || pre.bytes.byteLength > maxBytes - bytes) throw new Error('CONTENT_FETCH_NODE_INVALID')
+            encoded = pre.bytes
+          } else {
+            try {
+              const [plain] = await inflateCasTransferFrames([encoded], maxBytes - bytes)
+              encoded = plain!
+            } catch { throw new Error('CONTENT_FETCH_NODE_INVALID') }
+          }
         }
         const links = admit(item.hash, encoded, true)
         answered.add(item.hash)

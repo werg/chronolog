@@ -474,12 +474,21 @@ export class LogSessionStore {
       const ids = factIds.slice(at, at + HAND_OUT_ROWS)
       for (const id of await this.#alone(async () => {
         const put: BytesStoreEntry[] = [], gone: string[] = []
-        for (const id of ids) {
-          const key = this.#prefix + `o/${id}`
-          const row = await this.#store.get(key)
-          if (row === null) { if (await this.#movedTo(id)) gone.push(id); continue }
+        const keys = ids.map(id => this.#prefix + `o/${id}`)
+        const rows = await readBytesMany(this.#store, keys)
+        const missing: string[] = []
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i]!, row = rows[i] ?? null
+          if (row === null) { missing.push(id); continue }
           const item = decodeKernelCbor(row) as StoredOutboxItem, { unsent, ...rest } = item.row
-          if (unsent) put.push({ key, value: encodeKernelCbor({ ...item, row: rest }) })
+          if (unsent) put.push({ key: keys[i]!, value: encodeKernelCbor({ ...item, row: rest }) })
+        }
+        if (missing.length > 0) {
+          const refusals = await readBytesMany(this.#store, missing.map(id => this.#prefix + `q/${id}`))
+          for (let i = 0; i < missing.length; i++) {
+            const refusal = refusals[i] ?? null
+            if (refusal !== null && (decodeKernelCbor(refusal) as StoredRefusal).movedTo !== undefined) gone.push(missing[i]!)
+          }
         }
         return { put, answer: gone }
       })) moved.add(id)

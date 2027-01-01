@@ -16,6 +16,16 @@ const PROTOCOL = portProtocol('chronolog/peer-session/rtc-endpoint')
 const MAX_CONNECTIONS = 16
 const MAX_BOOTSTRAP_CANDIDATES = 40
 
+const canTransfer = (endpoint: ApplicationWorkerEndpoint): boolean =>
+  (typeof MessagePort !== 'undefined' && endpoint instanceof MessagePort) ||
+  (typeof Worker !== 'undefined' && endpoint instanceof Worker) ||
+  (typeof globalThis !== 'undefined' && endpoint === (globalThis as unknown) && typeof (globalThis as { importScripts?: unknown }).importScripts === 'function')
+
+const postTo = (endpoint: ApplicationWorkerEndpoint, message: Wire, transfer?: Transferable[]): void => {
+  if (transfer !== undefined && transfer.length > 0 && canTransfer(endpoint)) endpoint.postMessage(message, transfer)
+  else endpoint.postMessage(message)
+}
+
 /** Ordered, authenticated endpoint: Worker, dedicated port, or a virtual endpoint. */
 export interface ApplicationWorkerEndpoint {
   postMessage(message: unknown, transfer?: Transferable[]): void
@@ -115,7 +125,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
   const authenticatedPeers = new Map<string, PagePeerHandle>()
   const peerListeners = new Set<(event: { readonly type: 'connected' | 'disconnected'; readonly peer: PagePeerHandle }) => void>()
   let closing: Promise<void> | undefined, closed = false
-  const post = (id: string, value: Wire) => endpoint.postMessage({ ...value, type: PROTOCOL, id, from: 'page' })
+  const post = (id: string, value: Wire, transfer?: Transferable[]) => postTo(endpoint, { ...value, type: PROTOCOL, id, from: 'page' }, transfer)
 
   const notifyPeer = (type: 'connected' | 'disconnected', peer: PagePeerHandle) => {
     for (const listener of peerListeners) {
@@ -161,7 +171,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
       try { post(id, { action: 'ended', error: errorMessage(reason) }) } catch { /* Endpoint retired. */ }
       return stopping
     }
-    const lanes = workerRtcLanes(value => post(id, value), lifetime.signal, error => { void end(error) }, data.timeoutMs,
+    const lanes = workerRtcLanes((value, transfer) => post(id, value, transfer), lifetime.signal, error => { void end(error) }, data.timeoutMs,
       async (lane, bytes) => {
         if (rtc === undefined) throw new Error('APPLICATION_WORKER_NOT_READY')
         if (lane === 'live') return rtc.live.trySend(bytes, { signal: lifetime.signal })
@@ -314,7 +324,7 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
   if (owned.size >= MAX_CONNECTIONS) throw new Error('APPLICATION_PEER_LIMIT')
   const id = crypto.randomUUID(), lifetime = new AbortController(), negotiated = deferred<void>()
   owned.add(id)
-  const post = (value: Wire) => endpoint.postMessage({ ...value, type: PROTOCOL, id, from: 'worker' })
+  const post = (value: Wire, transfer?: Transferable[]) => postTo(endpoint, { ...value, type: PROTOCOL, id, from: 'worker' }, transfer)
   let closing: Promise<void> | undefined, signalingClose: Promise<void> | undefined
   let sendSeen = false, closeSeen = false, readySeen = false, outgoingCandidates = 0
   let inBandSend: ((message: RtcSignalMessage) => Promise<void>) | undefined
@@ -333,7 +343,7 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
     endpoint.removeEventListener('message', receive); void stopSignaling(); return closing
   }
   const fail = (error: unknown) => { void close(error) }
-  const lanes = workerRtcLanes(post, lifetime.signal, fail, timeoutMs)
+  const lanes = workerRtcLanes((value, transfer) => post(value, transfer), lifetime.signal, fail, timeoutMs)
   const abort = () => fail(options.signal?.reason)
   const receive = (event: MessageEvent) => {
     const value = envelope(event.data, 'page')

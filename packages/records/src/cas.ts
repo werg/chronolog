@@ -1759,21 +1759,89 @@ export class ContentAddressedStore {
     publication?: PublicationData,
     soon = false,
   ): Promise<number> {
-    const stagedMeta: WriteNode[] = []
-    const budget = { inflated: 0 }
-    for (const item of items) {
+    if (items.length === 0) return 0
+    const maxPlain = this.#maxChunkBytes + 65_536
+    const prepared = items.map(item => {
       assertHashHex(item.hash)
-      if (item.bytes.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
-      // The frame plain bytes were inflated from, or the frame given itself: kept as it came
-      let frame = transferFrames.get(item.bytes)
-      let captured = copyBytes(item.bytes)
-      if (isCompressedCasBody(captured)) {
-        const plain = this.#inflateTransferred(captured, budget)
-        if (plain !== null && hashAgainstExpected(item.hash, plain, true) === item.hash) { frame = captured; captured = plain }
+      if (item.bytes.byteLength > maxPlain) throw new Error('CAS_CHUNK_TOO_LARGE')
+      return {
+        hash: item.hash,
+        partition: item.partition,
+        frame: transferFrames.get(item.bytes),
+        captured: copyBytes(item.bytes),
+        inflated: null as Uint8Array | null,
+      }
+    })
+    // Pre-inflate compressed frames concurrently in bounded budget windows (`decodeCasBodyAsync`),
+    // enforcing the exact same CAS_TRANSFER_MAX_INFLATED_BYTES ceiling as `#inflateTransferred`.
+    const budget = { inflated: 0 }
+    const compressedIndices = prepared.flatMap((entry, idx) => (isCompressedCasBody(entry.captured) ? [idx] : []))
+    for (let at = 0; at < compressedIndices.length;) {
+      const window: number[] = []
+      let reserved = 0
+      for (; at < compressedIndices.length; at++) {
+        const idx = compressedIndices[at]!
+        const declared = Math.min(compressedCasBodyPlainLength(prepared[idx]!.captured) ?? 0, maxPlain)
+        if (window.length > 0 && budget.inflated + reserved + declared > CAS_TRANSFER_MAX_INFLATED_BYTES) break
+        window.push(idx)
+        reserved += declared
+      }
+      const plains = await Promise.all(window.map(async idx => {
+        try { return await decodeCasBodyAsync(prepared[idx]!.captured, maxPlain) } catch { return null }
+      }))
+      for (let i = 0; i < plains.length; i++) {
+        const plain = plains[i]
+        if (plain === null || plain === undefined) continue
+        budget.inflated += plain.byteLength
+        if (budget.inflated > CAS_TRANSFER_MAX_INFLATED_BYTES) throw new Error('CAS_TRANSFER_TOO_LARGE')
+        prepared[window[i]!]!.inflated = plain
+      }
+    }
+    // Batch-hash uncached candidates in parallel (WebCrypto in browsers / native in Node),
+    // avoiding pure-JS single-threaded hashing and double-hashing of >128 KiB nodes.
+    const toHash: Uint8Array[] = []
+    const hashSlots: { readonly index: number; readonly kind: 'inflated' | 'raw' }[] = []
+    const isKnown = (hash: string, bytes: Uint8Array): boolean => {
+      const cached = this.#cache.get(hash)
+      if (cached?.canonical === true && equalBytes(cached.encoded, bytes)) return true
+      const known = verifiedNodes.get(hash)
+      return known !== undefined && equalBytes(known, bytes)
+    }
+    for (let i = 0; i < prepared.length; i++) {
+      const entry = prepared[i]!
+      if (entry.inflated !== null) {
+        if (!isKnown(entry.hash, entry.inflated)) {
+          toHash.push(entry.inflated)
+          hashSlots.push({ index: i, kind: 'inflated' })
+        }
+      } else if (entry.captured[0] === 0x82 && !isKnown(entry.hash, entry.captured)) {
+        toHash.push(entry.captured)
+        hashSlots.push({ index: i, kind: 'raw' })
+      }
+    }
+    const inflatedHashes = new Map<number, string>()
+    const rawHashes = new Map<number, string>()
+    if (toHash.length > 0) {
+      const computed = await hashEncodings(toHash, true)
+      for (let i = 0; i < hashSlots.length; i++) {
+        const slot = hashSlots[i]!
+        if (slot.kind === 'inflated') inflatedHashes.set(slot.index, computed[i]!)
+        else rawHashes.set(slot.index, computed[i]!)
+      }
+    }
+    const stagedMeta: WriteNode[] = []
+    for (let i = 0; i < prepared.length; i++) {
+      const entry = prepared[i]!
+      let { frame, captured } = entry
+      if (entry.inflated !== null) {
+        const inflatedMatch = inflatedHashes.has(i)
+          ? inflatedHashes.get(i) === entry.hash
+          : isKnown(entry.hash, entry.inflated) || hashAgainstExpected(entry.hash, entry.inflated, true) === entry.hash
+        if (inflatedMatch) { frame = captured; captured = entry.inflated }
       }
       let encoded: Uint8Array
       let node: CasNode
-      const cached = this.#cache.get(item.hash)
+      const cached = this.#cache.get(entry.hash)
       if (cached?.canonical === true && equalBytes(cached.encoded, captured)) {
         // Full byte equality reuses validated structure only. The fenced persistence path
         // below still rechecks the sweep epoch and requested partition independently.
@@ -1783,25 +1851,30 @@ export class ContentAddressedStore {
         // Canonical [bytes, links] starts with 0x82. Use that only to choose
         // which representation to check first. A leaf may start with any byte.
         const canonicalFirst = captured[0] === 0x82
-        const canonical = canonicalFirst && hashAgainstExpected(item.hash, captured, true) === item.hash
+        let canonical = false
+        if (canonicalFirst) {
+          if (captured === entry.inflated && entry.inflated !== null) canonical = true
+          else if (rawHashes.has(i)) canonical = rawHashes.get(i) === entry.hash
+          else canonical = hashAgainstExpected(entry.hash, captured, true) === entry.hash
+        }
         const leaf = canonical ? null : encodeCasNode(captured)
-        if (leaf !== null && hashAgainstExpected(item.hash, leaf, true) === item.hash) {
+        if (leaf !== null && hashAgainstExpected(entry.hash, leaf, true) === entry.hash) {
           if (captured.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
           encoded = leaf
           node = { bytes: captured, links: [] }
-        } else if (canonical || (!canonicalFirst && hashAgainstExpected(item.hash, captured, true) === item.hash)) {
+        } else if (canonical || (!canonicalFirst && hashAgainstExpected(entry.hash, captured, true) === entry.hash)) {
           // A malformed node whose bytes match the supplied hash still gets
           // its precise decoder error, even with a noncanonical array header.
-          if (captured.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
+          if (captured.byteLength > maxPlain) throw new Error('CAS_CHUNK_TOO_LARGE')
           node = checkedNodeView(captured)
           assertStrictlyAscendingLinks(node.links)
           encoded = captured
         } else {
-          throw new Error(`CAS_NODE_HASH_MISMATCH:${item.hash}`)
+          throw new Error(`CAS_NODE_HASH_MISMATCH:${entry.hash}`)
         }
       }
       const body = frame !== undefined && compressedCasBodyPlainLength(frame) === encoded.byteLength ? { body: frame } : {}
-      stagedMeta.push({ hash: item.hash, encoded, node, partition: item.partition, ...body })
+      stagedMeta.push({ hash: entry.hash, encoded, node, partition: entry.partition, ...body })
     }
     if (soon && publication === undefined && this.#looseFault === null) return this.#arrive(stagedMeta)
     const written = await this.#persistNodes(stagedMeta, publication)

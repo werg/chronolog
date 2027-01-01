@@ -156,7 +156,8 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
 
   const publish = async (type: PeerDescription['type']): Promise<void> => {
     if (!useTrickle) {
-      const complete = await gatherBatch(connection, gatheringMs, signal)
+      const hasServers = (options.configuration?.iceServers?.length ?? 0) > 0
+      const complete = await gatherBatch(connection, gatheringMs, signal, options.configuration?.iceTransportPolicy, hasServers)
       const description = validatePeerDescription(connection.localDescription, type)
       if (!complete && !usableCandidate(description.sdp, options.configuration?.iceTransportPolicy)) throw new Error('WEBRTC_ICE_CANDIDATES_UNAVAILABLE')
       await interruptible(options.signaling.send(description), signal)
@@ -320,16 +321,47 @@ function waitFor(connection: RtcPeerConnection, event: string, complete: () => b
 }
 
 /** Event-driven batch gathering (used only when trickle ICE is explicitly disabled). */
-function gatherBatch(connection: RtcPeerConnection, budgetMs: number, signal: AbortSignal): Promise<boolean> {
+function gatherBatch(
+  connection: RtcPeerConnection,
+  budgetMs: number,
+  signal: AbortSignal,
+  policy?: RTCIceTransportPolicy,
+  hasServers = false,
+): Promise<boolean> {
   signal.throwIfAborted()
   if (connection.iceGatheringState === 'complete') return Promise.resolve(true)
   return new Promise((resolve, reject) => {
-    const cleanup = () => { clearTimeout(timer); connection.removeEventListener('icegatheringstatechange', check); signal.removeEventListener('abort', abort) }
+    let settleTimer: ReturnType<typeof setTimeout> | undefined
+    const cleanup = () => {
+      clearTimeout(timer)
+      if (settleTimer !== undefined) clearTimeout(settleTimer)
+      connection.removeEventListener('icegatheringstatechange', check)
+      connection.removeEventListener('icecandidate', onCandidate)
+      signal.removeEventListener('abort', abort)
+    }
     const finish = () => { cleanup(); resolve(connection.iceGatheringState === 'complete') }
     const check = () => { if (connection.iceGatheringState === 'complete') finish() }
+    const armSettle = (delayMs: number) => {
+      if (delayMs >= budgetMs) return
+      if (settleTimer !== undefined) clearTimeout(settleTimer)
+      settleTimer = setTimeout(finish, delayMs)
+    }
+    const onCandidate = (event: Event) => {
+      const cand = (event as RTCPeerConnectionIceEvent).candidate
+      if (cand === null) { finish(); return }
+      const raw = typeof cand?.candidate === 'string' ? cand.candidate : ''
+      if (!raw) return
+      const candidateLine = raw.startsWith('a=') ? raw : `a=${raw}`
+      if (!usableCandidate(candidateLine, policy)) return
+      if (/\btyp\s+(?:srflx|relay)\b/u.test(raw)) armSettle(150)
+      else if (policy !== 'relay' && settleTimer === undefined) armSettle(hasServers ? 350 : 120)
+    }
     const abort = () => { cleanup(); reject(signal.reason) }
     const timer = setTimeout(finish, budgetMs)
-    connection.addEventListener('icegatheringstatechange', check); signal.addEventListener('abort', abort, { once: true }); check()
+    connection.addEventListener('icegatheringstatechange', check)
+    connection.addEventListener('icecandidate', onCandidate)
+    signal.addEventListener('abort', abort, { once: true })
+    check()
   })
 }
 function usableCandidate(sdp: string, policy?: RTCIceTransportPolicy): boolean {

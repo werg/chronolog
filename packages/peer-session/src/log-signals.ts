@@ -305,6 +305,7 @@ export class LogSignals {
    * channel, and a device with one tab signs nothing for it.
    */
   #siblingsHeard = false
+  readonly #siblingSessions = new Set<string>()
   #paused = false
 
   /** `siblings`: the channel to this device's other sessions on this machine (default `broadcastSiblings`; null: none). */
@@ -318,7 +319,11 @@ export class LogSignals {
     if (this.#siblings !== null) {
       const channel = this.#siblings
       channel.onmessage = event => this.#fromSibling(event.data)
-      host.lifetime.addEventListener('abort', () => { channel.onmessage = null; channel.close() }, { once: true })
+      host.lifetime.addEventListener('abort', () => {
+        try { channel.postMessage({ protocol: CHRONOLOG_PROTOCOL, bye: this.#session }) } catch { /* channel already closed */ }
+        channel.onmessage = null
+        channel.close()
+      }, { once: true })
       // A session that opens asks the device's other sessions for their presence
       channel.postMessage({ protocol: CHRONOLOG_PROTOCOL, hello: this.#session })
     }
@@ -340,11 +345,17 @@ export class LogSignals {
     if (!paused) this.presence.announce()
   }
 
-  /** A sibling session's message: its own frame, or a newly opened session asking for presence. */
+  /** A sibling session's message: its own frame, a newly opened session asking for presence, or a closing sibling. */
   #fromSibling(data: unknown): void {
-    const message = data as { protocol?: unknown; f?: unknown; hello?: unknown } | null
+    const message = data as { protocol?: unknown; f?: unknown; hello?: unknown; bye?: unknown } | null
     if (message === null || typeof message !== 'object' || message.protocol !== CHRONOLOG_PROTOCOL) { this.#diag.dropped.invalid += 1; return }
+    if (typeof message.bye === 'string') {
+      this.#siblingSessions.delete(message.bye)
+      if (this.#siblingSessions.size === 0) this.#siblingsHeard = false
+      return
+    }
     if (typeof message.hello === 'string') {
+      this.#siblingSessions.add(message.hello)
       this.#siblingsHeard = true
       // Frames a sibling can check: the chain's anchor and newest tick, or the last signed frame.
       // Presence that went to links alone, unsigned, is published again, signed for the siblings
@@ -472,6 +483,7 @@ export class LogSignals {
    * while some member is out of the links' reach).
    */
   async sendTick(anchor: LogSignalFrame, step: number, value: Uint8Array): Promise<LogSignalFrame> {
+    if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')
     const bytes = encodePresenceTick(this.#host.logId, this.#self, this.#session, step, value)
     const frame: LogSignalFrame = { ...anchor, bytes, id: `${anchor.id}#${step}`, tick: step, signed: true }
     this.#diag.ticks += 1
@@ -536,24 +548,28 @@ export class LogSignals {
       return frame
     }
     const links = this.#directLinks(fields, to, announce)
+    let alreadySent: Set<string> | undefined
     if (links !== null) {
       // A link frame anchors no chain: it lives as long as the presence it carries
       const { chain, ...plain } = fields
       const frame = encodeLinkSignalFrame(chain === undefined ? plain : { ...plain, expiresAtMs: plain.expiresAtMs - chain.steps * chain.stepMs })
-      const sent = await Promise.all(links.map(route => route.trySend(frame.bytes).catch(() => false)))
+      const sent = await Promise.all(links.map(([, route]) => route.trySend(frame.bytes).catch(() => false)))
       // A link that refused the frame (closing, congested) leaves its member to the signed route
       if (sent.every(Boolean)) {
         this.#diag.linkOnly += 1
         return frame
       }
+      // Remember links that already accepted the unsigned copy so fallback routing skips them.
+      alreadySent = new Set<string>()
+      for (let i = 0; i < links.length; i++) if (sent[i]) alreadySent.add(links[i]![0])
     }
     const frame = this.#sign(fields)
-    await this.#route(frame, null, to, announce)
+    await this.#route(frame, null, to, announce, alreadySent)
     return frame
   }
 
   /** The links that reach every recipient of this device's frame directly, or null when some recipient needs a forwarder or the relay. */
-  #directLinks(fields: LogSignalFrameFields, to: PrincipalId | null, announce: boolean): LogSignalRoute[] | null {
+  #directLinks(fields: LogSignalFrameFields, to: PrincipalId | null, announce: boolean): [string, LogSignalRoute][] | null {
     if (announce) return null
     if (fields.to !== null) {
       if (to === null) return null
@@ -561,7 +577,7 @@ export class LogSignals {
       if (routes.length === 0) return null
       const linked = new Set(routes.map(([member]) => member))
       if (!this.presence.members().every(e => e.device !== to || !e.online || linked.has(signalMember(e.device, e.session)))) return null
-      return routes.map(([, route]) => route)
+      return routes
     }
     const presence = fields.topic === LOG_PRESENCE_TOPIC
     // Without presence this device knows no group: the relay carries the frame to every reader
@@ -569,14 +585,14 @@ export class LogSignals {
     const recipients = this.#recipients(fields.topic)
     for (const member of recipients) if (!this.#routes.has(member)) return null
     // Presence goes to every link (a neighbour learns of this device before it shows in presence)
-    return [...this.#routes].filter(([member]) => presence || recipients.has(member)).map(([, route]) => route)
+    return [...this.#routes].filter(([member]) => presence || recipients.has(member))
   }
 
   /**
    * Route a signed frame: this device's own (`from` null) or one a link gave it (`from`: that
    * link's member). `to` is the recipient's full key when this device sends an addressed frame.
    */
-  async #route(frame: LogSignalFrame, from: string | null, to: PrincipalId | null, announce = false): Promise<void> {
+  async #route(frame: LogSignalFrame, from: string | null, to: PrincipalId | null, announce = false, alreadySent?: ReadonlySet<string>): Promise<void> {
     // A link frame reached its recipient: nobody else may take it on the link's word
     if (!frame.signed) return
     if (frame.topic === LOG_RTC_SIGNAL_TOPIC) return
@@ -584,8 +600,8 @@ export class LogSignals {
       // Addressed frames are not forwarded: over the links to the recipient's sessions, else the
       // relay, which hands it to every session of the device (each drops a second copy)
       if (from !== null || to === null) return
-      const sent = new Set<string>()
-      await Promise.all([...this.#routes].filter(([, route]) => route.peer === to).map(async ([member, route]) => {
+      const sent = new Set<string>(alreadySent)
+      await Promise.all([...this.#routes].filter(([member, route]) => route.peer === to && !sent.has(member)).map(async ([member, route]) => {
         if (await route.trySend(frame.bytes).catch(() => false)) sent.add(member)
       }))
       if (sent.size > 0 && this.presence.members().every(e => e.device !== to || !e.online || sent.has(signalMember(e.device, e.session)))) return
@@ -607,7 +623,7 @@ export class LogSignals {
     const covered = from === null ? null : new Set([linkDigestOf(frame.author, frame.session), linkDigestOf(signalMemberDevice(from), memberSession(from))])
     const linkSends: Promise<boolean>[] = []
     for (const [member, route] of this.#routes) {
-      if (member === from || route.peer === frame.author || (!presence && !recipients.has(member))) continue
+      if (member === from || route.peer === frame.author || alreadySent?.has(member) || (!presence && !recipients.has(member))) continue
       const claimed = covered === null ? [] : (this.presence.member(route.peer, route.session)?.links ?? []).filter(d => covered.has(d))
       if (claimed.length > 0) { this.#holdBack(member, frame, claimed); continue }
       if (from !== null) this.#diag.forwarded += 1
@@ -1130,8 +1146,15 @@ export class LogPresence {
    * This device's links opened or closed: republish once they settle (a forming mesh opens several
    * links within seconds, and each presence frame goes to every member).
    */
+  #hadLinks = false
   linksChanged(): void {
-    if (this.#active) this.#due.in('links', PRESENCE_LINKS_COALESCE_MS, () => { this.changed() })
+    if (!this.#active) return
+    const hasLinks = this.#signals.linkDigests().length > 0
+    // Publish promptly on the 0 -> 1 link transition so multi-hop routing sees the link at once;
+    // coalesce subsequent link bursts over a short window instead of waiting 2,000 ms.
+    const delayMs = !this.#hadLinks && hasLinks ? 25 : Math.min(PRESENCE_LINKS_COALESCE_MS, 300)
+    this.#hadLinks = hasLinks
+    this.#due.in('links', delayMs, () => { this.changed() })
   }
 
   #publish(): Promise<void> {
@@ -1139,8 +1162,11 @@ export class LogPresence {
     this.#publishing = (async () => {
       do {
         this.#again = false
-        // Coalesce a burst of changes (link churn) into one frame
-        await new Promise(resolve => setTimeout(resolve, 0))
+        // Before the first announcement, yield one macrotask so open() + initial sync()/joins
+        // settle together; once announced, coalesce synchronous state bursts on a microtask
+        // with zero timer clamp.
+        if (!this.#announced) await new Promise(resolve => setTimeout(resolve, 0))
+        else await Promise.resolve()
         // Left while this waited (`leave`): an online frame now would follow the offline one and
         // show the device online again until it expired
         if (!this.#active || this.#host.lifetime.aborted) return

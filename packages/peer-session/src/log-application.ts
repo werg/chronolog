@@ -2060,6 +2060,8 @@ export class LogApplicationSession {
 
   #startMesh(Mesh: typeof LogPeerMesh, options: LogPeersOptions, signals: LogSignals): LogPeerMesh {
     if (this.#closed) throw Object.assign(new Error('LOG_PEERS_CLOSED'), { code: 'LOG_PEERS_CLOSED' })
+    void import('./log-rtc.js').catch(() => undefined)
+    void this.#iceConfiguration().catch(() => undefined)
     const app = this, mesh = this.#mesh = new Mesh({
       id: this.id,
       session: this.session,
@@ -2080,11 +2082,14 @@ export class LogApplicationSession {
         return label !== undefined && app.isReader(device) && app.holdsGroup(label, device)
       },
       selfReads: domain => app.#takes(domain) && !app.session.heldForCheckpoint(domain),
-      connect: async (peer, peerSession, signal) => {
-        const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
-        const configuration = await app.#iceConfiguration()
+      connect: async (peer, peerSession, signal, initialPeerNonce) => {
+        const [{ connectLogPeer, connectWorkerLogPeer }, configuration] = await Promise.all([
+          import('./log-rtc.js'),
+          app.#iceConfiguration(),
+        ])
         const common = {
           peer, peerSession, signal,
+          ...(initialPeerNonce !== undefined ? { initialPeerNonce } : {}),
           ...(configuration !== undefined ? { configuration } : {}),
           ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         }
@@ -7466,6 +7471,10 @@ export class LogApplicationSession {
     if ((this.#mesh?.list().length ?? 0) === 0) { this.#heardUnlinked(notice, named, about); return }
     // Lockboxes are on the service alone: a member that lacks a key fetches them now
     if (this.#bringsKeys(notice)) { this.session.mayLack(about ?? undefined); this.#moved(); return }
+    if (!this.#due.has('change') && named !== null && named.length > 0 && !(isRecordLike(notice) && notice.votes === true) && named.every(([, tag]) => this.session.holdsTag(tag))) {
+      this.#movedLater()
+      return
+    }
     if (about === null) this.#changeAbout = null
     else for (const domain of about) this.#changeAbout?.add(domain)
     if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null

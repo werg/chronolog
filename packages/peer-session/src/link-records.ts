@@ -49,6 +49,7 @@ function nextKey(key: Uint8Array): Uint8Array {
   return hkdfSha256(key, new Uint8Array(0), REKEY_INFO, LINK_KEY_BYTES)
 }
 
+const INLINE_RECORD_MAX_BYTES = 32 * 1024
 const buffer = (bytes: Uint8Array): ArrayBuffer => Uint8Array.from(bytes).buffer
 
 /** The key slot of an inline cipher, which uses the raw key. */
@@ -69,7 +70,7 @@ function nonceOf(epoch: number, seq: number): Uint8Array {
 /** One direction of one lane: seals records under the current epoch's key, moving on at the bound. */
 export class LinkSealer {
   #raw: Uint8Array
-  #key: Promise<CryptoKey | null>
+  #key: Promise<CryptoKey | null> | null
   #epoch = 0
   #seq = 0
   #bytes = 0
@@ -81,7 +82,7 @@ export class LinkSealer {
   constructor(key: Uint8Array, options: LinkCipherOptions = {}, prefix: Uint8Array = Uint8Array.of(1)) {
     this.#raw = key.slice()
     this.#inline = options.inline === true
-    this.#key = this.#inline ? INLINE : importKey(this.#raw, 'encrypt')
+    this.#key = this.#inline ? INLINE : null
     this.#prefix = prefix
     this.#records = options.rekeyAfterRecords ?? LINK_REKEY_RECORDS
     this.#maxBytes = options.rekeyAfterBytes ?? LINK_REKEY_BYTES
@@ -100,7 +101,6 @@ export class LinkSealer {
     const view = new DataView(header.buffer)
     view.setUint32(this.#prefix.length, epoch)
     view.setUint32(this.#prefix.length + 4, seq)
-    const key = this.#key
     perfCount('link.seal')
     const frame = (sealed: Uint8Array): Uint8Array => {
       const out = new Uint8Array(header.length + sealed.length)
@@ -108,7 +108,8 @@ export class LinkSealer {
       out.set(sealed, header.length)
       return out
     }
-    if (this.#inline) return Promise.resolve(frame(aes256GcmSealSync(this.#raw, nonceOf(epoch, seq), header, plaintext)))
+    if (this.#inline || plaintext.byteLength <= INLINE_RECORD_MAX_BYTES) return Promise.resolve(frame(aes256GcmSealSync(this.#raw, nonceOf(epoch, seq), header, plaintext)))
+    const key = this.#key ??= importKey(this.#raw, 'encrypt')
     return (async () => frame(new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv: buffer(nonceOf(epoch, seq)), additionalData: buffer(header), tagLength: 128 }, await key as CryptoKey, buffer(plaintext)))))()
   }
 
@@ -116,7 +117,7 @@ export class LinkSealer {
     const next = nextKey(this.#raw)
     this.#raw.fill(0)
     this.#raw = next
-    this.#key = this.#inline ? INLINE : importKey(next, 'encrypt')
+    this.#key = this.#inline ? INLINE : null
     this.#epoch += 1
     this.#seq = 0
     this.#bytes = 0

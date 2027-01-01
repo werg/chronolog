@@ -280,6 +280,14 @@ export class IndexedDbBytesStore implements BytesStore {
   #readKeys(keys: readonly string[], bodies = keys.some(isBody)): Promise<{ casGen: number; values: (Uint8Array | null)[] }> {
     return this.#readTx(bodies ? EVERY : [TABLE], tx => {
       let casGen = 0, values: (() => (Uint8Array | null)[]) | undefined, places: readonly (Place | undefined)[] = []
+      if (bodies && this.#synced === -1) {
+        // Cold handle: load PACK_INDEX before reading so packed keys are not queried twice in one transaction.
+        this.#sync(tx, generation => {
+          casGen = generation
+          values = this.#lookup(tx, keys)
+        })
+        return () => ({ casGen, values: values!() })
+      }
       if (bodies) this.#sync(tx, (generation, moved) => {
         casGen = generation
         if (moved && keys.some((key, i) => !samePlace(this.#places.get(key), places[i]))) values = this.#lookup(tx, keys)
@@ -291,27 +299,6 @@ export class IndexedDbBytesStore implements BytesStore {
     })
   }
 
-  async #readValue(key: string, validate: boolean): Promise<Uint8Array | null> {
-    // Outside a lease, notifications alone cannot prove that a different tab hasn't modified a CAS key.
-    // Read the CAS generation counter in the same transaction as a cold miss; non-CAS writes
-    // (facts, outbox, cursors) never bump casGen, so the immutable CAS body cache stays hot.
-    if (validate) {
-      const hit = this.#cache.has(key)
-      const { casGen, values } = await this.#readKeys(hit ? [] : [key], true)
-      if (casGen !== this.#cacheGen) this.#clearCache()
-      this.#cacheGen = casGen
-      this.#leaseValidated = true
-      if (!hit) return this.#keepRead(key, values[0]!)
-    }
-    const cached = this.#cache.get(key)
-    if (cached !== undefined) {
-      this.#cache.delete(key)
-      this.#cache.set(key, cached)
-      return cached.slice()
-    }
-    return this.#keepRead(key, (await this.#readKeys([key])).values[0]!)
-  }
-
   /** `lease`: the one it was read under. What another tab may have changed since isn't kept. */
   #keepRead(key: string, value: Uint8Array | null, lease = this.#releaseLease): Uint8Array | null {
     if (value === null || lease === undefined || lease !== this.#releaseLease || !this.#cacheable(key)) return value
@@ -321,25 +308,47 @@ export class IndexedDbBytesStore implements BytesStore {
 
   async get(key: string): Promise<Uint8Array | null> {
     assertRecordKey(key)
-    return this.#enqueue(() => {
-      const locks = this.#locks
-      if (!locks || this.#releaseLease !== undefined || !this.#cacheable(key)) return this.#readValue(key, false)
-      // Share a lease across a burst of awaits, not across idle tabs. Writers (including
-      // cache-disabled handles) take the exclusive lock before starting their transaction.
-      return new Promise<Uint8Array | null>((resolve, reject) => {
-        void locks.request(this.#lockName, { mode: 'shared' }, async () => {
-          const held = new Promise<void>(release => {
-            this.#releaseLease = () => { this.#releaseLease = undefined; release() }
-          })
-          try { resolve(await this.#readValue(key, true)) }
-          catch (error) { this.#releaseLease?.(); reject(error); return }
-          const releaseLease = this.#releaseLease
-          if (releaseLease === undefined) return
-          const timer = setTimeout(releaseLease, 0)
-          await held
-          clearTimeout(timer)
-        }).catch(reject)
-      })
+    return this.#beside(async () => {
+      const cacheable = this.#readCacheBytes > 0 && this.#cacheable(key)
+      const maybeLease = cacheable && this.#locks ? this.#acquireLease() : undefined
+      const lease = typeof maybeLease === 'function' || maybeLease === undefined ? maybeLease : await maybeLease
+      if (cacheable && lease !== undefined) {
+        this.#leaseUsers++
+        clearTimeout(this.#leaseTimer)
+        this.#leaseTimer = undefined
+        try {
+          if (!this.#leaseValidated) {
+            // Outside a lease, notifications alone cannot prove that a different tab hasn't modified a CAS key.
+            // Read the CAS generation counter in the same transaction as a cold miss; non-CAS writes
+            // (facts, outbox, cursors) never bump casGen, so the immutable CAS body cache stays hot.
+            const hit = this.#cache.has(key)
+            const { casGen, values } = await this.#readKeys(hit ? [] : [key], true)
+            if (lease === this.#releaseLease) {
+              if (casGen !== this.#cacheGen) this.#clearCache()
+              this.#cacheGen = casGen
+              this.#leaseValidated = true
+            }
+            if (!hit) return this.#keepRead(key, values[0]!, lease)
+          }
+          const cached = this.#cache.get(key)
+          if (cached !== undefined) {
+            this.#cache.delete(key)
+            this.#cache.set(key, cached)
+            return cached.slice()
+          }
+          return this.#keepRead(key, (await this.#readKeys([key])).values[0]!, lease)
+        } finally {
+          this.#leaseUsers--
+          this.#armLeaseRelease(lease)
+        }
+      }
+      const cached = cacheable ? this.#cache.get(key) : undefined
+      if (cached !== undefined) {
+        this.#cache.delete(key)
+        this.#cache.set(key, cached)
+        return cached.slice()
+      }
+      return (await this.#readKeys([key])).values[0]!
     })
   }
 
@@ -427,14 +436,49 @@ export class IndexedDbBytesStore implements BytesStore {
             }
             return out
           }
-          // First read under a fresh lease: read keys + casGen in one transaction, validate cache, and keep hits.
-          const { casGen, values } = await this.#readKeys(captured, true)
+          // First read under a fresh lease: validate casGen alongside uncached misses only,
+          // serving cache hits straight from RAM when casGen has not advanced.
+          const cachedIndices: number[] = []
+          const missingIndices: number[] = []
+          for (let i = 0; i < captured.length; i++) {
+            const key = captured[i]!
+            if (this.#cacheable(key) && this.#cache.has(key)) cachedIndices.push(i)
+            else missingIndices.push(i)
+          }
+          const { casGen, values: missingValues } = await this.#readKeys(missingIndices.map(i => captured[i]!), true)
+          const valid = casGen === this.#cacheGen
           if (lease === this.#releaseLease) {
-            if (casGen !== this.#cacheGen) this.#clearCache()
+            if (!valid) this.#clearCache()
             this.#cacheGen = casGen
             this.#leaseValidated = true
           }
-          return values.map((v, i) => this.#keepRead(captured[i]!, v, lease))
+          const out: (Uint8Array | null)[] = Array.from({ length: captured.length }, () => null)
+          for (let j = 0; j < missingIndices.length; j++) {
+            const idx = missingIndices[j]!
+            out[idx] = this.#keepRead(captured[idx]!, missingValues[j]!, lease)
+          }
+          if (cachedIndices.length > 0) {
+            const refetchIndices: number[] = []
+            for (const idx of cachedIndices) {
+              const key = captured[idx]!
+              const cached = valid ? this.#cache.get(key) : undefined
+              if (cached !== undefined) {
+                this.#cache.delete(key)
+                this.#cache.set(key, cached)
+                out[idx] = new Uint8Array(cached)
+              } else {
+                refetchIndices.push(idx)
+              }
+            }
+            if (refetchIndices.length > 0) {
+              const { values } = await this.#readKeys(refetchIndices.map(i => captured[i]!))
+              for (let j = 0; j < refetchIndices.length; j++) {
+                const idx = refetchIndices[j]!
+                out[idx] = this.#keepRead(captured[idx]!, values[j]!, lease)
+              }
+            }
+          }
+          return out
         } finally {
           this.#leaseUsers--
           this.#armLeaseRelease(lease)
