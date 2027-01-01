@@ -69,6 +69,10 @@ const cliBundled = await build({
 })
 
 const runtimeInputs = [...new Set([...Object.keys(bundled.metafile.inputs), ...Object.keys(cliBundled.metafile.inputs)])].sort()
+const leakedMaterializer = runtimeInputs.filter(
+  input => input.startsWith('packages/materializer/') && input !== 'packages/materializer/src/reducer-types.ts',
+)
+assert.deepEqual(leakedMaterializer, [], `PACK_BUNDLED_MATERIALIZER:${leakedMaterializer.join(',')}`)
 const declaration = declarations([entry, reducerTypesEntry])
 const inputs = [...new Set([
   ...runtimeInputs, ...declaration.inputs,

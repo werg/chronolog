@@ -820,7 +820,7 @@ export async function dryRunAgenticUpgrade(
     try {
       const [{ defaultReducerHost, instantiateLocalMigrationDerivation }, { DerivationRefusedError, evaluateDerivation }] = await Promise.all([
         import('@chronolog/peer-session'),
-        import('@chronolog/materializer/derivation'),
+        import('@chronolog/peer-session/kernel'),
       ])
       const sandbox = defaultReducerHost().sandbox({})
       const runMigrationStep = async (spec: MigrationProgramSpec, stateIn: JsonValue): Promise<Record<string, JsonValue>> => {
