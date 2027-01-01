@@ -2094,6 +2094,8 @@ export class LogApplicationSession {
 
   #startMesh(Mesh: typeof LogPeerMesh, options: LogPeersOptions, signals: LogSignals): LogPeerMesh {
     if (this.#closed) throw Object.assign(new Error('LOG_PEERS_CLOSED'), { code: 'LOG_PEERS_CLOSED' })
+    void import('./log-rtc.js').catch(() => undefined)
+    void this.#iceConfiguration().catch(() => undefined)
     const app = this, mesh = this.#mesh = new Mesh({
       id: this.id,
       session: this.session,

@@ -351,7 +351,7 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
     endpoint.removeEventListener('message', receive); void stopSignaling(); return closing
   }
   const fail = (error: unknown) => { void close(error) }
-  const lanes = workerRtcLanes(post, lifetime.signal, fail, timeoutMs)
+  const lanes = workerRtcLanes((value, transfer) => post(value, transfer), lifetime.signal, fail, timeoutMs)
   const abort = () => fail(options.signal?.reason)
   const receive = (event: MessageEvent) => {
     const value = envelope(event.data, 'page')

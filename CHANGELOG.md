@@ -52,6 +52,22 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - Whoever holds `bind` may introduce a topic (`setReducer`) whose name has settings in the genesis and no binding. It was `REDUCER_IS_THE_LOGS` for them too. Their `config.takesFrom` may name topics that aren't there. The first binding of a family takes over the topics of its names that were introduced with the same program. In a private domain `setReducer` may name private content.
 - The authority judges these anew, so all devices of a log should have this release: nothing in the domain `authority` can be withdrawn or hidden (`AUTHORITY_MALFORMED`), and a redemption that was declined leaves nothing behind, so the next one needs an invitation that is in force and has a use left. A banned key's `open_join` says `AUTHORITY_BANNED`. An approval rule on a topic that a command made (`topic:account/7`) also guards the program of its template (`account/*`), which anyone with `bind` could change.
 
+## [0.22.6] - 2027-01-01
+
+### Outer shell
+
+- Added `ReleaseAttestation`, persistent SHA-256-keyed `Kept` verification caching, `strictGuard` (pure-Lean `quick: false` Guard code), and dynamic `residualTcb` narrowing (`fallbackRenderer` / `strictGuard`) to `@chronolog/ui/local-verify`.
+- Added optional `pureLean` cross-checking to `CommandGuard` in `@chronolog/ui/guard` so signing-path `means` and `sign` fail closed on any divergence between `quick` and pure-Lean kernel reduction.
+- Added `String.toNat?`, `String.contains`, `String.length`, `String.startsWith`, and `String.endsWith` to `@chronolog/ui/translate` `QUICK`/`KNOWN`, and expanded Radix catalog with 8 primitives (`RxBadge`, `RxChip`, `RxProgress`, `RxTable`, `RxTableRow`, `RxTableCell`, `RxAccordion`, `RxTooltip`).
+
+### On-log modules
+
+## [0.22.5] - 2027-01-01
+
+### Outer shell
+
+### On-log modules
+
 ## [0.22.4] - 2027-01-01
 
 ### Outer shell
@@ -1566,7 +1582,6 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A member could keep a private page from becoming final.** They only had to send an entry that opens to nothing, or that carries other keys than it needs. A service that can't read the page listed it in good faith, every device refused it, and then everybody waited for it. Now whoever opens such an entry knows that it is none, for everybody alike, and counts it as settled.
 - **A withdrawn write no longer holds up finality.** Signers who disagreed about a write for good kept their domain from becoming final, also after an administrator had withdrawn it. Now it counts for nothing once the withdrawal is final, on devices that hold it and on those that don't.
 
-
 - **Any text a program makes is recorded, the same way in state, results and keys.** Half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD. A state could hold one until now, and then its domain had no checkpoints (`CHECKPOINT_STATE_TEXT`, which is gone). U+FEFF at the start of a text stays, in a write's input and in what a process prints too, so a file that begins with a byte order mark keeps it. An object whose only key is `$f64` is stored like any other. Two keys of one object that become the same text refuse the write with `vm:invalid_output`. `@chronolog/kernel` no longer exports `mapText`, `withoutByteOrderMark` and `unrecordableAt`.
 
 - **A signer's statement can be checked without its list.** Breaking. A statement signs the root and length of its list, not up to 4,096 ids. With `anchorHeader` whoever holds no entries checks the signature, and `proveAnchorCover`/`anchorCoverAt` show one listed entry in about 0.5 KB. Before, both took the whole list, about 170 KB. A runtime that compiles no WebAssembly itself (Cloudflare Workers) imports `/state-tree.wasm` and calls `installStateTree` once, as with `installMLDSA65Module`.
@@ -1577,11 +1592,9 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 - **The committee engine comes with `@chronolog/peer-session`.** `loadCommitteeEngine` in `/native` gives `joinCommittee` its engine, and `createCommitteeEngine` takes the bytes of `/engine.wasm` elsewhere. `@chronolog/materializer` is no longer needed for it. `finalityBinding` is exported, and `/testing` exports `memoryFrameLanePair`.
 
-
 - **A log can change who makes its authority domain final.** A `domain_finality` fact for the authority domain now takes effect: the signers it replaces decide it and everything before it, the new ones everything after. Until now the old signers stopped and the new ones did not count, so nothing in the log became final again. The old signers must come online once more to close their part. A rotation that arrives late is refused, and the old signers carry on.
 
 - **A service passes on what replaced signers still owe.** Until now a service refused the old signers' closing statements (`ANCHOR_SIGNER_UNKNOWN`), and a service whose key a rotation named did not start signing by itself, so finality could stop at the change. A device that started from a checkpoint after such a change could also wait forever for the old signers.
-
 
 - **Passing on a signer's statement no longer rereads all of them.** Each time a statement came, a device hashed every anchor statement of the domain again for every linked peer. It now hashes a statement once, when it takes it, and each link looks only at those taken since its last push.
 
