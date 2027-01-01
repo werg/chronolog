@@ -1,15 +1,15 @@
-# Computing on encrypted data
+# Computing on hidden data
 
-Status: design. Of it there are the core of the crate (`rust/he/src`), the independent reference in Python (`rust/he/ref`) and three TLA+ models (`specs/tla/Keyholder*`). The program of the `he` topic, `he-seal`, `he-eval`, the TypeScript package and the contracts are not built; they can be, in parallel, from this text. Where a number is an estimate and not a measurement it says so: **[est.]**. Nothing here has been reviewed by a lattice cryptographer. A review comes before anything of value rests on it (§17).
+Status: design. Built from an earlier text: the core of the crate (`rust/he/src`), the independent reference in Python (`rust/he/ref`), the program of the `he` domain, the TypeScript package, `he-seal`, `he-eval` and three TLA+ models (`specs/tla/Keyholder*`). **Contributions no longer are ciphertexts with a proof (§8, §9): no device can make that proof (§2.3).** What of the built code goes and what stays is in §17. Where a number is an estimate and not a measurement it says so: **[est.]**. No cryptographer has reviewed anything here. A review comes before anything of value rests on it (§17).
 
 What it adds to Chronolog:
 
 1. **Sealed entries and sealed fields that open by themselves** once their time is closed: one step instead of commit and reveal, with no bond and nobody who has to come back.
 2. **Secrets that open on a condition**: a row that becomes final, a time. Sealed cells, escrowed disclosure, time capsules.
-3. **Sums, tallies and small products over inputs that nobody sees**, with only what a program names ever decrypted: secret ballots, uniform-price auctions in which only the fills come out, private statistics.
+3. **Sums over inputs that nobody sees**, each checked to be a valid one, with only what a program names ever opened: secret ballots, uniform-price auctions in which only the fills come out, private statistics.
 4. **Encrypted scoring under a person's own key**, for agents and search, with no committee at all.
 
-All four rest on one small integer-only crate, `chronolog-he`, and on one ceremony that gives a set of keyholders their seeds.
+The first three rest on one ceremony that gives a set of keyholders their seeds. Only the fourth is homomorphic encryption.
 
 **Open, and for the owner to decide: who the keyholders are** (R1 in §18). This text says what a roster does, and not who is in it.
 
@@ -17,13 +17,14 @@ All four rest on one small integer-only crate, `chronolog-he`, and on one ceremo
 
 ## 1. In short
 
-- **One seed set, two kinds of key.** The keyholders of an epoch share seeds by replicated secret sharing (§5). From them come *labelled keys* (§6), whose secret is published once their condition holds, and *computation keys* (§8), of which only chosen coefficients of chosen ciphertexts are ever decrypted. Sealing needs only the first kind, and the first kind needs no smudging, no proofs and no per-ciphertext decryption.
-- **Keyholders are `n = 3f + 1` seats, `n ∈ {4, 7, 10, 13}`, default 7.** Any `f` of them learn nothing. Any `f + 1` can decrypt. **Whatever seats say counts once `f + 1` of them have said the same** (§5.5). That is the only rule by which anything is settled, so there are no proofs on the keyholders' side, and the one dispute is about a box in the ceremony, which a program can open.
-- **Every ciphertext that a user contributes to a computation comes with a proof** that it is an honest encryption of a plaintext that satisfies a stated predicate (§9). Without it one crafted ciphertext reveals the whole key (§2.3). The proof is a `wasm-native` proof of a run of `he-seal`, a pinned module that runs the same encryption code as every client. Ciphertexts that subsets compute need no proof.
-- **The scheme is BGV over RNS with NTT primes, `t = 2^16`, coefficient encoding,** and worst-case noise bounds that are integers carried in every ciphertext and checked before every operation and every decryption (§8.4). Primes are below 2^31, so every product fits in 64 bits in WebAssembly.
-- **Ciphertexts are content, evaluation is a WASI derivation, programs see results.** A ciphertext has 104 KiB or more. It lies in content and is known by its hash. Keyholders and auditors run the derivation `he-eval`. What a program gets is rows with the decrypted integers (§10).
-- **Keys are bound to one program.** A computation key names the topic and program that may ask for decryptions (its *scope*), how many coefficients may ever be decrypted (`dmax`), how many jobs it serves and how long it lives. All of that is in the key's id. The smudging noise follows from `dmax`, so that all decryption shares of a key together are within statistical distance 2^-41 of shares that carry no information (§8.6).
+- **One seed set, two uses.** The keyholders of an epoch share seeds by replicated secret sharing (§5). From them come *labelled keys* (§6), whose secret is published once their condition holds, and *rounds* (§8), in which people contribute numbers that are checked and added up while they stay hidden.
+- **Keyholders are `n = 3f + 1` seats, `n ∈ {4, 7, 10, 13}`, default 7;** rounds need `n ≤ 10`. Any `f` of them learn nothing. Any `f + 1` can open everything. **Whatever seats say counts once `f + 1` of them have said the same** (§5.5). That is the only rule by which anything is settled, so there are no proofs on the keyholders' side, and the one dispute is about a box in the ceremony, which a program can open.
+- **A contributor splits their numbers into shares and proves to the shareholders together that they are valid.** That is Prio3 of the [IETF's VDAF draft](https://datatracker.ietf.org/doc/draft-irtf-cfrg-vdaf/), unchanged. Its aggregators are not the seats but their *subsets*: each subset of `2f + 1` seats plays one of them, from a seed that all its members have. So up to `f` lying or absent seats can neither see a number, nor falsify a sum, nor stop one.
+- **It costs milliseconds and a few kilobytes.** A vote among 8 options is 1.1 KB and 0.4 ms in WebAssembly on a laptop, and once in an epoch 23 KB of keys with `n = 7` (§8.6). There is no noise, no smudging and no budget that runs out.
+- **Programs see results.** Shares are content, known by name. What a program gets is rows with the numbers it asked for (§9).
+- **Rounds are bound to one program.** A round names the topic and program that may ask for openings (its *scope*), what a contribution is, whether single ones may ever be opened, how many numbers may come out and how long it lives. All of that is in its id, and a contribution opens under that id alone.
 - **Keyholders work in a domain of its own, one for each circle of readers** (§12). They fold the domains that they serve and say there what they saw. What comes out of it is shown elsewhere as a row, under the same `f + 1`. No domain reads another.
+- **Homomorphic encryption is left for one thing:** a server that computes on the query of one person, who alone has the key (§10).
 
 ---
 
@@ -34,38 +35,44 @@ All four rest on one small integer-only crate, `chronolog-he`, and on one ceremo
 | Party | May | Is trusted not to |
 |---|---|---|
 | Keyholders of an epoch (`n = 3f + 1`) | be offline, up to `f` of them; lie, up to `f` of them | collude with more than `f` in one epoch. **Both secrecy and the correctness of results rest on this.** `f + 1` corrupt keyholders decrypt everything under the epoch's keys and can post false results |
-| Contributors of ciphertexts | be arbitrary and malicious | nothing. Their proofs are checked, and a job names no input whose content is not there (§10.1) |
-| Programs that ask for keys and jobs | ask for anything within their scope | nothing by others. People who contribute trust the program that the key is scoped to: what it releases, it releases |
+| Contributors to a round | be arbitrary and malicious, any number of them, together with `f` keyholders | nothing. What they give is checked before it counts, and a round takes none whose content is not there (§8.4) |
+| Programs that ask for labels and rounds | ask for anything within their scope | nothing by others. People who contribute trust the program that the round is scoped to: what it opens, within what the round says, is open |
 | Authors of sealed entries and boxes | be arbitrary and malicious | nothing. What does not open is void |
 | Members who replay and vote | anything Chronolog allows them | nothing beyond Chronolog's own assumptions. They learn only what is revealed |
 | The service, the network | see everything that is sent | nothing |
-| A server that answers a person's encrypted query | see the query encrypted, answer anything | **what the person does next** (§8.9) |
-| A quantum adversary | exist | nothing: RLWE, ML-KEM-768, SHA-256 and BLAKE3 only, and the proof system is hash-based |
+| A server that answers a person's encrypted query | see the query encrypted, answer anything | **what the person does next** (§10.3) |
+| A quantum adversary | exist | nothing: ML-KEM-768, RLWE, SHA-256, BLAKE3 and TurboSHAKE128 only. That a round hides what its shares say, and the check of §9 itself, rest on no assumption about hardness beyond these |
 
-Liveness needs `2f + 1` keyholders online and honest. If more than `f` are away, sealed windows wait and jobs wait. Nothing is decided differently.
+Liveness needs `2f + 1` keyholders online and honest. If more than `f` are away, sealed windows wait and rounds wait. Nothing is decided differently.
 
 ### 2.2 What this does not give
 
-- **No protection once `f + 1` keyholders collude.** This is what any threshold scheme gives. Seeds are erased with their epoch (§5.8), so a later collusion cannot read what was sealed or encrypted under keys that were erased before.
-- **Keyholders are few.** Replicated sharing costs `C(n, f)` secrets, so `n` stays at 13 or below (§4.5). A roster of that size drawn at random from members is not safe: with 5% of members corrupt, 7 drawn seats have more than 2 corrupt ones with probability 3.8·10^-3 per draw, and 2.6·10^-2 with 10% corrupt. So with this scheme somebody has to say who the seats are. That stands against "never a fixed list of operators" and **is not decided here** (§18, R1).
-- **A result is the word of `f + 1` keyholders.** Anybody with the content can check that the evaluated ciphertexts are the right ones (`he-eval`), and that the posted shares add up to the values. Whether a share is right only those with its seed can say. Nobody can run the whole of it again, and nothing on the log checks it before it counts.
-- **No receipt-freeness.** A voter can prove how they voted by showing their coins. Coercion is not defended.
-- **Metadata stays visible** to the readers of the domain: who contributed, when, to which job, and the size of everything.
+- **No protection once `f + 1` keyholders collude.** This is what any threshold scheme gives. Seeds are erased with their epoch (§5.8), so a later collusion cannot read what was sealed or given before.
+- **Keyholders are few.** Replicated sharing costs `C(n, f)` secrets, so `n` stays at 13 or below, and at 10 for rounds (§4.5). A roster of that size drawn at random from members is not safe: with 5% of members corrupt, 7 drawn seats have more than 2 corrupt ones with probability 3.8·10^-3 per draw, and 2.6·10^-2 with 10% corrupt. So with this scheme somebody has to say who the seats are. That stands against "never a fixed list of operators" and **is not decided here** (§18, R1).
+- **A result is the word of `f + 1` keyholders.** Anybody with the content can check which contributions counted, and that the posted shares add up to the values (§9.2). Whether a share is right only those with its seed can say. Nobody can run the whole of it again, and nothing on the log checks it before it counts.
+- **No receipt-freeness.** A voter can prove how they voted by showing their secrets. Coercion is not defended.
+- **Metadata stays visible** to the readers of the domain: who contributed, when, to which round, and the size of everything. Whoever uses the same intake secrets twice (§8.3) shows that both are from one person.
 - **Adaptive corruption inside an epoch is not defended** beyond the bound `f`. Keyholders are known while they serve.
-- **Differencing is the program's business.** The keyholders enforce scope, `dmax`, the number of jobs and a least number of contributions. Whether two releases together say more than each alone is decided by the program that the key is scoped to.
-- **No bootstrapping, no CKKS, no depth beyond one multiplication, no comparison of encrypted numbers.** §3 says why.
-- **The proof system is young.** `wasm-native` is Chronolog's own and "nobody outside has reviewed it yet" (docs/WASM_NATIVE_PROOFS.md). Its cost for `he-seal` is estimated, not measured (§9.4).
+- **Differencing is the program's business.** The keyholders enforce scope, how many numbers come out, whether single contributions may be opened, one fixed set of inputs for each round and a least number of them. Whether two releases together say more than each alone is decided by the program that the round is scoped to.
+- **Only sums.** What comes out of a round is linear in what was checked: sums, weighted sums, sums of neighbouring places. No product of two people's numbers, no comparison, no answer of one bit ("under the limit or not") without the sum. §13.7 says what a product would take.
+- **A contribution is good for one round and one epoch.** What is asked of it is fixed before it is given.
 
-### 2.3 Why contributed ciphertexts need a proof
+### 2.3 Why people do not encrypt to a shared key
 
-"Decrypt only what the program produced" is not enough once a program adds up ciphertexts that others brought. Take BGV with public key `b = −a·s + t·e`. The pair `(c0, c1) = (0, t')` with a constant `t'` decrypts to `c0 + c1·s = t'·s`. For `t' = 1` the noise is `s` itself and the message is `s mod t`. Added to a tally of honest ballots, it puts `s` into the result, and anybody who knows the honest sum (or tries the few candidates) reads the key. Smudging does not help: the leak is in the message, not the noise. Rounding to one bit per coefficient does not help either: two crafted ciphertexts give sign and size of every coefficient of a ternary secret.
+The obvious design is a public key whose secret the keyholders share: everybody encrypts, anybody adds up the ciphertexts, and the keyholders decrypt the sum. An earlier version of this text had it, with BGV. It fails on the contributors.
 
-So every ciphertext that enters a computation key's jobs is one of two kinds:
+**Each ciphertext would need a proof.** Take a public key `b = −a·s + t·e`. The pair `(c0, c1) = (0, t')` with a constant `t'` decrypts to `t'·s`. Added to a tally of honest ballots, it puts the secret key into the result. Smudging does not help, since the leak is in the message and not in the noise, nor does opening less: two crafted ciphertexts give sign and size of every coefficient of a ternary secret. So nothing may be added that is not proved to be an honest encryption of a valid plaintext.
 
-- **made by the keyholders' subsets**, deterministically from their seeds and public inputs, and taken on `f + 1` identical posts (a subset always has an honest member among `f + 1`), or
-- **brought by a user with a proof** that it is `encrypt(pk, m; seed)` for some seed and a plaintext `m` that satisfies the predicate which the program demands of them (§9).
+**No device here can make that proof.** `tools/measure-he-seal.ts` ran the encryption under `wasm-native` (commit `af4b6ae2d`):
 
-Labelled keys need neither: their secret is published anyway, so a crafted sealed entry leaks nothing that will not be public, and it fails to open (§6.5).
+| Case | Steps | Shards | Proved |
+|---|---|---|---|
+| B12 (`N = 4096`), a vote, a bid, a range | 18.1 million | 256 | no: a page stops with `OutOfSteps` |
+| B13 (`N = 8192`), a range | 46.7 million | no folded proof has room for it | no |
+
+The gate was 30 seconds on a laptop. An i7-1360P makes no proof at all in any of the four cases; a large machine was not tried. A reduction three times cheaper, or a chip for the NTT, would still be far from the one shard that a phone could do. A proof system for lattice relations of its own would be smaller and faster, but it is a second one to write and review, and we found no reviewed implementation for this relation, and no measured time on a phone.
+
+**So the proof is made to fit who checks it.** The contributor does not have to convince everybody, only the keyholders, and these have the contribution in shares already. A proof to shareholders is a few hundred bytes of field arithmetic (§8, §9). What is lost by it is in §8.7.
 
 ---
 
@@ -73,18 +80,17 @@ Labelled keys need neither: their secret is published anyway, so a crafted seale
 
 | Question | Chosen | Rejected, and why |
 |---|---|---|
-| Library | **Own crate** `chronolog-he`, `no_std` + `alloc`, integer-only, about 5,000 lines **[est.]** | *Poulpy* (Apache-2.0): promises identical bits, builds for wasm32, but its formats are 0.x and change, its `mhe` is passive and all-of-n, and it has no labelled keys, no RSS, no bound tracking as a protocol object. *fhe.rs* (MIT): BFV only, no wasm CI, `mbfv` "must not be used in production". *TFHE-rs* and `tfhe-ntt`: Zama's patent licence and pre-quantum proofs. Byte formats and seeded derivations here are protocol: they need one owner and an exact text, which is this. Poulpy, fhe.rs and node-seal stay useful as differential oracles at the level of decrypted values (§16.3) |
-| Scheme | **BGV**, coefficient encoding, `t = 2^16`, every prime `≡ 1 mod 2^16` | *BFV*: its multiplication in RNS needs BEHZ or HPS scaling (HPS uses floating point), which is the hardest part to get exactly right. BGV's multiplication is a tensor in the NTT domain plus key switching, and modulus switching is exact integer code. With `q_i ≡ 1 mod t` no switch rescales the plaintext. *Slots*: need `t ≡ 1 mod 2N` and Galois keys for rotations; coefficient encoding gives dot products and single-coefficient decryption without any of that |
-| Bootstrapping, CKKS | **none** | Bootstrapped FHE replayed by members costs seconds to minutes per operation per member; CKKS decryptions leak keys unless flooded, and its encoding is floating point |
-| Threshold | **Replicated secret sharing** (RSS) over `n = 3f + 1`, subsets of size `2f + 1` | *Shamir*: Lagrange coefficients multiply the smudging noise and need a verifiable sharing of lattice secrets; no reviewed code exists for the asynchronous variants of 2026. *All-of-n MHE* (Poulpy, Lattigo): one absent party stops everything and one malicious party cancels the key |
+| Contributions | **Shares, checked by the shareholders together: [Prio3](https://datatracker.ietf.org/doc/draft-irtf-cfrg-vdaf/)**, draft 22 of August 2026 | *Threshold encryption with a proof of each ciphertext* (`he-seal` under `wasm-native`): no device can make the proof (§2.3). *A lattice proof* (LNP22, Ligero): a second proof system to write and review. *No check at all*: one contributor breaks every sum |
+| Who is an aggregator | **Each subset of the replicated sharing**, and one that is public | *Each seat is one*: Prio3 hides with one honest aggregator, but gives right sums only if all of them follow the protocol, and stops if one is away. The draft says so itself (its §9). Letting several parties do the same work and comparing is the known remedy: [DPRS23](https://petsymposium.org/popets/2023/popets-2023-0126.pdf) names the "duplicate aggregator" of PLASMA for it, with an honest majority. Replicated seeds give just that, for any `n = 3f + 1`. *Robust protocols with Shamir shares* (Mario, eprint 2024/1428): newer, without reviewed code that we know of, but the way to larger committees (R1) |
+| Code for it | **`prio` 0.18.1** of ISRG, pinned, with one function made public (§14.3) | *Our own*: the one part with hard algebra would be ours to get right. It stays small enough to check against two others (§16.3) |
+| Encryption under one person's key | **BGV**, own code, `t = 2^16` or more, one parameter set | *BFV, CKKS*: rescaling with floats, or approximate answers. *fhe.rs, Poulpy*: formats that change, more than is needed; they are oracles in the tests (§16.3) |
+| Products, comparisons of hidden numbers, bootstrapping | **none** | Threshold BGV with a relinearisation key could do one product of two contributions. It needed the proof that nobody can make, 234 MB of key material for `n = 7`, and a protocol that nobody reviewed in this composition. §13.7 |
+| Sharing of seeds | **Replicated** (RSS) over `n = 3f + 1`, subsets of size `2f + 1` | *Shamir*: seeds that all members of a subset have make equal bytes, and so the one rule of `f + 1`. With Shamir each seat has another share, and wrong ones must be found by decoding |
 | Robustness | **`f + 1` identical posts per subset** | *Equality among "members of A"* as the sketch had it: a corrupt dealer can give two honest members different seeds, and corrupt members can then back both values. Commitments to seeds (§5.4) and the `f + 1` rule close that |
 | Seeds | **One dealer per subset**, a public commitment, a box to each other member, opened on complaint | *Everybody contributes, commit then reveal*: all members of a subset learn its seed anyway, so joint randomness adds nothing to secrecy. A corrupt dealer can only pick a seed that the adversary knows already (§5.9) |
-| Relinearisation key | **The two-round multiparty protocol** of Mouchet et al. (2021), with each subset as one virtual party | *Cross terms `s_A·s_B` encrypted by members of `A ∩ B`*: it works mathematically (the sum of encryptions of `P·w_j·s_A·s_B` is a relinearisation key), but it takes `S(S+1)/2` full ciphertexts per digit: about 430 MB for `n = 7` **[est.]**, against 78 MB for the two rounds |
 | Seeds of windows | **one `PRF` for each window, revealed when somebody wants it** | *A hash chain over the day*, in which one reveal opens all earlier windows: it opens also what nobody asked for, makes the program hash thousands of steps to compare two reveals, and opens later windows early if the length of windows changes during a day |
 | Where keyholders post | **a domain `he` for each circle of readers** (§12.1) | *A topic of the authority domain*: that one holds no topics, and everybody who may read rights would read every tally |
-| Resharing at a change of keyholders | **none: new keys.** Labels are re-sealed to the successors (§6.7); computation keys finish under their own keyholders | Resharing an RSS secret makes the new shares sums of old ones, so they are no longer short and the noise bounds fail. Key switching a live ciphertext to new keyholders needs flooding that no parameter set here can carry |
-| Proof of well-formedness | **`wasm-native` proof of `he-seal`** | A *lattice sigma protocol* (LNP22) or *Ligero*: smaller and faster, but a second proof system to write and review; kept as the fallback if §9.4's measurement fails. *Zama's proof*: pre-quantum |
-| Host word `ring` | **not now** (§14.4) | It speeds replay, which is cheap already; the cost is in proofs, where a host word does not exist |
+| Resharing at a change of keyholders | **none: new keys.** Labels are re-sealed to the successors (§6.7); rounds finish under their own keyholders | Resharing an RSS secret makes the new shares sums of old ones, so they are no longer short, as labelled keys need them |
 | PIR | **not in this crate** (§13.8) | A PIR server is not replayed, so it needs no determinism, and home-made PIR has failed in public |
 
 ---
@@ -93,16 +99,18 @@ Labelled keys need neither: their secret is published anyway, so a crafted seale
 
 ### 4.1 Rings, integers, representatives
 
+This part is for labelled keys (§6) and a person's own key (§10). Rounds need none of it: their field, encodings and hashes are those of the draft.
+
 - `R_q = Z_q[X]/(X^N + 1)`, `N` a power of two. A polynomial is its `N` coefficients, index 0 first.
 - For odd `q`, `[x]_q` is the representative of `x mod q` in `[−(q−1)/2, (q−1)/2]`. For `t = 2^16`, `[x]_t` is the representative in `[−2^15, 2^15 − 1]`.
 - `‖x‖∞ = max |x_j|`, `‖x‖_1 = Σ |x_j|`, over centered coefficients.
-- RNS: a polynomial modulo `Q = q_0·…·q_{L−1}` is stored as its `L` residue polynomials, prime 0 first. The *level* of a polynomial is how many primes it uses, always a prefix `q_0 … q_{level−1}`.
+- RNS: a polynomial modulo `Q = q_0·…·q_{L−1}` is stored as its `L` residue polynomials, prime 0 first.
 - All integers on the wire are little-endian. `u16le`, `u32le`, `u64le` are 2, 4, 8 bytes.
-- Rust `u128` is allowed: it compiles to 64-bit instructions in WebAssembly. No floats anywhere in the crate; its wasm builds must pass the runner's `forbidFloats` admission.
+- Rust `u128` is allowed: it compiles to 64-bit instructions in WebAssembly. No floats anywhere in the crate.
 
 ### 4.2 Hashes and tags
 
-Every hash in this document is BLAKE3, in three forms, following the pattern of `member-secret.ts`:
+Every hash of this document's own is BLAKE3, in three forms, following the pattern of `member-secret.ts`:
 
 ```text
 T(tag)          = BLAKE3( utf8("chronolog/he/v1/" ‖ tag) )                 32 bytes
@@ -111,7 +119,7 @@ PRF(k, tag, x)  = BLAKE3-keyed( key = k, T(tag) ‖ x )                      32 
 XOF(tag, x), PRFX(k, tag, x)                                                the same, read as BLAKE3's extendable output
 ```
 
-`x` is always a concatenation of fixed-width fields and of variable fields, each of these preceded by its `u32le` length unless it is the last field. §11.3 lists every tag. SHA-256 appears where Chronolog already uses it (content ids `cas:sha256-…`, entry and fact ids, the statements of proofs) and for ML-KEM keys and ciphertexts (§5.1, §5.3). ML-KEM-768 is FIPS 203, with the seed form that `packages/crypto` keeps.
+`x` is always a concatenation of fixed-width fields and of variable fields, each of these preceded by its `u32le` length unless it is the last field. §11.3 lists every tag. SHA-256 appears where Chronolog already uses it (content ids `cas:sha256-…`, entry and fact ids) and for ML-KEM keys and ciphertexts (§5.1, §5.3). ML-KEM-768 is FIPS 203, with the seed form that `packages/crypto` keeps.
 
 A domain of Chronolog is a name. Where a hash or a record needs 32 bytes for one it is
 
@@ -128,7 +136,6 @@ All samplers read a byte stream, in order, and are deterministic functions of it
 | `UniformNTT_q(stream)` | for each of the `N` outputs: read 4 bytes, `x = u32le & (2^w − 1)` with `w = bitlen(q)`; if `x < q` emit it, else read again. The outputs are NTT-domain values |
 | `Ternary(stream)` | read a byte `b`. If `b ≥ 243`, skip it. Otherwise emit `d_k − 1` for `k = 0..4`, where `d_k = ⌊b / 3^k⌋ mod 3`. Stop at `N` coefficients; digits beyond the last one needed are dropped |
 | `Cbd21(stream, count)` | for each coefficient read 6 bytes as a 48-bit integer `z`; emit `popcount(z & (2^21−1)) − popcount((z >> 21) & (2^21−1))`. Bits 42 to 47 are unused. `‖·‖∞ ≤ 21`, variance 10.5 (σ ≈ 3.24) |
-| `Smudge(stream, b, count)` | for each coefficient read `⌈(b+1)/8⌉` bytes as an integer `z`, keep its low `b + 1` bits, emit `z − 2^b`: uniform on `[−2^b, 2^b − 1]` |
 | `Capped(S, cap, k, tag, x)` | for `c = 0, 1, …`: `y = S(PRFX(k, tag, x ‖ u32le(c)))`; return the first `y` with `‖y‖_1 ≤ cap` |
 
 The ℓ1 caps make worst-case bounds tighter without leaving the distribution in any way that matters: each cap lies 8 standard deviations above the mean, so a resample happens with probability below 10^-15.
@@ -137,7 +144,6 @@ The ℓ1 caps make worst-case bounds tighter without leaving the distribution in
 |---|---|---|
 | 1024 | 804 | 3,137 |
 | 4096 | 2,973 | 11,538 |
-| 8192 | 5,803 | 22,484 |
 
 `L_s = ⌈2N/3 + 8·√(2N/9)⌉`, `L_e = ⌈N·E|X| + 8·√(N·Var|X|)⌉` for `X ~ Cbd21`, `E|X| = 2.5701`, `sd|X| = 1.9735`.
 
@@ -160,23 +166,20 @@ with `brv` the reversal of `log2 N` bits and `ψ` the **smallest integer `x > 1`
 | Set | Use | `N` | Primes (bit length) | `ψ` of each | `log2` of the modulus | Bound of the 2024 guidelines (ternary secret, σ = 3.2) |
 |---|---|---|---|---|---|---|
 | **L10** | labelled keys, sealing | 1024 | `q = 67104769` (26) | 195478 | 26.0 | 27 |
-| **B12** | computation keys, additive | 4096 | `67043329, 65929217, 65077249, 64946177` (26 each) | 21389, 17863, 29916, 33917 | 103.9 | 106 |
-| **B13** | computation keys, one multiplication | 8192 | `Q`: `1073479681, 1072496641, 1071513601, 1070727169, 1069219841` (30 each); special `P = 2147352577` (31) | 32138, 25310, 107122, 111642, 392486; `P`: 44302 | 181.0 with `P` | 214 (202 in the older quantum table) |
+| **B12** | a person's own key (§10) | 4096 | `67043329, 65929217, 65077249, 64946177` (26 each) | 21389, 17863, 29916, 33917 | 103.9 | 106 |
 
-All primes were checked prime. L10's `q ≡ 1 mod 2048`; every B12 and B13 prime `≡ 1 mod 65536`, so `≡ 1 mod 2N` and `≡ 1 mod t`. Secrets are ternary, errors `Cbd21`, as the guidelines assume. The secret of a key is a sum of subsets' secrets (§5.6), which is at least as hard; what an adversary with `f` seats faces is one subset's secret, ternary, under its own RLWE sample. **To do in phase 0:** run the lattice estimator on each set, with the hidden subset's ternary secret and the actual `Cbd21`, and record the result here.
-
-Plaintext modulus: `t = 2^16` for every threshold key. A single-person key (§8.9) may choose `t ∈ {2^16, 2^24, 2^32}`.
+All primes were checked prime. L10's `q ≡ 1 mod 2048`; every B12 prime `≡ 1 mod 65536`. Secrets are ternary, errors `Cbd21`, as the guidelines assume. The secret of a label is a sum of subsets' secrets (§5.6), which is at least as hard; what an adversary with `f` seats faces is one subset's secret, ternary, under its own RLWE sample. **To do in phase 0:** run the lattice estimator on each set, with the hidden subset's ternary secret and the actual `Cbd21`, and record the result here.
 
 **Keyholder counts.** `S = C(n, f)` subsets. A member holds `C(n−1, f)` seeds.
 
-| `n` | `f` | `S` | seeds per member | L10 worst noise / bound `⌊q/4⌋` |
-|---|---|---|---|---|
-| 4 | 1 | 4 | 3 | 2^16.3 / 2^24.0 |
-| 7 | 2 | 21 | 15 | 2^18.7 / 2^24.0 |
-| 10 | 3 | 120 | 84 | 2^21.2 / 2^24.0 |
-| 13 | 4 | 715 | 495 | 2^23.8 / 2^24.0 |
+| `n` | `f` | `S` | seeds per member | L10 worst noise / bound `⌊q/4⌋` | rounds |
+|---|---|---|---|---|---|
+| 4 | 1 | 4 | 3 | 2^16.3 / 2^24.0 | 5 shares |
+| 7 | 2 | 21 | 15 | 2^18.7 / 2^24.0 | 22 shares |
+| 10 | 3 | 120 | 84 | 2^21.2 / 2^24.0 | 121 shares |
+| 13 | 4 | 715 | 495 | 2^23.8 / 2^24.0 | none: Prio3 names a share in one byte, and `prio` takes at most 254 |
 
-`n = 16` does not fit L10 (2^26.4). **Default `n = 7`.** What a key has room for is what §8.7 gives and nothing else: B12 with `n = 13` adds 40 ciphertexts at `dmax = 64` and 2 at 1,024, and B13 with `n = 10` has room for 27 products at `dmax = 16` and for one at 128.
+`n = 16` does not fit L10 (2^26.4). **Default `n = 7`.**
 
 **Drawn committees** (probability that more than `f` of `n` drawn seats are corrupt, each independently with probability `p`):
 
@@ -192,7 +195,7 @@ Plaintext modulus: `t = 2^16` for every threshold key. A single-person key (§8.
 
 ### 5.1 Roster and epoch
 
-A seat of a roster is one device with its ML-KEM-768 wrap key, its *keyholder device*: seeds should not spread over all of a person's devices. An **epoch** is a whole number of UTC days (`86,400,000` ms each) with a fixed roster. The record `HeEpoch` (§11.1) has its number, the seats, `f`, the days, `tailDays` (default 7: how long its keyholders go on serving its labels and keys after it ends), `beginsMs` (when its seats begin the ceremony, some days before the first day) and `turnMs` (default 600,000: how long they wait for a dealer, §5.4).
+A seat of a roster is one device with its ML-KEM-768 wrap key, its *keyholder device*: seeds should not spread over all of a person's devices. An **epoch** is a whole number of UTC days (`86,400,000` ms each) with a fixed roster. The record `HeEpoch` (§11.1) has its number, the seats, `f`, the days, `tailDays` (default 7: how long its keyholders go on serving its labels and rounds after it ends), `beginsMs` (when its seats begin the ceremony, some days before the first day) and `turnMs` (default 600,000: how long they wait for a dealer, §5.4).
 
 The epochs stand in the config of the `he` program (§12.1), with rising numbers and days that do not overlap, and change as any program changes: by a rebind. So there is no right `keyholder`. A program is told an entry's author and no rights, and looks the author up in the roster: an entry for seat `i` counts only if seat `i`'s device signed it. What an epoch was when its ceremony began is kept in the state, and no later config changes it.
 
@@ -205,7 +208,7 @@ rosterDigest = H("roster", u8(f) ‖ for each seat in order: seatId[32] ‖ SHA-
 eid          = H("eid", domainId(the he domain)[32] ‖ u64le(epochNumber) ‖ rosterDigest)
 ```
 
-Seats are numbered `0..n−1` in ascending order of their seat ids. Every `ek` passes the check of FIPS 203 §7.2, or the record is refused. `eid` names the log and the `he` domain through `domainId`: two such domains of one log never share a label or a key, even with the same roster.
+Seats are numbered `0..n−1` in ascending order of their seat ids. Every `ek` passes the check of FIPS 203 §7.2, or the record is refused. `eid` names the log and the `he` domain through `domainId`: two such domains of one log never share a label or a round, even with the same roster.
 
 ### 5.2 Subsets
 
@@ -248,7 +251,7 @@ All entries are facts of the `he` topic, signed by the seat's device (§12). **T
    - no opening, and `f + 1` passes for this complaint: **nobody is convicted**. Whoever is silent may be honest and away.
 
    In all three cases every subset of that box that still stands is *voided*, since its seed is public, or may never reach a member, and the next dealer has its turn. A complaint falls away undecided when none of its box's subsets stands any more. When a dealer is convicted nobody waits for it any more: its turns pass at once, and a complaint of a box of its, open already or made later, voids at once what stands of that box. Nobody is convicted by that, rightly complained or not: it takes only deals of a corrupt seat, which has no turn again. Its other deals stand.
-5. **Ready**: every subset is dealt, **no complaint is open**, and at least `n − f` seats have a check that stands. Of these, `f + 1` or more are honest, and any `f + 1` seats meet every subset: so each subset has an honest member with its seed. From then on nothing voids a seed, for keys and labels rest on them.
+5. **Ready**: every subset is dealt, **no complaint is open**, and at least `n − f` seats have a check that stands. Of these, `f + 1` or more are honest, and any `f + 1` seats meet every subset: so each subset has an honest member with its seed. From then on nothing voids a seed, for labels and rounds rest on them.
 6. **Hand on** (`HeLack`, `HeHand`). After that a seat may still lack a seed: its box was wrong and it found out too late. It posts the ranks it lacks. Members of those subsets that hold the seeds answer with a box of §5.3 from themselves, in the order of their seat numbers and a minute apart, until the lack is gone. The seat holds each seed against its commitment, so a wrong answer is as none, and then posts its `HeCheck`, which ends the lack. Nobody learns a seed by it that they were not owed: the program takes a lack only of subsets that the seat is in, and an honest member looks at that again. A seat that was away needs none of this: its boxes lie in the log.
 7. **Erase**: each dealer erases its box coins at ready. Each seat keeps only its `C(n−1, f)` seeds.
 
@@ -260,55 +263,59 @@ Sizes: a box has `1,120 + 32k` bytes. For `n = 7` a dealer deals 2 to 4 subsets 
 
 ### 5.5 The rule of `f + 1`
 
-Whenever every member of a subset `A` is to compute the same bytes from `seed_A` and public inputs, each posts its value, or its digest. **The value of `A` is settled once `f + 1` members of `A` posted the same bytes.** At most `f` seats are corrupt, so `f + 1` posters include an honest one, and all honest members hold the same seed (§5.4): a settled value is the correct one, and at most one value settles. What all seats say together (a sum, a job's header, a row they saw) is settled the same way among all `n`, on the whole of the post but its `seat`.
+Whenever every member of a subset `A` is to compute the same bytes from `seed_A` and public inputs, each posts its value, or the name of the content that holds it. **The value of `A` is settled once `f + 1` members of `A` posted the same bytes.** At most `f` seats are corrupt, so `f + 1` posters include an honest one, and all honest members hold the same seed (§5.4): a settled value is the correct one, and at most one value settles. What all seats say together (a sum, who counted in a round, a row they saw) is settled the same way among all `n`, on the whole of the post but its `seat`.
 
 Four things make it work, and hold for every post:
 
 - **A seat backs only what it computed or saw itself.** It never repeats what others posted.
 - **`f + 1` and not more.** With `2f + 1` needed, one silent seat would stop everything.
-- **Bytes that a digest stands for are declared content of the same entry.** A log orders an entry once its content is there, so what was settled can be had. A seat leaves out the subsets that are settled already, so there are `f + 1` copies of each and not `2f + 1`.
+- **Named content is declared by the same entry.** A log orders an entry once its content is there, so what was settled can be had. A seat leaves out the subsets that are settled already, so there are `f + 1` copies of each and not `2f + 1`.
 - **Posting once.** A seat's first post on a subject counts. An entry that the program refused is no post. If it differs from what settles, it is a signed contradiction, and the program keeps it (`dissent`, §12.3).
 
 ### 5.6 What the seeds give
 
 ```text
-kid               = H("kid", bytes(KeyRequest))                                    computation key (§8)
+rid               = H("rid", bytes(Round))                                         round (§8.1)
 lid               = H("lid", bytes(LabelRequest))                                  named label (§6.2)
 lid_{D,d,i}       = H("lid-win", eid ‖ domainId(D) ‖ u32le(windowMs) ‖ u64le(d) ‖ u32le(i))      window (§6.3)
-seed_{A,kid}      = PRF(seed_A, "key", kid)
 seed_{A,lid}      = PRF(seed_A, "label", lid)                                      either kind of label
+coin_{A,rid}      = PRF(seed_A, "check", rid)                                      the subset's part of a round's check key (§9.1)
+d_A ‖ z_A         = the first 64 bytes of PRFX(seed_A, "intake", ε)                the seed of its intake key (§5.7)
 ```
 
-Both requests name the epoch by its `eid`. **All that a key or label was asked for with is in its id.** So the same scope cannot have one secret under two budgets, two sets or two conditions, and whoever has checked a `kid` against a request knows what the key is for.
+Both requests name the epoch by its `eid`. **All that a label or round was asked for with is in its id.** So there cannot be two sets of terms or two conditions for the same secret, and whoever has checked an id against a request knows what it is for.
 
-From a derived seed `σ` a subset's secret and error are
+From the seed `σ = seed_{A,lid}` of a label a subset's secret and error are
 
 ```text
 s_A = Capped(Ternary, L_s, σ, "sk-s", ε)           ε: empty input
 e_A = Capped(Cbd21(·, N), L_e, σ, "sk-e", ε)
 ```
 
-and the key's secret is `s = Σ_A s_A`, its error `e = Σ_A e_A`. So `‖s‖∞ ≤ S`, `‖s‖_1 ≤ S·L_s`, `‖e‖∞ ≤ 21·S`, `‖e‖_1 ≤ S·L_e`: these four numbers are what every bound below uses.
+and the label's secret is `s = Σ_A s_A`, its error `e = Σ_A e_A`. So `‖s‖∞ ≤ S`, `‖s‖_1 ≤ S·L_s`, `‖e‖∞ ≤ 21·S`, `‖e‖_1 ≤ S·L_e`.
 
-### 5.7 Smudging coins
+### 5.7 Intake keys
 
-For the decryption share of subset `A` on coefficient `j` of ciphertext `ctid`:
+What a contributor gives to subset `A` is encrypted to a key of the subset and not of its seats:
 
 ```text
-E_{A,ctid,j} = Smudge( PRFX(seed_{A,kid}, "smudge", ctid ‖ u16le(j)), b, 1 )
+(ek_A, dk_A) = ML-KEM-768.KeyGen_internal(d_A, z_A)                          FIPS 203
 ```
 
-It depends on the ciphertext and the coefficient, not on the job, so asking twice gives the same bytes (no averaging), whoever asks and however often.
+Every member has the same `dk_A`, so all of them decapsulate the same ciphertext to the same 32 bytes, also where it is no honest one: FIPS 203 then gives a value that follows from `z_A`. **So no contributor can give two members of a subset different things,** and nobody has to complain about what they got.
+
+When an epoch with `n ≤ 10` is ready, each seat posts the `ek_A` of its subsets (`HeSubsetMsg`, kind `intake`, by the rule of §5.5), and then confirms the list `ek_{A_0} ‖ … ‖ ek_{A_{S−1}}` (`HeConfirm`, kind `intake`). That happens once in an epoch. The list has `1,184·S` bytes, 24.9 KB for `n = 7`.
 
 ### 5.8 Erasure
 
-A seat stores the seeds `seed_A` and nothing that follows from them: what it needs for a key or a label it derives anew. So there is one erasure, of the whole epoch: a day after its tail has ended, by the seat's own clock (§12.5), and once every job that was taken is answered. To erase a key's seeds earlier would gain nothing, as `seed_A` gives them. Nothing checks erasure. It bounds what a later collusion gets.
+A seat stores the seeds `seed_A` and nothing that follows from them: what it needs for a round or a label it derives anew. So there is one erasure, of the whole epoch: a day after its tail has ended, by the seat's own clock (§12.5), and once every opening that was taken is answered. To erase less earlier would gain nothing, as `seed_A` gives it all. Nothing checks erasure. It bounds what a later collusion gets.
 
 ### 5.9 Why one dealer is enough, and why there is no rogue key
 
 - All members of `A` learn `seed_A`. Joint randomness would hide it from nobody who matters.
 - A corrupt dealer of `A` can choose `seed_A`. It then knows `s_A`, which it knew anyway. The sampler makes `s_A` short whatever the seed.
 - A public part counts only with `f + 1` members behind it, each of whom computed it from the committed seed. So nobody can choose a part after seeing another, whenever it is posted, and no combination of chosen parts cancels the hidden subset `H`: it is the complement of the corrupt seats, all of its members are honest, its dealer is honest, and its `b_H` is a fresh RLWE sample. Subtracting everything the adversary knows from the combined public key leaves exactly that sample.
+- For rounds the same subset `H` is the one honest aggregator that Prio3 needs (§8.5). That a dealer chose some of the others' seeds is no more than that it knows them.
 
 ---
 
@@ -334,7 +341,7 @@ A scoped program asks for one with a `LabelRequest` (§11.1), a row of its own s
 - `row`: in the scope's domain, at this topic and path, there is a final row whose value `x` has `H("row", x)` as its digest;
 - `final`: domain `D` is closed through author time `τ` (§7.3).
 
-Each seat posts, as a subset message (§11.2), the digests of `b̂_A` for its subsets, with the parts as content. Once every subset is settled each seat adds the parts up and confirms the sum with its `pkid` (`HeConfirm`, kind `lk`). The label's public key counts when `f + 1` seats confirmed the same. `S` parts of 3,328 bytes lie in content; the log holds digests.
+Each seat posts the parts `b̂_A` of its subsets (`HeSubsetMsg`, kind `lk-part`). Once every subset is settled each seat adds the parts up and confirms the sum with its `pkid` (`HeConfirm`, kind `lk`). The label's public key counts when `f + 1` seats confirmed the same. `S` parts of 3,328 bytes lie in content; the log holds their names.
 
 **Reveal.** When a seat sees the condition hold, it posts `seed_{A,lid}` for each of its subsets (`HeReveal`). A subset is opened when `f + 1` of its members posted the same seed; the label is open when all subsets are. Anybody derives `s = Σ_A s_A` and `e = Σ_A e_A` from the seeds.
 
@@ -442,267 +449,251 @@ So a program in any language, without ring arithmetic, gets one-step sealed offe
 
 ---
 
-## 8. Computation keys (B12, B13)
+## 8. Rounds: numbers that nobody reads
 
-### 8.1 Creating one
+### 8.1 A round
 
-A scoped program asks with a `KeyRequest` (§11.1), a row of its own state (§12.2): the epoch, set, scope (`domain`, `topic`, `program`), `nonce`, `dmax` (most coefficients ever decrypted, up to 2^24), `jobs` (most jobs), `life` (ms, at most 30 days), `minContributions` (at least 1). Then:
+A scoped program asks with a `Round` (§11.1), a row of its own state (§12.2): the epoch, the scope (`domain`, `topic`, `program`), a `nonce`, and what every contributor can hold it to:
+
+- `kind`: what a contribution is (§8.2);
+- `each`: whether single contributions may be opened, or sums alone;
+- `numbers`: how many numbers may ever come out;
+- `minContributions`: with fewer that count, nothing comes out;
+- `life`: how long openings may be asked for, 1 to 30 days and never beyond the epoch's tail.
+
+`rid = H("rid", bytes(Round))`. **A round needs no key of its own, so contributions can begin with the entry that writes the row.** A round is refused (§12.3) if its epoch is not ready, or its tail is over before `life` is (`ended`), or if a field is out of range or `n > 10` (`bound`). Whoever contributes looks that up first. If they did not, nothing of theirs is ever opened.
+
+### 8.2 Kinds
+
+Each is a circuit of Prio3's proof system over `Field128`, whose encoded input has `M` elements and whose output is a vector. All have one gadget, `ParallelSum(Mul(), c)` with `c = ⌈√M⌉`, and `PROOFS = 1`. `bitlen(x)` is the number of bits of `x`.
+
+| Kind | Fields | A contribution | Output | Circuit | `M` |
+|---|---|---|---|---|---|
+| `choose` | `k, most` | at most `most` of `k` options | `k` places, 0 or 1 | the draft's `Prio3MultihotCountVec(k, most, c)` | `k + bitlen(most)` |
+| `numbers` | `len, most` | `len` numbers from 0 to `most` | these | the draft's `Prio3SumVec(len, most, c)` | `len·bitlen(most)` |
+| `spread` | `bits` | a number `x < 2^bits` | `x, x²` | our own, codepoint `0xFFFF4801` | `bits + 1` |
+| `order` | `levels, first, step, scale, most` | so many units, `q ≤ most`, at one price of a grid, covered by a budget | `levels` places: `q` at the chosen price, 0 elsewhere | our own, codepoint `0xFFFF4802` | `levels + bitlen(most) + g` |
+
+Ranges: `1 ≤ most ≤ k`; `len ≥ 1`, `1 ≤ most < 2^64` for `numbers`; `1 ≤ bits ≤ 31`; `1 ≤ levels ≤ 1,024`, `1 ≤ most < 2^32`, `scale ≥ 1`, and the highest price `first + (levels − 1)·step` below `2^64`. `M ≤ 4,096` always.
+
+- **Nobody is made to choose.** A blank vote is a valid one. How many were blank is the difference between who counted and the sum of the options (with `most = 1`).
+- **Negative numbers** are moved by a constant that everybody knows, and the program takes it off again.
+- **Weights** are no part of a contribution: the program writes them beside it and the opening multiplies by them (§9.3).
+
+**Our two circuits** are written as the draft writes its own (its §7.3.2). Both are a list of `M` checks `a·b = z` with `a`, `b`, `z` affine in the input, and some affine values that have to be 0. The checks are cut into calls of `c`. With the joint randomness `r_i` of call `i`, output 0 of the circuit is
 
 ```text
-κ       = 40 + ⌈log2 dmax⌉
-â_i     = UniformNTT_{q_i}( XOF("bgv-crs", kid ‖ u8(i)) )                 each prime i of Q
-b̂_A     = −â ⊙ NTT(s_A) + t·NTT(e_A)        per prime                      s_A, e_A from seed_{A,kid}
-b̂       = Σ_A b̂_A
-pk      = PublicKey { set, kid, t, s: S, b: pack(b̂) }        pkid = H("pk", bytes(pk))
+Σ_i ( ParallelSum( (r_i^{j+1}·a_{ic+j}, b_{ic+j}) for j = 0..c−1 )  −  Σ_j r_i^{j+1}·z_{ic+j} )
 ```
 
-`t` and `S` lie under `pkid`, so a contributor cannot prove a ciphertext with a smaller bound than the key's. `κ` and the scope lie under `kid`.
-
-It counts as for labels (§6.2): settled digests per subset with the parts as content, then `f + 1` confirmations of the sum. B13 also needs a relinearisation key (§8.5), and counts when that does. The key lives `life` from then on, and never beyond its epoch's tail. A job that no longer fits in `jobs` or `dmax` is refused (`budget`), and the key goes on for smaller ones. A request is refused (§12.3) if its epoch is not ready or its tail is over before `life` is, or if not even one fresh ciphertext, taken down to the decryption level, could be decrypted under it (§8.6).
-
-### 8.2 Encryption
+where missing checks are `0·0 = 0`, and the affine values are the further outputs. Constants are divided by the number of shares, as the draft asks.
 
 ```text
-encrypt(pk, m, seed[32]):                 m ∈ R_t, coefficients in [−2^15, 2^15 − 1]
+spread:  input  x_0 … x_{bits−1}, y                     X = Σ 2^i·x_i
+         checks x_i·(x_i − 1) = 0  for each i;   X·X = y
+         truncated to (X, y)
+
+order:   input  v_0 … v_{levels−1}, then q in the draft's range-checked encoding for [0, most], then g bits of a slack w
+         checks b·(b − 1) = 0  for each bit b of q and w;   v_p·(v_p − q) = 0  for each p
+         zero   Σ_p v_p − q;    Σ_p (first + p·step)·v_p + w − min( budget·scale, most·(first + (levels − 1)·step) )
+         g = bitlen( most·(first + (levels − 1)·step) ),  at most 96
+         truncated to v
+```
+
+Why `order` holds: each place is 0 or `q`, and together they are `q`. In a field of 128 bits with `q < 2^32` that means exactly one place, or `q = 0`. Price times quantity, and the slack, stay below `2^97`, so nothing wraps and the budget covers the order. `budget` differs from person to person and is a field of the contribution's row (§8.4).
+
+### 8.3 What a contributor makes
+
+**Once in an epoch, the intake secrets.** For each rank `r` a shared secret with the subset, `(kemct_r, K_r) = ML-KEM-768.Encaps(ek_{A_r})`. The ciphertexts `kemct_0 ‖ … ‖ kemct_{S−1}` are one content, `keys`, which every contribution of theirs in this epoch names. Whoever wants two contributions not to be linked makes two.
+
+**For each contribution**, also for each change of an earlier one:
+
+```text
+give        = H("give", rid ‖ u64le(budget, or 0) ‖ path)            path: canonical CBOR of the steps of the contribution's row
+nonce       = 16 fresh random bytes
+seed_r ‖ blind_r = the first 64 bytes of PRFX(K_r, "give-seed", give ‖ nonce)           r = 0 … S − 1
+rand        = seed_0 ‖ blind_0 ‖ … ‖ seed_{S−1} ‖ blind_{S−1} ‖ 64 fresh random bytes
+(public, shares) = Prio3.shard(ctx = give, measurement, nonce, rand)                     SHARES = S + 1
+share       = public ‖ shares[0]                                                          both as the draft encodes them
+```
+
+**`share` is content that everybody may read.** Prio3 gives its first aggregator long vectors and all others a seed of 64 bytes. Here the first aggregator is *nobody*: its share lies open, everybody computes its part, and it counts as one that the adversary has. Aggregator `r + 1` is the subset `A_r`, and its 64 bytes are sent to no one, since its members derive them from `kemct_r`. So a contribution is one content of a few kilobytes, whatever the size of the committee.
+
+The nonce must be fresh: two contributions with the same seeds would show the difference of what they say. And it must be random and not chosen by anybody else (the draft's §9.2). Both hold, because the device draws it.
+
+### 8.4 The contribution's row
+
+`Contribution` (§11.1) in the scoped program's state: the round, the nonce, the weight, the budget where the kind has one, and the names of `keys` and `share`.
+
+**The program writes it only if the entry that brings it declared both as its content.** A batch program asks with the word `declared(hash)` (§14.1), a reducer with `tx.declared(hash)`. A log orders an entry only once its declared content is there, so it can be had. Otherwise a contributor who names content and keeps it back would stop the whole round: no keyholder could say that it is invalid, only that they lack it. Declaring `keys` again with each contribution costs its name and no second upload.
+
+The path of the row is in `give`. So a contribution copied into somebody else's row is noise there and does not count, nobody votes as somebody else voted without knowing how, and one person's ballot cannot be counted twice. The program has only to see to it that each person has one path.
+
+### 8.5 Why this holds
+
+*Hidden.* Prio3 hides every contribution if one aggregator is honest, whatever the others and the contributors do ([DPRS23](https://petsymposium.org/popets/2023/popets-2023-0126.pdf), Theorem 4.3). With `f` corrupt seats there is a subset `H` without any of them (§5.2). It is the honest aggregator. Its seed is unknown to the adversary, as `K_H` is hidden by ML-KEM under a key that only its members have. The public share is one more corrupt aggregator. The theorem lets the adversary choose the check key, but demands that it is fixed before contributions are made: here it follows from seeds that are fixed when the epoch is ready.
+
+*Right.* Prio3 leaves every invalid contribution out if all aggregators follow the protocol and the contributors do not know the check key (Theorem 4.2). All follow it, since what a subset says is settled by `f + 1` equal posts and so is the correct value (§5.5), though `f` of its members may lie. The check key needs `coin_H`, which the adversary cannot have before an honest seat posts it, and that happens after the contributions are fixed (§9.1).
+
+*Not stopped.* Every subset has `f + 1` honest members or more. What a contributor sends cannot split them: a key and a ciphertext give all of them the same bytes (§5.7), and content is the same for all.
+
+*Once.* **A contribution is checked once, with one key.** A second check with another would be a second query to a proof that hides under one only. So a round's check key is a function of the round alone, and its inputs are fixed by its first opening. To ask again gives the same bytes.
+
+*Later.* The secrets of intake are erased with the epoch. Shares, ciphertexts and posts stay, and say nothing without them, also to a quantum computer, as far as ML-KEM-768 holds. Cheating one needs 2^60 or so successive evaluations of TurboSHAKE by Grover's search within the life of the round, which is in every hash **[est.]**. If a reviewer finds that too little, `PROOFS = 2` squares the error and adds 208 bytes to a small ballot.
+
+### 8.6 What it costs
+
+Measured on an i7-1360P with `prio` 0.18.1 and `ml-kem` 0.3.8, one thread, natively and in WebAssembly under Node, as an experiment outside the repository with our two circuits written against `prio`'s traits. No phone was measured. If one takes five times as long, every number for a contributor stays below 0.1 seconds for `n ≤ 7` **[est.]**.
+
+`n = 7`, for each contribution:
+
+| | `share` | made in, native / wasm | what each of the 21 subsets posts | checked in, each share, native / wasm |
+|---|---|---|---|---|
+| `choose`, 8 options, one | 1,088 B | 0.16 / 0.4 ms | 160 B | 0.02 / 0.06 ms |
+| `choose`, 256 options, one | 6,400 B | 1.0 / 3.3 ms | 608 B | 0.2 / 0.7 ms |
+| `numbers`, one of 32 bits | 1,680 B | 0.3 / 0.6 ms | 256 B | 0.02 / 0.1 ms |
+| `spread`, 16 bits | 1,408 B | 0.2 / 0.5 ms | 224 B | 0.03 / 0.1 ms |
+| `order`, 64 prices | 3,760 B | 0.8 / 2.4 ms | 448 B | 0.1 / 0.4 ms |
+| `order`, 255 prices | 7,584 B | 1.8 / 4.0 ms | 672 B | 0.2 / 0.9 ms |
+
+Of `share`, `32·(S + 1)` bytes are the public part; the rest is the same for every `n`.
+
+By committee:
+
+| | `n = 4` | `n = 7` | `n = 10` |
+|---|---|---|---|
+| `keys`, once in an epoch: `1,088·S` | 4.4 KB | 22.8 KB | 130.6 KB |
+| made in, native / wasm (45 / 137 µs each) | 0.2 / 0.5 ms | 0.9 / 2.9 ms | 5.4 / 16.5 ms |
+| a vote among 8: `share` | 544 B | 1,088 B | 4,256 B |
+| what all subsets post for it, each once: `160·S` | 640 B | 3.4 KB | 19.2 KB |
+| a seat's work for one new voter, native (58 µs a decapsulation) | 0.2 ms | 1.2 ms | 8 ms |
+
+**A ballot of 1,000, `n = 7`:** 1.1 MB of shares, 22.8 MB of keys (used again all through the epoch), 3.4 MB from the keyholders, and 1.2 seconds of work for each seat natively, 3.7 seconds in WebAssembly **[est.** from the rows above**]**. *With ciphertexts it was 106 MB, and up to 2 GB of proofs that nobody can make.* **An auction of 256 bids over 255 prices:** 1.9 MB and 5.8 MB of keys, 3.6 MB from the keyholders, 1.2 seconds a seat.
+
+**On the log** a contribution is an entry with a row below 300 bytes. The round itself adds, from each seat that posts, one name of content for each of its subsets, at most 15 for `n = 7`, and a few small posts: some 20 KB in all **[est.]** whatever the number of voters, and their bits. Members who replay fold these rows and count posts. They fetch none of the content, compute nothing in `Field128`, and run no proof. Whoever wants to check more can (§9.2).
+
+### 8.7 What is lost against ciphertexts
+
+| | With ciphertexts | Now |
+|---|---|---|
+| What can be computed | any linear circuit, and one product | sums with public weights, and sums of neighbouring places |
+| What a contribution may be | any predicate that a program in Rust can check | a circuit for each kind, two of them our own |
+| When the terms are fixed | the predicate for each contribution, later than the key | with the round |
+| `least` of `choose`: no blank votes | yes | no, but one sees how many |
+| A whole demand curve in one bid | yes | one price and quantity in a contribution. A curve is several, each with its own budget (§13.4) |
+| `n = 13` | yes, with room for few ciphertexts | no |
+| Keyholders' steps | three before anybody can contribute (seen, parts, sum), then four (seen, header, shares, result) | none before, then five (seen with coins, checks, header, shares, result), and content for each contribution |
+| Who can check that an input was valid | anybody, from its proof | keyholders. Others see that the posted shares say so |
+
+The last line gives away less than it seems: with ciphertexts, too, a result was the word of `f + 1` keyholders, and `f + 1` who collude read everything in either design.
+
+---
+
+## 9. Checks, openings, results
+
+### 9.1 From the first opening to a checked round
+
+An **opening** is a row with the record `Opening` (§11.1): the round, its inputs, and what is to come out. **The first one of a round that is taken in closes it:** its inputs are those of every later one. Each step waits until the one before is settled and closed in the `he` domain.
+
+1. **Seen, and the check key.** When the opening's row is final, so that no input can change, the seats say so (`HeSeen`, §12.2). With it, if it is the round's first, each seat posts `coin_{A,rid}` for its subsets (`HeReveal`). Once every subset's coin is settled, the round has its check key
+
+   ```text
+   check = H("check-key", coin_{A_0,rid} ‖ … ‖ coin_{A_{S−1},rid})                    Prio3's verify_key
+   ```
+
+   **No honest seat posts a coin before it has seen the inputs final.** That the contributors did not know the key rests on it.
+2. **Checked.** For each of its subsets `A_r` a seat derives `K_r`, and from it `seed_r`, `blind_r` for every input, runs `Prio3.verify_init` as aggregator `r + 1`, and posts the verifier shares of all whole inputs, one after the other, as one content (`HeSubsetMsg`, kind `verify`).
+3. **Counted.** When all subsets are settled, everybody can say which inputs count (§9.2). Each seat posts that (`HeHeader`), and it is settled by `f + 1`.
+
+### 9.2 Who counts
+
+**An input is whole** if there is a row, it is a canonical `Contribution` of this round, it has a `budget` just if the kind takes one, `keys` has `1,088·S` bytes, and `share` has the kind's length and canonical field elements alone. What a program wrote down without looking at it can be anything, so the rest is no fault of the round: an input that is not whole does not count and has no place among the verifier shares.
+
+**A whole input counts** if, with the verifier share that anybody computes for aggregator 0 and the settled ones of the `S` subsets, `Prio3.verifier_shares_to_message` accepts, and the joint randomness parts in the verifier shares are those in its public share. The second is what all aggregators together find in the draft's `verify_next`, where each compares with its own part put in.
+
+**Which ones counted, the bits say:** bit `i` for input `i`, in the order of §9.3. So one bad contribution stops nobody, no place shifts, and each contributor sees whether theirs counted.
+
+The header has the number of inputs, how many counted, the sum of their weights, a digest of the rows and the bits. All of it follows from public content and settled posts. Whoever doubts it works it out again.
+
+### 9.3 Inputs, and what comes out
+
+**What a prefix takes:** every row whose path begins with the steps of `prefix` and has more, in ascending order of the bytes of the paths' canonical CBOR (so of two keys the shorter comes first). These steps are compared whole, since a path's CBOR begins with its length and none begins with the bytes of a shorter one. With `begins`, the step after them also has to be of the same kind, text or bytes, and its bytes have to begin with those of `begins`. That is for programs whose rows have one step, a key such as `cast/<round>/<person>`, as the contracts of the ledger do: `prefix` is then the empty list and `begins` the bytes `cast/<round>/`. A program ends `begins` with a separator or after parts of fixed length, so that `cast/1` does not take the rows of `cast/10`, and puts what people choose only behind it. Then nobody gets a row under the prefix of another round.
+
+Inputs are read from the final state that has the first opening's row, in the same topic. So a row that is not there is missing and not late. A program leaves the rows that an opening names as they are until its result or refusal is there. A round has at most 16,384 inputs; with more, or none, the header says that none counted.
+
+```text
+openRef = H("opening", u32le(len topic) ‖ topic ‖ u32le(len path) ‖ path ‖ H("row", bytes of the row's value))
+```
+
+`topic` is the topic's whole name, and `path` canonical CBOR of the list of the row's steps below it.
+
+**What comes out** is a list of ranges `[lo, hi]` of places in the output vector `o_i` of each input, and whether they are wanted of all together or of each:
+
+```text
+sum:    Σ_i weight_i · Σ_{j = lo..hi} o_i[j]          over the inputs that count; one number for each range
+each:   Σ_{j = lo..hi} o_i[j]                          for input 0, 1, …: one number for each range, 0 where it does not count
+```
+
+A single place is `[j, j]`. A range says how many stand at a price or above without saying how many at each.
+
+### 9.4 From an opening to its result
+
+4. **Taken.** Once the round has its header, the program judges every opening that was seen, in the order of the log. It refuses it if the inputs are not those of the first (`inputs`), if fewer than `minContributions` counted (`few`), if the round has ended (`ended`), if it asks for `each` and the round says no, for more numbers than are left of `numbers`, or for more than 4,096 at once (`budget`), or if a range is none or a sum could reach `2^64` (`bound`): the sum of weights, 1 for `each`, times the most that a range of one input can have, which is `most` for `choose` and `order`, `most·(hi − lo + 1)` for `numbers`, and `2^bits + 2^{2·bits}` for `spread`. Otherwise its numbers are taken off and it is taken.
+5. **Shares.** For a taken opening alone, a seat posts for each of its subsets the same sums over the subset's output shares, in `Field128` (`HeSubsetMsg`, kind `share`).
+6. **Result.** When they are settled, each seat adds them to those of aggregator 0 and posts the numbers (`HeResult`). **The result counts when `f + 1` seats posted the same,** and the program writes its rows (§12.3).
+
+Later openings of the round begin with their `HeSeen` and go on with step 4: nothing is checked twice. An opening that is taken is finished, also when its round ends meanwhile. A refusal is settled as everything else, and is a row too: a program that waits learns that nothing will come.
+
+**Why no seat gives a share before the program has taken the opening.** Seats that each reckoned by what they know could start on two openings of which only one fits `numbers`, and one honest seat's shares are enough to have opened it.
+
+---
+
+## 10. A person's own key (B12)
+
+One person has the key, and a server computes on their query without learning it (§13.6). There is no committee, no proof and no round. This is the one place for homomorphic encryption.
+
+### 10.1 Keys, encryption, operations
+
+BGV with coefficient encoding over the primes of B12 (§4.5), `t ∈ {2^16, 2^24, 2^32}`. Everything follows from a 32-byte seed and `t`:
+
+```text
+σ    = PRF(seed, "own", u64le(t))
+kid  = PRF(σ, "kid", ε),    s, e by §5.6 from σ
+â_i  = UniformNTT_{q_i}( XOF("bgv-crs", kid ‖ u8(i)) )                     each prime i
+pk   = PublicKey { kid, t, b: pack( −â ⊙ NTT(s) + t·NTT(e) ) }
+
+encrypt(pk, m, seed[32]):                 m: N coefficients in [−t/2, t/2 − 1]
   u  = Ternary( PRFX(seed, "enc-u", ε) )
   e0 = Cbd21( PRFX(seed, "enc-e0", ε), N ),   e1 = Cbd21( PRFX(seed, "enc-e1", ε), N )
   ĉ0 = b̂ ⊙ NTT(u) + NTT(t·e0 + m)          per prime, m lifted to [0, q_i)
   ĉ1 = â ⊙ NTT(u) + NTT(t·e1)
-  ν  = ν_fresh
+  ν  = L_e + 21·L_s + 21 = 73,992
+
+decrypt:   [[ CRT( INTT(ĉ0 + ĉ1 ⊙ NTT(s)) ) ]_Q ]_t
 ```
 
-Ciphertexts are stored in the NTT domain at their level, degree 2 always (§11.1 `Ciphertext`). The proof of §9 runs exactly this function.
+`t` is in `σ` because one seed may be used for two of them. With the same `a`, `s` and `e`, two public keys would differ by `(t − t')·e`, and that says `e`, and with it `s`, to anybody who has both.
 
-### 8.3 Decryption, single and threshold
-
-`c0 + c1·s = m + t·v (mod Q)` with `‖v‖∞ ≤ ν`; decryption is `[[c0 + c1·s]_Q]_t`, correct while `2t·ν + t < Q_level`.
-
-Threshold decryption of the coefficients `J` of a ciphertext at the decryption level (B12: all 4 primes; B13: 3 primes):
+There are two operations. Each ciphertext carries a worst-case bound `ν` of its noise, an integer of 128 bits, by these rules, and is refused where `2t·ν + t ≥ Q` or `ν` has saturated:
 
 ```text
-share_A = ( INTT(ĉ1 ⊙ NTT(s_A))_j + t·E_{A,ctid,j} ) mod q_i,       j ∈ J, each prime i
-value_j = [ [ CRT( INTT(ĉ0)_j + Σ_A share_{A,j} ) ]_Q ]_t
+add              ν1 + ν2 + 1
+mul_plain(p)     ‖p‖_1·ν + ⌈(‖p‖_1 + 1)/2⌉                  p ∈ R_t, centered
 ```
 
-`CRT` is exact: `x = Σ_i ((r_i·(Q/q_i)^{-1} mod q_i)·(Q/q_i)) mod Q`, in fixed-width integers.
+### 10.2 Sizes
 
-### 8.4 Bounds: noise and message
+A public key has 53,248 bytes, a ciphertext 106,496.
 
-Every ciphertext carries `ν`, an unsigned integer of 128 bits. Every operation computes the new `ν` by these rules, exactly, with saturation at 2^128 − 1. **It refuses if the result breaks `2t·ν + t < Q_level`, or is 2^128 − 1, at every level.** A bound that has saturated bounds nothing: at level 5 of B13 the modulus alone would allow up to 2^133, and modulus switching would then make a small, wrong bound of it. `N`, `t`, `S`, `L_s`, `L_e` are those of the key; `ℓ` is the level; `q_max` the largest prime at that level.
-
-```text
-ν_fresh         = S·L_e + 21·S·L_s + 21
-add, sub        = ν1 + ν2 + 1
-add_plain       = ν + 1
-neg             = ν + 1                                       −(−2^15) is −2^15 + t
-mul_scalar(k)   = |k|·ν + ⌈(|k| + 1)/2⌉                      k an integer, |k| ≤ 2^15
-mul_plain(p)    = ‖p‖_1·ν + ⌈(‖p‖_1 + 1)/2⌉                  p ∈ R_t, centered
-tensor          = ⌈N·t·(ν1 + ν2)/2⌉ + N·t·ν1·ν2 + ⌈N·t/4⌉ + 1          B13 only
-ρ               = ⌈(S·L_s + 1)·(t + 1) / (2t)⌉ + 1
-relinearise     = ν_tensor + ⌈ℓ·N·⌊q_max/2⌋·ε_rlk / P⌉ + ρ,   ε_rlk = 21·S·(2·S·L_s + 2)
-mod_switch      = ⌈ν / q_{ℓ−1}⌉ + ρ                          drops the last prime of the level
-```
-
-`mul` of B13 is `tensor` followed at once by `relinearise`; a degree-3 ciphertext is never stored. These rules are worst-case, not estimates: the adversarial plaintexts of Choe, Kang and Stehlé (2026) that make noise grow faster than average cannot exceed them. Each rule is proved in a comment beside its code and checked by §16.2. A machine-checked proof (Lean, or Verus as fhe.rs did) is wanted before value.
-
-**Message bounds.** Noise is not the only thing that can spoil a result: a coefficient holds its value mod `t`, and a sum that passes the range wraps without a sign. So a job also carries for every register three things about the true integers that its coefficients stand for: `μ`, which none exceeds in absolute value; whether they are *signed*, that is whether one may be negative; and `len`, from where on all are zero.
-
-| | `μ` | signed | `len` |
-|---|---|---|---|
-| an input | that of its own predicate (§9.3) | of its predicate | of its predicate |
-| an input that was left out (§10.2) | 0 | no | 0 |
-| `sum` | `Σ μ` over the inputs | if one is | the largest |
-| `add` | `μ1 + μ2` | if one is | the larger |
-| `sub` | `μ1 + μ2` | yes | the larger |
-| `scale` by `k` | `\|k\|·μ` | if it was, or `k < 0` | as it was |
-| `pmul` by `p`, whose `len` ends at its last coefficient that is not 0 | `‖p‖_1·μ` | if it was, or `p` has a negative coefficient, or `len1 + len2 > N + 1` | `min(N, len1 + len2 − 1)`, 0 if one is 0 |
-| `mul` | `min(len1, len2)·μ1·μ2` | if one is, or `len1 + len2 > N + 1` | as `pmul` |
-| `drop` | as it was | as it was | as it was |
-
-All saturate at 2^128 − 1. **A product can be negative though neither factor is,** since `X^N = −1`: `X^(N−1)·X = −1`. Only where the degrees stay below `N` does nothing come back with a minus sign. A coefficient of a product is a signed sum of at most `min(len1, len2)` products of two coefficients, which gives `μ` for `mul`.
-
-**An output that is not signed is decoded as `[0, t)` and needs `μ < t`; a signed one as `[−t/2, t/2)` and needs `μ < t/2`. Otherwise `he-eval` refuses the job.** Only the outputs are checked, since arithmetic mod `t` is a ring. The header says for each output whether it is signed (§10.2), so whoever combines needs nothing else to decode it. `μ` does not say on which side the largest value lies, so an output that may be exactly `−t/2` is refused too, although it would fit.
-
-### 8.5 Relinearisation key (B13)
-
-Digits are the primes of `Q`: `w_j = (Q/q_j)·[(Q/q_j)^{-1}]_{q_j}`, `j = 0..4`. CRS: `a_j = UniformNTT(XOF("rkg-crs", kid ‖ u8(j) ‖ u8(i)))` for each prime `i` of `QP`, `P` being prime 5. A polynomial over `QP` is written as one of level 6: the five primes of `Q`, then `P`. No ciphertext has that level. Each subset is one party of the two-round protocol of Mouchet et al. (2021), in BGV form:
-
-```text
-round 1, subset A:   u_A = Capped(Ternary, L_s, seed_{A,kid}, "rkg-u", ε);  e0, e1 from "rkg-e0"/"rkg-e1" ‖ u8(j)
-                     h0_{A,j} = −u_A·a_j + P·w_j·s_A + t·e0_{A,j},    h1_{A,j} = s_A·a_j + t·e1_{A,j}      over QP
-sum:                 h0_j = Σ_A h0_{A,j},  h1_j = Σ_A h1_{A,j}
-round 2, subset A:   e2, e3 from "rkg-e2"/"rkg-e3" ‖ u8(j)
-                     h0'_{A,j} = s_A·h0_j + t·e2_{A,j},    h1'_{A,j} = (u_A − s_A)·h1_j + t·e3_{A,j}
-key:                 rlk_j = ( Σ_A h0'_{A,j} + Σ_A h1'_{A,j},  h1_j )
-```
-
-Then `rlk_j0 + s·rlk_j1 = P·w_j·s² + t·(s·e0 + u·e1 + e2 + e3)`, which gives `ε_rlk`. A subset message of a round is its five pairs, `(h0, h1)` for `j = 0..4`, as `RelinKey` has them. The sum of round 1 is confirmed by `f + 1` seats (`HeConfirm`, kind `rkg1`), and **a seat answers round 2 for the confirmed sum alone**: for two sums it would give two samples with the same errors. The key is confirmed in the same way (kind `rlk`). Every message of a subset is a function of its seed and of confirmed sums, so answering twice gives the same bytes (the leak that Lattigo's security note describes cannot happen). Sizes for `n = 7`: 1.85 MB per subset per round, 78 MB in all for one copy and 234 MB with the `f + 1` that are posted **[est.]**; the log holds digests. This protocol is passively secure; it is run with subsets as parties whose messages are honest by the rule of `f + 1`. **That composition is for the reviewer (§18, R3).**
-
-Key switching of `c2`: `(Σ_j [c2]_{q_j}·rlk_j)`, computed over `QP`, then divided by `P` with the one BGV rounding below.
-
-**The one rounding.** To divide a component by a modulus `m` (`P`, or `q_{ℓ−1}` when switching from level `ℓ` to `ℓ − 1`), per coefficient: `r = [c]_m`, `k = [−r]_t`, `δ = r + m·k`, then `c'_i = (c_i − δ)·m^{-1} mod q_i`. Every `m` used is `≡ 1 mod 2^16`, so with `t = 2^16` the plaintext is unchanged. **Modulus switching and multiplication are refused for any other `t`.**
-
-The errors of the two rounds are `Cbd21` without a cap (`ε_rlk` uses `‖e‖∞ ≤ 21`). The relinearisation key is held in the NTT domain, each prime packed at its own width.
-
-### 8.6 Smudging and the decryption budget
-
-For a key with decryption level modulus `Q_dec`:
-
-```text
-ν_max  = the largest ν with  2t·(ν + S·2^(κ + bitlen(ν))) + t < Q_dec
-b      = κ + bitlen(ν_max)                                   smudging noise is uniform on [−2^b, 2^b − 1]
-```
-
-A share for a ciphertext is given only if its `ν ≤ ν_max`. Then the honest subset's share differs from one that a simulator makes from the plaintext alone by a shift of at most `ν ≤ 2^(b−κ)` of a uniform variable of width `2^(b+1)`: statistical distance at most `2^(−κ−1)` per coefficient. Replacing the `D ≤ dmax` revealed coefficients one at a time gives at most `dmax·2^(−κ−1) ≤ 2^(−41)` for everything ever decrypted under the key, **whatever their correlation** (two ciphertexts with the same noise, such as `x` and `x + 1`, count as two coefficients).
-
-**So the budget has to be taken before the first share is given, and by one count that all seats share.** Seats that each reckoned by the results they know could start on two jobs of which only one fits, and one honest seat's shares are enough to have decrypted. The `he` program takes a job's coefficients off `dmax` when the job's header settles, in the order of the log, and no seat gives a share before (§10.3). A coefficient that two jobs ask for counts twice: that costs a little room and spares the program a list of all it ever decrypted.
-
-### 8.7 How much fits
-
-**B12**, `t = 2^16`: fresh ciphertexts that can be added before decryption (`⌊ν_max / (ν_fresh + 1)⌋`):
-
-| `dmax` | `κ` | `n = 4` | `n = 7` | `n = 10` | `n = 13` |
-|---|---|---|---|---|---|
-| 16 | 44 | 3,715,746 | 176,950 | 3,870 | 162 |
-| 64 | 46 | 928,936 | 44,237 | 967 | 40 |
-| 256 | 48 | 232,234 | 11,059 | 241 | 10 |
-| 1,024 | 50 | 58,058 | 2,764 | 60 | 2 |
-| 4,096 | 52 | 14,514 | 691 | 15 | – |
-
-`ν_fresh` is 295,905 / 1,553,412 / 8,876,541 / 52,889,286 for `n` = 4 / 7 / 10 / 13. Plaintext multiplications spend the same budget by their rule. Long before that, the message bound of §8.4 ends most sums.
-
-**B13**: two fresh ciphertexts multiplied, the products summed, then two primes dropped, decryption at three primes (about 2^90). Products that can be summed:
-
-| `κ` | `n = 4` | `n = 7` | `n = 10` |
-|---|---|---|---|
-| 44 | 429,153 | 3,879 | 27 |
-| 48 | 26,752 | 229 | – |
-| 50 | 6,632 | 46 | – |
-
-A second multiplication does not fit at these security levels with `t = 2^16`. Depth 2 would need a smaller `t` or weaker smudging; neither is offered.
-
-### 8.8 Sizes
-
-| | L10 | B12 | B13 (level 5) |
-|---|---|---|---|
-| public key | 3,328 B | 53,248 B | 153,600 B |
-| ciphertext | 4,160 B (KEM) | 106,496 B | 307,200 B (184,320 at level 3) |
-| share, per coefficient and subset | – | 13 B | 12 B at level 3 |
-
-### 8.9 A person's own key
-
-For scoring and search under one person's key (§13.6) there is no committee: `S = 1`, nobody smudges, and `ν_max = ⌊(Q − t)/(2t)⌋` (2^86.9 for `t = 2^16`, 2^70.9 for `t = 2^32`; `ν_fresh = 73,992`). Everything follows from a 32-byte seed and from what the key is:
-
-```text
-σ    = PRF(seed, "own", set[3] ‖ u64le(t))              set: its name, "B12" or "B13"
-kid  = PRF(σ, "kid", ε),    s, e by §5.6 from σ,    σ in place of seed_{A,kid} in §8.1 and §8.5
-```
-
-`set` and `t` are in `σ` because one seed may be used for two of them. With the same `a`, `s` and `e`, two public keys would differ by `(t − t')·e`, and that says `e`, and with it `s`, to anybody who has both.
+### 10.3 What a made-up answer can do
 
 The person decrypts and also computes the actual noise, which shows an answer whose noise has grown beyond what the stated computation allows: its numbers may be wrong, and it is refused.
 
 **That is no defence against a server that makes answers up.** The pair `(0, 1)` decrypts to `s` itself, with noise 0, and any other function of `s` and the query can be had with as little. The answer alone harms nobody, since only the person sees it. What they *do* with it is what the server learns from. So:
 
-1. **An answer that somebody else can work out again is checked before it is decrypted.** It is a function of the query's ciphertext, the items and the circuit. Where the items are content that the person knows by its hash, the answer is the output of a derivation over them (docs/DERIVATIONS.md) and is taken as any other is: on the word of enough who ran it, or with a proof. A made-up one is then never opened.
+1. **An answer that somebody else can work out again is checked before it is decrypted.** It is a function of the query's ciphertext, the items and the circuit. Where the items are content that the person knows by its hash, the answer is the output of a derivation over them (docs/DERIVATIONS.md) and is taken as any other is: on the word of enough who ran it. A made-up one is then never opened.
 2. **Else the next step is the leak, and has to be the same whatever came.** If a server can tell `r` reactions apart, it learns up to `log2 r` bits for each answer, of any function of `s` and the query that it chose. So the device takes one answer for each query, never says whether one was good, sends nothing back that was computed from a decrypted one, and fetches what it shows in a way that the same server does not see, or fetches the same amount always.
 3. **One key for one session.** What leaks is then about that session's queries alone, and does not add up. These queries are only as secret as rules 1 and 2 keep them.
-
----
-
-## 9. Contributions and their proofs
-
-### 9.1 `he-seal`
-
-A WASI program, built from `chronolog-he` by `rust/he/seal`, pinned by the hash of its module in Chronolog like the proof checker.
-
-- **stdin** (hidden in the proof): `SealInput` (§11.1): the public key, the plaintext, the 32-byte seed, the predicate, a 32-byte context.
-- It decodes strictly, runs `encrypt` of §8.2, checks the predicate, and writes to **stdout** exactly 128 bytes: `pkid ‖ ctid ‖ predid ‖ ctx`, where `predid = H("pred", bytes(predicate))`. It exits 0. If anything fails it writes nothing and exits 1.
-- The contributor's device also keeps the ciphertext, which it puts into content, and checks its own proof before it sends it.
-
-A proof is a `wasm-native` proof of this run, with stdout opened and everything else hidden. Keyholders check it in `he-eval` (§10.2). A program can (`zk_verify(proof, place, heSealModule, 0)`), at 64 instructions for each of up to 2 MiB on every replica, and need not. What it says: whoever holds this proof had a plaintext satisfying `predid` and coins that give exactly `ctid` under `pkid`. `ν = ν_fresh` follows.
-
-### 9.2 The context
-
-`ctx = H("ctx", scope account or topic[32] ‖ jobRound[32] ‖ contributorId[32])`. The scoped program works it out itself and writes it into the contribution's row. It stops anybody from copying somebody else's ciphertext and proof into their own contribution, which would let them vote as somebody else voted, or count one ballot twice: the copy has another `ctx` than its proof.
-
-### 9.3 Predicates
-
-A predicate belongs to a contribution and not to a job: voters have different weights, and bidders different budgets. The scoped program decides which one it demands of whom. All coefficients that one does not name are zero, and every named one is bounded, so no plaintext is out of range.
-
-| Kind | Fields | Holds when | `μ`, signed, `len` |
-|---|---|---|---|
-| `range` | `lo, hi, count` | coefficients `0..count−1` lie in `[lo, hi]` | `max(\|lo\|, \|hi\|)`; if `lo < 0`; `count` |
-| `choose` | `k, w, least, most` | coefficients `0..k−1` are 0 or `w`, and from `least` to `most` of them are `w` | `w`; no; `k` |
-| `monotone` | `levels, limbs, bits, most, first, step, scale, budget` | `most ≥ d_0 ≥ d_1 ≥ … ≥ d_{levels−1} ≥ 0`; coefficient `p·limbs + r` holds limb `r` (bits `r·bits … (r+1)·bits − 1`) of `d_p`; and `d_p·(first + p·step) ≤ budget·scale` for each `p` | `2^bits − 1`; no; `levels·limbs` |
-| `square` | `bits, limbs` | with limbs of `g = ⌈bits/limbs⌉` bits, coefficients `0..limbs−1` are the limbs of `x < 2^bits`, and the next `2·limbs` those of `x²` | `2^g − 1`; no; `3·limbs` |
-
-- One vote of one option is `choose` with `least = most = 1`; with `least = 0` it may be empty. `1 ≤ w ≤ 32,767`, the largest coefficient of a plaintext, and `least ≤ most ≤ k`, `most ≥ 1`.
-- The last condition of `monotone` says that a stated budget covers the demand at whatever price it is filled: price `first + p·step` in units of `1/scale`. Products are exact: with the ranges below they fit in 128 bits. Without a budget `first = step = budget = 0`. `1 ≤ bits ≤ 15`, `limbs·bits ≤ 32`, `most < 2^32`, `scale ≥ 1`; the other three are below 2^64.
-- `square`: `1 ≤ limbs ≤ bits ≤ 31`, `g ≤ 15`.
-- Each names at least one coefficient and at most `N`. Limbs come lowest first.
-
-### 9.4 What it costs
-
-Encryption in the proof: sampling (about 50 KB of stream), the NTT of `u` for each prime, pointwise products, and hashing the public key and the ciphertext (about 160 KB for B12). Storing ciphertexts in the NTT domain saves the two inverse transforms. **[est.]** 4 to 7 million instructions for B12, 15 to 20 million for B13. For scale: `private-notes` (591,000 fuel) proves in 1.8 s on a laptop and 47 to 61 s with 2.9 GB in a browser (docs/WASM_NATIVE_PROOFS.md). So a B12 contribution is likely seconds to tens of seconds natively, and too slow for phones in a page. A proof is at most 2 MiB folded, so 1,000 contributions are 0.1 GB of ciphertexts and up to 2 GB of proofs, which whoever orders the entries has to hold and every keyholder checks.
-
-**Gate (phase 3):** measure `he-seal` for B12 natively and in a browser. If a mid laptop takes more than 30 s, or phones cannot make one at all, or the proofs of a ballot are too much to hold, take one of: a chip for NTT rows in `wasm-native` (§14.4), proofs folded in groups before the close, or a dedicated lattice proof (LNP22-type or Ligero) built in Chronolog next to `wasm-native`.
-
----
-
-## 10. Jobs: evaluation, shares, results
-
-### 10.1 Contributions and jobs
-
-**A contribution** is a row of the scoped program's state with the record `Contribution` (§11.1): `ctx`, `ctid`, the predicate, and the content names of ciphertext and proof.
-
-**The program writes it only if the entry that brings it declared both as its content.** A batch program asks with the word `declared(hash)` (§14.1), a reducer with `tx.declared(hash)`. A log orders an entry only once its declared content is there, so then the ciphertext can be had. Without that one contributor who names a ciphertext and keeps it back would stop the whole job: no keyholder could say that it is invalid, only that they lack it. A seat that lacks content waits and never leaves the input out.
-
-**A job** is a row with the record `Job`: the key, the inputs (a prefix or a list of paths), a circuit, and the outputs with their coefficients `J`. At least one input and at most 16,384, and at most 16,384 output coefficients; otherwise the run refuses. Inputs are read from the final state that has the job's row, in the same topic, so a row that is not there is missing and not late. A program leaves the rows that a job names as they are until its result or refusal is there, and lets nobody add one that its prefix takes. **It writes a job whose circuit names a plaintext as content only if that was declared,** by this entry or one before, as with contributions. Otherwise everybody would wait for it for ever.
-
-**What a prefix takes:** every row whose path begins with the steps of `prefix` and has more, in ascending order of the bytes of the paths' canonical CBOR (so of two keys the shorter comes first). These steps are compared whole, since a path's CBOR begins with its length and none begins with the bytes of a shorter one. With `begins`, the step after them also has to be of the same kind, text or bytes, and its bytes have to begin with those of `begins`. That is for programs whose rows have one step, a key such as `cast/<round>/<person>`, as the contracts of the ledger do: `prefix` is then the empty list and `begins` the bytes `cast/<round>/`. A program ends `begins` with a separator or after parts of fixed length, so that `cast/1` does not take the rows of `cast/10`, and puts what people choose only behind it. Then nobody gets a row under the prefix of another job.
-
-```text
-jobRef = H("job", u32le(len topic) ‖ topic ‖ u32le(len path) ‖ path ‖ H("row", bytes of the row's value))
-```
-
-`topic` is the topic's whole name, and `path` canonical CBOR of the list of the row's steps below it.
-
-A **circuit** is a list of operations over numbered registers. Writing to one in use replaces what it held.
-
-| Op | Arguments | Meaning |
-|---|---|---|
-| `sum` | `dst` | the sum of all inputs that were not left out, in input order; refused if there is none |
-| `input` | `dst, index` | one input. `index` counts **all** of the job's inputs from 0 |
-| `add`, `sub` | `dst, a, b` | |
-| `scale` | `dst, a, k` | `k` an integer, `\|k\| ≤ 2^15` |
-| `pmul` | `dst, a, plaintext` | the plaintext: the bytes of a `Plaintext` record as a byte string, or the name of content that has them, as a text |
-| `mul` | `dst, a, b` | B13 only, relinearised |
-| `drop` | `dst, a, count` | modulus switching, `count` primes |
-
-An **output** is `[register, J]`, or `["each", J]`: these coefficients of every input in turn, each taken down to the decryption level first. So a job that asks something of each of 250 bids is still a small row.
-
-### 10.2 `he-eval`
-
-A WASI derivation, `rust/he/eval`. It reads the job, the `KeyRequest` and the epoch's `n` (which together give `t`, `S` and `κ`, and so `ν_max`), the key's public key and relinearisation key, and the contributions with their content.
-
-For each input it checks the proof (§9.1) against the key's `pkid`, the row's `ctid`, `ctx` and the predicate that the row has, and the content against `ctid`. **An input that fails is left out: it is the ciphertext of zero at the top level, as every input is,** `(0, 0)` with `ν = 0`, wherever the circuit or an output names it. **The same goes for a listed path without a row, and for a row that is no canonical `Contribution`:** its `ctid` in `inputsDigest` is 32 zero bytes. A row whose `pred` is no canonical `Predicate`, or has a field outside its range (§9.3), is no `Contribution` either; one whose predicate names more than `N` coefficients is, and keeps its `ctid` though it is left out, since the record does not know the set. To refuse the job instead would let one person stop it for all, wherever a program writes down bytes that it did not look at, such as a predicate. Which inputs counted, the bits say. So one bad contribution does not stop a job that names each, and no index shifts.
-
-Then it runs the circuit with the bounds of §8.4. It refuses the whole job if any step breaks its bound, or an output has `ν > ν_max`, is not at the decryption level, or has a message bound that does not fit. Otherwise it gives the content of every output ciphertext and a `JobHeader`: how many inputs there were and how many counted, a digest of all their `ctid`s in input order, **a bit for each that says whether it counted**, and for each output `ctid`, `ν`, level, whether it is signed, `J` and the residues of `INTT(ĉ0)` at `J`. With `each`, outputs stand in input order.
-
-Keyholders run it themselves. Anybody else can, and it can be proved for outsiders by the native prover.
-
-### 10.3 From a job to its result
-
-Each step waits until the one before it is settled and closed in the `he` domain.
-
-1. **Seen.** When the job's row is final, the seats say so (`HeSeen`, §12.2). The program takes the job if it stands in the key's scope and the key has not ended.
-2. **Header.** A seat runs `he-eval` and posts `HeHeader`: the header's digest, its content, the counts and bits, and how many coefficients it decrypts. If its run refuses, it posts `HeRefuse` instead, **without a reason**: a job can have several faults, and seats that find another one first would never settle on one. The row says `job`, and whoever runs `he-eval` sees why. Content that a seat lacks is no fault of the job: it waits for it.
-3. **Taken.** When `f + 1` seats posted the same header, the program takes one off `jobs` and the coefficients off `dmax`. It refuses the job if that does not fit (`budget`), if the key has ended (`ended`), or if fewer than `minContributions` counted (`few`).
-4. **Shares.** Only for a job that is taken, and only if its own run gave that header, a seat posts `HeShare`: for each of its subsets the digest of `share_A` at every output coefficient, and all of them in one content. A job that is taken is finished, also when its key ends meanwhile.
-5. **Result.** When every subset's shares are settled, each seat combines them (§8.3) and posts `HeResult` with the values, read as the header's `signed` says. **The result counts when `f + 1` seats posted the same one,** and the program writes its rows (§12.3).
-
-A refusal is settled like everything else, and is a row too: a program that waits learns that nothing will come.
 
 ---
 
@@ -710,13 +701,13 @@ A refusal is settled like everything else, and is a row too: a program that wait
 
 ### 11.1 Records
 
-All records are Chronolog canonical CBOR maps with these text keys; `v` is 1. `bstrN` is a byte string of exactly `N` bytes. Polynomial fields are `pack_w` of their values, prime-major. Every reader refuses a record that is not canonical, has an unknown key, or holds a value out of range.
+All records are Chronolog canonical CBOR maps with these text keys; `v` is 1. `bstrN` is a byte string of exactly `N` bytes. Polynomial fields are `pack_w` of their values, prime-major. Field elements of `Field128` are 16 bytes, as the draft encodes them. Every reader refuses a record that is not canonical, has an unknown key, or holds a value out of range.
 
 **An entry's payload is the canonical CBOR of `[name, record]`:** the record's name as it stands in the tables below, such as `"HeDeal"`, and the record itself as a map. The name is part of the payload alone: a record's own bytes, and every digest and id over them, have none.
 
-**Ranges that hold everywhere.** `seat`, `dealer`, `to` are below 13 and below the epoch's `n`. `rank` is below `S`. A list of `[rank, …]`, `[to, …]` or plain ranks is not empty and strictly ascending, and its ranks are subsets that the posting seat is in (for `HeDeal`, that it may deal now; for `HePass`, any of the epoch's). `J` is not empty, strictly ascending and below `N`. `window` is below `W`. `content` names content that the entry declares.
+**Ranges that hold everywhere.** `seat`, `dealer`, `to` are below 13 and below the epoch's `n`. `rank` is below `S`. A list of `[rank, …]`, `[to, …]` or plain ranks is not empty and strictly ascending, and its ranks are subsets that the posting seat is in (for `HeDeal`, that it may deal now; for `HePass`, any of the epoch's). `window` is below `W`. `content` names content that the entry declares.
 
-**Content is named as Chronolog's store names it,** everywhere here (`content`, `cas`, `proof`, a `pmul`'s plaintext): the text `cas:sha256-` and the hex of the root that `computeBlobDagHash` of `packages/records` gives. That is no SHA-256 of the bytes alone. A node's hash is `SHA-256(u32be(16) ‖ "chronolog/cas/v1" ‖ 0x00 ‖ CBOR([bytes, links]))`, `links` being the 32-byte hashes of its children, ascending and each once. Up to 65,536 bytes are one node without links. More are cut into such pieces, and each 64 nodes get one above them, level by level until one is left; its bytes are the canonical CBOR of `{format: "chronolog-blob/v1", bytes: <all below it>, children: [[<hex>, <bytes>], …]}`. `declared(hash)` takes the 32 bytes of this root, as `BatchFact.content` has them. In a private domain the entry declares sealed copies, and the program is still told the content's own root, so the name is the same there. Whoever fetches content checks it against its name.
+**Content is named as Chronolog's store names it,** everywhere here (`content`, `cas`, `keys`, `share`): the text `cas:sha256-` and the hex of the root that `computeBlobDagHash` of `packages/records` gives. That is no SHA-256 of the bytes alone. A node's hash is `SHA-256(u32be(16) ‖ "chronolog/cas/v1" ‖ 0x00 ‖ CBOR([bytes, links]))`, `links` being the 32-byte hashes of its children, ascending and each once. Up to 65,536 bytes are one node without links. More are cut into such pieces, and each 64 nodes get one above them, level by level until one is left; its bytes are the canonical CBOR of `{format: "chronolog-blob/v1", bytes: <all below it>, children: [[<hex>, <bytes>], …]}`. `declared(hash)` takes the 32 bytes of this root, as `BatchFact.content` has them. In a private domain the entry declares sealed copies, and the program is still told the content's own root, so the name is the same there. Whoever fetches content checks it against its name.
 
 Of an epoch:
 
@@ -736,82 +727,69 @@ What programs ask, as rows of their own state:
 
 | Record | Fields |
 |---|---|
-| `KeyRequest` | `v, eid: bstr32, set: "B12" \| "B13", scope: {domain: bstr32, topic: text, program: bstr32}, nonce: bstr32, dmax: uint (1 to 2^24), jobs: uint (≥ 1), life: u64 (1 to 30 days), minContributions: uint (≥ 1)` |
+| `Round` | `v, eid: bstr32, scope: {domain: bstr32, topic: text, program: bstr32}, nonce: bstr32, kind: Kind, each: 0 \| 1, numbers: uint (1 to 2^24), life: u64 (ms, 1 to 30 days), minContributions: uint (≥ 1)` |
+| `Kind` | `{kind: "choose", k, most}`, `{kind: "numbers", len, most}`, `{kind: "spread", bits}` or `{kind: "order", levels, first, step, scale, most}`, all `uint`, in the ranges of §8.2 |
 | `LabelRequest` | `v, eid: bstr32, scope, label: bstr(1..64), cond: {kind: "row", topic: text, path: bstr, digest: bstr32} \| {kind: "final", domain: bstr32, at: u64}` |
-| `Contribution` | `v, ctx: bstr32, ctid: bstr32, pred: bstr` (the canonical bytes of the `Predicate`), `cas: text, proof: text` |
-| `Job` | `v, kid: bstr32, inputs: {prefix: bstr, begins?: bstr \| text} \| {list: [bstr]}` (paths as in `jobRef`; `begins` is not empty), `circuit: [[op: text, …args]], outputs: [[register: uint \| "each", J: [uint]]]` (at least one output) |
+| `Contribution` | `v, round: bstr32, nonce: bstr16, weight: uint (1 to 2^32 − 1), budget?: u64` (with `order` and no other kind)`, keys: text, share: text` |
+| `Opening` | `v, round: bstr32, inputs: {prefix: bstr, begins?: bstr \| text} \| {list: [bstr]}` (paths as in `openRef`; `begins` is not empty), `each: 0 \| 1, ranges: [[lo: uint, hi: uint]]` (at least one; `lo ≤ hi`, below the length of the kind's output) |
 
 What seats and members post in the `he` domain:
 
 | Record | Fields |
 |---|---|
-| `HeSeen` | `v, seat, kind: "key" \| "label" \| "job", domain: text, topic: text, path: bstr, row: bstr` (the row's bytes) |
-| `HeSubsetMsg` | `v, kind: "lk-part" \| "bgv-part" \| "rkg1" \| "rkg2" \| "reseal", ref: bstr32, seat, items: [[rank: uint, digest: bstr32]], content: text` |
-| `HeConfirm` | `v, kind: "lk" \| "bgv" \| "rkg1" \| "rlk", ref: bstr32, seat, digest: bstr32, content: text` |
+| `HeSeen` | `v, seat, kind: "label" \| "round" \| "opening", domain: text, topic: text, path: bstr, row: bstr` (the row's bytes) |
+| `HeSubsetMsg` | `v, kind: "lk-part" \| "reseal" \| "intake" \| "verify" \| "share", ref: bstr32, seat, items: [[rank: uint, content: text]]` |
+| `HeConfirm` | `v, kind: "lk" \| "intake", ref: bstr32, seat, digest: bstr32, content: text` |
 | `HeDayRoot` | `v, epoch: u64, seat, domain: bstr32, windowMs: uint, day: u64, root: bstr32` |
 | `HeWant` | `v, domain: bstr32, windowMs: uint, day: u64, window: uint` |
-| `HeReveal` | `v, seat, labels: [[lid: bstr32, [[rank: uint, seed: bstr32]]]]` (ascending `lid`, at least one, all of one epoch) |
+| `HeReveal` | `v, seat, of: [[name: bstr32, [[rank: uint, secret: bstr32]]]]` (ascending `name`, at least one, all of one epoch): `seed_{A,lid}` for a label, `coin_{A,rid}` for a round |
 | `HeUnseal` | `v, kems: [LkemCt]` (1 to 8) |
-| `HeHeader` | `v, job: bstr32, seat, header: bstr32, content: text, inputs: uint, included: uint, bits: bstr, coefficients: uint` |
-| `HeRefuse` | `v, job: bstr32, seat` |
-| `HeShare` | `v, job: bstr32, seat, header: bstr32, items: [[rank: uint, digest: bstr32]], content: text` |
-| `HeResult` | `v, job: bstr32, seat, header: bstr32, values: [[int]]` (one list per output; each value in `[−2^15, 2^16)`) |
+| `HeHeader` | `v, round: bstr32, seat, inputs: uint, included: uint, weight: uint, bits: bstr, digest: bstr32`: how many inputs, how many counted, the sum of their weights |
+| `HeResult` | `v, opening: bstr32, seat, values: [u64]` (1 to 4,096, in the order of §9.3) |
 
 Cryptographic objects:
 
 | Record | Fields |
 |---|---|
-| `PublicKey` | `v, set: text, kid: bstr32, t: uint, s: uint, b: bstr` (`s`: the number of subsets, 1 for a person's key) |
-| `Ciphertext` | `v, set: text, kid: bstr32, t: uint, s: uint, level: uint, nu: bstr16` (big-endian), `c: bstr` (`ĉ0` then `ĉ1`, each prime-major) |
-| `SecretKey` | `v, set: text, t: uint, seed: bstr32` (a person's own key) |
-| `Plaintext` | `v, set: text, t: uint, coeffs: bstr` (`N` values, `i32` little-endian, centered) |
-| `RelinKey` | `v, kid: bstr32, r: bstr` (`rlk_j0, rlk_j1` for `j = 0..4`, over `QP`) |
+| `PublicKey` | `v, kid: bstr32, t: uint, b: bstr` (a person's own key, as all up to `Plaintext`) |
+| `Ciphertext` | `v, kid: bstr32, t: uint, nu: bstr16` (big-endian), `c: bstr` (`ĉ0` then `ĉ1`, each prime-major) |
+| `SecretKey` | `v, t: uint, seed: bstr32` |
+| `Plaintext` | `v, t: uint, coeffs: bstr` (`N` values, `i32` little-endian, centered) |
 | `LkemCt` | `v, lid: bstr32, c1: bstr3328, c0: bstr832` |
 | `SealedPayload` | `v, day: u64, window: uint, kem: LkemCt, body: bstr` |
 | `SealedContent` | `v, kem: LkemCt, body: bstr` (§7.2) |
 | `WindowOpen` | `v, day: u64, window: uint, seeds: [bstr32]` (`S` of them, by rank; §7.3) |
-| `Predicate` | `v, kind: text`, and the fields of §9.3 as `uint` or `int` |
-| `SealInput` | `v, pk: bstr, m: bstr, seed: bstr32, pred: bstr, ctx: bstr32` (`pk`, `m`, `pred` are the canonical bytes of those records) |
-| `JobHeader` | `v, job: bstr32, kid: bstr32, inputs: uint, included: uint, inputsDigest: bstr32, bits: bstr, outputs: [{ctid: bstr32, nu: bstr16, level: uint, signed: 0 \| 1, J: [uint], c0: bstr}]` |
 
-`bits` has `⌈inputs/8⌉` bytes; bit `i mod 8` of byte `⌊i/8⌋` says that input `i` counted, and the bits beyond the last input are 0.
+`bits` has `⌈inputs/8⌉` bytes; bit `i mod 8` of byte `⌊i/8⌋` says that input `i` counted, and the bits beyond the last input are 0. Where a round has no inputs or too many, `included` and `weight` are 0, `bits` is empty and `digest` is 32 zero bytes.
 
 ### 11.2 Digests and contents
 
 ```text
-pkid, ctid, predid = H("pk", bytes(PublicKey)), H("ct", bytes(Ciphertext)), H("pred", bytes(Predicate))
-
-subset message, for the payload x of subset A_r:
-      lk-part   H("lk-part",    u16le(r) ‖ x)     x = pack_26(b̂_A)
-      bgv-part  H("bgv-part",   u16le(r) ‖ x)     x = pack of b̂_A
-      rkg1      H("rkg1",       u16le(r) ‖ x)     x = the five pairs of round 1
-      rkg2      H("rkg2",       u16le(r) ‖ x)     x = the five pairs of round 2
-      reseal    H("reseal-msg", u16le(r) ‖ x)     x = bytes(LkemCt) ‖ (seed_{A,lid} ⊕ first 32 bytes of XOF("reseal-stream", K))
-      share     H("share",      u16le(r) ‖ x)     x = the subset's residues of every output, output after output
+content of a subset message, for subset A_r:
+      lk-part   pack_26(b̂_A)
+      reseal    bytes(LkemCt) ‖ (seed_{A,lid} ⊕ first 32 bytes of XOF("reseal-stream", K))
+      intake    ek_A
+      verify    the verifier shares of aggregator r + 1 for every whole input, in input order, as the draft encodes them
+      share     the numbers of §9.3 over the output shares of aggregator r + 1, in their order, as field elements
 confirmation:
-      lk        pkid of §6.1                      content = pack_26(b̂)
-      bgv       pkid of §8.1                      content = bytes(PublicKey)
-      rkg1      H("rkg-sum", content)             content = the five pairs of the sum
-      rlk       H("rlk", content)                 content = bytes(RelinKey)
-header digest = H("header", bytes(JobHeader))     content = bytes(JobHeader)
-inputsDigest  = H("inputs", ctid_0 ‖ ctid_1 ‖ …)          32 zero bytes where there is no Contribution
+      lk        digest = pkid of §6.1             content = pack_26(b̂)
+      intake    digest = H("intake-list", content)     content = ek_{A_0} ‖ … ‖ ek_{A_{S−1}}
+digest of a header = H("inputs", h_0 ‖ h_1 ‖ …)   h_i = H("row", bytes of row i), 32 zero bytes where there is no row
 post digest   = H("post", name ‖ 0x00 ‖ bytes(record with seat 0))    for what is settled as a whole
 opened label  = H("seeds", seed_{A_0,lid} ‖ … ‖ seed_{A_{S−1},lid})
 boxId         = H("lk-ct", bytes(LkemCt))
 ```
 
-- `ref` is the `kid` or `lid` that the message belongs to; for `reseal` the old `lid`.
-- The content of a subset message or of `HeShare` is the payloads of its items, in their order, one after the other. All payloads of one kind and one `ref` have the same length, so they can be cut apart. A seat may spread its subsets over several posts.
-- Residues of a share and of `c0` in a header are `pack_w` values, prime after prime, in each the coefficients of `J` in order. **The residues of one output are one run of bits, filled up with zero bits to whole bytes;** the next output begins at a byte.
-- In a `circuit` an operation is the array of its name and its arguments in the order of §10.1, registers as integers below 2^16; what is decrypted stands in `outputs` alone.
+- `ref` is the `lid`, `rid` or `openRef` that the message belongs to; for `reseal` the old `lid`; for `intake` the `eid`.
+- **The value of a subset is its content's name.** Each subset's value is a content of its own, so seats that agree name the same one and it is stored once. A seat may spread its subsets over several posts.
 
 ### 11.3 Tags
 
 Every `T(tag)` of this document, all under `chronolog/he/v1/`:
 
-`domain`, `roster`, `eid`, `kid`, `lid`, `lid-win`, `key`, `label`, `own`, `win-leaf`, `win-part`, `merkle`, `sk-s`, `sk-e`, `smudge`, `seed-commit`, `seen`, `seeds`, `box`, `box-stream`, `box-mac`, `lk-crs`, `lk-pk`, `lk-part`, `lk-coins`, `lk-ct`, `lk-key`, `reseal`, `reseal-msg`, `reseal-stream`, `bgv-crs`, `bgv-part`, `pk`, `ct`, `enc-u`, `enc-e0`, `enc-e1`, `rkg-crs`, `rkg-u`, `rkg-e0`, `rkg-e1`, `rkg-e2`, `rkg-e3`, `rkg1`, `rkg2`, `rkg-sum`, `rlk`, `pred`, `ctx`, `job`, `row`, `inputs`, `header`, `share`, `post`.
+`domain`, `roster`, `eid`, `rid`, `lid`, `lid-win`, `label`, `check`, `check-key`, `intake`, `intake-list`, `give`, `give-seed`, `opening`, `row`, `inputs`, `win-leaf`, `win-part`, `merkle`, `sk-s`, `sk-e`, `seed-commit`, `seen`, `seeds`, `box`, `box-stream`, `box-mac`, `lk-crs`, `lk-pk`, `lk-coins`, `lk-ct`, `lk-key`, `reseal`, `reseal-stream`, `post`, `own`, `kid`, `bgv-crs`, `enc-u`, `enc-e0`, `enc-e1`.
 
-A tag has one meaning under `H` and `XOF`, and may have another under `PRF` with a secret key (`kid`). A new use takes a new tag. A change of any rule after the first release takes `v2`.
+A tag has one meaning under `H` and `XOF`, and may have another under `PRF` with a secret key. A new use takes a new tag. A change of any rule after the first release takes `v2`.
 
 ---
 
@@ -823,7 +801,7 @@ A batch program of Chronolog's, `rust/he/program`, bound to a topic `he` that **
 
 **One for each circle of readers.** Results, tallies and opened fields stand there in clear. With one public `he` the tally of a private domain's ballot would be public. So what a log has for its public domains is `he`, and a private domain `team` gets `team/he`, whose readers are those of `team`. The domains that an `he` domain serves, by scopes, conditions and windows, have the same readers as it has. The program cannot see that, and the seats see to it: they post no `HeSeen` and no `HeDayRoot` for another one. All seats of its roster are among these readers.
 
-Each such domain has its roster, its ceremony and its keys; the same seats may serve several.
+Each such domain has its roster, its ceremony and its rounds; the same seats may serve several.
 
 - **The config** (`HeConfig`, §11.1) names the epochs (§5.1) and the domains with windows (§6.3). Having windows is apart from being `sealable` (§7.1): a domain that seals only fields has the first alone. The program knows its log and its domain from its runner (`BatchPlace`).
 - **Who may write:** every reader, for `HeWant` and `HeUnseal`. All else counts only from the seat that it names.
@@ -832,11 +810,11 @@ Each such domain has its roster, its ceremony and its keys; the same seats may s
 
 No fold of one domain reads the state of another (docs/CROSS_DOMAIN.md §2). Both ways across go by `f + 1` keyholders, so nobody is trusted beyond §2.1.
 
-**In.** A program asks for a key, a label or a job by writing a row of its own state, and sends nothing. Each keyholder folds that domain as any member does. Once the row is final there, it posts `HeSeen` with the row's place and bytes, if the program that stands at that topic is the one that the request's scope names. The program of `he` takes it in when `f + 1` seats of the epoch posted the same. Which epoch that is, the row says itself: `eid` of a request, and the key's epoch for a job. If the key's row is not there, nothing names an epoch, and the seats of the epoch in force answer, so that the job gets its refusal. Only a label that is handed over (§6.7) is seen by the seats of the epoch in force.
+**In.** A program asks for a label, a round or an opening by writing a row of its own state, and sends nothing. Each keyholder folds that domain as any member does. Once the row is final there, it posts `HeSeen` with the row's place and bytes, if the program that stands at that topic is the one that the request's scope names. The program of `he` takes it in when `f + 1` seats of the epoch posted the same. Which epoch that is, the row says itself: `eid` of a request, and the round's epoch for an opening. If the round's row is not there, nothing names an epoch, and the seats of the epoch in force answer, so that the opening gets its refusal. Only a label that is handed over (§6.7) is seen by the seats of the epoch in force.
 
 **Out.** The log has a list of signers `roots:<he domain>`: the seats of the epoch in force, a weight of 1 each, `quorum: f + 1`, `liars: f`. An honest seat signs a root only once it has folded the domain itself. So a root with `f + 1` votes is what the program gives, and whoever could forge one could have posted the false result as well. An entry elsewhere shows rows under that root (`of: ['self', <he domain>]`, docs/SHOWN.md), and a program reads them there. This is the only way out, for results, for opened fields and for `WindowOpen`.
 
-- A program that goes by a result writes down the `eid` at its beginning and holds `kid`, which has it, against the rows. So whoever is appointed later cannot pass for those to whom people sealed something.
+- A program that goes by a result writes down the `eid` at its beginning and holds `rid` or `lid`, which have it, against the rows. So whoever is appointed later cannot pass for those to whom people gave something.
 - **The roster and that list change together.** Where the log cannot carry both out in one act, the list goes first, and the epoch begins after it. After any step of the signers the seats sign the root that they have once more, so older results stay showable.
 - **A row that is missing says nothing.** It is no zero, no refusal and no box that did not open. Whoever waits has a time of their own after which everybody is where they were.
 
@@ -850,13 +828,14 @@ Each is under a table and a key, as in docs/STATE_TREE.md. The program writes a 
 | `failed`, `u64be number` | `{why}`: `convicted` or `dealers` | the ceremony has failed |
 | `convicted`, `u64be number ‖ u8 seat` | `{dealer, deal, to}` | §5.4 |
 | `root`, `domainId ‖ u64be day ‖ u32be windowMs ‖ u8 seat` | `{root}` | the seat's first `HeDayRoot` |
-| `key`, `kid` | `{pkid, cas, endsMs}`, and `rlk` (a content name) for B13 | the public key counts |
+| `intake`, `u64be number` | `{eid, digest, cas}`: the list of §5.7 | confirmed; only with `n ≤ 10` |
+| `round`, `rid` | `{eid, endsMs}`; then, once, `check`: the check key; then, once, `header: {inputs, included, weight, bits}` | the round is taken in; all coins are settled; `f + 1` equal `HeHeader` |
 | `label`, `lid` | `{kind: "named", eid, pkid, cas}` or `{kind: "window", eid, domain, day, window, windowMs, endsMs}`; then, once, `open`: the digest of §11.2 | the key counts, or the window is wanted; open |
 | `open`, `boxId` | `{lid, key: bstr32 \| null}`. Null: it opens to nothing, for everybody alike | `HeUnseal` |
-| `result`, `jobRef` | `{kid, header, inputs, included, bits, count}` | `f + 1` equal `HeResult` |
-| `values`, `jobRef ‖ u16be c` | `[int]`, values `1,024·c …` of `count`, all outputs one after the other | with it |
-| `refused`, `kid`, `lid` or `jobRef` | `{why}`: `scope`, `ended`, `bound`, `job`, `few` or `budget` | §8.1, §10.3 |
-| `dissent`, `ref ‖ u8 seat` | 32 bytes: what the seat said first that differs from what settled. For what counts by subset, the digest or seed of that item; else the post digest (§11.2) | §5.5 |
+| `result`, `openRef` | `{round, count}` | `f + 1` equal `HeResult` |
+| `values`, `openRef ‖ u16be c` | `[u64]`, values `400·c …` of `count` | with it |
+| `refused`, `lid`, `rid` or `openRef` | `{why}`: `scope`, `ended`, `bound`, `inputs`, `few` or `budget` | §8.1, §9.4 |
+| `dissent`, `ref ‖ u8 seat` | 32 bytes: what the seat said first that differs from what settled. For what counts by subset, the root of that item's content or the secret; else the post digest (§11.2) | §5.5 |
 
 An epoch's rows but for `convicted` and `dissent` go from a day after its tail on, when its seeds are erased (§5.8). Each later entry takes away some of them, since all would be too much for one; until its turn comes a row may still stand, and it is as true as before. At most 16 epochs are in the state at once, with those that are being taken away; another begins only when one is gone. A number never begins twice. What the program keeps besides (counts, commitments, boxes' hashes, seeds by rank) is its own matter.
 
@@ -866,7 +845,7 @@ An epoch's rows but for `convicted` and `dissent` go from a day after its tail o
 |---|---|---|
 | `he/read/1` | `[table: text, key: bstr]` of the table above | the row's bytes; empty if there is none |
 | `he/ceremony/1` | the epoch's number | null if nobody posted anything of it; else `{phase: "dealing" \| "ready" \| "failed", convicted: [seat], checked: [seat], next: [uint], slots, complaints, lacks}` |
-| `he/settled/1` | `[name: bstr32, kind: text]`: a `kid`, `lid` or `jobRef`, and `part`, `rkg1`, `rkg2`, `reseal`, `reveal`, `share`, `confirm`, `header` or `result` | null if it was not taken in; else a list with what settled, null where nothing did: by rank, for `confirm` of the public key, the sum of round 1 and the relinearisation key, for `header` and `result` one |
+| `he/settled/1` | `[name: bstr32, kind: text]`: a `lid`, `rid`, `openRef` or `eid`, and `part`, `reseal`, `intake`, `verify`, `share`, `reveal`, `confirm`, `header` or `result` | null if it was not taken in; else a list with what settled, null where nothing did: by rank, for `confirm`, `header` and `result` one |
 
 `next` has the number of each seat's next deal. `slots` has for each rank `[dealer, deal, C_A]`, or `[dealer]` whose turn it is, or `[]` if nobody is left. `complaints` are the open ones, `[dealer, deal, to, [seats that passed]]`, and `lacks` are `[seat, [rank]]`. So a seat keeps nothing but its seeds, and works out nothing again that the program has decided.
 
@@ -880,16 +859,15 @@ An epoch's rows but for `convicted` and `dissent` go from a day after its tail o
 | `HeOpen` | a complaint of that box is open and the box has the hash | opens the box, judges all of it by that deal's commitments, convicts one of the two, voids what still stands of it. That runs ML-KEM-768 encapsulation and BLAKE3, and is rare |
 | `HePass` | the epoch is not ready, and the complaint or the turn of at least one rank is open | at `f + 1`: the next dealer's turn, or the box's subsets are voided |
 | `HeLack`, `HeHand` | the epoch is ready and the seats are in the subsets; for `HeHand`, `to` lacks them | keeps the lack. A hand changes nothing: it is for its receiver |
-| `HeSeen` | the seat is of the epoch that the row names | at `f + 1`: a request's epoch has to be ready with enough time left (`ended`), and the key possible (`bound`); a job has to stand in the domain and topic of its key's scope, and the key's row has to be there (else `scope`), and the key not ended (`ended`). **A request that stood elsewhere than its scope says is refused as an entry and leaves no row:** its `kid` or `lid` is that of the real one, so whoever copied it into a topic of their own could block that |
-| `HeSubsetMsg` | its `ref` was taken in; for `rkg2`, the sum of round 1 is confirmed; for `reseal`, the tail has begun and `lid'` has its key | counts for each `(kind, ref, rank)` |
-| `HeConfirm` | every subset of that kind is settled (`rlk`: `rkg2`) | at `f + 1`: the sum, the label's or the key's row |
+| `HeSeen` | the seat is of the epoch that the row names | at `f + 1`: a request's epoch has to be ready with enough time left (`ended`), and a round possible (`bound`); an opening has to stand in the domain and topic of its round's scope, and the round's row has to be there (else `scope`). A round that has its header judges it at once, another keeps it (§9.4). **A request that stood elsewhere than its scope says is refused as an entry and leaves no row:** its `rid` or `lid` is that of the real one, so whoever copied it into a topic of their own could block that |
+| `HeSubsetMsg` | its `ref` was taken in, or is a ready epoch for `intake`; for `verify`, the round has its check key; for `share`, the opening is taken; for `reseal`, the tail has begun and `lid'` has its key | counts for each `(kind, ref, rank)` |
+| `HeConfirm` | every subset of that kind is settled | at `f + 1`: the label's row, or `intake` |
 | `HeDayRoot` | the config has the domain with this `windowMs`, the epoch is ready, the day is one of its days, and it is the seat's first | the row |
 | `HeWant` | the day is one of a ready epoch whose tail has not ended, and `f + 1` of its seats have a root for the domain, day and `windowMs` | the label's row, if there is none |
-| `HeReveal` | each label has its row | counts for each `(lid, rank)`; when all are settled, `open` in the label's row |
+| `HeReveal` | each name has its row as a label or a round; for a round, its first opening was seen | counts for each `(name, rank)`; when all are settled, `open` in the label's row or `check` in the round's |
 | `HeUnseal` | the label of each `kem` is open | opens each by §6.5 and writes `open/<boxId>`. The one place where the program does ring arithmetic: one key from `S` seeds, and a few NTTs of size 1,024 for each box |
-| `HeHeader`, `HeRefuse` | the job was taken in and neither is settled | §10.3: takes the budget, or refuses |
-| `HeShare` | the job is taken, and `header` is the settled one | counts for each `(job, rank)` |
-| `HeResult` | every subset's shares are settled, and `header` is the settled one | at `f + 1` the rows of the result |
+| `HeHeader` | every subset's `verify` is settled, and the round has no header | at `f + 1` the header; then the openings that were kept are judged |
+| `HeResult` | every subset's `share` is settled, and `values` has as many numbers as the opening asks for | at `f + 1` the rows of the result |
 
 Seats act only on what is closed: in the domain they serve, and in `he` itself. They show what they refuse to do by not doing it, and the program refuses whatever it can see by itself.
 
@@ -900,9 +878,9 @@ It knows the `atMs` of the entry it is called with, and what that is depends on 
 - **ordered by batches:** the time of the batch, which only goes up. A batch can be dated ahead by `maxLeadMs` in a committee, by `maxFutureSkewMs` elsewhere, and back to just after the one before it. So while nobody orders, the time stands still;
 - **authored order:** the date that the author wrote, as far back as the voters have not closed yet, and as far ahead as `maxFutureSkewMs`. While voters are away, back means far back.
 
-So this design works in both, by two rules. **What costs a seat or a person something is never decided by `atMs`:** who was too late (§5.4) and whether a window or a condition is due (§6.2, §6.3) are said by `f + 1` seats, each from what it saw closed and by its own clock. **`atMs` decides only whether something can still begin:** a deal from `beginsMs` on, a request that fits in the tail, a job before its key's `endsMs`, a re-sealing in the tail, and when an epoch's rows go. These are counted in days. A corrupt seat whose post is the one that settles can stretch such an end by no more than the bounds above, and `dmax` and `jobs` hold all the same.
+So this design works in both, by two rules. **What costs a seat or a person something is never decided by `atMs`:** who was too late (§5.4) and whether a window or a condition is due (§6.2, §6.3) are said by `f + 1` seats, each from what it saw closed and by its own clock. **`atMs` decides only whether something can still begin:** a deal from `beginsMs` on, a request that fits in the tail, an opening before its round's `endsMs`, a re-sealing in the tail, and when an epoch's rows go. These are counted in days. A corrupt seat whose post is the one that settles can stretch such an end by no more than the bounds above, and `numbers` holds all the same.
 
-A seat erases what has ended by its own clock, a day after the end (§5.8). A job that is taken with an old date after that gets no shares and no result. That harms nobody but who asked, and whoever waits has a time of their own (§12.2).
+A seat erases what has ended by its own clock, a day after the end (§5.8). An opening that is taken with an old date after that gets no shares and no result. That harms nobody but who asked, and whoever waits has a time of their own (§12.2).
 
 ---
 
@@ -912,13 +890,15 @@ A seat erases what has ended by its own clock, a day after the end (§5.8). A jo
 |---|---|---|---|---|
 | 1 | Sealed offers and entries that open when their time is closed (one step, no front-running) | high | high | L10 windows |
 | 2 | Secrets that open on a condition (sealed cells, time capsules, disclosure in escrow, inactivity release) | medium-high | high | L10 named labels |
-| 3 | Secret ballots, only the tally revealed | high | medium: proof cost | B12, `choose` |
-| 4 | Uniform-price auction, only fills revealed | high | medium-low: proofs, several rounds | B12, `monotone` |
-| 5 | Private statistics and joint limits: aggregates only | medium | medium | B12, `monotone`, `choose`, `square` |
-| 6 | Encrypted scoring for agents and search, under a person's own key | medium | high: no committee, no proofs | B12, single key |
-| 7 | Private matching: dot product of two encrypted vectors | low-medium | low | B13 and its key |
+| 3 | Secret ballots, only the tally revealed | high | high: milliseconds on any device | a round, `choose` |
+| 4 | Uniform-price auction, only fills revealed | high | medium-high: several openings | a round, `order`: our own circuit |
+| 5 | Private statistics and joint limits: aggregates only | medium | high | a round, `numbers`, `choose`, `spread` |
+| 6 | Encrypted scoring for agents and search, under a person's own key | medium | medium: no committee, but a server that cannot be checked (§10.3) | B12 |
+| 7 | Private matching: dot product of two vectors that neither side shows | low-medium | not here | a product of two hidden numbers (§13.7) |
 | 8 | PIR for Chronolog OS | medium | do not build here | an audited library, natively |
 | 9 | Guardian recovery | low | – | Shamir stays |
+
+Sealed entries and condition release need no check of what is in them: what does not open is void. The other three that involve keyholders are rounds.
 
 This section says what each asks of the scheme. The ledger's contracts, their records, turns and laws are its own (chronolog-ledger, `docs/specs/30-SEALED-COMPUTATION.md`).
 
@@ -934,37 +914,41 @@ Owner: a program of theirs writes a `LabelRequest` with the condition → wait f
 
 ### 13.3 Secret ballot
 
-1. Open: the program writes a `KeyRequest` (B12, `dmax` the number of options, `jobs = 1`, `minContributions` as it says) and fixes who may vote, with weights.
-2. Vote: the device builds `m` with the voter's weight `w` at each chosen option, runs `he-seal` with `choose(k, w, least, most)`, proves it, and sends the contribution with both contents declared. The program works out `ctx` and the predicate itself, and keeps the latest of each voter.
-3. Close: a `Job` over the votes' rows, circuit `[sum 0]`, outputs `[[0, [0..k−1]]]`.
-4. The result has the tally, and its `bits` say to each voter whether their vote counted.
+1. Open: the program writes a `Round` with `choose {k, most}`, `each = 0`, `numbers = k`, `minContributions` as it says, and fixes who may vote, with weights.
+2. Vote: the device makes the contribution (§8.3) and sends it with both contents declared. The program writes the row with the voter's weight and keeps the latest of each voter.
+3. Close: an `Opening` of the sum with the ranges `[0,0] … [k−1,k−1]`, over the rows of the votes.
+4. The result has the tally, and the round's `bits` say to each voter whether their vote counted.
 
-- **Weights fit one job,** since each vote has its own predicate. The bound of §8.4 adds up every vote's weight, whatever was chosen: all weights together may be at most 65,535. A larger electorate is tallied in several jobs, and then the partial tallies are public.
-- What the program has to keep: each voter counted at most once, with their last vote; the tally is the only release; nothing before the close.
+- **Weights may be as large as `2^32 − 1`,** and all together below `2^64`. So any electorate is one round, up to 16,384 voters. A larger one takes several, and then the partial tallies are public.
+- What the program has to keep: each voter counted at most once, with their last vote; the tally is the only opening; nothing before the close.
+- Weights that differ much say something by themselves: who alone has an odd weight shows in the tally how they voted. That holds for every tally that is opened in full.
 
 ### 13.4 Uniform-price auction with only fills revealed
 
-1. Open: a price grid of `levels` prices, a lot `Q`, at most `B` bidders, `B` a power of two.
-2. Bid: a demand curve `d_p` over the grid, non-increasing, in limbs of `min(15, 16 − log2 B)` bits: sums of limbs are not signed, so they may come up to `2^16 − 1`. Proof with `monotone`, whose `budget` is what the bidder paid in.
-3. Clearing price: jobs with circuit `[sum 0]` and as outputs the limbs of a few levels. Each narrows the range; with one level a job it takes `⌈log2(levels + 1)⌉` jobs. `p* = max{p : D(p) ≥ Q}`. There may be none, and then the lot is not sold out even at the lowest price, and level 0 fills everybody.
-4. Fills: one job with the output `["each", J]`, `J` the limbs of `p*` and, where the grid has it, of `p* + 1`.
+1. Open: a `Round` with `order` over a grid of `levels` prices, `each = 1`, and `numbers` for the openings below; a lot `Q`.
+2. Bid: one price and a quantity. `budget` is what the bidder paid in for it. **Who wants a demand curve sends one contribution for each step,** each in a row of its own. Their demand at price `p` is the sum of their orders at `p` or higher. What that costs: the deposits for the steps add up, where one for the dearest point would be enough.
+3. Clearing price: openings of the sum with a few ranges `[p, levels − 1]`, that is the demand `D(p)` at a few prices. Each narrows the range; with one price at a time it takes `⌈log2(levels + 1)⌉` openings. `p* = max{p : D(p) ≥ Q}`. There may be none, and then the lot is not sold out even at the lowest price, and level 0 fills everybody.
+4. Fills: one opening of `each` with the ranges `[p*, levels − 1]` and, where the grid has it, `[p* + 1, levels − 1]`.
 
-- What comes out: some points of the aggregate curve, and each bidder's demand at two prices. Nothing else.
-- Example, `n = 7`: 255 levels, 256 bidders, limbs of 8 bits, 3 limbs (quantities below 2^24), 15 levels a job, so 2 jobs for the price: `dmax = 3·(30 + 512) = 1,626`, `κ = 51`, room for 1,382 sums. 256·255 = 65,280 < 65,536. For `n = 10` the same key has room for 30 sums only.
+- What comes out: some points of the aggregate curve, and for each order whether it stands at `p*` or above and how much. Nothing of the prices of those who got nothing, and of the others that they bid at least `p*`, and whether more.
+- Example: 255 prices, 256 orders, 15 prices an opening. Two openings find the price, so `numbers = 30 + 512 = 542`. It is the same for `n = 4`, `7` and `10`.
+- **`order` is the one circuit here that money rests on and that we wrote.** A mistake in it lets a bid exceed its deposit. It goes first in the review (R3).
 
 ### 13.5 Private statistics and joint limits
 
-A number of any size comes in limbs, as a bid does (`monotone` with one level), a histogram with `choose`, a variance with `square`. The program releases aggregates once at least `minContributions` are in. A joint limit is checked on the revealed aggregate: individual positions stay hidden, the total does not. A one-bit answer ("under the limit or not") needs comparison under encryption, which this design cannot do.
+A sum is `numbers` with `len = 1`, a vector of them with more, a histogram is `choose` with `most = 1`, and mean and variance are `spread`. The program opens aggregates once at least `minContributions` are in. A joint limit is checked on the revealed aggregate: individual positions stay hidden, the total does not. A one-bit answer ("under the limit or not") needs a comparison of hidden numbers, which this design cannot do.
 
 ### 13.6 Encrypted scoring under one's own key
 
-The person's device makes a single-person B12 key. A query vector `q` of dimension `d` goes into the coefficients in reverse. The server lays item vectors in blocks: `V(X) = Σ_i v_i(X)·X^{i·d}`, and returns `mul_plain(Enc(q), V)`; coefficient `i·d + d − 1` holds `⟨q, v_i⟩` exactly, since neighbouring blocks stop short of it. One product scores `N/d` items. With `t = 2^16`, int4 entries fit for `d ≤ 511`; `t = 2^24` or `2^32` takes int8. Answers are 106 KB per `N/d` items **[est.]**; no proof by the person, no committee.
+The person's device makes a key (§10). A query vector `q` of dimension `d` goes into the coefficients in reverse. The server lays item vectors in blocks: `V(X) = Σ_i v_i(X)·X^{i·d}`, and returns `mul_plain(Enc(q), V)`; coefficient `i·d + d − 1` holds `⟨q, v_i⟩` exactly, since neighbouring blocks stop short of it. One product scores `N/d` items. With `t = 2^16`, int4 entries fit for `d ≤ 511`; `t = 2^24` or `2^32` takes int8. An answer has 106 KB for each `N/d` items; no proof by the person, no committee.
 
-The server can answer with what it likes, and the noise does not show it. §8.9 says what does: an index that is content is scored by a derivation, and its answer is checked before it is decrypted; otherwise a new key for each session, and a device whose next request does not depend on what it found.
+The server can answer with what it likes, and the noise does not show it. §10.3 says what does: an index that is content is scored by a derivation, and its answer is checked before it is decrypted; otherwise a new key for each session, and a device whose next request does not depend on what it found.
 
 ### 13.7 Private matching
 
-Two parties encrypt vectors under a B13 key with `range` proofs; the job is `mul`, two primes dropped, and as output the one coefficient that holds the dot product. With vectors of `d` entries the bound of §8.4 is `d·μ1·μ2`, signed, below `2^15`. 3,879 products can be summed with `n = 7`, `κ = 44`. Costly (B13 key creation, 300 KB ciphertexts); built last.
+The dot product of two vectors that two people keep from each other and from the keyholders is a product of hidden numbers, and **this design has none.** What stands in its way: a product of two sums of subsets' shares has the terms `s_A·s_B`, which the members of `A ∩ B` can compute, and that are `f + 1` seats at least, of which only one is surely honest. So a term is settled neither for certain nor always. It takes more: seats with `n ≥ 4f + 1`, or a protocol that checks products and repeats them without the seats that lied. Both are known in the literature and neither is small.
+
+Where one of the two may see the other's vector, or a server may, §13.6 does it. Nothing else here waits for this, so it is not built.
 
 ### 13.8 PIR
 
@@ -982,39 +966,40 @@ Shamir over GF(256) with sealed shares (`packages/crypto/src/shamir.ts`) does th
 
 | Path | What | Built as |
 |---|---|---|
-| `rust/he` (`chronolog-he`) | the crate: everything in §4 to §10 that computes | `no_std` + `alloc`; native, `wasm32-unknown-unknown`, `wasm32-wasip1` |
-| `rust/he/seal` | `he-seal` (§9) | WASI module, pinned by hash |
-| `rust/he/eval` | `he-eval` (§10.2) | WASI derivation |
+| `rust/he` (`chronolog-he`) | the crate: ceremony, labels, a person's own key, records; and, with the feature `rounds`, §8 and §9 | `no_std` + `alloc` without `rounds`; native, `wasm32-unknown-unknown`, `wasm32-wasip1` |
 | `rust/he/program` | the program of the `he` domain (§12) | batch module |
 | `rust/he/ref` | the independent reference (§16.1), Python | never in a package |
 | `packages/he` (`@chronolog/he`) | `he.wasm` with no imports, the TypeScript API (§15.3), the keyholder's duties | npm |
 | `packages/materializer` | the word `declared(hash) → 0 \| 1`: whether this fact's entry declares that content (`BatchFact.content`), for `PRICE.word` and 32 bytes; in a judged step answered from the step's own list. `tx.declared(hash)` for reducers | existing package |
 | `packages/peer-session` | sealed entries: envelope, `WindowOpen`, the two cuts, `factStatus: 'sealed'`, `queryFinal`; a preset that makes an `he` domain, its binding and its list `roots:<he domain>` | existing package |
 | `packages/crypto` | nothing new: the envelope of §7.2 reuses `epoch.ts`; ML-KEM stays where it is | |
-| Chronolog OS | `he` (single-person keys, encrypt, decrypt, score, seal, open, prove), `he-keyholder` (a service that folds the domains it serves and does a seat's duties) | WASI commands |
+| Chronolog OS | `he` (a person's own keys, encrypt, decrypt, score, seal, open, contribute), `he-keyholder` (a service that folds the domains it serves and does a seat's duties) | WASI commands |
 
-Dependencies of the crate, all pinned and `no_std`: `blake3`, `ml-kem` of RustCrypto (deterministic encapsulation), `sha2` (for `SHA-256` of ML-KEM keys and ciphertexts, §5), and `chronolog-tree`, whose reader of CBOR heads it uses. No other cryptography is written by hand. `chronolog-he` is what both Chronolog and anything else needs; it has one owner, Chronolog.
+Dependencies of the crate, all pinned: `blake3`, `ml-kem` of RustCrypto (deterministic encapsulation and keys from their seed), `sha2` (for `SHA-256` of ML-KEM keys and ciphertexts, §5), and `chronolog-tree`, whose reader of CBOR heads it uses. With `rounds` also `prio` (§14.3), which needs `std`. The `he` program does without: it judges no share and only reads records. `chronolog-he` is what both Chronolog and anything else needs; it has one owner, Chronolog.
 
 ### 14.2 The ledger
 
-- **No copy of the crate.** Contracts never hold or add ciphertexts: those are content, evaluated by the derivation, and contracts read results. To name a key or a job and to open a sealed field a contract needs hashes alone.
-- **Contracts, their laws and the kit** are the ledger's Spec 30. Its domain has windows and is not `sealable` (§7.1): all its entries are held to what follows from their bytes, and no payment should wait for keyholders.
+- **No copy of the crate.** Contracts never hold or add shares: those are content, and contracts read results. To name a round or an opening and to open a sealed field a contract needs hashes alone.
+- **Contracts, their laws and the kit** are the ledger's Spec 30. It was written against the earlier design and follows this one: `ballot`, `stats` and `curve_auction` ask for a `Round` instead of a key, write `Contribution` rows without a predicate or a `ctx`, and read `result` and the round's `header`. Limbs, `dmax` and the bound of 65,535 go, and a demand curve becomes several orders (§13.4). Its domain has windows and is not `sealable` (§7.1): all its entries are held to what follows from their bytes, and no payment should wait for keyholders.
 - A checkable ledger, whose steps a watch elsewhere judges, can use none of this until that watch can look up rows of the `he` domain. That is the ledger's to solve.
 
-Text to change elsewhere, by the owners of those files (not done here): ledger `AGENTS.md` principle 3 (the ledger uses `@chronolog/he` from the npm release, copies nothing new) and Spec 30 where it differs from this text; Chronolog `ENTRY_FORMAT.md` (sealed payload), `FINALITY.md` (the two cuts), `SOVEREIGN_DOMAINS.md` (`privacy.sealable`), `BATCH_PROGRAMS.md` (the word `declared`), `WASM_NATIVE_PROOFS.md` (`he-seal` as a known program).
+Text to change elsewhere, by the owners of those files (not done here): ledger `AGENTS.md` principle 3 (the ledger uses `@chronolog/he` from the npm release, copies nothing new) and Spec 30 where it differs from this text; Chronolog `ENTRY_FORMAT.md` (sealed payload), `FINALITY.md` (the two cuts), `SOVEREIGN_DOMAINS.md` (`privacy.sealable`) and `BATCH_PROGRAMS.md` (the word `declared`).
 
-### 14.3 Own crate, not Poulpy or fhe.rs
+### 14.3 What is ours and what is not
 
-See §3. In short: what must be exact here (samplers from seeds, encodings, bound rules, subset messages) is protocol, and neither library has it or promises to keep its bytes. What is needed is small. Both libraries, and node-seal's BGV, are used as oracles in the tests.
+**`prio` 0.18.1** ([libprio-rs](https://github.com/divviup/libprio-rs), ISRG) does the field, the proof system, sharding, checking and adding. It is at version 18 of the draft, whose bytes for Prio3 are those of draft 22 by the draft's own list of changes. Its README speaks of no audit, and we found none.
 
-### 14.4 A `ring` word in the runner
+- **One change:** `Prio3::shard_with_random` is private there, and §8.3 needs it, since the seeds come from the intake secrets. It is worth asking for upstream. Until then it is that release with the one word changed, pinned by hash. The rest of its interface is enough: our two circuits are values of its trait `Type`, and `Prio3::new` takes any of these.
+- It is used with `default-features = false`. It builds for `wasm32-unknown-unknown` with the `custom` backend of `getrandom`, and the crate gives one that fails: no randomness is made inside (§15.2).
+- Its licence is given as MPL-2.0, Apache-2.0 and MIT together. MPL asks that changed files stay open. **For the owner to look at** before it goes into a package.
 
-A host word for the negacyclic NTT and pointwise multiply-add over fixed primes, priced by formula (`c_ntt·N·log2 N·L`, `c_pw·N·L`), would speed up replay. **Not now**, because:
+**Ours, and in need of review (§18):** the two circuits of §8.2; that aggregators are subsets and one is public; the intake keys and seeds from them; the check key that opens after the inputs are fixed; the BGV of §10; the labelled keys of §6.
 
-- replay is already cheap here: B12 sums are additions, products are pointwise in the NTT domain, and the heavy work (decryption shares, opening windows) runs natively on devices, not in metered programs;
-- the real cost is in proofs of `he-seal` (§9.4), and a host word does not exist inside a `wasm-native` proof.
+For ciphertexts neither Poulpy nor fhe.rs is used, because samplers, encodings and subset messages are protocol here, and neither promises to keep its bytes. Both, and node-seal's BGV, are oracles in the tests.
 
-**What decides it:** the measurement of phase 3. If `he-seal` is too slow, the right lever is a chip in `wasm-native` that proves an NTT layer or a row of butterflies at once, with the same word exposed to programs so that the proved and the replayed code are one. If replay of `he-eval` turns out to dominate somewhere (B13 key switching), the word alone may follow. Either is then a change of the runner's rules (`chronolog-wasm-rules/v4`) with a corpus.
+### 14.4 No host word
+
+A word of the runner for the NTT (`ring`) or for `Field128` is not needed: no program does this arithmetic but `HeUnseal`, for at most 8 boxes at a time, and nothing of it is proved.
 
 ---
 
@@ -1024,8 +1009,8 @@ A host word for the negacyclic NTT and pointwise multiply-add over fixed primes,
 
 ```rust
 // params.rs
-pub enum Set { L10, B12, B13 }
-pub struct Params { pub set: Set, pub n: usize, pub q: &'static [u32], pub p: Option<u32>, pub psi: &'static [u32], pub l_s: u32, pub l_e: u32 }
+pub enum Set { L10, B12 }
+pub struct Params { pub set: Set, pub n: usize, pub q: &'static [u32], pub psi: &'static [u32], pub l_s: u32, pub l_e: u32 }
 pub fn params(set: Set) -> &'static Params;
 pub struct Committee { n: u8, f: u8 }
 impl Committee {
@@ -1043,16 +1028,15 @@ pub fn xof(tag: &str, x: &[u8]) -> Xof;
 pub fn prf_xof(k: &[u8; 32], tag: &str, x: &[u8]) -> Xof;
 
 // ring.rs
-pub struct Poly { pub set: Set, pub level: u8, pub ntt: bool, pub r: Vec<u32> }  // prime-major residues; level 6 of B13 is QP, and no ciphertext has it
+pub struct Poly { pub set: Set, pub ntt: bool, pub r: Vec<u32> }             // prime-major residues
 pub fn ntt(p: &mut Poly); pub fn intt(p: &mut Poly);
 pub fn add(a: &Poly, b: &Poly) -> Poly; pub fn sub(a: &Poly, b: &Poly) -> Poly; pub fn pointwise(a: &Poly, b: &Poly) -> Poly;
-pub fn pack(p: &Poly) -> Vec<u8>; pub fn unpack(set: Set, level: u8, ntt: bool, b: &[u8]) -> Result<Poly, HeError>;
+pub fn pack(p: &Poly) -> Vec<u8>; pub fn unpack(set: Set, ntt: bool, b: &[u8]) -> Result<Poly, HeError>;
 
 // sample.rs
 pub fn uniform_ntt(set: Set, prime: usize, x: &mut Xof) -> Vec<u32>;
 pub fn ternary(n: usize, x: &mut Xof) -> Vec<i8>;
 pub fn cbd21(count: usize, x: &mut Xof) -> Vec<i8>;
-pub fn smudge(bits: u32, x: &mut Xof) -> i128;
 pub fn subset_secret(set: Set, seed: &[u8; 32]) -> (Vec<i8>, Vec<i8>);       // s_A, e_A, capped
 
 // ceremony.rs
@@ -1062,7 +1046,8 @@ pub fn seed_commit(eid: &[u8; 32], rank: u32, seed: &[u8; 32]) -> [u8; 32];
 pub fn box_seal(eid: &[u8; 32], from: u8, to: u8, ek: &[u8; 1184], coins: &[u8; 32], seeds: &[[u8; 32]]) -> Result<Vec<u8>, HeError>;   // refuses an ek that is none
 pub fn box_open(eid: &[u8; 32], from: u8, to: u8, dk_seed: &[u8; 64], bx: &[u8], count: usize) -> Result<Vec<[u8; 32]>, HeError>;
 pub fn box_open_with_coins(eid: &[u8; 32], from: u8, to: u8, ek: &[u8; 1184], coins: &[u8; 32], bx: &[u8], count: usize) -> Result<Vec<[u8; 32]>, HeError>;
-pub fn key_seed(seed_a: &[u8; 32], kid: &[u8; 32]) -> [u8; 32];
+pub fn coin(seed_a: &[u8; 32], rid: &[u8; 32]) -> [u8; 32];
+pub fn intake_key(seed_a: &[u8; 32]) -> [u8; 1184];                                          // ek_A
 pub fn label_seed(seed_a: &[u8; 32], lid: &[u8; 32]) -> [u8; 32];
 pub fn window_lid(eid: &[u8; 32], domain: &[u8; 32], window_ms: u32, day: u64, window: u32) -> [u8; 32];
 pub fn day_path(leaves: &[[u8; 32]], at: usize) -> ([u8; 32], Vec<[u8; 32]>);                 // root, and the nodes beside the way, from the leaf up
@@ -1078,48 +1063,39 @@ pub fn day_leaves(eid: &[u8; 32], domain: &[u8; 32], window_ms: u32, day: u64, s
 pub fn lk_reseal(seed_a: &[u8; 32], lid: &[u8; 32], next: &LkPublic) -> Vec<u8>;
 pub fn lk_reseal_open(sk: &LkSecret, pk: &LkPublic, sealed: &[u8]) -> Option<[u8; 32]>;
 
-// bgv.rs
-pub struct Nu(pub u128);
-pub struct PublicKey { .. } pub struct Ciphertext { .. } pub struct Plaintext { .. } pub struct RelinKey { .. }
-pub struct KeyShape { pub set: Set, pub t: u64, pub s: u32, pub kappa: u32 }  // s = subsets, 1 for a person's key
-pub fn bgv_part(shape: &KeyShape, kid: &[u8; 32], seed: &[u8; 32]) -> Result<Poly, HeError>;
-pub fn bgv_public(shape: &KeyShape, kid: &[u8; 32], parts: &[Poly]) -> Result<PublicKey, HeError>;
-pub fn single_keygen(set: Set, t: u64, seed: &[u8; 32]) -> Result<(SecretKey, PublicKey), HeError>;   // by σ of §8.9
+// bgv.rs: a person's own key
+pub fn keygen(t: u64, seed: &[u8; 32]) -> Result<(SecretKey, PublicKey), HeError>;
 pub fn encrypt(pk: &PublicKey, m: &Plaintext, seed: &[u8; 32]) -> Result<Ciphertext, HeError>;
 pub fn add(a: &Ciphertext, b: &Ciphertext) -> Result<Ciphertext, HeError>;
-pub fn sub(a: &Ciphertext, b: &Ciphertext) -> Result<Ciphertext, HeError>;
-pub fn add_plain(a: &Ciphertext, p: &Plaintext) -> Result<Ciphertext, HeError>;
-pub fn mul_scalar(a: &Ciphertext, k: i32) -> Result<Ciphertext, HeError>;
 pub fn mul_plain(a: &Ciphertext, p: &Plaintext) -> Result<Ciphertext, HeError>;
-pub fn mul(a: &Ciphertext, b: &Ciphertext, rlk: &RelinKey) -> Result<Ciphertext, HeError>;
-pub fn mod_switch(a: &Ciphertext, drop: u8) -> Result<Ciphertext, HeError>;
-pub fn nu_max(shape: &KeyShape) -> Nu;
-pub fn share(shape: &KeyShape, ct: &Ciphertext, seed_k: &[u8; 32], j: &[u16]) -> Result<Vec<u32>, HeError>;
-pub fn combine(ct: &Ciphertext, j: &[u16], shares: &[&[u32]]) -> Result<Vec<i32>, HeError>;   // one per subset, in rank order; representatives in [−t/2, t/2)
-pub fn decrypt_single(sk: &SecretKey, ct: &Ciphertext) -> Result<(Vec<i64>, u128), HeError>;  // values, measured noise: no defence against made-up answers (§8.9)
+pub fn decrypt(sk: &SecretKey, ct: &Ciphertext) -> Result<(Vec<i64>, u128), HeError>;        // values, measured noise: no defence against made-up answers (§10.3)
 
-// rkg.rs (B13)
-pub fn rkg_round1(kid: &[u8; 32], seed_k: &[u8; 32]) -> Rkg1;
-pub fn rkg_sum1(parts: &[Rkg1]) -> Result<Rkg1, HeError>;
-pub fn rkg_round2(kid: &[u8; 32], seed_k: &[u8; 32], sum1: &Rkg1) -> Result<Rkg2, HeError>;
-pub fn rkg_finish(sum1: &Rkg1, parts: &[Rkg2]) -> Result<RelinKey, HeError>;
+// kind.rs, without `prio`: for the program of the he domain and for contracts
+pub enum Kind { Choose { k: u32, most: u32 }, Numbers { len: u32, most: u64 }, Spread { bits: u8 },
+                Order { levels: u32, first: u64, step: u64, scale: u64, most: u32 } }
+impl Kind { pub fn outputs(&self) -> u32; pub fn most_in(&self, lo: u32, hi: u32) -> u128; pub fn share_len(&self, c: &Committee) -> usize; pub fn verifier_len(&self) -> usize; }
+impl Opening { pub fn judge(&self, round: &Round, header: &Header, left: u32) -> Result<u32, Why>; }   // how many numbers it takes (§9.4)
 
-// pred.rs, seal.rs, circuit.rs
-pub enum Predicate { Range { lo: i32, hi: i32, count: u16 }, Choose { k: u16, w: u16, least: u16, most: u16 },
-                     Monotone { levels: u16, limbs: u8, bits: u8, most: u32, first: u64, step: u64, scale: u64, budget: u64 },
-                     Square { bits: u8, limbs: u8 } }
-pub fn holds(p: &Predicate, m: &Plaintext) -> bool;
-pub fn seal_statement(input: &[u8]) -> Result<([u8; 128], Ciphertext), HeError>;             // what he-seal runs
-pub struct Message { pub most: u128, pub signed: bool, .. }                                   // μ, signed, len of §8.4
-impl Job { pub fn messages(&self, set: Set, inputs: &[Option<Predicate>]) -> Result<Vec<Message>, HeError>; }        // one for each output; None: left out
-pub struct Input<'a> { pub row: Option<&'a Contribution>, pub content: &'a [u8], pub proved: Option<[u8; 128]> }     // what the accepted proof opens, or none
-pub fn eval(job_ref: &[u8; 32], job: &Job, shape: &KeyShape, pk: &PublicKey, rlk: Option<&RelinKey>, inputs: &[Input]) -> Result<(JobHeader, Vec<Ciphertext>), HeError>;
-impl OutputHeader { pub fn combine(&self, shape: &KeyShape, shares: &[&[u32]]) -> Result<Vec<i32>, HeError>; }       // read as its `signed` says
+// round.rs, feature `rounds`
+pub fn give_keys(intake: &[[u8; 1184]], coins: &[[u8; 32]]) -> Result<(Vec<u8>, Vec<[u8; 32]>), HeError>;     // `keys` and the K_r
+pub enum Value { Choose(Vec<u32>), Numbers(Vec<u64>), Spread(u32), Order { level: u32, amount: u32, budget: u64 } }
+pub fn give(round: &Round, path: &[u8], value: &Value, secrets: &[[u8; 32]], nonce: &[u8; 16], fresh: &[u8; 64]) -> Result<Vec<u8>, HeError>;    // `share`
+pub struct Input<'a> { pub path: &'a [u8], pub row: Option<&'a [u8]>, pub keys: &'a [u8], pub share: &'a [u8] }
+/// What the subset `rank` says of these inputs. Inputs come in pieces: the payload is the pieces' answers one after the other.
+pub fn verify(round: &Round, c: &Committee, rank: u32, seed_a: &[u8; 32], check: &[u8; 32], inputs: &[Input]) -> Result<Vec<u8>, HeError>;
+/// One bool for each input. `verifiers`: the settled payloads for the same piece, by rank.
+pub fn counted(round: &Round, c: &Committee, check: &[u8; 32], inputs: &[Input], verifiers: &[&[u8]]) -> Result<Vec<bool>, HeError>;
+/// The numbers of an opening over the output shares of one subset, or with `None` of the public aggregator 0. For sums the pieces' answers are added (`add_shares`).
+pub fn open_share(round: &Round, c: &Committee, of: Option<(u32, &[u8; 32])>, opening: &Opening, inputs: &[Input], counted: &[bool]) -> Result<Vec<u8>, HeError>;
+pub fn add_shares(a: &[u8], b: &[u8]) -> Result<Vec<u8>, HeError>;
+pub fn numbers(shares: &[&[u8]]) -> Result<Vec<u64>, HeError>;                                // all S + 1 added up; refuses a number of 2^64 or more
 
 // codec.rs: encode/decode of every record in §11.1, strict
 ```
 
-`KeyShape` of a threshold key follows from its `KeyRequest` and the epoch's `n` alone. `HeError` is one enum with a reason for each refusal (`NotCanonical`, `Bound`, `Budget`, `Level`, `Set`, `Box`, `Committee`, `Predicate`, `Job`). Whatever reason `eval` gives, the seat posts the same `HeRefuse`.
+`HeError` is one enum with a reason for each refusal (`NotCanonical`, `Bound`, `Kind`, `Box`, `Committee`, `Value`).
+
+**Nothing holds a whole round in memory.** With `n = 7` the keys of 16,384 contributors are 374 MB. So `verify`, `counted` and `open_share` take inputs in pieces of any size, a few hundred at a time. `he-eval`, which this replaces, read all its ciphertexts at once.
 
 ### 15.2 The module `he.wasm`
 
@@ -1133,44 +1109,37 @@ he_out_ptr() -> u32
 he_out_len() -> u32
 ```
 
-Input and output of each op are canonical CBOR. **Inputs are maps** with no `v`, and an unknown field is refused. **A record inside an input or an answer is a byte string that holds its canonical bytes**, so its hash is over the very bytes that were given; a record that is the whole answer is those bytes. A `Poly` is the byte string of its `pack`, in the NTT domain. Residues at single coefficients are packed as in §11.2, one output at a time. `shape` is `{set, t, s, kappa}`. No randomness inside: callers pass seeds and coins. What the crate's functions would stop on is refused before.
+Input and output of each op are canonical CBOR. **Inputs are maps** with no `v`, and an unknown field is refused. **A record inside an input or an answer is a byte string that holds its canonical bytes**, so its hash is over the very bytes that were given; a record that is the whole answer is those bytes. A `Poly` is the byte string of its `pack`, in the NTT domain. `committee` is `{n, f}`, and an input of a round `{path, row: bstr or null, keys, share}`, the last two empty where there is no row. No randomness inside: callers pass seeds and coins. What the crate's functions would stop on is refused before.
 
 | op | name | in | out |
 |---|---|---|---|
-| 1 | `single_keygen` | `{set, t, seed}` | `{sk, pk}` |
+| 1 | `keygen` | `{t, seed}` | `{sk, pk}` |
 | 2 | `encrypt` | `{pk, m, seed}` | `Ciphertext` |
-| 3 | `decrypt_single` | `{sk, ct, allowed?: bstr16}`: with `allowed`, more noise is refused | `{values: [int], noise: bstr16}` |
-| 4, 5 | `add`, `sub` | `{a, b}` | `Ciphertext` |
-| 6, 8 | `add_plain`, `mul_plain` | `{a, p}` | `Ciphertext` |
-| 7 | `mul_scalar` | `{a, k: int}` | `Ciphertext` |
-| 9 | `mul` | `{a, b, rlk}` | `Ciphertext` |
-| 10 | `mod_switch` | `{a, drop}` | `Ciphertext` |
-| 11 | `seal_statement` | `SealInput` itself | `{stdout: bstr128, ct}` |
-| 12 | `box_seal` | `{eid, from, to, ek, coins, seeds}` | `bstr`; refused for an `ek` that is none |
-| 13 | `box_open` | `{eid, from, to, dk: bstr64, box, count}` | `[bstr32]` |
-| 14 | `box_open_with_coins` | `{eid, from, to, ek, coins, box, count}` | `[bstr32]` |
-| 15 | `derive` | `{kind: "key", seed, kid}` or `{kind: "label", seed, lid}` | `bstr32` |
-| 16 | `bgv_part` | `{shape, kid, seed}` | `Poly` |
-| 17 | `bgv_public` | `{shape, kid, parts}` | `PublicKey` |
-| 18 | `lk_part` | `{lid, seed}` | `Poly` |
-| 19 | `lk_public` | `{lid, parts}` | `{b: Poly, pkid}` |
-| 20 | `lk_encaps` | `{lid, b: Poly, m}` | `{ct, K}` |
-| 21 | `lk_decaps` | `{lid, seeds, cts}`: the seeds of all subsets, and everything that was sealed to the label | `[K or null]` |
-| 22 | `share` | `{shape, ct, seed, J}` | `bstr`, residues |
-| 23 | `combine` | `{ct, J, shares: [bstr]}` | `[int]`, in `[−t/2, t/2)` |
-| 24 | `rkg_round1` | `{kid, seed}` | `bstr`, the payload |
-| 25 | `rkg_sum1` | `{kid, parts}` | `bstr` |
-| 26 | `rkg_round2` | `{kid, seed, sum1}` | `bstr` |
-| 27 | `rkg_finish` | `{kid, sum1, parts}` | `RelinKey` |
-| 28 | `eval` | `{ref, job, shape, pk, rlk?, inputs: [{row: bstr or null, content, proved: bstr128 or null}]}`, `row` being the row's bytes as they stand, null where there is none. Bytes that are no `Contribution` are no error here: that input is left out (§10.2), and its `content` is empty | `{header, outputs: [Ciphertext]}` |
-| 29 | `result` | `{shape, header, output, shares: [bstr]}`: the values of one output, read as its `signed` says | `[int]` |
-| 30 | `nu_max` | `{shape}` | `bstr16` |
-| 31 | `hash` | `{tag, x}` | `bstr32`, `H(tag, x)`: every name, commitment and digest that no other op gives |
-| 32 | `day_leaves` | `{eid, domain, windowMs, day, seeds: [[rank, bstr32]]}`: the seat's ranks, ascending, with `seed_A` of each | `bstr`, 32 bytes for each leaf |
-| 33 | `day_path` | `{leaves: bstr, at}` | `{root, path: [bstr32]}` |
-| 34 | `window_public` | `{n, f, eid, domain, windowMs, day, window, parts: [[Poly, [[seat, root, path]]]]}`: for every rank in order its part and the proofs of `f + 1` members | `{b: Poly, pkid}` |
-| 35 | `reseal` | `{seed, lid, next, b: Poly}`: `seed_A`, the old label, the next one and its key | `bstr` |
-| 36 | `reseal_open` | `{lid, seeds, sealed}`: the next label, the seeds of all its subsets, what was sealed to it | `[bstr32 or null]` |
+| 3 | `add` | `{a, b}` | `Ciphertext` |
+| 4 | `mul_plain` | `{a, p}` | `Ciphertext` |
+| 5 | `decrypt` | `{sk, ct, allowed?: bstr16}`: with `allowed`, more noise is refused | `{values: [int], noise: bstr16}` |
+| 6 | `hash` | `{tag, x}` | `bstr32`, `H(tag, x)`: every name, commitment and digest that no other op gives |
+| 7 | `derive` | `{kind: "label" or "check", seed, name}`, `name` the `lid` or `rid` | `bstr32` |
+| 8 | `box_seal` | `{eid, from, to, ek, coins, seeds}` | `bstr`; refused for an `ek` that is none |
+| 9 | `box_open` | `{eid, from, to, dk: bstr64, box, count}` | `[bstr32]` |
+| 10 | `box_open_with_coins` | `{eid, from, to, ek, coins, box, count}` | `[bstr32]` |
+| 11 | `lk_part` | `{lid, seed}` | `Poly` |
+| 12 | `lk_public` | `{lid, parts}` | `{b: Poly, pkid}` |
+| 13 | `lk_encaps` | `{lid, b: Poly, m}` | `{ct, K}` |
+| 14 | `lk_decaps` | `{lid, seeds, cts}`: the seeds of all subsets, and everything that was sealed to the label | `[K or null]` |
+| 15 | `day_leaves` | `{eid, domain, windowMs, day, seeds: [[rank, bstr32]]}`: the seat's ranks, ascending, with `seed_A` of each | `bstr`, 32 bytes for each leaf |
+| 16 | `day_path` | `{leaves: bstr, at}` | `{root, path: [bstr32]}` |
+| 17 | `window_public` | `{n, f, eid, domain, windowMs, day, window, parts: [[Poly, [[seat, root, path]]]]}`: for every rank in order its part and the proofs of `f + 1` members | `{b: Poly, pkid}` |
+| 18 | `reseal` | `{seed, lid, next, b: Poly}`: `seed_A`, the old label, the next one and its key | `bstr` |
+| 19 | `reseal_open` | `{lid, seeds, sealed}`: the next label, the seeds of all its subsets, what was sealed to it | `[bstr32 or null]` |
+| 20 | `intake_key` | `{seed}` | `bstr1184` |
+| 21 | `give_keys` | `{intake: bstr, coins: [bstr32]}`, one for each subset | `{keys: bstr, secrets: [bstr32]}` |
+| 22 | `give` | `{round, path, value, secrets, nonce, fresh: bstr64}`; `value` is `{picks: [uint]}`, `{numbers: [uint]}`, `{number: uint}` or `{level, amount, budget}` | `bstr`, the `share` |
+| 23 | `verify` | `{round, committee, rank, seed, check, inputs}` | `bstr` |
+| 24 | `counted` | `{round, committee, check, inputs, verifiers: [bstr]}` | `[0 or 1]` |
+| 25 | `open_share` | `{round, committee, rank?, seed?, opening, inputs, counted}`; without `rank` and `seed` aggregator 0 | `bstr` |
+| 26 | `add_shares` | `{a, b}` | `bstr` |
+| 27 | `numbers` | `{shares: [bstr]}` | `[uint]` |
 
 ### 15.3 TypeScript (`@chronolog/he`)
 
@@ -1178,9 +1147,9 @@ Input and output of each op are canonical CBOR. **Inputs are maps** with no `v`,
 export function loadHe(module?: WebAssembly.Module): Promise<He>
 export interface He {
   // a person's own key
-  keygen(opts: { set: 'B12'; t?: 65536 | 16777216 | 4294967296; seed?: Uint8Array }): { secretKey: Uint8Array; publicKey: Uint8Array }
+  keygen(opts: { t?: 65536 | 16777216 | 4294967296; seed?: Uint8Array }): { secretKey: Uint8Array; publicKey: Uint8Array }
   encrypt(publicKey: Uint8Array, coefficients: Int32Array, seed?: Uint8Array): Uint8Array
-  /** `allowed`: refuses an answer whose noise has grown beyond it. That says nothing of a server that makes answers up (§8.9). */
+  /** `allowed`: refuses an answer whose noise has grown beyond it. That says nothing of a server that makes answers up (§10.3). */
   decrypt(secretKey: Uint8Array, ciphertext: Uint8Array, allowed?: bigint): { values: BigInt64Array; noise: bigint }
   add(a: Uint8Array, b: Uint8Array): Uint8Array
   mulPlain(a: Uint8Array, coefficients: Int32Array): Uint8Array
@@ -1192,14 +1161,16 @@ export interface He {
   openWindow(at: WindowAt, seeds: Uint8Array[], sealed: Sealed[]): Promise<(Uint8Array | null)[]>        // Sealed: { payload, aad }; null: void
   sealToLabel(key: LabelKey, content: Uint8Array, aad: Uint8Array): Promise<Uint8Array>                  // SealedContent
   openLabel(lid: Uint8Array, seeds: Uint8Array[], sealed: Sealed[]): Promise<(Uint8Array | null)[]>
-  // contributions
-  contribution(opts: { publicKey: Uint8Array; coefficients: Int32Array; predicate: Predicate; ctx: Uint8Array }):
-    { ciphertext: Uint8Array; ctid: Uint8Array; run: { stdin: Uint8Array; stdout: Uint8Array } }       // for the prover: `he-seal` gives stdout for stdin, which has the plaintext
+  // rounds
+  giveKeys(epoch: HeEpoch, intake: Uint8Array): GiveKeys                                                 // { keys, secrets }: once in an epoch, or for each contribution that none is to be linked with
+  contribute(opts: { round: Round; path: Uint8Array; value: Value; with: GiveKeys }): { nonce: Uint8Array; share: Uint8Array }     // draws its own randomness, each time anew
+  /** What anybody can check of a round: who counted, and that the posted shares give the numbers (§9.2). */
+  recount(round: Round, epoch: HeEpoch, check: Uint8Array, inputs: AsyncIterable<RoundInput>, verifiers: Uint8Array[]): Promise<HeaderOf>
   // a keyholder's duties
   keyholder(epoch: HeEpoch, seat: KeyholderSeat): Keyholder
 }
 type Commits = (Uint8Array | null)[]                                                                     // by rank, what stands now
-interface Post<T> { message: T; content: Uint8Array }                                                    // the entry declares the content
+interface Post<T> { message: T; content: Uint8Array[] }                                                  // the entry declares them, one for each subset
 /** One seat in one epoch. Where `ranks` may be given, those that are settled already are left out. */
 export interface Keyholder {
   deal(ranks: number[], deal: number): HeDeal                                                            // asked again, the same
@@ -1208,17 +1179,16 @@ export interface Keyholder {
   lack(commits: Commits): HeLack | null
   hand(lack: HeLack, commits: Commits): HeHand | null
   handed(hand: HeHand, commits: Commits): void
-  keyParts(request: KeyRequest, ranks?: number[]): Post<HeSubsetMsg>
   labelParts(request: LabelRequest, ranks?: number[]): Post<HeSubsetMsg>
-  relinParts(request: KeyRequest, sum: Uint8Array | null, ranks?: number[]): Post<HeSubsetMsg>           // round 1, or 2 with the sum
-  confirm(kind: 'lk' | 'bgv' | 'rkg1' | 'rlk', of: KeyRequest | LabelRequest, settled: Uint8Array[], sum1?: Uint8Array): Post<HeConfirm>
+  intakeKeys(ranks?: number[]): Post<HeSubsetMsg>
+  confirm(kind: 'lk' | 'intake', of: LabelRequest | null, settled: Uint8Array[]): Post<HeConfirm>
   dayRoot(domain: Uint8Array, windowMs: number, day: bigint): { root: HeDayRoot; part: (rank: number, w: number) => Uint8Array; proof: (rank: number, w: number) => Uint8Array[] }
-  reveal(labels: { lid: Uint8Array; ranks?: number[] }[]): HeReveal
+  reveal(of: { kind: 'label' | 'round'; name: Uint8Array; ranks?: number[] }[]): HeReveal
   reseal(lid: Uint8Array, next: { lid: Uint8Array; b: Uint8Array }, ranks?: number[]): Post<HeSubsetMsg>
-  evaluate(ref: Uint8Array, job: Job, key: EvalKey, inputs: EvalInput[], plaintext: (name: string) => Uint8Array): Evaluated | null    // null: refused
-  header(ref: Uint8Array, run: Evaluated | null): { message: HeHeader | HeRefuse; content: Uint8Array | null }
-  shares(request: KeyRequest, run: Evaluated, ranks?: number[]): Post<HeShare>                           // for a job that is taken
-  result(request: KeyRequest, header: Uint8Array, settled: Uint8Array[]): HeResult
+  verify(round: Round, check: Uint8Array, inputs: AsyncIterable<RoundInput>, ranks?: number[]): Promise<Post<HeSubsetMsg>>
+  header(round: Round, recounted: HeaderOf): HeHeader
+  shares(round: Round, opening: Opening, ref: Uint8Array, header: HeaderOf, inputs: AsyncIterable<RoundInput>, ranks?: number[]): Promise<Post<HeSubsetMsg>>   // for an opening that is taken
+  result(round: Round, opening: Opening, ref: Uint8Array, header: HeaderOf, inputs: AsyncIterable<RoundInput>, settled: Uint8Array[]): Promise<HeResult>
   erase(): void                                                                                          // the whole epoch (§5.8)
 }
 ```
@@ -1233,62 +1203,71 @@ Seeds live in the device's key store, never in page storage, and are erased by �
 
 ### 16.1 An independent reference
 
-`rust/he/ref`: Python, integers only, written **by somebody who has not read the Rust**, from this document alone. It implements the samplers, the NTT both by definition (the sum in §4.4) and by a fast transform, schoolbook negacyclic products, BGV, LKEM, the box (with an ML-KEM written apart and held against fixed answers of a separate library), the rules for noise and message, CRT, subsets and dealers, the labels of windows and the Merkle roots. It writes vectors: for fixed seeds, the bytes of every record and every intermediate value. The crate must match them byte for byte on x86-64, aarch64, `wasm32-unknown-unknown` with and without `simd128`, and `wasm32-wasip1`, in Node, Chromium and workerd. Any mismatch is a bug in the crate or in this text, and the text is fixed first.
+`rust/he/ref`: Python, integers only, written **by somebody who has not read the Rust**, from this document alone. It implements the samplers, the NTT both by definition (the sum in §4.4) and by a fast transform, schoolbook negacyclic products, BGV, LKEM, the box (with an ML-KEM written apart and held against fixed answers of a separate library), the rules for noise, CRT, subsets and dealers, the labels of windows and the Merkle roots. For rounds it has §8 and §9 on top of the draft's own Python (§16.3), with our two circuits written again as the draft writes its own. It writes vectors: for fixed seeds, the bytes of every record and every intermediate value. The crate must match them byte for byte on x86-64, aarch64, `wasm32-unknown-unknown` with and without `simd128`, and `wasm32-wasip1`, in Node, Chromium and workerd. Any mismatch is a bug in the crate or in this text, and the text is fixed first.
 
-### 16.2 Noise and message bounds
+### 16.2 Circuits and noise
 
-- Random circuits with every op at every level, secrets known to the test: measured `‖v‖∞ ≤ ν` after every step, a million steps per set.
-- Worst cases: plaintexts all `2^15 − 1` or `−2^15`, signs aligned with the secret, Choe-Kang-Stehlé's constructions; again measured `≤ ν`.
-- Decryption correct at every `ν ≤ ν_max`, and every op refused where `2t·ν + t ≥ Q_level`, or where `ν` has saturated, at level 5 of B13 as well.
-- The same circuits over the integers: no coefficient passes `μ`, none beyond `len` is other than 0, and none is negative where it is not signed. With products that go around: `X^(N−1)·X` is signed and decodes to −1.
-- The rules themselves against a second implementation in Python with exact integers.
+- **The two circuits, over small cases in full:** for `order` with few levels and small numbers every input over a small field is tried, and exactly those pass that are an order within the budget. The same for `spread`. In `Field128`: honest inputs at every edge pass; each of these fails: two places filled, one order split over two places, `+x` and `−x` at two places, `q = most + 1`, one unit over the budget, a square off by one.
+- That what passes is an order is a statement about a few equations over a prime field: **a proof in Lean is wanted before value**, as the ledger's contracts have theirs.
+- For B12: measured `‖v‖∞ ≤ ν` after every step, a million steps, also with plaintexts all at the edge and signs aligned with the secret. Decryption is correct wherever the rule allows it.
 
 ### 16.3 Oracles
 
-Decrypted results of the same circuits equal those of Poulpy, fhe.rs (BFV, at the level of values) and node-seal's BGV, with fresh randomness on their side.
+- **The draft's test vectors** for `Prio3MultihotCountVec` and `Prio3SumVec`, negative ones included, and its Python ([cfrg/draft-irtf-cfrg-vdaf](https://github.com/cfrg/draft-irtf-cfrg-vdaf)): for given `rand`, nonce, context and check key, every byte of the public share, each input share, verifier share, message and output share is the same there, in `prio` and in our crate, for 5, 22 and 121 shares. Our circuits are run through the same Python.
+- Decrypted results of B12 equal those of fhe.rs (BFV, at the level of values) and node-seal's BGV.
 
 ### 16.4 Attacks (each must fail, and the test says how)
 
-- `(0, 1)` and `(0, Δ)` submitted as contributions without a proof, and with a proof of another ciphertext, key, predicate or context.
-- A copied ciphertext and proof under another contributor's context. A contribution whose content was not declared (the program refuses it), and one whose content is not what its name says.
-- One bad input in a job that names each: the others' outputs are as without it, and its bit is 0.
+- A contribution changed in any byte of `keys` or `share`, one made for another round, path, budget or epoch, and one that is copied into another's row with `keys` and all: does not count, and the rest of the round is as without it.
+- A contribution whose content was not declared (the program refuses it); content that is not what its name says; rows that are no canonical `Contribution`, and `share` of a wrong length or with an element not below the modulus: not whole.
+- **A contributor who knows the check key:** the test makes an invalid contribution that passes with it, and shows that it fails with any other. So it documents why no coin is posted before the inputs are final.
+- `f` corrupt seats with everything that they have and all public content: what they see is the same function of what comes out for two different sets of contributions.
+- One contribution checked under two keys: refused by every function that a seat runs. Two contributions with one nonce: the test shows what it gives away.
 - A dealer that gives two members different seeds; a false complaint; a complaint of a box that there never was, and one after ready (neither is taken); a box whose `kemct` is not from the coins; an opening with the box of another deal. An honest dealer that is away when it should open: passed over, not convicted. A complaint dated back by more than `turnMs`, and `f` passes: the dealer still opens. A box with a wrong seed for one subset and a right one for another, where another complaint voids the first one before: the dealer is convicted, and not who complained.
 - A seat with a wrong box after ready: gets the seed from another member, also where one of them answers with a wrong box. A seat that lacks a subset it is not in: refused.
-- A corrupt seat posting a wrong part, sum, header, share, result, reveal or re-seal; `f` corrupt seats posting the same wrong value (never settles); `f + 1` (settles: the test documents the limit).
-- Shares asked twice for the same ciphertext: identical bytes. Two jobs at once of which one fits the budget: one is taken, and no share is given for the other. Shares beyond `jobs`, after the key's end, outside the scope, for a ciphertext with `ν > ν_max`, at the wrong level: refused.
-- Two requests that differ in `dmax`, `set` or condition alone: two ids and two secrets. Two `windowMs`, and two `he` domains with one roster: no label in common.
+- A corrupt seat posting a wrong part, list, coin, verifier share, header, share, result, reveal or re-seal; `f` corrupt seats posting the same wrong value (never settles); `f + 1` (settles: the test documents the limit).
+- Two openings at once of which one fits `numbers`: one is taken, and no share is given for the other. A second opening with other inputs; `each` where the round has none; an opening after the round's end, outside the scope, with fewer than `minContributions`, or whose sum could reach `2^64`: refused.
+- Two requests that differ in one field alone: two ids, and a contribution to one is noise in the other. Two `windowMs`, and two `he` domains with one roster: no label in common.
 - A sealed entry in the wrong window; crafted LKEM ciphertexts (void for every replica); a part with fewer than `f + 1` roots behind it (refused by the author); a part chosen after seeing the others (never gets `f + 1`); an early reveal by `f` seats (window stays shut); a `WindowOpen` with a seed that is not the settled one.
-- One seed for two `t` and for two sets: different `s`, `e` and `kid`. The test shows with the old rule how the difference of two keys gives `e`.
+- One seed for two `t`: different `s`, `e` and `kid`. The test shows with the old rule how the difference of two keys gives `e`.
 - A server answering a person's scoring query with `(0, 1)`: **the noise check passes it, with noise 0, and it decrypts to `s`**. What refuses it is the check of the answer against the derivation. Without that, the device's next request is the same as for a good answer.
 
 ### 16.5 Protocol
 
-- **TLA+** (`specs/tla`, TLC and TLA-ts, as Chronolog's other models), each rule with a mutant that leaves it out and breaks an invariant. *Ceremony:* whoever is convicted is corrupt, also where a box is judged after some of its subsets were voided; no honest dealer that is there is passed over; honest holders agree; from ready on no seed is public or replaced and each subset has an honest holder; with `2f + 1` honest seats there it gets ready, and every honest seat that is back holds all its seeds. *Labels:* at most one value settles for a subset, the honest one; nobody encrypts to a key with a chosen part; no window opens before an honest seat saw it closed; everything that is wanted opens. *Jobs:* no more is decrypted than the budget; as many jobs as fit come to their result.
-- `he-seal` proofs: accepted for each predicate at its edges, refused one past every edge; sizes and times recorded.
+- **TLA+** (`specs/tla`, TLC and TLA-ts, as Chronolog's other models), each rule with a mutant that leaves it out and breaks an invariant. *Ceremony:* whoever is convicted is corrupt, also where a box is judged after some of its subsets were voided; no honest dealer that is there is passed over; honest holders agree; from ready on no seed is public or replaced and each subset has an honest holder; with `2f + 1` honest seats there it gets ready, and every honest seat that is back holds all its seeds. *Labels:* at most one value settles for a subset, the honest one; nobody encrypts to a key with a chosen part; no window opens before an honest seat saw it closed; everything that is wanted opens. *Rounds:* no coin of an honest seat before the inputs are fixed; no contribution is checked under two sets of inputs; what counts and what comes out is the sum over valid contributions, whatever `f` seats post; no more numbers come out than the round says; every opening that is taken comes to its result.
 - End to end on two real logs: a sealed auction round, a ballot of 1,000 votes with `n = 7`, a private domain whose tally no outsider can read, a window with `f` seats absent and one whose seat posts a wrong root.
 
 ### 16.6 Measurements to record here
 
-`he-seal` (B12, B13) natively and in a browser: time, memory, proof size; `he-eval` for 1,000 and 10,000 B12 inputs with their proofs; keyholder work per day for `windowMs = 10,000` and `60,000`; the fuel of `HeUnseal` and of a `HeReveal`, for each `n`; opening a window on a phone.
+On a phone and in a browser: making keys and a contribution of each kind of §8.6. A seat's work, memory and traffic for rounds of 1,000 and 16,384 contributions, for each `n`; keyholder work per day for `windowMs = 10,000` and `60,000`; the fuel of `HeUnseal`, of a `HeReveal` and of a header with 16,384 bits, for each `n`; opening a window on a phone.
 
 ---
 
 ## 17. Build order
 
+**What goes of the code that is built, and where its abilities went:**
+
+| Goes | Because | Its ability |
+|---|---|---|
+| `rust/he/seal`, its manifest and module, the contributor's half of `packages/he` | the gate failed (§2.3) | a contribution and its check: §8, §9 |
+| `rust/he/eval`, with the formats `SealProof` and `EvalRequest` that it made up because this text had none | no ciphertexts to evaluate. It had three faults besides: it read all ciphertexts at once; it gave no room for the 64 KB of public randomness that the circuit needs; and **it could not be proved for outsiders, as this text claimed, since a run that checks proofs cannot itself be proved** | `recount` (§15.3): anybody with the content can work it out again. No proof of it is offered |
+| B13, `rkg`, `share`, `combine`, `smudge`, `nu_max`, circuits, predicates, `KeyShape`, rules for messages | served threshold decryption alone | sums: §9.3. Products: none (§13.7) |
+| in the program: key requests, `jobs`, `dmax`, `HeShare`, `HeRefuse` | follow from the above | rounds and openings; shares are subset messages; a refusal follows from rows and the header |
+| `tools/measure-he-seal.ts` | measured what goes | its numbers are in §2.3 |
+
+Ceremony, boxes, settlement by `f + 1`, labels, windows, handover, the roots of the `he` domain and the keyholder's duties for them stay as they are, but for two changes: each item of a subset message names a content of its own, and `HeReveal` takes coins as well.
+
 | Phase | What | Waits for | Parallel with | Done when |
 |---|---|---|---|---|
-| **0** | Review of this text by a lattice cryptographer (R2 to R5); lattice estimator on L10, B12, B13 | – | 1 | written answers, numbers in §4.5 |
-| **1a** | Crate core: params, hashes, samplers, NTT, packing, codec, LKEM, box, B12, B13 | – | 1b, 1c | vectors of 1b match |
-| **1b** | Python reference | this text | 1a | vectors written |
-| **1c** | `he` program: entries of §11, settlement by `f + 1`, rows of §12.3; the word `declared`; the preset with `roots:<he domain>`; TLA+ models | – | 1a | models pass; a made-up result is shown to a program on a real log |
-| **2** | Ceremony, named labels, windows, `HeUnseal`; `he-keyholder`; the ledger's offers in one step | 1a–1c | 3a | a sealed auction round on two logs |
+| **0** | Review of this text (R2 to R4), `order` first; lattice estimator on L10 and B12 | – | all | written answers, numbers in §4.5 |
+| **1** | Take out what goes. `kind.rs`, `round.rs`, `prio` with its one change, the ops of §15.2 | this text | 1b, 1c | vectors of the draft and of 1b match |
+| **1b** | Python: rounds and our circuits on the draft's Python | this text | 1 | vectors written |
+| **1c** | The `he` program: rounds, openings, intake; the TLA+ model of rounds | this text | 1 | the model passes, and fails where a rule is left out |
+| **2** | `he-keyholder`, named labels, windows, `HeUnseal`; the preset with `roots:<he domain>`; the ledger's offers in one step | 1c | 3 | a sealed auction round on two logs |
 | **2b** | Sealable domains in `peer-session`: envelope, two cuts, `WindowOpen` | 2 | 3 | a sealed entry opens and folds on two logs |
-| **3a** | Single-person keys; keys, shares and combination with the program | 1a, 1c | 2 | §16.2 passes |
-| **3b** | `he-seal`, predicates, measurement gate (§9.4) | 1a | 3c | numbers recorded, gate decided |
-| **3c** | `he-eval`, jobs, results; ledger `ballot` and `stats` with their laws | 3a | 3b | a ballot end to end |
-| **4** | The ledger's auction with only fills out; scoring in the OS and the kit | 3c | – | an auction with only fills out |
-| **5** | B13 in the program: the relinearisation key, private matching | 3a, review of R3 | 4 | §16 for B13 |
-| **6** | If the gate failed: NTT chip in `wasm-native` and the `ring` word, or a lattice proof. PIR tool around an audited library. Waiting recovery, if wanted | 3b | – | as decided |
+| **3** | Rounds in `packages/he`; the ledger's `ballot` and `stats` with their laws | 1, 1c | 2 | a ballot of 1,000 end to end, one of its voters on a phone |
+| **4** | The ledger's auction with only fills out; scoring in the OS and the kit | 3, the review of `order` | – | an auction with only fills out |
+| **5** | PIR tool around an audited library. Waiting recovery, if wanted | – | – | as decided |
 
 Nothing here is offered for real value before phase 0's review is answered, §16.4 passes and R1 is decided.
 
@@ -1298,12 +1277,14 @@ Nothing here is offered for real value before phase 0's review is answered, §16
 
 | | Risk | What would settle it |
 |---|---|---|
-| **R1** | **Who is a keyholder. Not decided; the owner decides.** (a) Governance names the seats, and can exchange them at each epoch. Everything here can be built so. (b) No fixed list of operators: then a roster is drawn or open to all, and at 4 to 13 seats a draw is not safe (§4.5). That needs a threshold scheme for large committees (Shamir with short coefficients, the 2026 asynchronous constructions), built later in Chronolog when reviewed code exists | the owner's word. The scheme takes any roster of which at most `f` are corrupt. What programs and contracts see (§11.1 requests, §12.2, §12.3) names no seat and would stay under (b) |
-| R2 | Statistical smudging at 2^-41 per key, worst-case bounds | review; a Rényi-divergence argument could cut `κ` by half and multiply capacity, but only with a proof that covers decisional security |
-| R3 | The two-round relinearisation protocol run with subsets as parties | review, and the circular-security assumption stated |
-| R4 | The composition as a whole: RSS with `f + 1` settlement, labelled keys revealed by seed, window parts attested by Merkle roots | review; the TLA+ models cover the protocol, not the cryptography |
-| R5 | `wasm-native` is reviewed by nobody outside, and `he-seal` may be too slow for phones and its proofs too large for big ballots | the measurement gate, and the review of `wasm-native` that Chronolog wants anyway |
+| **R1** | **Who is a keyholder. Not decided; the owner decides.** (a) Governance names the seats, and can exchange them at each epoch. Everything here can be built so. (b) No fixed list of operators: then a roster is drawn or open to all, and at 4 to 13 seats a draw is not safe (§4.5). That needs schemes for large committees: robust sums with Shamir shares for rounds, threshold decryption with Shamir shares for labels, built later in Chronolog when reviewed code exists | the owner's word. The scheme takes any roster of which at most `f` are corrupt. What programs and contracts see (§11.1 requests, §12.2, §12.3) names no seat and would stay under (b) |
+| R2 | **Prio3 whose aggregators are subsets of seats, with one aggregator public, seeds from ML-KEM and a check key that opens afterwards** (§8.3, §8.5, §9.1). Each step is known, the composition is ours. So are openings more than one over the same checked shares | review against the definitions of DPRS23; the TLA+ model covers the order of events, not the cryptography |
+| R3 | Our circuits `order` and `spread`. A mistake in `order` costs money, and no test of ours shows that there is none | review, and a proof in Lean of what §8.2 claims. Until then the auction can do with `numbers` and a deposit for the highest price |
+| R4 | The rest of the composition: RSS with `f + 1` settlement, labelled keys revealed by seed, window parts attested by Merkle roots | review |
+| R5 | VDAF is a draft of a research group and not yet an RFC. `prio` has no audit that we know of. **The gate of the earlier design failed** (§2.3), and nothing here waits for `wasm-native` any more | pin the draft by its vectors; take a new version only with a new tag; an audit of `prio` in the parts used |
 | R6 | Keyholders' work for short windows (129,600 leaves a day each for 10 s windows with `n = 7`, and parts served when asked) | measure; only for domains that have windows, and nothing is posted for a window that nobody wants |
 | R7 | Side channels on devices that hold seeds | the constant-time rule of §4.3, and a review of the crate's secret paths |
-| R8 | Liveness when more than `f` keyholders are away: jobs and windows wait | programs have a time after which everybody is where they were; governance can void a window of a sealable domain |
-| R9 | Encrypted scoring by a server that nobody can check | rule 2 of §8.9 bounds the leak and does not end it; a proof of the answer would |
+| R8 | Liveness when more than `f` keyholders are away: rounds and windows wait. Each of the five steps of §9 needs `f + 1` seats of every subset | programs have a time after which everybody is where they were; governance can void a window of a sealable domain |
+| R9 | Encrypted scoring by a server that nobody can check | rule 2 of §10.3 bounds the leak and does not end it; a proof of the answer would |
+| R10 | **If finality of the domain that is served fails, a contributor can learn the check key and then change what they gave.** So a round is as sound as that finality | it is the assumption of everything else here too; programs with money wait for their domain's final cut |
+| R11 | No phone was measured, nor a seat with thousands of contributions | §16.6, in phase 3 |
