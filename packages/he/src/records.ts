@@ -280,3 +280,10 @@ export function resultValues(rows: readonly Rows['values'][], lengths: readonly 
   let at = 0
   return lengths.map(length => all.slice(at, at += length))
 }
+
+// Matching (§10.4). Whether a shape is taken, with its flood, `he.wasm` decides (`matchBounds`); here only the ranges of each field
+
+export const MatchShape = record({ t: modulus, d: uint(4096, 1), blocks: uint(4096, 1), most: uint(2 ** 31, 1), queryMost: uint(2 ** 31, 1) })
+export type MatchShape = Of<typeof MatchShape>
+export const MatchTally = record({ period: u64(), used: uint() })
+export type MatchTally = Of<typeof MatchTally>

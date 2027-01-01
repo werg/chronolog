@@ -474,6 +474,12 @@ impl Crt {
     }
 }
 
+/// One coefficient from its residues, one for each of the first `level` primes: `[x]_t` of the representative x in (−Q/2, Q/2), and
+/// |x − [x]_t|/t. For an LWE sample that is extracted from a ciphertext (`matching.rs`).
+pub(crate) fn decode_residues(set: Set, level: u8, t: u64, r: &[u32]) -> (i64, u128) {
+    decode(Crt::new(set, level).lift(|i| r[i]), t.trailing_zeros())
+}
+
 /// `[x]_t` and |x − [x]_t|/t, the latter at most 2^128 − 1.
 fn decode(x: Wide, t_bits: u32) -> (i64, u128) {
     let m = centered(x.0[0] as i64, t_bits);

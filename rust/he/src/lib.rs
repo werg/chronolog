@@ -23,7 +23,9 @@ pub mod sample;
 
 // Computation keys, contributions and jobs (§8 to §10)
 pub mod bgv;
+pub mod bounds;
 pub mod circuit;
+pub mod matching;
 pub mod pred;
 pub mod records;
 pub mod rkg;

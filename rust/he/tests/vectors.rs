@@ -22,6 +22,7 @@ use chronolog_he::committee::Committee;
 use chronolog_he::content::content_name;
 use chronolog_he::hash::{h, prf, prf_xof, tag_key, xof, Xof};
 use chronolog_he::lkem::*;
+use chronolog_he::matching::{self, MatchAnswer, MatchQuery, MatchShape, MatchTally};
 use chronolog_he::params::{params, Set};
 use chronolog_he::pred::{holds, Predicate};
 use chronolog_he::records::*;
@@ -41,9 +42,9 @@ use std::sync::OnceLock;
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // Reading the file
 
-const SECTIONS: [&str; 23] = [
+const SECTIONS: [&str; 24] = [
     "params", "hash", "samplers", "ntt", "pack", "committee", "turns", "ceremony", "box", "windows", "lkem", "bounds", "deltas", "b12_n4", "b12_n7", "b13_n4",
-    "single", "predicates", "seal", "reseal", "content", "job", "records",
+    "single", "predicates", "seal", "reseal", "content", "job", "records", "matching",
 ];
 
 fn vectors() -> &'static Value {
@@ -52,7 +53,7 @@ fn vectors() -> &'static Value {
         let path = std::env::var("HE_VECTORS").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/ref/vectors.json").into());
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}. `python3 ref/vectors.py` makes it"));
         let all: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
-        assert_eq!(all["format"], "chronolog-he-vectors/7", "{path}: another format");
+        assert_eq!(all["format"], "chronolog-he-vectors/8", "{path}: another format");
         assert_eq!(all["toy"], false, "{path}: these are of toy rings and no vectors");
         all
     })
@@ -1434,4 +1435,123 @@ fn good_records(s: &At) {
         bits: vec![0xfd, 1],
         outputs: vec![OutputHeader { ctid: d("ct/0"), nu: Nu(1_553_412), level: 4, signed: true, j: vec![0, 5], c0: (1..=8).collect() }],
     });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// §10.4
+
+fn match_shape(x: &At) -> MatchShape {
+    MatchShape { t: x.at("t").num(), d: x.at("d").num(), blocks: x.at("blocks").num(), most: x.at("most").num(), query_most: x.at("queryMost").num() }
+}
+/// The reference's record of another key's query, changed in one field of the public key, which the crate cannot even build.
+fn with_pk_field(query: &MatchQuery, key: &str, value: Val<'static>) -> Vec<u8> {
+    let pk = query.pk.encode();
+    let mut fields = Fields::of(decode(&pk).unwrap()).unwrap();
+    let names = ["v", "set", "t", "s", "kid", "b"];
+    let mut out: Vec<(&str, Val)> = names.iter().map(|n| (*n, fields.take(n).unwrap())).collect();
+    out.iter_mut().filter(|(n, _)| *n == key).for_each(|(_, v)| *v = value.clone());
+    let pk = encode(&map(out));
+    encode(&map(vec![("v", 1u8.into()), ("pk", pk.into()), ("ct", query.ct.encode().into())]))
+}
+
+#[test]
+fn matching_section() {
+    let s = section("matching");
+    let shapes: Vec<MatchShape> = s.at("shapes").items().iter().map(|x| {
+        let shape = match_shape(x);
+        let b = shape.bounds().unwrap_or_else(|_| x.fail("the crate refuses this shape"));
+        x.at("bytes").is_bytes(&shape.encode());
+        x.at("x").is(b.x);
+        x.at("room").is(b.room);
+        x.at("flood").is(b.flood);
+        shape
+    }).collect();
+    for x in s.at("refused_shapes").items() {
+        x.holds(match_shape(&x).bounds().is_err(), "the crate takes a shape that the reference refuses");
+        x.unchecked("why", "for people");
+    }
+    for x in s.at("flood").items() {
+        let (b, key, k): (u128, [u8; 32], u16) = (x.at("b").num(), x.at("key").fixed(), x.at("k").num());
+        x.at("value").is(matching::flood(b, &mut prf_xof(&key, "match-flood", &k.to_le_bytes())));
+        x.unchecked("rejected_first", "says which case it is");
+    }
+
+    let mut made = Vec::new();
+    for c in s.at("cases").items() {
+        let at: usize = c.at("shape").num();
+        let shape = shapes[at];
+        let (sk, pk) = single_keygen(Set::B12, shape.t, &c.at("seed").fixed()).unwrap();
+        c.at("secret_key").is_bytes(&sk.encode());
+        c.at("kid").is_bytes(pk.kid());
+        c.at("public_key").is_record(&pk);
+        let (q, items): (Vec<i32>, Vec<i32>) = (c.at("q").nums(), c.at("items").nums());
+        let query = matching::ask(&pk, &shape, &q, &c.at("enc_seed").fixed()).unwrap();
+        c.at("query").is_bytes(&query.encode());
+        let asked: Vec<u32> = c.at("asked").nums();
+        let answers = matching::answer(&shape, &query, &items, &asked, &c.at("coins").fixed()).unwrap();
+        let opened = matching::open(sk.clone(), &shape, &answers, &asked).unwrap();
+        let want = c.at("answers");
+        let bounds = shape.bounds().unwrap();
+        for ((w, a), (score, noise)) in want.each(answers.len()).iter().zip(&answers).zip(opened) {
+            let i: u32 = w.at("i").num();
+            w.at("k").is(a.k);
+            w.at("flood").is(matching::flood(bounds.flood, &mut prf_xof(&c.at("coins").fixed(), "match-flood", &a.k.to_le_bytes())));
+            w.at("bytes").is_bytes(&a.encode());
+            w.holds(MatchAnswer::decode(&a.encode()).as_ref() == Ok(a), "the crate does not read its answer back");
+            w.at("score").is(score);
+            w.at("noise").is(noise);
+            let d = shape.d as usize;
+            let dot: i64 = q.iter().zip(&items[i as usize * d..(i as usize + 1) * d]).map(|(x, y)| *x as i64 * *y as i64).sum();
+            w.holds(score == dot, "the score is not the dot product");
+        }
+        made.push((shape, sk, pk, q, query, items));
+    }
+
+    // Queries that the answerer refuses, each made again here
+    let (_, _, pk0, _, query0, _) = made[0].clone();
+    let (shape1, sk1, pk1, q1, query1, items1) = made[1].clone();
+    let (_, other) = single_keygen(Set::B12, shape1.t, &seed("match/other")).unwrap();
+    let reversed: Vec<i32> = q1.iter().rev().copied().collect();
+    let foreign = encrypt(&other, &Plaintext::new(Set::B12, shape1.t, &reversed).unwrap(), &seed("match/enc/1")).unwrap();
+    let mut plus = query1.clone();
+    plus.ct.nu = Nu(plus.ct.nu.0 + 1);
+    let encoded = query1.encode();
+    let mut extra = Fields::of(decode(&encoded).unwrap()).unwrap();
+    let extra = encode(&map(vec![("v", 1u8.into()), ("pk", extra.take("pk").unwrap()), ("ct", extra.take("ct").unwrap()), ("x", 0u8.into())]));
+    let remade: Vec<(usize, Vec<u8>)> = vec![
+        (1, plus.encode()),
+        (0, MatchQuery { pk: pk0.clone(), ct: mod_switch(&query0.ct, 1).unwrap() }.encode()),
+        (1, MatchQuery { pk: pk1.clone(), ct: foreign }.encode()),
+        (1, query0.encode()),
+        (1, with_pk_field(&query1, "s", 4u8.into())),
+        (1, [&query1.encode()[..], &[0]].concat()),
+        (1, extra),
+    ];
+    for (x, (at, bytes)) in s.at("refused_queries").each(remade.len()).iter().zip(remade) {
+        x.at("shape").is(at);
+        x.at("bytes").is_bytes(&bytes);
+        let taken = MatchQuery::decode(&bytes).and_then(|q| matching::check_query(&shapes[at], &q));
+        x.holds(taken.is_err(), "the crate takes a query that the reference refuses");
+        x.unchecked("why", "for people");
+    }
+
+    // The query that the text's attack makes: (0, 1), which decrypts to s
+    let c = s.at("crafted");
+    let mut one = Poly::lift(Set::B12, 4, &[1i64]);
+    ntt(&mut one);
+    let crafted = MatchQuery { ct: Ciphertext { c0: Poly::zero(Set::B12, 4, true), c1: one, ..query1.ct.clone() }, ..query1.clone() };
+    c.at("query").is_bytes(&crafted.encode());
+    let answers = matching::answer(&shape1, &crafted, &items1, &[0], &c.at("coins").fixed()).unwrap();
+    c.at("answer").is_bytes(&answers[0].encode());
+    let opened = matching::open(sk1, &shape1, &answers, &[0]).unwrap();
+    c.at("score").is(opened[0].0);
+    c.at("noise").is(opened[0].1);
+    c.unchecked("plain_product_would_show", "tests/matching.rs shows it with the crate");
+
+    let row = |x: &At| if x.v.is_null() { None } else { Some(MatchTally { period: x.at("period").num(), used: x.at("used").num() }) };
+    for x in s.at("tally").items() {
+        let got = matching::take(row(&x.at("tally")), x.at("period").num(), x.at("cap").num(), x.at("count").num());
+        let want = row(&x.at("out"));
+        x.holds(got.ok() == want, "the crate counts otherwise");
+    }
 }

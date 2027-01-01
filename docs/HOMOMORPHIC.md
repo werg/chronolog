@@ -697,6 +697,60 @@ The person decrypts and also computes the actual noise, which shows an answer wh
 2. **Else the next step is the leak, and has to be the same whatever came.** If a server can tell `r` reactions apart, it learns up to `log2 r` bits for each answer, of any function of `s` and the query that it chose. So the device takes one answer for each query, never says whether one was good, sends nothing back that was computed from a decrypted one, and fetches what it shows in a way that the same server does not see, or fetches the same amount always.
 3. **One key for one session.** What leaks is then about that session's queries alone, and does not add up. These queries are only as secret as rules 1 and 2 keep them.
 
+### 10.4 Matching and scoring: one number for each answer
+
+The person who asks is A, with a B12 key of their own. The one who answers is B, with items of its own. What B gives back is not the product `mul_plain(Enc(q), V)` of §13.6 but **one coefficient of it, extracted as an LWE sample, with noise flooded over just that coefficient**. Given the whole product, A would see `v·V` in every coefficient, with `v` the noise of a query that A made up, and so read `V` (docs/PRIVATE_COMPUTE.md §10.1). Everything here is a function of public whole numbers, a key, the stated coins and the items. Nothing branches on a secret.
+
+**The shape** both agree on beforehand, `MatchShape {v, t, d, blocks, most, queryMost}`, all `uint`:
+
+- `t ∈ {2^16, 2^24, 2^32}`; `d ≥ 1` (the length of the query); `blocks ≥ 1` (how many items of length `d`), `blocks·d ≤ N = 4096`;
+- `most ≥ 1` bounds every entry of every item, `queryMost ≥ 1` every entry of the query, and `d·most·queryMost ≤ t/2 − 1`, so that a score decodes;
+- with `L = blocks·d·most`, `ν = 73,992` (§10.1) and `Q` the product of B12's four primes:
+
+```text
+X     = L·ν + ⌈(L + 1)/2⌉ + ν + 1                the noise of the product and one fresh encryption of zero, by §10.1's rules
+R     = ⌊(Q − t − 1) / (2t)⌋                      the largest noise that decrypts: 2t·R + t < Q
+B     = R − X                                      the flood, uniform in [−B, B]
+```
+
+and it is refused unless `2^40·X ≤ 2B + 1`. `X`, `R` and `B` depend on the shape alone, never on what the items are, so the flood tells nothing of them.
+
+**The query** `MatchQuery {v, pk: bstr, ct: bstr}` holds the canonical bytes of a `PublicKey` and of a `Ciphertext` of it. A encrypts `m_j = q_{d−1−j}` for `j < d` and 0 beyond, with `|q_i| ≤ queryMost`, under fresh coins. B takes a query only if: both records are canonical; the key is of B12, of one person (`s = 1`) and of the shape's `t`; the ciphertext is of that key (same `kid`, `t`, `s`), at level 4; and its `nu` is `ν` exactly. B never reads anything else of it. Whether the ciphertext is really an encryption, and of what, B cannot tell, and the bound below does not need it.
+
+**The answer to item `i`** (`0 ≤ i < blocks`) is at `k = i·d + d − 1`. With `V_{i·d+j} = v_{i,j}` (zero beyond the items) and B's fresh 32 bytes `coins`:
+
+```text
+ĉ     = mul_plain(ct, V)  +  encrypt(pk, 0, PRF(coins, "match-zero", ε))          the operations of §10.1, ciphertext by ciphertext
+c0, c1 = INTT(ĉ0), INTT(ĉ1), per prime
+α_j   = c1_{k−j}  for j ≤ k,      −c1_{N+k−j}  for j > k                           mod each prime; N values
+F     = Flood(B, PRFX(coins, "match-flood", u16le(k)))
+β     = c0_k + t·F                                                                  mod each prime
+Flood(B, stream):  w = bitlen(2B); read ⌈w/8⌉ bytes as a little-endian integer, keep its low w bits x;
+                   if x ≤ 2B give x − B, else read again
+```
+
+So `β + Σ_j α_j·s_j = m_k + t·(v_k + F) (mod Q)`, where `m_k = Σ_j q_j·v_{i,j}` and `|v_k| ≤ X`. One product serves every item that is asked for at once. Each answer counts once against the cap below.
+
+`MatchAnswer {v, kid: bstr32, t: uint, k: uint, a: bstr53248, b: bstr13}`: `a` is `pack_26` of the `α` for each prime, prime-major, not in the NTT domain; `b` is `pack_26` of the four residues of `β`, prime 0 first, one run of 104 bits. Every residue is below its prime. The answer stays at all four primes (53 KB): B12's primes are 1 modulo 2^16 but not modulo 2^24, so switching to two of them would also scale the message, and 26 KB saved is not worth a second rule.
+
+**Opening.** A refuses an answer of another `kid` or `t`, or at a `k` that it did not ask for. Else `x = [β + Σ α_j·s_j]_Q` by CRT, the score is `[x]_t`, and the noise `|x − [x]_t| / t`. More noise than `R` is refused. That is no check of B (§10.3): `(0, e_j)` has noise 0 and decrypts to `s_j`, so the rules of §10.3 hold as they stand, and a key for each query if anything computed from the score goes back to B.
+
+**What A can learn, whatever it sends.** The answer has two parts, and they are held for different reasons:
+
+- **The numbers, `β`: a bound on information, with no assumption.** For everything else fixed, `β = c + t·F (mod Q)`, and since `t` is invertible modulo the odd `Q`, the `2B + 1` values of `F` give `2B + 1` different residues. So each value of `β` has probability `1/(2B + 1)` or 0, whatever `b`, the query or A's earlier answers were. Guessing anything about B's items after `r` answers succeeds at most `(Q/(2B + 1))^r` times as often as before: `log2(Q/(2B + 1))` bits an answer, which is `log2 t` to within `10^−4` of a bit (24 for `t = 2^24`). A malformed query gains nothing over an honest one with a freely chosen query.
+- **The vector `α`: hidden only under RLWE.** `α` is extracted from `c1·V + â·u' + t·e1'`, with `â` from the hash of `kid` and `u'`, `e1'` fresh from B's coins. That is pseudorandom if RLWE with secret `u'` is hard. It holds whatever `pk.b` A chose, since `b` does not enter `c1`.
+- **Bits add up over answers**, across A's keys and devices. So B answers at most `cap` items for each person and period, counted by the person mark of Spec 13 and not by key: `MatchTally {period: u64, used: uint}` is B's own row for that person, and it is written, with the answers counted, **before** any answer goes out. `take(tally, period, cap, count)`: with no row or one of an earlier period, `used` starts at 0 in `period`; a row of a later period is refused (a clock that went back); `used + count > cap` is refused; else the row becomes `{period, used + count}`. A vector of int8 with `d = 512` has 4,096 bits, which about 171 answers of 24 bits read.
+
+**What an honest A's view says of B's noise.** `v_k` is a function of `b` and shifts a flood that is uniform on `2B + 1` points by at most `X`: the distance from a view without it is at most `X/(2B + 1)`.
+
+| `t` | items | `L` | `X` | `B` | distance | bits an answer |
+|---|---|---|---|---|---|---|
+| 2^16 | int4 (±7), `d` = 512, one block | 3,584 | 2^27.98 | 2^86.88 | 2^−59.9 | 16.0 |
+| 2^24 | int8 (±127), `d` = 512, one block | 65,024 | 2^32.16 | 2^78.88 | 2^−47.7 | 24.0 |
+| 2^24 | int8, `d` = 512, eight blocks | 520,192 | 2^35.16 | 2^78.88 | 2^−44.7 | 24.0 |
+| 2^32 | int8, `d` = 256, one block | 32,512 | 2^31.16 | 2^70.88 | 2^−40.7 | 32.0 |
+| 2^32 | int8, `d` = 512, one block | | | | 2^−39.7 | **refused** |
+
 ---
 
 ## 11. Formats and tags
@@ -757,6 +811,10 @@ Cryptographic objects:
 | `Ciphertext` | `v, kid: bstr32, t: uint, nu: bstr16` (big-endian), `c: bstr` (`ĉ0` then `ĉ1`, each prime-major) |
 | `SecretKey` | `v, t: uint, seed: bstr32` |
 | `Plaintext` | `v, t: uint, coeffs: bstr` (`N` values, `i32` little-endian, centered) |
+| `MatchShape` | `v, t, d, blocks, most, queryMost`, all `uint`, in the ranges of §10.4 |
+| `MatchQuery` | `v, pk: bstr, ct: bstr` (the canonical bytes of a `PublicKey` and a `Ciphertext`) |
+| `MatchAnswer` | `v, kid: bstr32, t: uint, k: uint (below 4,096), a: bstr53248, b: bstr13` (§10.4) |
+| `MatchTally` | `v, period: u64, used: uint`: the answerer's own row for one person mark |
 | `LkemCt` | `v, lid: bstr32, c1: bstr3328, c0: bstr832` |
 | `SealedPayload` | `v, day: u64, window: uint, kem: LkemCt, body: bstr` |
 | `SealedContent` | `v, kem: LkemCt, body: bstr` (§7.2) |
@@ -789,7 +847,7 @@ boxId         = H("lk-ct", bytes(LkemCt))
 
 Every `T(tag)` of this document, all under `chronolog/he/v1/`:
 
-`domain`, `roster`, `eid`, `rid`, `lid`, `lid-win`, `label`, `check`, `check-key`, `intake`, `intake-list`, `give`, `give-seed`, `opening`, `row`, `inputs`, `win-leaf`, `win-part`, `merkle`, `sk-s`, `sk-e`, `seed-commit`, `seen`, `seeds`, `box`, `box-stream`, `box-mac`, `lk-crs`, `lk-pk`, `lk-coins`, `lk-ct`, `lk-key`, `reseal`, `reseal-stream`, `post`, `own`, `kid`, `bgv-crs`, `enc-u`, `enc-e0`, `enc-e1`.
+`domain`, `roster`, `eid`, `rid`, `lid`, `lid-win`, `label`, `check`, `check-key`, `intake`, `intake-list`, `give`, `give-seed`, `opening`, `row`, `inputs`, `win-leaf`, `win-part`, `merkle`, `sk-s`, `sk-e`, `seed-commit`, `seen`, `seeds`, `box`, `box-stream`, `box-mac`, `lk-crs`, `lk-pk`, `lk-coins`, `lk-ct`, `lk-key`, `reseal`, `reseal-stream`, `post`, `own`, `kid`, `bgv-crs`, `enc-u`, `enc-e0`, `enc-e1`, `match-zero`, `match-flood`.
 
 A tag has one meaning under `H` and `XOF`, and may have another under `PRF` with a secret key. A new use takes a new tag. A change of any rule after the first release takes `v2`.
 
@@ -1142,6 +1200,16 @@ Input and output of each op are canonical CBOR. **Inputs are maps** with no `v`,
 | 25 | `open_share` | `{round, committee, rank?, seed?, opening, inputs, counted}`; without `rank` and `seed` aggregator 0 | `bstr` |
 | 26 | `add_shares` | `{a, b}` | `bstr` |
 | 27 | `numbers` | `{shares: [bstr]}` | `[uint]` |
+
+Matching (§10.4) has the same numbers in the module that is built now, after its 36 ops of the earlier design (`rust/he/src/wasm.rs`):
+
+| op | name | in | out |
+|---|---|---|---|
+| 37 | `match_bounds` | `{shape}`, a `MatchShape` | `{x, room, flood}`, each `bstr16` |
+| 38 | `match_query` | `{shape, pk, q: [int], seed}` | `MatchQuery` |
+| 39 | `match_answer` | `{shape, query, items: [int], asked: [uint], coins}` | `[bstr]`, a `MatchAnswer` for each item asked |
+| 40 | `match_open` | `{shape, sk, answers: [bstr], asked: [uint]}` | `[{score: int, noise: bstr16}]` |
+| 41 | `match_take` | `{tally: bstr or null, period, cap, count}` | `MatchTally` |
 
 ### 15.3 TypeScript (`@chronolog/he`)
 

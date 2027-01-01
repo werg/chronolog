@@ -26,6 +26,7 @@
     "rust/he/Cargo.lock",
     "rust/he/Cargo.toml",
     "rust/he/src/bgv.rs",
+    "rust/he/src/bounds.rs",
     "rust/he/src/ceremony.rs",
     "rust/he/src/circuit.rs",
     "rust/he/src/codec.rs",
@@ -36,6 +37,7 @@
     "rust/he/src/kind.rs",
     "rust/he/src/lib.rs",
     "rust/he/src/lkem.rs",
+    "rust/he/src/matching.rs",
     "rust/he/src/params.rs",
     "rust/he/src/pred.rs",
     "rust/he/src/records.rs",
@@ -48,6 +50,6 @@
     "rust/he/src/validity.rs",
     "rust/he/src/wasm.rs"
   ],
-  "sourceSha256": "0273f66fa995077fef964d70ecaeb42024a8a73772396057f40578d7afef8054",
-  "wasmSha256": "235a3a5dcfcae2535dc224f6254924e25d1ff6e247bb288ccd316115cafee13a"
+  "sourceSha256": "a00c8998e7eb6708bbf88c22bfcdd4881550a491e99341ba0cf8570a439d05d2",
+  "wasmSha256": "22e1ba7836df20255f470bd1b838a05978110bb38289139fe43918581d60ca7f"
 }

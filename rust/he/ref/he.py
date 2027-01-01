@@ -899,6 +899,172 @@ def single_relin(ps, seed):
 def secret_key_bytes(ps, t, seed): return cbor.encode({"v": 1, "set": ps.name, "t": t, "seed": seed})
 
 
+# --- 10.4 matching ---
+
+MATCH_T = (1 << 16, 1 << 24, 1 << 32)
+
+
+def match_bounds(t, d, blocks, most, query_most, ps=B12):
+    """(X, R, B) of a shape, from the shape alone. A shape that breaks a rule is refused."""
+    if t not in MATCH_T or min(d, blocks, most, query_most) < 1 or blocks * d > ps.n:
+        raise Refused("shape")
+    if d * most * query_most > t // 2 - 1:
+        raise Refused("a score would not decode")
+    size, nu, big = blocks * d * most, nu_fresh(Shape(ps, t)), product(ps.q)
+    x = size * nu + ceil_div(size + 1, 2) + nu + 1
+    room = (big - t - 1) // (2 * t)
+    flood_by = room - x
+    if x << 40 > 2 * flood_by + 1:
+        raise Refused("too little room for the flood")
+    return x, room, flood_by
+
+
+@dataclass(frozen=True)
+class MatchShape:
+    """Every one that exists is a good one. `ps` is B12, and something else only over toy rings."""
+    t: int
+    d: int
+    blocks: int
+    most: int
+    query_most: int
+    ps: Params = B12
+
+    def __post_init__(self): self.bounds()
+    def bounds(self): return match_bounds(self.t, self.d, self.blocks, self.most, self.query_most, self.ps)
+
+
+def shape_bytes(shape):
+    return cbor.encode({"v": 1, "t": shape.t, "d": shape.d, "blocks": shape.blocks, "most": shape.most, "queryMost": shape.query_most})
+
+
+def flood(b, stream):
+    """Uniform in [-b, b]."""
+    w = (2 * b).bit_length()
+    while True:
+        x = int.from_bytes(stream.read(ceil_div(w, 8)), "little") & (1 << w) - 1
+        if x <= 2 * b:
+            return x - b
+
+
+def _fields(data, **kinds):
+    """The fields of a canonical record with `v: 1` and just these: int, str, bytes, or the length of a byte string."""
+    try:
+        r = cbor.decode(data)
+    except (ValueError, TypeError) as e:
+        raise Refused("not canonical") from e
+    if type(r) is not dict or set(r) != {"v", *kinds} or type(r["v"]) is not int or r["v"] != 1:
+        raise Refused("fields")
+    for name, kind in kinds.items():
+        x = r[name]
+        if not (type(x) is bytes and len(x) == kind if type(kind) is int else type(x) is kind) or type(x) is int and x < 0:
+            raise Refused(name)
+    return r
+
+
+def query_bytes(pk, ct): return cbor.encode({"v": 1, "pk": pk.bytes(), "ct": ct.bytes()})
+
+
+def match_query(pk, q, d, query_most, enc_seed):
+    """A's side: (ciphertext, MatchQuery). The query lies in reverse, so that a score falls on one coefficient."""
+    if len(q) != d or norm_inf(q) > query_most:
+        raise Refused("query")
+    ct = encrypt(pk, [*reversed(q)] + [0] * (pk.sh.ps.n - d), enc_seed)
+    return ct, query_bytes(pk, ct)
+
+
+def read_query(shape, data):
+    """B's side: (key, ciphertext), or refused. That it is an encryption of anything cannot be seen."""
+    ps, sh = shape.ps, Shape(shape.ps, shape.t)
+    r = _fields(data, pk=bytes, ct=bytes)
+    k = _fields(r["pk"], set=str, kid=32, t=int, s=int, b=bytes)
+    c = _fields(r["ct"], set=str, kid=32, t=int, s=int, level=int, nu=16, c=bytes)
+    if (k["set"], k["t"], k["s"]) != (ps.name, shape.t, 1):
+        raise Refused("the key is not of this shape")
+    if any(c[x] != k[x] for x in ("set", "kid", "t", "s")):
+        raise Refused("the ciphertext is not of this key")
+    if c["level"] != len(ps.q) or int.from_bytes(c["nu"], "big") != nu_fresh(sh):
+        raise Refused("the ciphertext is not a fresh one")
+    half = len(c["c"]) // 2
+    return (PublicKey(sh, k["kid"], unpack_rns(k["b"], ps.n, ps.q)),
+            Ciphertext(sh, k["kid"], len(ps.q), nu_fresh(sh), unpack_rns(c["c"][:half], ps.n, ps.q), unpack_rns(c["c"][half:], ps.n, ps.q)))
+
+
+def match_product(pk, ct, items, coins):
+    """c0 and c1 of the product with a fresh encryption of zero on top, out of the NTT domain."""
+    n = pk.sh.ps.n
+    c = add(mul_plain(ct, [*items] + [0] * (n - len(items))), encrypt(pk, [0] * n, prf(coins, "match-zero")))
+    return inv(c.c0, c.primes), inv(c.c1, c.primes)
+
+
+def extract(c1, k, primes):
+    """alpha with sum alpha_j s_j = coefficient k of c1 * s, for each prime."""
+    return [[row[k - j] if j <= k else -row[len(row) + k - j] % q for j in range(len(row))] for row, q in zip(c1, primes)]
+
+
+def answer_bytes(ps, kid, t, k, alpha, beta):
+    return cbor.encode({"v": 1, "kid": kid, "t": t, "k": k, "a": pack_rns(alpha, ps.q), "b": residues_bytes([[x] for x in beta], ps.q)})
+
+
+def match_answer(shape, query, items, asked, coins, detail=None):
+    """One MatchAnswer for each item in `asked`, all from one product. `detail` takes the floods."""
+    _, _, by = shape.bounds()
+    pk, ct = read_query(shape, query)
+    if len(items) != shape.blocks * shape.d or norm_inf(items) > shape.most:
+        raise Refused("items")
+    if not asked or asked[0] < 0 or asked[-1] >= shape.blocks or any(a >= b for a, b in zip(asked, asked[1:])):
+        raise Refused("asked")
+    if len(coins) != 32:
+        raise Refused("coins")
+    c0, c1 = match_product(pk, ct, items, coins)
+    out, floods = [], []
+    for i in asked:
+        k = i * shape.d + shape.d - 1
+        f = flood(by, prfx(coins, "match-flood", u16(k)))
+        floods.append(f)
+        out.append(answer_bytes(shape.ps, pk.kid, shape.t, k, extract(c1, k, ct.primes), [(row[k] + shape.t * f) % q for row, q in zip(c0, ct.primes)]))
+    if detail is not None:
+        detail.update(floods=floods)
+    return out
+
+
+def read_answer(data, ps=B12):
+    """(kid, t, k, alpha, beta), the last two by prime."""
+    r = _fields(data, kid=32, t=int, k=int, a=bytes, b=bytes)
+    if r["t"] not in MATCH_T or r["k"] >= ps.n:
+        raise Refused("range")
+    bits = [q.bit_length() for q in ps.q]
+    x = int.from_bytes(r["b"], "little")
+    if len(r["b"]) != ceil_div(sum(bits), 8) or x >> sum(bits):
+        raise Refused("length")
+    beta = [x >> sum(bits[:i]) & (1 << w) - 1 for i, w in enumerate(bits)]
+    if any(y >= q for y, q in zip(beta, ps.q)):
+        raise Refused("not canonical")
+    return r["kid"], r["t"], r["k"], unpack_rns(r["a"], ps.n, ps.q), beta
+
+
+def match_open(s, kid, shape, data, asked_k):
+    """A's side: (score, noise). `kid` may be the public key. That it opens says nothing of who made it (§10.3)."""
+    kid = kid.kid if isinstance(kid, PublicKey) else kid
+    of, t, k, alpha, beta = read_answer(data, shape.ps)
+    if (of, t, k) != (kid, shape.t, asked_k):
+        raise Refused("not an answer to this")
+    x = [[(y + sum(a * z for a, z in zip(row, s))) % q] for y, row, q in zip(beta, alpha, shape.ps.q)]
+    (score,), (noise,) = open_coeffs(shape.ps.q, t, x)
+    if abs(noise) > shape.bounds()[1]:
+        raise Refused("noise")
+    return score, abs(noise)
+
+
+def tally_take(tally, period, cap, count):
+    """B's row for one person once `count` more are answered: {period, used}, or None for no row yet. Written before any answer goes out."""
+    if tally and tally["period"] > period:
+        raise Refused("a clock that went back")
+    used = (tally["used"] if tally and tally["period"] == period else 0) + count
+    if used > cap:
+        raise Refused("the cap")
+    return {"period": period, "used": used}
+
+
 # --- 9 predicates and the statement of he-seal ---
 
 @dataclass(frozen=True)

@@ -5,10 +5,12 @@
                                  decrypted and its noise measured on the way) and compares it with the file
 """
 import json
+import math
 import random
 import sys
 import time
 import unittest
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -400,6 +402,128 @@ class Attacks(unittest.TestCase):
         ct = he.encrypt(pk, [5] * 16, b"e" * 32)
         bad = he.Ciphertext(pk.sh, pk.kid, 4, 0, [[0] * 16 for _ in ps.q], [he.ntt([1] + [0] * 15, q) for q in ps.q])
         self.assertEqual([x - 5 for x in he.decrypt(he.add(ct, bad), s)[0]], s)
+
+
+class Matching(unittest.TestCase):
+    """§10.4, over rings of 16: four blocks of four, int4."""
+
+    def setUp(self):
+        self.r, self.ps = random.Random(4), he.toy(he.B12, 16)
+        self.shape = he.MatchShape(T, 4, 4, 7, 7, self.ps)
+        self.s, self.pk = he.single_keygen(self.ps, T, b"s" * 32)
+        self.q, self.items = ([self.r.randint(-7, 7) for _ in range(n)] for n in (4, 16))
+        self.ct, self.query = he.match_query(self.pk, self.q, 4, 7, b"e" * 32)
+
+    def refused(self, f, *args):
+        with self.assertRaises(he.Refused):
+            f(*args)
+
+    def test_scores(self):
+        bound = self.shape.bounds()
+        self.assertEqual(bound[0], he.nu_add(he.nu_mul_plain(he.nu_fresh(self.pk.sh), 16 * 7), he.nu_fresh(self.pk.sh)))
+        for items in (self.items, [7] * 16, [-7] * 16, [0] * 16):
+            detail = {}
+            answers = he.match_answer(self.shape, self.query, items, [0, 1, 3], b"c" * 32, detail)
+            for i, f, data in zip((0, 1, 3), detail["floods"], answers):
+                score, noise = he.match_open(self.s, self.pk, self.shape, data, 4 * i + 3)
+                self.assertEqual(score, sum(x * y for x, y in zip(self.q, items[4 * i:])))
+                self.assertLessEqual(abs(noise - abs(f)), bound[0])
+                self.assertLessEqual(noise, bound[1])
+            self.assertEqual(he.match_answer(self.shape, self.query, items, [3], b"c" * 32), answers[2:])     # what else is asked changes nothing
+
+    def test_one_coefficient_is_extracted(self):
+        """beta + <alpha, s> before the flood is that coefficient of c0 + c1 s, at every k."""
+        c0, c1 = he.match_product(self.pk, self.ct, self.items, b"c" * 32)
+        for i, q in enumerate(self.ps.q):
+            whole = [(x + y) % q for x, y in zip(c0[i], he.schoolbook(c1[i], self.s, q))]
+            self.assertEqual([(c0[i][k] + sum(a * x for a, x in zip(he.extract(c1, k, self.ps.q)[i], self.s))) % q for k in range(16)], whole)
+
+    def test_every_value_is_as_likely_or_impossible(self):
+        """What the bound on information rests on, in full for a small modulus: no value of beta has more than one F, whatever c is."""
+        class Bytes:
+            def __init__(self, b): self.b = b
+            def read(self, n): out, self.b = self.b[:n], self.b[n:]; return out
+        big, t = 10007, 16
+        for b in (1, 2, 3, 37, 128, (big - t - 1) // (2 * t)):
+            w = (2 * b).bit_length()
+            drawn = []
+            for x in range(1 << w):                      # each first draw once, with zeros after it for a second
+                stream = Bytes(x.to_bytes(he.ceil_div(w, 8), "little") + bytes(2))
+                f = he.flood(b, stream)
+                if len(stream.b) == 2:
+                    drawn.append(f)
+            self.assertEqual(drawn, list(range(-b, b + 1)))
+            for c in (0, 1, big // 2, big - 1, *(self.r.randrange(big) for _ in range(20))):
+                self.assertEqual(len({(c + t * f) % big for f in drawn}), 2 * b + 1)
+
+    def test_shapes_of_the_text(self):
+        for x, size, by, far in (((1 << 16, 512, 1, 7, 7), 27.98, 86.88, 59.9), ((1 << 24, 512, 1, 127, 127), 32.16, 78.88, 47.7),
+                                 ((1 << 24, 512, 8, 127, 127), 35.16, 78.88, 44.7), ((1 << 32, 256, 1, 127, 127), 31.16, 70.88, 40.7)):
+            noise, room, b = he.match_bounds(*x)
+            self.assertEqual((round(math.log2(noise), 2), round(math.log2(b), 2), round(math.log2((2 * b + 1) / noise), 1)), (size, by, far))
+            sh = he.Shape(he.B12, x[0])
+            self.assertTrue(he.fits(sh, room, 4) and not he.fits(sh, room + 1, 4) and noise + b == room)
+            self.assertLess(abs(math.log2(he.product(he.B12.q) / (2 * b + 1)) - math.log2(x[0])), 1e-4)
+        for x, _ in vectors.BAD_SHAPES:
+            self.refused(he.match_bounds, *x)
+            self.refused(he.MatchShape, *x)
+
+    def test_queries_that_b_refuses(self):
+        pk, ct, sh = self.pk, self.ct, self.pk.sh
+        he.read_query(self.shape, self.query)
+        good = cbor.decode(self.query)
+        for bad in (he.query_bytes(pk, replace(ct, nu=ct.nu + 1)), he.query_bytes(pk, replace(ct, nu=ct.nu - 1)), he.query_bytes(pk, he.mod_switch(ct)),
+                    he.query_bytes(pk, replace(ct, kid=bytes(32))), he.query_bytes(replace(pk, sh=replace(sh, s=4)), ct), he.query_bytes(pk, replace(ct, sh=replace(sh, s=4))),
+                    he.query_bytes(pk, replace(ct, sh=replace(sh, t=1 << 24))), he.query_bytes(replace(pk, b=[[q] + [0] * 15 for q in self.ps.q]), ct),
+                    self.query + b"\0", self.query[:-1], b"", b"\x01", cbor.encode({**good, "x": 0}), cbor.encode({**good, "v": 2}), cbor.encode({**good, "v": True}),
+                    cbor.encode({**good, "pk": 1}), cbor.encode({"v": 1, "pk": good["pk"]}), cbor.encode({**good, "ct": good["ct"] + b"\0"})):
+            self.refused(he.read_query, self.shape, bad)
+        other = he.single_keygen(self.ps, 1 << 24, b"s" * 32)[1]
+        self.refused(he.read_query, self.shape, he.match_query(other, self.q, 4, 7, b"e" * 32)[1])
+        for q in ([8, 0, 0, 0], [0] * 3, [0] * 5):
+            self.refused(he.match_query, pk, q, 4, 7, b"e" * 32)
+
+    def test_what_else_is_refused(self):
+        for asked in ([], [4], [-1, 0], [1, 0], [1, 1]):
+            self.refused(he.match_answer, self.shape, self.query, self.items, asked, b"c" * 32)
+        for items in ([8] + [0] * 15, [0] * 15, [0] * 17):
+            self.refused(he.match_answer, self.shape, self.query, items, [0], b"c" * 32)
+        data, = he.match_answer(self.shape, self.query, self.items, [1], b"c" * 32)
+        good = cbor.decode(data)
+        self.assertEqual(he.read_answer(data, self.ps)[:3], (self.pk.kid, T, 7))
+        for kid, k in ((bytes(32), 7), (self.pk, 3)):
+            self.refused(he.match_open, self.s, kid, self.shape, data, k)
+        for field in ({"kid": bytes(32)}, {"t": 1 << 24}, {"t": 1 << 20}, {"k": 3}, {"k": 16}, {"b": good["b"] + b"\0"}, {"b": b"\xff" * 13}, {"a": good["a"][:-1]}, {"a": b"\xff" * len(good["a"])}, {"x": 0}):
+            self.refused(he.match_open, self.s, self.pk, self.shape, cbor.encode({**good, **field}), 7)
+
+    def test_more_noise_than_decrypts_is_refused(self):
+        """Just one value of x has it: the very middle of Q."""
+        room, big, zero = self.shape.bounds()[1], he.product(self.ps.q), [[0] * 16 for _ in self.ps.q]
+
+        def opened(x): return he.match_open(self.s, self.pk, self.shape, he.answer_bytes(self.ps, self.pk.kid, T, 3, zero, [x % q for q in self.ps.q]), 3)
+        self.assertEqual((opened(T * room), opened(-T * room)), ((0, room), (0, room)))
+        self.assertEqual(opened(5 - 7 * T), (5, 7))
+        self.refused(opened, (big - 1) // 2)
+
+    def test_a_crafted_query(self):
+        """(0, 1) passes as a query. The whole product gives up every item; one coefficient of it gives one number."""
+        bad = vectors.crafted_ct(self.pk)
+        whole = he.decrypt(he.mul_plain(bad, self.items), self.s)[0]
+        self.assertEqual(whole, he.schoolbook(self.s, self.items))
+        self.assertEqual(vectors.divide_by_secret(whole, self.s, self.ps), self.items)
+        data, = he.match_answer(self.shape, he.query_bytes(self.pk, bad), self.items, [1], b"c" * 32)
+        self.assertEqual(he.match_open(self.s, self.pk, self.shape, data, 7)[0], whole[7])
+
+    def test_the_cap(self):
+        row, answered = None, 0
+        for period, count in ((1, 3), (1, 4), (1, 4), (1, 3), (1, 1), (2, 10), (2, 1), (1, 1), (3, 11), (3, 0)):
+            try:
+                row = he.tally_take(row, period, 10, count)
+                answered += count
+            except he.Refused:
+                pass
+            self.assertLessEqual(row["used"], 10)
+        self.assertEqual((row, answered), ({"period": 3, "used": 0}, 20))
 
 
 class Vectors(unittest.TestCase):

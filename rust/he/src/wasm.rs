@@ -43,6 +43,11 @@
 //! | 34 `window_public` | `{n, f, eid, domain, windowMs, day, window, parts: [[Poly, [[seat, root, path]]]]}`: for every rank in order its part and the proofs of `f + 1` members | `{b: Poly, pkid}` |
 //! | 35 `reseal` | `{seed, lid, next, b: Poly}`: `seed_A`, the old label, the next one and its key | `bstr` |
 //! | 36 `reseal_open` | `{lid, seeds, sealed}`: the next label, the seeds of all its subsets, what was sealed to it | `[bstr32 or null]` |
+//! | 37 `match_bounds` | `{shape}`: a `MatchShape` (§10.4) | `{x, room, flood}`, each `bstr16` |
+//! | 38 `match_query` | `{shape, pk, q: [int], seed}` | `MatchQuery` |
+//! | 39 `match_answer` | `{shape, query, items: [int], asked: [uint], coins}` | `[bstr]`, a `MatchAnswer` for each item asked |
+//! | 40 `match_open` | `{shape, sk, answers: [bstr], asked: [uint]}` | `[{score: int, noise: bstr16}]` |
+//! | 41 `match_take` | `{tally: bstr or null, period, cap, count}`: the answerer's row for one person mark | `MatchTally` |
 
 use crate::bgv::{self, Ciphertext, KeyShape, Plaintext, PublicKey, RelinKey, SecretKey};
 use crate::ceremony::{self, PartProof};
@@ -50,6 +55,7 @@ use crate::circuit::{self, Input, Job, JobHeader};
 use crate::codec::{decode, encode, map, read_ranked, Fields, LkemCt, Record, Val};
 use crate::committee::Committee;
 use crate::lkem;
+use crate::matching::{self, MatchAnswer, MatchQuery, MatchShape, MatchTally};
 use crate::params::Set;
 use crate::records::{pack_residues, unpack_residues, Contribution};
 use crate::ring::{pack, unpack, Poly};
@@ -90,6 +96,13 @@ fn shape(f: &mut Fields) -> Result<KeyShape> {
     shape.check()?;
     Ok(shape)
 }
+/// Whole numbers that fit in `i32`.
+fn ints(f: &mut Fields, key: &str) -> Result<Vec<i32>> {
+    f.take(key)?.array()?.into_iter().map(|v| i32::try_from(v.int()?).map_err(|_| BAD)).collect()
+}
+fn uints(f: &mut Fields, key: &str) -> Result<Vec<u32>> {
+    f.take(key)?.array()?.into_iter().map(Val::u32).collect()
+}
 fn list<'a, T: Into<Val<'a>>>(of: impl IntoIterator<Item = T>) -> Val<'a> {
     Val::Array(of.into_iter().map(Into::into).collect())
 }
@@ -119,7 +132,8 @@ fn eval(f: &mut Fields) -> Result<Vec<u8>> {
     let (job_ref, job, pk): (B32, Job, PublicKey) = (f.take("ref")?.fixed()?, record(f, "job")?, record(f, "pk")?);
     let shape = shape(f)?;
     let rlk = f.maybe("rlk").map(|r| RelinKey::decode(&r.bytes()?)).transpose()?;
-    fn read(v: Val<'_>) -> Result<(Option<Contribution>, Cow<'_, [u8]>, Option<[u8; 128]>)> {
+    type Read<'a> = (Option<Contribution>, Cow<'a, [u8]>, Option<[u8; 128]>);
+    fn read(v: Val<'_>) -> Result<Read<'_>> {
         let mut f = Fields::of(v)?;
         let (row, proved) = (f.take("row")?, f.take("proved")?);
         // Anybody may have written the row, so bytes that are none are no error
@@ -278,6 +292,32 @@ pub fn call(op: u32, input: &[u8]) -> Result<Vec<u8>> {
             let (sk, pk) = lkem::lk_secret(&f.take("lid")?.fixed()?, &seeds(f)?);
             let open: Vec<Option<B32>> = bytes(f, "sealed")?.iter().map(|s| lkem::lk_reseal_open(&sk, &pk, s)).collect();
             maybe_keys(&open)
+        }
+        37 => {
+            let b = record::<MatchShape>(f, "shape")?.bounds()?;
+            let wide = |x: u128| Val::from(x.to_be_bytes().to_vec());
+            encode(&map(vec![("x", wide(b.x)), ("room", wide(b.room)), ("flood", wide(b.flood))]))
+        }
+        38 => {
+            let (shape, pk): (MatchShape, PublicKey) = (record(f, "shape")?, record(f, "pk")?);
+            matching::ask(&pk, &shape, &ints(f, "q")?, &f.take("seed")?.fixed()?)?.encode()
+        }
+        39 => {
+            let (shape, query): (MatchShape, MatchQuery) = (record(f, "shape")?, record(f, "query")?);
+            let (items, asked, coins) = (ints(f, "items")?, uints(f, "asked")?, f.take("coins")?.fixed()?);
+            encode(&list(matching::answer(&shape, &query, &items, &asked, &coins)?.iter().map(|a| a.encode())))
+        }
+        40 => {
+            let (shape, sk): (MatchShape, SecretKey) = (record(f, "shape")?, record(f, "sk")?);
+            let answers = bytes(f, "answers")?.iter().map(|a| MatchAnswer::decode(a)).collect::<Result<Vec<_>>>()?;
+            let opened = matching::open(sk, &shape, &answers, &uints(f, "asked")?)?;
+            encode(&list(opened.into_iter().map(|(score, noise)| map(vec![("score", score.into()), ("noise", noise.to_be_bytes().to_vec().into())]))))
+        }
+        41 => {
+            let tally = f.take("tally")?;
+            let tally = if tally.is_null() { None } else { Some(MatchTally::decode(&tally.bytes()?)?) };
+            let (period, cap, count) = (f.take("period")?.uint()?, f.take("cap")?.u32()?, f.take("count")?.u32()?);
+            matching::take(tally, period, cap, count)?.encode()
         }
         _ => return Err(BAD),
     };

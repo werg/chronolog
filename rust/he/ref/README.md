@@ -22,7 +22,13 @@ While the vectors are made, every ciphertext in them is decrypted with the whole
 
 ## What the document leaves open (F)
 
-Nothing that is known of now.
+Of §10.4, and how it is read here:
+
+- **The records of a key and a ciphertext.** §10.1 and §11.1 no longer give them `set`, `s` and `level`, nor the set's name to `"own"`, while §10.4 has B check all three. Here they are as they were, with these fields and with the name.
+- `count` 0 is taken from a tally like any other, also with no row, and never for a period that is over.
+- `asked` is not empty and strictly ascending. All answers of one call come from one product and the same `coins`, and each is what it would be were it asked for alone.
+- The noise that A is shown is `|x − [x]_t| / t`, without a sign. A score above `d·most·queryMost` is not refused, as the text does not ask for it.
+- A `MatchAnswer` with a `t` that is none of the three is refused on reading, before it is compared with what was asked.
 
 Checked and found right: every prime, every `ψ`, `L_s`, `L_e`, `ν_fresh`, all entries of both tables of §8.7 and the numbers of §4.5 and §13.4 that rest on them, the relinearisation identity with `ε_rlk`, every rule for `ν` at its edges, that the one rounding stays within `ρ`, and the table of message bounds over random circuits on true integers.
 
@@ -30,7 +36,7 @@ Taken as meant: integers in samplers are little-endian; samplers that share a st
 
 ## The layout of `vectors.json`
 
-`{format: "chronolog-he-vectors/7", toy: false, <section>: …}`, keys sorted, always the same bytes. A reader must refuse `toy: true`.
+`{format: "chronolog-he-vectors/8", toy: false, <section>: …}`, keys sorted, always the same bytes. A reader must refuse `toy: true`.
 
 - **Bytes** are a hex string, or `{len, sha256, head}` above 4,096 bytes (`head`: the first 32 bytes in hex). With `--full` all are hex strings.
 - **Integers** that can pass 2^53 (`nu…`, `noise`, smudging, deltas, `t` in `bounds` and `single`) are decimal strings. All others are numbers, also the fields of a predicate, which go up to 2^64 − 1: whoever reads JSON numbers as floats takes the predicate from its `bytes`.
@@ -58,6 +64,7 @@ Taken as meant: integers in samplers are little-endian; samplers that share a st
 | `b12_n4`, `b12_n7` | key parts with their digests, public key, two encryptions with coins, every operation on `ct0` (and `ct1`; the second `mod_switch` is of `ct1`), then shares (`shares[rank][prime][index in j]`) and the combined values |
 | `b13_n4` | both rounds with their digests, `rkg1_sum_digest`, the key and `relin_key_digest`, `tensor` (`d0, d1, d2`), `mul` at levels 5 and 4, two primes dropped, shares, values, and a `job` (laid out as the section `job`) with a dot product and an input left out |
 | `single` | `items`: §13.6 with `t = 2^16` and `2^32`: `sigma`, `SecretKey`, query, blocks of items, answer, scores; `b13`: a person's key of that set with its relinearisation key |
+| `matching` | §10.4, always over the real ring. `shapes`: the record's `bytes`, and `x`, `room`, `flood` (`X`, `R`, `B`). `refused_shapes`. `flood`: `value` for `b` from `PRFX(key, "match-flood", u16le(k))`; `rejected_first`: its first draw was above `2b`. `cases`: `shape` is an index into `shapes`; `q` in its own order, `items` one after the other; each answer with its item `i`, `k`, `F` (`flood`), and the `score` and `noise` that A opens. `refused_queries`, each under `shapes[shape]`, from the keys and queries of `cases`; the other key has the `seed` SHA-256(`chronolog-he-ref/v1/match/other`) and encrypts the same `q` with the same `enc_seed`, and the unknown field is `x: 0`. `crafted`: the pair `(0, 1)` as a query to the items of case 1; `plain_product_would_show` holds the first four entries of them, worked out from the whole product divided by `s`, which is why one coefficient is extracted. `tally`: `out` is null where it is refused. `t`, `score` and the tallies are numbers, `x`, `room`, `flood`, `b`, `value` and `noise` decimal strings |
 | `predicates` | bytes, `predid`, and plaintexts with the verdict |
 | `seal` | `SealInput` and the 128 bytes of stdout |
 | `reseal` | four seeds of an old label sealed to a new one: `requests` (old, new), `m`, `payload`, `digest`, and what it opens to |

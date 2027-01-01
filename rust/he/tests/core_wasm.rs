@@ -139,3 +139,38 @@ fn what_makes_no_sense_is_refused_and_never_panics() {
     assert!(ask(31, vec![("tag", "eid".into()), ("x", vec![1u8].into())]).is_ok());
     assert!(ask(31, vec![("tag", "eid".into()), ("x", vec![1u8].into()), ("y", Val::Null)]).is_err());
 }
+
+/// Matching through the module (§10.4): shape, query, answers, opening, and the answerer's row.
+#[test]
+fn matching_through_the_module() {
+    use chronolog_he::matching::{MatchShape, MatchTally};
+    let shape = MatchShape { t: 1 << 16, d: 4, blocks: 2, most: 7, query_most: 7 }.encode();
+    let bounds = ask(37, vec![("shape", shape.clone().into())]).unwrap();
+    assert_eq!(field(&bounds, "room").len(), 16);
+    let pair = ask(1, vec![("set", "B12".into()), ("t", 65536u32.into()), ("seed", (&K).into())]).unwrap();
+    let (sk, pk) = (field(&pair, "sk"), field(&pair, "pk"));
+    let ints = |v: &[i32]| Val::Array(v.iter().map(|x| (*x).into()).collect());
+    let query = ask(38, vec![("shape", shape.clone().into()), ("pk", pk.into()), ("q", ints(&[1, -2, 3, 7])), ("seed", (&[3u8; 32]).into())]).unwrap();
+    let answers = ask(39, vec![
+        ("shape", shape.clone().into()), ("query", query.clone().into()), ("items", ints(&[1, 1, 1, 1, 2, 0, -1, 7])),
+        ("asked", Val::Array(vec![0u8.into(), 1u8.into()])), ("coins", (&[4u8; 32]).into()),
+    ]).unwrap();
+    let answers = decode(&answers).unwrap().array().unwrap();
+    let open = |asked: Vec<Val<'static>>| ask(40, vec![
+        ("shape", shape.clone().into()), ("sk", sk.clone().into()), ("answers", Val::Array(answers.clone())), ("asked", Val::Array(asked)),
+    ]);
+    let said = open(vec![0u8.into(), 1u8.into()]).unwrap();
+    let opened = decode(&said).unwrap().array().unwrap();
+    let scores: Vec<i64> = opened.into_iter().map(|o| Fields::of(o).unwrap().take("score").unwrap().int().unwrap()).collect();
+    assert_eq!(scores, [9, 2 - 3 + 49]);
+    assert_eq!(open(vec![1u8.into(), 0u8.into()]), Err(HeError::Job));
+    // More than the cap
+    let row = ask(41, vec![("tally", Val::Null), ("period", 3u8.into()), ("cap", 2u8.into()), ("count", 2u8.into())]).unwrap();
+    assert_eq!(MatchTally::decode(&row).unwrap(), MatchTally { period: 3, used: 2 });
+    assert_eq!(ask(41, vec![("tally", row.into()), ("period", 3u8.into()), ("cap", 2u8.into()), ("count", 1u8.into())]), Err(HeError::Budget));
+    // A shape that is refused
+    let mut bad = shape.clone();
+    let last = bad.len() - 1;
+    bad[last] = 0;
+    assert!(ask(37, vec![("shape", bad.into())]).is_err());
+}

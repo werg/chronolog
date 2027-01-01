@@ -2,13 +2,14 @@
 
   python3 vectors.py                     all sections, to vectors.json beside this file
   python3 vectors.py --only hash,box     some sections, to stdout
-  python3 vectors.py --toy               rings of 16 for B12 and B13, to stdout: a check of this program, no vectors
+  python3 vectors.py --toy               rings of 16 for B12 and B13, to stdout: a check of this program, no vectors (`matching` keeps its real ring)
   python3 vectors.py --full --out FILE   every byte string whole, for finding the first byte that differs
 """
 import argparse
 import json
 import sys
 import time
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -488,6 +489,100 @@ def single():
                                   "relin_key": blob(he.relin_bytes(ps, pk.kid, rlk))}}
 
 
+MATCH_SHAPES = [(1 << 16, 512, 1, 7, 7), (1 << 24, 512, 1, 127, 127), (1 << 24, 512, 8, 127, 127), (1 << 32, 256, 1, 127, 127), (1 << 16, 32, 128, 7, 7)]
+BAD_SHAPES = [((1 << 20, 512, 1, 7, 7), "t is 2^20"), ((1 << 16, 0, 1, 7, 7), "d is 0"), ((1 << 16, 512, 0, 7, 7), "no blocks"), ((1 << 16, 241, 17, 7, 7), "blocks * d is 4097"),
+              ((1 << 16, 512, 1, 0, 7), "most is 0"), ((1 << 16, 512, 1, 7, 0), "queryMost is 0"), ((1 << 16, 512, 1, 8, 8), "a score of 2^15 does not decode"),
+              ((1 << 32, 512, 1, 127, 127), "the flood is too small")]
+
+
+def shape_fields(x): return dict(zip(("t", "d", "blocks", "most", "queryMost"), x))
+
+
+def crafted_ct(pk):
+    """(0, 1) with the bound of a fresh one: it decrypts to s."""
+    ps = pk.sh.ps
+    return he.Ciphertext(pk.sh, pk.kid, len(ps.q), he.nu_fresh(pk.sh), [[0] * ps.n for _ in ps.q], [he.ntt([1] + [0] * (ps.n - 1), q) for q in ps.q])
+
+
+def divide_by_secret(values, s, ps):
+    """The items out of s * V, which is what the whole product of the crafted query decrypts to."""
+    q = next(q for q in ps.q if all(he.ntt(s, q)))                            # s can be divided by there
+    return [he.centered(x, q) for x in he.intt([x * he.pow_inv(y, q) % q for x, y in zip(he.ntt(values, q), he.ntt(s, q))], q)]
+
+
+def matching():
+    """Over the real ring always: the shapes are of B12."""
+    ps, shapes = he.B12, [he.MatchShape(*x) for x in MATCH_SHAPES]
+    out = {"shapes": [], "refused_shapes": [], "flood": [], "cases": [], "refused_queries": [], "tally": []}
+    for x, shape in zip(MATCH_SHAPES, shapes):
+        noise, room, by = shape.bounds()
+        out["shapes"].append({**shape_fields(x), "bytes": he.shape_bytes(shape).hex(), "x": str(noise), "room": str(room), "flood": str(by)})
+    for x, why in BAD_SHAPES:
+        refuses(lambda: he.match_bounds(*x))
+        out["refused_shapes"].append({**shape_fields(x), "why": why})
+
+    key = seed("match/flood")
+    for b in (1, 2, 3, (1 << 78) + 12345, shapes[2].bounds()[2]):
+        for again in (False, True):                      # the first k whose first draw is taken, and the first whose is not
+            for k in range(ps.n):
+                stream = he.prfx(key, "match-flood", he.u16(k))
+                value = he.flood(b, stream)
+                if (stream.consumed > he.ceil_div((2 * b).bit_length(), 8)) == again:
+                    break
+            else:
+                raise AssertionError("no such k")
+            out["flood"].append({"b": str(b), "key": key.hex(), "k": k, "value": str(value), "rejected_first": again})
+
+    made = {}
+    for at, asked in ((0, [0]), (1, [0]), (4, [0, 5, 127])):
+        shape, sd, enc, coins = shapes[at], seed(f"match/{at}"), seed(f"match/enc/{at}"), seed(f"match/coins/{at}")
+        top, d = shape.query_most, shape.d
+        s, pk = he.single_keygen(ps, shape.t, sd)
+        q = [(i * 5 + 3) % (2 * top + 1) - top for i in range(d)]
+        items = [(i * 11 + i // d * 3) % (2 * shape.most + 1) - shape.most for i in range(shape.blocks * d)]
+        ct, query = he.match_query(pk, q, d, top, enc)
+        detail, answers = {}, []
+        for i, data in zip(asked, he.match_answer(shape, query, items, asked, coins, detail)):
+            k = i * d + d - 1
+            score, noise = he.match_open(s, pk, shape, data, k)
+            assert score == sum(x * y for x, y in zip(q, items[i * d:i * d + d])) and noise <= shape.bounds()[1]
+            answers.append({"i": i, "k": k, "flood": str(detail["floods"][len(answers)]), "bytes": blob(data), "score": score, "noise": str(noise)})
+        out["cases"].append({"shape": at, "seed": sd.hex(), "secret_key": he.secret_key_bytes(ps, shape.t, sd).hex(), "kid": pk.kid.hex(), "public_key": blob(pk.bytes()), "q": q, "enc_seed": enc.hex(),
+                             "query": blob(query), "items": items, "coins": coins.hex(), "asked": asked, "answers": answers})
+        made[at] = s, pk, q, items, ct, query
+
+    (_, pk0, _, _, ct0, query0), (s, pk, q, items, ct, query) = made[0], made[1]
+    other = he.single_keygen(ps, shapes[1].t, seed("match/other"))[1]
+    for at, why, data in ((1, "nu is one more", he.query_bytes(pk, replace(ct, nu=ct.nu + 1))),
+                          (0, "level 3", he.query_bytes(pk0, he.mod_switch(ct0))),
+                          (1, "a ciphertext of another key", he.query_bytes(pk, he.encrypt(other, [*reversed(q)] + [0] * (ps.n - len(q)), seed("match/enc/1")))),
+                          (1, "a key of t = 2^16", query0),
+                          (1, "s is 4 in the public key", he.query_bytes(replace(pk, sh=he.Shape(ps, pk.sh.t, 4)), ct)),
+                          (1, "a byte after the end", query + b"\0"),
+                          (1, "a field that is not known", cbor.encode({**cbor.decode(query), "x": 0}))):
+        refuses(lambda: he.read_query(shapes[at], data))
+        out["refused_queries"].append({"shape": at, "why": why, "bytes": blob(data)})
+
+    bad, coins = crafted_ct(pk), seed("match/coins/crafted")
+    data, = he.match_answer(shapes[1], he.query_bytes(pk, bad), items, [0], coins)
+    d = shapes[1].d
+    score, noise = he.match_open(s, pk, shapes[1], data, d - 1)
+    assert score == sum(x * y for x, y in zip(reversed(s[:d]), items))        # one number about the items, of A's choice
+    whole = divide_by_secret(he.decrypt(he.mul_plain(bad, items + [0] * (ps.n - d)), s)[0], s, ps)
+    assert whole == items + [0] * (ps.n - d)                                  # and all of them, were the product given whole
+    out["crafted"] = {"query": blob(he.query_bytes(pk, bad)), "coins": coins.hex(), "answer": blob(data), "score": score, "noise": str(noise), "plain_product_would_show": whole[:4]}
+
+    def row(period, used): return {"period": period, "used": used}
+    for tally, period, cap, count, want in ((None, 7, 10, 3, row(7, 3)), (row(7, 3), 7, 10, 4, row(7, 7)), (row(7, 7), 7, 10, 3, row(7, 10)), (row(7, 7), 7, 10, 4, None), (None, 7, 10, 11, None),
+                                            (row(6, 10), 7, 10, 2, row(7, 2)), (row(8, 0), 7, 10, 1, None), (row(7, 10), 7, 10, 0, row(7, 10)), (None, 7, 10, 0, row(7, 0))):
+        if want:
+            assert he.tally_take(tally, period, cap, count) == want
+        else:
+            refuses(lambda: he.tally_take(tally, period, cap, count))
+        out["tally"].append({"tally": tally, "period": period, "cap": cap, "count": count, "out": want})
+    return out
+
+
 PREDICATES = [
     ({"kind": "range", "lo": -3, "hi": 10, "count": 3}, [([(0, -3), (1, 10)], True), ([(0, -4)], False), ([(2, 11)], False), ([(3, 1)], False)]),
     ({"kind": "range", "lo": 1, "hi": 5, "count": 2}, [([(0, 1), (1, 5)], True), ([(0, 1)], False)]),
@@ -753,7 +848,7 @@ def records():
 
 
 SECTIONS = {"params": params, "hash": hashes, "samplers": samplers, "ntt": ntts, "pack": packing, "committee": committees, "content": contents, "turns": turns, "ceremony": ceremony, "box": boxes,
-            "windows": windows, "lkem": lkem, "bounds": bounds, "deltas": deltas, "b12_n4": b12, "b12_n7": lambda: b12(7, 2), "b13_n4": b13, "single": single,
+            "windows": windows, "lkem": lkem, "bounds": bounds, "deltas": deltas, "b12_n4": b12, "b12_n7": lambda: b12(7, 2), "b13_n4": b13, "single": single, "matching": matching,
             "predicates": predicates, "seal": seal, "reseal": reseals, "job": jobs, "records": records}
 
 
@@ -772,7 +867,7 @@ def main():
     FULL = a.full
     if a.toy:
         use_toys()
-    out = {"format": "chronolog-he-vectors/7", "toy": a.toy}
+    out = {"format": "chronolog-he-vectors/8", "toy": a.toy}
     for name in a.only.split(",") if a.only else SECTIONS:
         t = time.time()
         out[name] = SECTIONS[name]()
