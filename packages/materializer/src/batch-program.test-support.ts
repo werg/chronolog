@@ -36,6 +36,8 @@ export const unnamed = (by: Uint8Array, message: Uint8Array, signature: Uint8Arr
 export const asking = (program: Uint8Array, message: Uint8Array, instructions: number): Uint8Array => of('ask', hexToBytes(computeCasHash(program)), message, BigInt(instructions), program)
 /** `signers`: whose signatures the step holds, as `bound` says it then. */
 export const judged = (module: Uint8Array, message: Uint8Array, row?: string, ...signers: readonly Uint8Array[]): Uint8Array => of('judge', module, message, ...(row === undefined ? [] : [key(row), ...signers]))
+/** Refused as `undeclared` unless the entry declares this content. */
+export const declares = (hash: Uint8Array): Uint8Array => of('declared', hash)
 /** Leave a row in a topic that the fact only adds to. */
 export const offer = (name: string, value: string): Uint8Array => of('offer', key(name), key(value))
 /** Accepted up to this time. */

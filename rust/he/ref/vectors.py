@@ -634,10 +634,18 @@ def jobs():
     assert he.plaintexts_named(named) == [name] and not he.plaintexts_named(job)
     (h1, _), (h2, _) = he.evaluate(job, bytes(32), sh, inputs), he.evaluate(named, bytes(32), sh, inputs, contents={name: p})
     assert h1 == h2
-    steps = [["vote", 24], ["vote"], ["vote", 1, "x"], ["vote", "a"], ["votes", 1], ["vote", -1], [], ["vote", 1], [b"vote", 1], ["a", "vote", 1], ["vote", b"a"]]
+    steps = [["vote", 24], ["vote"], ["vote", 1, "x"], ["vote", "a"], ["votes", 1], ["vote", -1], [], ["vote", 1], [b"vote", 1], ["a", "vote", 1], ["vote", b"a"],
+             ["cast/1/bob"], ["cast/1/al"], ["cast/1/"], ["cast/1"], ["cast/10/al"], [b"cast/1/al"], ["cast/1/al", 2], ["Cast/1/al"], [7], ["x", "cast/1/al"]]
     paths = [he.path_bytes(x) for x in steps]
-    prefixes = [{"prefix": q.hex(), "takes": [x.hex() for x in he.under(q, paths)]} for q in (he.path_bytes(x) for x in (["vote"], ["vote", 1], ["none"]))]
-    assert [len(x["takes"]) for x in prefixes] == [6, 1, 0]
+    prefixes = []
+    for first, begins, count in ((["vote"], None, 6), (["vote", 1], None, 1), (["none"], None, 0), ([], "cast/1/", 4), ([], b"cast/1/", 1), ([], "cast/1", 6), ([], "cast/2/", 0),
+                                 (["vote"], "a", 1), (["vote"], b"a", 1), (["vote"], "ab", 0), (["x"], "cast/", 1)):
+        q = {"prefix": he.path_bytes(first)} | ({} if begins is None else {"begins": begins})
+        takes = he.under(q["prefix"], paths, begins)
+        assert len(takes) == count, (first, begins, len(takes))
+        prefixes.append({"inputs": cbor.encode(q).hex(), "takes": [x.hex() for x in takes]})
+    for begins in ("", b"", 1):
+        refuses(lambda: he.under(he.path_bytes([]), paths, begins))
     return {"key": head, **out, "refused": refused, "named": {"job": cbor.encode(named).hex(), "content": blob(p), "name": name}, "paths": [x.hex() for x in paths], "prefixes": prefixes, "absent": absent(sh, pk, job, inputs, out)}
 
 
@@ -675,6 +683,8 @@ def records():
         "Job/prefix": {"v": 1, "kid": d("kid"), "inputs": {"prefix": he.path_bytes(["vote"])}, "circuit": [["sum", 0], ["pmul", 1, 0, cas], ["scale", 1, 1, -3]], "outputs": [[1, [0, 1, 300]]]},
         "Job/list": {"v": 1, "kid": d("kid"), "inputs": {"list": [he.path_bytes(["vote", x]) for x in (b"a", b"b")]}, "circuit": [["input", 0, 0], ["input", 1, 1], ["mul", 2, 0, 1], ["drop", 65535, 2, 2]],
                      "outputs": [[65535, [7]], ["each", [0]]]},
+        "Job/begins-text": {"v": 1, "kid": d("kid"), "inputs": {"prefix": he.path_bytes([]), "begins": "cast/1/"}, "circuit": [["sum", 0]], "outputs": [[0, [0]]]},
+        "Job/begins-bytes": {"v": 1, "kid": d("kid"), "inputs": {"prefix": he.path_bytes(["bid"]), "begins": b"\xff\x00"}, "circuit": [["sum", 0]], "outputs": [[0, [0]]]},
         "Job/each": {"v": 1, "kid": d("kid"), "inputs": {"prefix": he.path_bytes(["bid"])}, "circuit": [], "outputs": [["each", [3, 4, 5]]]},
         "HeSeen": {"v": 1, "seat": 1, "kind": "job", "domain": "team", "topic": "team/votes", "path": he.path_bytes(["job", 7]), "row": d("row")},
         "HeSubsetMsg": {"v": 1, "kind": "lk-part", "ref": d("lid"), "seat": 1, "items": own, "content": cas},
@@ -711,7 +721,10 @@ def records():
            ("HeEpoch", "no days", but("HeEpoch", days=0)),
            ("KeyRequest", "no budget", but("KeyRequest", dmax=0)), ("KeyRequest", "more than 2^24", but("KeyRequest", dmax=(1 << 24) + 1)), ("KeyRequest", "more than 30 days", but("KeyRequest", life=30 * he.DAY_MS + 1)),
            ("KeyRequest", "L10 is no set of a computation key", but("KeyRequest", set="L10")), ("LabelRequest", "an empty label", but("LabelRequest/row", label=b"")), ("LabelRequest", "65 bytes of label", but("LabelRequest/row", label=bytes(65))),
-           ("Job", "J with a repeat", but("Job/list", outputs=[[2, [7, 7]]])), ("Job", "J is empty", but("Job/list", outputs=[[2, []]])), ("Job", "no output", but("Job/list", outputs=[])),
+           ("Job", "J with a repeat", but("Job/list", outputs=[[2, [7, 7]]])), ("Job", "begins is empty text", but("Job/begins-text", inputs={"prefix": he.path_bytes([]), "begins": ""})),
+           ("Job", "begins is an empty byte string", but("Job/begins-text", inputs={"prefix": he.path_bytes([]), "begins": b""})), ("Job", "begins is a number", but("Job/begins-text", inputs={"prefix": he.path_bytes([]), "begins": 1})),
+           ("Job", "begins with a list", but("Job/list", inputs={"list": [he.path_bytes(["a"])], "begins": "a"})), ("Job", "begins without a prefix", but("Job/begins-text", inputs={"begins": "a"})),
+           ("Job", "J is empty", but("Job/list", outputs=[[2, []]])), ("Job", "no output", but("Job/list", outputs=[])),
            ("Job", "register 65,536", but("Job/list", outputs=[[65536, [7]]])), ("Job", "an operation that is not known", but("Job/list", circuit=[["out", 0]])),
            ("HeSubsetMsg", "a kind that is not known", but("HeSubsetMsg", kind="lk")), ("HeSubsetMsg", "no items", but("HeSubsetMsg", items=[])), ("HeSubsetMsg", "a content that is no name", but("HeSubsetMsg", content="cas:sha256-00")),
            ("HeConfirm", "a kind that is not confirmed", but("HeConfirm", kind="rkg2")), ("HeReveal", "labels out of order", but("HeReveal", labels=[[x, [[first[0], d("seed/0")]]] for x in reversed(lids)])),
@@ -749,7 +762,7 @@ def main():
     FULL = a.full
     if a.toy:
         use_toys()
-    out = {"format": "chronolog-he-vectors/5", "toy": a.toy}
+    out = {"format": "chronolog-he-vectors/6", "toy": a.toy}
     for name in a.only.split(",") if a.only else SECTIONS:
         t = time.time()
         out[name] = SECTIONS[name]()

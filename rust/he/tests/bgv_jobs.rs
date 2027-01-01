@@ -58,7 +58,7 @@ fn each(j: &[u16]) -> JobOutput {
     JobOutput { of: Source::Each, j: j.to_vec() }
 }
 fn job(c: &Committee, circuit: Vec<Op>, outputs: Vec<JobOutput>) -> Job {
-    Job { kid: c.kid, inputs: Inputs::Prefix(path(vec!["vote".into()])), circuit, outputs }
+    Job { kid: c.kid, inputs: Inputs::Prefix { prefix: path(vec!["vote".into()]), begins: None }, circuit, outputs }
 }
 fn run(c: &Committee, job: &Job, from: &[Given]) -> Result<(JobHeader, Vec<Ciphertext>), HeError> {
     eval(&[7; 32], job, &c.shape, &c.pk, None, &inputs(from))
@@ -356,10 +356,39 @@ fn what_lies_below_a_path() {
     for (steps, below) in cases {
         let at = path(steps);
         assert!(!at.starts_with(&vote) || at == vote);
-        assert_eq!(path_below(&vote, &at), Ok(below), "{at:?}");
+        assert_eq!(path_below(&vote, None, &at), Ok(below), "{at:?}");
     }
-    assert_eq!(path_below(&path(vec![]), &vote), Ok(true));
-    assert!(path_below(b"vote/", &vote).is_err() && path_below(&vote, &[1]).is_err());
+    assert_eq!(path_below(&path(vec![]), None, &vote), Ok(true));
+    assert!(path_below(b"vote/", None, &vote).is_err() && path_below(&vote, None, &[1]).is_err());
+}
+
+/// Rows of one step, such as `cast/<round>/<person>`.
+#[test]
+fn a_step_may_have_to_begin_with_something() {
+    let (text, bytes) = (Begins::Text("cast/1/".into()), Begins::Bytes(b"cast/1/".to_vec()));
+    let below = |begins: &Begins, steps: Vec<Val<'static>>| path_below(&path(vec![]), Some(begins), &path(steps)).unwrap();
+    assert!(below(&text, vec!["cast/1/ann".into()]) && below(&text, vec!["cast/1/".into(), 7u8.into()]));
+    assert!(!below(&text, vec!["cast/10/ann".into()]) && !below(&text, vec!["cast/1".into()]) && !below(&text, vec![]));
+    assert!(below(&bytes, vec![b"cast/1/ann".to_vec().into()]));
+    // Of the other kind, and a number
+    assert!(!below(&bytes, vec!["cast/1/ann".into()]) && !below(&text, vec![b"cast/1/ann".to_vec().into()]) && !below(&text, vec![1u8.into()]));
+    // The steps before it are compared whole
+    let under = |steps: Vec<Val<'static>>| path_below(&path(vec!["a".into()]), Some(&text), &path(steps)).unwrap();
+    assert!(under(vec!["a".into(), "cast/1/x".into()]) && !under(vec!["b".into(), "cast/1/x".into()]) && !under(vec!["a".into()]));
+
+    let with = |begins| Job {
+        kid: [1; 32],
+        inputs: Inputs::Prefix { prefix: path(vec![]), begins: Some(begins) },
+        circuit: vec![],
+        outputs: vec![each(&[0])],
+    };
+    for begins in [text.clone(), bytes.clone()] {
+        assert_eq!(Job::decode(&with(begins.clone()).encode()), Ok(with(begins)));
+    }
+    assert_ne!(with(text).encode(), with(bytes).encode());
+    for none in [Begins::Text(String::new()), Begins::Bytes(vec![])] {
+        assert_eq!(Job::decode(&with(none).encode()), Err(HeError::NotCanonical));
+    }
 }
 
 #[test]

@@ -88,13 +88,17 @@ interface Verdict { readonly bytes: Uint8Array | null; readonly needed: Needed }
  */
 interface Elsewhere { readonly most: number; readonly by: Behind; readonly needed: Needed; readonly told: boolean; readonly as: CborValue | undefined }
 
+/** Whether the entry declares this content, by its own list alone. A step of another log whose message doesn't have the list says nothing about it, and there is no verdict. */
+function lists({ declared }: Behind, hash: string, elsewhere: Elsewhere | undefined): boolean {
+  if (elsewhere?.told === false) throw new NoVerdict()
+  return declared.includes(hash)
+}
 /**
- * Whether the entry declares this content. Whoever has the fact that shows a step of another log has only what that one declares, so without it there is no verdict:
+ * Whether the entry declares this content, for whoever then needs the content itself. Whoever has the fact that shows a step of another log has only what that one declares, so without it there is no verdict:
  * nobody may look for it, and a no could convict somebody.
  */
-function declares({ declared }: Behind, module: string, elsewhere: Elsewhere | undefined): boolean {
-  if (elsewhere?.told === false) throw new NoVerdict()
-  if (!declared.includes(module)) return false
+function declares(behind: Behind, module: string, elsewhere: Elsewhere | undefined): boolean {
+  if (!lists(behind, module, elsewhere)) return false
   elsewhere?.needed.modules.add(module)
   if (elsewhere?.by.declared.includes(module) === false) throw new NoVerdict()
   return true
@@ -151,6 +155,7 @@ class Asking implements WordHost {
   ask(): Uint8Array | null { throw new Stopped('message', 'only a fact asks other programs') }
   verdict(): Uint8Array | null { throw new Stopped('message', 'only a fact asks for a verdict') }
   lawShown(): boolean { throw new Stopped('message', 'only a fact asks about shown laws') }
+  declared(): boolean { throw new Stopped('message', 'only a fact asks what its entry declares') }
   zkVerify(): Uint8Array | null { throw new Stopped('message', 'only a fact checks a proof') }
 }
 const NO_NAMES = (): number => { throw new Stopped('message', 'this call is about one topic') }
@@ -230,6 +235,7 @@ class Deciding implements WordHost {
   lawShown(program: Uint8Array, law: Uint8Array): boolean {
     return this.isLawShown(bytesToHex(program), bytesToHex(law))
   }
+  declared(hash: Uint8Array): boolean { return lists(this.behind, bytesToHex(hash), this.elsewhere) }
   zkVerify(certHash: Uint8Array, place: Uint8Array, program: Uint8Array, flags: number, work: FuelMeter): Uint8Array | null {
     const certHex = bytesToHex(certHash)
     if (!declares(this.behind, certHex, this.elsewhere)) return null

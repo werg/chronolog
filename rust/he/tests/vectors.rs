@@ -16,7 +16,7 @@ mod bgv_common;
 use bgv_common::measure;
 use chronolog_he::bgv::*;
 use chronolog_he::ceremony::*;
-use chronolog_he::circuit::{eval, Input, Inputs, Job, JobHeader, JobOutput, Op, Operand, OutputHeader, Source};
+use chronolog_he::circuit::{eval, Begins, Input, Inputs, Job, JobHeader, JobOutput, Op, Operand, OutputHeader, Source};
 use chronolog_he::codec::*;
 use chronolog_he::committee::Committee;
 use chronolog_he::hash::{h, prf, prf_xof, tag_key, xof, Xof};
@@ -51,7 +51,7 @@ fn vectors() -> &'static Value {
         let path = std::env::var("HE_VECTORS").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/ref/vectors.json").into());
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}. `python3 ref/vectors.py` makes it"));
         let all: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
-        assert_eq!(all["format"], "chronolog-he-vectors/5", "{path}: another format");
+        assert_eq!(all["format"], "chronolog-he-vectors/6", "{path}: another format");
         assert_eq!(all["toy"], false, "{path}: these are of toy rings and no vectors");
         all
     })
@@ -767,7 +767,7 @@ impl Made {
     }
     fn last(self) -> Result<(u128, bool, usize), HeError> {
         let outputs = vec![JobOutput { of: Source::Register(self.next() - 1), j: vec![0] }];
-        let job = Job { kid: [0; 32], inputs: Inputs::Prefix(vec![0x80]), circuit: self.circuit, outputs };
+        let job = Job { kid: [0; 32], inputs: Inputs::Prefix { prefix: vec![0x80], begins: None }, circuit: self.circuit, outputs };
         job.messages(Set::B12, &self.inputs).map(|m| (m[0].most, m[0].signed, m[0].len))
     }
     fn input(&mut self, pred: Option<Predicate>) -> u16 {
@@ -1227,8 +1227,17 @@ fn job_section() {
 
     let paths: Vec<Vec<u8>> = s.at("paths").items().iter().map(At::hex).collect();
     for c in s.at("prefixes").items() {
-        let prefix = c.at("prefix").hex();
-        let mut takes: Vec<_> = paths.iter().filter(|p| path_below(&prefix, p).unwrap()).collect();
+        // The map alone is no record, so it is read in a job
+        let (map_of_it, asked) = (c.at("inputs").hex(), Val::Array(vec!["each".into(), Val::Array(vec![0u8.into()])]));
+        let job = map(vec![
+            ("v", 1u8.into()),
+            ("kid", vec![0u8; 32].into()),
+            ("inputs", decode(&map_of_it).unwrap()),
+            ("circuit", Val::Array(vec![])),
+            ("outputs", Val::Array(vec![asked])),
+        ]);
+        let Ok(Job { inputs: Inputs::Prefix { prefix, begins }, .. }) = Job::decode(&encode(&job)) else { c.fail("the crate reads no prefix") };
+        let mut takes: Vec<_> = paths.iter().filter(|p| path_below(&prefix, begins.as_ref(), p).unwrap()).collect();
         takes.sort();
         c.at("takes").is_all_bytes(&takes);
     }
@@ -1357,7 +1366,7 @@ fn good_records(s: &At) {
     s.at("Contribution").is_record(&Contribution { ctx: d("ctx"), ctid: d("ct"), pred, cas: content.clone(), proof: content.clone() });
     s.at("Job/prefix").is_record(&Job {
         kid: d("kid"),
-        inputs: Inputs::Prefix(path(vec!["vote".into()])),
+        inputs: Inputs::Prefix { prefix: path(vec!["vote".into()]), begins: None },
         circuit: vec![Op::Sum { dst: 0 }, Op::Pmul { dst: 1, a: 0, plain: Operand::Content(content.clone()) }, Op::Scale { dst: 1, a: 1, k: -3 }],
         outputs: vec![JobOutput { of: Source::Register(1), j: vec![0, 1, 300] }],
     });
@@ -1367,9 +1376,17 @@ fn good_records(s: &At) {
         circuit: vec![Op::Input { dst: 0, index: 0 }, Op::Input { dst: 1, index: 1 }, Op::Mul { dst: 2, a: 0, b: 1 }, Op::Drop { dst: 65535, a: 2, count: 2 }],
         outputs: vec![JobOutput { of: Source::Register(65535), j: vec![7] }, JobOutput { of: Source::Each, j: vec![0] }],
     });
+    let begins = |prefix, begins| Job {
+        kid: d("kid"),
+        inputs: Inputs::Prefix { prefix: path(prefix), begins: Some(begins) },
+        circuit: vec![Op::Sum { dst: 0 }],
+        outputs: vec![JobOutput { of: Source::Register(0), j: vec![0] }],
+    };
+    s.at("Job/begins-text").is_record(&begins(vec![], Begins::Text("cast/1/".into())));
+    s.at("Job/begins-bytes").is_record(&begins(vec!["bid".into()], Begins::Bytes(vec![0xff, 0])));
     s.at("Job/each").is_record(&Job {
         kid: d("kid"),
-        inputs: Inputs::Prefix(path(vec!["bid".into()])),
+        inputs: Inputs::Prefix { prefix: path(vec!["bid".into()]), begins: None },
         circuit: vec![],
         outputs: vec![JobOutput { of: Source::Each, j: vec![3, 4, 5] }],
     });

@@ -231,7 +231,7 @@ export interface BatchFact extends BatchBytes {
   readonly atMs: number
   /**
    * Content that its author declares, by hash: a log orders a fact once that is there. Only these modules may the fact ask, below it or for a verdict. For any other there is
-   * none, without anybody looking for it, so a name that leads nowhere holds up no log. The id has to cover the list.
+   * none, without anybody looking for it, so a name that leads nowhere holds up no log. Whether a hash is in it a program asks with `declared`. The id has to cover the list.
    */
   readonly content?: readonly string[]
   /** Checked rows of other logs carried by this entry (`docs/SHOWN.md`). Omitted when none. */

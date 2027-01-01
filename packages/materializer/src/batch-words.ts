@@ -78,6 +78,8 @@ export interface WordHost {
   verdict(module: Uint8Array, message: Uint8Array): Uint8Array | null
   /** Whether `program` is currently shown to keep `law` in the log's authority (`AuthorityRegisters.shown`). */
   lawShown(program: Uint8Array, law: Uint8Array): boolean
+  /** Whether the fact's entry declares this content (`BatchFact.content`). It says nothing of what this device has. */
+  declared(hash: Uint8Array): boolean
   /** Verifies a declared `wasm-native/v1` proof bundle (`certHash`) for `(place, program, flags)` and returns canonical CBOR or null. Everything that takes work is charged to `work` before it is done. */
   zkVerify(certHash: Uint8Array, place: Uint8Array, program: Uint8Array, flags: number, work: FuelMeter): Uint8Array | null
 }
@@ -305,6 +307,10 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
   law_shown: [[I32, I32], [I32], (speaker, host, program, law) => {
     speaker.pay(PRICE.word)
     return host.lawShown(speaker.bytes(program, 32), speaker.bytes(law, 32)) ? 1 : 0
+  }],
+  declared: [[I32], [I32], (speaker, host, hash) => {
+    speaker.pay(PRICE.word + PRICE.byte * 32)
+    return host.declared(speaker.bytes(hash, 32)) ? 1 : 0
   }],
   zk_verify: [[I32, I32, I32, I32], [I32], (speaker, host, certHash, place, program, flags) => {
     speaker.pay(PRICE.word + PRICE.byte * 96)

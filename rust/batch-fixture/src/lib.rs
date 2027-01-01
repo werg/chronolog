@@ -488,6 +488,7 @@ fn run(f: &Fact, split: u64) -> Res<V> {
                 }
             }
             "signed" | "unnamed" => code = if words::signed(&bytes(&args, 0), &bytes(&args, 1), &bytes(&args, 2)) { "accepted" } else { "signature" },
+            "declared" => code = if words::declared(&bytes(&args, 0)) { "accepted" } else { "undeclared" },
             "judge" => match words::verdict(&bytes(&args, 0), &bytes(&args, 1)) {
                 Some(said) => answer = said,
                 None => code = "no_verdict",

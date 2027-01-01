@@ -48,6 +48,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- Batch programs have a new word, `declared(hash)`: whether the fact's entry declares that content, answered from the entry alone and nothing is loaded ([Batch programs](docs/BATCH_PROGRAMS.md)). A runner from before refuses a module that imports it, so all devices of a log that binds one need this release.
 - The fold judges outbox messages anew, so all devices of a log that uses them should have this release: an item of `applyOutbox` may hold `id`, `payload`, `source` and `entry`, and the last two have to be the row's (`OUTBOX_ITEM_MISMATCH`). `ackOutbox` takes an expired row without a mark. A number that doesn't fit into a message's head is refused (`OUTBOX_INVALID`) where it was cut off.
 - The fold judges these anew too, so all devices of a log should have this release: a batch command gets the same answer on a device that started from a checkpoint and had not loaded the program of a topic above it; a batch program asks `lawShown` of the law at the entry's place, not of what this device knows by now; a guest's entry for batch programs alone is never counted, and one whose `shown` is refused is; a batch command that only adds becomes its author's last one.
 

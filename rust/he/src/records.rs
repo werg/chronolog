@@ -3,7 +3,7 @@
 //! A `JobHeader` doesn't name its set, but the level of an output does: 4 is B12's and 3 is B13's.
 
 use crate::bgv::{decryption_level, top_level, Ciphertext, KeyShape, Nu, Plaintext, PublicKey, RelinKey, SecretKey, MAX_SCALAR};
-use crate::circuit::{Inputs, Job, JobHeader, JobOutput, Op, Operand, OutputHeader, Source, MOST_COEFFICIENTS, MOST_INPUTS};
+use crate::circuit::{Begins, Inputs, Job, JobHeader, JobOutput, Op, Operand, OutputHeader, Source, MOST_COEFFICIENTS, MOST_INPUTS};
 use crate::codec::{self, ascending, content_name, map, ranked, read_ranked, seat, Fields, Record, Scope, Val};
 use crate::hash::h;
 use crate::params::{params, Set};
@@ -430,10 +430,25 @@ fn read_op(v: Val) -> Result<Op> {
     if args.next().is_none() { Ok(op) } else { Err(BAD) }
 }
 
+fn read_begins(v: Val) -> Result<Begins> {
+    match v {
+        Val::Bytes(b) if !b.is_empty() => Ok(Begins::Bytes(b.into_owned())),
+        Val::Text(t) if !t.is_empty() => Ok(Begins::Text(t.into_owned())),
+        _ => Err(BAD),
+    }
+}
 impl Record for Job {
     fn to_val(&self) -> Val<'_> {
         let inputs = match &self.inputs {
-            Inputs::Prefix(p) => map(vec![("prefix", p.as_slice().into())]),
+            Inputs::Prefix { prefix, begins } => {
+                let mut of = vec![("prefix", prefix.as_slice().into())];
+                match begins {
+                    Some(Begins::Bytes(b)) => of.push(("begins", b.as_slice().into())),
+                    Some(Begins::Text(t)) => of.push(("begins", t.as_str().into())),
+                    None => {}
+                }
+                map(of)
+            }
             Inputs::List(l) => map(vec![("list", Val::Array(l.iter().map(|p| p.as_slice().into()).collect()))]),
         };
         let outputs = self.outputs.iter().map(|o| {
@@ -456,7 +471,7 @@ impl Record for Job {
         f.version()?;
         let mut i = Fields::of(f.take("inputs")?)?;
         let inputs = match i.maybe("prefix") {
-            Some(p) => Inputs::Prefix(p.bytes()?.into_owned()),
+            Some(p) => Inputs::Prefix { prefix: p.bytes()?.into_owned(), begins: i.maybe("begins").map(read_begins).transpose()? },
             None => Inputs::List(i.take("list")?.array()?.into_iter().map(|p| Ok(p.bytes()?.into_owned())).collect::<Result<_>>()?),
         };
         i.done()?;
@@ -711,8 +726,16 @@ pub fn job_ref(topic: &str, path: &[u8], row_value: &[u8]) -> [u8; 32] {
 }
 
 /// Whether a path begins with the steps of `prefix` and has more. Steps are compared and not bytes: a path's CBOR begins with its length, so none
-/// begins with the bytes of a shorter one. Refuses what is not the canonical CBOR of a list.
-pub fn path_below(prefix: &[u8], path: &[u8]) -> Result<bool> {
+/// begins with the bytes of a shorter one. With `begins`, the step after them has to be of its kind and begin with its bytes. Refuses what is not the
+/// canonical CBOR of a list.
+pub fn path_below(prefix: &[u8], begins: Option<&Begins>, path: &[u8]) -> Result<bool> {
     let (prefix, path) = (codec::decode(prefix)?.array()?, codec::decode(path)?.array()?);
-    Ok(path.len() > prefix.len() && path.starts_with(&prefix))
+    let Some(next) = path.get(prefix.len()) else { return Ok(false) };
+    let good = match (begins, next) {
+        (None, _) => true,
+        (Some(Begins::Bytes(b)), Val::Bytes(next)) => next.starts_with(b),
+        (Some(Begins::Text(t)), Val::Text(next)) => next.starts_with(t.as_str()),
+        _ => false,
+    };
+    Ok(good && path.starts_with(&prefix))
 }

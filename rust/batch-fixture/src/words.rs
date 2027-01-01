@@ -19,6 +19,7 @@ mod raw {
         pub fn signed(by: *const u8, message: *const u8, size: usize, signature: *const u8, signature_size: usize) -> u32;
         pub fn ask(program: *const u8, program_size: usize, message: *const u8, size: usize, instructions: u64) -> i32;
         pub fn verdict(module: *const u8, message: *const u8, size: usize) -> i32;
+        pub fn declared(hash: *const u8) -> u32;
     }
 }
 
@@ -129,6 +130,10 @@ pub fn differ(at: &[Step], most: u32, after: &[u8]) -> Vec<Vec<u8>> {
 }
 pub fn signed(by: &[u8], message: &[u8], signature: &[u8]) -> bool {
     by.len() == 32 && unsafe { raw::signed(by.as_ptr(), message.as_ptr(), message.len(), signature.as_ptr(), signature.len()) != 0 }
+}
+/// Whether the fact's entry declares the content with this hash.
+pub fn declared(hash: &[u8]) -> bool {
+    hash.len() == 32 && unsafe { raw::declared(hash.as_ptr()) != 0 }
 }
 pub fn ask(program: &[u8], message: &[u8], instructions: u64) -> Option<Vec<u8>> {
     answer(unsafe { raw::ask(program.as_ptr(), program.len(), message.as_ptr(), message.len(), instructions) })

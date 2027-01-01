@@ -1,6 +1,6 @@
 import { WASM_INSTRUCTIONS_PER_FUEL } from '@chronolog/kernel'
 import { expect, it } from 'vitest'
-import { metered } from './batch-words.js'
+import { importsOf, metered, PRICE, type WordHost } from './batch-words.js'
 
 const MOST = 100
 /** A speaker with so much fuel, which ends the call when it is asked for more. */
@@ -38,4 +38,18 @@ it('whoever has less than the work takes ends there, and is given no answer', ()
 
 it('a fault in the work is no answer either', () => {
   expect(() => metered(speaker(1_000), MOST, () => { throw new Error('fault') })).toThrow('fault')
+})
+
+it('whether content is declared costs a word and its 32 bytes, whatever the answer', () => {
+  const memory = new Uint8Array(64).fill(7, 0, 32)
+  let paid = 0
+  const host = { declared: (hash: Uint8Array) => hash.length === 32 && hash.every(byte => byte === 7) } as unknown as WordHost
+  const { declared } = importsOf({
+    host, left: 1e9, said: new Uint8Array(), put() {}, bytes: (at, size) => memory.slice(at, at + size), pay(instructions) { paid += instructions },
+  }, word => word())['state'] as unknown as { declared: (at: number) => number }
+  for (const [at, answer] of [[0, 1], [32, 0], [1, 0]] as const) {
+    paid = 0
+    expect(declared(at)).toBe(answer)
+    expect(paid).toBe(PRICE.word + 32 * PRICE.byte)
+  }
 })

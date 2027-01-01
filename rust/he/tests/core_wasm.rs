@@ -100,7 +100,7 @@ fn a_row_that_is_no_contribution_is_left_out() {
     let pk = ask(17, vec![("shape", shape()), ("kid", (&K).into()), ("parts", parts.into())]).unwrap();
     let job = Job {
         kid: K,
-        inputs: Inputs::Prefix(vec![0x80]),
+        inputs: Inputs::Prefix { prefix: vec![0x80], begins: None },
         circuit: vec![],
         outputs: vec![JobOutput { of: Source::Each, j: vec![0] }],
     };

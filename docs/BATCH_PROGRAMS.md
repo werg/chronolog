@@ -59,6 +59,7 @@ its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole 
 | `offer(path, value)` | A plain row where nobody looks what is there, for one that only one entry can make. If two make it, the greater bytes stay |
 | `signed(by, message, signature)` | [Signatures](#signatures) |
 | `ask(program, message, instructions)`, `verdict(module, message)` | [Asking another module](#asking-another-module) |
+| `declared(hash)` | 1 if the fact's entry declares the content with this hash, else 0. A log orders an entry only once what it declares is there, so a program that writes the hash of something into a row asks this first: then whoever reads the row can have it. A program below hears the same as the one above |
 | `zk_verify(proof, place, program, flags)` | What a run put out and how it ended, by a proof of it that the entry declares (its content's hash), or -1. `program` of zeros: any. `flags` 1: also a run that ended with another code than 0. A proof that goes by other proofs holds nowhere |
 | `differ(path, most, after)` | Only for `changes`: the keys under which the two states differ |
 
@@ -346,6 +347,7 @@ if the content is no program.
 - *Programs below:* `content` in the `judge` message says what the step's entry declared, and whoever asks has to check that against the signed entry. A program that isn't in it was refused there (`program:none`), and so it is here.
   The asking fact has to declare the others too, or there is no verdict. A message without `content` says nothing about it, and there is none either.
 - *Other content:* the same holds for the modules of tested laws and for the proofs that `zk_verify` checks.
+- *What the entry declared (`declared`):* the `content` of the message says it, 1 or 0. The asking fact need not declare the same, since nobody looks at the content itself. So a 1 says that the other log had it, and not that this one does. Without `content` there is no verdict.
 - *Shown laws:* what was shown in the other log when it took the step nobody here knows, so there is no verdict of a step that asks for it (`law_shown`, `laws`, or a tested law with an id).
 - *Work:* `judgeFuel` is for all the programs of the step together.
 
@@ -422,6 +424,7 @@ All work is counted in instructions of the metered module. The runner's own work
 
 - **A fact** may take what `bound` says from its bytes, in units of 10,000 instructions (`fuel`), and at most `maxGuard`. That covers its message, the program's instructions, the words, and what it lets others take.
   Its outcome says how much it took (`fuel`). With exactly enough it goes through, and with one instruction less it is refused, on a warm device as on a cold one.
+- **Asking whether something is declared** (`declared`) costs a word and its 32 bytes, 5,512 instructions, whatever the answer. Nothing is loaded for it, and it needs no evidence: the list is part of the fact.
 - **Checking a proof** (`zk_verify`) costs 64 instructions for each byte of the declared content, and then what the metered verifier runs: usually some 500,000 units of fuel, and up to some 10 million more for a large
   program. It gets what the fact has left, and never more than 40 million units: a proof that takes more holds nowhere, and what it took is paid. `bound` has to have room for it.
 - **A fact may use as much memory as `memoryBytes` allows,** each anew.

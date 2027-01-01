@@ -22,11 +22,17 @@ type Result<T> = core::result::Result<T, HeError>;
 pub const MOST_INPUTS: u32 = 1 << 14;
 pub const MOST_COEFFICIENTS: u32 = 1 << 14;
 
+/// How the step after a prefix begins. Not empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Begins {
+    Bytes(Vec<u8>),
+    Text(String),
+}
 /// Where a job's contributions are. A path is as in `records::job_ref`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Inputs {
     /// The rows of the scope's topic below this path (`records::path_below`), in the order of their paths' bytes.
-    Prefix(Vec<u8>),
+    Prefix { prefix: Vec<u8>, begins: Option<Begins> },
     /// The rows with these paths, in this order.
     List(Vec<Vec<u8>>),
 }
@@ -268,7 +274,7 @@ pub fn eval(
     }
     let listed = match &job.inputs {
         Inputs::List(list) => list.len() == inputs.len(),
-        Inputs::Prefix(_) => true,
+        Inputs::Prefix { .. } => true,
     };
     let coefficients = job.outputs.iter().map(|o| o.j.len() as u64 * if o.of == Source::Each { inputs.len() as u64 } else { 1 });
     if !listed || job.outputs.is_empty() || !(1..=MOST_INPUTS as usize).contains(&inputs.len()) || coefficients.sum::<u64>() > MOST_COEFFICIENTS as u64 {

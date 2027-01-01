@@ -22,9 +22,7 @@ While the vectors are made, every ciphertext in them is decrypted with the whole
 
 ## What the document leaves open (F)
 
-Nothing in it was found wrong. One thing can be read in two ways:
-
-- **F1. A row whose `pred` is no predicate (§10.2, §11.1).** Everything else in it is right, but the bytes in `pred` are no canonical `Predicate`. Is the row "no canonical `Contribution`", with 32 zero bytes in `inputsDigest`, or an input that fails, with the `ctid` of its row? Two readings give two headers. Read here: no `Contribution`, since §11.1 says that `pred` is the canonical bytes of one, and a field out of its range in §9.3 is refused too. That it names more than `N` coefficients is no matter of the record, which does not know the set: such an input fails with its proof and keeps its `ctid`. The last two of `job.absent.cases` rest on this.
+Nothing that is known of now.
 
 Checked and found right: every prime, every `ψ`, `L_s`, `L_e`, `ν_fresh`, all entries of both tables of §8.7 and the numbers of §4.5 and §13.4 that rest on them, the relinearisation identity with `ε_rlk`, every rule for `ν` at its edges, that the one rounding stays within `ρ`, and the table of message bounds over random circuits on true integers.
 
@@ -32,7 +30,7 @@ Taken as meant: integers in samplers are little-endian; samplers that share a st
 
 ## The layout of `vectors.json`
 
-`{format: "chronolog-he-vectors/5", toy: false, <section>: …}`, keys sorted, always the same bytes. A reader must refuse `toy: true`.
+`{format: "chronolog-he-vectors/6", toy: false, <section>: …}`, keys sorted, always the same bytes. A reader must refuse `toy: true`.
 
 - **Bytes** are a hex string, or `{len, sha256, head}` above 4,096 bytes (`head`: the first 32 bytes in hex). With `--full` all are hex strings.
 - **Integers** that can pass 2^53 (`nu…`, `noise`, smudging, deltas, `t` in `bounds` and `single`) are decimal strings. All others are numbers, also the fields of a predicate, which go up to 2^64 − 1: whoever reads JSON numbers as floats takes the predicate from its `bytes`.
@@ -62,5 +60,5 @@ Taken as meant: integers in samplers are little-endian; samplers that share a st
 | `predicates` | bytes, `predid`, and plaintexts with the verdict |
 | `seal` | `SealInput` and the 128 bytes of stdout |
 | `reseal` | four seeds of an old label sealed to a new one: `requests` (old, new), `m`, `payload`, `digest`, and what it opens to |
-| `job` | a job from its row to its result: `inputs` with plaintext, predicate, coins, `ok` and their row (`Contribution`), the second left out; `path`, `job_ref`, `header` and its digest; `outputs` in the order of the header; `share_bytes[rank][output]`, `share_digests[rank]`, `values`; the `HeHeader`, `HeShare` (with its content) and `HeResult` of seat 2. `refused`: jobs over the same inputs, with `ok` for each, that `he-eval` refuses; `what` is for people, and no reason is to be compared. `named`: the job with its plaintext by the `name` of `content`; but for `job` its header is the same. `paths`, and for each of `prefixes` those that it `takes`, in order. `absent`: a job of three inputs, `rows` holding the first and the last; for the second each of `cases` has a `row` that is no `Contribution` (null: there is none). All have the one `header`, with `inputs_digest` over 32 zero bytes for it. Proofs are not made: `ok` stands for one that held |
+| `job` | a job from its row to its result: `inputs` with plaintext, predicate, coins, `ok` and their row (`Contribution`), the second left out; `path`, `job_ref`, `header` and its digest; `outputs` in the order of the header; `share_bytes[rank][output]`, `share_digests[rank]`, `values`; the `HeHeader`, `HeShare` (with its content) and `HeResult` of seat 2. `refused`: jobs over the same inputs, with `ok` for each, that `he-eval` refuses; `what` is for people, and no reason is to be compared. `named`: the job with its plaintext by the `name` of `content`; but for `job` its header is the same. `paths`, and for each of `prefixes` those that it `takes`, in order; its `inputs` is the canonical CBOR of the map that stands in a `Job`, with `prefix` and maybe `begins`. `absent`: a job of three inputs, `rows` holding the first and the last; for the second each of `cases` has a `row` that is no `Contribution` (null: there is none). All have the one `header`, with `inputs_digest` over 32 zero bytes for it. Proofs are not made: `ok` stands for one that held |
 | `records` | `good`: canonical bytes by record (`Name/variant`); `refused`: bytes that a reader must refuse, and why. `PublicKey`, `Ciphertext`, `Plaintext`, `RelinKey`, `Predicate` and `SealInput` stand in the sections above |

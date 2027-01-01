@@ -6,7 +6,7 @@ import { withAsks } from './batch-below.js'
 import { WORK_LIMIT } from './batch-types.js'
 import { factMessages, judgeMessage } from './batch-messages.js'
 import { loadBatchProgram, type BatchFact, type BatchProgram, type BatchStep, type BatchTrace } from './batch-program.js'
-import { aboveOf, all, cbor, declaring, fact, key, load, MODULE, NOW, PUBLIC, run, set, settle, Store, type World } from './batch-program.test-support.js'
+import { aboveOf, all, cbor, declares, declaring, fact, judged, key, load, MODULE, NOW, PUBLIC, run, set, settle, Store, type World } from './batch-program.test-support.js'
 
 const WASM = new Uint8Array(readFileSync(new URL('./fixtures/batch-program/program.wasm', import.meta.url)))
 
@@ -90,6 +90,45 @@ function layerOf(above: BatchProgram, before: World, one: BatchFact, at: string,
   const { input } = bounds[0]!.asks!.find(ask => ask.topic === at)!
   return { ...stepOf(trace.topics!, before, { ...one, payload: input, seal: new Uint8Array() }, trace, name => name === '' ? at : `${at}/${name}`), given: trace.given! }
 }
+
+describe('whether the entry declares some content (`declared`)', () => {
+  const HASH = 'd7'.repeat(32), OTHER = 'd8'.repeat(32), asks = declares(hexToBytes(HASH))
+  const NO_EVIDENCE = encodeCanonicalCbor([])
+
+  it('is answered from the list of the fact, and nobody looks for the content', async () => {
+    const program = await load(WASM), payloads = [fact(1, asks), ...declaring([fact(2, asks)], OTHER), ...declaring([fact(3, asks)], OTHER, HASH)]
+    // This store can't say of any content whether it is there
+    const { outcomes } = run(program, new Map(), payloads, new Store())
+    expect(outcomes.map(o => o.code)).toEqual(['undeclared', 'undeclared', 'accepted'])
+    expect(payloads.map(one => program.judge(PUBLIC, { topics: [], fact: one, evidence: NO_EVIDENCE }, new Store()))).toMatchObject(outcomes)
+  })
+
+  it('is the same for a program below, which hears of the whole entry', async () => {
+    const ABOVE = 'b1'.repeat(32), [above, child] = await Promise.all([load(aboveOf(WASM), {}, ABOVE), load(WASM)]), store = new Store()
+    store.programs.set(ABOVE, above)
+    store.programs.set(MODULE, child)
+    const outcome = (...content: string[]) => run(above, new Map(), declaring([fact(1, all('top', {}, cbor({
+      topic: 'deal/1', program: hexToBytes(MODULE), fuel: 20_000, input: asks, uses: [['t0', 'write']], begins: { config: PUBLIC.config, notice: 0 },
+    })))], ABOVE, MODULE, ...content), store).outcomes[0]!
+    expect(outcome(HASH).code).toBe('accepted')
+    expect(outcome()).toMatchObject({ code: 'undeclared', at: 'deal/1' })
+  })
+
+  it('goes by the list of the step in a verdict for another log, whatever the asking fact declares', async () => {
+    const AWAY = 'b2'.repeat(32), [home, away] = await Promise.all([load(WASM), load(WASM, {}, AWAY)]), store = new Store()
+    store.programs.set(AWAY, away)
+    const hears = (one: BatchFact, ...declared: string[]): unknown => {
+      const message = judgeMessage(AWAY, PUBLIC, { topics: [], fact: one, evidence: NO_EVIDENCE })
+      const { code, answer } = run(home, new Map(), declaring([fact(9, judged(hexToBytes(AWAY), message))], AWAY, ...declared), store).outcomes[0]!
+      return code === 'accepted' ? (decodeCanonicalCbor(answer, DEFAULT_DECODE_LIMITS) as ReadonlyMap<CborMapKey, CborValue>).get('code') : code
+    }
+    const [listed, unlisted] = [declaring([fact(1, asks)], HASH)[0]!, declaring([fact(1, asks)], OTHER)[0]!]
+    expect([hears(listed), hears(listed, HASH)]).toEqual(['accepted', 'accepted'])
+    expect([hears(unlisted), hears(unlisted, HASH)]).toEqual(['undeclared', 'undeclared'])
+    // A message that leaves the list out says nothing, and a no could convict somebody
+    expect([hears(fact(1, asks)), hears(fact(1, asks), HASH)]).toEqual(['no_verdict', 'no_verdict'])
+  })
+})
 
 describe('batch program extensions (C10 spends, C11 over, C5 laws & tested, GivenZk)', () => {
   it('C10: marks a beginning child topic use as spends: true', () => {

@@ -1000,11 +1000,18 @@ MOST_INPUTS = MOST_COEFFICIENTS = 16_384
 def path_bytes(steps): return cbor.encode(list(steps))
 
 
-def under(prefix, paths):
-    """The rows that a job's prefix takes, in its order. Steps are compared, since a path's first byte has its length."""
+def under(prefix, paths, begins=None):
+    """The rows that a job's prefix takes, in its order. Steps are compared whole, since a path's first byte has its
+    length. With `begins` the step after them has to be of its kind and begin with its bytes (§10.1)."""
+    if begins is not None and (type(begins) not in (bytes, str) or not begins):
+        raise Refused("begins")
+
+    def fits(step):
+        raw = lambda x: x.encode() if isinstance(x, str) else x
+        return begins is None or type(step) is type(begins) and raw(step).startswith(raw(begins))
     first = [cbor.encode(x) for x in cbor.decode(prefix)]
     steps = lambda path: [cbor.encode(x) for x in cbor.decode(path)]
-    return sorted(p for p in paths if len(steps(p)) > len(first) and steps(p)[:len(first)] == first)
+    return sorted(p for p in paths if len(steps(p)) > len(first) and steps(p)[:len(first)] == first and fits(cbor.decode(p)[len(first)]))
 
 
 def plaintexts_named(job):
