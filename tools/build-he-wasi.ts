@@ -16,6 +16,7 @@ import console from 'node:console'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { anyFolder, builtHere, NOT_TO_COMMIT } from './lib/built-on.ts'
+import { sourceBytes } from './lib/workspace-source.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const cargoHome = process.env.CARGO_HOME ?? join(homedir(), '.cargo')
@@ -55,7 +56,7 @@ async function sourceSha256(of: Wasi): Promise<string> {
     else for (const f of await readdir(join(root, from), { recursive: true })) if (f.endsWith('.rs')) files.push(`${from}/${f.replaceAll('\\', '/')}`)
   }
   const h = createHash('sha256').update(`${of.target}\0${of.flags.join(' ')}\0`)
-  for (const f of files.sort()) h.update(`${f}\0`).update(await readFile(join(root, f))).update('\0')
+  for (const f of files.sort()) h.update(`${f}\0`).update(sourceBytes(f, await readFile(join(root, f)))).update('\0')
   return h.digest('hex')
 }
 

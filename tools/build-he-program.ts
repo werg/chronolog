@@ -8,6 +8,7 @@ import process from 'node:process'
 import console from 'node:console'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { sourceBytes } from './lib/workspace-source.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const crate = 'rust/he/program'
@@ -20,7 +21,7 @@ const FLAGS = '-C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=2621
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
 
 const h = createHash('sha256').update(FLAGS)
-for (const f of sources) h.update(`${f}\0`).update(await readFile(join(root, f))).update('\0')
+for (const f of sources) h.update(`${f}\0`).update(sourceBytes(f, await readFile(join(root, f)))).update('\0')
 const sourceSha256 = h.digest('hex')
 
 if (process.argv.includes('--check')) {
