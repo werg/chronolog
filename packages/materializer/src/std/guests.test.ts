@@ -130,11 +130,48 @@ it('a drive that is part of something larger asks for its rights there', async (
   const make = (who: string, policy: Record<string, JsonValue>) =>
     program.reduce(who, 'mkdir', { command: 'mkdir', arguments: { path: '/system' } }, { config: { policy: { adminPaths: ['/system'], ...policy } } })
   try {
-    for (const who of [BINDER, HOLDER]) {
-      expect(await make(who, { word: WORD })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
-      expect(await make(who, { word: WORD, at: '/' })).toMatchObject({ ok: true })
+    for (const [who, other, policy] of [[BINDER, HOLDER, {}], [HOLDER, BINDER, { word: WORD }]] as const) {
+      expect(await make(who, policy)).toMatchObject({ ok: false, code: 'vfs:admin_only' })
+      expect(await make(who, { ...policy, at: '/' })).toMatchObject({ ok: true })
+      // The word takes the place of `bind`
+      expect(await make(other, { ...policy, at: '/' })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
     }
-    expect(await make(HOLDER, { at: '/' })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
     expect(await make(WRITER, { word: WORD, at: '/' })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
   } finally { program.dispose() }
+})
+
+it('with `policy.word`, that word and not `bind` is what publications, the release channel and source ask for', async () => {
+  const config = { policy: { word: WORD } }, refused = { ok: false, code: `AUTHORITY_ASK:${WORD}@topic:t` }
+  const publications = await oneProgram('chronolog/publications', 'signedReleases', may)
+  const releases = await oneProgram('chronolog/release-channel', 'releaseChannel', may)
+  const source = await oneProgram('chronolog/source', 'sourceRepo', may)
+  try {
+    const state = branches({ mode: 'bind' })
+    const make = (who: string) => publications.asked(who, 'configureBranch', { action: 'configureBranch', branch: 'next', policy: {} }, { state, config })
+    const choose = (who: string) => publications.asked(who, 'setDefaultBranch', { action: 'setDefaultBranch', branch: 'main' }, { state, config })
+    for (const act of [make, choose]) {
+      expect(await act(BINDER)).toMatchObject(refused)
+      expect(await act(HOLDER)).toMatchObject({ ok: true })
+    }
+
+    const stage = (who: string) => releases.asked(who, 'stage', { entries: [{ key: 'std/notes', version: '1.0.0', commitSha: '1'.repeat(40) }] }, { config })
+    const configure = (who: string) => releases.asked(who, 'configure', { quorumThreshold: 1 }, { config })
+    for (const act of [stage, configure]) {
+      expect(await act(BINDER)).toMatchObject(refused)
+      expect(await act(HOLDER)).toMatchObject({ ok: true })
+    }
+
+    const push = (who: string, ref: string, more: Record<string, JsonValue> = {}) =>
+      source.asked(who, 'push', { action: 'push', ref, newSha: '1'.repeat(40), commits: [] }, { config: { ...config, ...more } })
+    const mirror = (who: string) => source.asked(who, 'setMirror', { action: 'setMirror' }, { config })
+    const choice = (who: string) => source.asked(who, 'setDefaultBranch', { action: 'setDefaultBranch', branch: 'main' }, { config })
+    for (const act of [(who: string) => push(who, 'refs/releases/one'), mirror, choice]) {
+      expect(await act(BINDER)).toMatchObject(refused)
+      await letIn(act(HOLDER))
+    }
+    // A protected branch is for its own word, and for the one that stands above it
+    const kept = { protectedBranches: { main: 'govern' } }
+    expect(await push(BINDER, 'refs/heads/main', kept)).toMatchObject({ ok: false, code: 'AUTHORITY_ASK:govern@branch:main' })
+    await letIn(push(HOLDER, 'refs/heads/main', kept))
+  } finally { publications.dispose(); releases.dispose(); source.dispose() }
 })

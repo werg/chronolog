@@ -40,7 +40,8 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     topics: options.topics ?? {},
     config: options.policy === undefined ? {} : { policy: options.policy },
     topic: 'drive',
-    whoMay: mayAll({ ['c'.repeat(64)]: ['write', ...(options.binds === true ? ['bind'] : []), ...options.words ?? []] }),
+    // Somebody else has the word, so that the log knows it
+    whoMay: mayAll({ ['d'.repeat(64)]: ['drive.keeper'], ['c'.repeat(64)]: ['write', ...(options.binds === true ? ['bind'] : []), ...options.words ?? []] }),
     cas,
     casPartition: 'public' as const,
     maxMemoryBytes: 256 * 1024 * 1024,
@@ -299,6 +300,9 @@ it('protects generated VFS conflict targets and lets whoever may bind, or holds 
   // The word counts only where the policy names it
   const other = await vfsHarness({ policy, topics: vfsTopics, words: ['drive.keeper'] })
   expect(await other.run('writeFile', { path: '/system/p', text: 'yes' })).toMatchObject({ code: 'vfs:admin_only' })
+  // and then it takes the place of `bind`
+  const binder = await vfsHarness({ policy: { ...policy, word: 'drive.keeper' }, topics: vfsTopics, binds: true })
+  expect(await binder.run('writeFile', { path: '/system/p', text: 'yes' })).toMatchObject({ code: 'vfs:admin_only' })
   const unlocked = await vfsHarness({ policy, topics: { ...vfsTopics, wm: { demoLock: false } } })
   expect(await unlocked.run('writeFile', { path: '/demo/p', text: 'yes' })).toMatchObject({ ok: true })
 })

@@ -278,6 +278,8 @@ The evaluator drops every claim of a signer that claimed two outputs for one der
 
 ## Challenges
 
+Where `$builders` is bound with `config: { policy: { word } }`, that word takes the place of `bind` in all that this page says about `$builders` ([who may](RIGHTS_IN_PROGRAMS.md#a-word-in-place-of-bind)).
+
 A challenge is a command on `$builders`:
 
 ```ts

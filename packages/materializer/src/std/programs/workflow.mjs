@@ -1,18 +1,19 @@
 import { componentProgram } from 'chronolog/reducer';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
-import { holds } from './shared/holds.mjs';
+import { adminWord, holds, withAdminWord } from './shared/holds.mjs';
 
 function normalizeWorkflow(state, config) {
   const cfg = config && typeof config === 'object' ? config : {};
   const s = state && typeof state === 'object' ? state : {};
+  const word = adminWord(cfg) ?? 'bind';
   const def = s.definition && typeof s.definition === 'object'
     ? s.definition
     : (cfg.definition && typeof cfg.definition === 'object' ? cfg.definition : {
         initialState: 'proposed',
         states: ['proposed', 'approved', 'rejected', 'expired'],
         transitions: [
-          { name: 'approve', from: 'proposed', to: 'approved', roles: ['bind'], distinctFromCreator: false, requiredApprovals: 1 },
-          { name: 'reject', from: 'proposed', to: 'rejected', roles: ['bind'], distinctFromCreator: false, requiredApprovals: 1 },
+          { name: 'approve', from: 'proposed', to: 'approved', roles: [word], distinctFromCreator: false, requiredApprovals: 1 },
+          { name: 'reject', from: 'proposed', to: 'rejected', roles: [word], distinctFromCreator: false, requiredApprovals: 1 },
         ],
       });
   return {
@@ -39,12 +40,17 @@ function limitsIn(definition, state, nowMs, ctx) {
  * A transition's `roles` are words (`bind`, `write`, one that the log declares), circles by their ids, `agent` or `confirmed`: whoever is one of them may
  * make it. Without `roles` everybody may who writes here, guests too. With them no guest may, unless the config says `guests: true`: then a guest counts
  * by the words the log gives it, `write` among them.
+ *
+ * `configure`, choosing the state that an item is created in, and the transitions of the built-in definition are for whoever may `bind`. A config can name
+ * another word in its place: `policy: { word }`.
  */
 export const stateMachineComponent = {
   reduce(state, tx, ctx) {
     const cur = normalizeWorkflow(state, ctx.config);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
+    const word = adminWord(ctx.config);
+    if (word === null) return { ok: false, code: 'workflow:invalid_policy' };
     const nowMs = Number(tx.authorTimestampMs || 0);
     const action = typeof input.action === 'string' ? input.action : 'create';
 
@@ -59,7 +65,7 @@ export const stateMachineComponent = {
     if (action === 'create') {
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : tx.opId;
       if (Object.hasOwn(cur.items, id)) return { ok: false, code: 'workflow:item_exists' };
-      const initialState = (typeof input.initialState === 'string' && ctx.can('bind')) ? input.initialState : cur.definition.initialState;
+      const initialState = (typeof input.initialState === 'string' && ctx.can(word)) ? input.initialState : cur.definition.initialState;
       if (!cur.definition.states.includes(initialState)) return { ok: false, code: 'workflow:invalid_state' };
       cur.items[id] = {
         id,
@@ -173,9 +179,9 @@ export const stateMachineComponent = {
     return { items: filtered };
   },
 
-  describe() {
+  describe(_state, ctx) {
     const anyPayload = true;
-    return {
+    return withAdminWord({
       commands: [
         { name: 'configure', needs: 'bind', description: 'Configure states, transitions, role guards, and SLA rules.', input: { type: 'object', properties: { definition: { type: 'object', properties: {}, additionalProperties: true } }, required: ['definition'] } },
         { name: 'create', description: 'Create a workflow item or AI proposal.', input: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, initialState: { type: 'string' }, payload: anyPayload } } },
@@ -187,7 +193,7 @@ export const stateMachineComponent = {
         { name: 'item', description: 'Inspect one workflow item and its history.', input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
         { name: 'config', description: 'Inspect active state machine definition.', input: { type: 'object', properties: {} } },
       ],
-    };
+    }, ctx);
   },
 };
 

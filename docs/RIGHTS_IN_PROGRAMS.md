@@ -102,7 +102,7 @@ export default {
 }
 ```
 
-`describe()` is asked without a state, topics or rights, so what it says is the same everywhere. It has little time: seconds at most, with what the module does when it is loaded. The program is refused before it is bound with `setReducer` if it names something that is no word. A word that the log
+`describe()` is asked without a state, topics or rights, so what it says is the same everywhere. It has `ctx.config`, which is part of the binding (`describe(state, ctx)`, also of a component of `componentProgram`), so a need can be a word that the config names. It has little time: seconds at most, with what the module does when it is loaded. The program is refused before it is bound with `setReducer` if it names something that is no word. A word that the log
 hasn't declared refuses the command (`COMMAND_NEED_UNKNOWN:crm.sales`) until it is. Batch programs, phases and queries have no `needs`.
 
 ### In SQL
@@ -186,12 +186,12 @@ Nothing here is needed for a program to work. Each is one line.
 
 ### Standard programs
 
-They work with no settings, and whoever may `bind` at the topic stands above their rules. Where a setting takes a word, it is a word of the log, one that it declares, a circle by its id, `agent` or `confirmed`.
+They work with no settings, and whoever may `bind` at the topic stands above their rules, unless a `policy.word` takes the place of `bind` (below). Where a setting takes a word, it is a word of the log, one that it declares, a circle by its id, `agent` or `confirmed`.
 
 | Setting | Of | Says |
 |---|---|---|
-| `policy: { word }` | `vfs`, `proc-tree`, `registry` | who else stands above the program's rules, besides who may `bind` |
 | `policy: { at }` | the same | where that is asked, if the topic is a part of something larger: `{ at: 'vm/one' }` |
+| `policy: { word }` | `accounts`, `sql`, `workflow`, `builders`, `publications`, `release-channel`, `source`, `vfs`, `proc-tree`, `registry` | the word that these ask for **in place of** `bind` ([below](#a-word-in-place-of-bind)) |
 | `guests: true` | `builders`, `release-channel`, `workflow`, `private-state`, effects, branches of `source` and `publications` | guests count for what the setting beside it allows. Without it they don't, even if the log lets everybody write |
 | `roles: ['crm.sales', 'agent']` | a transition of a `workflow` | who makes it. Without it: whoever writes |
 | `write: { mode: 'restricted', keys, words }` | a branch of `publications` | who writes it. Without a policy, or with `mode: 'bind'`: whoever may `bind` |
@@ -200,6 +200,30 @@ They work with no settings, and whoever may `bind` at the topic stands above the
 | `permissions: { signal: 'members' }` | a process | `owner`, `writers`, `members`, `binders`, `anyone` or `{ principals }` ([who may use a process](WASI_PROCESSES.md#who-may-use-a-process)) |
 | `adds: 'bind'` | `private-state` | who puts in notes without a proof |
 | `moderator: 'crm.moderate'` | quotas | who is above them, besides `bind`. Default: `moderate` |
+
+### A word in place of `bind`
+
+```js
+config: { policy: { word: 'crm.admin' } }
+```
+
+With it, `bind` alone no longer opens what the program keeps to those who run it, and the word does. It is one word for all of it, asked where the topic is (`policy.at` counts for `vfs`, `proc-tree` and
+`registry` alone). It is a word that a command can need: one of the log or one that it declares, no `do:`, circle, `agent` or `confirmed` (`vfs`, `proc-tree` and `registry` ask for it in no command's `needs`, so there it may be one of those too). Where the config says something else, the program refuses every
+command. `describe()` names the word, so `needOf` and tools show it. Who may put another program on the topic stays `bind`.
+
+| Program | What asks for the word |
+|---|---|
+| `accounts` | being above all accounts, `allowNegative`, `grantAllowance`, `reclaimAllowance` |
+| `sql` | `migrate`, `setRls`, `setPolicies`, `setConfig`, `exec` with `mode: 'admin'`, resolving another's conflict |
+| `workflow` | `configure`, choosing the state that an item is created in, `approve` and `reject` of the built-in definition. A definition keeps the words that it names |
+| `builders` | `configure`, `addBuilder`, `removeBuilder`, `fault`, `pardon`, and being a verifier without being listed |
+| `publications` | `configureBranch`, `deleteBranch`, `setDefaultBranch`, `setRoute`, `deleteRoute` |
+| `release-channel` | `configure` (besides maintainers), `stage`, `approve`, `publishAdvisory`, `yank` |
+| `source` | `setDefaultBranch`, `setMirror`, `refs/releases/`, forcing the default branch, being above `protectedBranches` |
+| `vfs`, `proc-tree`, `registry` | being above the drive's paths, a process's permissions, and who published a package |
+
+A branch's own write policy stays as it is: `mode: 'bind'`, the default of a shared branch, still means `bind`. To give its writing to the word, list it: `write: { mode: 'restricted', words: ['crm.admin'] }`.
+What `release-channel` sends to `source` runs with the author's rights there, so give both topics the same word.
 
 ## Errors
 

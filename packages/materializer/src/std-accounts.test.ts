@@ -77,3 +77,28 @@ it('only whoever may bind gives allowances, takes them back, and opens an accoun
   expect(await send(ANN, 'createAccount', { id: 'mint', allowNegative: true })).toBe('AUTHORITY_ASK:bind@topic:t')
   expect(await send(ANN, 'createAccount', { id: 'mint' })).toBe('ok')
 })
+
+it('with `policy.word`, whoever holds that word is above the accounts, and `bind` alone is not', async () => {
+  const program = await oneProgram('chronolog/accounts', 'doubleEntryAccounts', { [ADMIN]: [...WRITER, 'bind'], [ANN]: [...WRITER, 'app.books'], [BEN]: WRITER })
+  const config = { policy: { word: 'app.books' } }, refused = 'AUTHORITY_ASK:app.books@topic:t'
+  let state: JsonValue = null
+  const send = async (author: string, command: string, args: Record<string, JsonValue>) => {
+    const out = await program.asked(author, command, { command, arguments: args }, { state, config })
+    if (out.ok) state = out.state!
+    return out.ok ? 'ok' : out.code!
+  }
+  const take = (author: string) => send(author, 'post', { postings: [{ account: 'ben', delta: -1 }, { account: 'mint', delta: 1 }] })
+  const allow = (author: string) => send(author, 'grantAllowance', { allowanceId: 'a', fromAccount: 'mint', grantee: BEN, amount: 5 })
+  try {
+    expect(await send(BEN, 'createAccount', { id: 'ben' })).toBe('ok')
+    expect(await send(ADMIN, 'createAccount', { id: 'mint', allowNegative: true })).toBe(refused)
+    expect(await send(ANN, 'createAccount', { id: 'mint', allowNegative: true })).toBe('ok')
+    // Somebody else's account: only its owner and who is above may take from it
+    expect(await take(ADMIN)).toBe('accounts:owner_required')
+    expect(await take(ANN)).toBe('accounts:insufficient_funds')
+    expect(await allow(ADMIN)).toBe(refused)
+    expect(await allow(ANN)).toBe('ok')
+    expect(await send(ADMIN, 'reclaimAllowance', { allowanceId: 'a' })).toBe(refused)
+    expect(await send(ANN, 'reclaimAllowance', { allowanceId: 'a' })).toBe('ok')
+  } finally { program.dispose() }
+})

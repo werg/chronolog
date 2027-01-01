@@ -1,5 +1,6 @@
 import { componentProgram } from 'chronolog/reducer';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
+import { adminWord, withAdminWord } from './shared/holds.mjs';
 
 /** Ids are data: none is found that was not put there, `constructor` neither. */
 const byId = entries => Object.assign(Object.create(null), entries);
@@ -40,14 +41,18 @@ function availableBalance(state, accountId, ctx) {
  * - Balanced integer postings (sum === 0) and per-account non-negative invariants
  * - Expiring holds/escrows (released once `expiresAtMs` has come)
  * - Offline Escrow CRDT allowances (grantee spends autonomously offline up to reserved quota)
+ *
+ * Whoever may `bind` is above all accounts. A config can name another word for that in its place: `policy: { word }`.
  */
 export const doubleEntryAccountsComponent = {
   reduce(state, tx, ctx) {
     const cur = normalizeState(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
-    // Whoever may bind here may do anything to any account
-    const binds = ctx.can('bind');
+    const word = adminWord(ctx.config);
+    if (word === null) return { ok: false, code: 'accounts:invalid_policy' };
+    // Whoever has it here may do anything to any account
+    const above = ctx.can(word);
     const nowMs = Number(tx.authorTimestampMs || 0);
     const action = typeof input.action === 'string' ? input.action : 'post';
 
@@ -56,7 +61,7 @@ export const doubleEntryAccountsComponent = {
       if (!id) return { ok: false, code: 'accounts:invalid_account_id' };
       if (Object.hasOwn(cur.accounts, id)) return { ok: false, code: 'accounts:account_exists' };
       const allowNegative = input.allowNegative === true;
-      if (allowNegative) ctx.need('bind');
+      if (allowNegative) ctx.need(word);
       cur.accounts[id] = {
         id,
         currency: typeof input.currency === 'string' && input.currency.length > 0 ? input.currency : 'USD',
@@ -86,7 +91,7 @@ export const doubleEntryAccountsComponent = {
       if (sum !== 0) return { ok: false, code: 'accounts:unbalanced' };
       for (const [acctId, delta] of Object.entries(deltas)) {
         const acct = getOwn(cur.accounts, acctId);
-        if (delta < 0 && !binds && acct.owner !== tx.author) {
+        if (delta < 0 && !above && acct.owner !== tx.author) {
           return { ok: false, code: 'accounts:owner_required', detail: acctId };
         }
         const nextBalance = acct.balance + delta;
@@ -117,7 +122,7 @@ export const doubleEntryAccountsComponent = {
       const fromAcct = getOwn(cur.accounts, input.from);
       const toAcct = getOwn(cur.accounts, input.to);
       if (!fromAcct || !toAcct) return { ok: false, code: 'accounts:account_not_found' };
-      if (!binds && fromAcct.owner !== tx.author) return { ok: false, code: 'accounts:owner_required', detail: fromAcct.id };
+      if (!above && fromAcct.owner !== tx.author) return { ok: false, code: 'accounts:owner_required', detail: fromAcct.id };
       if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'accounts:currency_mismatch' };
       if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, ctx) < amount) {
         return { ok: false, code: 'accounts:insufficient_funds', detail: fromAcct.id };
@@ -141,7 +146,7 @@ export const doubleEntryAccountsComponent = {
     if (action === 'captureHold') {
       const h = getOwn(cur.holds, input.holdId);
       if (!h || h.status !== 'active') return { ok: false, code: 'accounts:hold_not_active' };
-      if (!binds && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
+      if (!above && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
       if (h.expiresAtMs !== null && !ctx.before(h.expiresAtMs)) return { ok: false, code: 'accounts:hold_expired' };
       const captureAmt = input.amount === undefined ? h.amount : Number(input.amount);
       if (!Number.isSafeInteger(captureAmt) || captureAmt <= 0 || captureAmt > h.amount) {
@@ -166,7 +171,7 @@ export const doubleEntryAccountsComponent = {
     if (action === 'releaseHold') {
       const h = getOwn(cur.holds, input.holdId);
       if (!h || h.status !== 'active') return { ok: false, code: 'accounts:hold_not_active' };
-      if (!binds && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
+      if (!above && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
       cur.holds[h.holdId] = { ...h, status: 'released' };
       return { ok: true, state: cur, events: [{ topic: 'accounts.hold_released', payload: { holdId: h.holdId } }] };
     }
@@ -202,7 +207,7 @@ export const doubleEntryAccountsComponent = {
     if (action === 'spendFromAllowance') {
       const al = getOwn(cur.allowances, input.allowanceId);
       if (!al || al.status !== 'active') return { ok: false, code: 'accounts:allowance_not_active' };
-      if (al.grantee !== tx.author && !binds) return { ok: false, code: 'accounts:grantee_required' };
+      if (al.grantee !== tx.author && !above) return { ok: false, code: 'accounts:grantee_required' };
       if (al.expiresAtMs !== null && !ctx.before(al.expiresAtMs)) return { ok: false, code: 'accounts:allowance_expired' };
       const amount = Number(input.amount);
       if (!Number.isSafeInteger(amount) || amount <= 0 || amount > al.remaining) {
@@ -263,10 +268,10 @@ export const doubleEntryAccountsComponent = {
     return { balances };
   },
 
-  describe() {
+  describe(_state, ctx) {
     const optInt = { anyOf: [{ type: 'integer' }, { type: 'null' }] };
     const postingItem = { type: 'object', properties: { account: { type: 'string' }, delta: { type: 'integer' } }, required: ['account', 'delta'] };
-    return {
+    return withAdminWord({
       commands: [
         { name: 'createAccount', description: 'Create an account.', input: { type: 'object', properties: { id: { type: 'string' }, currency: { type: 'string' }, allowNegative: { type: 'boolean' }, owner: { type: 'string' } }, required: ['id'] } },
         { name: 'post', description: 'Submit balanced double-entry postings.', input: { type: 'object', properties: { postings: { type: 'array', items: postingItem }, memo: { type: 'string' } }, required: ['postings'] } },
@@ -284,7 +289,7 @@ export const doubleEntryAccountsComponent = {
         { name: 'holds', description: 'List holds and escrows.', input: { type: 'object', properties: {} } },
         { name: 'entries', description: 'Read the posted entries.', input: { type: 'object', properties: {} } },
       ],
-    };
+    }, ctx);
   },
 };
 

@@ -10,10 +10,13 @@
  *      un-pardoned `fail` verdicts exist for the candidate commit.
  *
  * Who builds and audits writes here as a member. The config can let guests do it too (`guests: true`): their word counts like anybody's then.
+ *
+ * Configuring, staging, approving, advising and yanking ask for `bind`. The config can name another word in its place: `policy: { word }`.
  */
 
 import { canonicalJson, sha256 } from 'chronolog:crypto';
 import { idList } from './shared/key-id.mjs';
+import { adminWord, withAdminWord } from './shared/holds.mjs';
 
 const STREAM_RE = /^channel\/[a-z0-9][a-z0-9._-]{0,63}$/;
 const KEY_RE = /^(?:std|pkg|template|verifier|shell|advisory)\/[A-Za-z0-9._:/-]{1,127}$/;
@@ -221,12 +224,14 @@ export const releaseChannel = {
     const s = prevState && typeof prevState === 'object' ? prevState : emptyState();
     const p = tx.payload && typeof tx.payload === 'object' ? tx.payload : null;
     if (!p) return { ok: false, code: 'release:invalid_payload' };
+    const word = adminWord(ctx.config);
+    if (word === null) return { ok: false, code: 'release:invalid_policy' };
     const action = KNOWN_ACTIONS.has(tx.intent) ? tx.intent : (typeof p.action === 'string' ? p.action : tx.intent);
 
     const { author } = tx;
     if (action === 'configure') {
       const { maintainers } = s.config;
-      if (!maintainers.includes(author)) ctx.need('bind');
+      if (!maintainers.includes(author)) ctx.need(word);
       const cfg = {
         ...s.config,
         ...(Array.isArray(p.maintainers) ? { maintainers: idList(p.maintainers) } : {}),
@@ -507,12 +512,12 @@ export const releaseChannel = {
     return { config: s.config, asked: s.asked || {}, streams: Object.keys(s.streams || {}).sort() };
   },
 
-  describe() {
+  describe(_state, ctx) {
     const text = { type: 'string' }, ids = { type: 'array', items: text }, number = { type: 'integer', minimum: 1 };
     const open = { type: 'object', properties: {}, additionalProperties: true };
     const object = (properties, required = [], more = {}) => ({ type: 'object', properties, required, ...more });
     const candidate = { candidateId: text, commitSha: text };
-    return {
+    return withAdminWord({
       commands: [
         { name: 'configure', description: 'Say who maintains and what a release takes. That needs `bind` or to be a maintainer; once there are maintainers, as many of them as a release takes.',
           input: object({ maintainers: ids, quorumThreshold: number, minBuilders: number, builders: ids, requiredStagingVerifiers: ids, streams: ids }) },
@@ -529,7 +534,7 @@ export const releaseChannel = {
           input: object({ stream: text, key: text, rollbackToVersion: text, reason: text, reverseMigrationProgram: true }, ['key']) },
       ],
       queries: [],
-    };
+    }, ctx);
   },
 };
 

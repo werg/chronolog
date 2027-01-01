@@ -89,6 +89,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- **`policy: { word }` for `accounts`, `sql`, `workflow`, `builders`, `publications`, `release-channel`, `source`, `vfs`, `proc-tree` and `registry`** names a word that they ask for in place of `bind` ([a word in place of `bind`](docs/RIGHTS_IN_PROGRAMS.md#a-word-in-place-of-bind)). Without it nothing changes. `componentProgram` asks its component's `describe(state, ctx)` for the needs, so they can rest on the config.
 - **Breaking: programs ask for words at a place** (the table above), so all devices of a log need this release, and every program that asks for a role needs a new version.
   - The runtimes are `sqlite-bridge@2` and `quickjs-bridge@2`. A binding that names version 1 is refused by name (`UNSUPPORTED_REDUCER_RUNTIME`): bind its topic again with this release's builtins and the new program. The state stays.
   - A right that somebody has on one topic alone counts there, where programs had seen only what was given on the page. And below a cut (`setTargetPolicy(…, { inherit: false })`) what was given on the page no longer counts for a program either, except by a role that gives `govern`.

@@ -95,6 +95,19 @@ describe('what a command needs', () => {
     for (const d of [ready, fresh]) expect(d.engine.getTopicState('crm')).toEqual({})
   }, 60_000)
 
+  it.each([
+    ['accounts', 'doubleEntryAccounts', 'reclaimAllowance', { allowanceId: 'a' }],
+    ['sql', 'sqlDatabase', 'setConfig', {}],
+  ])('of chronolog/%s is the word that its config names in place of `bind`', async (name, exportName, command, args) => {
+    const { owner, head, say, write, device } = await page(`export { ${exportName} as default } from 'chronolog/${name}'`, { imports: cas => seedStandardModules(cas), config: { policy: { word: 'crm.keep' } } })
+    say(owner, [{ relation: 'capability', name: 'crm.keep', label: 'Keepers', defaultRoles: ['owner'] }])
+    const d = device(), entry = { command, arguments: args }
+    expect(await needsOf(d, command)).toEqual(['crm.keep'])
+    // An admin of the topic may bind there, and has not the word
+    expect(await d.fold(write(head, 'crm', command, entry))).toMatchObject({ status: 'rejected', reason: 'AUTHORITY_ASK:crm.keep@topic:crm' })
+    expect(await d.fold(write(owner, 'crm', command, entry))).not.toHaveProperty('lacks')
+  }, 60_000)
+
   it('is nothing where a program says nothing of it, or asks for what every command needs', async () => {
     for (const source of [describing('about: 1'), describing('describe() { return "a counter" }'), needing({ name: 'add' }, { name: 'retire', needs: 'write' })]) {
       const { writer, write, device } = await page(source), d = device()

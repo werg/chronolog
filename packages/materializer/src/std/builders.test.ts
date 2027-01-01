@@ -5,6 +5,7 @@ import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QuickJsSandbox } from '../quickjs-sa
 import type { ReducerOutcome } from '../reducer-types.js'
 import { seedStandardModules } from '../std-modules.js'
 import { mayAll } from '../who-may.fixture.js'
+import { oneProgram } from './one-program.fixture.js'
 
 const ref = (c: string) => `cas:sha256-${c.repeat(64)}`
 const DAY = 24 * 3600 * 1000, RUNTIME = 'quickjs-ng@0.32.0'
@@ -166,4 +167,23 @@ describe('chronolog/publications and a claim', () => {
     expect(await tries({}, {})).toMatchObject({ ok: true })
     expect(page.state().branches['main']!.current.claim).toBeUndefined()
   })
+})
+
+it('with `policy.word`, that word and not `bind` says who builds, and verifies without being listed', async () => {
+  const KIM = '1'.repeat(64), config = { policy: { word: 'app.keeper' } }
+  const table = { [admin]: ['bind', 'write'], [KIM]: ['write', 'app.keeper'], [ann]: ['write'], [bob]: ['write'] }
+  const program = await oneProgram('chronolog/builders', 'attestedBuilders', table)
+  try {
+    const send = (who: string, payload: { readonly action: string } & Record<string, JsonValue>, state: JsonValue = null) =>
+      program.asked(who, payload.action, payload, { state, config })
+    const configure = (who: string) => send(who, { action: 'configure', builders: [ann] })
+    expect(await configure(admin)).toMatchObject(no('AUTHORITY_ASK:app.keeper@topic:t'))
+    expect(await configure(KIM)).toMatchObject({ ok: true })
+    const claimed = (await send(ann, says('2'))).state!
+    const [claim] = Object.keys((claimed as unknown as State).claims) as [string]
+    const challenged = (await send(bob, { action: 'challenge', claim, recomputedOutput: ref('3') }, claimed)).state!
+    const vote = (who: string) => send(who, { action: 'vote', challenge: claim, outputRef: ref('3'), runtime: RUNTIME }, challenged)
+    expect(await vote(admin)).toMatchObject(no('verifier_not_eligible'))
+    expect(await vote(KIM)).toMatchObject({ ok: true })
+  } finally { program.dispose() }
 })

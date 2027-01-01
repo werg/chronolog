@@ -26,11 +26,13 @@ export interface FoldingDevice {
 }
 
 /** A log whose owner is `ann`, with `topics` that all run `source`. `grants`: what the genesis gives to whom; by default nobody anything. */
-export async function rightsFold({ source, topics, grants = [], imports = async () => ({}) }: {
+export async function rightsFold({ source, topics, grants = [], imports = async () => ({}), config }: {
   readonly source: string
   readonly topics: readonly string[]
   readonly grants?: NonNullable<Parameters<typeof buildLogGenesis>[0]['grants']>
   readonly imports?: (cas: ContentAddressedStore) => Promise<Readonly<Record<string, string>>>
+  /** The binding's signed config. */
+  readonly config?: BindRegister['config']
 }) {
   const owner = createLogIdentity(), issuer = createLogIdentity()
   let now = 1_800_000_000_000
@@ -38,7 +40,7 @@ export async function rightsFold({ source, topics, grants = [], imports = async 
   const view = new LogAuthorityView(genesis, undefined, () => wholeCheck)
   view.ingest(entries.map(e => e.said))
   const sqliteDriver = await createSqliteCasDriver(), cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
-  const made = { topics, domain: '/', module, exportName: 'default', imports: await imports(cas), builtins: { 'chronolog:sqlite': sqliteDriver.builtinId }, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
+  const made = { topics, domain: '/', module, exportName: 'default', imports: await imports(cas), builtins: { 'chronolog:sqlite': sqliteDriver.builtinId }, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...(config === undefined ? {} : { config }) }
   const binding: BindRegister = { ...made, programHash: bindingProgramHash(made), revision: 0, boundMs: topics.map(() => 0), sinceMs: 0 }
 
   const attest = (device: LogPrincipalIdentity, accountId: string) => {

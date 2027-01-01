@@ -1,6 +1,7 @@
 import { KEY_ID } from './shared/key-id.mjs';
 import { derivationVerifiable } from './shared/drv-node.mjs';
 import { branchRefusal, branchWrite } from './shared/branch-write.mjs';
+import { adminWord, withAdminWord } from './shared/holds.mjs';
 import { branchAdmissionOf, evaluateBranchRead, resolveBranchForPrincipal } from '../../../../protocol/src/branch-policy.ts';
 import { isWord } from '../../../../protocol/src/standard-constants.ts';
 
@@ -124,6 +125,9 @@ function cleanBranchPolicy(raw) {
  * Releases of a page, branch by branch. A branch's policy says who writes it: whoever may `bind`, here or at the branch, and with `restricted` also who is
  * listed. The config can let guests be among those (`guests: true`).
  *
+ * Branches, the default one and routes are changed by whoever may `bind`, or by whoever holds the word that the config names in its place:
+ * `policy: { word }`. Who writes a branch stays with that branch's policy.
+ *
  * The stored state: `{ defaultBranch, branches: { [name]: { name, revision, current, history,
  * policy } }, routes }`. Each release lives once, under its branch; `query` derives the default
  * branch's `revision` / `current` / `history` view from it.
@@ -169,6 +173,8 @@ export const signedReleases = {
     const cur = state ?? EMPTY;
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_publication' };
+    const word = adminWord(ctx.config);
+    if (word === null) return { ok: false, code: 'invalid_publication_policy' };
     // Where the log guards this topic, that takes an approval (docs/APPROVALS.md)
     if (tx.approved === false && guarded(cur, input)) return { ok: false, code: 'publication_approval_required' };
     // Bound on a group's encrypted `chronolog.publications.<group>` (config.contentGroup): every
@@ -178,10 +184,10 @@ export const signedReleases = {
     if (input.action === 'configureBranch') {
       if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
       const existing = branchOwn(cur.branches, input.branch) || null;
-      if (!ctx.can('bind')) {
+      if (!ctx.can(word)) {
         // Who writes a branch may change what it is called there, and no more
         const p = input.policy && typeof input.policy === 'object' ? input.policy : null;
-        if (!existing || !p || Object.keys(p).some(k => k !== 'label' && k !== 'description') || !branchWrite(ctx, tx, existing.policy, input.branch).ok) return ctx.need('bind');
+        if (!existing || !p || Object.keys(p).some(k => k !== 'label' && k !== 'description') || !branchWrite(ctx, tx, existing.policy, input.branch).ok) return ctx.need(word);
         const merged = cleanBranchPolicy({ ...existing.policy, ...p });
         if (!merged) return { ok: false, code: 'invalid_branch_policy' };
         const branches = { ...cur.branches, [input.branch]: { ...existing, policy: merged } };
@@ -403,13 +409,13 @@ export const signedReleases = {
     }
     return stateView(cur);
   },
-  describe() {
+  describe(_state, ctx) {
     const text = { type: 'string' }, open = { type: 'object', properties: {}, additionalProperties: true };
     const command = (name, description, properties, required, needs) => ({
       name, description, ...(needs === undefined ? {} : { needs }),
       input: { type: 'object', properties: { action: { type: 'string', enum: [name] }, ...properties }, required: ['action', ...required] },
     });
-    return {
+    return withAdminWord({
       commands: [
         command('publish', 'Release files on a branch (default: the default one).',
           { branch: text, entry: text, files: { type: 'array', items: open }, treeRoot: text, derivation: text, claim: text, expectedRevision: { type: 'integer' } }, ['entry', 'files', 'treeRoot']),
@@ -421,7 +427,7 @@ export const signedReleases = {
         command('deleteRoute', 'Take a route away.', { target: text }, ['target'], 'bind'),
       ],
       queries: [],
-    };
+    }, ctx);
   },
 };
 

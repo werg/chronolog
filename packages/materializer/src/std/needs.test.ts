@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { checkedApplicationInputSchema, type ApplicationInputSchema } from '@chronolog/authority'
-import { isWord } from '@chronolog/protocol'
+import { isWord, type JsonValue } from '@chronolog/protocol'
 import { STANDARD_PROGRAMS } from '../std-modules.js'
 import { oneProgram } from './one-program.fixture.js'
 
@@ -70,4 +70,49 @@ it.each([['defineReducer', reducerWith], ['defineSqlReducer', sqlWith]] as const
   }
   const program = await oneProgram(source(`onlyFor: 'bind',`))
   try { await expect(program.describe()).rejects.toThrow(/INVALID: retire\.onlyFor/u) } finally { program.dispose() }
+})
+
+const BINDER = 'a'.repeat(64), KEEPER = 'b'.repeat(64), WORD = 'app.keeper'
+/** The programs whose config can name a word in place of `bind`, each with one of its commands. */
+const TAKES_A_WORD: readonly (readonly [string, string, JsonValue])[] = [
+  ['accounts doubleEntryAccounts', 'createAccount', { command: 'createAccount', arguments: { id: 'a' } }],
+  ['accounts doubleEntryAccountsComponent', 'createAccount', { action: 'createAccount', id: 'a' }],
+  ['sql sqlDatabase', 'setConfig', { command: 'setConfig', arguments: {} }],
+  ['sql sqlDatabaseComponent', 'setConfig', { action: 'setConfig' }],
+  ['workflow stateMachine', 'create', { command: 'create', arguments: {} }],
+  ['workflow stateMachineComponent', 'create', { action: 'create' }],
+  ['builders attestedBuilders', 'claim', { action: 'claim' }],
+  ['publications signedReleases', 'publish', { action: 'publish' }],
+  ['release-channel releaseChannel', 'stage', { action: 'stage' }],
+  ['source sourceRepo', 'push', { action: 'push' }],
+]
+
+it.each(TAKES_A_WORD)('chronolog/%s needs the word of `policy.word` wherever it needs `bind`', async (key, command, payload) => {
+  const program = await oneProgram(...programOf(`chronolog/${key}`))
+  const needs = async (config?: JsonValue) => Object.fromEntries((await program.describe(config)).commands.map(({ name, needs: said }) => [name, said ?? null]))
+  try {
+    const plain = await needs()
+    expect(Object.values(plain)).toContain('bind')
+    expect(await needs({ policy: {} })).toEqual(plain)
+    expect(await needs({ policy: { word: WORD } })).toEqual(Object.fromEntries(Object.entries(plain).map(([name, said]) => [name, said === 'bind' ? WORD : said])))
+    // What no command can need is refused, whatever the command
+    for (const policy of [{ word: 'administrator' }, { word: 'do:publish' }, { word: 'agent' }, { word: 1 }, { word: null }, 'app.keeper']) {
+      expect(await needs({ policy })).toEqual(plain)
+      expect(await program.reduce(BINDER, command, payload, { config: { policy } })).toMatchObject({ ok: false, code: expect.stringMatching(/invalid_(\w+_)?policy$/u) as string })
+    }
+  } finally { program.dispose() }
+})
+
+it('chronolog/sql: with `policy.word`, that word and not `bind` changes the settings and runs admin statements', async () => {
+  const program = await oneProgram('chronolog/sql', 'sqlDatabase', { [BINDER]: ['bind', 'write'], [KEEPER]: ['write', WORD] }), config = { policy: { word: WORD } }
+  const refused = { ok: false, code: `AUTHORITY_ASK:${WORD}@topic:t` }
+  const set = (who: string) => program.asked(who, 'setConfig', { command: 'setConfig', arguments: { allowUserDdl: false } }, { config })
+  // The program asks for this one itself
+  const admin = (who: string) => program.asked(who, 'exec', { command: 'exec', arguments: { sql: 'SELECT 1', mode: 'admin' } }, { config })
+  try {
+    expect(await set(BINDER)).toMatchObject(refused)
+    expect(await set(KEEPER)).toMatchObject({ ok: true })
+    expect(await admin(BINDER)).toMatchObject(refused)
+    await expect(admin(KEEPER)).rejects.toThrow('NO_DATABASE')
+  } finally { program.dispose() }
 })

@@ -17,10 +17,29 @@ export function needWord(ctx, name, asking = {}) {
 }
 
 /**
- * Who stands above a program's own rules: whoever may bind, where the program runs or at `policy.at` (a program that stands for more than its topic
- * names the place), and who holds `policy.word` there, if the config names one.
+ * Who stands above a program's own rules: whoever may `bind`, or has the word that the config names in its place (`policy.word`), where the program runs
+ * or at `policy.at` (a program that stands for more than its topic names the place).
  */
 export function binds(ctx, tx, policy) {
   const asking = policy?.at === undefined ? {} : { at: policy.at };
-  return ctx.can('bind', asking) || (policy?.word !== undefined && holds(ctx, tx, policy.word, asking));
+  return policy?.word === undefined ? ctx.can('bind', asking) : holds(ctx, tx, policy.word, asking);
+}
+
+/**
+ * The word for what a program keeps to those who run it: `bind`, or the one that the config names in its place, `policy: { word }`. It has to be one that a
+ * command can need (a word of the log or one that it declares, no `do:`). Null: the config names something else.
+ */
+export function adminWord(config) {
+  const policy = config?.policy;
+  if (policy === undefined) return 'bind';
+  if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return null;
+  const { word } = policy;
+  if (word === undefined) return 'bind';
+  return typeof word === 'string' && isWord(word) && !word.startsWith('do:') ? word : null;
+}
+
+/** What `describe()` says, with that word on the commands that need `bind`. A config that names no word leaves `bind`: the program refuses every command. */
+export function withAdminWord(described, ctx) {
+  const word = adminWord(ctx?.config) ?? 'bind';
+  return { ...described, commands: described.commands.map(command => command.needs === 'bind' ? { ...command, needs: word } : command) };
 }

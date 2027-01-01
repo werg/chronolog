@@ -2,7 +2,7 @@ import { sha256 } from 'chronolog:crypto';
 import { branchRefusal, branchWrite } from './shared/branch-write.mjs';
 import { causeOf } from './shared/cause.mjs';
 import { nameContent } from './shared/content-map.mjs';
-import { holds, needWord } from './shared/holds.mjs';
+import { adminWord, holds, needWord, withAdminWord } from './shared/holds.mjs';
 import { withDb } from './shared/sqlite-db.mjs';
 
 /**
@@ -33,6 +33,7 @@ import { withDb } from './shared/sqlite-db.mjs';
  *
  * Config that opens more: `allowPublicPush` takes `bind` off release refs, the mirror setting, protected branches and those whose
  * policy asks for `bind`. `guests: true` lets guests be among those whom a branch's policy lists, or its word allows.
+ * `policy: { word }` names another word in place of `bind`, for all that needs it here. A branch's `$publications` policy stays as it is.
  */
 
 const FORMAT = 'chronolog-source/v4';
@@ -85,12 +86,12 @@ function checkRefWriteAuth(ctx, tx, ref) {
     const word = protectedBranches[branch];
     if (typeof word === 'string' && word.length > 0) {
       const at = 'branch:' + branch;
-      if (publicPush(ctx) || ctx.can('bind') || holds(ctx, tx, word, { at }, cfg.guests === true)) return { ok: true };
+      if (publicPush(ctx) || ctx.can(adminWord(cfg)) || holds(ctx, tx, word, { at }, cfg.guests === true)) return { ok: true };
       needWord(ctx, word, { at });
       return { ok: false, code: 'branch_protected' };
     }
   }
-  if (typeof ref === 'string' && ref.startsWith('refs/releases/') && !publicPush(ctx)) ctx.need('bind');
+  if (typeof ref === 'string' && ref.startsWith('refs/releases/') && !publicPush(ctx)) ctx.need(adminWord(cfg));
   return { ok: true };
 }
 
@@ -419,7 +420,7 @@ function push(db, ctx, tx, input) {
   if (expected !== null && !SHA1_HEX.test(expected)) return { ok: false, code: 'source:invalid_sha' };
   const force = input.force === true;
   const cas = input.cas === true;
-  if (force && ref === 'refs/heads/' + defaultBranch(db, ctx)) ctx.need('bind');
+  if (force && ref === 'refs/heads/' + defaultBranch(db, ctx)) ctx.need(adminWord(ctx.config));
   const current = refSha(db, ref);
   if (ctx.config?.releaseTopic && ref.startsWith('refs/tags/v') && current !== null && current !== newSha) {
     return { ok: false, code: 'source:immutable_release_tag' };
@@ -489,6 +490,8 @@ export const sourceRepo = {
   reduce(state, tx, ctx) {
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'source:invalid_input' };
+    const word = adminWord(ctx.config);
+    if (word === null) return { ok: false, code: 'source:invalid_policy' };
     const action = typeof input.action === 'string' ? input.action : (typeof input.command === 'string' ? input.command : (typeof tx.intent === 'string' ? tx.intent : ''));
     if (action === 'applyFrom') {
       // What another topic of this domain sent with this write (a machine command's pushes, a release),
@@ -508,7 +511,7 @@ export const sourceRepo = {
     }
     if (!['push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
     if (action === 'setMirror') {
-      if (!publicPush(ctx)) ctx.need('bind');
+      if (!publicPush(ctx)) ctx.need(word);
     } else if (action !== 'setDefaultBranch') {
       const auth = checkRefWriteAuth(ctx, tx, input.ref);
       if (!auth.ok) return auth;
@@ -655,14 +658,14 @@ export const sourceRepo = {
     });
   },
 
-  describe() {
+  describe(_state, ctx) {
     const text = { type: 'string' }, flag = { type: 'boolean' }, list = { type: 'array', items: true };
     const nullable = { anyOf: [text, { type: 'null' }] };
     const command = (name, description, properties, required, needs) => ({
       name, description, ...(needs === undefined ? {} : { needs }),
       input: { type: 'object', properties: { action: { type: 'string', enum: [name] }, ...properties }, required: ['action', ...required] },
     });
-    return {
+    return withAdminWord({
       commands: [
         command('push', 'Store commits and move a ref to one of them. Forcing the default branch and `refs/releases/` need `bind`; a branch may have rules of its own.',
           { ref: text, newSha: text, expectedOldSha: nullable, expectedRevision: nullable, force: flag, cas: flag, commits: list, tags: list }, []),
@@ -672,6 +675,6 @@ export const sourceRepo = {
         command('applyFrom', 'What another topic of this domain sends (`applies`): only the fold hands it over', { commands: list }, ['commands']),
       ],
       queries: [],
-    };
+    }, ctx);
   },
 };

@@ -2,6 +2,7 @@ import { componentProgram } from 'chronolog/reducer';
 import { sha256 } from 'chronolog:crypto';
 import { openDb } from 'chronolog:sqlite';
 import { contentColumns, withContent } from './shared/content-map.mjs';
+import { adminWord, withAdminWord } from './shared/holds.mjs';
 import { rowsToObjects } from './shared/sqlite-db.mjs';
 import { applyRls, enableAuditLog, ensureConflictsTable, getOwnedTables, queryAuditHistory, recordConflict, recordTableOwners, stampRowOp } from 'chronolog/rls';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
@@ -241,6 +242,7 @@ function mergeRlsPolicies(existing, incoming) {
  * - Postgres-style write RLS policies (chronolog/rls) + host-bound actor()/op_id()/op_time()
  * - Columns that name content (`content`): it is kept as long as a row names it, also for whoever starts from a checkpoint
  * - Admin DDL (mode:'admin', which needs `bind`) and non-admin user-owned dynamic table & view DDL (mode:'user')
+ * - A config can name another word in place of `bind`, wherever this asks for it: `policy: { word }`
  * - Multiple topics in one chain can each bind chronolog/sql for independent hash-addressed databases
  */
 export const sqlDatabaseComponent = {
@@ -250,6 +252,8 @@ export const sqlDatabaseComponent = {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       return { ok: false, code: 'invalid_input' };
     }
+    const word = adminWord(ctx.config);
+    if (word === null) return { ok: false, code: 'sql:invalid_policy' };
 
     const action = typeof input.action === 'string' ? input.action : 'exec';
 
@@ -352,7 +356,7 @@ export const sqlDatabaseComponent = {
 
     if (action === 'exec') {
       const mode = input.mode === 'admin' ? 'admin' : 'user';
-      if (mode === 'admin') ctx.need('bind');
+      if (mode === 'admin') ctx.need(word);
       const statements = Array.isArray(input.statements)
         ? input.statements
         : typeof input.sql === 'string'
@@ -438,7 +442,7 @@ export const sqlDatabaseComponent = {
         ensureConflictsTable(db);
         const existing = db.query('SELECT author FROM _chronolog_conflicts WHERE op_id = ?', [input.opId]);
         if (existing.rows.length === 0) return { ok: false, code: 'sql:conflict_not_found' };
-        if (existing.rows[0][0] !== tx.author && !ctx.can('bind')) return { ok: false, code: 'conflict_owner_or_admin_required' };
+        if (existing.rows[0][0] !== tx.author && !ctx.can(word)) return { ok: false, code: 'conflict_owner_or_admin_required' };
         db.exec(
           'UPDATE _chronolog_conflicts SET resolved = 1, resolution = ? WHERE op_id = ?',
           [typeof input.resolution === 'string' ? input.resolution : 'resolved', input.opId],
@@ -581,7 +585,7 @@ export const sqlDatabaseComponent = {
     };
   },
 
-  describe() {
+  describe(_state, ctx) {
     const text = { type: 'string' };
     const boolean = { type: 'boolean' };
     const integer = { type: 'integer', minimum: 0 };
@@ -606,7 +610,7 @@ export const sqlDatabaseComponent = {
     ] };
     const transaction = { statements, preconditions: array(condition), postconditions: array(condition), events,
       onPreconditionFailed: { type: 'string', enum: ['record_conflict'] } };
-    return {
+    return withAdminWord({
       commands: [
         { name: 'exec', description: 'Execute a deterministic SQL transaction with atomic guards and write RLS. `mode: admin` needs `bind`.',
           input: object({ ...transaction, mode: { type: 'string', enum: ['user', 'admin'] }, sql: text, params, content }) },
@@ -625,7 +629,7 @@ export const sqlDatabaseComponent = {
         { name: 'audit', description: 'Read the persisted SQL audit trail.', input: object({ table: text, opId: hash, limit: { type: 'integer', minimum: 1, maximum: 500 } }) },
         { name: 'conflicts', description: 'Read recorded conflicts, optionally by exact operation identity.', input: object({ opId: hash, unresolvedOnly: boolean }) },
       ],
-    };
+    }, ctx);
   },
 };
 

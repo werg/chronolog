@@ -1,5 +1,6 @@
 import { canonicalJson, sha256 } from 'chronolog:crypto';
 import { KEY_ID, idList } from './shared/key-id.mjs';
+import { adminWord, withAdminWord } from './shared/holds.mjs';
 
 /**
  * `chronolog/builders`: derivation governance for a log (`$builders`).
@@ -19,6 +20,8 @@ import { KEY_ID, idList } from './shared/key-id.mjs';
  *   challenger, a dissenting verifier). No single key, whatever its rights, can resolve a challenge alone.
  * - `distrusted` signers are ignored for every later claim on the log, by this module (builds,
  *   publications, challenges, votes) and by clients (snapshots, checkpoints, claims).
+ *
+ * A config can name another word in place of `bind`, wherever this says it: `policy: { word }`.
  */
 
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
@@ -94,7 +97,7 @@ function isDistrusted(cfg, pk) {
 
 function eligibleVerifier(cfg, ctx, pk) {
   if (isDistrusted(cfg, pk)) return false;
-  return cfg.builders.includes(pk) || cfg.auditors.includes(pk) || cfg.verifiers.includes(pk) || ctx.can('bind', { who: pk });
+  return cfg.builders.includes(pk) || cfg.auditors.includes(pk) || cfg.verifiers.includes(pk) || ctx.can(adminWord(ctx.config), { who: pk });
 }
 
 function configure(cur, input) {
@@ -351,6 +354,7 @@ export const attestedBuilders = {
     const cur = normalize(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_builders_input' };
+    if (adminWord(ctx.config) === null) return { ok: false, code: 'invalid_builders_policy' };
     // No action is the default one: the log asks for `bind` by the name that the write gives
     const action = input.action ?? tx.intent;
     if (action === 'claim') return barred(ctx, tx) ?? claim(cur, input, tx);
@@ -397,12 +401,12 @@ export const attestedBuilders = {
     }
     return cur;
   },
-  describe() {
+  describe(_state, ctx) {
     const text = { type: 'string' }, ids = { type: 'array', items: { type: 'string', pattern: '^[0-9a-f]{64}$' } };
     const ref = { type: 'string', pattern: '^cas:sha256-[0-9a-f]{64}$' };
     const object = (properties, required = []) => ({ type: 'object', properties, required });
     const sanction = { type: 'string', enum: SANCTIONS };
-    return {
+    return withAdminWord({
       commands: [
         { name: 'configure', needs: 'bind', description: 'Say who builds, audits and verifies, and what a verdict takes and brings.',
           input: object({ builders: ids, auditors: ids, verifiers: ids, threshold: { type: 'integer', minimum: 1 }, requireAudit: { type: 'boolean' },
@@ -420,6 +424,6 @@ export const attestedBuilders = {
         { name: 'pardon', needs: 'bind', description: 'Trust somebody again.', input: object({ signer: text }, ['signer']) },
       ],
       queries: [],
-    };
+    }, ctx);
   },
 };

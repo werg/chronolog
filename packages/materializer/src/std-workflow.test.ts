@@ -66,3 +66,23 @@ it('a transition is for whom its roles name, and for no guest unless the config 
     await expect(may(['nobody.knows'])).rejects.toThrow('capability:unknown')
   } finally { program.dispose() }
 })
+
+it('with `policy.word`, that word and not `bind` configures, chooses the first state and reviews', async () => {
+  const BINDER = 'a'.repeat(64), KEEPER = 'b'.repeat(64)
+  const program = await oneProgram('chronolog/workflow', 'stateMachine', { [BINDER]: ['bind', 'write'], [KEEPER]: ['write', 'app.keeper'] })
+  const config = { policy: { word: 'app.keeper' } }
+  const send = (who: string, command: string, args: Record<string, JsonValue>, state: JsonValue = null) =>
+    program.asked(who, command, { command, arguments: args }, { state, config })
+  try {
+    const definition = { states: ['open'], initialState: 'open', transitions: [] }
+    expect(await send(BINDER, 'configure', { definition })).toMatchObject({ ok: false, code: 'AUTHORITY_ASK:app.keeper@topic:t' })
+    expect(await send(KEEPER, 'configure', { definition })).toMatchObject({ ok: true })
+    for (const [who, state] of [[BINDER, 'proposed'], [KEEPER, 'approved']] as const) {
+      expect((await send(who, 'create', { id: 'x', initialState: 'approved' })).state).toMatchObject({ items: { x: { state } } })
+    }
+    const { state } = await send(BINDER, 'create', { id: 'x' })
+    const approve = (who: string) => send(who, 'transition', { id: 'x', transition: 'approve' }, state)
+    expect(await approve(BINDER)).toMatchObject({ ok: false, code: 'workflow:role_required' })
+    expect(await approve(KEEPER)).toMatchObject({ ok: true })
+  } finally { program.dispose() }
+})

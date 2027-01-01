@@ -41,10 +41,10 @@ export async function oneProgram(module: string, exportName = 'default', may: Re
     if (!res.ok) throw new Error(`${res.code}: ${res.detail ?? ''}`)
     return res
   }
-  return {
+  const program = {
     dispose: () => { sandbox.dispose() },
-    async describe(): Promise<ProgramDescription> {
-      return (await invoke({ method: 'describe', logId: null, state: null, payload: null, topics: {}, readOnly: true })).value as unknown as ProgramDescription
+    async describe(config?: JsonValue): Promise<ProgramDescription> {
+      return (await invoke({ method: 'describe', logId: null, state: null, payload: null, topics: {}, readOnly: true, ...(config === undefined ? {} : { config }) })).value as unknown as ProgramDescription
     },
     async query(payload: JsonValue, state: JsonValue = null): Promise<JsonValue> {
       return (await invoke({ method: 'query', logId: LOG, topic: 't', whoMay, state, payload, topics: {}, readOnly: true })).value
@@ -60,5 +60,12 @@ export async function oneProgram(module: string, exportName = 'default', may: Re
       })
       return { ...res.value as unknown as ProgramAnswer, ...('lacks' in res && res.lacks !== undefined ? { lacks: res.lacks } : {}) }
     },
+    /** `reduce`, after what the command declares that it needs: the log asks for that before the program runs. */
+    async asked(author: string, command: string, payload: JsonValue, call: Call = {}): Promise<ProgramAnswer> {
+      const needs = (await program.describe(call.config)).commands.find(({ name }) => name === command)?.needs
+      if (needs !== undefined && whoMay.can(author, needs, 'topic:t') !== true) return { ok: false, code: `AUTHORITY_ASK:${needs}@topic:t` }
+      return program.reduce(author, command, payload, call)
+    },
   }
+  return program
 }

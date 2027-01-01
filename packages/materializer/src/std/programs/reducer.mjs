@@ -110,6 +110,11 @@ export function componentProgram(component) {
   const program = defineReducer({ initialState: null, commands, queries });
   return {
     ...program,
+    // What a command needs may rest on the binding's config: the component is asked again, now that it is there
+    describe(state, ctx) {
+      const said = program.describe(), needs = new Map(component.describe(state, ctx).commands.map(command => [command.name, command.needs]));
+      return { ...said, commands: said.commands.map(command => needs.get(command.name) === undefined ? command : { ...command, needs: needs.get(command.name) }) };
+    },
     query(state, envelope, ctx) {
       // A null topic read is a deliberate diagnostic view, outside named query dispatch.
       if (envelope === null || envelope === undefined) {

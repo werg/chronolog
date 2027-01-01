@@ -38,6 +38,7 @@ package and release topics. Its release client stages entries, records build
 claims and audits, and approves a candidate by ID. Once there are maintainers, a
 change of the roster or of any other setting takes as many of them as a release:
 each submits the same `configure`, and the last one that is needed makes it so.
+The acts that ask for `bind` can be given a word of the app's own in its place, on each of these topics: `config: { policy: { word } }` ([who may](RIGHTS_IN_PROGRAMS.md#a-word-in-place-of-bind)).
 Never put maintainers' secret keys into CI. Rebuild candidate evidence after a
 change. Source protection and log membership have their own recovery steps.
 

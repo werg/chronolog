@@ -14,7 +14,7 @@ import { binds } from './shared/holds.mjs';
  *   and fine-grained per-process `permissions` (`compute`, `deliver`, `signal`, `fork`), each one
  *   of `owner`, `writers` and `anyone` (whoever writes to the topic, guests too), `members` (never a
  *   guest), `binders` (nobody more) or `{ principals }`. Whoever may `bind`, here or at the config's `policy.at`,
- *   or holds its `policy.word` there, may do all of it. They and the process owner change the rules of a
+ *   may do all of it, or whoever has the word that it names in place of `bind` (`policy.word`). They and the process owner change the rules of a
  *   running process (`setPermissions`).
  * - Deterministic `deliver` inbox (`stdin` | `message`) driving incoming information into a
  *   suspended continuation (with optional immediate `step: true` in the same fact).

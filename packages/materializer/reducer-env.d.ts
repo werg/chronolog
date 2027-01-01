@@ -428,8 +428,8 @@ declare module 'chronolog/reducer' {
   export function componentProgram(component: {
     reduce?(state: unknown, tx: ReducerTx, ctx: ReducerContext): unknown
     query?(state: unknown, input: unknown, ctx: ReducerContext): unknown
-    /** `input` is an `InputSchema`; typed `object` so plain JavaScript literals (`type: string`) fit. */
-    describe(): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object; readonly needs?: string }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object }[] }
+    /** `input` is an `InputSchema`; typed `object` so plain JavaScript literals (`type: string`) fit. What a command needs may rest on `ctx.config`; `ctx` is missing where only names and inputs are read. */
+    describe(state?: unknown, ctx?: ReducerContext): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object; readonly needs?: string }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object }[] }
   }): BuiltReducer
   export default defineReducer
 }

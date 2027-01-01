@@ -318,7 +318,7 @@ function checkReadSet(cur, basedOnReads) {
  * - Mode bits are metadata only (projected to Git as 100644/100755 and to guests); the reducer never
  *   enforces them. The optional binding policy constrains admitted writes by path and file size. Whoever
  *   may `bind` is above its paths: here, or at `policy.at` if the drive is part of something larger.
- *   So is who holds `policy.word` there, if it names one.
+ *   `policy.word` names another word in place of `bind`.
  * - Projects to/from `chronolog/source` Git remotes without requiring Linux.
  */
 export const vfsComponent = {
