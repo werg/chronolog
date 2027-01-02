@@ -259,6 +259,8 @@ describe('signatures and bytes per page-log operation', () => {
         await waitFor(() => got[0]! >= target)
       }))
       stop.abort()
+      // Leaving a topic is published: let that frame go before the next operation is counted
+      await new Promise(resolve => setTimeout(resolve, 200))
 
       // Admission of a new reader (the owner's authority fact; lockboxes go out once final)
       record('admitMember', await page.measure(REPS, async () => {
