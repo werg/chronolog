@@ -46,6 +46,7 @@ pub const FIELD_LEGAL_NAME: &[u8] = b"legal_name";
 pub type Hash = [u8; 32];
 
 /// Fixed-capacity stdout buffer (no heap allocation).
+#[derive(Debug)]
 pub struct AnswerBuf {
     bytes: [u8; MAX_OUTPUT_BYTES],
     len: usize,

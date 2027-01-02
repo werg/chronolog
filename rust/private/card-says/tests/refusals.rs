@@ -116,16 +116,20 @@ fn refuses_malformed_and_non_canonical_args() {
     let tree = Tree::from_fields(&[(0, FIELD_BIRTH_DATE, s_birth, b"1990-05-15")]);
     let w = tree.witness(0, FIELD_BIRTH_DATE, s_birth, b"1990-05-15");
     let r = hex(&tree.root);
-    let c = case_hex(0x11);
+    let c = case_hex(0xab);
+    assert_ne!(c.to_uppercase(), c, "test case id must contain hex letters a-f");
+    assert_ne!(r.to_uppercase(), r, "test root must contain hex letters a-f");
     let good = stmt_born_before(&c, &r, "2000-01-01");
+    let h_name = hex(&name_hash(b"Ada Lovelace").unwrap());
+    assert_ne!(h_name.to_uppercase(), h_name, "test nameHash must contain hex letters a-f");
 
     // Wrong arg count or wrong argv[0]
-    assert_eq!(eval(&[], &w).unwrap_err(), "card-says:args");
-    assert_eq!(eval(&[b"card-says"], &w).unwrap_err(), "card-says:args");
-    assert_eq!(eval(&[b"card-says", good.as_bytes(), b"extra"], &w).unwrap_err(), "card-says:args");
-    assert_eq!(eval(&[b"other-prog", good.as_bytes()], &w).unwrap_err(), "card-says:args");
+    assert_eq!(eval(&[], &w).err(), Some("card-says:args"));
+    assert_eq!(eval(&[b"card-says"], &w).err(), Some("card-says:args"));
+    assert_eq!(eval(&[b"card-says", good.as_bytes(), b"extra"], &w).err(), Some("card-says:args"));
+    assert_eq!(eval(&[b"other-prog", good.as_bytes()], &w).err(), Some("card-says:args"));
 
-    // Whitespace, key reordering, uppercase hex, extra fields, trailing bytes
+    // Whitespace, key reordering, uppercase hex, extra fields, trailing bytes across all three predicates
     let bad_statements = [
         format!(" {good}"),
         format!("{good} "),
@@ -136,6 +140,17 @@ fn refuses_malformed_and_non_canonical_args() {
         format!(r#"{{"case":"{c}","predicate":{{"before":"2000-01-01","kind":"born_before"}},"root":"{}"}}"#, r.to_uppercase()),
         format!(r#"{{"case":"{c}","extra":1,"predicate":{{"before":"2000-01-01","kind":"born_before"}},"root":"{r}"}}"#),
         format!(r#"{{"case":"{c}","predicate":{{"before":"2000-01-01","kind":"unknown"}},"root":"{r}"}}"#),
+        // Non-canonical country_in: reordered keys, spaces, trailing comma, uppercase case/root
+        format!(r#"{{"case":"{c}","predicate":{{"kind":"country_in","countries":["DE"]}},"root":"{r}"}}"#),
+        format!(r#"{{"case":"{c}","predicate":{{"countries":["AT", "DE"],"kind":"country_in"}},"root":"{r}"}}"#),
+        format!(r#"{{"case":"{c}","predicate":{{"countries":["DE",],"kind":"country_in"}},"root":"{r}"}}"#),
+        format!(r#"{{"case":"{}","predicate":{{"countries":["DE"],"kind":"country_in"}},"root":"{r}"}}"#, c.to_uppercase()),
+        format!(r#"{{"case":"{c}","predicate":{{"countries":["DE"],"kind":"country_in"}},"root":"{}"}}"#, r.to_uppercase()),
+        // Non-canonical name_eq: reordered keys, uppercase case/root/nameHash
+        format!(r#"{{"case":"{c}","predicate":{{"nameHash":"{h_name}","kind":"name_eq"}},"root":"{r}"}}"#),
+        format!(r#"{{"case":"{}","predicate":{{"kind":"name_eq","nameHash":"{h_name}"}},"root":"{r}"}}"#, c.to_uppercase()),
+        format!(r#"{{"case":"{c}","predicate":{{"kind":"name_eq","nameHash":"{h_name}"}},"root":"{}"}}"#, r.to_uppercase()),
+        format!(r#"{{"case":"{c}","predicate":{{"kind":"name_eq","nameHash":"{}"}},"root":"{r}"}}"#, h_name.to_uppercase()),
         // Invalid calendar dates
         stmt_born_before(&c, &r, "0000-01-01"),
         stmt_born_before(&c, &r, "2023-02-29"),
@@ -163,7 +178,7 @@ fn refuses_malformed_and_non_canonical_args() {
         stmt_name_eq(&c, &r, &format!("{}g", "a".repeat(63))),
     ];
     for bad in &bad_statements {
-        assert_eq!(eval(&[b"card-says", bad.as_bytes()], &w).unwrap_err(), "card-says:args", "must refuse: {bad}");
+        assert_eq!(eval(&[b"card-says", bad.as_bytes()], &w).err(), Some("card-says:args"), "must refuse: {bad}");
     }
 
     // 257 sorted distinct country codes exceeds MAX_COUNTRIES (256)

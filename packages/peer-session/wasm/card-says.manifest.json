@@ -1,0 +1,16 @@
+{
+  "format": "chronolog-card-says-wasm/v1",
+  "toolchain": "1.94.1",
+  "target": "wasm32-unknown-unknown",
+  "stackBytes": 65536,
+  "sources": [
+    "rust/private/card-says/Cargo.lock",
+    "rust/private/card-says/Cargo.toml",
+    "rust/private/card-says/src/lib.rs",
+    "rust/private/card-says/src/main.rs",
+    "rust/private/card-says/src/sha256.rs"
+  ],
+  "sourceSha256": "a416df4c13ee47588e3cfc5bc4ed599ba6c495816fbcc6a9a9dba79771b710a9",
+  "wasmSha256": "c2b66880ceaf0c1a7fc83204247326c4104084e43161e012146c4cde62eda2e7",
+  "casRef": "cas:sha256-a243ca331348492eef80612d080918c38c887413e47b25611ef949a5bf9d7bb9"
+}

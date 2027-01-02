@@ -135,8 +135,9 @@ describe('statement validation, witness encoding, and readCardSays refusals', ()
   const fakeProgramRef = `cas:sha256-${'ab'.repeat(32)}`
 
   it('refuses invalid statements and predicates', () => {
-    const okRoot = tree.root, okCase = caseId(0x11)
+    const okRoot = tree.root, okCase = caseId(0xab)
     expectCode(() => validateCardSaysStatement({ root: 'AA'.repeat(32), case: okCase, predicate: bornBeforePredicate('2000-01-01') }), 'CARD_SAYS_STATEMENT')
+    expectCode(() => validateCardSaysStatement({ root: okRoot, case: 'AB'.repeat(32), predicate: bornBeforePredicate('2000-01-01') }), 'CARD_SAYS_STATEMENT')
     expectCode(() => validateCardSaysStatement({ root: okRoot, case: '1234', predicate: bornBeforePredicate('2000-01-01') }), 'CARD_SAYS_STATEMENT')
     for (const badDate of ['0000-01-01', '1900-02-29', '2023-02-29', '2000-02-30', '2000-13-01', '2000-04-31', '2000-1-01', '2000/01/01']) {
       expectCode(() => bornBeforePredicate(badDate), 'CARD_SAYS_STATEMENT')
