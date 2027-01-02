@@ -24,6 +24,8 @@ What the caller has to do:
 - **After a stop, say that it stopped and no more.** A seat that stops tells no reason to the others, and no output goes out.
 - Give the output shares to whom the output is for, sealed. `open_three` and `open_drawn` refuse shares that don't fit together. Erase memory afterwards: nothing here does.
 - **For drawn seats, add a cover to the inputs** (`COVER`): shares of 45 random words and 2,880 random bits, new for each run. Without it a run is as good, but if it fails nobody can be named.
+- **Before drawn seats show each other what came out, mask it** (`masked`). Then all `2t + 1` shares lie before each of them, `open_drawn` takes them only if they fit together, and what each honest one
+  opens is the same and right, whatever `t` of them send: the others alone say which polynomial it is. For that the owner deals random numbers for the outputs beside its inputs (`dealt.rs`).
 - At the end one honest seat can finish while another stops, if a liar keeps back its last message from one of them. What was finished is right all the same.
 
 ## How it works
@@ -70,7 +72,7 @@ With `T` the `2^45` elements that the check draws from, `f` folds let a wrong se
 two lemmas.
 
 **Only tested:** the loops around these steps: weights and messages, levels, adders, folding, `cost`, the ring of degree 45, and that `root` finds a root wherever there is one. `tests/right.rs`
-compares both schemes with the plain circuit, and `tests/lies.rs` has a liar at each message. `check.sh controls` takes fourteen rules out.
+compares both schemes with the plain circuit, `tests/lies.rs` has a liar at each message, and `tests/ends.rs` goes from a dealing to the masked outputs. `check.sh controls` takes sixteen rules out.
 
 **Only argued, from literature or here:**
 
@@ -109,4 +111,5 @@ compares both schemes with the plain circuit, and `tests/lies.rs` has a liar at 
 
 ## Not here
 
-Sealing and carrying (3D), who takes whose seat and new shares (`../engine-life`, 4C), and the comparison with a second engine (3G). `engine.wasm` doesn't offer `audit.rs`.
+Sealing and carrying (3D), who takes whose seat and new shares (`../engine-life`, 4C), and the comparison with a second engine (3G). `engine.wasm` doesn't offer `audit.rs`, so the
+sessions name no liar.

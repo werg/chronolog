@@ -6,7 +6,7 @@ import { base64ToBytes, bytesToHex, concatBytes, equalBytes, hexToBytes, JSON_VA
 import { MLKEM_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { computeBlobDagHash } from '@chronolog/records'
-import { readRuns, RunsFormError, type NamedRuns, type Runs } from '../modes.js'
+import { readRuns, RunsFormError, type DrawnRuns, type NamedRuns, type Runs } from '../modes.js'
 import { RUN_REQUEST_FORMAT } from '../runs.js'
 import { hashOf, idBytes, isId, SplitFormatError, u32be, type Id } from './form.js'
 
@@ -19,7 +19,7 @@ export interface SplitRequest {
   /** The public part is never sealed. What is hidden comes as dealings. */
   readonly sealed: false
   readonly maxFuel: number
-  readonly runs: NamedRuns
+  readonly runs: NamedRuns | DrawnRuns
   /** `cas:sha256-…` of what the group computes. Each seat checks that it is what the pinned compiler makes of the work, before it takes its seat. */
   readonly circuit: string
   /** How many of the circuit's inputs come from each of `runs.owners`. Those of the first owner are the first ones. */
@@ -34,7 +34,7 @@ const LIMITS = { maxBytes: 65_536, maxNodes: 8_192, maxDepth: JSON_VALUE_LIMITS.
 const isRef = (value: unknown): value is string => typeof value === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(value)
 const FIELDS = ['format', 'run', 'work', 'sealed', 'maxFuel', 'runs', 'circuit', 'gives', 'reply']
 
-/** `value` as a request to three named seats, or a `SplitFormatError`. */
+/** `value` as a request to three named seats or a drawn group, or a `SplitFormatError`. */
 export function readSplitRequest(value: unknown): SplitRequest {
   const bad = (what: string, options?: ErrorOptions) => new SplitFormatError('invalid_request', what, options)
   const own = value !== null && typeof value === 'object' && !Array.isArray(value) ? Reflect.ownKeys(value) : []
@@ -52,7 +52,8 @@ export function readSplitRequest(value: unknown): SplitRequest {
     throw error
   }
   if (runs.mode !== 'split') throw bad('mode')
-  if (runs.scheme !== 'rep3-v1') throw new SplitFormatError('unsupported', 'a drawn group')
+  // One owner deals all that is hidden, also what the outputs are masked with (drawn.ts). With several each would have to be sure of the others' dealings (§6.4)
+  if (runs.scheme === 'gr32-v1' && runs.owners.length !== 1) throw new SplitFormatError('unsupported', 'a drawn group with the data of several')
   // Outputs for the log need prepared secrets (§5.6), and a request names no key for anybody else
   if (!runs.opens.every(({ to }) => to === 'reply')) throw new SplitFormatError('unsupported', 'outputs for anybody but the asker')
   if (!Array.isArray(gives) || gives.length !== runs.owners.length || !(gives as unknown[]).every(n => Number.isSafeInteger(n) && (n as number) >= 1)) throw bad('gives')
@@ -106,26 +107,56 @@ export function splitDraftId({ run, sealed, maxFuel, runs, circuit, gives, reply
 /** What a log calls these bytes as content, as in `cas:sha256-…` and as `putBlobDag` stores them. It isn't their SHA-256, and only by this name can an entry declare them. */
 export const contentHash = (bytes: Uint8Array): Uint8Array => hexToBytes(computeBlobDagHash(bytes))
 
+/** Who was drawn for a request, **as the log has it in its final state**: in the program `groups` the first field of the row `group`, the names in `sits` for epoch 0, and the rows `sealing`. */
+export interface DrawnSeats {
+  readonly asker: Id
+  /** All `n` of them, in the order of the draw. */
+  readonly names: readonly Id[]
+  /** The ML-KEM-768 key of each. Null for somebody who stood no more when the group was drawn. */
+  readonly keys: readonly (Uint8Array | null)[]
+}
 /** One attempt of a request, by one group, with one circuit. */
 export interface SplitRun {
   readonly request: SplitRequest
-  /** From 0 to the request's `redos`. Each has dealings and seats of its own. */
+  /** From 0 to the request's `redos`. Each has dealings and seats of its own. For a drawn group it is the epoch, and that is 0: in later ones the seats have shares that holders dealt anew, and no session does that yet. */
   readonly attempt: number
   /** The file that `request.circuit` names. */
   readonly circuit: Uint8Array
+  /** For a drawn group, and only then. */
+  readonly drawn?: DrawnSeats
+}
+/**
+ * The places in the group, from 0, of those who compute. Of a drawn group these are the first `2c + 1` that have a key. The others have shares and send nothing: with more than these a liar could compare answers (§2.4).
+ * What the sessions call the place of a seat is its place in this list.
+ */
+export function computing({ request: { runs }, drawn }: SplitRun): readonly number[] {
+  if (runs.scheme === 'rep3-v1') return runs.group.named.map((_, i) => i)
+  const { n, c } = runs.group.drawn
+  if (drawn?.names.length !== n || drawn.keys.length !== n) throw new TypeError('a drawn group comes with all of its seats')
+  // An owner knows the pads, and the log shows the masked outputs to everybody
+  if (runs.owners[0] !== drawn.asker) throw new SplitFormatError('unsupported', 'a drawn group with the data of somebody else than the asker')
+  const some = drawn.keys.flatMap((key, i) => key === null ? [] : [i]).slice(0, 2 * c + 1)
+  if (some.length < 2 * c + 1) throw new SplitFormatError('unsupported', 'too few of the group have a key')
+  return some
 }
 /** All that names the attempt, in one order. */
-function named({ request, attempt, circuit }: SplitRun): Uint8Array {
-  if (!Number.isSafeInteger(attempt) || attempt < 0 || attempt > request.runs.redos) throw new RangeError('the request has no such attempt')
+function named(run: SplitRun): Uint8Array {
+  const { request, attempt, circuit, drawn } = run, { runs } = request
+  if (!Number.isSafeInteger(attempt) || attempt < 0 || attempt > (runs.scheme === 'rep3-v1' ? runs.redos : 0)) throw new RangeError('the request has no such attempt')
   const name = contentHash(circuit)
   if (`cas:sha256-${bytesToHex(name)}` !== request.circuit) throw new SplitFormatError('invalid_circuit', 'not the one that the request names')
-  return concatBytes(idBytes(splitRequestId(request)), u32be(attempt), ...request.runs.group.named.map(idBytes), name)
+  const seats = runs.scheme === 'rep3-v1' ? runs.group.named.map(idBytes) : [Uint8Array.from(computing(run)), ...drawn!.names.map(idBytes)]
+  return concatBytes(idBytes(splitRequestId(request)), u32be(attempt), ...seats, name)
 }
 /** The engine's `context`: no two runs have the same. Pair keys and outputs are bound to it. */
 export const splitContext = (run: SplitRun): Uint8Array => hashOf('chronolog-split-context/v1', named(run))
 
-/** What stands for a run that is done, from the three sealed outputs' hashes **that the log agreed on**. What one seat heard of the others can be a liar's. The program `groups` compares the same hash (`entry::done_hash`). */
-export function splitDoneLeaf(run: SplitRun, outputs: readonly Uint8Array[]): Uint8Array {
-  if (outputs.length !== run.request.runs.group.named.length || !outputs.every(h => h.length === 32)) throw new TypeError('one hash for each seat')
-  return hashOf('chronolog-split-done/v1', named(run), ...outputs)
+/**
+ * What stands for a run that is done, from the outputs' hashes **that the log agreed on**, one for each seat of the group. What one seat heard of the others can be a liar's. Of three named seats the program `groups` has the same
+ * hash (`entry::done_hash`). Of a drawn group those who didn't compute have null, which stands here as 32 zeros.
+ */
+export function splitDoneLeaf(run: SplitRun, outputs: readonly (Uint8Array | null)[]): Uint8Array {
+  const { runs } = run.request, seats = runs.scheme === 'rep3-v1' ? runs.group.named.length : runs.group.drawn.n
+  if (outputs.length !== seats || !outputs.every(h => h === null ? runs.scheme === 'gr32-v1' : h.length === 32)) throw new TypeError('one hash for each seat')
+  return hashOf('chronolog-split-done/v1', named(run), ...outputs.map(h => h ?? new Uint8Array(32)))
 }

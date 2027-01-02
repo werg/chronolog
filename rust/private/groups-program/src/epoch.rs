@@ -114,6 +114,7 @@ impl Fold<'_> {
             };
             stay.push(pool[new]);
             next[usize::from(*seat)] = after[new];
+            self.keep_key(id, usize::from(*seat), &after[new].name);
         }
         g.replaced += out.len() as u32;
         g.tries += 1;
@@ -206,7 +207,7 @@ impl Fold<'_> {
         if g.asker != self.who && self.now <= self.until(&g) + KEPT_MS {
             return Err(AUTHOR);
         }
-        for table in ["request", "sits", "queue", "shared", "renewed", "word", "took", "basis", "outputs", "given"] {
+        for table in ["request", "sits", "sealing", "queue", "shared", "renewed", "word", "took", "basis", "outputs", "given"] {
             self.rows.cut(at(table, id));
         }
         self.rows.drop_row(at("group", id));

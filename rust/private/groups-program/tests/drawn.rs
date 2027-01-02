@@ -52,7 +52,11 @@ fn list(items: Vec<Val>) -> Val {
     Val::Array(items)
 }
 fn stand(class: &str, provider: Option<Id>, number: Id) -> Val {
-    list(vec!["stand".into(), class.into(), (&[9u8; 1_184][..]).into(), provider.as_ref().into(), (&number).into()])
+    stand_with(9, class, provider, number)
+}
+/// With a key of which every byte is `key`.
+fn stand_with(key: u8, class: &str, provider: Option<Id>, number: Id) -> Val {
+    list(vec!["stand".into(), class.into(), (&[key; 1_184][..]).into(), provider.as_ref().into(), (&number).into()])
 }
 fn there(hour: u64, all: &[(Id, Id)]) -> Val {
     list(vec!["there".into(), hour.into(), list(all.iter().map(|(name, number)| list(vec![name.into(), number.into()])).collect())])
@@ -287,9 +291,42 @@ fn what_k_seats_say_alike_is_settled() {
     assert_eq!([w.says(&sits[0].name, now, one("give", &id)), w.says(&sits[0].name, now, one("give", &id)), w.says(&sits[7].name, now, one("give", &id)), w.says(&ANN, now, one("give", &id))], ["accepted", "again", "content", "author"]);
     assert_eq!(w.read("given", &[&id, &[0]]), Some(Val::from(&format!("cas:sha256-{}", hex(&[0xe0; 32]))[..])));
     assert_eq!([w.says(&BOB, now + RUN + 30 * DAY, clear(&id)), w.says(&ANN, now, clear(&id))], ["author", "accepted"]);
-    for table in ["request", "sits", "queue", "shared", "renewed", "word", "took", "basis", "outputs", "given", "group"] {
+    for table in ["request", "sits", "sealing", "queue", "shared", "renewed", "word", "took", "basis", "outputs", "given", "group"] {
         assert!(!w.mem.0.keys().any(|path| path[0] == chronolog_groups_program::state::Step::Text(table)), "{table}");
     }
+}
+
+/// Owners seal to these keys, and the seats know each other by them. So they can't change under a run.
+#[test]
+fn a_seat_has_the_key_with_which_it_stood_when_it_got_the_seat() {
+    let (mut w, id, sits, now) = running(14, "short", 1);
+    let key = |w: &mut World, seat: u8| w.read("sealing", &[&id, &[seat]]).map(|key| key.bytes().expect("a key")[0]);
+    let again = |w: &mut World, who: &Id| {
+        let i = who[0] - 0x20;
+        w.says_showing(who, now, stand_with(5, "short", Some([i + 1; 32]), number(i, 0)), Some(account(now, who, Some(&format!("person {i}")))))
+    };
+    assert_eq!([again(&mut w, &sits[1].name), w.says(&sits[2].name, now, leave())], ["accepted", "accepted"]);
+    assert!((0..N as u8).all(|seat| key(&mut w, seat) == Some(9)));
+    // Who comes next may have another key by then than when the group was drawn
+    let next = seats(&w.read("queue", &[&id]).unwrap().bytes().unwrap())[0].name;
+    assert_eq!(again(&mut w, &next), "accepted");
+    w.all_say(now, &sits, &[3, 4, 5], &word(&id, 0, "gone", &[0]));
+    assert_eq!(w.sits(&id, 1)[0].name, next);
+    assert_eq!([key(&mut w, 0), key(&mut w, 1), key(&mut w, 2)], [Some(5), Some(9), Some(9)]);
+
+    // Half of them lie down after they were there, and before the draw
+    let mut w = standing(14, "short");
+    let json = request('E', &drawn_runs("next", "short", &[ANN], "\"reply\"", 1));
+    assert_eq!(w.says(&ANN, call(FIRST), ask(&json)), "accepted");
+    an_hour(&mut w, FIRST, 0..14);
+    for i in 0..7 {
+        assert_eq!(w.says(&person(i), open(FIRST), leave()), "accepted");
+    }
+    assert_eq!(w.says(&BOB, open(FIRST), one("draw", &id)), "accepted");
+    let sits = w.sits(&id, 0);
+    let without: Vec<u8> = (0..N as u8).filter(|seat| key(&mut w, *seat).is_none()).collect();
+    assert_eq!(without, (0..N as u8).filter(|seat| sits[usize::from(*seat)].name[0] < 0x27).collect::<Vec<_>>());
+    assert!((1..N).contains(&without.len()));
 }
 
 type Shares = Vec<Elem<u64>>;

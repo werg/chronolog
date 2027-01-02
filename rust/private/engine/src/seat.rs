@@ -229,6 +229,21 @@ pub fn open_three(circuit: &Circuit, seats: &[Shares<Pair<u64>>; 3]) -> Option<V
     assembled(circuit, words, bits)
 }
 
+/// What a drawn seat may show the others of its shares of the outputs: each plus its share of a random number that only whoever the output is for knows, in `pads` as the outputs are. What all
+/// of these open to (`open_drawn`) is an output plus its number, and says nothing. Nor do the shares, since the pads' are as random.
+pub fn masked(circuit: &Circuit, outputs: &Shares<Elem<u64>>, pads: &Shares<Elem<u64>>) -> Option<Shares<Elem<u64>>> {
+    let (w, b) = shape(circuit);
+    if [outputs, pads].iter().any(|s| s.words.len() != w || s.bits.len() != b) {
+        return None;
+    }
+    let words = widths(circuit).zip(outputs.words.iter().zip(&pads.words)).map(|(k, (x, pad))| {
+        let sum = ring::add(x, pad);
+        // What lies above an output's width may say something about other words
+        Elem { c0: sum.c0 & low(k), c1: sum.c1 & low(k), c2: sum.c2 & low(k), c3: sum.c3 & low(k), c4: sum.c4 & low(k) }
+    });
+    Some(Shares { words: words.collect(), bits: outputs.bits.iter().zip(&pads.bits).map(|(x, pad)| (x ^ pad) & 0x1f).collect() })
+}
+
 /// The same for drawn seats, from all of them in their order.
 pub fn open_drawn(circuit: &Circuit, group: &Group, seats: &[Shares<Elem<u64>>]) -> Option<Vec<u64>> {
     circuit.kinds().ok()?;

@@ -84,6 +84,7 @@
 //!
 //! - **The seed comes after all that it decides.** Who is there for an hour, and for `next` the request with its owners, is dated a margin before anybody can know the seed. The program sees dates and not what is final: `marginMs` has to be longer
 //!   than the log takes to close. A seed without numbers of its own hour is known in advance, and is passed over. So nobody is drawn in a log of fewer than 16 who validate.
+//! - **A seat's key is that of the draw** (`sealing`), as with named seats. Whoever lies down or stands with another key before they computed changes nothing, and needs the old key's secret until the run is over.
 //! - **Nobody chooses who is there.** Anybody may bring the numbers that others left out.
 //! - **A seat is given to another only together with new shares.** And never more than a quarter of the group: then whoever asked is asked again.
 //! - A redo has the same seats but for those who went, and the same `c` and `k`. Every owner deals once.
@@ -119,6 +120,7 @@
 //! | `seed`, hour | the seed of it; `last` has `[from, made]` of the newest draw that was shown |
 //! | `group`, id | `drawn::Group::to_val` |
 //! | `sits`, id, epoch | name and provider of each seat; `queue`, id: of those who come after them |
+//! | `sealing`, id, seat | the key with which whoever sits there stood when they got the seat. Nothing if they stood no more. It stays as it is until the seat goes to another |
 //! | `shared`, id, owner | the file; `renewed`, id, epoch, seat: the same |
 //! | `word`, id, epoch | a hash for each seat or null; `took`: the same, by the seats of an epoch about what they got |
 //! | `basis`, id | from which seats the shares in force were made |
@@ -136,7 +138,7 @@
 //!
 //! # Not here yet
 //!
-//! Outputs for the log or for somebody else than who asked, from named seats (§5.6): no seat makes any, so a request for them is refused. A drawn group may be asked for them, and no device runs one yet.
+//! Outputs for the log or for somebody else than who asked, from named seats (§5.6): no seat makes any, so a request for them is refused. A drawn group may be asked for them, and the sessions of `packages/derivations/src/split` refuse that.
 //!
 //! That nobody can connect a name with a person: who stands shows their account in the open. A proof that hides it (§5.7) would take the place of that row.
 pub mod ask;

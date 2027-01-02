@@ -40,7 +40,7 @@ export interface SplitPart {
 export interface HeldParts { readonly own: SplitPart; readonly next: SplitPart }
 
 /** How many words and how many bits inputs of these widths are. */
-function sizeOf(widths: readonly number[]): { readonly words: number; readonly bits: number } {
+export function sizeOf(widths: readonly number[]): { readonly words: number; readonly bits: number } {
   let words = 0, bits = 0
   for (const width of widths) {
     if (!Number.isInteger(width) || width < 1 || width > 64) throw new RangeError('an input has 1 to 64 bits')
@@ -49,10 +49,10 @@ function sizeOf(widths: readonly number[]): { readonly words: number; readonly b
   }
   return { words, bits }
 }
-const lanesOf = (bits: number): number => Math.ceil(bits / 64)
+export const lanesOf = (bits: number): number => Math.ceil(bits / 64)
 
 /** Numbers without a sign as words and bits. */
-function partOf(widths: readonly number[], values: readonly bigint[]): SplitPart {
+export function partOf(widths: readonly number[], values: readonly bigint[]): SplitPart {
   const { words: count, bits } = sizeOf(widths)
   if (values.length !== widths.length) throw new SplitFormatError('invalid_input', `${widths.length} inputs, and not ${values.length}`)
   const words = new BigUint64Array(count), lanes = new BigUint64Array(lanesOf(bits))
@@ -73,7 +73,7 @@ function partOf(widths: readonly number[], values: readonly bigint[]): SplitPart
 }
 
 /** Block `j` is HMAC-SHA-256 of the name, 0 and `j` in 8 bytes: four words, the lowest byte first. */
-function streamOf(key: Uint8Array, { words, lanes }: SplitPart): SplitPart {
+export function streamOf(key: Uint8Array, { words, lanes }: SplitPart): SplitPart {
   const count = words.length + lanes.length, out = new BigUint64Array(count), text = concatBytes(tag('chronolog-split-stream/v1'), new Uint8Array(8)), counter = viewOf(text)
   for (let j = 0; 4 * j < count; j++) {
     counter.setBigUint64(text.length - 8, BigInt(j))

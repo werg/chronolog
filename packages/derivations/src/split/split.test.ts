@@ -440,6 +440,16 @@ it('the engine says the same in a worker, and a worker that ended fails what is 
     expect(await there.step(other, none)).toEqual(await engine.step(here, none))
     engine.drop(here)
     there.drop(other)
+    // Around a run of drawn seats: what is dealt comes out again, if all five show their shares in their order
+    const group = { t: 2, seats: [1, 2, 3, 4, 5] }, dealt = { t: 2, n: 5, words: new BigUint64Array([7n]), bits: Uint8Array.of(1, 0, 1, 0, 0, 0, 0, 0, 1), keys: [sha(utf8('a')), sha(utf8('b'))] }
+    expect(await there.cost(CIRCUIT, group)).toEqual(await engine.cost(CIRCUIT, group))
+    const parts = await there.deal(dealt), texts = [...dealt.keys, ...parts], shares = await Promise.all(texts.map(text => there.held(1, 9, text)))
+    expect(parts).toEqual(await engine.deal(dealt))
+    expect(shares).toEqual(await Promise.all(texts.map(text => engine.held(1, 9, text))))
+    expect(await there.held(1, 9, parts[0]!.subarray(1))).toBe(null)
+    const none9 = new Uint8Array(4 + 40 + 9), shown = await Promise.all(shares.map(s => there.mask(CIRCUIT, s!, Uint8Array.of(1, ...none9.subarray(1)))))
+    expect(await there.open(CIRCUIT, group, shown)).toEqual([7n, 0b101n, 1n])
+    expect(await there.open(CIRCUIT, group, [...shown.slice(1), shown[0]!])).toBe(null)
   } finally { await thread.terminate() }
   await expect(there.cost(CIRCUIT)).rejects.toThrow('SPLIT_ENGINE_GONE')
 }, 60_000)

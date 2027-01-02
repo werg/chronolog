@@ -6,6 +6,8 @@ use runs::MOST_REDOS;
 
 /// A row read and written again, with the evidence of the steps to it.
 const ROW: u64 = 400;
+/// Seats of a drawn group. No more than a quarter of them are replaced.
+const MOST_DRAWN: u64 = 31;
 /// What an entry shows beside itself is no part of its bytes.
 const SHOWN: u64 = 6_000;
 /// A number hashed once.
@@ -28,17 +30,18 @@ pub fn most(config: usize, payload: usize, entry: &Entry) -> u64 {
         Entry::Deal { .. } => (4 + u64::from(MOST_REDOS), 0),
         Entry::Say { .. } | Entry::Again { .. } | Entry::Give { .. } => (4, 0),
         // The tables of the request, its row, the seats' keys, and two counts
-        Entry::Clear { .. } => (19, 0),
+        Entry::Clear { .. } => (20, 0),
         // Three rows each of up to three names, two counts, and if the person is barred
         Entry::Stand { .. } => (14, SHOWN),
         Entry::Lapsed { .. } => (6, SHOWN),
         // And the rows of two calls, which grow with each entry
         Entry::There { numbers, .. } => (6 + numbers.len() as u64, TIDY + numbers.len() as u64 * AWAY * STEP),
         Entry::Seed => (4, SHOWN + TIDY),
-        Entry::Draw { .. } => (8 + MOST_STANDS.div_ceil(IN_ROW), TIDY + DRAWING),
+        // Each seat's key is read where it stands, and kept
+        Entry::Draw { .. } => (8 + MOST_STANDS.div_ceil(IN_ROW) + 2 * MOST_DRAWN, TIDY + DRAWING),
         Entry::Share { .. } => (5, 0),
-        // With a renewal of each seat, or with who comes after them
-        Entry::Word { .. } => (50, 0),
+        // With a renewal of each seat, or with who comes after them and the keys of those who do
+        Entry::Word { .. } => (50 + MOST_DRAWN / 2, 0),
         Entry::Renew { .. } => (6, 0),
         Entry::Keep { .. } => (2, 0),
     };

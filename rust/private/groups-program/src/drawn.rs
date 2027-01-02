@@ -196,11 +196,25 @@ impl Fold<'_> {
         if let Some(d) = self.filled(&g, &pool) {
             let sits: Vec<Seat> = d.sits.iter().map(|s| Seat { name: id(&s.name), provider: id(&s.provider) }).collect();
             self.rows.set(within("sits", request, &0u32.to_be_bytes()), seat_bytes(&sits));
+            for (seat, s) in sits.iter().enumerate() {
+                self.keep_key(request, seat, &s.name);
+            }
             self.rows.set(at("queue", request), seat_bytes(&queue(&d.rest, g.n as usize / 4)));
             (g.phase, g.began) = (Phase::Dealing, self.now);
         }
         self.keep_group(request, &g);
         Ok(())
+    }
+    /// The key with which that seat stands now. To it its shares are sealed and by it the others know it, whatever it stands with later. Whoever lay down has none, and their seat is silent.
+    pub(crate) fn keep_key(&mut self, request: &Id, seat: usize, name: &Id) {
+        let row = within("sealing", request, &[seat as u8]);
+        match self.rows.get(&at("stand", name)) {
+            Some(stand) => {
+                let [key, _] = stand.of().expect("who stands");
+                self.rows.set(row, key);
+            }
+            None => self.rows.drop_row(row),
+        }
     }
     fn filled(&self, g: &Group, pool: &[Stand]) -> Option<Drawn> {
         let (n, k) = (g.n as usize, g.k() as usize);

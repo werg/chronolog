@@ -27,12 +27,12 @@ export interface SeatSeen {
   readonly round: number
   /** Of how many rounds the others' messages are on disk, counted from the first. */
   readonly stored: number
-  /** How many of the others were heard in this round, and how many there are. */
+  /** How many of the others were heard in this round, and how many there are. In a drawn group all of them once the output is on disk: theirs are the same (drawn.ts), so nobody waits for what these are called. */
   readonly heard: number
   readonly others: number
   /** This round's own messages went out since the seat started. Once the output is on disk they are its hash. */
   readonly sent: boolean
-  /** `right` comes after the engine's check alone, and after the round in which the others said alike what the part that this seat lacks is called (output.ts). That round is like any other. */
+  /** `right` comes after the engine's check alone, and after the round in which the others said what this seat needs to be sure of the output (`Ending` of output.ts). That round is like any other. */
   readonly says: 'going' | 'right' | 'wrong'
   /** The sealed output is on disk. */
   readonly closed: boolean
@@ -57,12 +57,12 @@ export function seatDoes(s: SeatSeen): 'send' | 'wait' | 'store' | 'step' | 'sto
   return 'store'
 }
 
-/** What two seats agreed on in the log: nothing yet, an output of this seat that isn't the one on its disk, or this very one. */
+/** What enough seats agreed on in the log, which are two of three named ones and `c + 1` of a drawn group: nothing yet, an output of this seat that isn't the one on its disk, or this very one. */
 export type AgreedOn = 'nothing' | 'another' | 'this'
 
 /**
  * Whether the sealed output may go to the asker. Until two agreed any seat can still end the attempt, and the next one may run on other data: with an output that left before, one request would have
- * two. Once they agreed there is no other attempt. And in the place of an output that wasn't agreed on, none leaves.
+ * two. Once they agreed there is no other attempt. A drawn group has one dealing and so one output, and there nothing is done before they agreed all the same. And in the place of an output that wasn't agreed on, none leaves.
  */
 export function giveDoes(agreed: AgreedOn): 'give' | 'keep' {
   if (agreed === 'nothing') return 'keep'

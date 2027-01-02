@@ -20,6 +20,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   what they give back, from any two of them. The package has the modules for it: the program `groups` (`./groups.wasm`)
   and the compiler of circuits with examples (`./secret-compiler.wasm`, `./secret-programs.wasm`). Its protocol has had
   no review from outside.
+- Runs on split data in a drawn group, for the asker's own data: `sealGroupDealing`, `openGroupOutput` and `computing`, and a `SplitRun` with `drawn`. `2c + 1` seats compute, up to `c` of them may lie, and the output of any
+  one of them opens once `c + 1` agreed in the log. A seat that lies or goes away ends the run, and nobody is named or replaced yet. **Breaking:** `SplitRequest.runs` may be a drawn group, so read `runs.scheme` before
+  `runs.group.named`, and `seatEntry` gives null for a drawn seat that stopped. `engine.wasm` and a `SplitEngine` have `deal`, `held`, `mask` and `open`.
 - Fixed: where a rule counted a named group, a keyring whose secret the host has too, enrolled by somebody of the group,
   could be removed only by somebody whom the rule would let change who counts. It has no voice, so whoever may admit and
   holds what it holds removes it, as any key. The same for a recovery code that no `agree` asks for.
@@ -159,6 +162,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- The program `groups` keeps the key with which each drawn seat stood when it got its seat (row `sealing`): until now a seat that stood with another key or left after the draw took away the one that shares are sealed to. Bind it again in a domain with drawn groups.
 - **`policy: { word }` for `accounts`, `sql`, `workflow`, `builders`, `publications`, `release-channel`, `source`, `vfs`, `proc-tree` and `registry`** names a word that they ask for in place of `bind` ([a word in place of `bind`](docs/RIGHTS_IN_PROGRAMS.md#a-word-in-place-of-bind)). Without it nothing changes. `componentProgram` asks its component's `describe(state, ctx)` for the needs, so they can rest on the config.
 - **Breaking: rules by place** (the table above). `rights.wasm` is another, so a log that was made with an earlier release doesn't open any more (`RIGHTS_UNKNOWN`), and all devices and services of a log need this release.
   - `chronolog/votes` (release 4) is bound below any topic, and its config has one `rule` in place of `rules` with `kinds`. `tx.ballot` has `at`, the place whose ballot it is.

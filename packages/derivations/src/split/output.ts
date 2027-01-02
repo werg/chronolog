@@ -1,5 +1,5 @@
 /**
- * The end of a run (docs/PRIVATE_COMPUTE_PHASE2-4.md §5.5): each seat seals its shares of the outputs to the asker's key for this request, so no seat sees an output. **Any two of the three are
+ * The end of a run among three named seats (docs/PRIVATE_COMPUTE_PHASE2-4.md §5.5; that of a drawn group is in drawn.ts): each seat seals its shares of the outputs to the asker's key for this request, so no seat sees an output. **Any two of the three are
  * enough**, and of two seats one is honest. So once two agreed in the log nobody can keep the output back.
  *
  * Part `p` of the outputs is with seat `p` and with the one before it. Two seats have all three parts between them, and only one of these twice: of the two others each comes from one seat alone, which
@@ -15,12 +15,26 @@ import { MLKEM_ENCAPSULATED_KEY_BYTES, mlkemOpenBase, mlkemSealBase } from '@chr
 import { ProtocolError } from '@chronolog/protocol'
 import { circuitShape, type CircuitShape } from './circuit.js'
 import { hashOf, tag, viewOf } from './form.js'
+import type { PairKeys } from './pairs.js'
+import type { SplitStop } from './reasons.js'
 import { replyKeyOf, splitContext, type SplitRun } from './request.js'
 
 const OUTPUT = tag('chronolog-split-output/v2')
 const INFO = utf8('chronolog-split-output/v2')
 const boundTo = (run: SplitRun, place: number): Uint8Array => concatBytes(splitContext(run), Uint8Array.of(place))
-export const NAME_BYTES = 32
+const NAME_BYTES = 32
+
+/** What a seat does between the engine's check and its end: **one round more, and an output that follows from it.** Two kinds of groups have two ways (`threeEnding`, and `drawnEnding` of drawn.ts). `seat.ts` stores what comes, as in any other round. */
+export interface Ending {
+  /** The longest message of that round has so many bytes. */
+  readonly most: number
+  /** What the seat tells each place, its own empty, from the shares that the engine gave. After a crash it is the same again. */
+  tells(shares: Uint8Array): Promise<readonly Uint8Array[]>
+  /** What the others told. Null: all is well. Otherwise why the seat stops, and because of whom. */
+  hears(inbox: readonly Uint8Array[]): Promise<{ readonly why: Extract<SplitStop, 'check' | 'message'>; readonly who: readonly number[] } | null>
+  /** The file for whoever asked. Only after `hears` gave null. */
+  output(): Promise<Uint8Array>
+}
 
 /** Of all outputs, the part that is called after this seat, and that of the next one. */
 type Two<T> = readonly [own: T, next: T]
@@ -66,6 +80,31 @@ export function partNames(run: SplitRun, place: number, { shares, blinds }: Seat
 export async function sealSplitOutput(run: SplitRun, place: number, { shares, blinds }: SeatShares, lacked: Uint8Array): Promise<Uint8Array> {
   const { encapsulatedKey, ciphertext } = await mlkemSealBase(replyKeyOf(run.request), concatBytes(...blinds, lacked, shares), INFO, boundTo(run, place))
   return concatBytes(OUTPUT, encapsulatedKey, ciphertext)
+}
+
+/** Both others say what the part that this seat lacks is called, and it goes on only if they say the same. */
+export function threeEnding(run: SplitRun, place: number, pairs: PairKeys): Ending {
+  const next = (place + 1) % 3, last = (place + 2) % 3
+  let held: SeatShares | null = null, lacked: Uint8Array | null = null
+  return {
+    most: NAME_BYTES,
+    async tells(shares) {
+      // The seat's own part is also with the one before it, and the other one with the one after it
+      held = { shares, blinds: [pairs.blind(last, place)!, pairs.blind(next, next)!] }
+      return partNames(run, place, held)
+    },
+    async hears(inbox) {
+      const none = [0, 1, 2].filter(p => p !== place && inbox[p]!.length !== NAME_BYTES)
+      if (none.length > 0) return { why: 'message', who: none }
+      if (!equalBytes(inbox[next]!, inbox[last]!)) return { why: 'check', who: [] }
+      lacked = inbox[next]!
+      return null
+    },
+    async output() {
+      if (held === null || lacked === null) throw new Error('SPLIT_ENGINE_GONE: no shares')
+      return sealSplitOutput(run, place, held, lacked)
+    },
+  }
 }
 
 /**

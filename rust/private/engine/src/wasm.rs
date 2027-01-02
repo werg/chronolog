@@ -7,10 +7,19 @@
 //!   failed", 3 for a message of a wrong length, with the place as one byte, 4 for the rest. After 1 to 4 the seat is gone.
 //! - `engine_cost()` takes the group in the same form, and a circuit. It gives 0 and five u64 (bytes, rounds, those made ahead, products), or −1.
 //! - Shares: count of words (u32), the words (16 bytes each among three, 40 for a drawn seat), and a byte for each bit.
+//!
+//! What stands around a run of drawn seats (`dealt.rs`, `seat::masked`, `seat::open_drawn`). All of these give 0, or −1 where what they got isn't so:
+//!
+//! - `engine_deal()` takes `t`, `n`, counts of words and bits (u32 each), the words (8 bytes each), a byte for each bit, and the keys of seats 1 to `t` (32 bytes each). It gives for each seat
+//!   above `t` a length (u32) and its shares as they are sealed.
+//! - `engine_held()` takes both counts, and a key or sealed shares. It gives shares.
+//! - `engine_mask()` takes the circuit's length (u32), the circuit, a length (u32) and shares of its outputs, and shares of the pads. It gives shares.
+//! - `engine_open()` takes the group, the circuit's length, the circuit, and for each place a length and shares. It gives a u64 for each output. −1 also where the shares don't fit together.
 use crate::circuit::Circuit;
+use crate::dealt::{dealt, held};
 use crate::rep3::Pair;
 use crate::ring::Elem;
-use crate::seat::{Group, Run, Seat, Shares, Step};
+use crate::seat::{masked, open_drawn, Group, Run, Seat, Shares, Step};
 use crate::Stop;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -47,6 +56,13 @@ impl<'a> Given<'a> {
     fn key(&mut self) -> Option<[u8; 32]> {
         self.take(32)?.try_into().ok()
     }
+    fn sized(&mut self) -> Option<&'a [u8]> {
+        let size = self.size()?;
+        self.take(size)
+    }
+    fn circuit(&mut self) -> Option<Circuit> {
+        Circuit::read(self.sized()?).ok()
+    }
     fn group(&mut self) -> Option<Group> {
         let (kind, t) = (self.byte()?, self.byte()?);
         if kind == 3 && t == 0 {
@@ -61,6 +77,12 @@ impl<'a> Given<'a> {
         Some(Shares { words: words.chunks_exact(size / 8).map(read).collect(), bits: self.take(self.0.len())?.to_vec() })
     }
 }
+fn elem(w: &[u64]) -> Elem<u64> {
+    Elem { c0: w[0], c1: w[1], c2: w[2], c3: w[3], c4: w[4] }
+}
+fn numbers(e: &Elem<u64>) -> Vec<u64> {
+    vec![e.c0, e.c1, e.c2, e.c3, e.c4]
+}
 fn say_shares<P>(said: &mut Vec<u8>, shares: &Shares<P>, words: impl Fn(&P) -> Vec<u64>) {
     said.extend_from_slice(&(shares.words.len() as u32).to_le_bytes());
     shares.words.iter().flat_map(words).for_each(|w| said.extend_from_slice(&w.to_le_bytes()));
@@ -70,15 +92,50 @@ fn say_shares<P>(said: &mut Vec<u8>, shares: &Shares<P>, words: impl Fn(&P) -> V
 fn new(raw: &[u8]) -> Option<(Any, usize)> {
     let mut at = Given(raw);
     let group = at.group()?;
-    let (place, context, seed, size) = (at.byte()? as usize, at.key()?, at.key()?, at.size()?);
-    let circuit = Circuit::read(at.take(size)?).ok()?;
+    let (place, context, seed, circuit) = (at.byte()? as usize, at.key()?, at.key()?, at.circuit()?);
     let run = Run { circuit: &circuit, place, context, seed };
     let seat = if group.drawn_by().is_none() {
         Any::Three(Seat::three(&run, at.shares(16, |w| Pair { own: w[0], next: w[1] })?).ok()?)
     } else {
-        Any::Drawn(Seat::drawn(&run, &group, at.shares(40, |w| Elem { c0: w[0], c1: w[1], c2: w[2], c3: w[3], c4: w[4] })?).ok()?)
+        Any::Drawn(Seat::drawn(&run, &group, at.shares(40, elem)?).ok()?)
     };
     Some((seat, group.len()))
+}
+fn deal(at: &mut Given<'_>) -> Option<Vec<u8>> {
+    let (t, n, words, bits) = (at.byte()?, at.byte()?, at.size()?, at.size()?);
+    let words: Vec<u64> = at.take(words.checked_mul(8)?)?.chunks_exact(8).map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect();
+    let bits = at.take(bits)?;
+    let keys: Vec<[u8; 32]> = (0..t).map(|_| at.key()).collect::<Option<_>>()?;
+    let parts = dealt(t, n, &words, bits, &keys).filter(|_| at.0.is_empty())?;
+    Some(parts.iter().flat_map(|part| [&(part.len() as u32).to_le_bytes()[..], part].concat()).collect())
+}
+fn holds(at: &mut Given<'_>) -> Option<Vec<u8>> {
+    let (words, bits) = (at.size()?, at.size()?);
+    let mut said = Vec::new();
+    say_shares(&mut said, &held(at.0, words, bits)?, numbers);
+    Some(said)
+}
+fn mask(at: &mut Given<'_>) -> Option<Vec<u8>> {
+    let (circuit, outputs, pads) = (at.circuit()?, Given(at.sized()?).shares(40, elem)?, at.shares(40, elem)?);
+    let mut said = Vec::new();
+    say_shares(&mut said, &masked(&circuit, &outputs, &pads)?, numbers);
+    Some(said)
+}
+fn opened(at: &mut Given<'_>) -> Option<Vec<u8>> {
+    let (group, circuit) = (at.group()?, at.circuit()?);
+    let seats = (0..group.len()).map(|_| Given(at.sized()?).shares(40, elem)).collect::<Option<Vec<_>>>()?;
+    let values = open_drawn(&circuit, &group, &seats).filter(|_| at.0.is_empty())?;
+    Some(values.iter().flat_map(|value| value.to_le_bytes()).collect())
+}
+/// A call that needs no seat.
+fn once(what: fn(&mut Given<'_>) -> Option<Vec<u8>>) -> i32 {
+    HOST.with_borrow_mut(|h| {
+        let room = core::mem::take(&mut h.room);
+        h.said.clear();
+        let Some(said) = what(&mut Given(&room)) else { return -1 };
+        h.said = said;
+        0
+    })
 }
 fn answer<P>(said: &mut Vec<u8>, step: Step<P>, words: impl Fn(&P) -> Vec<u64>) -> i32 {
     match step {
@@ -141,7 +198,7 @@ pub extern "C" fn engine_step(seat: i32) -> i32 {
         let inbox: Vec<Vec<u8>> = (0..n).map(|_| at.size().and_then(|size| at.take(size)).unwrap_or_default().to_vec()).collect();
         let code = match &mut any {
             Any::Three(s) => answer(&mut h.said, s.step(inbox), |p| vec![p.own, p.next]),
-            Any::Drawn(s) => answer(&mut h.said, s.step(inbox), |e| vec![e.c0, e.c1, e.c2, e.c3, e.c4]),
+            Any::Drawn(s) => answer(&mut h.said, s.step(inbox), numbers),
         };
         if code == 0 {
             h.seats.insert(seat, (any, n));
@@ -167,4 +224,20 @@ pub extern "C" fn engine_cost() -> i32 {
         }
         0
     })
+}
+#[no_mangle]
+pub extern "C" fn engine_deal() -> i32 {
+    once(deal)
+}
+#[no_mangle]
+pub extern "C" fn engine_held() -> i32 {
+    once(holds)
+}
+#[no_mangle]
+pub extern "C" fn engine_mask() -> i32 {
+    once(mask)
+}
+#[no_mangle]
+pub extern "C" fn engine_open() -> i32 {
+    once(opened)
 }

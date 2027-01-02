@@ -14,7 +14,7 @@ import { packedMatches, packedSource } from './lib/packed-wasm.ts'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), crate = 'rust/private/engine'
 const wasmOut = join(root, 'packages/derivations/wasm/engine.wasm'), manifestPath = join(root, 'packages/derivations/wasm/engine.manifest.json'), embeddedOut = join(root, 'packages/derivations/src/split/engine-wasm.ts')
 const TARGET = 'wasm32-unknown-unknown'
-const EXPORTS = ['memory', 'engine_room', 'engine_said', 'engine_said_bytes', 'engine_new', 'engine_step', 'engine_drop', 'engine_cost'] as const
+const EXPORTS = ['memory', 'engine_room', 'engine_said', 'engine_said_bytes', 'engine_new', 'engine_step', 'engine_drop', 'engine_cost', 'engine_deal', 'engine_held', 'engine_mask', 'engine_open'] as const
 /** What the linker tells of the memory's layout. Nobody uses it. */
 const LAYOUT = ['__data_end', '__heap_base']
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')

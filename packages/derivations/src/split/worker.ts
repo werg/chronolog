@@ -13,12 +13,16 @@ async function answer(call: EngineCall): Promise<EngineAnswer> {
   try {
     const runs = await engine
     switch (call.does) {
-      case 'cost': return { id, gives: await runs.cost(call.circuit) }
+      case 'cost': return { id, gives: await runs.cost(call.circuit, call.group) }
       case 'start': return { id, gives: await runs.start(call.seat) }
       case 'step': return { id, gives: await runs.step(call.seat, call.inbox) }
       case 'drop':
         runs.drop(call.seat)
         return { id, gives: null }
+      case 'deal': return { id, gives: await runs.deal(call.what) }
+      case 'held': return { id, gives: await runs.held(call.words, call.bits, call.text) }
+      case 'mask': return { id, gives: await runs.mask(call.circuit, call.shares, call.pads) }
+      case 'open': return { id, gives: await runs.open(call.circuit, call.group, call.shown) }
     }
   } catch (error) {
     return { id, refuses: error instanceof Error ? error.message : String(error), circuit: error instanceof SplitFormatError }

@@ -15,7 +15,7 @@ module() {
     const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))
     if (WebAssembly.Module.imports(m).length > 0) throw new Error("it imports something")
     const has = new Set(WebAssembly.Module.exports(m).map(e => e.name))
-    for (const e of ["memory", "engine_room", "engine_said", "engine_said_bytes", "engine_new", "engine_step", "engine_drop", "engine_cost"]) if (!has.has(e)) throw new Error(`no ${e}`)
+    for (const e of ["memory", "engine_room", "engine_said", "engine_said_bytes", "engine_new", "engine_step", "engine_drop", "engine_cost", "engine_deal", "engine_held", "engine_mask", "engine_open"]) if (!has.has(e)) throw new Error(`no ${e}`)
   ' "$here/../target/wasm32-unknown-unknown/release/chronolog_engine.wasm"
 }
 
@@ -52,6 +52,8 @@ all saw the same~line.rs~seats_that_saw_different_numbers_stop~good &= r.take(32
 only a root comes out~steps.rs~random_bits_are_bits~sure(q, r)~Some(r)
 only what counts is sent~line.rs~only_what_counts_leaves~(w.raw() & low(bits))~w.raw()
 outputs are cut~run.rs~outputs_are_cut~S::cut(&words[*i as usize], *k)~words[*i as usize]
+masked outputs are cut~seat.rs~what_drawn_seats_show_is_cut~c1: sum.c1 & low(k)~c1: sum.c1
+a seed for words and one for bits~dealt.rs~words_and_bits_have_seeds_of_their_own~[seed(0), seed(4)]~[seed(0), seed(0)]
 RULES
   echo "$n rules, and a test fails without each"
 }

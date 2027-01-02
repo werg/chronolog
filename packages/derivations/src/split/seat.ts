@@ -1,32 +1,33 @@
 /**
- * One seat of a group, for one attempt of a request (docs/PRIVATE_COMPUTE_PHASE2-4.md §5.5). `step.ts` says what comes next, and this does it.
+ * One seat of a group, for one attempt of a request (docs/PRIVATE_COMPUTE_PHASE2-4.md §5.5): one of three named ones, or one of those who compute in a drawn group. `step.ts` says what comes next, and this does it.
  *
  *   const seat = takeSplitSeat({ run, place, secretKey, seatKeys, dealings, carrier, engine, store })
- *   const end = await seat.done        // the three hashes that the entry `done` of the program `groups` takes, or why there are none
+ *   const end = await seat.done        // what `seatEntry` tells the program `groups`, or why there is no output
  *   seat.close()                       // once the others don't need it any more: until then it says again what they lack
- *   const given = await giveSplitOutput({ run, place, secretKey, store }, agreed)        // the sealed output, once the log has two seats with the same hashes
+ *   const given = await giveSplitOutput({ run, place, secretKey, store }, agreed)        // the sealed output, once enough seats said the same hashes in the log
  *
- * The output leaves by `giveSplitOutput` alone. After a crash the same calls go on where the disk ends. That its dealings are those that count, and that no proof speaks against an owner, the caller has seen on the log.
+ * The output goes to the asker by `giveSplitOutput` alone. After a crash the same calls go on where the disk ends. That its dealings are those that count, and that no proof speaks against an owner, the caller has seen on the log.
  */
 import { concatBytes, equalBytes } from '@chronolog/canonical'
 import { circuitShape } from './circuit.js'
 import type { SplitCarrier } from './carrier.js'
 import { engineShares, openDealing, type HeldParts } from './dealing.js'
+import { drawnEnding, engineGroup, openGroupDealing } from './drawn.js'
 import type { EngineSaid, SplitEngine } from './engine.js'
 import { hashOf, idBytes, packList, random, SplitFormatError } from './form.js'
 import { bodyOf, makeFrame, openFrame, PIECE_BYTES, readHead, sealFrame, type FrameHead, type FrameKind } from './frame.js'
 import { SplitJournal, type SplitClosed, type SplitStore } from './journal.js'
-import { NAME_BYTES, partNames, sealSplitOutput, type SeatShares } from './output.js'
+import { threeEnding, type Ending } from './output.js'
 import { makePairBoxes, PairKeys } from './pairs.js'
 import type { SplitReason, SplitStop } from './reasons.js'
-import { contentHash, splitContext, splitDoneLeaf, splitDraftId, splitRequestId, type SplitRun } from './request.js'
+import { computing, contentHash, splitContext, splitDoneLeaf, splitDraftId, splitRequestId, type SplitRun } from './request.js'
 import { giveDoes, messageDoes, seatDoes, type SeatSeen } from './step.js'
 
 export interface SplitSeatOptions {
   readonly run: SplitRun
-  /** This seat's place in `group.named`, from 0. */
+  /** This seat's place among those who compute (`computing`), from 0. Of three named seats it is that in `group.named`. The carrier goes by it too. */
   readonly place: number
-  /** The secret ML-KEM-768 key of this device, and the public ones of all seats in the order of the group. */
+  /** The secret ML-KEM-768 key of this device, and the public ones of all who compute, in their order. */
   readonly secretKey: Uint8Array
   readonly seatKeys: readonly Uint8Array[]
   /** The dealing of each of `runs.owners` for this attempt, in their order. */
@@ -40,16 +41,27 @@ export interface SplitSeatOptions {
   readonly waitMs?: number
 }
 export type SplitEnd =
-  /** All checks passed. `outputs` are what the three sealed outputs are called as content, as this seat heard them: what it says in its entry `done`, and **not what was agreed on**. A liar can tell each other seat a different one. */
+  /**
+   * All checks passed. `outputs` are what the outputs of all who compute are called as content, as this seat heard them: what it says in its entry, and **not what was agreed on**. A liar can tell each other seat a different one. In a
+   * drawn group all honest seats have the same output, so there this one's own stands for each.
+   */
   | { readonly ended: 'right'; readonly outputs: readonly Uint8Array[] }
   /** Also where this seat's own checks passed and it didn't hear of the others' outputs. If two others agreed on its output all the same, `giveSplitOutput` gives it. `who` are places. Those of `gone` are those that this seat waited for, and they may have waited for somebody else. The other seats hear that it stopped and not why. */
   | { readonly ended: 'stopped'; readonly why: SplitStop; readonly who: readonly number[] }
+/** What a seat of a drawn group says of an epoch: the hash of what each of the `n` seats gives out, null for those who didn't compute. */
+export type DrawnEntry = readonly ['word', Uint8Array, bigint, readonly ['done', ...(Uint8Array | null)[]]]
 /**
- * The entry of the program `groups` that says how a seat's attempt ended. With several places in `gone` it names the first: the log believes it only if the third seat says the same. The caller may first
+ * The entry of the program `groups` that says how a seat's attempt ended. **Null where a drawn group stopped:** the program has no word for it that wouldn't give a seat to somebody else, and that needs shares dealt anew, which no session
+ * does yet. Such a run ends with its time. With several places in `gone` it names the first: the log believes it only if the third seat says the same. The caller may first
  * wait a while with `told`, since the one that stopped knows better why.
  */
-export function seatEntry(run: SplitRun, end: SplitEnd): readonly ['done', Uint8Array, bigint, readonly Uint8Array[]] | readonly ['fail', Uint8Array, bigint, SplitReason] | readonly ['gone', Uint8Array, bigint, bigint] {
-  const id = idBytes(splitRequestId(run.request)), attempt = BigInt(run.attempt)
+export function seatEntry(run: SplitRun, end: SplitEnd): readonly ['done', Uint8Array, bigint, readonly Uint8Array[]] | readonly ['fail', Uint8Array, bigint, SplitReason] | readonly ['gone', Uint8Array, bigint, bigint] | DrawnEntry | null {
+  const id = idBytes(splitRequestId(run.request)), attempt = BigInt(run.attempt), { runs } = run.request
+  if (runs.scheme === 'gr32-v1') {
+    if (end.ended !== 'right') return null
+    const compute = computing(run), outputs = Array.from({ length: runs.group.drawn.n }, (_, seat) => end.outputs[compute.indexOf(seat)] ?? null)
+    return ['word', id, attempt, ['done', ...outputs]]
+  }
   if (end.ended === 'right') return ['done', id, attempt, [...end.outputs]]
   if (end.why !== 'gone') return ['fail', id, attempt, end.why]
   return ['gone', id, attempt, BigInt(end.who[0]!)]
@@ -77,14 +89,14 @@ export type KeptSeat = Pick<SplitSeatOptions, 'run' | 'place' | 'secretKey' | 's
 const journalOf = ({ run, place, secretKey, store }: KeptSeat): SplitJournal => new SplitJournal(store, splitContext(run), place, secretKey)
 
 /**
- * The sealed output of a seat, for its entry `give`, and what stands for the run (`splitDoneLeaf`). `agreed` are the three hashes that two seats said alike, **from the log's final state**, null while there are
- * none: in the program `groups` the last field of the row `run`. Never what `SplitSeat.done` gave, which is one seat's word. The result is null as long as nothing was agreed on, and where this seat has no
+ * The output of a seat, for its entry `give`, and what stands for the run (`splitDoneLeaf`). `agreed` are the hashes that enough seats said alike, **from the log's final state**, one for each seat of the group, null while there are
+ * none: in the program `groups` the last field of the row `run`, and for a drawn group the row `outputs`. Never what `SplitSeat.done` gave, which is one seat's word. The result is null as long as nothing was agreed on, and where this seat has no
  * output or another than was agreed on. Read from the disk, so it also works after a crash, and gives the same bytes each time.
  */
-export async function giveSplitOutput(seat: KeptSeat, agreed: readonly Uint8Array[] | null): Promise<{ readonly output: Uint8Array; readonly leaf: Uint8Array } | null> {
+export async function giveSplitOutput(seat: KeptSeat, agreed: readonly (Uint8Array | null)[] | null): Promise<{ readonly output: Uint8Array; readonly leaf: Uint8Array } | null> {
   const end = await journalOf(seat).end()
   if (end === null || !('output' in end)) return null
-  const on = agreed === null ? 'nothing' : equalBytes(agreed[seat.place] ?? EMPTY, contentHash(end.output)) ? 'this' : 'another'
+  const on = agreed === null ? 'nothing' : equalBytes(agreed[computing(seat.run)[seat.place]!] ?? EMPTY, contentHash(end.output)) ? 'this' : 'another'
   return giveDoes(on) === 'give' ? { output: end.output, leaf: splitDoneLeaf(seat.run, agreed!) } : null
 }
 
@@ -129,11 +141,12 @@ class Seat {
   /** What this seat says in this round, and said in the one before. Nobody needs older ones. */
   #now: readonly Uint8Array[] = []
   #before: readonly Uint8Array[] = []
-  /** The engine's, from its check until they are sealed. In the round after the check the three tell each other the names of the parts that they lack (output.ts). */
+  /** The engine's, from its check until the output is stored. In the round after the check the seats make sure of it (`Ending`). */
   #shares: Uint8Array | null = null
-  /** That of the part which this seat lacks, as both others said it. */
-  #lacked: Uint8Array = EMPTY
-  /** The hash of the sealed output. */
+  #ending: Ending | null = null
+  /** In a drawn group nobody has to hear what the others' outputs are called: they are this one. */
+  readonly #alike: boolean
+  /** The hash of the output. */
   #own: Uint8Array = EMPTY
   #stop: { readonly why: SplitStop; readonly who: readonly number[] } = { why: 'broken', who: [] }
 
@@ -145,9 +158,10 @@ class Seat {
 
   constructor(options: SplitSeatOptions) {
     const { run, place, seatKeys, secretKey, store, carrier, againMs = 1_000, waitMs = 120_000 } = options
-    const places = run.request.runs.group.named.map((_, i) => i)
+    const places = computing(run).map((_, i) => i)
     if (!places.includes(place) || seatKeys.length !== places.length) throw new TypeError('no such place, or not one key for each seat')
     this.#o = options
+    this.#alike = run.request.runs.scheme === 'gr32-v1'
     this.#context = splitContext(run)
     this.#request = idBytes(splitRequestId(run.request))
     this.#journal = new SplitJournal(store, this.#context, place, secretKey)
@@ -205,17 +219,11 @@ class Seat {
     if (gives.reduce((sum, n) => sum + n, 0) !== inputs.length) throw new SplitFormatError('invalid_circuit', 'the owners give another number of inputs')
     if (runs.opens.length !== outputs.length) throw new SplitFormatError('invalid_circuit', 'it has another number of outputs than the request opens')
     if (dealings.length !== gives.length) throw new TypeError('one dealing from each owner')
-    const cost = await engine.cost(run.circuit)
-    // No message is longer than all that the three send each other
-    this.#most = Math.ceil(3 * Number(cost.bytes) / PIECE_BYTES) + 1
+    const group = engineGroup(run), cost = await engine.cost(run.circuit, group)
 
     // All of them open before anything is written down: with one that doesn't, the attempt never began
-    const held: { parts: HeldParts; widths: readonly number[] }[] = [], draft = splitDraftId(run.request)
-    let from = 0
-    for (const [i, owner] of runs.owners.entries()) {
-      const widths = inputs.slice(from, from += gives[i]!)
-      held.push({ widths, parts: await openDealing(dealings[i]!, { draft, owner, attempt: run.attempt }, widths, place + 1, secretKey) })
-    }
+    const given = group === undefined ? null : await openGroupDealing(run, dealings[0]!, place, secretKey, engine)
+    const shares = given?.inputs ?? await this.#heldOfThree(inputs)
     const dealt = hashOf('chronolog-split-dealt/v1', packList(dealings))
     const start = await this.#journal.start({ seed: random(32), dealt, boxes: await makePairBoxes(this.#context, place, seatKeys) })
     if (start === null) throw new Error('SPLIT_JOURNAL_ENDED: start')
@@ -226,15 +234,31 @@ class Seat {
       this.#pairs.restore(keys)
       this.#paired = true
     }
-    this.#engine = await engine.start({ place, context: this.#context, seed: start.seed, circuit: run.circuit, shares: engineShares(held) })
+    this.#ending = given === null ? threeEnding(run, place, this.#pairs) : drawnEnding(run, place, given.pads, engine)
+    // No message is longer than all that the seats send each other
+    this.#most = Math.ceil((seatKeys.length * Number(cost.bytes) + this.#ending.most) / PIECE_BYTES) + 1
+    this.#engine = await engine.start({ group, place, context: this.#context, seed: start.seed, circuit: run.circuit, shares })
     const said = await engine.step(this.#engine, seatKeys.map(() => EMPTY))
     if (said.says === 'going') this.#now = said.messages
     else this.#heed(said)
     await this.#enter()
   }
 
+  /** What a named seat has of all owners' inputs. */
+  async #heldOfThree(inputs: readonly number[]): Promise<Uint8Array> {
+    const { run, place, secretKey, dealings } = this.#o, { runs, gives } = run.request, draft = splitDraftId(run.request)
+    const held: { parts: HeldParts; widths: readonly number[] }[] = []
+    let from = 0
+    for (const [i, owner] of runs.owners.entries()) {
+      const widths = inputs.slice(from, from += gives[i]!)
+      held.push({ widths, parts: await openDealing(dealings[i]!, { draft, owner, attempt: run.attempt }, widths, place + 1, secretKey) })
+    }
+    return engineShares(held)
+  }
+
   #seen(): SeatSeen {
-    return { round: this.#round, stored: this.#stored, heard: this.#others.filter(p => this.#has(p)).length, others: this.#others.length, sent: this.#sent, says: this.#says, closed: this.#closed }
+    const heard = this.#closed && this.#alike ? this.#others : this.#others.filter(p => this.#has(p))
+    return { round: this.#round, stored: this.#stored, heard: heard.length, others: this.#others.length, sent: this.#sent, says: this.#says, closed: this.#closed }
   }
 
   async #next(): Promise<void> {
@@ -245,7 +269,7 @@ class Seat {
       this.#since = performance.now()
       return
     }
-    if (this.#says === 'going' && this.#shares !== null && this.#now.length === 0) this.#now = partNames(this.#o.run, this.#o.place, this.#held(this.#shares))
+    if (this.#says === 'going' && this.#shares !== null && this.#now.length === 0) this.#now = await this.#end().tells(this.#shares)
     switch (seatDoes(this.#seen())) {
       case 'send':
         this.#sent = true
@@ -271,25 +295,21 @@ class Seat {
         this.#adopt(await this.#journal.close({ keys: this.#pairs.keys, round: this.#round, ...this.#stop }))
         return
       case 'close':
-        this.#adopt(await this.#journal.close({ keys: this.#pairs.keys, round: this.#round, output: await sealSplitOutput(this.#o.run, this.#o.place, this.#held(this.#shares!), this.#lacked), last: this.#before }))
+        this.#adopt(await this.#journal.close({ keys: this.#pairs.keys, round: this.#round, output: await this.#end().output(), last: this.#before }))
         return
       case 'end': {
-        const none = this.#others.filter(p => this.#message(p).length !== 32)
+        const none = this.#alike ? [] : this.#others.filter(p => this.#message(p).length !== 32)
         if (none.length > 0) { this.#halt('message', none); return }
-        this.#finish({ ended: 'right', outputs: await this.#journal.keepHeard(this.#o.seatKeys.map((_, p) => p === this.#o.place ? this.#own : this.#message(p))) })
+        this.#finish({ ended: 'right', outputs: await this.#journal.keepHeard(this.#o.seatKeys.map((_, p) => p === this.#o.place || this.#alike ? this.#own : this.#message(p))) })
       }
     }
   }
 
-  /** The engine goes on with what the others said, and after its check the names are compared. */
+  /** The engine goes on with what the others said, and after its check the seat looks at what they said of the outputs. */
   async #goOn(): Promise<EngineSaid> {
     if (this.#shares !== null) {
-      const none = this.#others.filter(p => this.#inbox[p]!.length !== NAME_BYTES)
-      if (none.length > 0) return { says: 'wrong', why: 'message', who: none }
-      const [one, other] = this.#others.map(p => this.#inbox[p]!)
-      if (!equalBytes(one!, other!)) return { says: 'wrong', why: 'check', who: [] }
-      this.#lacked = one!
-      return { says: 'right', shares: this.#shares }
+      const wrong = await this.#end().hears(this.#inbox)
+      return wrong === null ? { says: 'right', shares: this.#shares } : { says: 'wrong', ...wrong }
     }
     if (this.#engine === null) throw new Error('SPLIT_ENGINE_GONE: no seat')
     return this.#o.engine.step(this.#engine, this.#inbox)
@@ -303,10 +323,9 @@ class Seat {
     } else if (this.#shares === null) this.#shares = said.shares
     else this.#says = 'right'
   }
-  /** The seat's own part is also with the one before it, and the other one with the one after it. */
-  #held(shares: Uint8Array): SeatShares {
-    const { place } = this.#o, next = (place + 1) % 3
-    return { shares, blinds: [this.#pairs.blind((place + 2) % 3, place)!, this.#pairs.blind(next, next)!] }
+  #end(): Ending {
+    if (this.#ending === null) throw new Error('SPLIT_ENGINE_GONE: no seat')
+    return this.#ending
   }
   /** A round begins. */
   async #enter(): Promise<void> {
@@ -344,7 +363,8 @@ class Seat {
   }
   /** Something other than the engine ends it. An output that was sealed is a good one all the same, and the others hear its hash: they may still agree on it. */
   #halt(why: SplitStop, who: readonly number[]): void {
-    if (this.#over) return
+    // What a drawn seat closed is right and the same at all honest ones, whoever else stopped
+    if (this.#over || this.#closed && this.#alike) return
     if (this.#closed) {
       if (!this.#sent) {
         this.#sent = true
