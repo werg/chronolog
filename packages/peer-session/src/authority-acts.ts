@@ -1,6 +1,6 @@
 /**
  * What each statement of the authority takes: which word, where, and which act it is (docs/POWERS.md §2.3, §5), in one table that the fold asks
- * (`datalog-authority.ts`). And the rules that stand on the way to a place, as they are read there. Which of them are asked about something (`rulesAsked`), and
+ * (`authority-fold.ts`). And the rules that stand on the way to a place, as they are read there. Which of them are asked about something (`rulesAsked`), and
  * whether it passes, says the rights module alone.
  */
 import {
@@ -8,7 +8,8 @@ import {
 } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, isTemplate, ROOT_TOPIC } from '@chronolog/canonical'
 import { templateAbove } from './domain-records.js'
-import type { AuthorityAssertion, AuthorityRegisters } from './datalog-authority.js'
+import type { AuthorityAssertion } from './authority-statements.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 import { PART_OF, type SettingName } from './authority-values.js'
 
 // Places

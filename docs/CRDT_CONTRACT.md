@@ -149,7 +149,7 @@ for the difference between local execution, catch-up and finality.
 
 ## 5. Key Groups and Post-Quantum HPKE
 
-- A key group's public face is the authority register `groups` (`currentEpoch`, and per epoch its number and pseudonym hashes; `packages/peer-session/src/datalog-authority.ts`). A `group_epoch` authority fact starts an epoch: its signer needs `courier` on `keys:<group>` (or `write` to heal a stale group) and must read the group itself. An epoch is named by the commitment to its key, and the order of the log says which is the newest, so several can start at once. Their numbers follow from that order (a fork goes on with its parent's).
+- A key group's public face is the authority register `groups` (`currentEpoch`, and per epoch its number and pseudonym hashes; `packages/peer-session/src/authority-registers.ts`). A `group_epoch` authority fact starts an epoch: its signer needs `courier` on `keys:<group>` (or `write` to heal a stale group) and must read the group itself. An epoch is named by the commitment to its key, and the order of the log says which is the newest, so several can start at once. Their numbers follow from that order (a fork goes on with its parent's).
 - The key reaches members as HPKE lockboxes (`storeLockboxes`, `fetchLockbox`), one per member and epoch. A lockbox names its suite (`hpke-mlkem768-aes256gcm`, the only one) and binds log, group, epoch and recipient.
 - Removing a member starts a new epoch sealed only to those who remain; writes under earlier epochs stop.
 - Each device holds a persistent ML-DSA-65 signing identity and one persistent post-quantum ML-KEM-768 `wrapKey`.

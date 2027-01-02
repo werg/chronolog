@@ -6,7 +6,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@ch
 import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
-import { signHostRequest } from './datalog-authority.js'
+import { signHostRequest } from './authority-fold.js'
 
 describe('content that waited for the service', () => {
   it('goes in one request on the next sync, not one per root', async () => {

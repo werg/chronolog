@@ -1,29 +1,14 @@
 import { PAGE, SIGNED_IN, STANDARD_ROLES, STANDARD_ROLES_REF, type RoleDefinition } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
-import { capsOf } from './authority-rights.js'
+import { capsOf, authorityStateOf } from './authority-rights.js'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
-import {
-  admitAs,
-  applyAuthorityEntry,
-  type AuthorityAssertion,
-  type AuthorityGenesis,
-  AuthorityRegisters,
-  authorityStateOf,
-  createAuthorityEntry,
-  deviceSubjectOf,
-  type GenesisGrant,
-  guestStanding,
-  inviteAccountDigest,
-  inviteIdOf,
-  isMember,
-  type JoinAttestation,
-  pageOpensTo,
-  replayAuthority,
-  signInviteRedeem,
-  signJoinAttestation,
-  credentialNote,
-} from './datalog-authority.js'
+import { admitAs, isMember } from './authority-asked.js'
+import { applyAuthorityEntry, createAuthorityEntry, replayAuthority } from './authority-fold.js'
+import type { AuthorityAssertion, AuthorityGenesis, GenesisGrant, JoinAttestation } from './authority-statements.js'
+import { AuthorityRegisters, inviteAccountDigest } from './authority-registers.js'
+import { deviceSubjectOf } from './authority-values.js'
+import { guestStanding, inviteIdOf, pageOpensTo, signInviteRedeem, signJoinAttestation, credentialNote } from './authority-credentials.js'
 import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { written } from './entries.fixture.js'

@@ -5,42 +5,20 @@ import { evaluateLogAuthority } from './log-entries.js'
 import { describe, expect, it } from 'vitest'
 import { agreesOf, ANYONE, NEVER, PAGE, SIGNED_IN, STANDARD_ROLES_REF, type Held, type Place, type Rule, type RuleRow } from '@chronolog/authority'
 import { RIGHTS_REF, rightsWork } from '@chronolog/authority/rights'
-import { capsOf, cohortUntil, rulesAsked } from './authority-rights.js'
-import {
-  admitAs,
-  admitKeyringAs,
-  applyAuthorityEntry,
-  AuthorityRegisters,
-  authorityStateOf,
-  epochReaderExpired,
-  canDecideDerivation,
-  capable,
-  createAuthorityEntry,
-  credentialNote,
-  deviceSubjectOf,
-  grantKey,
-  guestMaySignal,
-  guestStanding,
-  isMember,
-  opensWrites,
-  pageOpensTo,
-  pageRoleOf,
-  registryAt,
-  replayAuthority,
-  inviteIdOf,
-  signInviteRedeem,
-  signJoinAttestation,
-  verifyHostRequestSignature,
-  visitorOf,
-} from './datalog-authority.js'
+import { capsOf, cohortUntil, rulesAsked, authorityStateOf } from './authority-rights.js'
+import { admitAs, admitKeyringAs, epochReaderExpired, capable, isMember, opensWrites, pageRoleOf, groupAdmits } from './authority-asked.js'
+import { applyAuthorityEntry, createAuthorityEntry, replayAuthority, verifyHostRequestSignature, signHostRequest, type HostRequestAction } from './authority-fold.js'
+import { AuthorityRegisters, grantKey, MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, proposalIdOf } from './authority-registers.js'
+import { canDecideDerivation, credentialNote, guestMaySignal, guestStanding, pageOpensTo, inviteIdOf, signInviteRedeem, signJoinAttestation, visitorOf } from './authority-credentials.js'
+import { deviceSubjectOf } from './authority-values.js'
+import { registryAt } from './authority-names.js'
+import type { AuthorityAssertion, AuthorityGenesis } from './authority-statements.js'
 import { genesisSigners } from './authority-signers.js'
-import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, proposalIdOf, signHostRequest } from './datalog-authority.js'
 import { writeStatement } from './authority-relations.js'
 import { rulesAt } from './authority-acts.js'
 import { wholeCheck } from './authority-page.fixture.js'
 import { votersOf } from './authority-voters.js'
 import { approvedFirst, onlyHere, ruleStatement } from './log-session-rules.js'
-import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction } from './datalog-authority.js'
 import { anchorBinding } from './domain-records.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'

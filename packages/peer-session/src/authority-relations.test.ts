@@ -5,7 +5,8 @@ import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
 import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
-import { acceptMessage, joinAttestationMessage, type AuthorityAssertion } from './datalog-authority.js'
+import { acceptMessage, joinAttestationMessage } from './authority-credentials.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { lawId, type Law } from './laws.js'
 
 /**

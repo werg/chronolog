@@ -3,13 +3,15 @@
  * authority that enough of its signers signed, and from it somebody's seat, or whoever lost a right since. It loads with first use.
  */
 import { fromOf, NEVER } from '@chronolog/authority'
-import { bytesToHex, NO_STEP, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { bytesToHex, NO_STEP, type PrincipalId, type StepName, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { ShownRow, VoteOut } from '@chronolog/kernel'
 import type { EarlyVote, SourceRecord } from '@chronolog/state-tree/shown'
 import { personOf } from './authority-members.js'
 import { heardOf, logOf } from './authority-sources.js'
 import { heardLongAgo, removedPath } from './source-rules.js'
-import { AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters } from './datalog-authority.js'
+import { deviceSubjectOf } from './authority-values.js'
+import type { AuthorityAssertion } from './authority-statements.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 import { type EarlyAccess, earlyAuthority } from './early-word.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import { audiencesOf, earlyGrounds, earlyNews, ownSeat, seatNews } from './seat-news.js'

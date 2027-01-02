@@ -1,7 +1,7 @@
 /** How what takes the agreement of several is decided (docs/POWERS.md §5): the fold alone, and where it is about who counts, the counting itself. */
 import { describe, expect, it } from 'vitest'
 import { PAGE, type Enough, type RowId, type SignerChange } from '@chronolog/authority'
-import { can } from './authority-rights.js'
+import { can, authorityStateOf } from './authority-rights.js'
 import { approvalByProposal } from './approval-by-proposal.js'
 import { hexToBytes, principalOf, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
@@ -10,10 +10,11 @@ import { pid } from './authority-page.fixture.js'
 import * as Decides from './authority-decides.js'
 import { relied, reliedAsks } from './authority-relies.js'
 import type { AuthorityCheck } from './authority-sources.js'
-import {
-  admitAs, applyAuthorityEntry, AuthorityRegisters, authorityStateOf, createAuthorityEntry, MAX_PROPOSAL_TTL_MS, proposalIdOf, replayAuthority, signJoinAttestation, voterName,
-  type AuthorityAssertion, type ProposalRegister,
-} from './datalog-authority.js'
+import { admitAs, voterName } from './authority-asked.js'
+import { applyAuthorityEntry, createAuthorityEntry, replayAuthority } from './authority-fold.js'
+import { AuthorityRegisters, MAX_PROPOSAL_TTL_MS, proposalIdOf, type ProposalRegister } from './authority-registers.js'
+import { signJoinAttestation } from './authority-credentials.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import type { ShownWithKeys } from './log-session-types.js'

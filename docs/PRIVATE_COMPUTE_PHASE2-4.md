@@ -474,6 +474,8 @@ Only after a failed check, in the group itself:
 4. **Both are out.** Two spare seats take over from the last segment that passed; with no spare left, the next of the draw, with a fresh share from §6.6. The input need not be dealt again. Beyond `redos` the run fails and says why. (A seat keeps no snapshot that it could hand over, §5.3: how a spare catches up is still to be built.)
 5. The random numbers of the failed segment are thrown away, and the group does the segment again with others.
 
+**As built** (`rust/private/engine-life`), where it differs: a run that failed starts again from the owner's shares, with no restart from a segment, so who takes a seat holds shares from the dealing on. The owner adds 45 random words and 2,880 random bits to each run's inputs, without which a failure at the first check after them names nobody. Each dealer's masks in a check are kept apart. Nobody is named if the dealing isn't of words, if more seats altered their input shares than there are spares, or if a renewal fails. Naming needs statements to reach all alike and a time limit for a missing message: an honest message that is only late can get two honest seats named. Three named seats can't name a liar. It makes drawn groups send about a fifth more (`bench/split/README.md`). Nothing outside the crate calls it yet.
+
 **A fallback that is planned for:** if the review or the patent question stops step 2, a failed check ends the run, the whole group is dropped, and a new one needs a new dealing. Then a single seat can stop runs, at the cost of one failed run each time, and nothing names it. Privacy is the same.
 
 ### 6.6 The life of a group: the program `groups`

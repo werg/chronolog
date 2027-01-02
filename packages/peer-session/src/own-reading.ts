@@ -1,7 +1,6 @@
-import { perfCount, nameInKey } from '@chronolog/canonical'
+import { perfCount, nameInKey, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine, type DomainRows } from '@chronolog/kernel'
 import { BYTES_STORE_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { checkpointBaseRecord, type CheckpointBaseRecord, type LogBase, unsigned } from './log-session-checkpoint-format.js'
 import { gapPrefix, loadAfter, type LoadAfter, type LogSessionStore, pad, placeOf } from './log-session-store.js'
 import type { LogServiceApi } from './log-service-runtime.js'

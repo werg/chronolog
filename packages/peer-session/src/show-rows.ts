@@ -1,6 +1,6 @@
 /** What a log shows of itself to another one, to a page or to Postgres (docs/SHOWN.md): rows under a root that enough of its signers signed, and whose word that is. */
-import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
-import { bytesToHex, hexToBytes, NO_STEP, type Path, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
+import { AuthorityRegisters } from './authority-registers.js'
+import { bytesToHex, hexToBytes, NO_STEP, type Path, type PrincipalId, sameStep, type StepName, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { StepRecord } from '@chronolog/authority'
 import { MAX_SHOWN_ROWS, namesTwice, shownSigners, type ShownRow, type ShownRows } from '@chronolog/kernel'
 import { type EarlyVote, inHistory, pathsOf, readRows, selfWordValues, ShownError, wordValues, type WordStart } from '@chronolog/state-tree/shown'

@@ -7,7 +7,8 @@ import { AUTHORITY_DOMAIN, bytesToHex, equalBytes, hexToBytes, type PrincipalId 
 import type { Given, ShownCheck, ShownRows, SignInClaim } from '@chronolog/kernel'
 import { ageOf, heardOf, logOf, type SeatedAssertion, type SeatShown, type SeenSeat, type ShownValues, type SourceRegister } from './authority-sources.js'
 import { deviceSubjectOf } from './authority-values.js'
-import { groupMemberKey, waitsToEnter, type AuthorityRegisters, type AuthorityRejection, type GroupMemberRegister, type JoinRequest } from './datalog-authority.js'
+import { groupMemberKey, type AuthorityRegisters, type AuthorityRejection, type GroupMemberRegister, type JoinRequest } from './authority-registers.js'
+import { waitsToEnter } from './authority-asked.js'
 
 interface EarlyRight {
   /** Whether it may put out somebody with this seat, who is here by these devices. */

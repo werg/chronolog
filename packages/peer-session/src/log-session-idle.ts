@@ -1,6 +1,6 @@
 import type { LogEntry } from '@chronolog/kernel'
 import type { DerivationTable } from '@chronolog/materializer/derivation-table'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import { contentRefsIn, deviceSavesData, IDLE_CONTENT_LIMIT, type IdleHandle, type IdleJob, IdlePrefetcher, pageVisible, storageFree } from './idle-prefetch.js'
 import type { SessionClaims } from './log-session-claims.js'
 import type { SessionContent } from './log-session-content.js'

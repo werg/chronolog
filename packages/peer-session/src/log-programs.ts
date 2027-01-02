@@ -11,7 +11,7 @@ import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerEng
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { COMMAND_WORD, DEFAULT_RUNTIME_MANIFEST, isWord, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
 import { contentResourceHashes, parseCasRef, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import { bindingProgramHash } from './named-bytes.js'
 import type { BatchBinding, BatchModules } from './batch-binding.js'
 import { isBatch, type BatchAccess } from './batch-config.js'

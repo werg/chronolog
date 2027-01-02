@@ -2,7 +2,7 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
-import { admitAs } from './datalog-authority.js'
+import { admitAs } from './authority-asked.js'
 import { said } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { createLog, createLogIdentity, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'

@@ -4,7 +4,7 @@
  */
 import { bytesToHex, NO_STEP, sha256Sync, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
-import type { FinalitySegment } from './datalog-authority.js'
+import type { FinalitySegment } from './authority-registers.js'
 import { laneOfPolicy } from './domain-records.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { OrderingLane } from './log-session-types.js'

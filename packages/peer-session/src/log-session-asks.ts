@@ -1,6 +1,7 @@
 import type { PrincipalId } from '@chronolog/canonical'
 import type { LogEntry } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, opensWrites } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import { opensWrites } from './authority-asked.js'
 import { domainLabel } from './domain-records.js'
 import type { SessionAuthority } from './log-session-authority-state.js'
 import type { SessionClaims } from './log-session-claims.js'

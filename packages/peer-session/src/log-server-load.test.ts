@@ -12,10 +12,9 @@
  * should. Each size prints a `SERVER_LOAD` JSON line with the counts.
  */
 import type { WholeKey } from './log-keys.js'
-import { utf8 } from '@chronolog/canonical'
+import { utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
 import { wantedNeighbours } from './log-peer-mesh.js'
 // Loaded now: the mesh imports it lazily at its first dial, in real time, while the simulated clock runs on

@@ -1,4 +1,4 @@
-import { opensWrites } from './datalog-authority.js'
+import { opensWrites } from './authority-asked.js'
 import { domainLabel } from './domain-records.js'
 import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'

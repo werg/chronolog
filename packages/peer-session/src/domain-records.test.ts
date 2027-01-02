@@ -5,21 +5,12 @@ import { bytesToHex, NO_STEP, utf8 } from '@chronolog/canonical'
 import { USUAL_WAIT_MS, type Place } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import {
-  applyAuthorityEntry,
-  AuthorityRegisters,
-  admitAs,
-  capable,
-  createAuthorityEntry,
-  deviceSubjectOf,
-  domainUsesAt,
-  guestLimitsOf,
-  registryAt,
-  turnsPage,
-  type AuthorityAssertion,
-  type AuthorityApplyResult,
-  type AuthoredEntry,
-} from './datalog-authority.js'
+import { applyAuthorityEntry, createAuthorityEntry, turnsPage, type AuthoredEntry } from './authority-fold.js'
+import { AuthorityRegisters, domainUsesAt, type AuthorityApplyResult } from './authority-registers.js'
+import { admitAs, capable, guestLimitsOf } from './authority-asked.js'
+import { deviceSubjectOf } from './authority-values.js'
+import { registryAt } from './authority-names.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { writeStatement } from './authority-relations.js'
 import { onlyHere, ruleStatement } from './log-session-rules.js'

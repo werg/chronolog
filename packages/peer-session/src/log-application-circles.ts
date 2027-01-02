@@ -1,5 +1,5 @@
 import { circleId, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
-import type { AuthorityAssertion } from './datalog-authority.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import type { LogAuthorityWriter } from './log-application-authority.js'
 import type { LogGroupKeys } from './log-application-group-keys.js'
 import type { LogPeers } from './log-application-peers.js'

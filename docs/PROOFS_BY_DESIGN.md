@@ -926,7 +926,7 @@ It stops nobody. The time always stands beside the list of members. **The page c
 
 **What goes from today's paranoid mode:** the switch (`tendril page paranoid on|off`), the `enter` rule by which every one waits as its sign, and the refusals that turn single features off one by one. What does their work: the page is sealed from the start, and whoever isn't listed gets nothing. The account's default for new pages stays, and picks this form when a page is made.
 
-**Order of work:** seats and reading by standing (`a1d0`) come first in `datalog-authority.ts`. Then the signed format with several signatures, the genesis in parts, and this.
+**Order of work:** seats and reading by standing (`a1d0`) come first in `authority-fold.ts`. Then the signed format with several signatures, the genesis in parts, and this.
 
 **Tests:** those of §8.1 in the real session; each row of the tables in 3 and 4; recovery by the code; a page with a quorum of two; the slots of §5.3; the sentence after 24 hours; and a search through the host's store and all its answers for real keys, accounts and names.
 

@@ -1,5 +1,6 @@
 import { throwHostFault } from '@chronolog/crypto'
-import { AUTHORITY_DOMAIN, mayRestore } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import { mayRestore } from './authority-asked.js'
 import type { SessionAuthority } from './log-session-authority-state.js'
 import type { SessionBases } from './log-session-bases.js'
 import type { SessionDecisions } from './log-session-decisions.js'

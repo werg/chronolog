@@ -1,6 +1,5 @@
-import { perfCount } from '@chronolog/canonical'
+import { perfCount, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { throwHostFault } from '@chronolog/crypto'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { votesDomain } from './entry-log.js'
 import { checkPullProgress } from './log-entries.js'
 import type { SessionAsks } from './log-session-asks.js'

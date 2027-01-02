@@ -1,10 +1,9 @@
 // A device takes a state that others signed rather than read all it missed, and reads the entries under it when there is time
 // (`LogSession.checkBases`, docs/FINALITY.md): the state becomes its own word then, and the log's history is here.
-import { nameInKey } from '@chronolog/canonical'
+import { nameInKey, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { BYTES_STORE_BATCH_LIMIT, MemoryBytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { NativeBytesStore } from '@chronolog/records/native'
 import { afterEach, expect, it, vi } from 'vitest'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogApplicationSession } from './log-application.js'
 import { pad } from './log-session-store.js'
 import type { PullAfterResponse } from './log-session-types.js'

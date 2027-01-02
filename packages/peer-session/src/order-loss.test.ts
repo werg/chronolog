@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { finalTexts, orderedLog, TIMES } from './ordered-log.fixture.js'
 import { giveVotes } from './votes.fixture.js'

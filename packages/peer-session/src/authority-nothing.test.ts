@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { grant, member, MIN, page, pid } from './authority-page.fixture.js'
 import { createLogIdentity } from './log-session.js'
-import type { AuthorityAssertion } from './datalog-authority.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { onlyHere, ruleStatement } from './log-session-rules.js'
 
 const order = { verifier: 'none', policy: 'none' } as const

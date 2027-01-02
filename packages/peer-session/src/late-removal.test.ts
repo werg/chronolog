@@ -2,10 +2,10 @@
  * Somebody is removed by a device that is out of reach. The removal is an entry like any other: written there, passed on
  * later, final by votes. Where it comes too late it is never undone silently: the device writes it again, with a new key.
  */
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { bytesToHex, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { beforeEach, describe, expect, it, onTestFinished } from 'vitest'
-import { assertionOf, createAuthorityEntry, AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { assertionOf, createAuthorityEntry } from './authority-fold.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession, type LogServiceApi } from './log-session.js'

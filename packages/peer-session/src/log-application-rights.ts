@@ -1,7 +1,13 @@
 import { askedRight, mayBy, mayWithout, type AskingRight } from './asked-right.js'
 import { personOf, workerOf } from './authority-members.js'
 import type { AudienceQuestion } from './authority-seats.js'
-import { admitAs, admitKeyringAs, deviceSubjectOf, displayNameKey, pageRoleOf, validDisplayName, type AuthorityAssertion, type GrantRegister, type GroupMemberRegister, type InviteRegister, type JoinRequest, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type WorksFor } from './datalog-authority.js'
+import { admitAs, admitKeyringAs, pageRoleOf } from './authority-asked.js'
+import { deviceSubjectOf, validDisplayName } from './authority-values.js'
+import {
+  displayNameKey, type GrantRegister, type GroupMemberRegister, type InviteRegister, type JoinRequest, type KeyringOwner, type RemovedKeyring,
+  type ReturnRegister, type WorksFor,
+} from './authority-registers.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import type { LogAuthorityWriter } from './log-application-authority.js'
 import type { LogDevices } from './log-application-devices.js'
 import type { LogGroupKeys } from './log-application-group-keys.js'

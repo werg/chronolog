@@ -9,10 +9,12 @@ import * as Decides from './authority-decides.js'
 import { RegisterRows, rowsOf } from './authority-rows.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import { speaksFor } from './authority-voters.js'
-import {
-  AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, replayAuthority, signJoinAttestation,
-  type AuthorityAssertion, type AuthorityGenesis, type AuthorityState, type KeyLimit,
-} from './datalog-authority.js'
+import { AuthorityRegisters } from './authority-registers.js'
+import { acceptMessage, signJoinAttestation } from './authority-credentials.js'
+import { applyAuthorityEntry, createAuthorityEntry, replayAuthority } from './authority-fold.js'
+import { authorityStateOf, type AuthorityState } from './authority-rights.js'
+import { deviceSubjectOf } from './authority-values.js'
+import type { AuthorityAssertion, AuthorityGenesis, KeyLimit } from './authority-statements.js'
 import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { agree, type RuleParams } from './log-session-rules.js'

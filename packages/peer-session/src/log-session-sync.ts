@@ -1,5 +1,5 @@
 import { domainLabel } from './domain-records.js'
-import { isReadRefused } from './datalog-authority.js'
+import { isReadRefused } from './authority-fold.js'
 import type { LogStanding } from './authority-standing.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogEntry } from '@chronolog/kernel'

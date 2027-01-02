@@ -1,4 +1,5 @@
-import { AUTHORITY_DOMAIN, type FinalitySegment } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import type { FinalitySegment } from './authority-registers.js'
 import type { DomainDecisions, HeldFact, ResolvedSettlement, SignerSegment } from './log-anchors.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { SessionAuthority } from './log-session-authority-state.js'

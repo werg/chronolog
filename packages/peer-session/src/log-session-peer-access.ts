@@ -1,6 +1,5 @@
-import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { idBefore, type IncomingEntry, signerKeys, type TakeOptions, votesDomain } from './entry-log.js'
 import { type WholeKey, wholeKeys } from './log-keys.js'

@@ -1,11 +1,10 @@
 // A device that starts a batch program's domain from a checkpoint needs nothing of what the domain began with (docs/BATCH_PROGRAMS.md); one that folds it from the start does.
 import { readFileSync } from 'node:fs'
-import { utf8 } from '@chronolog/canonical'
+import { utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ContentAddressedStore, decodeCasNode, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, expect, it, onTestFinished } from 'vitest'
 import { config, genesis as rows, pay } from '../../materializer/src/batch-program.test-support.js'
 import { handedOver, saidBy } from './checkpoint-state-fixture.js'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { give, said } from './entries.fixture.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { batchConfig, createLog, createLogIdentity, LogService, LogSession, putGenesis } from './index.js'

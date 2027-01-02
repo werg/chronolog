@@ -11,7 +11,7 @@
  *    service for it and reaches the same state.
  */
 import { describe, expect, it, vi } from 'vitest'
-import { perfCounters, utf8 } from '@chronolog/canonical'
+import { perfCounters, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ContentAddressedStore, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import {
   LogApplicationSession,
@@ -24,7 +24,6 @@ import {
   groupEpoch,
   notaryPolicy,
 } from '@chronolog/peer-session/log-service'
-import { AUTHORITY_DOMAIN } from '../../peer-session/src/datalog-authority.js'
 import { stateRootOf } from '../../peer-session/src/domain-tree.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
 

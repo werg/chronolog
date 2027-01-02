@@ -1,7 +1,8 @@
 //! A seat, as whoever carries its messages sees it.
 use crate::circuit::Circuit;
-use crate::drawn::Drawn;
+use crate::drawn::{Tables, COVER};
 use crate::line::{low, Line, Stop};
+use crate::live::{Live, Notes};
 use crate::plan::Plan;
 use crate::rep3::{opened, Pair};
 use crate::ring::{self, Elem};
@@ -9,9 +10,11 @@ use crate::run::run;
 use crate::three::Three;
 use crate::word::Bits;
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use chronolog_shares::dealing::{Key, Opener, Part};
+use core::cell::RefCell;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -41,12 +44,18 @@ impl Group {
             self.seats.len()
         }
     }
+    pub(crate) fn seats(&self) -> &[u8] {
+        &self.seats
+    }
     pub(crate) fn drawn_by(&self) -> Option<usize> {
         (!self.seats.is_empty()).then_some(self.t as usize)
     }
 }
 
 /// One seat's shares of a circuit's inputs or outputs, in its order: the words, and apart from them the bits, one in each byte.
+///
+/// For drawn seats the owner may add shares of `COVER` random words, and of 64 times as many random bits. **Without them, and with the same ones in two runs, nobody can find
+/// out afterwards who lied** (`audit.rs`).
 #[derive(Clone, Default)]
 pub struct Shares<P> {
     pub words: Vec<P>,
@@ -98,13 +107,16 @@ pub struct Run<'a> {
     pub seed: Key,
 }
 
-fn planned<P>(run: &Run<'_>, group: &Group, inputs: &Shares<P>) -> Result<Plan, &'static str> {
+pub(crate) fn planned<P>(run: &Run<'_>, group: &Group, inputs: &Shares<P>) -> Result<Plan, &'static str> {
     run.circuit.kinds()?;
     if run.place >= group.len() {
         return Err("no such place in the group");
     }
-    let plan = Plan::new(run.circuit, group.drawn_by().is_some());
-    if inputs.words.len() != plan.input_words || inputs.bits.len() != plan.input_bits {
+    let drawn = group.drawn_by().is_some();
+    let plan = Plan::new(run.circuit, drawn);
+    let (words, bits) = (plan.input_words.len(), plan.input_bits);
+    let given = (inputs.words.len(), inputs.bits.len());
+    if given != (words, bits) && !(drawn && given == (words + COVER, bits + 64 * COVER)) {
         return Err("these aren't shares of the circuit's inputs");
     }
     Ok(plan)
@@ -117,19 +129,23 @@ impl Seat<Pair<u64>> {
         let (mine, place, context, seed) = (line.clone(), given.place, given.context, given.seed);
         Ok(Seat::new(line, 3, async move {
             let s = Three::start(mine, place, &context, &seed).await?;
-            run(s, plan, inputs).await
+            run(s, &plan, inputs).await
         }))
     }
 }
 impl Seat<Elem<u64>> {
     pub fn drawn(given: &Run<'_>, group: &Group, inputs: Shares<Elem<u64>>) -> Result<Self, &'static str> {
+        Seat::noted(given, group, inputs, None)
+    }
+    pub(crate) fn noted(given: &Run<'_>, group: &Group, inputs: Shares<Elem<u64>>, notes: Option<Rc<RefCell<Notes>>>) -> Result<Self, &'static str> {
         let t = group.drawn_by().ok_or("three named seats have shares of another kind")?;
         let plan = planned(given, group, &inputs)?;
         let line = Line::default();
-        let (mine, place, context, seed, seats) = (line.clone(), given.place, given.context, given.seed, group.seats.clone());
+        let tables = Tables::new(&group.seats, t, given.place).ok_or("these seats have no points")?;
+        let (mine, context, seed) = (line.clone(), given.context, given.seed);
         Ok(Seat::new(line, group.len(), async move {
-            let s = Drawn::start(mine, &seats, t, place, &context, &seed, &plan.need).await?;
-            run(s, plan, inputs).await
+            let s = Live::start(mine, tables, &context, &seed, &plan.need, notes).await?;
+            run(s, &plan, inputs).await
         }))
     }
 }

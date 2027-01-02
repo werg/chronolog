@@ -25,7 +25,7 @@ Summary:
 
 | Consumer | Asks |
 |---|---|
-| Chronolog's authority fold (`datalog-authority.ts`) and the service | whether what an entry makes of people's rights is its author's to do (`judgeChange`), and `can` for what else a statement changes |
+| Chronolog's authority fold (`authority-fold.ts`) and the service | whether what an entry makes of people's rights is its author's to do (`judgeChange`), and `can` for what else a statement changes |
 | Programs | `ctx.can`, `ctx.need` and SQL `chronolog_can()`, at the topic that runs or the place they name ([how](RIGHTS_IN_PROGRAMS.md)) |
 | Apps | `can`, `rights` and `needOf` of a session, a view or a client of either |
 | Tendriller server and pages | the same answers, from the server's replica of the page's authority; host gates may only refuse (§7) |

@@ -6,13 +6,14 @@
 import { approvalByProposal } from './approval-by-proposal.js'
 import { accountSubject, ANYONE, PAGE, SIGNED_IN, type Signers, type SignersAsk } from '@chronolog/authority'
 import type { PrincipalId } from '@chronolog/canonical'
-import { subjectsOf } from './authority-rights.js'
+import { subjectsOf, authorityStateOf } from './authority-rights.js'
 import { takenOver, type TakenOver } from './device-confirm.js'
 import { workerOf } from './authority-members.js'
-import {
-  authorityStateOf, capable, deviceSubjectOf, groupAdmits, isBannedSigner, recoveryShareCount,
-  type AuthorityGenesis, type AuthorityRegisters, type GrantRegister, type RecoveryExchange, type SealedRecoveryShare, type WorksFor,
-} from './datalog-authority.js'
+import { capable, groupAdmits } from './authority-asked.js'
+import { deviceSubjectOf } from './authority-values.js'
+import { isBannedSigner } from './authority-credentials.js'
+import { recoveryShareCount, type AuthorityRegisters, type GrantRegister, type RecoveryExchange, type WorksFor } from './authority-registers.js'
+import type { AuthorityGenesis, SealedRecoveryShare } from './authority-statements.js'
 
 export interface LogStanding {
   /** Whether it may read the log. */

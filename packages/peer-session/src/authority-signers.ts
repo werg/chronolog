@@ -32,7 +32,7 @@ import {
 } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, bytesToHex, principalOf, hexToBytes, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
-import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
+import type { AuthorityRegisters, FinalitySegment } from './authority-registers.js'
 import { keepsSetting } from './authority-acts.js'
 import { workerOf } from './authority-members.js'
 import type { LogSettings, TopicSettings, VerifierBinding } from './log-session-types.js'

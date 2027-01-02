@@ -1,7 +1,6 @@
 import type { SessionPeerAccess } from './log-session-peer-access.js'
-import { perfCount } from '@chronolog/canonical'
+import { perfCount, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { AuthorityHistoryAccess } from './authority-history.js'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { SessionAuthority } from './log-session-authority-state.js'
 import type { SessionBases } from './log-session-bases.js'
 import { checkpointBaseRecord, type LogBase, unsigned } from './log-session-checkpoint-format.js'

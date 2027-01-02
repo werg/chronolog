@@ -1,11 +1,11 @@
 /** Two hosts of a page keep the same copy: the second fetches it, both hear of what comes to the other, and either is enough. */
 import { canonicalJson } from '@chronolog/protocol'
-import { utf8 } from '@chronolog/canonical'
+import { utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT } from '@chronolog/materializer/named-content'
 import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { casRef, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, signHostRequest } from './datalog-authority.js'
+import { signHostRequest } from './authority-fold.js'
 import { votesDomain } from './entry-log.js'
 import { GROUP, pageWithHosts, type Out, type TestHost } from './hosts.fixture.js'
 import type { LogApplicationSession } from './log-application.js'

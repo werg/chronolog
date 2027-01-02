@@ -13,7 +13,7 @@ import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { ANYONE } from '@chronolog/authority'
-import type { AuthoredEntry } from './datalog-authority.js'
+import type { AuthoredEntry } from './authority-fold.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
 
 const BOARD = `export default {

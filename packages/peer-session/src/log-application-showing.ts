@@ -1,11 +1,10 @@
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogCheckpointPublishing } from './log-application-checkpoint-publishing.js'
 import type { LogCheckpointStarts } from './log-application-checkpoint-starts.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import { decodeCheckpointBundle, type BootCheckpoint, type DomainLogGenesis, type LogSession } from './log-session.js'
 import type { ShowRow, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { ShownBinding } from './shown-binding.js'
-import { throwHostFault } from '@chronolog/canonical'
+import { throwHostFault, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 
 /** What `LogShowing` works with. */
 export interface LogShowingParts {

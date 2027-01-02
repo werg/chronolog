@@ -1,6 +1,5 @@
-import { perfCount, ROOT_TOPIC } from '@chronolog/canonical'
+import { perfCount, ROOT_TOPIC, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { keptEntry, votesDomain } from './entry-log.js'
 import type { SessionAuthority } from './log-session-authority-state.js'
 import type { SessionBases } from './log-session-bases.js'

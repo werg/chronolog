@@ -1,7 +1,7 @@
 /** Which of a person's devices are theirs by more than a sign-in, and what is left to say (docs/AUTHORITY_MODEL.md §2.15). */
 import type { SignerChange } from '@chronolog/authority'
 import type { PrincipalId, StepName } from '@chronolog/canonical'
-import type { AuthorityRegisters } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 
 /** What a device that only signed in needs, until it may do all that its person may. */
 export interface ConfirmNeeds {

@@ -1,5 +1,5 @@
 import { worksForPersonOf } from './authority-members.js'
-import { memberIndex, type GroupEpochRegister } from './datalog-authority.js'
+import { memberIndex, type GroupEpochRegister } from './authority-registers.js'
 import type { DueWork } from './due-work.js'
 import type { LogAuthorityWriter } from './log-application-authority.js'
 import type { LogBoot } from './log-application-boot.js'

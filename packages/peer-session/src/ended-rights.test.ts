@@ -3,11 +3,11 @@
  * insists on an earlier date gets in nowhere, and what was honestly written before waits on its author's device until they may write again.
  */
 import { PAGE } from '@chronolog/authority'
-import { utf8 } from '@chronolog/canonical'
+import { utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
 import { END_WAIT_MS } from './authority-ends.js'
-import { AUTHORITY_DOMAIN, type AuthorityAssertion } from './datalog-authority.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { reconcilePeerSessions } from './index.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'

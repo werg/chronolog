@@ -6,7 +6,7 @@
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createInProcessSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { AuthorityBeforeBaseError } from './log-authority-view.js'

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { hexToBytes } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { admitAs } from './datalog-authority.js'
+import { admitAs } from './authority-asked.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, sealGroupLockbox, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'

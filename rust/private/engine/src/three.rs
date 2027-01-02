@@ -3,7 +3,8 @@
 use crate::line::{add_word, agree, greet, put, Kind, Line, Reader, Stop};
 use crate::rep3::Pair;
 use crate::ring::{self, Elem};
-use crate::scheme::{Got, Round, Scheme};
+use crate::scheme::{End, Entered, Got, Round, Scheme};
+use crate::seat::Shares;
 use crate::steps;
 use crate::tower::Big;
 use crate::word::{Bits, Word};
@@ -164,6 +165,17 @@ impl Scheme for Three {
         Ok(self.large_random())
     }
 
+    /// With two honest seats nobody can say which of the three lied.
+    const COVERED: bool = false;
+    /// Each part is with two seats already.
+    async fn enter(&mut self, inputs: Shares<Pair<u64>>, _: &[u8]) -> Result<Entered<Self>, Stop> {
+        Ok(Entered { inputs, zero_words: Vec::new(), zero_lanes: Vec::new() })
+    }
+    fn skip(&mut self) -> bool {
+        false
+    }
+    fn passed(&mut self) {}
+
     /// Each seat sends its part of each product to the seat before it, and nothing else. Nobody is sent anything twice.
     async fn round(&mut self, r: Round<Self>) -> Result<Got<Self>, Stop> {
         if !(r.opens.is_empty() && r.blends.is_empty()) {
@@ -179,10 +191,10 @@ impl Scheme for Three {
         let inn = self.line.swap(out).await;
         let mut readers = Reader::all(&inn);
         let next = &mut readers[(self.me + 1) % 3];
-        let words = words.iter().map(|(own, bits)| Ok(Pair { own: *own, next: next.word(*bits)? })).collect::<Result<_, Stop>>()?;
-        let lanes = lanes.iter().map(|(own, bits)| Ok(Pair { own: *own, next: next.word(*bits)? })).collect::<Result<_, Stop>>()?;
+        let words: Vec<_> = words.iter().map(|(own, bits)| Ok(Pair { own: *own, next: next.word(*bits)? })).collect::<Result<_, Stop>>()?;
+        let lanes: Vec<_> = lanes.iter().map(|(own, bits)| Ok(Pair { own: *own, next: next.word(*bits)? })).collect::<Result<_, Stop>>()?;
         Reader::ends(&readers)?;
-        Ok(Got { words, lanes, opens: Vec::new(), blends: Vec::new(), zero_words: Vec::new(), zero_lanes: Vec::new() })
+        Ok(Got::of(words.clone(), lanes.clone(), words, lanes))
     }
     async fn coin(&mut self) -> Result<Key, Stop> {
         let hidden = self.random::<u64>(4);
@@ -207,9 +219,9 @@ impl Scheme for Three {
         lanes.iter().for_each(|b| pieces(b).for_each(|w| self.seen.update(w.lanes.to_le_bytes())));
         Ok((words, lanes))
     }
-    async fn vanish(&mut self, words: Option<Pair<Big<u64>>>, lanes: Option<Pair<Big<Bits>>>) -> Result<(), Stop> {
-        fn all<W: Kind>(p: Option<Pair<Big<W>>>) -> Vec<Pair<W>> {
-            p.iter().flat_map(|p| pieces(&p.own).zip(pieces(&p.next)).map(|(own, next)| Pair { own, next }).collect::<Vec<_>>()).collect()
+    async fn vanish(&mut self, words: Option<End<Pair<Big<u64>>, u64>>, lanes: Option<End<Pair<Big<Bits>>, Bits>>) -> Result<(), Stop> {
+        fn all<W: Kind>(end: Option<End<Pair<Big<W>>, W>>) -> Vec<Pair<W>> {
+            end.map(|end| Three::near(&end.shown, &end.opened, &Big::one())).iter().flat_map(|p| pieces(&p.own).zip(pieces(&p.next)).map(|(own, next)| Pair { own, next }).collect::<Vec<_>>()).collect()
         }
         let (w, b) = self.reveal(&all(words), &all(lanes)).await?;
         if w.iter().all(|w| *w == 0) && b.iter().all(|b| b.lanes == 0) {

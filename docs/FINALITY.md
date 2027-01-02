@@ -1146,12 +1146,12 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | --- | --- | --- | --- |
 | Authority order and permission positions | `log-authority-view.ts`, `domain-fold.ts` | Fold | Author time, with votes bounding backdating (the revocation window) |
 | Finality, `queryFinal`, settled history | `log-session-decisions.ts`, `log-session-folding.ts` | Fold boundary | The final cut from votes |
-| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts` | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and votes bound expiry stretching to what isn't closed yet |
-| Guest attestation (`guestStanding`, 30 s PoP skew) | `datalog-authority.ts` | Fold | Author time in both. Votes bound expiry |
-| Invites (`expiresAtMs`, `maxUses`) | `datalog-authority.ts` | Fold | Author time with votes. Use counts are order-only |
-| Proposals (expiry, lapse) | `datalog-authority.ts` | Fold | Author time with votes |
-| Recovery delay (`requestedAtMs + delayMs`) | `datalog-authority.ts` | Fold | Author time. A not-before check is bounded by the hold rule. Choose `delayMs >> maxFutureSkewMs` |
-| Key epochs | `datalog-authority.ts` | Fold | Authored position with votes. `maxOpsPerEpoch` counts facts and needs no clock |
+| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `judge-identity.ts` | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and votes bound expiry stretching to what isn't closed yet |
+| Guest attestation (`guestStanding`, 30 s PoP skew) | `authority-credentials.ts` | Fold | Author time in both. Votes bound expiry |
+| Invites (`expiresAtMs`, `maxUses`) | `judge-identity.ts` | Fold | Author time with votes. Use counts are order-only |
+| Proposals (expiry, lapse) | `judge-powers.ts` | Fold | Author time with votes |
+| Recovery delay (`requestedAtMs + delayMs`) | `judge-identity.ts` | Fold | Author time. A not-before check is bounded by the hold rule. Choose `delayMs >> maxFutureSkewMs` |
+| Key epochs | `judge-keys.ts` | Fold | Authored position with votes. `maxOpsPerEpoch` counts facts and needs no clock |
 | Token-bucket quotas | `chronolog/quotas` (`std/programs/quotas.mjs`) | Fold | Author time with votes and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
 | Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Fold | Author time |
 | Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Fold | Author time with votes. A late vote can be backdated only up to what the signers have closed |

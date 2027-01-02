@@ -1,5 +1,4 @@
-import { perfCount } from '@chronolog/canonical'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { perfCount, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { type ResolvedSettlement, settlementOf } from './log-anchors.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import type { LogReader } from './log-service-runtime.js'

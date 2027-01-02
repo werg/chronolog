@@ -23,6 +23,7 @@ What the caller has to do:
 - **A new seed and a new `context` for every run.** With an old seed and anything else new, a seat gives shares away.
 - **After a stop, say that it stopped and no more.** A seat that stops tells no reason to the others, and no output goes out.
 - Give the output shares to whom the output is for, sealed. `open_three` and `open_drawn` refuse shares that don't fit together. Erase memory afterwards: nothing here does.
+- **For drawn seats, add a cover to the inputs** (`COVER`): shares of 45 random words and 2,880 random bits, new for each run. Without it a run is as good, but if it fails nobody can be named.
 - At the end one honest seat can finish while another stops, if a liar keeps back its last message from one of them. What was finished is right all the same.
 
 ## How it works
@@ -37,6 +38,10 @@ What the caller has to do:
 **The check** comes after the round in which 2^15 products are together, and after the last one. It makes one claim of all products with random factors, folds it in two until one is left,
 shows that under a mask, and opens one element that has to be 0. In it is everything that was opened since the last check. Then the seats compare a hash of what they saw opened, and that says in
 the same message whether the check was good: one bit for everything.
+
+**Drawn seats open each input under a mask first** and go on with what was opened less the mask. Each check has nine numbers for words and nine for bits that are products of nothing. Both are there so
+that `audit.rs` can find out who lied: a seat plays its part again and says sums about the failed check, by who sent, got and dealt what, that fit together if all were honest. `../engine-life`
+compares them.
 
 ## What holds, and why one may believe it
 
@@ -65,7 +70,7 @@ With `T` the `2^45` elements that the check draws from, `f` folds let a wrong se
 two lemmas.
 
 **Only tested:** the loops around these steps: weights and messages, levels, adders, folding, `cost`, the ring of degree 45, and that `root` finds a root wherever there is one. `tests/right.rs`
-compares both schemes with the plain circuit, and `tests/lies.rs` has a liar at each message. `check.sh controls` takes twelve rules out.
+compares both schemes with the plain circuit, and `tests/lies.rs` has a liar at each message. `check.sh controls` takes fourteen rules out.
 
 **Only argued, from literature or here:**
 
@@ -75,6 +80,8 @@ compares both schemes with the plain circuit, and `tests/lies.rs` has a liar at 
 - `Y^9 + Y^4 + 1` has no factor modulo 2 (a test goes through all), so two different elements of `T` differ by a unit.
 - Whoever gets an output learns nothing from the shares of it but the output. They aren't made random again before they leave, so an asker who also has `t` seats sees a polynomial that came out of
   the last gate. After a product or a split that is random. After `Lin` or `Low` of inputs alone it is a sum of the dealers' own.
+- **What `audit.rs` says shows nothing.** What a dealer dealt for a check has a mask that it dealt for nothing else, and the owner's cover hides the sum of its shares. That such a mask makes a sum uniform
+  is proved in `../engine-life/proof/LifeProof.lean`, as mathematics. That the engine puts one in every place where it is needed is read from the code.
 - The compiler and the processor take the same time for all numbers. No branch and no memory access in the source depends on a share, a seed or a hidden word.
 
 ## The three rules of §2.4
@@ -102,4 +109,4 @@ compares both schemes with the plain circuit, and `tests/lies.rs` has a liar at 
 
 ## Not here
 
-Sealing and carrying (3D), naming who lied, spares and resharing (4C), and the comparison with a second engine (3G).
+Sealing and carrying (3D), who takes whose seat and new shares (`../engine-life`, 4C), and the comparison with a second engine (3G). `engine.wasm` doesn't offer `audit.rs`.

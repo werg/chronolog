@@ -1,5 +1,6 @@
 import type { CommandOutcomeRecord, LogEntry } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, credentialOf } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import { credentialOf } from './authority-credentials.js'
 import { domainLabel } from './domain-records.js'
 import { namedIn, shownOpenly, type WholeEntry } from './entry-log.js'
 import { reachedBy } from './lane-records.js'

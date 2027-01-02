@@ -1,6 +1,7 @@
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, type AuthorityRegisters } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import type { AuthorityRegisters } from './authority-registers.js'
 import { domainLabel, domainsOf, hasOrder } from './domain-records.js'
 import { keysChanged } from './layered-map.js'
 import type { SessionAuthority } from './log-session-authority-state.js'

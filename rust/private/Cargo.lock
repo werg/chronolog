@@ -90,6 +90,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog_engine_life"
+version = "0.1.0"
+dependencies = [
+ "chronolog_engine",
+ "chronolog_shares",
+ "sha2",
+]
+
+[[package]]
 name = "chronolog_shares"
 version = "0.1.0"
 dependencies = [

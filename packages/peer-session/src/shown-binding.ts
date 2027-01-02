@@ -3,11 +3,11 @@
  * nobody changed it. The check needs the proof and the log's id. It takes the word of no service and of no device.
  */
 import { placeOfName, wayTo } from '@chronolog/authority'
-import { bytesToHex, equalBytes, type Path } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, type Path, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, type EntryPart, type GivenRow, keysBeside, readShown, shownPart, type WholeKey } from '@chronolog/kernel'
 import { readWord, ShownError, ShownKeyMissing, takeShown } from '@chronolog/state-tree/shown'
 import { registerRowPath } from './authority-index.js'
-import { AUTHORITY_DOMAIN, type AuthorityRegisters } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import { type BoundProgram, bindingProgramHash, programBytes, readProgram } from './named-bytes.js'
 import type { ShowRow } from './show-rows.js'

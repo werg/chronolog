@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import { admitAs } from './authority-asked.js'
 import { finalityBinding } from './domain-records.js'
 import { handIn, give } from './entries.fixture.js'
 import { handedOver, saidBy } from './checkpoint-state-fixture.js'

@@ -6,8 +6,10 @@
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ANYONE, isSomebody, NEVER, NOT_HELD, PAGE, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget } from '@chronolog/authority'
 import { targetOf } from './authority-acts.js'
-import { cohortsOf, cohortUntil, rightUntil } from './authority-rights.js'
-import { authorityStateOf, entersNamed, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
+import { cohortsOf, cohortUntil, rightUntil, authorityStateOf } from './authority-rights.js'
+import { entersNamed } from './authority-asked.js'
+import { memberIndex, type AuthorityRegisters } from './authority-registers.js'
+import type { AuthorityGenesis } from './authority-statements.js'
 
 /** How long an end may wait for others, so that one vote closes past them all: as long can somebody still date back. */
 export const END_WAIT_MS = 3_600_000

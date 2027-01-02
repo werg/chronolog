@@ -1,4 +1,5 @@
-import { guestMaySignal, opensWrites } from './datalog-authority.js'
+import { guestMaySignal } from './authority-credentials.js'
+import { opensWrites } from './authority-asked.js'
 import { domainLabel } from './domain-records.js'
 import type { LogCheckpointStarts } from './log-application-checkpoint-starts.js'
 import type { LogGroupKeys } from './log-application-group-keys.js'

@@ -3,9 +3,8 @@
  * device to device, provisional at first, and the votes of those who sign for the log make it final, once the
  * service has been silent for a while (`SERVICE_SILENT_MS`).
  */
-import { utf8 } from '@chronolog/canonical'
+import { utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { SERVICE_SILENT_MS, type LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, meshPage, query, SECRET, type Page } from './log-peer-mesh-fixture.js'
 import { createLogIdentity, openGroupLockbox } from './log-session.js'

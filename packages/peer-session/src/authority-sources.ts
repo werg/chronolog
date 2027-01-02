@@ -16,7 +16,7 @@
  */
 import type { PrincipalId } from '@chronolog/canonical'
 import type { ShownCheck } from '@chronolog/kernel'
-import type { AuthorityRegisters } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 import { personOf } from './authority-members.js'
 import type * as SourceRules from './source-rules.js'
 import type * as Decides from './authority-decides.js'

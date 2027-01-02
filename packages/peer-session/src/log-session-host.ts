@@ -1,5 +1,6 @@
 import { AtHost, type HostWatch } from './at-host.js'
-import { AUTHORITY_DOMAIN, type HostRequestAction, type SignedHostRequest, signHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import { type HostRequestAction, type SignedHostRequest, signHostRequest } from './authority-fold.js'
 import { domainLabel } from './domain-records.js'
 import { meteredHost } from './log-costs.js'
 import { wholeKeys } from './log-keys.js'

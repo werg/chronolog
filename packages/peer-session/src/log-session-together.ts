@@ -2,8 +2,7 @@
  * What a session made without a connection goes to the service in one request (`LogSession.publishTogether`): the changes of the authority and the
  * writes, with the content that they name, and a log that was begun here is opened with all of it. A session loads this once it has several to give.
  */
-import { perfCount } from '@chronolog/canonical'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { perfCount, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { signerKeys, type KeptEntry } from './entry-log.js'
 import type { ContentToSend } from './log-content-probe.js'
 import { contentOf } from './log-programs.js'

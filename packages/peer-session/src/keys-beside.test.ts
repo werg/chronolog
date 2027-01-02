@@ -1,10 +1,10 @@
 /** A signature names its signer by the key's id. The key itself goes along only to somebody who may lack it, and whoever lacks it after all asks. */
-import { KEY_SCHEME, bytesToHex, compareBytes, principalIdHexSync, principalIdSync, type PrincipalId } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, compareBytes, principalIdHexSync, principalIdSync, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { encodeKernelCbor, entryContents, entryPart, entryRoot, keysBeside, readContents, type EntryPart } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { epochKeyCommitment } from '@chronolog/crypto'
-import { admitAs, AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { admitAs } from './authority-asked.js'
 import { give, handIn, sealed, written } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { addGroupPseudonyms, buildLogGenesis, createLog, createLogIdentity, createPseudonym, groupEpoch, LogSession, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'

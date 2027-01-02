@@ -1,4 +1,4 @@
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadRights } from '@chronolog/authority/rights'
 import { preloadStateTree } from '@chronolog/state-tree'

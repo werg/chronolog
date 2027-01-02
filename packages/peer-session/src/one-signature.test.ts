@@ -1,7 +1,6 @@
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { decodeAnyEntry, signsOf } from '@chronolog/kernel'
 import { afterEach, expect, it, vi } from 'vitest'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogApplicationSession } from './log-application.js'
 import { committeePolicy } from './log-anchors.js'
 import { decodePeerFactMessage, memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'

@@ -1,6 +1,6 @@
 ---- MODULE GuardianRecovery ----
 \* Bounded model of threshold guardian ("trusted contacts") recovery on a page log
-\* (packages/peer-session/src/datalog-authority.ts: `guardians`, `recovery_request`,
+\* (packages/peer-session/src/judge-identity.ts: `guardians`, `recovery_request`,
 \* `recovery_share`, `cancel_recovery`, `recover`; packages/peer-session/src/log-recovery.ts).
 \*
 \* One device asks for recovery. Guardians of the current set reseal their shares to it, no sooner
@@ -47,7 +47,7 @@ ghosts == <<badBelow, badDelay, badCancel, badRetired, badDropped>>
 
 Guardians(k) == IF k = 1 THEN Set1 ELSE Set2
 
-\* datalog-authority.ts guards
+\* judge-identity.ts guards
 ShareOpen == now >= reqAt + Delay                         \* AUTHORITY_RECOVERY_DELAY
 ShareAllowed(g) == g \in Guardians(gen)                   \* AUTHORITY_RECOVERY_NOT_GUARDIAN
 RecoverQuorum(S) == Cardinality(S \cap Guardians(gen)) >= T   \* AUTHORITY_RECOVERY_BELOW_THRESHOLD

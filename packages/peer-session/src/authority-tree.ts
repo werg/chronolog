@@ -17,7 +17,8 @@ import type { ShownRight } from '@chronolog/state-tree/rights'
 import { registerRowChanges, registerRowPath } from './authority-index.js'
 import type { AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
 import { keysChanged } from './layered-map.js'
-import { seatDevices, withheldFrom, type AuthorityRegisters } from './datalog-authority.js'
+import { seatDevices } from './authority-asked.js'
+import { withheldFrom, type AuthorityRegisters } from './authority-registers.js'
 
 /** Registers that stand in the tree in a form of their own. */
 const SHAPED: ReadonlySet<string> = new Set(['seats', 'audiences'])

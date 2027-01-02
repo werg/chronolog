@@ -7,7 +7,7 @@ import { MAX_APPROVAL_SKEW_MS, type EntryAsked, type EntryReader, type ReadWrite
 import type { ShownChange } from './approval-view.js'
 import { NotShown, type ObjectReader } from './approval-window.js'
 import { readStatement } from './authority-relations.js'
-import type { AuthorityAssertion } from './datalog-authority.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { deviceNumber, deviceNumberTopic } from './device-number.js'
 import { readProgram, readProposal, readRelease, type BoundProgram } from './named-bytes.js'
 import { ruleWarnings } from './log-session-rules.js'

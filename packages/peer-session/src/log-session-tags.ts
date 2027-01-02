@@ -2,9 +2,8 @@
  * Votes by tag, in a session (docs/FINALITY.md, "Votes by tag"): the keys this device shares with the other voters, whom its votes go to with a tag
  * for each, and what it passes on for others.
  */
-import { bytesToHex, concatBytes, hexToBytes, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes, sha256Sync, utf8, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { decodeAnyEntry, encodeKernelCbor, entryCopy, entryId, entryRoot, type LogEntry } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { idBefore } from './entry-log.js'
 import { voteWeight, type SignerSegment } from './log-anchors.js'
 import { PairKeys, type PairKeysHost, type PairMessage } from './pair-keys.js'

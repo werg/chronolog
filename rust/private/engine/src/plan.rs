@@ -104,8 +104,12 @@ impl Load {
     pub fn folds(&self) -> usize {
         folds(self.proofs().max().unwrap_or(0))
     }
+    /// Whether anything of words is checked, and anything of bits.
+    pub fn kinds(&self) -> [bool; 2] {
+        [self.words.iter().any(Option::is_some) || self.zero_words > 0, self.lanes.is_some() || self.zero_lanes > 0]
+    }
     pub fn is_empty(&self) -> bool {
-        self.proofs().next().is_none() && self.zero_words == 0 && self.zero_lanes == 0
+        self.kinds() == [false; 2]
     }
     pub fn coins(&self) -> usize {
         match (self.is_empty(), self.proofs().next()) {
@@ -139,6 +143,12 @@ pub(crate) struct Need {
     pub lanes: usize,
     pub zeros: usize,
     pub zero_lanes: usize,
+    /// The same for what covers a check. Each of these is the sum of one number of every seat, and no seat's number is in two of them: so what one seat dealt for a check
+    /// says nothing either (`audit.rs`). The first have so many bits that count.
+    pub alone: Vec<u8>,
+    pub lanes_alone: usize,
+    pub zeros_alone: usize,
+    pub zero_lanes_alone: usize,
 }
 
 pub(crate) struct Plan {
@@ -150,7 +160,8 @@ pub(crate) struct Plan {
     pub ahead: Vec<Load>,
     pub loads: Vec<Load>,
     pub need: Need,
-    pub input_words: usize,
+    /// The width of each input that is a word.
+    pub input_words: Vec<u8>,
     pub input_bits: usize,
 }
 
@@ -273,7 +284,7 @@ impl Plan {
                 b.bits += u32::from(*width);
             }
         }
-        let (input_words, input_bits) = (b.words as usize, b.bits as usize);
+        let (input_words, input_bits): (Vec<u8>, _) = (circuit.inputs.iter().copied().filter(|w| is_word(*w)).collect(), b.bits as usize);
         let used = needed(circuit, wires.len());
         let word = |wires: &[Wire], w: u32| match wires[w as usize] {
             Wire::Word(i) | Wire::Bit(i) => i,
@@ -316,7 +327,15 @@ impl Plan {
             circuit.outputs.iter().flat_map(|(width, of)| of.iter().map(|w| (if of.len() == 1 { *width } else { 1 }, wires[*w as usize]))).collect();
         let (words, bits) = (b.words as usize, b.bits as usize);
         let mut levels = levels(b, &outputs);
-        let loads = loads(&mut levels);
+        // Drawn seats open each input under a mask before they use it, and that is checked with the first segment (`Drawn::enter`)
+        let mut first = Load::default();
+        if drawn {
+            (first.zero_words, first.zero_lanes) = (input_words.len(), input_bits.div_ceil(64));
+        }
+        if !first.is_empty() && levels.is_empty() {
+            levels.push(Level::default());
+        }
+        let loads = loads(&mut levels, first);
         let mut plan = Plan { words, bits, levels, outputs, ahead: Vec::new(), loads, need: Need::default(), input_words, input_bits };
         if drawn {
             plan.make_ahead();
@@ -325,7 +344,7 @@ impl Plan {
     }
 
     fn make_ahead(&mut self) {
-        let mut need = Need::default();
+        let mut need = Need { words: self.input_words.clone(), lanes: self.input_bits.div_ceil(64), ..Need::default() };
         for level in &self.levels {
             for (_, h, _) in &level.opens {
                 need.bits.extend((0..*h).map(|i| round8(h - i)));
@@ -343,15 +362,21 @@ impl Plan {
             self.ahead.push(load);
         }
         for load in self.ahead.iter().chain(&self.loads) {
-            need.words.extend(core::iter::repeat_n(64, load.coins()));
+            let [words, lanes] = load.kinds().map(usize::from);
+            need.alone.extend(core::iter::repeat_n(64, load.coins() + 9 * words));
+            need.zeros_alone += 9 * words;
+            need.lanes_alone += 9 * lanes;
+            need.zero_lanes_alone += 9 * lanes;
             for (bytes, products) in load.words.iter().enumerate() {
                 if let Some(products) = products {
-                    need.words.extend(core::iter::repeat_n(8 * bytes as u8, 18 + 9 * reduced(*products)));
+                    need.alone.extend(core::iter::repeat_n(8 * bytes as u8, 18));
+                    need.words.extend(core::iter::repeat_n(8 * bytes as u8, 9 * reduced(*products)));
                     need.zeros += 9 * reduced(*products);
                 }
             }
             if let Some(products) = load.lanes {
-                need.lanes += 18 + 9 * reduced(products);
+                need.lanes_alone += 18;
+                need.lanes += 9 * reduced(products);
                 need.zero_lanes += 9 * reduced(products);
             }
         }
@@ -473,10 +498,11 @@ fn levels(b: Build, outputs: &[(u8, Wire)]) -> Vec<Level> {
 }
 
 /// Says after which levels a check comes, and what each has to do. The last one comes after the last round, so nothing leaves the group before it.
-fn loads(levels: &mut [Level]) -> Vec<Load> {
+/// `load` is what was sent before the first.
+fn loads(levels: &mut [Level], mut load: Load) -> Vec<Load> {
     let mut loads = Vec::new();
-    let mut load = Load::default();
-    let last = levels.iter().rposition(|l| l.sends());
+    let end = levels.len().saturating_sub(1);
+    let last = levels.iter().rposition(|l| l.sends()).or((!load.is_empty()).then_some(end));
     for (i, level) in levels.iter_mut().enumerate() {
         level.dots.iter().for_each(|(_, bits, of)| load.word(*bits, of.len()));
         level.lanes.iter().for_each(|lanes| load.lane(lanes[0].1.len()));

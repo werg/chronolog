@@ -15,7 +15,8 @@ import { isCircle } from '@chronolog/protocol'
 import { heldAs, placesOfName, type Taken } from './authority-acts.js'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
 import { capOf, inviteSet, knownWord, nameOf, partyOf, personIn, powersOf, RegisterRows, rowsOf, SETS, targetAt, wordOf } from './authority-rows.js'
-import { domainPrivacyAt, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
+import { domainPrivacyAt, memberIndex, type AuthorityRegisters } from './authority-registers.js'
+import type { AuthorityGenesis } from './authority-statements.js'
 import { keysChanged } from './layered-map.js'
 
 // ---- who may ----

@@ -1,6 +1,6 @@
 import { claimedBy, claimAllowed, commandTopics, type DerivationModule, ensureDerivations, ingestClaims, type LogSessionDerivationsAccess, policyFor, sampled, strictest } from './log-session-derivations.js'
 import { CLAIMS_LATEST_MS, ASKED_MS, type ClaimAsk, claimAsk, type ClaimPeers, CLAIMS_TOGETHER_MOST_MS, type ClaimsTaken, OwedClaims, waitsForClaim } from './claims-needed.js'
-import { isJoined } from './datalog-authority.js'
+import { isJoined } from './authority-asked.js'
 import { type PrincipalId, reportFault, templateOf } from '@chronolog/canonical'
 import { claimsIn } from '@chronolog/derivations'
 import { computingFuel, DEFAULT_COST_SCHEDULE, type LogEntry, meteredUsage, type UsageVector } from '@chronolog/kernel'

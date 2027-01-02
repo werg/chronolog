@@ -6,7 +6,7 @@ import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { checkedRows } from './approval-shown.js'
 import { testApprovalWindow } from './approved-by.js'
-import { admitAs } from './datalog-authority.js'
+import { admitAs } from './authority-asked.js'
 import { give, handIn, said, sealed, written } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { asksRules, LogApplicationSession, type RuleAsksError } from './log-application.js'

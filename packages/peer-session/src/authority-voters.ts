@@ -9,7 +9,8 @@ import type { Said } from './authority-relations.js'
 import { actsFor, type AuthorityState } from './authority-rights.js'
 import { nameOf, pollOf, RegisterRows } from './authority-rows.js'
 import { deviceSubjectOf } from './authority-values.js'
-import { isJoined, type AuthorityRegisters } from './datalog-authority.js'
+import { isJoined } from './authority-asked.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 
 /** As whom a key acts here, or null: it was not let in, or is out, or its person is. A keyring acts as the person it is kept for. */
 export function bodyOf(regs: AuthorityRegisters, key: PrincipalId): string | null {

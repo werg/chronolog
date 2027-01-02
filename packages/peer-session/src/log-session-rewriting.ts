@@ -1,6 +1,7 @@
 import { perfCount } from '@chronolog/canonical'
 import { type DomainFoldEngine, draftOf, FoldInterruptedError, type LogEntry } from '@chronolog/kernel'
-import { isReadRefused, opensWrites } from './datalog-authority.js'
+import { isReadRefused } from './authority-fold.js'
+import { opensWrites } from './authority-asked.js'
 import { domainLabel } from './domain-records.js'
 import { keptEntry } from './entry-log.js'
 import { forkStateDigest } from './log-branch.js'

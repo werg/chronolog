@@ -1,7 +1,7 @@
 import { createInProcessSandbox, seedStandardModules, type ReducerSandbox } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { admitAs } from './datalog-authority.js'
+import { admitAs } from './authority-asked.js'
 import { createLogIdentity } from './log-session.js'
 import { rightsFold, type FoldingDevice } from './rights-fold.fixture.js'
 

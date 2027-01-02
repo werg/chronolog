@@ -1,5 +1,4 @@
-import { type PrincipalId, ROOT_TOPIC } from '@chronolog/canonical'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { type PrincipalId, ROOT_TOPIC, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { type FactDecision, staticSignerSegments } from './log-anchors.js'
 import type { SessionAuthority } from './log-session-authority-state.js'
 import type { SessionBases } from './log-session-bases.js'

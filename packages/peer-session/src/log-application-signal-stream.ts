@@ -1,4 +1,3 @@
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { DueWork } from './due-work.js'
 import type { LogBoot } from './log-application-boot.js'
 import type { LogChangeNotices } from './log-application-change-notices.js'
@@ -9,7 +8,7 @@ import type { LogSync } from './log-application-sync.js'
 import type { GivenEntry } from './log-session-types.js'
 import { ENTRY_OFFER_SIGNAL, LOG_CHANGED_SIGNAL, NOTICE_MAX_ENTRIES, type EntryOffer, type LogSession, type RelayedSignal } from './log-session.js'
 import { LOG_VOTES_TOPIC } from './log-signal-constants.js'
-import { throwHostFault } from '@chronolog/canonical'
+import { throwHostFault, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 
 /**
  * The signal stream is a session's only channel to the relay. When it drops, or will not open, the

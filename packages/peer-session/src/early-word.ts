@@ -2,11 +2,14 @@
  * What one key says of its log's authority before enough signers do (docs/SHOWN.md §1): a device that took somebody's right away, or one of the
  * owner's proofs. It is an ordinary vote on the authority. The logs that go by this one act on it at once. Loads with first use.
  */
-import { bytesToHex, hexToBytes, type PrincipalId, sameStep } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, type PrincipalId, sameStep, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { MAX_OUT, readVoteRoot, voteParts, type RootVote, type VoteOut } from '@chronolog/kernel'
 import { personOf } from './authority-members.js'
 import type { AuthorityRoots } from './authority-roots.js'
-import { ASKED_ANEW_MS, AUTHORITY_DOMAIN, type AuthorityAssertion, type AuthorityRegisters, type AuthoredEntry, deviceSubjectOf } from './datalog-authority.js'
+import { ASKED_ANEW_MS, type AuthorityRegisters } from './authority-registers.js'
+import type { AuthorityAssertion } from './authority-statements.js'
+import type { AuthoredEntry } from './authority-fold.js'
+import { deviceSubjectOf } from './authority-values.js'
 import { type EntryLogs, votesDomain } from './entry-log.js'
 import { keysChanged } from './layered-map.js'
 import type { Approver } from './log-approver.js'

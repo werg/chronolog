@@ -5,9 +5,9 @@
  */
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import {
-  AuthorityRegisters, applyAuthorityEntry, createAuthorityEntry, type AuthorityAssertion,
-} from '../packages/peer-session/src/datalog-authority.js'
+import { AuthorityRegisters } from '../packages/peer-session/src/authority-registers.js'
+import { applyAuthorityEntry, createAuthorityEntry } from '../packages/peer-session/src/authority-fold.js'
+import type { AuthorityAssertion } from '../packages/peer-session/src/authority-statements.js'
 import * as Decides from '../packages/peer-session/src/authority-decides.js'
 import { LogApplicationSession } from '../packages/peer-session/src/log-application.js'
 import { authorityGenesisOf } from '../packages/peer-session/src/log-session-genesis.js'

@@ -17,7 +17,7 @@ import { createWorkerReducerHost, type WorkerReducerHost } from '@chronolog/mate
 import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
-import type { BindRegister } from '../../peer-session/src/datalog-authority.js'
+import type { BindRegister } from '../../peer-session/src/authority-registers.js'
 import { bindingProgramHash } from '../../peer-session/src/named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { sharedPolicy } from '../../peer-session/src/log-anchors.js'

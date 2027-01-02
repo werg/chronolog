@@ -1,10 +1,9 @@
 /**
  * Reads of the past (`LogSession.snapshotAt`, `branchBaseAt`): a domain folded up to a moment, never running a guest step. Loaded with the first one.
  */
-import { perfCount } from '@chronolog/canonical'
+import { perfCount, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { type CommandOutcomeRecord, type DomainFoldEngine, type FoldedEntry, type FoldedFact, FoldInterruptedError, type LogEntry, partOutcome } from '@chronolog/kernel'
 import type { DerivationClaimIndex, SettledAnswer } from '@chronolog/materializer/derivation-table'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import type { StateRef } from './domain-tree.js'
 import type { EntryLogs } from './entry-log.js'

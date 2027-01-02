@@ -56,21 +56,67 @@ fn drawn_seats_find_every_lie() {
     let tried = every_lie(3, || drawn(&circuit, &seats, 1, &SMALL, &mut Made(21)), |s| open_drawn(&circuit, &group, &s).as_ref() == Some(&wanted));
     assert!(tried > 300, "{tried}");
 }
-/// Two of five, in everything that both send in one round.
+/// A lie about bits that leaves a bit. What is opened stands at the end of a message, one byte for each of the five coefficients of three bits, and a change of one share changes
+/// what is opened by that change times a weight. So one of the 31 ways to change one of the three bits in those bytes turns the opened bit into the other bit and nothing
+/// else. It is the middle one here: the circuit multiplies the lowest by a bit that is 0 for these inputs. Only the claim on what was opened sees this.
+#[test]
+fn drawn_seats_find_a_lie_that_leaves_a_bit() {
+    let circuit = small();
+    let (wanted, seats) = (circuit.eval(&SMALL).unwrap(), [4, 9, 30]);
+    let group = Group::drawn(&seats, 1).unwrap();
+    let make = || drawn(&circuit, &seats, 1, &SMALL, &mut Made(25));
+    let rounds = play(&mut make(), |_, _, _, _| {}).rounds;
+    let pairs = (0..3).flat_map(|liar| (0..3).filter(move |to| *to != liar).map(move |to| (liar, to)));
+    for ((liar, to), pattern) in pairs.flat_map(|pair| (1..32u8).map(move |pattern| (pair, pattern))) {
+        for round in 0..rounds {
+            let mut told = false;
+            let ended = play(&mut make(), |r, from, at, m| {
+                if r == round && from == liar && at == to && m.len() >= 5 {
+                    let first = m.len() - 5;
+                    m[first..].iter_mut().enumerate().for_each(|(i, byte)| *byte ^= ((pattern >> i) & 1) << 1);
+                    told = true;
+                }
+            });
+            if !told {
+                continue;
+            }
+            let caught = ended.ends.iter().enumerate().any(|(i, e)| i != liar && matches!(e, Some(Err(Stop::Check))));
+            assert!(caught || ended.outputs().and_then(|s| open_drawn(&circuit, &group, &s)).as_ref() == Some(&wanted), "seat {liar} to {to}, round {round}, pattern {pattern}");
+        }
+    }
+}
+/// Two of five, in everything that both send in one round. Either somebody honest stops, or the lies cancel and nothing is different: in an opening of single bits the same change
+/// by two seats can add to nothing.
 #[test]
 fn two_liars_together() {
     let (circuit, seats) = (small(), [1, 2, 3, 4, 5]);
     let make = || drawn(&circuit, &seats, 2, &SMALL, &mut Made(22));
-    for round in 0..play(&mut make(), |_, _, _, _| {}).rounds {
-        let mut told = false;
-        let ended = play(&mut make(), |r, from, _, m| {
-            if r == round && from < 2 && !m.is_empty() {
-                m[0] ^= 1;
-                told = true;
+    let group = Group::drawn(&seats, 2).unwrap();
+    let open = |ended: Ended<_>| ended.outputs().and_then(|s| open_drawn(&circuit, &group, &s));
+    let right = open(play(&mut make(), |_, _, _, _| {}));
+    assert!(right.is_some());
+    let (mut caught, mut tried) = (0, 0);
+    for lies in [[1u8, 2], [1, 1]] {
+        for round in 0..play(&mut make(), |_, _, _, _| {}).rounds {
+            let mut told = false;
+            let ended = play(&mut make(), |r, from, _, m| {
+                if r == round && from < 2 && !m.is_empty() {
+                    m[0] ^= lies[from];
+                    told = true;
+                }
+            });
+            if !told {
+                continue;
             }
-        });
-        assert!(!told || ended.ends[2..].iter().any(|e| matches!(e, Some(Err(Stop::Check)))), "round {round}");
+            tried += 1;
+            if ended.ends[2..].iter().any(|e| matches!(e, Some(Err(Stop::Check)))) {
+                caught += 1;
+            } else {
+                assert_eq!(open(ended), right, "round {round}, {lies:?}");
+            }
+        }
     }
+    assert!(caught * 10 > tried * 9, "{caught} of {tried}");
 }
 #[test]
 fn a_message_that_is_too_short_or_too_long() {

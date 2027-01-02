@@ -1,6 +1,7 @@
 import { askNow, handsOn, keysOf, letsIn, signerChange, type OwnerKeys, type SignerChange, type SignerList, type Signers, type SignersState } from '@chronolog/authority'
 import { NO_STEP, principalOf, type PrincipalId, type StepName } from '@chronolog/canonical'
-import type { AuthorityAssertion, AuthorityRegisters } from './datalog-authority.js'
+import type { AuthorityAssertion } from './authority-statements.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 import type { AuthorityFactResult } from './log-session-types.js'
 import type { Approver } from './log-approver.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'

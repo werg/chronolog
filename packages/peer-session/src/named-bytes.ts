@@ -1,7 +1,7 @@
 /** The bytes behind three hashes that statements name: what a binding runs, what a branch has released, and what somebody proposed. Whoever checks a statement by itself reads them again. */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
-import type { BindRegister, ReleaseRegister } from './datalog-authority.js'
+import type { BindRegister, ReleaseRegister } from './authority-registers.js'
 
 export type BoundProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef'>
 export type ReleasedFiles = Pick<ReleaseRegister, 'treeRoot' | 'entry' | 'files'>

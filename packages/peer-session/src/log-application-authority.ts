@@ -1,4 +1,4 @@
-import type { AuthorityAssertion } from './datalog-authority.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { topicSettingsOf } from './domain-records.js'
 import type { LogPeers } from './log-application-peers.js'
 import type { LogStatusFeed } from './log-application-status.js'

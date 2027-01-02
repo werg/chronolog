@@ -1,7 +1,8 @@
 /** Changing where a log is kept (`hosts`): what a page loads when somebody does it. */
-import { principalOf } from '@chronolog/canonical'
+import { principalOf, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { NOTHING_HELD } from '@chronolog/kernel/negentropy'
-import { AUTHORITY_DOMAIN, signHostRequest, type AuthorityAssertion } from './datalog-authority.js'
+import { signHostRequest } from './authority-fold.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { votesDomain } from './entry-log.js'
 import { isHostAddress, type LogHost } from './log-hosts.js'
 import { LogKeys } from './log-keys.js'

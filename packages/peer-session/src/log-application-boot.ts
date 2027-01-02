@@ -1,4 +1,4 @@
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DueWork } from './due-work.js'
 import type { LogCheckpointStarts } from './log-application-checkpoint-starts.js'
 import type { OpenLogApplicationOptions } from './log-application-options.js'

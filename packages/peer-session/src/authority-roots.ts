@@ -5,7 +5,7 @@
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { Tree } from '@chronolog/state-tree'
 import { AuthorityTree } from './authority-tree.js'
-import type { AuthorityRegisters, BindRegister } from './datalog-authority.js'
+import type { AuthorityRegisters, BindRegister } from './authority-registers.js'
 
 /**
  * The roots of one log's authority. It keeps the tree of the state it was asked for last, and makes that of
