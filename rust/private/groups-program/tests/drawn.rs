@@ -3,6 +3,7 @@
 mod common;
 use chronolog_groups_program::cbor::{map, Val};
 use chronolog_groups_program::drawn::{pool_of, seats, Group, Phase, Seat};
+use chronolog_groups_program::fold::Ctx;
 use chronolog_groups_program::stand::before;
 use chronolog_shares::dealing::{deal, dealing_rows, Opener, Renewal};
 use chronolog_shares::ring::{embed, same, Elem};
@@ -282,6 +283,40 @@ fn an_hour_that_gives_no_group_is_passed_over() {
     assert_eq!(many.says(&BOB, open(FIRST), one("draw", &id)), "accepted");
     // Three of 50 lie, and all three have a seat in 56 of 19,600 cases
     assert_eq!((many.group(&id).phase, many.group(&id).hour), (Phase::Waiting, FIRST));
+}
+
+#[test]
+fn where_tolerances_are_offered_nobody_shows_another() {
+    let mut w = standing(14, "short");
+    let of = |mark: char, redos: u32| request(mark, &drawn_runs("next", "short", &[ANN], "\"reply\"", redos));
+    w.minimum = (2, false, 8);
+    // Of the same shape with other tries, and the other way round
+    w.offers = vec![[2, 3, 1], [3, 1, 2]];
+    assert_eq!([w.says(&ANN, call(FIRST), ask(&of('A', 2))), w.says(&ANN, call(FIRST), ask(&of('A', 0))), w.says(&ANN, call(FIRST), ask(&of('A', 1)))], ["offer", "offer", "accepted"]);
+    w.offers = vec![[3, 1, 2]];
+    assert_eq!(w.says(&ANN, call(FIRST), ask(&of('E', 2))), "offer");
+    // None of them: as the asker likes
+    w.offers = Vec::new();
+    assert_eq!(w.says(&ANN, call(FIRST), ask(&of('E', 2))), "accepted");
+}
+
+#[test]
+fn a_domain_offers_only_what_can_be_asked_for() {
+    let takes = |minimum: (u64, bool, u64), offers: &[[u64; 3]]| {
+        let w = World { minimum, offers: offers.to_vec(), ..World::new() };
+        Ctx::new(&w.config(), LOG, DOMAIN.into()).is_some()
+    };
+    assert!(takes((2, false, 6), &[[13, 4, 2]]) && takes((2, false, 0), &[[2, 0, 0], [5, 2, 1], [10, 0, 7], [15, 0, 0]]));
+    // Five of them; seats that are named beside one; one that nobody is withstood by, that has more seats than there can be, or more tries; below what the domain asks
+    /// A wish, and the offers it is asked to fit into.
+    type Bad<'a> = ((u64, bool, u64), &'a [[u64; 3]]);
+    let bad: [Bad; 9] = [
+        ((2, false, 0), &[[2, 0, 0]; 5]), ((1, true, 0), &[[13, 4, 2]]), ((1, false, 0), &[[1, 0, 0]]), ((2, false, 0), &[[0, 3, 0]]), ((2, false, 0), &[[13, 5, 0]]), ((2, false, 0), &[[1 << 32, 0, 0]]), ((2, false, 0), &[[13, 4, 8]]),
+        ((6, false, 0), &[[13, 4, 2], [5, 2, 1]]), ((2, false, 7), &[[13, 4, 2]]),
+    ];
+    for (minimum, offers) in bad {
+        assert!(!takes(minimum, offers), "{minimum:?} {offers:?}");
+    }
 }
 
 #[test]

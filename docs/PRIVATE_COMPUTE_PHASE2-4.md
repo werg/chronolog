@@ -385,7 +385,7 @@ root   = the state tree's digest of the list of all leaves
 | `there`, each hour | which person | in which hours this name was there, for as long as it stands | **hours that fit somebody's day, journeys or failures.** That adds up over months, over a change of name too, since the mark stays. An entry of one's own number alone shows its moment as well |
 | `prove` | which person | that the person of this name is still in the log | who is put out of the log in a season, and whose name ends with it |
 | `seed` | nothing | who posted it, by key | a name that posts seeds shows more hours of its own |
-| `ask` | which person, and which other asks are theirs | a key for one use; program and circuit by hash; owners by key; sizes; shape and **tolerance**; `reply` key; the time | **a program that few use**; a size that is rare; the same owner's key twice; the time; the address |
+| `ask` | which person, and which other asks are theirs | a key for one use; program and circuit by hash; owners by key; sizes; shape and tolerance; `reply` key; the time | a **tolerance** of one's own, where the domain offers none for all ([PC §12.8](PRIVATE_COMPUTE.md)); **a program that few use**; a size that is rare; the same owner's key twice; the time; the address |
 | `draw` | whose names were drawn | **which names were drawn**, their providers, who comes next, `n`, `c`, `d` | names that are linked by their mark are linked in all groups. The group is known while it computes, so it can be attacked and its members can find each other |
 | `share` | the data | which owner's key, when, how large | the size |
 | `halt`, `tell`, `word` | the data and the outputs; who the seats are | when each name answered, which one failed or was named, hashes of sealed outputs | times of answers show the speed of a device and its line |
@@ -557,7 +557,7 @@ A batch program in Rust (`rust/private/groups-program`), in a domain of its own.
 |---|---|---|
 | `["serve", key, provider]` | anybody | offers to be a seat: the ML-KEM-768 key to which owners seal, and a hash naming whose machines it runs on, or null. Nobody checks that |
 | `["leave"]` | a seat | isn't asked any more. What was asked of it before goes on, with the key that it had then |
-| `["ask", request]` | the asker | the request's canonical JSON; declares work and circuit. Refused: form; not one who may ask; a sole owner who isn't the asker; of named seats an output to others than `reply` (`opens`); a draft asked before; a seat that doesn't serve; below the minimum; more than 64 of one asker or 1,024 in all |
+| `["ask", request]` | the asker | the request's canonical JSON; declares work and circuit. Refused: form; not one who may ask; a sole owner who isn't the asker; of named seats an output to others than `reply` (`opens`); a draft asked before; a seat that doesn't serve; below the minimum; a tolerance that the domain doesn't offer (`offer`); more than 64 of one asker or 1,024 in all |
 | `["deal", request, try, [name, name, name], file]` | each owner | declares the dealing, also ahead for later tries. Refused: not an owner; late; dealt already; a name this owner used for this request |
 | `["done", request, try, [hash, hash, hash]]` | a seat | §5.5. Refused before all owners dealt, and after `runMs` |
 | `["fail", request, try, why]` | a seat | after it computed `check`, `message` (what another sent is no message), `told` (another said that it stopped) or `broken` (its own engine); before it `unreadable`, `other_circuit`, `incomplete`, `too_much`, `terms` or `busy`. They are `SPLIT_REASONS` of the sessions |
@@ -613,7 +613,9 @@ What a seat says with `word`:
 
 **What it doesn't do yet.** No session keeps a group: `renew`, `took` and `keep` are entries that none writes, and the renewal of `engine-life` is run by its tests alone. So epochs after the first have been run with the real draw, the real seeds and the real resharing, and not with an engine.
 
-**A domain's minimums** stand in the program's config, `[dealMs, runMs, askers, [c, named, providers, risk5], marginMs, hidden]`: how many have to be withstood, whether seats may be named, at how many declared providers they are, and the greatest risk of a drawn group (16 bytes, parts of 2^95). The program refuses an ask below them, by `meets` of the crate `runs`. `hidden` is §5.7.
+**A domain's minimums** stand in the program's config, `[dealMs, runMs, askers, [c, named, providers, risk5], marginMs, hidden, offers]`: how many have to be withstood, whether seats may be named, at how many declared providers they are, and the greatest risk of a drawn group (16 bytes, parts of 2^95). The program refuses an ask below them, by `meets` of the crate `runs`. `hidden` is §5.7.
+
+**What a domain offers** is `offers`: up to four `[c, d, redos]`, or none. With some, an ask for a drawn group has to be just one of them (`on_offer` of the crate `runs`), and `named` has to be false. A config with an offer that nobody could ask for is none. Somebody's device takes the first that is enough for them (`askingFor` of the sessions), before anything is written. So a request says which offer it took and not what somebody wanted. Who learns the tolerance itself, and why it isn't hidden from them: [PC §12.8](PRIVATE_COMPUTE.md).
 
 **A kept group** holds a standing task's hidden state between slots:
 

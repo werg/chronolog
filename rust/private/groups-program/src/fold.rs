@@ -5,7 +5,9 @@ use crate::shown::{authority, Shown};
 use crate::state::{at, sayings_from_val, within, Draft, Run, Sayings, State, Writes};
 pub use crate::rules::DAY;
 use crate::{Id, No, AUTHOR, MALFORMED, UNKNOWN};
-use runs::readers::Minimum;
+use runs::readers::{meets, Minimum, Seen};
+use runs::shape::{self, Offer, Withstand, MOST_OFFERS};
+use runs::{Class, Runs, When};
 use sha2::{Digest, Sha256};
 
 /// Requests of one asker, and of all.
@@ -31,13 +33,15 @@ pub struct Ctx {
     pub(crate) margin: u64,
     /// People stand and ask without saying who they are (names.rs).
     pub(crate) hidden: bool,
+    /// The tolerances that may be asked for, the first that is enough for somebody being theirs. None: whatever isn't below the minimum, and then each request shows what its asker wanted.
+    pub(crate) offers: Vec<Offer>,
     pub(crate) log: Id,
     pub(crate) domain: String,
 }
 impl Ctx {
     /// None: that is no config. `log` and `domain`: where the program runs.
     pub fn new(config: &[u8], log: Id, domain: String) -> Option<Self> {
-        let [deal, run, askers, minimum, margin, hidden] = decode(config)?.of()?;
+        let [deal, run, askers, minimum, margin, hidden, offers] = decode(config)?.of()?;
         let Val::Bool(hidden) = hidden else { return None };
         let (deal, run, margin) = (deal.uint()?, run.uint()?, margin.uint()?);
         let fits = |ms: &u64| (60_000..=30 * 86_400_000).contains(ms);
@@ -45,7 +49,21 @@ impl Ctx {
         let Val::Bool(named) = named else { return None };
         // Only split requests come here
         let minimum = Minimum { trusted: false, split: true, keyed: false, strict: false, c: c.uint()?.try_into().ok()?, risk5: u128::from_be_bytes(risk5.bytes()?.try_into().ok()?), named, providers: providers.uint()?.try_into().ok()? };
-        (fits(&deal) && fits(&run) && margin <= DAY).then_some(Ctx { deal, run, askers: askers.array()?.into_iter().map(Val::id).collect::<Option<_>>()?, minimum, margin, hidden, log, domain })
+        let small = |n: Val| u32::try_from(n.uint()?).ok();
+        let offer = |one: Val| {
+            let [colluders, dropouts, redos] = one.of()?;
+            Some(Offer { colluders: small(colluders)?, dropouts: small(dropouts)?, redos: small(redos)? })
+        };
+        let offers = offers.array()?.into_iter().map(offer).collect::<Option<Vec<_>>>()?;
+        // Each has to be one that can be asked for. And whoever names three seats shows that one liar is enough for them, so no offer stands beside that
+        let can_be = |o: &Offer| {
+            let s = shape::shape(Withstand { colluders: o.colluders, dropouts: o.dropouts })?;
+            Some(meets(&minimum, &Runs::Drawn { shape: s, class: Class::Short, when: When::Now, redos: o.redos }, &Seen { risk5: 0, providers: shape::providers(s)? }))
+        };
+        if offers.len() > MOST_OFFERS || named && !offers.is_empty() || !offers.iter().all(|o| can_be(o) == Some(true)) {
+            return None;
+        }
+        (fits(&deal) && fits(&run) && margin <= DAY).then_some(Ctx { deal, run, askers: askers.array()?.into_iter().map(Val::id).collect::<Option<_>>()?, minimum, margin, hidden, offers, log, domain })
     }
 }
 pub struct Fact<'a> {

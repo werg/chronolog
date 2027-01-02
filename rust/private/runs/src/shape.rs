@@ -31,3 +31,39 @@ pub fn providers(s: Shape) -> Option<u32> {
     let whole = s.n / cap;
     if s.n % cap == 0 { Some(whole) } else { whole.checked_add(1) }
 }
+
+/// Most tolerances that one domain offers.
+pub const MOST_OFFERS: usize = 4;
+/// What a domain offers to drawn groups: so many are withstood, and so often another try begins. Everybody sees a request's shape and how many tries it has. So where people may only take what is offered, a request shows which
+/// offer it is, and not what somebody would have been content with (docs/PRIVATE_COMPUTE.md §12.8).
+#[derive(Clone, Copy)]
+pub struct Offer { pub colluders: u32, pub dropouts: u32, pub redos: u32 }
+
+/// It withstands at least that.
+fn covers(offer: &Offer, wanted: &Withstand) -> bool {
+    if offer.colluders < wanted.colluders { return false }
+    wanted.dropouts <= offer.dropouts
+}
+/// Which one somebody takes: the first that withstands what they want. None: no offer does, and then they don't ask, since a request that is refused stands in the log too.
+pub fn offered(offers: &[Offer], wanted: &Withstand) -> Option<usize> {
+    let mut i = 0;
+    while i < offers.len() {
+        if covers(&offers[i], wanted) { return Some(i) }
+        i += 1;
+    }
+    None
+}
+fn is_that(offer: &Offer, s: &Shape, redos: u32) -> bool {
+    if offer.colluders != s.c { return false }
+    if offer.dropouts != s.d { return false }
+    offer.redos == redos
+}
+/// Whether a request has just the shape and the tries of one of them.
+pub fn on_offer(offers: &[Offer], s: &Shape, redos: u32) -> bool {
+    let mut i = 0;
+    while i < offers.len() {
+        if is_that(&offers[i], s, redos) { return true }
+        i += 1;
+    }
+    false
+}

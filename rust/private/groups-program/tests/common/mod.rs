@@ -80,10 +80,12 @@ pub struct World {
     pub risk5: u128,
     /// People don't say who they are.
     pub hidden: bool,
+    /// Colluders, dropouts and redos of each.
+    pub offers: Vec<[u64; 3]>,
 }
 impl World {
     pub fn new() -> Self {
-        World { mem: Mem::default(), askers: Vec::new(), minimum: (1, true, 0), risk5: u128::MAX, hidden: false }
+        World { mem: Mem::default(), askers: Vec::new(), minimum: (1, true, 0), risk5: u128::MAX, hidden: false, offers: Vec::new() }
     }
     /// One in which the three seats serve, the first two at the same provider.
     pub fn serving() -> Self {
@@ -93,9 +95,13 @@ impl World {
         }
         w
     }
-    fn message(&mut self, kind: &str, more: Vec<(&str, Val)>) -> Val {
+    /// As the domain was bound with it.
+    pub fn config(&self) -> Vec<u8> {
         let (c, named, providers) = self.minimum;
-        let config = encode(&Val::Array(vec![DEAL.into(), RUN.into(), Val::Array(self.askers.iter().map(Val::from).collect()), Val::Array(vec![c.into(), Val::Bool(named), providers.into(), (&self.risk5.to_be_bytes()[..]).into()]), MARGIN.into(), Val::Bool(self.hidden)]));
+        encode(&Val::Array(vec![DEAL.into(), RUN.into(), Val::Array(self.askers.iter().map(Val::from).collect()), Val::Array(vec![c.into(), Val::Bool(named), providers.into(), (&self.risk5.to_be_bytes()[..]).into()]), MARGIN.into(), Val::Bool(self.hidden), Val::Array(self.offers.iter().map(|o| Val::Array(o.iter().map(|n| (*n).into()).collect())).collect())]))
+    }
+    fn message(&mut self, kind: &str, more: Vec<(&str, Val)>) -> Val {
+        let config = self.config();
         let place = map(vec![("log", (&LOG).into()), ("domain", DOMAIN.into()), ("creator", (&ANN).into()), ("module", (&[8; 32]).into())]);
         let mut fields = vec![("kind", kind.into()), ("config", Val::Bytes(config)), ("place", place)];
         fields.extend(more);

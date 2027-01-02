@@ -54,7 +54,7 @@ function drawnUntil(logId: string, last: number): ReadonlyMap<number, Validators
 }
 
 /** Ann made the log. `seats` have a session in it, and `members` are in it beside her: with `hidden` they are people who wrote nothing but their secrets, two weeks before. */
-export async function openDrawnLog<Who extends string, Member extends string = Who>(seats: readonly Who[], sandbox: ReturnType<typeof createInProcessSandbox>, { hidden }: { readonly hidden?: { readonly members: readonly Member[] } } = {}) {
+export async function openDrawnLog<Who extends string, Member extends string = Who>(seats: readonly Who[], sandbox: ReturnType<typeof createInProcessSandbox>, { hidden, offers = [] }: { readonly hidden?: { readonly members: readonly Member[] }; readonly offers?: readonly (readonly [colluders: number, dropouts: number, redos: number])[] } = {}) {
   type Anybody = Who | 'ann'
   const PEOPLE: readonly Anybody[] = ['ann', ...seats]
   await preloadStateTree()
@@ -82,7 +82,7 @@ export async function openDrawnLog<Who extends string, Member extends string = W
   }
   if (hidden !== undefined) for (const [who, key] of members) await keepsSecrets(who, key)
   t = Math.max(t, START) + 1
-  const config = batchConfig(encode([big(HOUR), big(HOUR), [], [2n, false, 5n, new Uint8Array(16).fill(0xff)], big(MARGIN), hidden !== undefined]))
+  const config = batchConfig(encode([big(HOUR), big(HOUR), [], [2n, false, 5n, new Uint8Array(16).fill(0xff)], big(MARGIN), hidden !== undefined, offers.map(offer => offer.map(big))]))
   expect(await ann.bindTopic({ topic: 'groups', module: `cas:sha256-${await store.put(PROGRAM, [], 'public')}`, interpreter: 'batch', config, initialState: await putGenesis(store, encode(new Map())) })).toMatchObject({ ok: true })
   for (const s of others) await reconcilePeerSessions(ann, s)
   const drawn = drawnUntil(genesis.logId, FIRST)
@@ -152,6 +152,8 @@ export async function openDrawnLog<Who extends string, Member extends string = W
       if (hidden === undefined || who === 'ann' || came[0] === 'accepted') expect(came).toHaveLength(sessions.size)
       return came[0]!
     },
+    /** As a device reads it. */
+    config: (who: Anybody): Promise<Uint8Array> => sessions.get(who)!.query('groups', { name: 'groups/config/1', ask: encode(null) }) as Promise<Uint8Array>,
     async read(who: Anybody, table: string, ...keys: readonly Uint8Array[]): Promise<CborValue> {
       const bytes = await sessions.get(who)!.query('groups', { name: 'groups/read/1', ask: encode([table, ...keys]) }) as Uint8Array
       return bytes.length === 0 ? null : decode(bytes)

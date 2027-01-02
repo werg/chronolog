@@ -212,6 +212,127 @@ theorem two_providers {k r : U32} (h : runs.shape.provider_cap k = ok r) (pos : 
   have := told h (cap_says k)
   omega
 
+/-! ## What a domain offers -/
+
+/-- The offer withstands at least that. -/
+def Covers (w : runs.shape.Withstand) (o : runs.shape.Offer) : Prop := w.colluders.val ≤ o.colluders.val ∧ w.dropouts.val ≤ o.dropouts.val
+theorem covers_says (o : runs.shape.Offer) (w : runs.shape.Withstand) : runs.shape.covers o w ⦃ r => r = true ↔ Covers w o ⦄ := by
+  unfold runs.shape.covers
+  split
+  · rename_i h
+    have h : o.colluders.val < w.colluders.val := by scalar_tac
+    exact ok_ (no (fun c => by have := c.1; omega))
+  · rename_i h
+    have h : w.colluders.val ≤ o.colluders.val := by scalar_tac
+    have e : w.dropouts ≤ o.dropouts ↔ Covers w o := by
+      constructor
+      · intro t; exact ⟨h, by scalar_tac⟩
+      · intro t; have := t.2; scalar_tac
+    first | exact ok_ (decide_eq_true_iff.trans e) | exact decide_eq_true_iff.trans e | simpa using e
+
+/-- What comes of looking for the first one. -/
+def First (all : List runs.shape.Offer) (w : runs.shape.Withstand) : Option Usize → Prop
+  | some i => (∃ o, all[i.val]? = some o ∧ Covers w o) ∧ ∀ (n : Nat) (o : runs.shape.Offer), n < i.val → all[n]? = some o → ¬ Covers w o
+  | none => ∀ (n : Nat) (o : runs.shape.Offer), all[n]? = some o → ¬ Covers w o
+theorem offered_says (all : Slice runs.shape.Offer) (w : runs.shape.Withstand) : runs.shape.offered all w ⦃ r => First all.val w r ⦄ := by
+  unfold runs.shape.offered runs.shape.offered_loop
+  apply loop.spec_decr_nat (measure := fun (i : Usize) => all.val.length - i.val)
+    (inv := fun (i : Usize) => ∀ (n : Nat) (o : runs.shape.Offer), n < i.val → all.val[n]? = some o → ¬ Covers w o)
+  · intro i inv
+    have inv : ∀ (n : Nat) (o : runs.shape.Offer), n < i.val → all.val[n]? = some o → ¬ Covers w o := inv
+    simp only [runs.shape.offered_loop.body]
+    split
+    · rename_i h
+      have h : i.val < all.val.length := by scalar_tac
+      step as ⟨x, hx⟩
+      have ex : all.val[i.val]? = some x := by rw [List.getElem?_eq_getElem h, hx]
+      step with covers_says as ⟨b, hb⟩
+      split
+      · rename_i t
+        have found : First all.val w (some i) := ⟨⟨x, ex, hb.1 t⟩, inv⟩
+        by_it found
+      · rename_i t
+        step as ⟨j, hj⟩
+        have go : (∀ (n : Nat) (o : runs.shape.Offer), n < j.val → all.val[n]? = some o → ¬ Covers w o) ∧ all.val.length - j.val < all.val.length - i.val := by
+          refine ⟨fun n o hn eo c => ?_, by omega⟩
+          rcases Nat.lt_or_ge n i.val with l | l
+          · exact inv n o l eo c
+          · have en : n = i.val := by omega
+            rw [en, ex] at eo
+            exact t (hb.2 (by rw [Option.some.inj eo]; exact c))
+        by_it go
+    · rename_i h
+      have h : ¬ i.val < all.val.length := by scalar_tac
+      have nobody : First all.val w none := fun n o eo => inv n o (by have := (List.getElem?_eq_some_iff.1 eo).1; omega) eo
+      by_it nobody
+  · intro n o hn
+    exact absurd hn (by simp)
+
+/-- **Whoever takes an offer gets at least what they wanted.** -/
+theorem offer_is_enough {all : Slice runs.shape.Offer} {w : runs.shape.Withstand} {i : Usize} (h : runs.shape.offered all w = ok (some i)) :
+    ∃ o, all.val[i.val]? = some o ∧ Covers w o :=
+  (told (p := First all.val w) h (offered_says all w)).1
+/-- **Two whose wishes no offer tells apart take the same one.** So with one offer a request says nothing of the wish but that it was no greater. -/
+theorem wish_hidden {all : Slice runs.shape.Offer} {v w : runs.shape.Withstand} (alike : ∀ o ∈ all.val, (Covers v o ↔ Covers w o)) :
+    runs.shape.offered all v = runs.shape.offered all w := by
+  obtain ⟨a, ea, ha⟩ := ends (offered_says all v)
+  obtain ⟨b, eb, hb⟩ := ends (offered_says all w)
+  have same : ∀ {n : Nat} {o : runs.shape.Offer}, all.val[n]? = some o → (Covers v o ↔ Covers w o) := fun e => alike _ (List.mem_of_getElem? e)
+  rw [ea, eb]
+  cases a with
+  | none =>
+    have ha : ∀ (n : Nat) (o : runs.shape.Offer), all.val[n]? = some o → ¬ Covers v o := ha
+    cases b with
+    | none => rfl
+    | some j =>
+      obtain ⟨⟨o, eo, c⟩, _⟩ : (∃ o, all.val[j.val]? = some o ∧ Covers w o) ∧ ∀ (n : Nat) (o : runs.shape.Offer), n < j.val → all.val[n]? = some o → ¬ Covers w o := hb
+      exact absurd ((same eo).2 c) (ha _ _ eo)
+  | some i =>
+    obtain ⟨⟨o, eo, c⟩, before⟩ : (∃ o, all.val[i.val]? = some o ∧ Covers v o) ∧ ∀ (n : Nat) (o : runs.shape.Offer), n < i.val → all.val[n]? = some o → ¬ Covers v o := ha
+    cases b with
+    | none =>
+      have hb : ∀ (n : Nat) (o : runs.shape.Offer), all.val[n]? = some o → ¬ Covers w o := hb
+      exact absurd ((same eo).1 c) (hb _ _ eo)
+    | some j =>
+      obtain ⟨⟨p, ep, d⟩, sooner⟩ : (∃ o, all.val[j.val]? = some o ∧ Covers w o) ∧ ∀ (n : Nat) (o : runs.shape.Offer), n < j.val → all.val[n]? = some o → ¬ Covers w o := hb
+      have e : i.val = j.val := by
+        rcases Nat.lt_trichotomy i.val j.val with l | l | l
+        · exact absurd ((same eo).1 c) (sooner _ _ l eo)
+        · exact l
+        · exact absurd ((same ep).2 d) (before _ _ l ep)
+      rw [UScalar.eq_of_val_eq e]
+
+theorem is_that_says (o : runs.shape.Offer) (s : runs.shape.Shape) (redos : U32) :
+    runs.shape.is_that o s redos ⦃ r => r = true → o.colluders = s.c ∧ o.dropouts = s.d ∧ o.redos = redos ⦄ := by
+  unfold runs.shape.is_that
+  by_cases a : o.colluders = s.c
+  · by_cases b : o.dropouts = s.d
+    · simp [a, b]
+    · simp [a, b]
+  · simp [a]
+theorem on_offer_says (all : Slice runs.shape.Offer) (s : runs.shape.Shape) (redos : U32) :
+    runs.shape.on_offer all s redos ⦃ r => r = true → ∃ o ∈ all.val, o.colluders = s.c ∧ o.dropouts = s.d ∧ o.redos = redos ⦄ := by
+  unfold runs.shape.on_offer runs.shape.on_offer_loop
+  apply loop.spec_decr_nat (measure := fun (i : Usize) => all.val.length - i.val) (inv := fun (_ : Usize) => True)
+  · intro i _
+    simp only [runs.shape.on_offer_loop.body]
+    split
+    · rename_i h
+      have h : i.val < all.val.length := by scalar_tac
+      step as ⟨x, hx⟩
+      have m : x ∈ all.val := by rw [hx]; exact List.getElem_mem _
+      step with is_that_says as ⟨b, hb⟩
+      split
+      · rename_i t
+        by_it (fun _ => ⟨x, m, hb t⟩)
+      · step as ⟨j, hj⟩
+        first | omega | exact ⟨trivial, by omega⟩
+    · by_it (fun (t : false = true) => Bool.noConfusion t)
+  · trivial
+/-- **A domain with offers takes nothing else,** so no request there shows more than which one it is. -/
+theorem nothing_else {all : Slice runs.shape.Offer} {s : runs.shape.Shape} {redos : U32} (h : runs.shape.on_offer all s redos = ok true) :
+    ∃ o ∈ all.val, o.colluders = s.c ∧ o.dropouts = s.d ∧ o.redos = redos := told h (on_offer_says all s redos) rfl
+
 /-! ## Who can read -/
 open scoped Classical
 
@@ -694,6 +815,9 @@ theorem counts_says (r : runs.Runs) (m : runs.Mode) : runs.counts r m = ok true 
 #print axioms shape_says
 #print axioms enough_to_read
 #print axioms two_providers
+#print axioms offer_is_enough
+#print axioms wish_hidden
+#print axioms nothing_else
 #print axioms no_weaker_means
 #print axioms no_weaker_refl
 #print axioms no_weaker_trans

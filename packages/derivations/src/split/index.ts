@@ -6,6 +6,7 @@
  * Who was asked, what was dealt and that an attempt is done stands in a log, in the program `groups` (§6.6), and nothing goes to the asker before it does.
  *
  *   request.ts    what is asked, and the ids that follow from it
+ *   offers.ts     what to ask a drawn group to withstand, so that it says nothing of who asks
  *   dealing.ts    an owner's inputs for the three seats
  *   drawn.ts      an asker's inputs for a drawn group, and its outputs
  *   naming.ts     what the seats of a drawn group say after a run that failed, so that the next try goes on without who lied or went away
@@ -20,6 +21,7 @@ export { SplitFormatError, type Id, type SplitFormatCode } from './form.js'
 export { circuitShape, type CircuitOutput, type CircuitShape } from './circuit.js'
 export { computing, parseSplitRequest, readSplitRequest, splitContext, splitDoneLeaf, splitDraftId, splitRequest, splitRequestId, splitRequestText, type DrawnSeats, type SplitDraft, type SplitRequest, type SplitRun } from './request.js'
 export { dealingNames, openDealing, sealDealing, type DealingFor, type HeldParts, type SplitPart } from './dealing.js'
+export { type Asking, askingFor, type Wanted } from './offers.js'
 export { openGroupOutput, sealGroupDealing } from './drawn.js'
 export { linkWay, SeatWays, streamWay, type SeatWay, type SplitCarrier } from './carrier.js'
 export { splitEngine, workerEngine, type EngineDeal, type EngineGroup, type EngineSaid, type EngineStart, type EngineTold, type EngineTrial, type EngineVerdict, type EngineWorker, type SplitCost, type SplitEngine } from './engine.js'

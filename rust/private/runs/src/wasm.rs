@@ -14,10 +14,11 @@
 //! | 7 `shape` | `{"colluders":…,"dropouts":…}` | `{"c":…,"cap":…,"d":…,"k":…,"n":…,"providers":… or null}`, or `null` |
 //! | 8 `meets` | `{"min":{"c":…,"keyed":…,"named":…,"providers":…,"risk5":"…","split":…,"strict":…,"trusted":…},"runs":RUNS,"seen":{"providers":…,"risk5":"…"}}` | `true` or `false` |
 //! | 9 `counts` | `{"mode":"trusted", "split", "keyed" or "strict","runs":RUNS}` | `true` or `false` |
+//! | 10 `offered` | `{"offers":[[colluders,dropouts,redos], …at most 4],"wanted":{"colluders":…,"dropouts":…}}` | the place of the one to take, from 0, or `null` |
 
 use crate::form::{read, Cursor, Place};
 use crate::readers::{may_follow, meets, readers, seal_for, under, Minimum, Readers, Seen, Source};
-use crate::shape::{provider_cap, providers, shape, Withstand};
+use crate::shape::{offered, provider_cap, providers, shape, Offer, Withstand, MOST_OFFERS};
 use crate::{counts, Id, Mode, Runs};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -80,6 +81,24 @@ impl Cursor<'_> {
         self.word("}")?;
         Some(Seen { risk5, providers })
     }
+    fn withstand(&mut self) -> Option<Withstand> {
+        self.word("{\"colluders\":")?;
+        let colluders = self.small(u32::MAX)?;
+        self.word(",\"dropouts\":")?;
+        let dropouts = self.small(u32::MAX)?;
+        self.word("}")?;
+        Some(Withstand { colluders, dropouts })
+    }
+    fn offer(&mut self) -> Option<Offer> {
+        self.word("[")?;
+        let colluders = self.small(u32::MAX)?;
+        self.word(",")?;
+        let dropouts = self.small(u32::MAX)?;
+        self.word(",")?;
+        let redos = self.small(u32::MAX)?;
+        self.word("]")?;
+        Some(Offer { colluders, dropouts, redos })
+    }
     fn mode(&mut self) -> Option<Mode> {
         if self.takes("\"trusted\"") { return Some(Mode::Trusted) }
         if self.takes("\"split\"") { return Some(Mode::Split) }
@@ -133,12 +152,8 @@ pub fn call(op: u32, text: &[u8]) -> Option<String> {
             seal_for(&floor, &asked, draft).map_or("null".to_string(), |s| hex(&s.request()))
         }
         7 => {
-            at.word("{\"colluders\":")?;
-            let colluders = at.small(u32::MAX)?;
-            at.word(",\"dropouts\":")?;
-            let dropouts = at.small(u32::MAX)?;
-            at.word("}")?;
-            match shape(Withstand { colluders, dropouts }) {
+            let wanted = at.withstand()?;
+            match shape(wanted) {
                 None => "null".to_string(),
                 Some(s) => {
                     let least = providers(s).map_or("null".to_string(), |p| p.to_string());
@@ -163,6 +178,14 @@ pub fn call(op: u32, text: &[u8]) -> Option<String> {
             let runs = at.any()?;
             at.word("}")?;
             counts(&runs, mode).to_string()
+        }
+        10 => {
+            at.word("{\"offers\":")?;
+            let offers = at.list(MOST_OFFERS, Cursor::offer)?;
+            at.word(",\"wanted\":")?;
+            let wanted = at.withstand()?;
+            at.word("}")?;
+            offered(&offers, &wanted).map_or("null".to_string(), |i| i.to_string())
         }
         _ => return None,
     };

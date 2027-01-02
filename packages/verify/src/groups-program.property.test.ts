@@ -20,7 +20,7 @@ const LIMITS = { maxBytes: 1 << 20, maxDepth: 16, maxArrayItems: 10_000, maxMapI
 const encode = encodeCanonicalCbor, decode = (bytes: Uint8Array) => decodeCanonicalCbor(bytes, LIMITS)
 const fields = (all: Readonly<Record<string, CborValue>>): CborValue => new Map(Object.entries(all))
 const big = (n: number) => BigInt(n), fill = (n: number) => new Uint8Array(32).fill(n)
-const configOf = (askers: readonly Uint8Array[]) => encode([big(DEAL), big(RUN), [...askers], [1n, true, 0n, new Uint8Array(16)], 0n, false])
+const configOf = (askers: readonly Uint8Array[]) => encode([big(DEAL), big(RUN), [...askers], [1n, true, 0n, new Uint8Array(16)], 0n, false, []])
 
 // ---- What everybody writes ----
 
@@ -265,11 +265,13 @@ function same(topic: Topic, second: Second, request: number): void {
 }
 
 describe('the program and a second writing of it', () => {
-  it('take the same entries and keep the same', () => {
+  it('take the same entries and keep the same', async () => {
     const counted = new Map<string, number>()
     const begins: readonly Step[] = [...SEATS.map(who => ({ kind: 'serve' as const, key: 9, who, request: 0, after: 0, aim: null })), ...PLANS.map((_, request) => ({ kind: 'ask' as const, who: 'ann' as const, request, after: 0, aim: null }))]
     const count = (what: string) => counted.set(what, (counted.get(what) ?? 0) + 1)
-    fc.assert(fc.property(fc.boolean(), fc.array(steps, { minLength: 20, maxLength: 70 }), (ready, more) => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(steps, { minLength: 20, maxLength: 70 }), async (ready, more) => {
+      // A run takes long enough that all of them together would leave the worker deaf to its runner
+      await new Promise(resolve => { setImmediate(resolve) })
       const topic = new Topic(), second = new Second()
       let now = START
       for (const said of [...ready ? begins : [], ...more]) {

@@ -95,7 +95,7 @@ fn everybody_can_read_the_config() {
     let Some(Val::Array(config)) = w.query("groups/config/1", Val::Null) else { panic!("a config") };
     assert_eq!(config[..2], [Val::from(DEAL), Val::from(RUN)]);
     assert_eq!(config[2], Val::Array(vec![Val::from(&BOB)]));
-    assert_eq!((config.len(), &config[4], &config[5]), (6, &Val::from(MARGIN), &Val::Bool(false)));
+    assert_eq!((config.len(), &config[4], &config[5], &config[6]), (7, &Val::from(MARGIN), &Val::Bool(false), &Val::Array(Vec::new())));
 }
 
 #[test]

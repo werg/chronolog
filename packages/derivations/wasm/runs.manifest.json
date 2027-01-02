@@ -10,6 +10,6 @@
     "rust/private/runs/src/shape.rs",
     "rust/private/runs/src/wasm.rs"
   ],
-  "sourceSha256": "644a3331ff7eed3894aa9ee22a0cf1b7791a59cc45ae3d8d99f30db4e1847793",
-  "wasmSha256": "cd81c97cfd7690d2aed5a94258db51e23ef01200a9235a3ab4ae6e83b1e102d5"
+  "sourceSha256": "15cca2ac12de2d25a6ae46c98fec78e925cf9ed9dfe2ad151c2b89d4bc2ae93f",
+  "wasmSha256": "0361032cea721cebf51e90bf43e90f68879329b8db6bee809ccae2b3f398f1a5"
 }

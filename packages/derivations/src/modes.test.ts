@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { readRunRequest } from './runs.js'
 import {
-  claimCounts, mayFollow, meetsMinimum, noWeaker, readersOf, readRuns, readTaskRuns, RunsFormError, SealContext, sealFor, shapeOf, type DrawnRuns, type KeyedRuns, type NamedRuns, type StandingRuns,
+  claimCounts, mayFollow, meetsMinimum, noWeaker, offerFor, readersOf, readRuns, readTaskRuns, RunsFormError, SealContext, sealFor, shapeOf, type DrawnRuns, type KeyedRuns, type NamedRuns, type StandingRuns,
   type StrictRuns, type TrustedRuns,
 } from './modes.js'
 
@@ -93,6 +93,12 @@ describe('shapes and minimums', () => {
     expect(shapeOf({ colluders: 13, dropouts: 4 })).toEqual({ n: 31, c: 13, d: 4, k: 14, cap: 6, providers: 6 })
     expect(shapeOf({ colluders: 1, dropouts: 0 })).toEqual({ n: 3, c: 1, d: 0, k: 2, cap: 0, providers: null })
     for (const none of [{ colluders: 0, dropouts: 3 }, { colluders: 15, dropouts: 1 }]) expect(shapeOf(none)).toBeNull()
+  })
+  it('takes the first offer that is enough', () => {
+    const offers = [{ colluders: 5, dropouts: 2, redos: 1 }, { colluders: 13, dropouts: 4, redos: 2 }]
+    expect([[2, 0], [5, 2], [6, 0], [2, 3], [14, 0]].map(([colluders, dropouts]) => offerFor(offers, { colluders: colluders!, dropouts: dropouts! }))).toEqual([offers[0], offers[0], offers[1], offers[1], null])
+    expect(offerFor([], { colluders: 0, dropouts: 0 })).toBeNull()
+    for (const wrong of [-1, 0.5, 2 ** 32]) expect(() => offerFor(offers, { colluders: wrong, dropouts: 0 })).toThrow(RunsFormError)
   })
   it('asks what a domain asks', () => {
     const min = { modes: ['split', 'keyed'], c: 5, risk5: 1n << 90n, named: false, providers: 6 } as const, seen = { risk5: 1n << 90n, providers: 6 }

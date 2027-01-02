@@ -23,7 +23,7 @@ const LIMITS = { maxBytes: 1 << 20, maxDepth: 16, maxArrayItems: 10_000, maxMapI
 const encode = encodeCanonicalCbor, decode = (bytes: Uint8Array) => decodeCanonicalCbor(bytes, LIMITS)
 
 /** An hour for the owners and two for the seats, anybody may ask, and three named seats will do. */
-const CONFIG = encode([BigInt(HOUR), BigInt(2 * HOUR), [], [1n, true, 0n, new Uint8Array(16)], 0n, false])
+const CONFIG = encode([BigInt(HOUR), BigInt(2 * HOUR), [], [1n, true, 0n, new Uint8Array(16)], 0n, false, []])
 
 /** Two words of 64 bits and eight bits: the product of the words, the eight bits, and the product of the first two of them. */
 const CIRCUIT = concatBytes(utf8('clgmix01'), Uint8Array.of(

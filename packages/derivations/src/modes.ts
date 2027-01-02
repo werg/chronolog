@@ -46,6 +46,9 @@ export type Readers =
 /** `n` seats, `k` of them can read, `2c + 1` compute. `cap`: most seats of one declared provider. `providers`: how many there are at least then; null if no group fills. */
 export interface Shape { readonly n: number; readonly c: number; readonly d: number; readonly k: number; readonly cap: number; readonly providers: number | null }
 
+/** One tolerance that a domain offers for drawn groups, with so many tries more (docs/PRIVATE_COMPUTE.md §12.8). */
+export interface Offer { readonly colluders: number; readonly dropouts: number; readonly redos: number }
+
 /** What a domain asks at least. `risk5` is the greatest chance at 5% dishonest, in parts of 2^95 as the crate `draw` gives it. `c` says nothing of `trusted`. */
 export interface Minimum {
   readonly modes: readonly Mode[]
@@ -66,7 +69,7 @@ export class RunsFormError extends Error {
   }
 }
 
-const OPS = { read_request: 1, read_task: 2, readers: 3, under: 4, may_follow: 5, seal_for: 6, shape: 7, meets: 8, counts: 9 } as const
+const OPS = { read_request: 1, read_task: 2, readers: 3, under: 4, may_follow: 5, seal_for: 6, shape: 7, meets: 8, counts: 9, offered: 10 } as const
 interface RunsExports {
   readonly memory: WebAssembly.Memory
   runs_alloc(length: number): number
@@ -126,6 +129,12 @@ export const claimCounts = (runs: AnyRuns, mode: Mode): boolean => ask('counts',
 /** The seats of a group that `colluders` can't read and that works without `dropouts`; null if there is none. */
 export const shapeOf = (withstand: { readonly colluders: number; readonly dropouts: number }): Shape | null =>
   ask('shape', { colluders: withstand.colluders, dropouts: withstand.dropouts }) as Shape | null
+
+/** The first of `offers`, which are four at most, that withstands what is wanted. Null: none does. Two people whose wishes no offer tells apart get the same. */
+export function offerFor(offers: readonly Offer[], wanted: { readonly colluders: number; readonly dropouts: number }): Offer | null {
+  const at = ask('offered', { offers: offers.map(o => [o.colluders, o.dropouts, o.redos]), wanted: { colluders: wanted.colluders, dropouts: wanted.dropouts } }) as number | null
+  return at === null ? null : offers[at]!
+}
 
 const SEAL = Symbol('only sealFor')
 /** What an input is sealed under. Only `sealFor` makes one, so whoever takes it knows that the floor was asked. */

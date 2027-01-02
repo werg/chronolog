@@ -143,7 +143,7 @@
 //!
 //! # Config
 //!
-//! `[dealMs, runMs, askers, [c, named, providers, risk5], marginMs, hidden]`: how long owners have for a try's dealings, and seats from the last of them to `done`; who may ask; and the domain's minimum: how many have to be withstood, whether seats may be named,
+//! `[dealMs, runMs, askers, [c, named, providers, risk5], marginMs, hidden, offers]`: how long owners have for a try's dealings, and seats from the last of them to `done`; who may ask; and the domain's minimum: how many have to be withstood, whether seats may be named,
 //! and at how many declared providers they are, and the greatest risk of a drawn group, 16 bytes in parts of 2^95. A seat that declared none counts for none. No `askers`: everybody whose entries get here, as often as they like with keys that they make. That is for a private domain, since the runner asks for no right of the log.
 //! Everybody can read it all by `groups/config/1`.
 //!
@@ -151,6 +151,9 @@
 //!
 //! `hidden`: people stand without saying who they are, and without `askers` they ask so too, each eight times a day. Whoever reads the log then sees names, and not whose they are. It takes a public domain: in a private one nobody gets in with a key that
 //! the log doesn't know. One `groups` stands in a domain, since a mark is for the domain and two of them would show whose names belong together. What it doesn't hide is in the table of §5.7.
+//!
+//! `offers`: up to four `[c, d, redos]`, and then no other drawn group is taken (`offer`) and nobody names seats. What a request withstands everybody sees, in its text, in who computes and in the size of its dealing, and the seats couldn't compute without
+//! knowing it. So it isn't hidden. Instead all who ask have the same, or one of a few, and what one of them wanted isn't in the log at all (docs/PRIVATE_COMPUTE.md §12.8). Empty: everybody asks for what they like.
 //!
 //! # Not here yet
 //!
@@ -202,6 +205,8 @@ pub const OPENS: No = No("opens");
 pub const SEAT: No = No("seat");
 /// It is below what this domain asks at least.
 pub const BELOW: No = No("below");
+/// This domain offers a few tolerances, and it is none of them.
+pub const OFFER: No = No("offer");
 /// The entry doesn't declare the file that it names.
 pub const CONTENT: No = No("content");
 /// There is no such request, or the seat didn't serve.

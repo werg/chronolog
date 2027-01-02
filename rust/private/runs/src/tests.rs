@@ -1,6 +1,6 @@
 //! What the proofs don't say: numbers of the documents, and that what should be allowed is.
 use crate::readers::{may_follow, meets, no_weaker, readers, seal_for, under, within, Minimum, Seen};
-use crate::shape::{provider_cap, providers, shape, Shape, Withstand};
+use crate::shape::{offered, on_offer, provider_cap, providers, shape, Offer, Shape, Withstand};
 use crate::{counts, valid, Class, Few, Id, Keepers, Mode, Runs, When};
 
 fn id(n: u128) -> Id { Id { high: 0, low: n } }
@@ -23,6 +23,17 @@ fn shapes_of_the_documents() {
     assert_eq!(of(1, 0), Some((3, 2, 0, None)));
     assert_eq!(of(15, 0).map(|s| s.0), Some(31));
     assert!([of(0, 3), of(15, 1), of(16, 0), of(1, 29), of(u32::MAX, 0), of(1, u32::MAX)].iter().all(Option::is_none));
+}
+#[test]
+fn what_a_domain_offers() {
+    let all = [Offer { colluders: 5, dropouts: 2, redos: 1 }, Offer { colluders: 13, dropouts: 4, redos: 2 }];
+    let of = |colluders, dropouts| offered(&all, &Withstand { colluders, dropouts });
+    assert_eq!([of(0, 0), of(5, 2), of(6, 0), of(5, 3), of(13, 4), of(14, 0), of(1, 5)], [Some(0), Some(0), Some(1), Some(1), Some(1), None, None]);
+    assert_eq!(offered(&[], &Withstand { colluders: 0, dropouts: 0 }), None);
+    let has = |c, d, redos| on_offer(&all, &Shape { n: 2 * c + 1 + d, c, d, k: c + 1 }, redos);
+    assert!(has(5, 2, 1) && has(13, 4, 2));
+    // Nothing between two of them, and no other number of tries
+    for (c, d, redos) in [(5, 2, 2), (13, 4, 1), (5, 4, 1), (13, 2, 2), (6, 2, 1)] { assert!(!has(c, d, redos)) }
 }
 #[test]
 fn what_can_be() {

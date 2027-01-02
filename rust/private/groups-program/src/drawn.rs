@@ -8,7 +8,7 @@ use crate::fold::{content, Fold, DAY};
 use crate::rules::{seed_after, HOUR};
 use crate::stand::{class_of, SEEDS_MS};
 use crate::state::{at, within};
-use crate::{Id, No, AGAIN, AUTHOR, BELOW, CONTENT, MALFORMED, MODE, NOW, NO_SEED, OVER, TIME, UNKNOWN};
+use crate::{Id, No, AGAIN, AUTHOR, BELOW, CONTENT, MALFORMED, MODE, NOW, NO_SEED, OFFER, OVER, TIME, UNKNOWN};
 use chronolog_draw::{drawn, in_order, key_of, part, parts, place, risk_of, Drawn, Key, Stand};
 use runs::form::To;
 use runs::readers::{meets, Seen};
@@ -171,6 +171,9 @@ impl Fold<'_> {
 
     pub(crate) fn ask_drawn(&mut self, asked: &Asked, json: &[u8]) -> Result<(), No> {
         let Runs::Drawn { shape: s, class, when, redos } = asked.how.runs else { return Err(MODE) };
+        if !self.ctx.offers.is_empty() && !shape::on_offer(&self.ctx.offers, &s, redos) {
+            return Err(OFFER);
+        }
         // Nobody ever showed what the log's members draw, or they don't
         if !self.rows.has(&at("last", &[])) {
             return Err(NO_SEED);

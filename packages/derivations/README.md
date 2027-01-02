@@ -41,6 +41,7 @@ How a run may be done, and who can read its input then ([docs/PRIVATE_COMPUTE.md
 | `sealFor(floor, runs, draft)` | the only way to a `SealContext`: null below what the person allows |
 | `mayFollow(from, to)` | a redo, a replacement, a resharing or a child |
 | `shapeOf`, `meetsMinimum`, `claimCounts` | seats from what is to be withstood, a domain's minimum, a claim's mode |
+| `offerFor(offers, wanted)` | the first tolerance of a domain's that is enough |
 
 Build: `node tools/build-runs-wasm.ts`, and `--check` for whether that was done. Proofs: `rust/private/runs/prove.sh`.
 
@@ -92,6 +93,7 @@ Runs that three named seats do on shares of hidden inputs, so that none of them 
 | `takeSplitSeat` | a seat: it runs the engine (`splitEngine`, or `workerEngine` with `./split/worker`), talks over the ways it is given (`linkWay`, `streamWay`, `SeatWays`), keeps on disk what a restart needs, and seals its output for the asker. It ends with the hashes of the three sealed outputs, as it heard them, and hands out none |
 | `giveSplitOutput` | the seat's sealed output, once the log has the word of two seats for the same hashes |
 | `openSplitOutput` | reads the output from any two of the three sealed ones (null for one that didn't come). `{ values, misfits }`: `misfits` is who gave something else than it should. Without `values` two or three were there and didn't fit, or fewer than two opened: try again when another one comes |
+| `askingFor` | what to ask a drawn group to withstand in a domain, from its config and what somebody wants, or null if it has nothing for them. Everybody learns what a request withstands. Where a domain offers one tolerance for all it says nothing of who asks. Call it before anything is written: [who learns what](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE.md#128-who-learns-the-tolerance-and-how-to-say-nothing-by-it) |
 | `sealGroupDealing`, `openGroupOutput` | the same for a drawn group: the asker's inputs for all its seats, and the outputs from the file of any one of them |
 | `nextOfTry`, `stoppedAt` | what a seat of a drawn group says in the log after a run that failed, until the group knows who is out |
 | `computing` | which places of the group compute. Seats are told apart by their place in this list |
@@ -109,7 +111,7 @@ Runs that three named seats do on shares of hidden inputs, so that none of them 
 | Module | |
 |---|---|
 | `./engine.wasm` | the engine, which `splitEngine` has in it already |
-| `./groups.wasm` | the program `groups`, to bind in a domain. A run's seats have the keys in its row `keys`, as they were when it was asked. The query `groups/config/1`, asked null, gives the config: `[dealMs, runMs, askers, minimum, marginMs, hidden]` |
+| `./groups.wasm` | the program `groups`, to bind in a domain. A run's seats have the keys in its row `keys`, as they were when it was asked. The query `groups/config/1`, asked null, gives the config: `[dealMs, runMs, askers, minimum, marginMs, hidden, offers]` |
 | `./secret-compiler.wasm` | a WASI program that makes a circuit of a program over hidden values ([secret programs](https://github.com/werg/chronolog/blob/main/docs/SECRET_PROGRAMS.md)) |
 | `./secret-programs.wasm` | example programs for it, such as `second_price` |
 
